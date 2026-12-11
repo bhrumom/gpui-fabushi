@@ -256,7 +256,11 @@ impl TelegramClient {
         );
 
         let now_ms = chrono::Utc::now().timestamp_millis().max(1) as u64;
-        let persisted_max = local_store.max_outbox_nonce();
+        const LOCAL_CARD_ID_BASE: u64 = 0x7FFF_0000_0000_0000;
+        let persisted_max = local_store
+            .max_outbox_nonce()
+            .max(local_store.max_side_chat_message_id_below(LOCAL_CARD_ID_BASE))
+            .max(local_store.max_pending_bot_archive_nonce());
         let safe_max = (i64::MAX as u64).saturating_sub(1_000_000);
         let seed_nonce = now_ms
             .min(safe_max)

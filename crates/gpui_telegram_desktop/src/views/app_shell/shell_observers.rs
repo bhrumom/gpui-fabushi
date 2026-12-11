@@ -687,6 +687,7 @@ impl AppShell {
         self.client.ws_transport.stop();
         self.client.ws_transport.start();
         self.client.outbox_worker().wake();
+        self.flush_pending_local_bot_archives(cx);
         self.window_runtime
             .set_connection_status(BannerConnectionStatus::Connecting, None);
         self.sync_connecting_widget_outbox_count();

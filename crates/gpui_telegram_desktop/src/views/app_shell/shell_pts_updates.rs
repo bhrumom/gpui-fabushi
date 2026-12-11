@@ -3494,6 +3494,9 @@ impl AppShell {
                 }
             });
         }
+        if let Some(ref tid) = owner_side_thread {
+            self.persist_side_chat_messages_for_thread(chat_u64, tid, cx);
+        }
         if !is_outgoing {
             if let Some(ref rm) = msg.reply_markup {
                 let is_group = self

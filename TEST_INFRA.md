@@ -4988,3 +4988,26 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
     - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
     - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` `<= 800` lines).
     - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.46.1 Update/Restart Chat Message Durability & Side-Chat Anti-Clobber Fix (Append-Only Verification Record)
+
+- **Release Tag / Version**: `v2.46.1` (rebased cleanly atop `v2.46.0` `b2e1aa14`; lockstep across `Cargo.toml`, `Cargo.lock` [28 workspace crates], `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` [155 entries, `2.46.1` at index `0`, zero legacy brand names]).
+- **Root Causes Addressed**:
+  1. **Active Side-Chat Clobber on Update/Restart**: Hydrated all persisted Side Chat threads & messages on Frame 0 before selecting the active chat in `shell.rs::hydrate_workspace_from_local_store`, and fixed `hydrate_persisted_side_chats_from_store` (`shell_bot_browser.rs`) to preserve Main Chat into `chat_histories` and immediately swap `st.messages` to the active Side Chat before any subsequent `st.set_chat(chat_id, ...)` call.
+  2. **Main Chat Local Bot Reply & Outbox Durability**: Added SQLite table `pending_local_bot_archives` (`sqlite_cache.rs`, `local_store.rs`), persisted Main Chat local bot replies prior to `archive_local_bot_reply_with_token` with bounded transient retries and idempotent `client_nonce` replay on startup/reconnect (`flush_pending_local_bot_archives`), archived finalized partial stream bubbles on error/drop, hydrated pending `OutboxStore` & `pending_local_bot_archives` messages on Frame 0, and guarded `outbox_read_max` and `merge_historical_messages_preserving` against dropping provisional messages.
+  3. **Complete Side-Chat Send Isolation, Exit Flush & Watermarks**: Materialized `draft_side_chat`, isolated local-first Fabushi Bot Side Chat sends (using persistent `media_cas` for attachments/edited media), pre-registered `pending_side_chat_nonces` for server-routed Side Chats across silent text, attachments, edited media, and voice notes (`shell_composer_actions.rs`, `shell_modals.rs`, `shell_calls_rtc.rs`), persisted WS `NewMessage` Side Chat deliveries (`shell_pts_updates.rs`), routed inline slash callbacks to the active Side Chat (`shell_bot_interactive.rs`), added `flush_persisted_chat_state_before_exit` + `PRAGMA wal_checkpoint(TRUNCATE)` on self-update relaunch (`shell_updater.rs`) and window close/app quit (`launcher.rs`), and unified restart watermarks (`max_any_local_message_id`, `max_side_chat_message_id_below`, `max_pending_bot_archive_nonce`).
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=4 --offline -- --test-threads=2`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **EXIT 0** (post-rebase at `v2.46.1`).
+  - `gpui_telegram_client` `--lib`: **80 / 80 PASS** (incl. new `pending_local_bot_archives_persist_across_reopen_and_delete_idempotently` and `restart_watermarks_and_outbox_listing_cover_side_chats_and_pending_sends`).
+  - `gpui_telegram_desktop` `--lib shell_truth`: **4 / 4 PASS** (incl. new `pending_local_bot_archive_and_hist_fallback_survive_history_merge_and_reconcile`).
+  - `gpui_telegram_desktop` `--test muse_apple_ui_alignment_tests`: **18 / 18 PASS** (incl. new `update_restart_active_side_chat_never_clobbered_by_refresh_chats_or_set_chat`).
+  - `gpui_telegram_desktop` `--test browser_task_spaces_and_overlay_tests` (**post-rebase at `2.46.1`**): **12 / 12 PASS** (validating `whats_new_releases.json[0]["version"] == "2.46.1"` and zero legacy brand names).
+  - `gpui_telegram_desktop` `--test workspace_tab_persistence_tests`: **8 / 8 PASS**.
+  - **Total Post-Rebase Verified**: **122 / 122 PASS (`0` failures)**.
+- **Mandatory Delivery Guardrails (Post-Rebase `v2.46.1`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

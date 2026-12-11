@@ -683,13 +683,10 @@ impl AppShell {
         let skip_server_bot_reply = self.should_skip_server_bot_reply(chat_id, cx)
             || local_bot_target.is_some()
             || run_local_group;
-        let target_thread_id = {
-            let st = self.stage.read(cx);
-            if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
-                st.active_thread_id.clone()
-            } else {
-                None
-            }
+        let target_thread_id = if scheduled_at_ms.is_none() {
+            self.resolve_or_materialize_target_side_chat(chat_id, Some(&wire_text), cx)
+        } else {
+            None
         };
         let bot_prompt = if let Some((rid, ref snippet)) = reply_tuple {
             let s = snippet.trim();
@@ -701,6 +698,89 @@ impl AppShell {
         } else {
             trimmed.clone()
         };
+        let client_nonce = self.client.next_client_nonce();
+        let rich_entities: Vec<_> = proto_entities
+            .iter()
+            .map(crate::views::stage::entities::proto_entity_to_rich)
+            .collect();
+        if let Some(ref tid) = target_thread_id {
+            let my_user_id = self.session_sync.user_id.unwrap_or(1);
+            let my_name = self
+                .session_sync
+                .username
+                .clone()
+                .unwrap_or_else(|| "Me".to_string());
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now_ts =
+                crate::views::app_shell::shell_truth::format_authoritative_timestamp(Some(now_ms));
+            let mut rich_meta = crate::views::stage::rich_meta::MessageRichMeta::default();
+            rich_meta.timestamp_unix = now_ms / 1000;
+            if !rich_entities.is_empty() {
+                rich_meta.entities = rich_entities;
+            }
+            let reply_ref = reply_tuple.as_ref().map(|(rid, snippet)| {
+                crate::views::stage::cards::ReplyReference {
+                    message_id: *rid,
+                    sender_name: String::new(),
+                    snippet: snippet.clone(),
+                }
+            });
+            if let Some(target) = local_bot_target {
+                let model = crate::views::stage::cards::MessageItemModel {
+                    id: client_nonce,
+                    sender_id: my_user_id,
+                    sender_name: my_name.clone(),
+                    avatar_initials: derive_initials(&my_name),
+                    avatar_color: peer_avatar_color(my_user_id),
+                    direction: crate::views::stage::cards::MessageDirection::Outgoing,
+                    timestamp: now_ts,
+                    delivery_status: crate::views::stage::cards::DeliveryStatus::Sent,
+                    reply_to: reply_ref,
+                    reactions: Vec::new(),
+                    content: crate::views::stage::cards::MessageContent::Text {
+                        text: wire_text,
+                        is_edited: false,
+                    },
+                    bot_keyboard: None,
+                    is_pinned: false,
+                };
+                self.append_and_persist_side_chat_message(chat_id, tid, model, Some(rich_meta), cx);
+                self.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
+                    chat_id,
+                    Some(tid.clone()),
+                    target,
+                    None,
+                    bot_prompt,
+                    Vec::new(),
+                    Vec::new(),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            let model = crate::views::stage::cards::MessageItemModel {
+                id: client_nonce,
+                sender_id: my_user_id,
+                sender_name: my_name.clone(),
+                avatar_initials: derive_initials(&my_name),
+                avatar_color: peer_avatar_color(my_user_id),
+                direction: crate::views::stage::cards::MessageDirection::Outgoing,
+                timestamp: now_ts,
+                delivery_status: crate::views::stage::cards::DeliveryStatus::Sending,
+                reply_to: reply_ref,
+                reactions: Vec::new(),
+                content: crate::views::stage::cards::MessageContent::Text {
+                    text: wire_text.clone(),
+                    is_edited: false,
+                },
+                bot_keyboard: None,
+                is_pinned: false,
+            };
+            self.session_sync
+                .pending_side_chat_nonces
+                .insert(client_nonce, (chat_id, tid.clone()));
+            self.append_and_persist_side_chat_message(chat_id, tid, model, Some(rich_meta), cx);
+        }
         let trimmed_for_group = wire_text.clone();
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
         let comment_target = self
@@ -736,7 +816,7 @@ impl AppShell {
             reply_to: wire_reply_to,
             quote_text,
             topic_id: wire_topic_id,
-            client_nonce: Some(self.client.next_client_nonce()),
+            client_nonce: Some(client_nonce),
             forward_from_chat_id: None,
             forward_from_msg_id: None,
             silent,
@@ -747,9 +827,13 @@ impl AppShell {
             ..Default::default()
         };
         let Some(fence) = self.capture_client_fence() else {
+            self.session_sync
+                .pending_side_chat_nonces
+                .remove(&client_nonce);
             return;
         };
-        let composer_cleared = self.composer.read(cx).text().trim().is_empty()
+        let composer_cleared = target_thread_id.is_none()
+            && self.composer.read(cx).text().trim().is_empty()
             && !self.composer.read(cx).is_compose_isolated
             && !self.is_compose_or_creation_modal_active(cx);
         let send_draft_gen = if composer_cleared {
@@ -840,6 +924,9 @@ impl AppShell {
                 if !fence.is_valid(s) {
                     return;
                 }
+                s.session_sync
+                    .pending_side_chat_nonces
+                    .remove(&client_nonce);
                 let owns_draft = send_draft_gen
                     .is_some_and(|g| s.session_sync.finish_in_flight_send_draft(chat_id, g));
                 match send_res {
@@ -885,11 +972,39 @@ impl AppShell {
                         }
                         if let Some(ref tid) = target_thread_id {
                             if let Some(sid) = server_msg_id {
-                                s.stage.update(cx, |st, _| {
+                                s.stage.update(cx, |st, st_cx| {
                                     st.side_chat_server_msg_owners
                                         .insert((chat_id, sid), tid.clone());
+                                    let mut remapped = false;
+                                    if st.is_viewing_thread(chat_id, Some(tid))
+                                        && super::shell_state::reconcile_stage_message_list(
+                                            &mut st.messages,
+                                            client_nonce,
+                                            sid,
+                                            crate::views::stage::cards::DeliveryStatus::Sent,
+                                        )
+                                    {
+                                        st.remap_message_id(client_nonce, sid);
+                                        st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                                        remapped = true;
+                                    }
+                                    if let Some(hist) =
+                                        st.thread_messages.get_mut(&(chat_id, tid.clone()))
+                                    {
+                                        if super::shell_state::reconcile_stage_message_list(
+                                            hist,
+                                            client_nonce,
+                                            sid,
+                                            crate::views::stage::cards::DeliveryStatus::Sent,
+                                        ) && !remapped
+                                        {
+                                            st.remap_message_id(client_nonce, sid);
+                                        }
+                                    }
+                                    st_cx.notify();
                                 });
                             }
+                            s.persist_side_chat_messages_for_thread(chat_id, tid, cx);
                         } else if let Some((_, _, post_mid)) = comment_target {
                             s.open_comments_thread(chat_id, post_mid, cx);
                         } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
@@ -929,6 +1044,30 @@ impl AppShell {
                         }
                     }
                     Err((is_unauthorized, err)) => {
+                        if let Some(ref tid) = target_thread_id {
+                            s.stage.update(cx, |st, st_cx| {
+                                if st.is_viewing_thread(chat_id, Some(tid)) {
+                                    if let Some(m) =
+                                        st.messages.iter_mut().find(|m| m.id == client_nonce)
+                                    {
+                                        m.delivery_status =
+                                            crate::views::stage::cards::DeliveryStatus::Failed;
+                                    }
+                                }
+                                if let Some(hist) =
+                                    st.thread_messages.get_mut(&(chat_id, tid.clone()))
+                                {
+                                    if let Some(m) =
+                                        hist.iter_mut().find(|m| m.id == client_nonce)
+                                    {
+                                        m.delivery_status =
+                                            crate::views::stage::cards::DeliveryStatus::Failed;
+                                    }
+                                }
+                                st_cx.notify();
+                            });
+                            s.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                        }
                         if let Some(wait_s) =
                             crate::views::boxes::modal_render_admin::parse_slowmode_retry_after_secs(&err)
                         {
@@ -1214,15 +1353,16 @@ impl AppShell {
 
         let caption_for_bot = clean_caption.clone();
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
-        let target_thread_id = {
-            let st = self.stage.read(cx);
-            if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
-                st.active_thread_id.clone()
-            } else {
-                None
-            }
-        };
-        let floating_tabs_ctx_for_server = if !skip_server_bot_reply {
+        let side_chat_seed = clean_caption.as_deref().or_else(|| {
+            paths
+                .first()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        });
+        let target_thread_id =
+            self.resolve_or_materialize_target_side_chat(chat_id, side_chat_seed, cx);
+        let is_local_only_side_chat = target_thread_id.is_some() && local_bot_target.is_some();
+        let floating_tabs_ctx_for_server = if !skip_server_bot_reply && !is_local_only_side_chat {
             self.collect_chat_floating_tabs_context(chat_id, cx)
         } else {
             None
@@ -1317,6 +1457,168 @@ impl AppShell {
                 let file_len = std::fs::metadata(&path_for_upload)
                     .map(|m| m.len())
                     .unwrap_or(0);
+
+                if is_local_only_side_chat {
+                    let Some(ref tid) = target_thread_id else {
+                        continue;
+                    };
+                    let local_msg_id = upload_client.next_client_nonce();
+                    let local_file_id = format!("sidechat-{chat_id}-{local_msg_id}");
+                    let filename_for_spawn = filename.clone();
+                    let local_prepared = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            if !path_for_upload.is_file() {
+                                return None;
+                            }
+                            let probed_dims = if kind == "photo" {
+                                image::image_dimensions(&path_for_upload).ok()
+                            } else {
+                                None
+                            };
+                            let stored_path = if file_len > 0 && file_len <= 64 * 1024 * 1024 {
+                                if let Ok(bytes) = tokio::fs::read(&path_for_upload).await {
+                                    upload_client
+                                        .local_store
+                                        .put_media_cas(&local_file_id, &bytes, Some(mime))
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_else(|| path_for_upload.clone())
+                                } else {
+                                    path_for_upload.clone()
+                                }
+                            } else {
+                                path_for_upload.clone()
+                            };
+                            crate::views::stage::rich_meta::register_local_media_path(
+                                &local_file_id,
+                                stored_path.clone(),
+                            );
+                            let (w, h) = probed_dims.unwrap_or((640, 480));
+                            let is_visual = kind == "photo" || kind == "video";
+                            let content = match kind {
+                                "photo" => crate::views::stage::cards::MessageContent::Media {
+                                    media_type:
+                                        crate::views::stage::cards::models::MediaType::Photo,
+                                    url: stored_path.display().to_string(),
+                                    width: w.max(1),
+                                    height: h.max(1),
+                                    duration_secs: None,
+                                    file_size_bytes: file_len,
+                                    caption: caption_for_item.clone(),
+                                    is_streaming: false,
+                                },
+                                "video" => crate::views::stage::cards::MessageContent::Media {
+                                    media_type:
+                                        crate::views::stage::cards::models::MediaType::Video,
+                                    url: stored_path.display().to_string(),
+                                    width: w.max(1),
+                                    height: h.max(1),
+                                    duration_secs: None,
+                                    file_size_bytes: file_len,
+                                    caption: caption_for_item.clone(),
+                                    is_streaming: false,
+                                },
+                                "audio" => crate::views::stage::cards::MessageContent::Audio {
+                                    file_id: local_file_id.clone(),
+                                    duration_secs: 0,
+                                    title: Some(filename_for_spawn.clone()),
+                                    performer: None,
+                                    mime_type: mime.to_string(),
+                                    size_bytes: file_len,
+                                    playback_position_secs: 0.0,
+                                    is_playing: false,
+                                    playback_speed: 1.0,
+                                    caption: caption_for_item.clone(),
+                                },
+                                _ => crate::views::stage::cards::MessageContent::Document {
+                                    file_id: local_file_id.clone(),
+                                    file_name: filename_for_spawn.clone(),
+                                    mime_type: mime.to_string(),
+                                    size_bytes: file_len,
+                                    caption: caption_for_item.clone(),
+                                },
+                            };
+                            Some((stored_path, local_file_id, content, is_visual))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    let Some((stored_path, local_file_id, stage_content, is_visual_media)) =
+                        local_prepared
+                    else {
+                        if remaining_caption.is_none() {
+                            remaining_caption = raw_caption_for_item;
+                        }
+                        failed_names.push(filename);
+                        continue;
+                    };
+                    let rich_entities: Vec<_> = caption_entities
+                        .iter()
+                        .map(crate::views::stage::entities::proto_entity_to_rich)
+                        .collect();
+                    let tid_ui = tid.clone();
+                    let _ = weak.update(app, |s, cx| {
+                        if !fence.is_valid(s) {
+                            return;
+                        }
+                        let my_user_id = s.session_sync.user_id.unwrap_or(1);
+                        let my_name = s
+                            .session_sync
+                            .username
+                            .clone()
+                            .unwrap_or_else(|| "Me".to_string());
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let now_ts =
+                            crate::views::app_shell::shell_truth::format_authoritative_timestamp(
+                                Some(now_ms),
+                            );
+                        let mut rich_meta =
+                            crate::views::stage::rich_meta::MessageRichMeta::default();
+                        rich_meta.timestamp_unix = now_ms / 1000;
+                        if !rich_entities.is_empty() {
+                            rich_meta.entities = rich_entities;
+                        }
+                        rich_meta.is_spoiler_media = media_spoiler && is_visual_media;
+                        rich_meta.invert_caption = invert_caption && is_visual_media;
+                        let model = crate::views::stage::cards::MessageItemModel {
+                            id: local_msg_id,
+                            sender_id: my_user_id,
+                            sender_name: my_name.clone(),
+                            avatar_initials: derive_initials(&my_name),
+                            avatar_color: peer_avatar_color(my_user_id),
+                            direction: crate::views::stage::cards::MessageDirection::Outgoing,
+                            timestamp: now_ts,
+                            delivery_status: crate::views::stage::cards::DeliveryStatus::Sent,
+                            reply_to: None,
+                            reactions: Vec::new(),
+                            content: stage_content,
+                            bot_keyboard: None,
+                            is_pinned: false,
+                        };
+                        s.append_and_persist_side_chat_message(
+                            chat_id,
+                            &tid_ui,
+                            model,
+                            Some(rich_meta),
+                            cx,
+                        );
+                    });
+                    sent_count += 1;
+                    bot_attachments.push(super::shell_bot_browser::LocalTurnAttachment {
+                        local_path: stored_path,
+                        file_name: filename,
+                        mime_type: mime.to_string(),
+                        size_bytes: file_len,
+                        kind,
+                        file_id: Some(local_file_id),
+                        duration_secs: None,
+                        transcript: None,
+                    });
+                    continue;
+                }
+
                 let use_resumable = file_len > RESUMABLE_UPLOAD_THRESHOLD_BYTES;
                 let resumable_tid = use_resumable
                     .then(|| format!("up_{}", uuid::Uuid::new_v4().simple()));
@@ -1546,6 +1848,17 @@ impl AppShell {
                 let send_client = fence.client.clone();
                 let exp_epoch = fence.client_epoch;
                 let exp_tok = fence.token.clone();
+                let item_nonce = send_client.next_client_nonce();
+                if let Some(ref tid) = target_thread_id {
+                    let tid_reg = tid.clone();
+                    let _ = weak.update(app, |s, _| {
+                        if fence.is_valid(s) {
+                            s.session_sync
+                                .pending_side_chat_nonces
+                                .insert(item_nonce, (chat_id, tid_reg));
+                        }
+                    });
+                }
                 let item_grouped_id = if is_visual_media { album_grouped_id } else { None };
                 let floating_ctx_for_item = floating_tabs_ctx_for_server.clone();
                 let sent_server_id = fence
@@ -1566,7 +1879,7 @@ impl AppShell {
                             reply_to: None,
                             quote_text: None,
                             topic_id: active_topic_id,
-                            client_nonce: Some(send_client.next_client_nonce()),
+                            client_nonce: Some(item_nonce),
                             forward_from_chat_id: None,
                             forward_from_msg_id: None,
                             silent: false,
@@ -1589,6 +1902,13 @@ impl AppShell {
                     .await
                     .ok()
                     .flatten();
+                if target_thread_id.is_some() {
+                    let _ = weak.update(app, |s, _| {
+                        if fence.is_valid(s) {
+                            s.session_sync.pending_side_chat_nonces.remove(&item_nonce);
+                        }
+                    });
+                }
                 if let Some(sid) = sent_server_id {
                     sent_count += 1;
                     if sid > 0 {
@@ -1637,6 +1957,7 @@ impl AppShell {
                             }
                         });
                     }
+                    s.persist_side_chat_messages_for_thread(chat_id, tid, cx);
                 } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
                     s.load_historical_messages(chat_id, cx);
                 }

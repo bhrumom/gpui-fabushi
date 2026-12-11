@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.46.1",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复更新或重启 Fabushi 客户端后聊天界面（尤其是「旁聊」）历史消息丢失或未显示的问题：启动首帧即从本地 SQLite 完整恢复所有旁聊会话与消息，并修复会话列表刷新时因先切回主聊状态而误将主聊消息覆盖写入活跃旁聊记录的竞态缺陷，重启后上一条指令与助手回复完整可见。",
+            "增强主聊本地 AI 助手回复与未送达发送队列的跨重启持久化：本地助手回复在归档前优先落盘本地待归档表并支持幂等自动重试（含网络波动、手动重连及更新重启后的自动补传），未确认发送的离线队列消息在启动首帧即立即可见，避免助手“记住上下文但界面看不到历史气泡”的不一致。",
+            "补全旁聊场景下的静默文本、附件图片/文件、编辑后媒体、语音消息及 WebSocket 实时推送的旁聊隔离与落盘持久化，并在应用自动更新重启、关闭窗口与退出前强制刷新流式输出、落盘所有旁聊记录并执行 SQLite WAL 检查点（`PRAGMA wal_checkpoint(TRUNCATE)`），同时统一跨重启本地消息 ID 与 client_nonce 水印防碰撞。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed chat message disappearance after app updates and restarts (especially in Side Chats): all persisted Side Chat threads and timelines are now hydrated on Frame 0 before opening the active chat, and fixed the refresh-time race where restoring an active Side Chat without swapping visible messages caused a subsequent chat selection to overwrite Side Chat history with Main Chat messages.",
+            "Hardened Main Chat local Fabushi AI reply durability and pending outbox visibility across restarts: local bot replies are persisted locally prior to server archiving with bounded transient retries and idempotent replay on reconnect or next launch, and unacknowledged outbox messages now appear immediately on startup without being wiped by history refreshes.",
+            "Closed remaining Side Chat persistence and isolation gaps across silent text, attachments, edited media, voice messages, inline slash commands, and incoming WebSocket pushes; added synchronous streaming-reveal flush, full Side Chat persistence, and SQLite WAL truncation checkpointing before update relaunch and app exit, plus unified restart ID/nonce watermarks."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.46.0",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.0",

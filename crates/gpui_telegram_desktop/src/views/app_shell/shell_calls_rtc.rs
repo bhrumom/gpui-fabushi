@@ -2791,6 +2791,11 @@ impl AppShell {
             }
         };
         if let Some(ref tid) = target_thread_id {
+            if local_bot_target.is_none() {
+                self.session_sync
+                    .pending_side_chat_nonces
+                    .insert(client_nonce, (chat_id, tid.clone()));
+            }
             self.persist_side_chat_threads_for_chat(chat_id, cx);
             self.persist_side_chat_messages_for_thread(chat_id, tid, cx);
         }
@@ -2899,6 +2904,7 @@ impl AppShell {
                         return;
                     }
                     shell.session_sync.pending_outgoing_nonces.remove(&client_nonce);
+                    shell.session_sync.pending_side_chat_nonces.remove(&client_nonce);
                     shell.stage.update(cx, |st, scx| {
                         if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                             if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
@@ -3057,6 +3063,7 @@ impl AppShell {
                     return;
                 }
                 shell.session_sync.pending_outgoing_nonces.remove(&client_nonce);
+                shell.session_sync.pending_side_chat_nonces.remove(&client_nonce);
                 let Some(server_id) = send_res else {
                     shell.stage.update(cx, |st, scx| {
                         if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {

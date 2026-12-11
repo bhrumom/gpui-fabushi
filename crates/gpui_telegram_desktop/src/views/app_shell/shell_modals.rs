@@ -1940,14 +1940,21 @@ impl AppShell {
                     || local_bot_target.is_some()
                     || run_local_group;
                 let caption_for_bot = clean_caption.clone();
-                let target_thread_id = {
-                    let st = self.stage.read(cx);
-                    if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
-                        st.active_thread_id.clone()
-                    } else {
-                        None
+                let target_thread_id = self.resolve_or_materialize_target_side_chat(
+                    chat_id,
+                    clean_caption.as_deref(),
+                    cx,
+                );
+                let is_local_only_side_chat =
+                    target_thread_id.is_some() && local_bot_target.is_some();
+                let client_nonce = self.client.next_client_nonce();
+                if let Some(ref tid) = target_thread_id {
+                    if !is_local_only_side_chat {
+                        self.session_sync
+                            .pending_side_chat_nonces
+                            .insert(client_nonce, (chat_id, tid.clone()));
                     }
-                };
+                }
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -2036,14 +2043,6 @@ impl AppShell {
                                 (raw_bytes, "video/mp4", "edited_video.mp4".to_string(), 0, 0)
                             };
 
-                            let temp_dir = std::env::temp_dir().join("fabushi_media_cache");
-                            let _ = std::fs::create_dir_all(&temp_dir);
-                            let temp_path = temp_dir.join(format!(
-                                "edited_{}_{}",
-                                uuid::Uuid::new_v4().simple(),
-                                filename
-                            ));
-                            let _ = tokio::fs::write(&temp_path, &out_bytes).await;
                             let out_len = out_bytes.len() as u64;
                             let vision_image = if !final_is_video
                                 && !out_bytes.is_empty()
@@ -2060,6 +2059,93 @@ impl AppShell {
                             } else {
                                 None
                             };
+                            let kind: &'static str = if final_is_video {
+                                "video"
+                            } else if uncompressed_file {
+                                "document"
+                            } else {
+                                "photo"
+                            };
+
+                            if is_local_only_side_chat {
+                                let local_file_id =
+                                    format!("sidechat-edited-{chat_id}-{client_nonce}");
+                                let stored_path = upload_fence
+                                    .client
+                                    .local_store
+                                    .put_media_cas(&local_file_id, &out_bytes, Some(mime))
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| {
+                                        let temp_dir =
+                                            std::env::temp_dir().join("fabushi_media_cache");
+                                        let _ = std::fs::create_dir_all(&temp_dir);
+                                        let temp_path = temp_dir.join(format!(
+                                            "edited_{}_{}",
+                                            uuid::Uuid::new_v4().simple(),
+                                            filename
+                                        ));
+                                        let _ = std::fs::write(&temp_path, &out_bytes);
+                                        temp_path
+                                    });
+                                crate::views::stage::rich_meta::register_local_media_path(
+                                    &local_file_id,
+                                    stored_path.clone(),
+                                );
+                                let local_stage_content = if final_is_video {
+                                    crate::views::stage::cards::MessageContent::Media {
+                                        media_type:
+                                            crate::views::stage::cards::models::MediaType::Video,
+                                        url: stored_path.display().to_string(),
+                                        width: if out_w > 0 { out_w } else { 640 },
+                                        height: if out_h > 0 { out_h } else { 480 },
+                                        duration_secs: None,
+                                        file_size_bytes: out_len,
+                                        caption: clean_caption.clone(),
+                                        is_streaming: false,
+                                    }
+                                } else if uncompressed_file {
+                                    crate::views::stage::cards::MessageContent::Document {
+                                        file_id: local_file_id.clone(),
+                                        file_name: filename.clone(),
+                                        mime_type: mime.to_string(),
+                                        size_bytes: out_len,
+                                        caption: clean_caption.clone(),
+                                    }
+                                } else {
+                                    crate::views::stage::cards::MessageContent::Media {
+                                        media_type:
+                                            crate::views::stage::cards::models::MediaType::Photo,
+                                        url: stored_path.display().to_string(),
+                                        width: if out_w > 0 { out_w } else { 640 },
+                                        height: if out_h > 0 { out_h } else { 480 },
+                                        duration_secs: None,
+                                        file_size_bytes: out_len,
+                                        caption: clean_caption.clone(),
+                                        is_streaming: false,
+                                    }
+                                };
+                                let att = super::shell_bot_browser::LocalTurnAttachment {
+                                    local_path: stored_path,
+                                    file_name: filename,
+                                    mime_type: mime.to_string(),
+                                    size_bytes: out_len,
+                                    kind,
+                                    file_id: Some(local_file_id),
+                                    duration_secs: None,
+                                    transcript: None,
+                                };
+                                return Some((att, vision_image, 0u64, Some(local_stage_content)));
+                            }
+
+                            let temp_dir = std::env::temp_dir().join("fabushi_media_cache");
+                            let _ = std::fs::create_dir_all(&temp_dir);
+                            let temp_path = temp_dir.join(format!(
+                                "edited_{}_{}",
+                                uuid::Uuid::new_v4().simple(),
+                                filename
+                            ));
+                            let _ = tokio::fs::write(&temp_path, &out_bytes).await;
 
                             let up = if out_bytes.len() > 512 * 1024 {
                                 let tid = format!("up_{}", uuid::Uuid::new_v4().simple());
@@ -2091,13 +2177,6 @@ impl AppShell {
                                 temp_path.clone(),
                             );
 
-                            let kind: &'static str = if final_is_video {
-                                "video"
-                            } else if uncompressed_file {
-                                "document"
-                            } else {
-                                "photo"
-                            };
                             let content = if final_is_video {
                                 gpui_telegram_proto::message::MessageContent::Video {
                                     file_id: up.file_id.clone(),
@@ -2126,7 +2205,7 @@ impl AppShell {
                                 chat_id: chat_id as i64,
                                 text: clean_caption,
                                 content: Some(content),
-                                client_nonce: Some(upload_fence.client.next_client_nonce()),
+                                client_nonce: Some(client_nonce),
                                 skip_server_bot_reply,
                                 ..Default::default()
                             };
@@ -2151,66 +2230,120 @@ impl AppShell {
                                 duration_secs: up.duration_seconds,
                                 transcript: None,
                             };
-                            Some((att, vision_image, sent_server_id))
+                            Some((att, vision_image, sent_server_id, None))
                         })
                         .await
                         .ok()
                         .flatten();
 
-                    if let Some((att, vision_image, sent_server_id)) = prepared {
-                        let _ = weak.update(app, |s, cx| {
-                            if !fence.is_valid(s) {
-                                return;
-                            }
-                            if let Some(ref tid) = target_thread_id {
+                    let _ = weak.update(app, |s, cx| {
+                        if !fence.is_valid(s) {
+                            return;
+                        }
+                        s.session_sync
+                            .pending_side_chat_nonces
+                            .remove(&client_nonce);
+                        let Some((att, vision_image, sent_server_id, local_stage_content)) =
+                            prepared
+                        else {
+                            return;
+                        };
+                        if let Some(ref tid) = target_thread_id {
+                            if let Some(local_content) = local_stage_content {
+                                let my_user_id = s.session_sync.user_id.unwrap_or(1);
+                                let my_name = s
+                                    .session_sync
+                                    .username
+                                    .clone()
+                                    .unwrap_or_else(|| "Me".to_string());
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                let now_ts =
+                                    crate::views::app_shell::shell_truth::format_authoritative_timestamp(
+                                        Some(now_ms),
+                                    );
+                                let mut rich_meta =
+                                    crate::views::stage::rich_meta::MessageRichMeta::default();
+                                rich_meta.timestamp_unix = now_ms / 1000;
+                                rich_meta.is_spoiler_media = has_spoiler;
+                                let model = crate::views::stage::cards::MessageItemModel {
+                                    id: client_nonce,
+                                    sender_id: my_user_id,
+                                    sender_name: my_name.clone(),
+                                    avatar_initials:
+                                        crate::views::app_shell::shell_truth::derive_initials(
+                                            &my_name,
+                                        ),
+                                    avatar_color: crate::views::app_shell::peer_avatar_color(
+                                        my_user_id,
+                                    ),
+                                    direction:
+                                        crate::views::stage::cards::MessageDirection::Outgoing,
+                                    timestamp: now_ts,
+                                    delivery_status:
+                                        crate::views::stage::cards::DeliveryStatus::Sent,
+                                    reply_to: None,
+                                    reactions: Vec::new(),
+                                    content: local_content,
+                                    bot_keyboard: None,
+                                    is_pinned: false,
+                                };
+                                s.append_and_persist_side_chat_message(
+                                    chat_id,
+                                    tid,
+                                    model,
+                                    Some(rich_meta),
+                                    cx,
+                                );
+                            } else {
                                 if sent_server_id > 0 {
                                     s.stage.update(cx, |st, _| {
                                         st.side_chat_server_msg_owners
                                             .insert((chat_id, sent_server_id), tid.clone());
                                     });
                                 }
-                            } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
-                                s.load_historical_messages(chat_id, cx);
+                                s.persist_side_chat_messages_for_thread(chat_id, tid, cx);
                             }
-                            let is_zh = s.active_lang_id().starts_with("zh");
-                            let bot_attachments = vec![att];
-                            let vision_images = vision_image.into_iter().collect::<Vec<_>>();
-                            if let Some(target) = local_bot_target {
-                                let prompt = caption_for_bot.unwrap_or_else(|| {
-                                    super::shell_bot_browser::default_attachment_prompt(
-                                        &bot_attachments,
-                                        is_zh,
-                                    )
-                                });
-                                s.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
-                                    chat_id,
-                                    target_thread_id,
-                                    target,
-                                    None,
-                                    prompt,
-                                    vision_images,
-                                    bot_attachments,
-                                    cx,
-                                );
-                            } else if run_local_group {
-                                let prompt = caption_for_bot.unwrap_or_else(|| {
-                                    super::shell_bot_browser::default_attachment_prompt(
-                                        &bot_attachments,
-                                        is_zh,
-                                    )
-                                });
-                                s.dispatch_local_group_turn_with_attachments(
-                                    chat_id,
-                                    None,
-                                    None,
-                                    prompt,
-                                    vision_images,
-                                    bot_attachments,
-                                    cx,
-                                );
-                            }
-                        });
-                    }
+                        } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                            s.load_historical_messages(chat_id, cx);
+                        }
+                        let is_zh = s.active_lang_id().starts_with("zh");
+                        let bot_attachments = vec![att];
+                        let vision_images = vision_image.into_iter().collect::<Vec<_>>();
+                        if let Some(target) = local_bot_target {
+                            let prompt = caption_for_bot.unwrap_or_else(|| {
+                                super::shell_bot_browser::default_attachment_prompt(
+                                    &bot_attachments,
+                                    is_zh,
+                                )
+                            });
+                            s.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
+                                chat_id,
+                                target_thread_id,
+                                target,
+                                None,
+                                prompt,
+                                vision_images,
+                                bot_attachments,
+                                cx,
+                            );
+                        } else if run_local_group {
+                            let prompt = caption_for_bot.unwrap_or_else(|| {
+                                super::shell_bot_browser::default_attachment_prompt(
+                                    &bot_attachments,
+                                    is_zh,
+                                )
+                            });
+                            s.dispatch_local_group_turn_with_attachments(
+                                chat_id,
+                                None,
+                                None,
+                                prompt,
+                                vision_images,
+                                bot_attachments,
+                                cx,
+                            );
+                        }
+                    });
                 })
                 .detach();
             }

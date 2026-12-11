@@ -513,6 +513,31 @@ impl OutboxStore {
         .max(0) as usize
     }
 
+    /// Lists all `Pending` or `InFlight` outbox entries in chronological order so desktop
+    /// startup can immediately display unacknowledged outgoing messages on Frame 0 while
+    /// `OutboxWorker` finishes delivery.
+    pub fn list_pending_or_in_flight(&self) -> Result<Vec<OutboxMessageRecord>> {
+        let conn = self.cache.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                r#"SELECT client_nonce, chat_id, payload_json, text_preview, status,
+                          retry_count, next_retry_at_ms, last_error, server_message_id,
+                          created_at_ms, updated_at_ms
+                   FROM outbox_messages
+                   WHERE status IN ('Pending', 'InFlight')
+                   ORDER BY created_at_ms ASC, client_nonce ASC"#,
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], Self::row_to_record)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
     pub fn max_nonce(&self) -> u64 {
         self.cache.max_outbox_nonce()
     }

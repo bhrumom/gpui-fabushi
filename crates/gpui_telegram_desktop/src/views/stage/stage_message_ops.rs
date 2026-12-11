@@ -455,7 +455,16 @@ impl ConversationStage {
             .cloned()
             .unwrap_or_default();
 
-        if self.messages.is_empty() && !hist_fallback.iter().any(MessageItemModel::is_local_only) {
+        let is_provisional_tail = |m: &MessageItemModel| -> bool {
+            !m.is_local_only()
+                && (m.delivery_status == DeliveryStatus::Sending
+                    || self.pending_local_bot_nonces.contains(&m.id))
+        };
+        if self.messages.is_empty()
+            && !hist_fallback
+                .iter()
+                .any(|m| m.is_local_only() || is_provisional_tail(m))
+        {
             self.messages = server_messages;
             self.row_height_cache.mark_dirty();
             return;
@@ -464,15 +473,12 @@ impl ConversationStage {
         // Keep local sending messages (id not yet confirmed by server), pending unarchived
         // local bot bubbles (preserving exact relative order against pending user messages),
         // and strictly local bot cards.
-        let is_provisional_tail = |m: &MessageItemModel| -> bool {
-            !m.is_local_only()
-                && (m.delivery_status == DeliveryStatus::Sending
-                    || self.pending_local_bot_nonces.contains(&m.id))
-        };
+        let mut seen_provisional_ids: HashSet<u64> = HashSet::new();
         let sending_messages: Vec<MessageItemModel> = self
             .messages
             .iter()
-            .filter(|m| is_provisional_tail(m))
+            .chain(hist_fallback.iter())
+            .filter(|m| is_provisional_tail(m) && seen_provisional_ids.insert(m.id))
             .cloned()
             .collect();
         let local_only_messages =

@@ -86,6 +86,22 @@ pub struct PersistedSideChatMessage {
     pub payload_json: String,
 }
 
+/// Durable local backup for a Main Chat local Fabushi Bot reply bubble whose server archive
+/// (`POST /api/v1/chats/{chat_id}/bot-replies/archive`) is in-flight or transiently failed,
+/// ensuring zero message loss across updates, restarts, or offline periods.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedPendingBotArchive {
+    pub chat_id: u64,
+    pub client_nonce: u64,
+    pub bot_user_id: i64,
+    pub sender_name: String,
+    pub text: String,
+    #[serde(default)]
+    pub anchor_remote_msg_id: u64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
 pub(crate) struct SqliteClientCache {
     pub(crate) conn: Mutex<Connection>,
     base_dir: PathBuf,
@@ -337,6 +353,18 @@ const CLIENT_SCHEMA_SQL: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_side_chat_messages_order
         ON side_chat_messages(chat_id, thread_id, sort_seq ASC, created_at_ms ASC, msg_id ASC);
+    CREATE TABLE IF NOT EXISTS pending_local_bot_archives (
+        chat_id INTEGER NOT NULL,
+        client_nonce INTEGER NOT NULL,
+        bot_user_id INTEGER NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL,
+        anchor_remote_msg_id INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, client_nonce)
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_local_bot_archives_order
+        ON pending_local_bot_archives(chat_id, created_at_ms ASC, client_nonce ASC);
 ";
 
 impl SqliteClientCache {
@@ -492,6 +520,7 @@ impl SqliteClientCache {
                     "cached_contacts",
                     "side_chat_threads",
                     "side_chat_messages",
+                    "pending_local_bot_archives",
                 ];
                 for table in TABLES {
                     let sql = format!("DELETE FROM {table}");
@@ -511,6 +540,14 @@ impl SqliteClientCache {
                 }
             }
         }
+    }
+
+    /// Synchronously flushes the SQLite WAL journal into the main `client_cache.db` file
+    /// before application exit or self-update relaunch so zero committed chat rows remain
+    /// uncheckpointed on disk.
+    pub(crate) fn checkpoint_wal(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     pub(crate) fn max_outbox_nonce(&self) -> u64 {
@@ -1490,6 +1527,95 @@ impl SqliteClientCache {
             );
             let _ = tx.commit();
         }
+    }
+
+    pub(crate) fn load_pending_local_bot_archives(
+        &self,
+    ) -> Result<HashMap<u64, Vec<PersistedPendingBotArchive>>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_id, client_nonce, bot_user_id, sender_name, text, anchor_remote_msg_id, created_at_ms
+                 FROM pending_local_bot_archives
+                 ORDER BY chat_id ASC, created_at_ms ASC, client_nonce ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out: HashMap<u64, Vec<PersistedPendingBotArchive>> = HashMap::new();
+        for row in rows {
+            let (cid, nonce, bot_uid, sender_name, text, anchor, created_at_ms) =
+                row.map_err(db_err)?;
+            if cid > 0 && nonce > 0 && !text.trim().is_empty() {
+                let chat_id = cid as u64;
+                out.entry(chat_id)
+                    .or_default()
+                    .push(PersistedPendingBotArchive {
+                        chat_id,
+                        client_nonce: nonce as u64,
+                        bot_user_id: bot_uid,
+                        sender_name,
+                        text,
+                        anchor_remote_msg_id: anchor.max(0) as u64,
+                        created_at_ms,
+                    });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn upsert_pending_local_bot_archive(&self, entry: &PersistedPendingBotArchive) {
+        if entry.chat_id == 0 || entry.client_nonce == 0 || entry.text.trim().is_empty() {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO pending_local_bot_archives
+                (chat_id, client_nonce, bot_user_id, sender_name, text, anchor_remote_msg_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                entry.chat_id as i64,
+                entry.client_nonce as i64,
+                entry.bot_user_id,
+                entry.sender_name,
+                entry.text,
+                entry.anchor_remote_msg_id as i64,
+                entry.created_at_ms,
+            ],
+        );
+    }
+
+    pub(crate) fn delete_pending_local_bot_archive(&self, chat_id: u64, client_nonce: u64) {
+        if chat_id == 0 || client_nonce == 0 {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM pending_local_bot_archives WHERE chat_id = ?1 AND client_nonce = ?2",
+            params![chat_id as i64, client_nonce as i64],
+        );
+    }
+
+    pub(crate) fn clear_pending_local_bot_archives(&self, chat_id: u64) {
+        if chat_id == 0 {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM pending_local_bot_archives WHERE chat_id = ?1",
+            params![chat_id as i64],
+        );
     }
 
     pub(crate) fn load_cached_contacts(&self) -> Result<Vec<ContactDto>> {

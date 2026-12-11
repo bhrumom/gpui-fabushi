@@ -1543,6 +1543,7 @@ impl AppShell {
                 snap.messages = visible;
             }
         }
+        let mut hydrated_side_chat_models: Vec<crate::views::MessageItemModel> = Vec::new();
         self.sidebar.update(cx, |sb, sb_cx| {
             let dlg_info = sb
                 .dialogs
@@ -1627,7 +1628,7 @@ impl AppShell {
                         st.chat_histories.insert(chat_id, reconciled);
                     }
                 }
-                self.hydrate_persisted_side_chats_for_chat(chat_id, st);
+                hydrated_side_chat_models = self.hydrate_persisted_side_chats_for_chat(chat_id, st);
                 self.inspector.update(st_cx, |insp, insp_cx| {
                     let had_insp_focus = insp.is_bot_input_active();
                     selected = select_authoritative_dialog(sb, st, insp, chat_id);
@@ -1695,6 +1696,10 @@ impl AppShell {
                 }
             });
         });
+        if !hydrated_side_chat_models.is_empty() {
+            self.bot_browser
+                .register_hydrated_local_messages(chat_id, &hydrated_side_chat_models);
+        }
         if let Some(patch_act) = flushed_bot_patch {
             self.handle_inspector_action(patch_act, cx);
         }

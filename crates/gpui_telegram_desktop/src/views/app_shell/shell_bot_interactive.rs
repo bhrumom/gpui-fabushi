@@ -306,9 +306,17 @@ impl AppShell {
                         };
                         self.show_chat_toast(cid, toast, 2200, cx);
                     }
+                    let target_thread_id = {
+                        let st = self.stage.read(cx);
+                        if st.active_chat_id == Some(cid) && !st.draft_side_chat {
+                            st.active_thread_id.clone()
+                        } else {
+                            None
+                        }
+                    };
                     self.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread(
                         cid,
-                        None,
+                        target_thread_id,
                         target,
                         None,
                         trimmed,

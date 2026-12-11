@@ -935,7 +935,11 @@ impl AppShell {
                 .update(cx, |m, _| m.dialog.sync_contacts(rows));
         }
 
-        if let Some(max_local_id) = self.client.local_store.max_local_chat_message_id() {
+        if let Some(max_local_id) = self
+            .client
+            .local_store
+            .max_any_local_message_id(crate::views::BOT_ASSIST_LOCAL_MSG_ID_BASE)
+        {
             self.bot_browser
                 .ensure_next_local_msg_id_above(max_local_id);
         }
@@ -988,6 +992,97 @@ impl AppShell {
                     .register_hydrated_local_messages(*cid, &models);
                 decoded_locals_by_chat.insert(*cid, (models, anchors));
             }
+        }
+        let all_side_chat_threads = self.client.local_store.list_all_side_chat_threads();
+        let raw_side_chat_messages = self.client.local_store.list_all_side_chat_messages();
+        let mut decoded_side_chat_messages: std::collections::HashMap<
+            (u64, String),
+            Vec<crate::views::MessageItemModel>,
+        > = std::collections::HashMap::with_capacity(raw_side_chat_messages.len());
+        for ((cid, tid), rows) in raw_side_chat_messages {
+            let mut decoded: Vec<crate::views::MessageItemModel> = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Ok(model) =
+                    serde_json::from_str::<crate::views::MessageItemModel>(&row.payload_json)
+                {
+                    decoded.push(model);
+                }
+            }
+            if !decoded.is_empty() {
+                self.bot_browser
+                    .register_hydrated_local_messages(cid, &decoded);
+            }
+            decoded_side_chat_messages.insert((cid, tid), decoded);
+        }
+        let all_pending_bot_archives = self.client.local_store.list_all_pending_local_bot_archives();
+        let pending_outbox_records = self
+            .client
+            .outbox_worker()
+            .store()
+            .list_pending_or_in_flight()
+            .unwrap_or_default();
+        let my_name_hydrate = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Me".to_string());
+        let my_initials_hydrate = derive_initials(&my_name_hydrate);
+        let my_color_hydrate =
+            crate::views::app_shell::shell_actions::peer_avatar_color(user_id);
+        let mut pending_outbox_by_chat: std::collections::HashMap<
+            u64,
+            Vec<crate::views::MessageItemModel>,
+        > = std::collections::HashMap::new();
+        for rec in pending_outbox_records {
+            let Ok(cid) = u64::try_from(rec.chat_id) else {
+                continue;
+            };
+            if cid == 0 || rec.client_nonce == 0 {
+                continue;
+            }
+            let text = rec
+                .decode_request()
+                .ok()
+                .and_then(|req| {
+                    req.text
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| match req.content {
+                            Some(gpui_telegram_proto::message::MessageContent::Text {
+                                text,
+                                ..
+                            }) if !text.trim().is_empty() => Some(text),
+                            _ => None,
+                        })
+                })
+                .unwrap_or_else(|| rec.text_preview.clone());
+            if text.trim().is_empty() {
+                continue;
+            }
+            self.session_sync
+                .pending_outgoing_nonces
+                .insert(rec.client_nonce, cid);
+            pending_outbox_by_chat.entry(cid).or_default().push(
+                crate::views::MessageItemModel {
+                    id: rec.client_nonce,
+                    sender_id: user_id,
+                    sender_name: my_name_hydrate.clone(),
+                    avatar_initials: my_initials_hydrate.clone(),
+                    avatar_color: my_color_hydrate,
+                    direction: crate::views::stage::cards::MessageDirection::Outgoing,
+                    timestamp: crate::views::app_shell::shell_truth::format_authoritative_timestamp(
+                        Some(rec.created_at_ms),
+                    ),
+                    delivery_status: crate::views::stage::cards::DeliveryStatus::Sending,
+                    reply_to: None,
+                    reactions: Vec::new(),
+                    content: crate::views::MessageContent::Text {
+                        text,
+                        is_edited: false,
+                    },
+                    bot_keyboard: None,
+                    is_pinned: false,
+                },
+            );
         }
         let last_active_chat_id = if restore_last_chat {
             self.client.local_store.get_last_active_chat_id()
@@ -1077,6 +1172,37 @@ impl AppShell {
                             sb.archived_ids.retain(|&x| x != cid);
                         }
                     }
+                    // Hydrate persisted Side Chat tabs, active thread selections, and message
+                    // timelines BEFORE `select_authoritative_dialog` so restoring `last_active_chat_id`
+                    // paints the exact active Side Chat on Frame 0 without Main Chat ever clobbering it.
+                    for (cid, threads) in &all_side_chat_threads {
+                        if threads.is_empty() {
+                            continue;
+                        }
+                        let tabs: Vec<(String, String)> = threads
+                            .iter()
+                            .map(|t| (t.thread_id.clone(), t.title.clone()))
+                            .collect();
+                        let active_tid = threads
+                            .iter()
+                            .find(|t| t.is_active)
+                            .map(|t| t.thread_id.clone());
+                        st.chat_thread_tabs.insert(*cid, tabs);
+                        if let Some(tid) = active_tid {
+                            st.chat_active_thread_ids.insert(*cid, tid);
+                        } else {
+                            st.chat_active_thread_ids.remove(cid);
+                        }
+                    }
+                    for ((cid, tid), decoded) in decoded_side_chat_messages {
+                        for model in &decoded {
+                            if model.id > 0 && !model.is_local_only() {
+                                st.side_chat_server_msg_owners
+                                    .insert((cid, model.id), tid.clone());
+                            }
+                        }
+                        st.thread_messages.insert((cid, tid), decoded);
+                    }
                     for (locals, _) in decoded_locals_by_chat.values() {
                         st.mark_hydrated_browser_cards(locals);
                     }
@@ -1101,6 +1227,19 @@ impl AppShell {
                                 )
                             })
                             .unwrap_or_default();
+                        let mut provisional_tail: Vec<crate::views::MessageItemModel> =
+                            pending_outbox_by_chat.remove(&d.id).unwrap_or_default();
+                        if let Some(pending_bots) = all_pending_bot_archives.get(&d.id) {
+                            for entry in pending_bots {
+                                st.pending_local_bot_nonces.insert(entry.client_nonce);
+                                provisional_tail.push(Self::build_pending_bot_archive_model(
+                                    entry,
+                                    &d.peer_name,
+                                    &d.avatar_initials,
+                                    d.avatar_color,
+                                ));
+                            }
+                        }
                         let persisted_locals = if let Some((locals, anchors)) =
                             decoded_locals_by_chat.get(&d.id)
                         {
@@ -1113,7 +1252,10 @@ impl AppShell {
                         } else {
                             &[]
                         };
-                        if !remote_models.is_empty() || !persisted_locals.is_empty() {
+                        if !remote_models.is_empty()
+                            || !provisional_tail.is_empty()
+                            || !persisted_locals.is_empty()
+                        {
                             let existing_in_mem =
                                 st.chat_histories.get(&d.id).cloned().unwrap_or_default();
                             let merged_locals =
@@ -1124,7 +1266,7 @@ impl AppShell {
                             let reconciled =
                                 crate::views::app_shell::shell_truth::reconcile_remote_and_local_messages(
                                     remote_models,
-                                    Vec::new(),
+                                    provisional_tail,
                                     merged_locals,
                                     &st.local_message_anchors,
                                 );
@@ -1165,7 +1307,10 @@ impl AppShell {
                                     };
                                 }
                             }
-                            if st.messages.is_empty() && !st.show_bot_start_bar {
+                            if st.is_viewing_main_chat(cid)
+                                && st.messages.is_empty()
+                                && !st.show_bot_start_bar
+                            {
                                 st.is_loading_history = true;
                             } else {
                                 st.is_loading_history = false;
@@ -1186,30 +1331,43 @@ impl AppShell {
         self.overlays.last_sidebar_selection_revision = self.sidebar.read(cx).selection_revision;
 
         if let Some(cid) = restored_chat_id {
-            let cached_draft = if self.is_e2ee_chat(cid)
-                || crate::views::app_shell::ShellE2eeState::is_e2ee_chat_in_local_store(
-                    &self.client.local_store,
-                    cid,
-                ) {
-                String::new()
-            } else {
-                self.client
-                    .local_store
-                    .get_draft(ChatId(cid as i64))
-                    .map(|d| d.text)
-                    .unwrap_or_default()
+            let (viewing_main, restored_side_label) = {
+                let st = self.stage.read(cx);
+                (
+                    st.is_viewing_main_chat(cid),
+                    st.active_thread_label().map(str::to_string),
+                )
             };
-            if !cached_draft.is_empty() {
-                self.session_sync
-                    .last_draft_text_by_chat
-                    .insert(cid, cached_draft.clone());
-                self.sidebar
-                    .update(cx, |sb, _| sb.set_draft(cid, cached_draft.clone()));
-                self.composer.update(cx, |c, _| {
-                    if !c.is_compose_isolated {
-                        c.set_text(cached_draft);
-                    }
-                });
+            self.composer.update(cx, |c, ccx| {
+                c.set_side_chat_placeholder(restored_side_label);
+                ccx.notify();
+            });
+            if viewing_main {
+                let cached_draft = if self.is_e2ee_chat(cid)
+                    || crate::views::app_shell::ShellE2eeState::is_e2ee_chat_in_local_store(
+                        &self.client.local_store,
+                        cid,
+                    ) {
+                    String::new()
+                } else {
+                    self.client
+                        .local_store
+                        .get_draft(ChatId(cid as i64))
+                        .map(|d| d.text)
+                        .unwrap_or_default()
+                };
+                if !cached_draft.is_empty() {
+                    self.session_sync
+                        .last_draft_text_by_chat
+                        .insert(cid, cached_draft.clone());
+                    self.sidebar
+                        .update(cx, |sb, _| sb.set_draft(cid, cached_draft.clone()));
+                    self.composer.update(cx, |c, _| {
+                        if !c.is_compose_isolated {
+                            c.set_text(cached_draft);
+                        }
+                    });
+                }
             }
         }
 
@@ -1932,6 +2090,7 @@ impl AppShell {
         if let Some(cid) = restored_chat_id {
             self.load_historical_messages(cid, cx);
         }
+        self.flush_pending_local_bot_archives(cx);
         self.refresh_folders(cx);
         self.refresh_contacts(cx);
         self.refresh_stories(cx);

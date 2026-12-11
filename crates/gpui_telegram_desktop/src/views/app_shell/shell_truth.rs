@@ -2940,4 +2940,64 @@ mod reconcile_perf_tests {
             "history reload must keep [sending user, pending bot commentary, pending bot final] in exact order"
         );
     }
+
+    #[test]
+    fn pending_local_bot_archive_and_hist_fallback_survive_history_merge_and_reconcile() {
+        let mut stage = ConversationStage::new();
+        stage.active_chat_id = Some(42);
+        let nonce_user = 1_733_555_000_701u64;
+        let nonce_bot = 1_733_555_000_702u64;
+
+        // Simulate Frame-0 startup hydration where Main Chat had an unacked user send + pending
+        // local bot reply in `chat_histories` before `stage.messages` is populated.
+        let pending_user = make_sending_msg(nonce_user);
+        let pending_bot = MessageItemModel {
+            id: nonce_bot,
+            sender_id: 9001,
+            sender_name: "全球法布施".to_string(),
+            avatar_initials: "全".to_string(),
+            avatar_color: 0x10B981,
+            direction: MessageDirection::Incoming,
+            timestamp: "12:01".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: "已定位小程序崩溃原因".to_string(),
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        };
+        stage.pending_local_bot_nonces.insert(nonce_bot);
+        stage
+            .chat_histories
+            .insert(42, vec![make_server_msg(1), pending_user, pending_bot]);
+
+        // Even if `stage.messages` is empty when `merge_historical_messages_preserving` runs,
+        // provisional messages from `chat_histories` must NOT be dropped.
+        stage.merge_historical_messages_preserving(
+            vec![make_server_msg(1), make_server_msg(2)],
+            &HashSet::new(),
+        );
+        let merged_ids: Vec<u64> = stage.messages.iter().map(|m| m.id).collect();
+        assert_eq!(
+            merged_ids,
+            vec![1, 2, nonce_user, nonce_bot],
+            "merge_historical_messages_preserving must preserve hist_fallback Sending & pending bot messages"
+        );
+
+        // Once idempotent archive succeeds and returns server_id = 3, reconciliation promotes
+        // `nonce_bot` -> 3 without duplication.
+        assert!(super::super::shell_state::reconcile_stage_message_list(
+            &mut stage.messages,
+            nonce_bot,
+            3,
+            DeliveryStatus::Read,
+        ));
+        stage.remap_message_id(nonce_bot, 3);
+        assert!(!stage.pending_local_bot_nonces.contains(&nonce_bot));
+        let final_ids: Vec<u64> = stage.messages.iter().map(|m| m.id).collect();
+        assert_eq!(final_ids, vec![1, 2, nonce_user, 3]);
+    }
 }

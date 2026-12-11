@@ -685,6 +685,116 @@ pub fn extract_thread_id_from_local_session_id(session_id: &str) -> Option<Strin
     (!tid.is_empty()).then(|| tid.to_string())
 }
 
+/// Hydrates persisted Side Chat (`旁聊`) tabs, active selection, and per-thread messages from
+/// SQLite `LocalStore` into `ConversationStage` when `chat_id` does not yet have in-memory
+/// side-chat state.
+///
+/// Returns all hydrated `MessageItemModel`s so callers can advance `bot_browser.next_local_msg_id`
+/// above every persisted side-chat local ID across restarts.
+///
+/// CRITICAL INVARIANT: When `st.active_chat_id == Some(chat_id)` and `active_thread_id`
+/// transitions from `None` (Main Chat) to `Some(active_tid)`, we MUST preserve `st.messages`
+/// into `st.chat_histories[chat_id]` and immediately swap `st.messages` to the hydrated side
+/// chat's messages BEFORE any subsequent `st.set_chat(chat_id, ...)` call — otherwise
+/// `set_chat` would save Main Chat's `st.messages` back into `st.thread_messages[(chat_id, active_tid)]`,
+/// overwriting and losing the Side Chat's messages after restart!
+pub fn hydrate_persisted_side_chats_from_store(
+    local_store: &gpui_telegram_client::cache::LocalStore,
+    chat_id: u64,
+    st: &mut crate::views::conversation_stage::ConversationStage,
+) -> Vec<MessageItemModel> {
+    if chat_id == 0 {
+        return Vec::new();
+    }
+    let persisted_threads = local_store.get_side_chat_threads(chat_id);
+    let persisted_msgs_by_thread = local_store.get_all_side_chat_messages_for_chat(chat_id);
+    if persisted_threads.is_empty() && persisted_msgs_by_thread.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_hydrated_models: Vec<MessageItemModel> = Vec::new();
+    for (tid, rows) in persisted_msgs_by_thread {
+        let mut decoded: Vec<MessageItemModel> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(model) = serde_json::from_str::<MessageItemModel>(&row.payload_json) {
+                if model.id > 0 && !model.is_local_only() {
+                    st.side_chat_server_msg_owners
+                        .insert((chat_id, model.id), tid.clone());
+                }
+                decoded.push(model);
+            }
+        }
+        all_hydrated_models.extend(decoded.iter().cloned());
+        match st.thread_messages.entry((chat_id, tid)) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(decoded);
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if o.get().is_empty() && !decoded.is_empty() {
+                    o.insert(decoded);
+                }
+            }
+        }
+    }
+
+    let has_in_memory_tabs = if st.active_chat_id == Some(chat_id) {
+        !st.thread_tabs.is_empty()
+    } else {
+        st.chat_thread_tabs
+            .get(&chat_id)
+            .is_some_and(|tabs| !tabs.is_empty())
+    };
+    if !has_in_memory_tabs && !persisted_threads.is_empty() {
+        let tabs: Vec<(String, String)> = persisted_threads
+            .iter()
+            .map(|t| (t.thread_id.clone(), t.title.clone()))
+            .collect();
+        let active_tid = persisted_threads
+            .iter()
+            .find(|t| t.is_active)
+            .map(|t| t.thread_id.clone());
+        st.chat_thread_tabs.insert(chat_id, tabs.clone());
+        if let Some(ref tid) = active_tid {
+            st.chat_active_thread_ids.insert(chat_id, tid.clone());
+        } else {
+            st.chat_active_thread_ids.remove(&chat_id);
+        }
+        if st.active_chat_id == Some(chat_id) {
+            st.thread_tabs = tabs;
+            st.thread_tab_seq = st
+                .thread_tabs
+                .iter()
+                .filter_map(|(tid, _)| tid.strip_prefix("thread-")?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(st.thread_tab_seq);
+            if st.active_thread_id.is_none() && !st.draft_side_chat {
+                if let Some(tid) = active_tid {
+                    if !st.messages.is_empty() {
+                        let existing_main_empty = st
+                            .chat_histories
+                            .get(&chat_id)
+                            .is_none_or(|h| h.is_empty());
+                        if existing_main_empty {
+                            st.chat_histories.insert(chat_id, st.messages.clone());
+                        }
+                    }
+                    st.active_thread_id = Some(tid.clone());
+                    st.messages = st
+                        .thread_messages
+                        .get(&(chat_id, tid))
+                        .cloned()
+                        .unwrap_or_default();
+                    st.is_loading_history = false;
+                    st.row_height_cache.mark_dirty();
+                    st.scroll_to_bottom();
+                }
+            }
+        }
+    }
+
+    all_hydrated_models
+}
+
 /// AppShell-owned state tracking the local `BotBrowserOrchestrator`, in-process `FabushiBotHost`,
 /// client-side E2EE `UnlockedUserVaultKey`, Device Trust Ring state, and `card_id -> (chat_id, local_msg_id)`.
 pub struct ShellBotBrowserState {
@@ -8894,6 +9004,25 @@ impl AppShell {
                                         fence_arc: ClientCallFence,
                                         rt: Arc<tokio::runtime::Runtime>,
                                         remapped_map: Arc<parking_lot::Mutex<HashMap<u64, u64>>>| {
+                let created_at_ms = chrono::Utc::now().timestamp_millis();
+                // Persist durably in SQLite BEFORE firing the HTTP POST so an immediate update
+                // relaunch, quit, or offline blip never drops this local bot reply from the UI.
+                if chat_id > 0 && nonce > 0 && bot_user_id > 0 && !text.trim().is_empty() {
+                    fence_arc
+                        .client
+                        .local_store
+                        .upsert_pending_local_bot_archive(
+                            gpui_telegram_client::cache::PersistedPendingBotArchive {
+                                chat_id,
+                                client_nonce: nonce,
+                                bot_user_id,
+                                sender_name: bot_name_ui.clone(),
+                                text: text.clone(),
+                                anchor_remote_msg_id: 0,
+                                created_at_ms,
+                            },
+                        );
+                }
                 app_cx
                     .spawn(async move |app_bg| {
                         if !fence_arc.preflight_ui(&weak_arc, app_bg).await {
@@ -8908,12 +9037,12 @@ impl AppShell {
                             client_nonce: Some(nonce),
                             ..Default::default()
                         };
-                        if let Ok(Ok(archived)) = rt
+                        let archive_join = rt
                             .spawn({
                                 let fence_net = fence_arc.clone();
                                 async move {
                                     commit_ticket.wait_turn().await;
-                                    let res = fence_net
+                                    let mut last_res = fence_net
                                         .client
                                         .archive_local_bot_reply_with_token(
                                             &fence_net.token,
@@ -8922,98 +9051,162 @@ impl AppShell {
                                             &req,
                                         )
                                         .await;
+                                    for delay_ms in [500u64, 1500u64] {
+                                        let retryable = matches!(
+                                            &last_res,
+                                            Err(gpui_telegram_client::HttpClientError::Network(_))
+                                                | Err(gpui_telegram_client::HttpClientError::Proxy(_))
+                                                | Err(gpui_telegram_client::HttpClientError::Api {
+                                                    status: 429 | 500..=599,
+                                                    ..
+                                                })
+                                        );
+                                        if !retryable {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                        last_res = fence_net
+                                            .client
+                                            .archive_local_bot_reply_with_token(
+                                                &fence_net.token,
+                                                fence_net.client_epoch,
+                                                chat_id as i64,
+                                                &req,
+                                            )
+                                            .await;
+                                    }
                                     drop(commit_ticket);
-                                    res
+                                    last_res
                                 }
                             })
-                            .await
-                        {
-                            let server_id = u64::try_from(archived.message_id).unwrap_or(0);
-                            let pts = archived.pts;
-                            if server_id > 0 {
-                                remapped_map.lock().insert(nonce, server_id);
-                            }
-                            let _ = weak_arc.update(app_bg, |shell, cx| {
-                                if !fence_arc.is_valid(shell) {
-                                    return;
-                                }
-                                if pts > 0 {
-                                    shell
-                                        .client
-                                        .sync_coordinator
-                                        .set_pts(ChatId(chat_id as i64), pts);
-                                }
+                            .await;
+                        let Ok(archive_res) = archive_join else {
+                            return;
+                        };
+                        match archive_res {
+                            Ok(archived) => {
+                                let server_id = u64::try_from(archived.message_id).unwrap_or(0);
+                                let pts = archived.pts;
                                 if server_id > 0 {
-                                    let is_latest = shell.stage.update(cx, |st, st_cx| {
-                                        let mut changed = false;
-                                        let mut remapped = false;
-                                        if st.is_viewing_main_chat(chat_id)
-                                            && reconcile_stage_message_list(
-                                                &mut st.messages,
-                                                nonce,
-                                                server_id,
-                                                DeliveryStatus::Read,
-                                            )
-                                        {
-                                            st.remap_message_id(nonce, server_id);
-                                            st.row_height_cache.rebuild_prefix_sums(&st.messages);
-                                            changed = true;
-                                            remapped = true;
-                                        }
-                                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
-                                            if reconcile_stage_message_list(
-                                                hist,
-                                                nonce,
-                                                server_id,
-                                                DeliveryStatus::Read,
-                                            ) && !remapped
+                                    remapped_map.lock().insert(nonce, server_id);
+                                }
+                                let _ = weak_arc.update(app_bg, |shell, cx| {
+                                    if !fence_arc.is_valid(shell) {
+                                        return;
+                                    }
+                                    if pts > 0 {
+                                        shell
+                                            .client
+                                            .sync_coordinator
+                                            .set_pts(ChatId(chat_id as i64), pts);
+                                    }
+                                    if server_id > 0 {
+                                        let is_latest = shell.stage.update(cx, |st, st_cx| {
+                                            let mut changed = false;
+                                            let mut remapped = false;
+                                            if st.is_viewing_main_chat(chat_id)
+                                                && reconcile_stage_message_list(
+                                                    &mut st.messages,
+                                                    nonce,
+                                                    server_id,
+                                                    DeliveryStatus::Read,
+                                                )
                                             {
                                                 st.remap_message_id(nonce, server_id);
+                                                st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                                                changed = true;
+                                                remapped = true;
                                             }
+                                            if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                                                if reconcile_stage_message_list(
+                                                    hist,
+                                                    nonce,
+                                                    server_id,
+                                                    DeliveryStatus::Read,
+                                                ) && !remapped
+                                                {
+                                                    st.remap_message_id(nonce, server_id);
+                                                }
+                                            }
+                                            st.pending_local_bot_nonces.remove(&nonce);
+                                            let latest =
+                                                st.is_latest_message_in_chat(chat_id, server_id);
+                                            if changed {
+                                                st_cx.notify();
+                                            }
+                                            latest
+                                        });
+                                        let now_ms = if archived.date_ms > 0 {
+                                            archived.date_ms
+                                        } else {
+                                            created_at_ms
+                                        };
+                                        shell
+                                            .client
+                                            .local_store
+                                            .remap_local_message_anchor(chat_id, nonce, server_id);
+                                        shell.client.local_store.upsert_cached_historical_message(
+                                            chat_id,
+                                            gpui_telegram_client::HistoricalMessage {
+                                                message_id: server_id,
+                                                sender_id: sender_uid,
+                                                text: text_for_cache.clone(),
+                                                content: None,
+                                                date: Some(now_ms),
+                                                reply_to: None,
+                                                is_outgoing: Some(false),
+                                                reply_to_info: None,
+                                                reactions: Vec::new(),
+                                                ttl_seconds: None,
+                                                expires_at_ms: None,
+                                                send_as_peer_id: None,
+                                                reactions_authoritative: false,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        if is_latest {
+                                            shell.client.local_store.update_cached_dialog_preview(
+                                                chat_id,
+                                                super::shell_pts_updates::format_sidebar_preview(
+                                                    &text_for_cache,
+                                                ),
+                                                now_ms,
+                                                None,
+                                            );
                                         }
-                                        let latest = st.is_latest_message_in_chat(chat_id, server_id);
-                                        if changed {
-                                            st_cx.notify();
-                                        }
-                                        latest
-                                    });
-                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    } else {
+                                        shell.stage.update(cx, |st, _| {
+                                            st.pending_local_bot_nonces.remove(&nonce);
+                                        });
+                                    }
                                     shell
                                         .client
                                         .local_store
-                                        .remap_local_message_anchor(chat_id, nonce, server_id);
-                                    shell.client.local_store.upsert_cached_historical_message(
-                                        chat_id,
-                                        gpui_telegram_client::HistoricalMessage {
-                                            message_id: server_id,
-                                            sender_id: sender_uid,
-                                            text: text_for_cache.clone(),
-                                            content: None,
-                                            date: Some(now_ms),
-                                            reply_to: None,
-                                            is_outgoing: Some(false),
-                                            reply_to_info: None,
-                                            reactions: Vec::new(),
-                                            ttl_seconds: None,
-                                            expires_at_ms: None,
-                                            send_as_peer_id: None,
-                                            reactions_authoritative: false,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    if is_latest {
-                                        shell.client.local_store.update_cached_dialog_preview(
-                                            chat_id,
-                                            super::shell_pts_updates::format_sidebar_preview(
-                                                &text_for_cache,
-                                            ),
-                                            now_ms,
-                                            None,
-                                        );
+                                        .delete_pending_local_bot_archive(chat_id, nonce);
+                                    cx.notify();
+                                });
+                            }
+                            Err(gpui_telegram_client::HttpClientError::Api {
+                                status: 400 | 403 | 404 | 422,
+                                ..
+                            }) => {
+                                let _ = weak_arc.update(app_bg, |shell, cx| {
+                                    if !fence_arc.is_valid(shell) {
+                                        return;
                                     }
-                                }
-                                cx.notify();
-                            });
+                                    shell.stage.update(cx, |st, _| {
+                                        st.pending_local_bot_nonces.remove(&nonce);
+                                    });
+                                    shell
+                                        .client
+                                        .local_store
+                                        .delete_pending_local_bot_archive(chat_id, nonce);
+                                });
+                            }
+                            Err(_) => {
+                                // Retain in `pending_local_bot_archives` so reconnect or next
+                                // startup replays this archive idempotently by `client_nonce`.
+                            }
                         }
                     })
                     .detach();
@@ -10493,19 +10686,26 @@ impl AppShell {
                             let trimmed = active_text_accumulated.trim().to_string();
                             (!trimmed.is_empty()).then_some((prev_nonce, trimmed))
                         });
+                        let partial_for_archive = if !is_side_chat_turn {
+                            partial_stream_bubble.clone()
+                        } else {
+                            None
+                        };
                         let name = bot_name_ui.clone();
                         let init = bot_initials.clone();
                         let ts = format_authoritative_timestamp(Some(
                             chrono::Utc::now().timestamp_millis(),
                         ));
+                        let mut finalized_partial_for_archive = false;
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             shell.prune_resolved_local_tool_approvals_for_chat(chat_id, cx);
-                            let (collapsed_plan_ids, viewing_target) =
+                            let (collapsed_plan_ids, viewing_target, finalized_partial) =
                                 shell.stage.update(cx, |st, st_cx| {
                                     let mut changed = false;
+                                    let mut finalized_partial = false;
                                     if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
                                         if st.has_message_in_thread(
                                             chat_id,
@@ -10524,6 +10724,7 @@ impl AppShell {
                                                 prev_txt,
                                             );
                                             changed = true;
+                                            finalized_partial = true;
                                         }
                                     }
                                     let collapsed = st
@@ -10544,9 +10745,12 @@ impl AppShell {
                                     if changed {
                                         st_cx.notify();
                                     }
-                                    (collapsed, viewing)
+                                    (collapsed, viewing, finalized_partial)
                                 });
-                            if target_thread_id.is_none() {
+                            finalized_partial_for_archive = finalized_partial;
+                            if let Some(ref tid) = target_thread_id {
+                                shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                            } else {
                                 for plan_id in collapsed_plan_ids {
                                     shell.persist_local_chat_message_from_stage(
                                         chat_id, plan_id, cx,
@@ -10570,6 +10774,21 @@ impl AppShell {
                             );
                             cx.notify();
                         });
+                        if finalized_partial_for_archive && !is_side_chat_turn && is_current_turn() {
+                            if let Some((prev_nonce, prev_txt)) = partial_for_archive {
+                                let commit_ticket = chat_commit_chain.enqueue(chat_id);
+                                spawn_archive_bubble(
+                                    prev_nonce,
+                                    prev_txt,
+                                    commit_ticket,
+                                    weak.clone(),
+                                    app,
+                                    fence.clone(),
+                                    runtime.clone(),
+                                    remapped_nonces.clone(),
+                                );
+                            }
+                        }
                         break;
                     }
                     Ok(_) => {}
@@ -10595,11 +10814,17 @@ impl AppShell {
                     let trimmed = active_text_accumulated.trim().to_string();
                     (!trimmed.is_empty()).then_some((prev_nonce, trimmed))
                 });
+                let partial_for_archive = if !is_side_chat_turn {
+                    partial_stream_bubble.clone()
+                } else {
+                    None
+                };
                 let name = bot_name_ui.clone();
                 let init = bot_initials.clone();
                 let ts = format_authoritative_timestamp(Some(
                     chrono::Utc::now().timestamp_millis(),
                 ));
+                let mut finalized_partial_for_archive = false;
                 let _ = weak.update(app, |shell, cx| {
                     if !fence.is_valid(shell) || !is_current_turn() {
                         return;
@@ -10611,9 +10836,10 @@ impl AppShell {
                             sb_cx.notify();
                         });
                     }
-                    let (collapsed_plan_ids, viewing_target) =
+                    let (collapsed_plan_ids, viewing_target, finalized_partial) =
                         shell.stage.update(cx, |st, st_cx| {
                             let mut changed = false;
+                            let mut finalized_partial = false;
                             if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
                                 if st.has_message_in_thread(
                                     chat_id,
@@ -10632,6 +10858,7 @@ impl AppShell {
                                         prev_txt,
                                     );
                                     changed = true;
+                                    finalized_partial = true;
                                 }
                             }
                             let collapsed = st.collapse_agent_plan_cards_in_thread_returning_ids(
@@ -10652,8 +10879,9 @@ impl AppShell {
                             if changed {
                                 st_cx.notify();
                             }
-                            (collapsed, viewing)
+                            (collapsed, viewing, finalized_partial)
                         });
+                    finalized_partial_for_archive = finalized_partial;
                     if let Some(ref tid) = target_thread_id {
                         shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
                     } else {
@@ -10684,6 +10912,21 @@ impl AppShell {
                         }
                     }
                 });
+                if finalized_partial_for_archive && !is_side_chat_turn && is_current_turn() {
+                    if let Some((prev_nonce, prev_txt)) = partial_for_archive {
+                        let commit_ticket = chat_commit_chain.enqueue(chat_id);
+                        spawn_archive_bubble(
+                            prev_nonce,
+                            prev_txt,
+                            commit_ticket,
+                            weak.clone(),
+                            app,
+                            fence.clone(),
+                            runtime.clone(),
+                            remapped_nonces.clone(),
+                        );
+                    }
+                }
             }
         })
         .detach();
@@ -11706,74 +11949,22 @@ impl AppShell {
     /// Hydrates persisted Side Chat (`旁聊`) tabs, active selection, and per-thread messages from
     /// SQLite `LocalStore` into `ConversationStage` when `chat_id` does not yet have in-memory
     /// side-chat state.
+    ///
+    /// Returns all hydrated `MessageItemModel`s so callers can advance `bot_browser.next_local_msg_id`
+    /// above every persisted side-chat local ID across restarts.
+    ///
+    /// CRITICAL INVARIANT: When `st.active_chat_id == Some(chat_id)` and `active_thread_id`
+    /// transitions from `None` (Main Chat) to `Some(active_tid)`, we MUST preserve `st.messages`
+    /// into `st.chat_histories[chat_id]` and immediately swap `st.messages` to the hydrated side
+    /// chat's messages BEFORE any subsequent `st.set_chat(chat_id, ...)` call — otherwise
+    /// `set_chat` would save Main Chat's `st.messages` back into `st.thread_messages[(chat_id, active_tid)]`,
+    /// overwriting and losing the Side Chat's messages after restart!
     pub(crate) fn hydrate_persisted_side_chats_for_chat(
         &self,
         chat_id: u64,
         st: &mut crate::views::conversation_stage::ConversationStage,
-    ) {
-        if chat_id == 0 {
-            return;
-        }
-        let persisted_threads = self.client.local_store.get_side_chat_threads(chat_id);
-        let persisted_msgs_by_thread = self
-            .client
-            .local_store
-            .get_all_side_chat_messages_for_chat(chat_id);
-        if persisted_threads.is_empty() && persisted_msgs_by_thread.is_empty() {
-            return;
-        }
-
-        let has_in_memory_tabs = if st.active_chat_id == Some(chat_id) {
-            !st.thread_tabs.is_empty()
-        } else {
-            st.chat_thread_tabs
-                .get(&chat_id)
-                .is_some_and(|tabs| !tabs.is_empty())
-        };
-        if !has_in_memory_tabs && !persisted_threads.is_empty() {
-            let tabs: Vec<(String, String)> = persisted_threads
-                .iter()
-                .map(|t| (t.thread_id.clone(), t.title.clone()))
-                .collect();
-            let active_tid = persisted_threads
-                .iter()
-                .find(|t| t.is_active)
-                .map(|t| t.thread_id.clone());
-            st.chat_thread_tabs.insert(chat_id, tabs.clone());
-            if let Some(ref tid) = active_tid {
-                st.chat_active_thread_ids.insert(chat_id, tid.clone());
-            } else {
-                st.chat_active_thread_ids.remove(&chat_id);
-            }
-            if st.active_chat_id == Some(chat_id) {
-                st.thread_tabs = tabs;
-                st.thread_tab_seq = st
-                    .thread_tabs
-                    .iter()
-                    .filter_map(|(tid, _)| tid.strip_prefix("thread-")?.parse::<u64>().ok())
-                    .max()
-                    .unwrap_or(st.thread_tab_seq);
-                if st.active_thread_id.is_none() && !st.draft_side_chat {
-                    st.active_thread_id = active_tid;
-                }
-            }
-        }
-
-        for (tid, rows) in persisted_msgs_by_thread {
-            let mut decoded: Vec<MessageItemModel> = Vec::with_capacity(rows.len());
-            for row in rows {
-                if let Ok(model) = serde_json::from_str::<MessageItemModel>(&row.payload_json) {
-                    if model.id > 0 && !model.is_local_only() {
-                        st.side_chat_server_msg_owners
-                            .insert((chat_id, model.id), tid.clone());
-                    }
-                    decoded.push(model);
-                }
-            }
-            st.thread_messages
-                .entry((chat_id, tid))
-                .or_insert(decoded);
-        }
+    ) -> Vec<MessageItemModel> {
+        hydrate_persisted_side_chats_from_store(&self.client.local_store, chat_id, st)
     }
 
     /// Persists the ordered Side Chat (`旁聊`) tab list and active thread selection for `chat_id`
@@ -11919,12 +12110,374 @@ impl AppShell {
         self.refresh_chat_context_usage(chat_id, cx);
     }
 
+    /// Synchronously flushes any in-progress streaming reveal, persists all hydrated in-memory
+    /// Side Chat threads and message timelines to SQLite, flushes the workspace tab session,
+    /// and executes `PRAGMA wal_checkpoint(TRUNCATE)` on `LocalStore` so self-update relaunch or
+    /// app exit never loses recently sent or received messages.
+    pub(crate) fn flush_persisted_chat_state_before_exit(&mut self, cx: &mut Context<Self>) {
+        let (chat_ids_with_threads, thread_keys_to_persist): (
+            std::collections::BTreeSet<u64>,
+            Vec<(u64, String)>,
+        ) = self.stage.update(cx, |st, _| {
+            st.flush_streaming_reveal();
+            let mut cids = std::collections::BTreeSet::new();
+            let mut keys: Vec<(u64, String)> = Vec::new();
+            let mut seen_keys: std::collections::HashSet<(u64, String)> =
+                std::collections::HashSet::new();
+
+            if let Some(active_cid) = st.active_chat_id {
+                if !st.thread_tabs.is_empty() {
+                    cids.insert(active_cid);
+                }
+                if !st.draft_side_chat {
+                    if let Some(ref active_tid) = st.active_thread_id {
+                        st.thread_messages
+                            .insert((active_cid, active_tid.clone()), st.messages.clone());
+                        cids.insert(active_cid);
+                        if seen_keys.insert((active_cid, active_tid.clone())) {
+                            keys.push((active_cid, active_tid.clone()));
+                        }
+                    }
+                }
+            }
+            for (&cid, tabs) in &st.chat_thread_tabs {
+                if !tabs.is_empty() {
+                    cids.insert(cid);
+                }
+            }
+            for ((cid, tid), msgs) in &st.thread_messages {
+                if *cid > 0 && !tid.trim().is_empty() && !msgs.is_empty() {
+                    cids.insert(*cid);
+                    if seen_keys.insert((*cid, tid.clone())) {
+                        keys.push((*cid, tid.clone()));
+                    }
+                }
+            }
+            (cids, keys)
+        });
+
+        for cid in chat_ids_with_threads {
+            self.persist_side_chat_threads_for_chat(cid, cx);
+        }
+        for (cid, tid) in thread_keys_to_persist {
+            self.persist_side_chat_messages_for_thread(cid, &tid, cx);
+        }
+        self.flush_workspace_tab_session_now(cx);
+        self.client.local_store.flush_and_checkpoint();
+    }
+
+    /// Converts a persisted unarchived Main Chat local bot reply into a `MessageItemModel` so
+    /// startup hydration displays it immediately on Frame 0 before server archiving finishes.
+    pub(crate) fn build_pending_bot_archive_model(
+        entry: &gpui_telegram_client::cache::PersistedPendingBotArchive,
+        fallback_peer_name: &str,
+        fallback_initials: &str,
+        fallback_color: u32,
+    ) -> MessageItemModel {
+        let sender_name = if !entry.sender_name.trim().is_empty() {
+            entry.sender_name.trim().to_string()
+        } else if !fallback_peer_name.trim().is_empty() {
+            fallback_peer_name.trim().to_string()
+        } else {
+            "Fabushi AI".to_string()
+        };
+        let avatar_initials = {
+            let i = derive_initials(&sender_name);
+            if !i.is_empty() {
+                i
+            } else if !fallback_initials.trim().is_empty() {
+                fallback_initials.to_string()
+            } else {
+                "FA".to_string()
+            }
+        };
+        let avatar_color = if entry.bot_user_id > 0 {
+            peer_avatar_color(entry.bot_user_id as u64)
+        } else {
+            fallback_color
+        };
+        MessageItemModel {
+            id: entry.client_nonce,
+            sender_id: entry.bot_user_id.max(0) as u64,
+            sender_name,
+            avatar_initials,
+            avatar_color,
+            direction: MessageDirection::Incoming,
+            timestamp: format_authoritative_timestamp(Some(entry.created_at_ms)),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: entry.text.clone(),
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        }
+    }
+
+    /// Replays any Main Chat local Fabushi Bot replies persisted in `pending_local_bot_archives`
+    /// (e.g. interrupted by update/restart or transient offline errors) idempotently by
+    /// `client_nonce` and reconciles their local nonce to the authoritative `server_id`.
+    pub(crate) fn flush_pending_local_bot_archives(&mut self, cx: &mut Context<Self>) {
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let all_pending = self.client.local_store.list_all_pending_local_bot_archives();
+        if all_pending.is_empty() {
+            return;
+        }
+        let runtime = self.client.runtime().clone();
+        let chat_commit_chain = Arc::clone(&self.session_sync.chat_commit_chain);
+        for (chat_id, entries) in all_pending {
+            for entry in entries {
+                if entry.chat_id == 0
+                    || entry.client_nonce == 0
+                    || entry.bot_user_id <= 0
+                    || entry.text.trim().is_empty()
+                {
+                    self.client
+                        .local_store
+                        .delete_pending_local_bot_archive(entry.chat_id, entry.client_nonce);
+                    continue;
+                }
+                let fence_arc = fence.clone();
+                let rt = runtime.clone();
+                let mut commit_ticket = chat_commit_chain.enqueue(chat_id);
+                cx.spawn(async move |weak_arc: WeakEntity<Self>, app_bg: &mut AsyncApp| {
+                    if !fence_arc.preflight_ui(&weak_arc, app_bg).await {
+                        drop(commit_ticket);
+                        return;
+                    }
+                    let req = ArchiveLocalBotReplyRequest {
+                        bot_user_id: entry.bot_user_id,
+                        text: entry.text.clone(),
+                        reply_to_msg_id: None,
+                        client_nonce: Some(entry.client_nonce),
+                        ..Default::default()
+                    };
+                    let res = rt
+                        .spawn({
+                            let fence_net = fence_arc.clone();
+                            async move {
+                                commit_ticket.wait_turn().await;
+                                let out = fence_net
+                                    .client
+                                    .archive_local_bot_reply_with_token(
+                                        &fence_net.token,
+                                        fence_net.client_epoch,
+                                        chat_id as i64,
+                                        &req,
+                                    )
+                                    .await;
+                                drop(commit_ticket);
+                                out
+                            }
+                        })
+                        .await;
+                    let Ok(archive_res) = res else {
+                        return;
+                    };
+                    let _ = weak_arc.update(app_bg, |shell, cx| {
+                        if !fence_arc.is_valid(shell) {
+                            return;
+                        }
+                        match archive_res {
+                            Ok(archived) => {
+                                let server_id = u64::try_from(archived.message_id).unwrap_or(0);
+                                let pts = archived.pts;
+                                if pts > 0 {
+                                    shell
+                                        .client
+                                        .sync_coordinator
+                                        .set_pts(ChatId(chat_id as i64), pts);
+                                }
+                                if server_id > 0 {
+                                    let is_latest = shell.stage.update(cx, |st, st_cx| {
+                                        let mut changed = false;
+                                        let mut remapped = false;
+                                        if st.is_viewing_main_chat(chat_id)
+                                            && reconcile_stage_message_list(
+                                                &mut st.messages,
+                                                entry.client_nonce,
+                                                server_id,
+                                                DeliveryStatus::Read,
+                                            )
+                                        {
+                                            st.remap_message_id(entry.client_nonce, server_id);
+                                            st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                                            changed = true;
+                                            remapped = true;
+                                        }
+                                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                                            if reconcile_stage_message_list(
+                                                hist,
+                                                entry.client_nonce,
+                                                server_id,
+                                                DeliveryStatus::Read,
+                                            ) && !remapped
+                                            {
+                                                st.remap_message_id(entry.client_nonce, server_id);
+                                            }
+                                        }
+                                        st.pending_local_bot_nonces.remove(&entry.client_nonce);
+                                        let latest = st.is_latest_message_in_chat(chat_id, server_id);
+                                        if changed {
+                                            st_cx.notify();
+                                        }
+                                        latest
+                                    });
+                                    let msg_date = if archived.date_ms > 0 {
+                                        archived.date_ms
+                                    } else {
+                                        entry.created_at_ms
+                                    };
+                                    shell.client.local_store.remap_local_message_anchor(
+                                        chat_id,
+                                        entry.client_nonce,
+                                        server_id,
+                                    );
+                                    shell.client.local_store.upsert_cached_historical_message(
+                                        chat_id,
+                                        gpui_telegram_client::HistoricalMessage {
+                                            message_id: server_id,
+                                            sender_id: entry.bot_user_id.max(0) as u64,
+                                            text: entry.text.clone(),
+                                            content: None,
+                                            date: Some(msg_date),
+                                            reply_to: None,
+                                            is_outgoing: Some(false),
+                                            reply_to_info: None,
+                                            reactions: Vec::new(),
+                                            ttl_seconds: None,
+                                            expires_at_ms: None,
+                                            send_as_peer_id: None,
+                                            reactions_authoritative: false,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if is_latest {
+                                        shell.client.local_store.update_cached_dialog_preview(
+                                            chat_id,
+                                            super::shell_pts_updates::format_sidebar_preview(
+                                                &entry.text,
+                                            ),
+                                            msg_date,
+                                            None,
+                                        );
+                                    }
+                                } else {
+                                    shell.stage.update(cx, |st, _| {
+                                        st.pending_local_bot_nonces.remove(&entry.client_nonce);
+                                    });
+                                }
+                                shell.client.local_store.delete_pending_local_bot_archive(
+                                    chat_id,
+                                    entry.client_nonce,
+                                );
+                                cx.notify();
+                            }
+                            Err(gpui_telegram_client::HttpClientError::Api {
+                                status: 400 | 403 | 404 | 422,
+                                ..
+                            }) => {
+                                shell.stage.update(cx, |st, _| {
+                                    st.pending_local_bot_nonces.remove(&entry.client_nonce);
+                                });
+                                shell.client.local_store.delete_pending_local_bot_archive(
+                                    chat_id,
+                                    entry.client_nonce,
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Resolves the active Side Chat thread ID for `chat_id`, materializing an active blank
+    /// `draft_side_chat` using `title_seed` so non-plain-text sends (silent text, attachments,
+    /// edited media) land in and persist to the materialized Side Chat.
+    pub(crate) fn resolve_or_materialize_target_side_chat(
+        &mut self,
+        chat_id: u64,
+        title_seed: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (target_tid, active_label, materialized) = self.stage.update(cx, |st, st_cx| {
+            if st.active_chat_id != Some(chat_id) {
+                return (None, None, false);
+            }
+            if st.draft_side_chat {
+                let tid = st.materialize_draft_side_chat(title_seed);
+                let label = st.active_thread_label().map(str::to_string);
+                st_cx.notify();
+                (Some(tid), label, true)
+            } else {
+                (
+                    st.active_thread_id.clone(),
+                    st.active_thread_label().map(str::to_string),
+                    false,
+                )
+            }
+        });
+        if materialized {
+            self.composer.update(cx, |c, ccx| {
+                c.set_side_chat_placeholder(active_label);
+                ccx.notify();
+            });
+            self.persist_side_chat_threads_for_chat(chat_id, cx);
+        }
+        target_tid
+    }
+
+    /// Appends `message` to Side Chat `(chat_id, thread_id)` (updating both the live stage when
+    /// currently viewing that thread and `thread_messages`) and persists threads + timeline to SQLite.
+    pub(crate) fn append_and_persist_side_chat_message(
+        &mut self,
+        chat_id: u64,
+        thread_id: &str,
+        message: MessageItemModel,
+        meta_override: Option<crate::views::stage::rich_meta::MessageRichMeta>,
+        cx: &mut Context<Self>,
+    ) {
+        let msg_id = message.id;
+        self.stage.update(cx, |st, st_cx| {
+            let meta = st.message_meta.entry(msg_id).or_default();
+            if let Some(m) = meta_override {
+                *meta = m;
+            } else if meta.timestamp_unix == 0 {
+                meta.timestamp_unix = chrono::Utc::now().timestamp();
+            }
+            if st.is_viewing_thread(chat_id, Some(thread_id)) {
+                st.add_message(message);
+                st_cx.notify();
+            } else {
+                let hist = st
+                    .thread_messages
+                    .entry((chat_id, thread_id.to_string()))
+                    .or_default();
+                if !hist.iter().any(|m| m.id == msg_id) {
+                    hist.push(message);
+                }
+            }
+        });
+        self.persist_side_chat_threads_for_chat(chat_id, cx);
+        self.persist_side_chat_messages_for_thread(chat_id, thread_id, cx);
+    }
+
     /// Clears persisted strictly-local messages, Side Chats, active local turns & in-memory card
     /// tracking for `chat_id` (called only on explicit history clear, chat delete, or secret-chat destruction).
     pub(crate) fn clear_persisted_local_messages_for_chat(&mut self, chat_id: u64) {
         self.stop_all_local_turns_for_chat(chat_id);
         self.client.local_store.clear_local_chat_messages(chat_id);
         self.client.local_store.clear_side_chats_for_chat(chat_id);
+        self.client
+            .local_store
+            .clear_pending_local_bot_archives(chat_id);
         self.bot_browser.clear_card_locations_for_chat(chat_id);
     }
 

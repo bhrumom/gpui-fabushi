@@ -1004,4 +1004,158 @@ fn side_chat_restores_active_thread_on_reenter_and_strictly_isolates_from_main_c
     );
 }
 
+#[test]
+fn update_restart_active_side_chat_never_clobbered_by_refresh_chats_or_set_chat() {
+    use gpui_telegram_client::cache::{
+        LocalStore, PersistedSideChatMessage, PersistedSideChatThread,
+    };
+    use gpui_telegram_desktop::views::app_shell::shell_bot_browser::hydrate_persisted_side_chats_from_store;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = LocalStore::open_with_dir(dir.path()).expect("open sqlite store");
+
+    let user_prompt = sample_text_msg(
+        1_733_555_000_501,
+        true,
+        "去排查为什么小程序会加载出错、会崩溃的问题",
+    );
+    let bot_reply = sample_text_msg(
+        1_733_555_000_502,
+        false,
+        "我查到了小程序崩溃原因：入口脚本在冷启动时读取未初始化配置。",
+    );
+
+    store.replace_side_chat_threads(
+        42,
+        vec![PersistedSideChatThread {
+            chat_id: 42,
+            thread_id: "thread-1".to_string(),
+            title: "下载金光明最胜王经全速循环发送".to_string(),
+            sort_order: 0,
+            is_active: true,
+            created_at_ms: 1000,
+            updated_at_ms: 2000,
+        }],
+    );
+    store.replace_side_chat_messages(
+        42,
+        "thread-1",
+        vec![
+            PersistedSideChatMessage {
+                chat_id: 42,
+                thread_id: "thread-1".to_string(),
+                msg_id: user_prompt.id,
+                sort_seq: 0,
+                created_at_ms: 1001,
+                updated_at_ms: 1001,
+                payload_json: serde_json::to_string(&user_prompt).expect("serialize user prompt"),
+            },
+            PersistedSideChatMessage {
+                chat_id: 42,
+                thread_id: "thread-1".to_string(),
+                msg_id: bot_reply.id,
+                sort_seq: 1,
+                created_at_ms: 1002,
+                updated_at_ms: 1002,
+                payload_json: serde_json::to_string(&bot_reply).expect("serialize bot reply"),
+            },
+        ],
+    );
+    store.flush_and_checkpoint();
+    drop(store);
+
+    // Reopen fresh SQLite store simulating post-update relaunch.
+    let reopened = LocalStore::open_with_dir(dir.path()).expect("reopen sqlite store");
+
+    // Scenario A: Late hydration while chat 42 is already open on Main Chat (reproduces the exact
+    // `refresh_chats` -> `sync_selected_chat_inspector_and_stage` -> `select_authoritative_dialog`
+    // -> `set_chat(42, ...)` sequence that previously overwrote `thread_messages` with Main Chat!).
+    let mut stage_late = ConversationStage::new();
+    stage_late.set_chat(42, "全球法布施", "online", "全", 0x0A84FF);
+    stage_late.add_message(sample_text_msg(1, false, "主聊天历史消息"));
+    assert!(stage_late.is_viewing_main_chat(42));
+
+    let hydrated_models = hydrate_persisted_side_chats_from_store(&reopened, 42, &mut stage_late);
+    assert_eq!(hydrated_models.len(), 2);
+    // Immediately following `set_chat(42, ...)` must NOT clobber the active Side Chat!
+    stage_late.set_chat(42, "全球法布施", "online", "全", 0x0A84FF);
+
+    assert_eq!(stage_late.active_thread_id.as_deref(), Some("thread-1"));
+    assert_eq!(
+        stage_late.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![user_prompt.id, bot_reply.id],
+        "active Side Chat messages must survive late hydration + set_chat without being clobbered by Main Chat"
+    );
+    assert_eq!(
+        stage_late
+            .thread_messages
+            .get(&(42, "thread-1".to_string()))
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![user_prompt.id, bot_reply.id]
+    );
+    assert_eq!(
+        stage_late
+            .chat_histories
+            .get(&42)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "Main Chat messages must remain safely preserved in chat_histories"
+    );
+
+    // Sending follow-up "继续" appends after the restored messages instead of a wiped timeline.
+    stage_late.add_message(sample_text_msg(1_733_555_000_503, true, "继续"));
+    assert_eq!(
+        stage_late.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![user_prompt.id, bot_reply.id, 1_733_555_000_503]
+    );
+
+    // Scenario B: Frame-0 startup hydration BEFORE `set_chat(42, ...)` opens the chat directly
+    // into the active Side Chat with all persisted messages visible immediately.
+    let mut stage_frame0 = ConversationStage::new();
+    stage_frame0
+        .chat_histories
+        .insert(42, vec![sample_text_msg(1, false, "主聊天历史消息")]);
+    let hydrated_frame0 =
+        hydrate_persisted_side_chats_from_store(&reopened, 42, &mut stage_frame0);
+    assert_eq!(hydrated_frame0.len(), 2);
+    stage_frame0.set_chat(42, "全球法布施", "online", "全", 0x0A84FF);
+    assert_eq!(stage_frame0.active_thread_id.as_deref(), Some("thread-1"));
+    assert_eq!(
+        stage_frame0
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![user_prompt.id, bot_reply.id]
+    );
+    assert_eq!(
+        stage_frame0
+            .chat_histories
+            .get(&42)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // Regression guard: update relaunch & app exit hooks must flush & WAL-checkpoint chat state.
+    let updater_src = include_str!("../src/views/app_shell/shell_updater.rs");
+    assert!(
+        updater_src.contains("flush_persisted_chat_state_before_exit"),
+        "self-update relaunch must call flush_persisted_chat_state_before_exit before restarting"
+    );
+    let launcher_src = include_str!("../src/app/launcher.rs");
+    assert!(
+        launcher_src.contains("flush_persisted_chat_state_before_exit"),
+        "app quit / window close hooks must call flush_persisted_chat_state_before_exit"
+    );
+}
+
 

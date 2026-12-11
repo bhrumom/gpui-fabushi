@@ -1300,7 +1300,11 @@ impl AppShell {
                                     if let Some(max_read) = outbox_read_max {
                                         if viewing_main {
                                             for m in &mut st.messages {
-                                                if m.is_outgoing() && m.id > 0 {
+                                                if m.is_outgoing()
+                                                    && m.id > 0
+                                                    && m.delivery_status != crate::views::stage::cards::DeliveryStatus::Sending
+                                                    && !st.pending_local_bot_nonces.contains(&m.id)
+                                                {
                                                     m.delivery_status = if m.id <= max_read {
                                                         crate::views::stage::cards::DeliveryStatus::Read
                                                     } else {
@@ -1309,9 +1313,14 @@ impl AppShell {
                                                 }
                                             }
                                         }
+                                        let pending_bot_nonces = &st.pending_local_bot_nonces;
                                         if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
                                             for m in hist {
-                                                if m.is_outgoing() && m.id > 0 {
+                                                if m.is_outgoing()
+                                                    && m.id > 0
+                                                    && m.delivery_status != crate::views::stage::cards::DeliveryStatus::Sending
+                                                    && !pending_bot_nonces.contains(&m.id)
+                                                {
                                                     m.delivery_status = if m.id <= max_read {
                                                         crate::views::stage::cards::DeliveryStatus::Read
                                                     } else {

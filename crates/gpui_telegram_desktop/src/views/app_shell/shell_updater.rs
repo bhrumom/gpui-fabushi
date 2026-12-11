@@ -299,7 +299,7 @@ impl AppShell {
                 published_at: None,
             },
         );
-        self.flush_workspace_tab_session_now(cx);
+        self.flush_persisted_chat_state_before_exit(cx);
 
         let exe_path = std::env::current_exe().unwrap_or_default();
         let target_app = DesktopUpdater::resolve_target_app_bundle(&exe_path);

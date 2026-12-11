@@ -1,7 +1,8 @@
 use crate::cache::sqlite_cache::{
     CachedChatHistorySnapshot, CachedMediaEntry, META_CREATIONS_LAST_REVISION,
-    PersistedLocalChatMessage, PersistedSideChatMessage, PersistedSideChatThread,
-    SqliteClientCache, sort_public_catalog_items, sort_user_creation_states, sort_user_creations,
+    PersistedLocalChatMessage, PersistedPendingBotArchive, PersistedSideChatMessage,
+    PersistedSideChatThread, SqliteClientCache, sort_public_catalog_items,
+    sort_user_creation_states, sort_user_creations,
 };
 use crate::net::hermes_client::{HermesRichChatDto, HermesRichMessageDto};
 use crate::net::http_client::{ChatSummary, HistoricalMessage};
@@ -353,6 +354,7 @@ struct LocalCacheState {
     local_chat_messages: HashMap<u64, Vec<PersistedLocalChatMessage>>,
     side_chat_threads: HashMap<u64, Vec<PersistedSideChatThread>>,
     side_chat_messages: HashMap<(u64, String), Vec<PersistedSideChatMessage>>,
+    pending_local_bot_archives: HashMap<u64, Vec<PersistedPendingBotArchive>>,
     cached_contacts: Vec<ContactDto>,
     last_active_chat_id: Option<u64>,
     cached_user_display_name: Option<String>,
@@ -509,6 +511,7 @@ impl LocalStore {
         let local_chat_messages = db.load_local_chat_messages().unwrap_or_default();
         let side_chat_threads = db.load_side_chat_threads().unwrap_or_default();
         let side_chat_messages = db.load_side_chat_messages().unwrap_or_default();
+        let pending_local_bot_archives = db.load_pending_local_bot_archives().unwrap_or_default();
         let cached_contacts = db.load_cached_contacts().unwrap_or_default();
         let last_active_chat_id = db
             .load_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID)
@@ -549,6 +552,7 @@ impl LocalStore {
             local_chat_messages,
             side_chat_threads,
             side_chat_messages,
+            pending_local_bot_archives,
             cached_contacts,
             last_active_chat_id,
             cached_user_display_name,
@@ -567,6 +571,14 @@ impl LocalStore {
 
     pub(crate) fn sqlite_cache(&self) -> Option<Arc<SqliteClientCache>> {
         self.sqlite.clone()
+    }
+
+    /// Synchronously checkpoints the SQLite WAL journal to `client_cache.db` before process exit
+    /// or self-update relaunch so all committed messages survive abrupt termination.
+    pub fn flush_and_checkpoint(&self) {
+        if let Some(db) = &self.sqlite {
+            db.checkpoint_wal();
+        }
     }
 
     pub fn max_outbox_nonce(&self) -> u64 {
@@ -606,6 +618,7 @@ impl LocalStore {
             || !g.local_chat_messages.is_empty()
             || !g.side_chat_threads.is_empty()
             || !g.side_chat_messages.is_empty()
+            || !g.pending_local_bot_archives.is_empty()
             || !g.cached_contacts.is_empty()
             || g.last_active_chat_id.is_some()
             || g.cached_user_display_name.is_some()
@@ -645,6 +658,7 @@ impl LocalStore {
                         || !guard.local_chat_messages.is_empty()
                         || !guard.side_chat_threads.is_empty()
                         || !guard.side_chat_messages.is_empty()
+                        || !guard.pending_local_bot_archives.is_empty()
                         || !guard.cached_contacts.is_empty()
                         || guard.last_active_chat_id.is_some()
                         || guard.cached_user_display_name.is_some()
@@ -707,6 +721,7 @@ impl LocalStore {
             guard.local_chat_messages.clear();
             guard.side_chat_threads.clear();
             guard.side_chat_messages.clear();
+            guard.pending_local_bot_archives.clear();
             guard.cached_contacts.clear();
             guard.last_active_chat_id = None;
             guard.cached_user_display_name = None;
@@ -898,6 +913,7 @@ impl LocalStore {
             if let Some(cid) = cid_u64 {
                 guard.cached_chat_histories.remove(&cid);
                 guard.local_chat_messages.remove(&cid);
+                guard.pending_local_bot_archives.remove(&cid);
             }
             let removed_msgs: Vec<MessageItem> = guard
                 .messages
@@ -917,6 +933,7 @@ impl LocalStore {
             if let Some(cid) = cid_u64 {
                 db.delete_cached_chat_history(cid);
                 db.clear_local_chat_messages(cid);
+                db.clear_pending_local_bot_archives(cid);
             }
         }
     }
@@ -2132,6 +2149,140 @@ impl LocalStore {
         }
     }
 
+    pub fn list_all_side_chat_threads(&self) -> HashMap<u64, Vec<PersistedSideChatThread>> {
+        self.state.read().side_chat_threads.clone()
+    }
+
+    pub fn list_all_side_chat_messages(
+        &self,
+    ) -> HashMap<(u64, String), Vec<PersistedSideChatMessage>> {
+        self.state.read().side_chat_messages.clone()
+    }
+
+    /// Returns the highest persisted local-only message ID (`>= local_base`) across BOTH
+    /// `local_chat_messages` (Main Chat) and `side_chat_messages` (Side Chats) so restart
+    /// allocations never collide with and overwrite existing persisted cards/messages.
+    pub fn max_any_local_message_id(&self, local_base: u64) -> Option<u64> {
+        let guard = self.state.read();
+        let main_max = guard
+            .local_chat_messages
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.local_msg_id))
+            .filter(|&id| id >= local_base)
+            .max();
+        let side_max = guard
+            .side_chat_messages
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.msg_id))
+            .filter(|&id| id >= local_base)
+            .max();
+        match (main_max, side_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns the highest persisted non-local-card `msg_id` (`< upper_exclusive`) in
+    /// `side_chat_messages` so client nonce seeding remains strictly monotonic across restarts
+    /// even if the host wall clock jumps backward.
+    pub fn max_side_chat_message_id_below(&self, upper_exclusive: u64) -> u64 {
+        self.state
+            .read()
+            .side_chat_messages
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.msg_id))
+            .filter(|&id| id < upper_exclusive)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn max_pending_bot_archive_nonce(&self) -> u64 {
+        self.state
+            .read()
+            .pending_local_bot_archives
+            .values()
+            .flat_map(|v| v.iter().map(|e| e.client_nonce))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn upsert_pending_local_bot_archive(&self, mut entry: PersistedPendingBotArchive) {
+        if entry.chat_id == 0 || entry.client_nonce == 0 || entry.text.trim().is_empty() {
+            return;
+        }
+        if entry.created_at_ms <= 0 {
+            entry.created_at_ms = chrono::Utc::now().timestamp_millis();
+        }
+        let chat_id = entry.chat_id;
+        {
+            let mut guard = self.state.write();
+            let list = guard.pending_local_bot_archives.entry(chat_id).or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|e| e.client_nonce == entry.client_nonce)
+            {
+                if existing.created_at_ms > 0 {
+                    entry.created_at_ms = existing.created_at_ms;
+                }
+                *existing = entry.clone();
+            } else {
+                list.push(entry.clone());
+                list.sort_by_key(|e| (e.created_at_ms, e.client_nonce));
+            }
+        }
+        if let Some(db) = &self.sqlite {
+            db.upsert_pending_local_bot_archive(&entry);
+        }
+    }
+
+    pub fn delete_pending_local_bot_archive(&self, chat_id: u64, client_nonce: u64) {
+        if chat_id == 0 || client_nonce == 0 {
+            return;
+        }
+        {
+            let mut guard = self.state.write();
+            if let Some(list) = guard.pending_local_bot_archives.get_mut(&chat_id) {
+                list.retain(|e| e.client_nonce != client_nonce);
+                if list.is_empty() {
+                    guard.pending_local_bot_archives.remove(&chat_id);
+                }
+            }
+        }
+        if let Some(db) = &self.sqlite {
+            db.delete_pending_local_bot_archive(chat_id, client_nonce);
+        }
+    }
+
+    pub fn get_pending_local_bot_archives(&self, chat_id: u64) -> Vec<PersistedPendingBotArchive> {
+        self.state
+            .read()
+            .pending_local_bot_archives
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn list_all_pending_local_bot_archives(
+        &self,
+    ) -> HashMap<u64, Vec<PersistedPendingBotArchive>> {
+        self.state.read().pending_local_bot_archives.clone()
+    }
+
+    pub fn clear_pending_local_bot_archives(&self, chat_id: u64) {
+        if chat_id == 0 {
+            return;
+        }
+        self.state
+            .write()
+            .pending_local_bot_archives
+            .remove(&chat_id);
+        if let Some(db) = &self.sqlite {
+            db.clear_pending_local_bot_archives(chat_id);
+        }
+    }
+
     pub fn replace_cached_contacts(&self, contacts: &[ContactDto]) {
         {
             let mut guard = self.state.write();
@@ -3021,5 +3172,168 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn pending_local_bot_archives_persist_across_reopen_and_delete_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LocalStore::open_with_dir(dir.path()).expect("open sqlite store");
+        let nonce_1 = 1_733_555_000_101u64;
+        let nonce_2 = 1_733_555_000_202u64;
+        let nonce_3 = 1_733_555_000_303u64;
+
+        store.upsert_pending_local_bot_archive(super::PersistedPendingBotArchive {
+            chat_id: 42,
+            client_nonce: nonce_1,
+            bot_user_id: 777_000,
+            sender_name: "全球法布施".to_string(),
+            text: "已排查小程序崩溃原因：缺少启动配置文件。".to_string(),
+            anchor_remote_msg_id: 10,
+            created_at_ms: 1000,
+        });
+        store.upsert_pending_local_bot_archive(super::PersistedPendingBotArchive {
+            chat_id: 42,
+            client_nonce: nonce_2,
+            bot_user_id: 777_000,
+            sender_name: "全球法布施".to_string(),
+            text: "第二条待归档回复".to_string(),
+            anchor_remote_msg_id: 10,
+            created_at_ms: 2000,
+        });
+        store.upsert_pending_local_bot_archive(super::PersistedPendingBotArchive {
+            chat_id: 99,
+            client_nonce: nonce_3,
+            bot_user_id: 777_001,
+            sender_name: "其他助手".to_string(),
+            text: "其他会话待归档回复".to_string(),
+            anchor_remote_msg_id: 0,
+            created_at_ms: 3000,
+        });
+        assert_eq!(store.max_pending_bot_archive_nonce(), nonce_3);
+        store.flush_and_checkpoint();
+        drop(store);
+
+        let reopened = LocalStore::open_with_dir(dir.path()).expect("reopen sqlite store");
+        assert!(reopened.has_any_cached_data());
+        assert_eq!(reopened.max_pending_bot_archive_nonce(), nonce_3);
+        let chat42 = reopened.get_pending_local_bot_archives(42);
+        assert_eq!(chat42.len(), 2);
+        assert_eq!(chat42[0].client_nonce, nonce_1);
+        assert_eq!(chat42[1].client_nonce, nonce_2);
+        assert_eq!(reopened.list_all_pending_local_bot_archives().len(), 2);
+
+        reopened.delete_pending_local_bot_archive(42, nonce_1);
+        reopened.flush_and_checkpoint();
+        drop(reopened);
+
+        let reopened2 = LocalStore::open_with_dir(dir.path()).expect("reopen2 sqlite store");
+        let chat42_after = reopened2.get_pending_local_bot_archives(42);
+        assert_eq!(chat42_after.len(), 1);
+        assert_eq!(chat42_after[0].client_nonce, nonce_2);
+
+        reopened2.clear_pending_local_bot_archives(42);
+        assert!(reopened2.get_pending_local_bot_archives(42).is_empty());
+        assert_eq!(reopened2.get_pending_local_bot_archives(99).len(), 1);
+    }
+
+    #[test]
+    fn restart_watermarks_and_outbox_listing_cover_side_chats_and_pending_sends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LocalStore::open_with_dir(dir.path()).expect("open sqlite store");
+        let local_base = 0x7FFF_0000_0000_0000u64;
+
+        store.upsert_local_chat_message(super::PersistedLocalChatMessage {
+            chat_id: 42,
+            local_msg_id: local_base + 5,
+            anchor_remote_msg_id: 1,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+            payload_json: "{}".to_string(),
+        });
+        store.replace_side_chat_threads(
+            42,
+            vec![super::PersistedSideChatThread {
+                chat_id: 42,
+                thread_id: "thread-1".to_string(),
+                title: "下载金光明最胜王经全速循环发送".to_string(),
+                sort_order: 0,
+                is_active: true,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+            }],
+        );
+        store.replace_side_chat_messages(
+            42,
+            "thread-1",
+            vec![
+                super::PersistedSideChatMessage {
+                    chat_id: 42,
+                    thread_id: "thread-1".to_string(),
+                    msg_id: 1_733_555_000_050,
+                    sort_seq: 0,
+                    created_at_ms: 1001,
+                    updated_at_ms: 1001,
+                    payload_json: r#"{"id":1733555000050}"#.to_string(),
+                },
+                super::PersistedSideChatMessage {
+                    chat_id: 42,
+                    thread_id: "thread-1".to_string(),
+                    msg_id: local_base + 42,
+                    sort_seq: 1,
+                    created_at_ms: 1002,
+                    updated_at_ms: 1002,
+                    payload_json: format!(r#"{{"id":{}}}"#, local_base + 42),
+                },
+            ],
+        );
+
+        let outbox = crate::outbox::OutboxStore::open(dir.path()).expect("outbox store");
+        let req_pending = crate::net::RichSendMessageRequest {
+            chat_id: 42,
+            text: Some("待重发消息".to_string()),
+            ..Default::default()
+        };
+        outbox
+            .enqueue(&req_pending, 1_733_555_000_060, 1000)
+            .expect("enqueue pending");
+        let req_inflight = crate::net::RichSendMessageRequest {
+            chat_id: 42,
+            text: Some("发送中消息".to_string()),
+            ..Default::default()
+        };
+        outbox
+            .enqueue_in_flight(&req_inflight, 1_733_555_000_061, 1001)
+            .expect("enqueue in_flight");
+        let req_delivered = crate::net::RichSendMessageRequest {
+            chat_id: 42,
+            text: Some("已送达消息".to_string()),
+            ..Default::default()
+        };
+        outbox
+            .enqueue_in_flight(&req_delivered, 1_733_555_000_062, 1002)
+            .expect("enqueue delivered");
+        outbox
+            .mark_delivered(1_733_555_000_062, 500, 1003)
+            .expect("mark delivered");
+        drop(outbox);
+
+        store.flush_and_checkpoint();
+        drop(store);
+
+        let reopened = LocalStore::open_with_dir(dir.path()).expect("reopen sqlite store");
+        assert_eq!(reopened.max_any_local_message_id(local_base), Some(local_base + 42));
+        assert_eq!(
+            reopened.max_side_chat_message_id_below(local_base),
+            1_733_555_000_050
+        );
+        assert_eq!(reopened.list_all_side_chat_threads().len(), 1);
+        assert_eq!(reopened.list_all_side_chat_messages().len(), 1);
+
+        let reopened_outbox = crate::outbox::OutboxStore::open(dir.path()).expect("reopened outbox");
+        let active = reopened_outbox
+            .list_pending_or_in_flight()
+            .expect("list_pending_or_in_flight");
+        let nonces: Vec<u64> = active.iter().map(|r| r.client_nonce).collect();
+        assert_eq!(nonces, vec![1_733_555_000_060, 1_733_555_000_061]);
     }
 }

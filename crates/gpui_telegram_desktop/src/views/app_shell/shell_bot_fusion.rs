@@ -3888,6 +3888,106 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Installs a full `SKILL.md` document (for example discovered inside a standard `.zip`/`.tar.gz`
+    /// plugin or Codex skill pack) into `~/.fabushi/skills/<slug>/SKILL.md` as well as the active
+    /// Fabushi Bot's live skill registries without losing frontmatter or instructions.
+    pub fn bot_fusion_install_skill_markdown(
+        &mut self,
+        slug: String,
+        name: String,
+        description: String,
+        full_markdown: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let clean_slug = sanitize_openbot_skill_slug(&slug);
+        if clean_slug.is_empty() || full_markdown.trim().is_empty() {
+            return false;
+        }
+        let effective_name = if name.trim().is_empty() {
+            clean_slug.clone()
+        } else {
+            name.trim().to_string()
+        };
+        let effective_desc = if description.trim().is_empty() {
+            effective_name.clone()
+        } else {
+            description.trim().to_string()
+        };
+
+        let mut persisted_any = false;
+        if let Some(paths) = fabushi_harness::brand::BrandConfigPaths::detect() {
+            if let Ok(skill_md_path) =
+                paths.primary_file_for_write_checked(format!("skills/{clean_slug}/SKILL.md"))
+            {
+                if let Some(parent) = skill_md_path.parent() {
+                    if std::fs::create_dir_all(parent).is_ok() {
+                        let tmp = parent.join(format!(
+                            ".SKILL.md.tmp.{}",
+                            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                        ));
+                        if std::fs::write(&tmp, full_markdown.as_bytes()).is_ok()
+                            && std::fs::rename(&tmp, &skill_md_path).is_ok()
+                        {
+                            persisted_any = true;
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(fab) = self.active_fabushi_bot_for_fusion(cx) {
+            let bid_str = canonical_bot_key(&fab);
+            if let Some(engine) = self.active_bot_hermes_engine(&fab) {
+                if engine
+                    .skills()
+                    .skill_upsert_markdown(
+                        &full_markdown,
+                        Some(gpui_telegram_agent::hermes::skills::SkillOrigin::User),
+                        true,
+                    )
+                    .is_ok()
+                {
+                    persisted_any = true;
+                }
+            }
+            if let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) {
+                if rt
+                    .skills()
+                    .save_skill(SaveSkillInput {
+                        agent_id: ob_id,
+                        slug: clean_slug.clone(),
+                        name: effective_name.clone(),
+                        description: effective_desc,
+                        instructions: full_markdown,
+                        triggers: vec![format!("${clean_slug}")],
+                        tools: Vec::new(),
+                        origin: Some("plugin".to_string()),
+                        enabled: Some(true),
+                    })
+                    .is_ok()
+                {
+                    persisted_any = true;
+                }
+            }
+            if persisted_any {
+                self.record_bot_activity(
+                    &bid_str,
+                    fabushi_harness::BotActivityKind::Skill,
+                    "Plugin Skill Installed",
+                    format!("${clean_slug} · {effective_name}"),
+                    fabushi_harness::BotActivityStatus::Completed,
+                    Some(clean_slug),
+                );
+            }
+        }
+        if persisted_any {
+            self.refresh_active_bot_fusion_snapshot(cx);
+        }
+        persisted_any
+    }
+
     pub fn bot_fusion_toggle_skill(
         &mut self,
         skill_id: String,

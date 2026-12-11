@@ -25,10 +25,11 @@ use fabushi_harness::apps::{
     PreflightFinding, PreflightReport, ReviewDecision, ReviewTokenUsage, ReviewVerdict,
     ReviewerError, SIGNATURE_PATH, SubmissionDraft, SubmissionError, SubmissionService,
     SubmissionStatus, WebInspectError, WebsiteDraftOverrides, WebsiteInspectionReport,
-    canonicalize_verifiable_domain, format_reviewer_error_friendly, generate_ed25519_keypair,
-    inspect_and_verify_fapp, inspect_website_url, normalize_public_https_url,
-    pack_miniapp_project_for_store, run_preflight_fapp, run_preflight_hosted_url, sha256_hex,
-    signing_key_from_hex, validate_manifest,
+    canonicalize_verifiable_domain, extract_standard_archive, format_reviewer_error_friendly,
+    generate_ed25519_keypair, inspect_and_verify_fapp, inspect_website_url,
+    is_supported_plugin_archive_filename, normalize_plugin_archive_for_store_publish,
+    normalize_public_https_url, pack_miniapp_project_for_store, run_preflight_fapp,
+    run_preflight_hosted_url, sha256_hex, signing_key_from_hex, validate_manifest,
 };
 use fabushi_harness::brand::{BrandConfigPaths, BrandEnvResolver};
 use fabushi_harness::gateway::{
@@ -131,7 +132,7 @@ pub fn detect_submission_target(raw: &str) -> Result<DetectedAppTarget, CliError
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with('~')
-        || lower.ends_with(".fapp")
+        || is_supported_plugin_archive_filename(&lower)
         || trimmed.contains('\\');
     if looks_like_local_path {
         return Err(CliError::Validation(format!(
@@ -788,11 +789,31 @@ async fn execute_preflight(
             let bytes = fs::read(&path).map_err(|e| {
                 CliError::Validation(format!("read package '{}': {e}", path.display()))
             })?;
-            let policy =
-                build_verification_policy(None, None, allow_local_dev, allow_community)?;
-            let analysis = run_preflight_fapp(&bytes, &policy)
+            let hint = path.file_name().and_then(|n| n.to_str());
+            let extracted = extract_standard_archive(&bytes, hint)
                 .map_err(|e| CliError::Validation(e.to_string()))?;
-            (analysis, path.display().to_string(), false)
+            if extracted.had_integrity_or_signature {
+                let policy =
+                    build_verification_policy(None, None, allow_local_dev, allow_community)?;
+                let analysis = run_preflight_fapp(&bytes, &policy)
+                    .map_err(|e| CliError::Validation(e.to_string()))?;
+                (analysis, path.display().to_string(), false)
+            } else {
+                let (ephemeral_sk, _) = generate_ed25519_keypair().map_err(|e| {
+                    CliError::Execution(format!("generate ephemeral preflight key: {e}"))
+                })?;
+                let policy = build_verification_policy(None, None, false, true)?;
+                let normalized = normalize_plugin_archive_for_store_publish(
+                    &bytes,
+                    hint,
+                    Some((&ephemeral_sk, "preflight-ephemeral")),
+                    &policy,
+                )
+                .map_err(|e| CliError::Validation(e.to_string()))?;
+                let analysis = run_preflight_fapp(&normalized.canonical_zip_bytes, &policy)
+                    .map_err(|e| CliError::Validation(e.to_string()))?;
+                (analysis, path.display().to_string(), true)
+            }
         }
     };
 
@@ -1592,7 +1613,20 @@ fn prepare_fapp_file_for_store(
         }
     }
 
-    let (mut manifest, files) = read_and_check_archive_for_signing(raw_bytes)?;
+    let extracted = extract_standard_archive(raw_bytes, None)
+        .map_err(|e| CliError::Validation(e.to_string()))?;
+    let (mut manifest, files) = if extracted.had_integrity_or_signature {
+        read_and_check_archive_for_signing(raw_bytes)?
+    } else {
+        let normalized = normalize_plugin_archive_for_store_publish(
+            raw_bytes,
+            None,
+            Some((dev_key.signing_key(), dev_key.key_id.as_str())),
+            store_policy,
+        )
+        .map_err(|e| CliError::Validation(e.to_string()))?;
+        (normalized.verified.manifest, normalized.verified.files)
+    };
     apply_cli_overrides_to_manifest(&mut manifest, overrides);
     manifest.trust_tier = AppTrustTier::Community;
     manifest.distribution_kind = AppDistributionKind::FappBundle;

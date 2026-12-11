@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.47.0",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.47.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面支持直接上传和使用标准插件压缩包（`.zip` / `.tar.gz` / `.tgz` / `.tar`），无需专用打包工具或专有格式：统一接入引擎一次兼容 Codex / Claude / Cursor 标准 Agent 插件（`plugin.json`、`.codex-plugin/plugin.json`、`mcp.json`、`skills/*/SKILL.md`、`hooks/hooks.json`）、Fabushi 本地 Web / WASM 插件及纯静态网页目录（`index.html`）与纯 AI 技能包（`SKILL.md`）。",
+            "在「广场 → 插件」与「技能」页面新增「↑ 上传插件压缩包 (.zip / .tar.gz)」一键入口与内联预检确认卡片：自动剥离单层包装目录与 `__MACOSX` / `.DS_Store` / `.git` 等冗余文件，实时展示插件形态、包含的 AI 技能、MCP 服务、Hook 安全提示与静态安全扫描结果；确认本地安装后自动导入 `~/.fabushi/skills/`、自动接入本地 MCP Hub 并在独立标签页中立即启动，也可一键提交发布至 Fabushi 商店。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "将既有 `.fapp` 插件全面迁移为标准 `.zip` 通用压缩包格式：服务端目录下载链接、云端预览接口、标准 MIME 类型（`application/zip`）、CLI `pack` / `pack-flagship` / `verify` / `install` / `publish` 默认产物及桌面端全部插件界面文案均已统一切换为 `.zip` / `.tar.gz`，同时完整保留对存量 `.fapp` 链接与旧版包的无感只读兼容。",
+            "全链路安全加固不降级：普通压缩包与既有已签名包共享防 Zip-Slip / 符号链接 / Trojan-Zip / Zip & Gzip 炸弹校验、全包 HTML 与 `SKILL.md` 提示词注入扫描、MCP SSRF 防护、A/B 双槽原子安装与权限变更门控，并确保携带既有完整性清单或签名的压缩包始终严格验签、绝不静默重打包。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added universal standard plugin archive support (`.zip`, `.tar.gz`, `.tgz`, `.tar`) so developers and users can package, upload, install, and run plugins directly with ordinary archives — no proprietary packager required. A single unified kernel pipeline automatically handles Codex/Claude/Cursor Agent Plugins (`plugin.json`, `.codex-plugin/plugin.json`, `mcp.json`, `skills/*/SKILL.md`, `hooks/hooks.json`), Fabushi Web/WASM plugins, plain static HTML/JS/CSS folders (`index.html`), and pure `SKILL.md` skill packs.",
+            "Added a one-click '↑ Upload Plugin (.zip / .tar.gz)' workflow and inline Inspection Preview Card in Marketplace → Plugins and Skills: automatically strips wrapper root folders and OS/VCS junk (`__MACOSX`, `.DS_Store`, `.git`), previews detected plugin type, bundled skills, MCP servers, hook trust warnings, and security scan status, and upon local install automatically activates skills in `~/.fabushi/skills/`, registers MCP servers into Fabushi MCP Hub, and launches the plugin immediately — or submits it directly to the Fabushi Store."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Migrated legacy `.fapp` packages to standard `.zip` archives end-to-end across canonical MIME type (`application/zip`), catalog download URLs (`/{version}.zip`), cloud repo preview URLs (`/repo/preview.zip`), CLI `pack` / `verify` / `install` / `publish` defaults, and Desktop UI copy, while retaining seamless read-only backward compatibility for legacy `.fapp` routes and blobs.",
+            "Preserved strict fail-closed security invariants across all archive formats: Trojan-Zip central directory checks, zip-slip and symlink/hardlink rejection, bounded zip/gzip bomb extraction, full-archive HTML and `SKILL.md` prompt-injection scanning, SSRF-checked MCP endpoints, A/B slot rollback, and strict cryptographic verification whenever an archive already carries `integrity.sha256` or `signature.ed25519`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.46.3",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.46.3",

@@ -35,8 +35,9 @@ use fabushi_harness::apps::{
     LocalAiReviewAttestation, MAX_FAPP_COMPRESSED_BYTES, OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS,
     PackageError, PreflightError, ReviewDecision, SemVer, SubmissionGateError, SubmissionGateInput,
     WebInspectError, WebsiteInspectionReport, canonicalize_verifiable_domain,
-    compute_hosted_url_content_sha256, evaluate_submission_gate, inspect_and_verify_fapp,
-    is_apex_www_counterpart, is_valid_app_id, normalize_public_https_url, run_preflight_fapp,
+    compute_hosted_url_content_sha256, evaluate_submission_gate, generate_ed25519_keypair,
+    inspect_and_verify_fapp, is_apex_www_counterpart, is_valid_app_id,
+    normalize_plugin_archive_for_store_publish, normalize_public_https_url, run_preflight_fapp,
     run_preflight_hosted_url, sha256_hex, validate_manifest, verify_bytes_sha256_ct,
     verify_review_attestation, verifying_key_from_hex,
 };
@@ -198,7 +199,7 @@ fn normalize_catalog_category(raw: &str) -> String {
 }
 
 fn package_download_url(app_id: &str, version: &str) -> String {
-    format!("/api/v1/fabushi/apps/packages/{app_id}/{version}.fapp")
+    format!("/api/v1/fabushi/apps/packages/{app_id}/{version}.zip")
 }
 
 fn normalize_etag(tag: &str) -> &str {
@@ -921,11 +922,14 @@ pub async fn apps_packages_download(
             &format!("Invalid reverse-DNS app_id `{app_id}`"),
         );
     }
-    let Some(version) = version_fapp.strip_suffix(".fapp") else {
+    let Some(version) = version_fapp
+        .strip_suffix(".zip")
+        .or_else(|| version_fapp.strip_suffix(".fapp"))
+    else {
         return err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_package_filename",
-            "Package download path must end with `.fapp` (e.g. `1.4.0.fapp`)",
+            "Package download path must end with `.zip` (or legacy `.fapp`, e.g. `1.4.0.zip`)",
         );
     };
     if SemVer::parse(version).is_none() {
@@ -1034,7 +1038,7 @@ pub async fn apps_packages_download(
         return resp;
     }
 
-    let safe_filename: String = format!("{}-{}.fapp", blob.meta.slug, blob.meta.version)
+    let safe_filename: String = format!("{}-{}.zip", blob.meta.slug, blob.meta.version)
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
         .collect();
@@ -1071,22 +1075,39 @@ pub async fn apps_packages_download(
 pub async fn apps_packages_publish(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if body.is_empty() {
         return err_resp(
             StatusCode::BAD_REQUEST,
             "empty_package",
-            "Request body must contain a signed `.fapp` archive",
+            "Request body must contain a plugin archive (.zip, .tar.gz, or legacy .fapp)",
         );
     }
 
     let is_admin = caller_is_admin(&state, auth.user_id);
     let policy = build_publish_verification_policy(is_admin);
-    let verified = match inspect_and_verify_fapp(&body, &policy) {
+    let filename_hint = headers
+        .get("x-fabushi-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ingest_key = generate_ed25519_keypair().ok();
+    let ingest_signer = ingest_key
+        .as_ref()
+        .map(|(sk, _)| (sk, "fabushi-community-ingest-v1"));
+    let normalized = match normalize_plugin_archive_for_store_publish(
+        &body,
+        filename_hint,
+        ingest_signer,
+        &policy,
+    ) {
         Ok(pkg) => pkg,
         Err(err) => return map_package_err(err),
     };
+    let verified = normalized.verified;
+    let canonical_bytes = normalized.canonical_zip_bytes;
 
     let trust_tier = parse_trust_tier(verified.manifest.trust_tier.as_str());
     if trust_tier == AppTrustTier::LocalDev {
@@ -1116,10 +1137,10 @@ pub async fn apps_packages_publish(
         );
     }
 
-    // Close direct-publish bypass: non-admin community `.fapp` uploads MUST pass server-side
-    // SAST preflight and enter `pending_admin_review` rather than auto-publishing live.
+    // Close direct-publish bypass: non-admin community uploads MUST pass server-side
+    // SAST preflight and official AI moderation before publishing live.
     if !is_admin {
-        let analysis = match run_preflight_fapp(&body, &policy) {
+        let analysis = match run_preflight_fapp(&canonical_bytes, &policy) {
             Ok(a) => a,
             Err(err) => return map_preflight_err(err),
         };
@@ -1128,7 +1149,7 @@ pub async fn apps_packages_publish(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "preflight_blocked",
                 &format!(
-                    "Server-side preflight rejected `.fapp` archive: {}",
+                    "Server-side preflight rejected plugin archive: {}",
                     format_blocker_summary(&analysis.report.blockers)
                 ),
             );
@@ -1161,7 +1182,9 @@ pub async fn apps_packages_publish(
             name: "manifest.json".to_string(),
             content: manifest_snippet,
         }];
-        artifacts.extend(crate::routes::moderation::extract_fapp_archive_code_artifacts(&body));
+        artifacts.extend(crate::routes::moderation::extract_fapp_archive_code_artifacts(
+            &canonical_bytes,
+        ));
         let submission = fabushi_harness::moderation::ModerationSubmission {
             domain,
             target_id: normalized_manifest.id.clone(),
@@ -1176,6 +1199,8 @@ pub async fn apps_packages_publish(
                 "version": normalized_manifest.version,
                 "category": normalized_manifest.category,
                 "distribution_kind": "fappBundle",
+                "package_kind": normalized.package_kind.as_str(),
+                "source_format": normalized.source_format.as_str(),
             })),
         };
         if let Err(resp) =
@@ -1196,7 +1221,7 @@ pub async fn apps_packages_publish(
         trust_tier,
         sha256: &verified.package_sha256,
         manifest_json: &manifest_json,
-        package_bytes: &body,
+        package_bytes: &canonical_bytes,
         publisher_user_id: auth.user_id.0 as i64,
         published_at_ms: now_ms,
     };
@@ -1240,7 +1265,7 @@ pub async fn apps_packages_publish(
         meta.distribution_kind,
         &meta.status,
         MiniAppReleaseChannel::Stable,
-        &body,
+        &canonical_bytes,
         None,
     ) {
         tracing::warn!(

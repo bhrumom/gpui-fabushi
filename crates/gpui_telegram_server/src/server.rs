@@ -3113,8 +3113,13 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
                         tower_http::compression::predicate::NotForContentType::new(
                             "application/vnd.ipld.car",
                         ),
-                        tower_http::compression::predicate::NotForContentType::new(
-                            gpui_telegram_proto::miniapp_package_contracts::FABUSHI_FAPP_MIME_TYPE,
+                        tower_http::compression::predicate::Predicate::and(
+                            tower_http::compression::predicate::NotForContentType::new(
+                                gpui_telegram_proto::miniapp_package_contracts::FABUSHI_FAPP_MIME_TYPE,
+                            ),
+                            tower_http::compression::predicate::NotForContentType::new(
+                                gpui_telegram_proto::miniapp_package_contracts::FABUSHI_LEGACY_FAPP_MIME_TYPE,
+                            ),
                         ),
                     ),
                 ),

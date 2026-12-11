@@ -65,3 +65,6 @@ tempfile = "3"
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
 gpui_telegram_client = { workspace = true }
+flate2 = "1"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }

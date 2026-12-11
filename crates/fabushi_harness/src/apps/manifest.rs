@@ -17,8 +17,8 @@ pub const FABUSHI_HOST_PROTOCOL_V1: &str = "fabushi.host.v1";
 /// Current Host API SemVer supported by `fabushi_harness`.
 pub const FABUSHI_HOST_API_VERSION: &str = "1.0.0";
 
-/// Canonical MIME type for `.fapp` archives.
-pub const FABUSHI_FAPP_MIME_TYPE: &str = "application/vnd.fabushi.app+zip";
+/// Canonical MIME type for Fabushi standard plugin ZIP archives.
+pub const FABUSHI_FAPP_MIME_TYPE: &str = "application/zip";
 
 /// Canonical custom URI scheme for verified offline `.fapp` asset serving.
 pub const FABUSHI_APP_URI_SCHEME: &str = "fabushi-app";

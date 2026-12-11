@@ -19,6 +19,10 @@
 //!   and WebMCP `FabushiToolCatalog` + `DurableWorkflow` activation.
 //! - [`mobile_ffi`]: Thread-safe UniFFI-ready [`FabushiMobileAppCore`] for iOS & Android hosts.
 
+pub mod archive_ingest;
+mod archive_metadata;
+pub mod archive_normalize;
+mod archive_synth;
 pub mod category;
 pub mod domain_verify;
 mod domain_verify_parse;
@@ -64,6 +68,8 @@ mod web_inspect_html;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_archive_ingest;
+#[cfg(test)]
 mod tests_auth_payments;
 #[cfg(test)]
 mod tests_ecosystem;
@@ -78,6 +84,16 @@ mod tests_security;
 #[cfg(test)]
 mod tests_wasm_headless;
 
+pub use archive_ingest::{
+    ExtractedPluginArchive, FABUSHI_LEGACY_FAPP_MIME_TYPE, FABUSHI_PLUGIN_ARCHIVE_EXTENSIONS,
+    PluginArchiveFormat, PluginHookSpec, PluginMcpServerSpec, PluginPackageKind, PluginSkillAsset,
+    detect_archive_format, extract_standard_archive, is_supported_plugin_archive_filename,
+};
+pub use archive_normalize::{
+    NormalizedPluginPackage, PluginArchivePreviewReport, PluginSkillSummary,
+    ingest_and_normalize_plugin_archive, normalize_plugin_archive_for_local_install,
+    normalize_plugin_archive_for_store_publish,
+};
 pub use category::{
     CANONICAL_MINIAPP_CATEGORIES, DEFAULT_MINIAPP_CATEGORY, is_game_miniapp_category,
     miniapp_category_display_label, miniapp_category_matches_filter, normalize_miniapp_category,

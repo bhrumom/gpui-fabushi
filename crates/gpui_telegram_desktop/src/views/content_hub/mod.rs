@@ -291,6 +291,11 @@ pub enum ContentHubEvent {
     MiniAppStudioPrepareFappDraft {
         path: String,
     },
+    PickAndImportPluginArchive,
+    ConfirmImportPluginArchive {
+        publish_to_store: bool,
+    },
+    CancelImportPluginArchive,
     MiniAppStudioConfirmOfficialReview {
         draft_id: String,
     },
@@ -576,8 +581,21 @@ pub struct ContentHubWorkspace {
     pub publish_modal: PublishReviewModalState,
     pub miniapp_publish_modal: MiniAppPublishModalState,
     pub miniapp_gov: MiniAppGovernanceState,
+    pub pending_plugin_archive_import: Option<PendingPluginArchiveImport>,
+    pub plugin_archive_import_error: Option<String>,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
+}
+
+/// Staged preview of a user-selected standard plugin archive (`.zip`, `.tar.gz`, `.tgz`, `.tar`,
+/// or legacy `.fapp`) awaiting confirmation to install locally or publish to the store.
+#[derive(Debug, Clone)]
+pub struct PendingPluginArchiveImport {
+    pub source_path: String,
+    pub file_name: String,
+    pub preview: fabushi_harness::apps::PluginArchivePreviewReport,
+    pub is_installing: bool,
+    pub error: Option<String>,
 }
 
 impl EventEmitter<ContentHubEvent> for ContentHubWorkspace {}
@@ -653,6 +671,8 @@ impl ContentHubWorkspace {
             publish_modal,
             miniapp_publish_modal,
             miniapp_gov: MiniAppGovernanceState::default(),
+            pending_plugin_archive_import: None,
+            plugin_archive_import_error: None,
             palette,
             language_id,
         }

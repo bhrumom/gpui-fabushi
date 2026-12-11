@@ -23,9 +23,10 @@ use fabushi_harness::apps::{
     HostAuthPaymentDelegate, HostBridgeDispatcher, HostBridgeRequest, HostBridgeResponse,
     HostShellAction, HostedInstalledAppRecord, HostedInstallerError, HostedWebBridgeMode,
     HostedWebOwnershipMode, InstallOptions, InstallOutcome, InstalledAppDesiredState,
-    InstalledAppRecord, InstalledAppStatus, InstallerError, PackageInspectionReport,
-    PermissionDiffReport, RPC_ERR_INVALID_REQUEST, SyncMergeReport, SyncStoreError, VerifiedAsset,
-    validate_manifest, verifying_key_from_hex,
+    InstalledAppRecord, InstalledAppStatus, InstallerError, NormalizedPluginPackage,
+    PackageInspectionReport, PermissionDiffReport, PluginArchivePreviewReport,
+    RPC_ERR_INVALID_REQUEST, SyncMergeReport, SyncStoreError, VerifiedAsset, validate_manifest,
+    verifying_key_from_hex,
 };
 use fabushi_harness::brand::BrandConfigPaths;
 use fabushi_harness::tools::catalog::FabushiToolCatalog;
@@ -129,10 +130,21 @@ impl PendingPermissionDiffGate {
     }
 }
 
-/// Outcome of attempting to install or upgrade a `.fapp` through [`DesktopFappHost`].
+/// Outcome of attempting to install or upgrade a package through [`DesktopFappHost`].
 #[derive(Debug, Clone)]
 pub enum DesktopFappInstallResult {
     Installed(InstallOutcome),
+    PendingPermissionDiff(PendingPermissionDiffGate),
+}
+
+/// Outcome of installing any standard plugin archive (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or
+/// legacy `.fapp`) through [`DesktopFappHost`], preserving discovered skills, MCP servers, and hooks.
+#[derive(Debug, Clone)]
+pub enum DesktopStandardPluginInstallResult {
+    Installed {
+        outcome: InstallOutcome,
+        normalized: NormalizedPluginPackage,
+    },
     PendingPermissionDiff(PendingPermissionDiffGate),
 }
 
@@ -551,7 +563,14 @@ impl DesktopFappHost {
             .ok_or_else(|| InstallerError::AppNotFound {
                 app_id: "<no-pending-permission-diff>".to_string(),
             })?;
-        let policy = self.verification_policy();
+        let mut policy = self.verification_policy();
+        if self
+            .installer
+            .get_installed(&gate.app_id)
+            .is_some_and(|rec| rec.trust_tier == AppTrustTier::LocalDev)
+        {
+            policy.allow_unsigned_local_dev = true;
+        }
         let options = InstallOptions {
             approved_permission_diff: true,
             granted_capabilities: None,
@@ -726,6 +745,77 @@ impl DesktopFappHost {
     /// Installs an explicit local-development preview `.fapp` bundle (created during Bot co-creation
     /// in `~/.fabushi/miniapp-studio/<slug>/`) using a temporary preview-only verification policy
     /// with `allow_unsigned_local_dev = true`, without mutating the store install policy.
+    /// Inspects and normalizes ANY standard plugin archive (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or
+    /// legacy `.fapp`) — including Codex/Claude `plugin.json` + `skills/` + `mcp.json`, plain
+    /// static web zips, and pure skill packs — without mutating disk.
+    pub fn inspect_standard_plugin_archive(
+        &self,
+        raw_bytes: &[u8],
+        file_name_hint: Option<&str>,
+    ) -> Result<(NormalizedPluginPackage, PluginArchivePreviewReport), InstallerError> {
+        let policy = self.verification_policy();
+        self.installer
+            .inspect_standard_archive(raw_bytes, file_name_hint, &policy)
+    }
+
+    /// Transactionally installs ANY standard plugin archive (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or
+    /// legacy `.fapp`) into the Desktop A/B slot host, surfacing a [`PendingPermissionDiffGate`] on
+    /// capability escalation and returning discovered Skills / MCP Servers / Hooks metadata for
+    /// immediate activation in Fabushi.
+    pub fn install_standard_plugin_archive_with_gate(
+        &self,
+        raw_bytes: &[u8],
+        file_name_hint: Option<&str>,
+        pin_nav_rail: bool,
+    ) -> Result<DesktopStandardPluginInstallResult, InstallerError> {
+        let policy = self.verification_policy();
+        let (normalized, preview) =
+            self.installer
+                .inspect_standard_archive(raw_bytes, file_name_hint, &policy)?;
+        let mut install_policy = policy;
+        if normalized.verified.manifest.trust_tier == AppTrustTier::LocalDev {
+            install_policy.allow_unsigned_local_dev = true;
+        }
+        install_policy.allow_self_signed_community = true;
+        let options = InstallOptions {
+            approved_permission_diff: false,
+            granted_capabilities: None,
+            platform: AppPlatform::Desktop,
+            host_api_version: FABUSHI_HOST_API_VERSION.to_string(),
+            pin_nav_rail,
+        };
+        match self.installer.install_from_bytes(
+            &normalized.canonical_zip_bytes,
+            &install_policy,
+            &options,
+        ) {
+            Ok(outcome) => {
+                *self.pending_permission_diff.lock() = None;
+                self.after_install_or_activate(&outcome.record);
+                Ok(DesktopStandardPluginInstallResult::Installed {
+                    outcome,
+                    normalized,
+                })
+            }
+            Err(InstallerError::PermissionDiffApprovalRequired { diff }) => {
+                let gate = PendingPermissionDiffGate {
+                    app_id: preview.app_id,
+                    app_name: preview.name,
+                    from_version: diff.from_version.clone(),
+                    to_version: diff.to_version.clone(),
+                    diff,
+                    package_bytes: normalized.canonical_zip_bytes,
+                    pin_nav_rail,
+                };
+                *self.pending_permission_diff.lock() = Some(gate.clone());
+                Ok(DesktopStandardPluginInstallResult::PendingPermissionDiff(
+                    gate,
+                ))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub fn install_local_dev_preview_package(
         &self,
         fapp_bytes: &[u8],
@@ -741,9 +831,12 @@ impl DesktopFappHost {
             host_api_version: FABUSHI_HOST_API_VERSION.to_string(),
             pin_nav_rail,
         };
-        let outcome = self
-            .installer
-            .install_from_bytes(fapp_bytes, &preview_policy, &options)?;
+        let (outcome, _normalized) = self.installer.install_standard_archive(
+            fapp_bytes,
+            None,
+            &preview_policy,
+            &options,
+        )?;
         self.after_install_or_activate(&outcome.record);
         Ok(outcome)
     }

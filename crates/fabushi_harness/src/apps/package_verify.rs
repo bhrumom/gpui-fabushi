@@ -267,8 +267,8 @@ pub(super) fn scan_verified_package_files(
             })?;
         }
 
-        // 4. Static scan bundled web HTML/JS for dangerous schemes & disallowed hosts.
-        if path.starts_with("ui/web/") && (path.ends_with(".html") || path.ends_with(".htm")) {
+        // 4. Static scan ALL bundled HTML files for dangerous schemes & disallowed hosts.
+        if path.ends_with(".html") || path.ends_with(".htm") {
             if let Ok(text) = std::str::from_utf8(bytes) {
                 scan_web_html_security(path, text, manifest, &mut findings);
             }

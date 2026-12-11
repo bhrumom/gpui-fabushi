@@ -116,6 +116,10 @@ pub fn router() -> Router<Arc<AppState>> {
             post(apps_repo_revert).layer(DefaultBodyLimit::max(MAX_REPO_CONTROL_BODY_BYTES)),
         )
         .route(
+            "/api/v1/fabushi/apps/{app_id}/repo/preview.zip",
+            get(apps_repo_preview_fapp),
+        )
+        .route(
             "/api/v1/fabushi/apps/{app_id}/repo/preview.fapp",
             get(apps_repo_preview_fapp),
         )
@@ -376,7 +380,7 @@ pub async fn apps_repo_preview_fapp(
     };
     let digest = sha256_hex(&fapp_bytes);
     let short_rev: String = rev_id.chars().take(12).collect();
-    let safe_filename: String = format!("{}-preview-{short_rev}.fapp", repo.slug)
+    let safe_filename: String = format!("{}-preview-{short_rev}.zip", repo.slug)
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
         .collect();

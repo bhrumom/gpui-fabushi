@@ -91,7 +91,7 @@ impl FappServerEndpoints {
         let id = validate_endpoint_app_id(app_id)?;
         let ver = validate_endpoint_version(version)?;
         Ok(format!(
-            "{}/api/v1/fabushi/apps/packages/{id}/{ver}.fapp",
+            "{}/api/v1/fabushi/apps/packages/{id}/{ver}.zip",
             self.base_url
         ))
     }

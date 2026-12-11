@@ -942,7 +942,7 @@ fn render_my_submission_card(
                                 AppDistributionKind::HostedUrl => {
                                     tr_str(lang, "网站应用", "Web App")
                                 }
-                                AppDistributionKind::FappBundle => ".fapp",
+                                AppDistributionKind::FappBundle => ".zip",
                             },
                             ob.text_secondary(),
                             ob.bg_control_active(),
@@ -1391,7 +1391,7 @@ fn render_admin_queue_item_card(
                             )
                         } else {
                             badge_pill(
-                                ".fapp",
+                                ".zip",
                                 ob.text_secondary(),
                                 ob.bg_surface(),
                                 ob.border_hairline(),

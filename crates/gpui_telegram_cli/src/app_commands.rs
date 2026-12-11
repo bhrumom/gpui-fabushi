@@ -17,9 +17,10 @@ use fabushi_harness::apps::{
     HeadlessWasmOutcome, HostBridgeDispatcher, INTEGRITY_PATH, InstallOptions, InstalledAppStatus,
     InstallerError, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES,
     MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, SIGNATURE_PATH,
-    SlashCommandContribution, generate_ed25519_keypair, init_miniapp_git_repo,
-    inspect_and_verify_fapp, sha256_hex, signing_key_from_hex, validate_manifest,
-    validate_safe_archive_rel_path, verify_bytes_sha256_ct, verifying_key_from_hex,
+    SlashCommandContribution, extract_standard_archive, generate_ed25519_keypair,
+    inspect_and_verify_fapp, init_miniapp_git_repo, normalize_plugin_archive_for_local_install,
+    sha256_hex, signing_key_from_hex, validate_manifest, validate_safe_archive_rel_path,
+    verify_bytes_sha256_ct, verifying_key_from_hex,
 };
 use fabushi_harness::miniapp::{
     DEFAULT_HEADLESS_MAX_FILE_BYTES, WebMcpFileResolutionPolicy,
@@ -423,7 +424,7 @@ pub async fn execute_fapp_op(
             };
 
             let out_path = out.map(PathBuf::from).unwrap_or_else(|| {
-                root.join(format!("{}-{}.fapp", manifest.slug, manifest.version))
+                root.join(format!("{}-{}.zip", manifest.slug, manifest.version))
             });
             if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent).map_err(|e| CliError::Execution(e.to_string()))?;
@@ -536,23 +537,58 @@ pub async fn execute_fapp_op(
                 allow_local_dev,
                 allow_community,
             )?;
-            let verified = inspect_and_verify_fapp(&bytes, &policy).map_err(map_pkg_err)?;
-            render(
-                opts,
-                json!({
-                    "verified": true,
-                    "appId": verified.manifest.id,
-                    "slug": verified.manifest.slug,
-                    "name": verified.manifest.name,
-                    "version": verified.manifest.version,
-                    "trustTier": verified.manifest.trust_tier,
-                    "verifiedKeyId": verified.verified_key_id,
-                    "fileCount": verified.files.len(),
-                    "sha256": verified.package_sha256,
-                    "securityPassed": verified.security_scan.passed,
-                    "findingsCount": verified.security_scan.findings.len()
-                }),
-            )
+            let extracted =
+                extract_standard_archive(&bytes, Some(&package)).map_err(map_pkg_err)?;
+            if extracted.had_integrity_or_signature {
+                let verified = inspect_and_verify_fapp(&bytes, &policy).map_err(map_pkg_err)?;
+                render(
+                    opts,
+                    json!({
+                        "verified": true,
+                        "appId": verified.manifest.id,
+                        "slug": verified.manifest.slug,
+                        "name": verified.manifest.name,
+                        "version": verified.manifest.version,
+                        "trustTier": verified.manifest.trust_tier,
+                        "verifiedKeyId": verified.verified_key_id,
+                        "fileCount": verified.files.len(),
+                        "sha256": verified.package_sha256,
+                        "securityPassed": verified.security_scan.passed,
+                        "findingsCount": verified.security_scan.findings.len(),
+                        "sourceFormat": extracted.format.as_str()
+                    }),
+                )
+            } else {
+                let normalized = normalize_plugin_archive_for_local_install(
+                    &bytes,
+                    Some(&package),
+                    &policy,
+                )
+                .map_err(map_pkg_err)?;
+                let verified = &normalized.verified;
+                render(
+                    opts,
+                    json!({
+                        "verified": true,
+                        "appId": verified.manifest.id,
+                        "slug": verified.manifest.slug,
+                        "name": verified.manifest.name,
+                        "version": verified.manifest.version,
+                        "trustTier": verified.manifest.trust_tier,
+                        "verifiedKeyId": verified.verified_key_id,
+                        "fileCount": verified.files.len(),
+                        "sha256": verified.package_sha256,
+                        "securityPassed": verified.security_scan.passed,
+                        "findingsCount": verified.security_scan.findings.len(),
+                        "sourceFormat": normalized.source_format.as_str(),
+                        "packageKind": normalized.package_kind.as_str(),
+                        "skillsCount": normalized.discovered_skills.len(),
+                        "mcpServersCount": normalized.discovered_mcp_servers.len(),
+                        "hooksCount": normalized.discovered_hooks.len(),
+                        "autoGeneratedManifest": normalized.auto_generated_manifest
+                    }),
+                )
+            }
         }
         FappCliOp::Install {
             package,
@@ -578,13 +614,55 @@ pub async fn execute_fapp_op(
                 pin_nav_rail: pin,
                 ..InstallOptions::default()
             };
-            let outcome = installer
-                .install_from_bytes(&bytes, &policy, &install_opts)
-                .map_err(map_inst_err)?;
-            render(
-                opts,
-                serde_json::to_value(&outcome).map_err(|e| CliError::Execution(e.to_string()))?,
-            )
+            let extracted =
+                extract_standard_archive(&bytes, Some(&package)).map_err(map_pkg_err)?;
+            if extracted.had_integrity_or_signature {
+                let outcome = installer
+                    .install_from_bytes(&bytes, &policy, &install_opts)
+                    .map_err(map_inst_err)?;
+                render(
+                    opts,
+                    serde_json::to_value(&outcome)
+                        .map_err(|e| CliError::Execution(e.to_string()))?,
+                )
+            } else {
+                let (outcome, normalized) = installer
+                    .install_standard_archive(&bytes, Some(&package), &policy, &install_opts)
+                    .map_err(map_inst_err)?;
+                let mut val = serde_json::to_value(&outcome)
+                    .map_err(|e| CliError::Execution(e.to_string()))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "sourceFormat".to_string(),
+                        json!(normalized.source_format.as_str()),
+                    );
+                    obj.insert(
+                        "packageKind".to_string(),
+                        json!(normalized.package_kind.as_str()),
+                    );
+                    obj.insert(
+                        "discoveredSkills".to_string(),
+                        json!(
+                            normalized
+                                .discovered_skills
+                                .iter()
+                                .map(|s| s.slug.as_str())
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                    obj.insert(
+                        "discoveredMcpServers".to_string(),
+                        json!(
+                            normalized
+                                .discovered_mcp_servers
+                                .iter()
+                                .map(|m| m.name.as_str())
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                }
+                render(opts, val)
+            }
         }
         FappCliOp::List { apps_dir } => {
             let installer = open_installer(apps_dir.as_deref())?;
@@ -860,7 +938,7 @@ pub async fn execute_fapp_op(
             };
 
             let out_path = out.map(PathBuf::from).unwrap_or_else(|| {
-                PathBuf::from(format!("{FLAGSHIP_APP_ID}-{FLAGSHIP_APP_VERSION}.fapp"))
+                PathBuf::from(format!("{FLAGSHIP_APP_ID}-{FLAGSHIP_APP_VERSION}.zip"))
             });
             if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent).map_err(|e| CliError::Execution(e.to_string()))?;

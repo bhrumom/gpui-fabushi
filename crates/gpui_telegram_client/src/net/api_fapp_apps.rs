@@ -78,7 +78,10 @@ pub(crate) fn validate_fapp_app_id(raw: &str) -> Result<&str, HttpClientError> {
 
 fn normalize_fapp_version(raw: &str) -> Result<&str, HttpClientError> {
     let trimmed = raw.trim();
-    let version = trimmed.strip_suffix(".fapp").unwrap_or(trimmed);
+    let version = trimmed
+        .strip_suffix(".zip")
+        .or_else(|| trimmed.strip_suffix(".fapp"))
+        .unwrap_or(trimmed);
     let chars_ok = version
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
@@ -281,7 +284,7 @@ impl HttpClient {
         let app_id = validate_fapp_app_id(app_id)?;
         let version = normalize_fapp_version(version)?;
         let path = format!(
-            "/api/v1/fabushi/apps/packages/{}/{}.fapp",
+            "/api/v1/fabushi/apps/packages/{}/{}.zip",
             percent_encode_rfc3986(app_id),
             percent_encode_rfc3986(version)
         );
@@ -1209,7 +1212,7 @@ mod tests {
 
         let router = Router::new()
             .route(
-                "/api/v1/fabushi/apps/packages/com.example.ok/1.0.0.fapp",
+                "/api/v1/fabushi/apps/packages/com.example.ok/1.0.0.zip",
                 get(move || {
                     let body = p_ok.clone();
                     let sha = sha_ok.clone();
@@ -1228,7 +1231,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/v1/fabushi/apps/packages/com.example.mismatch/1.0.0.fapp",
+                "/api/v1/fabushi/apps/packages/com.example.mismatch/1.0.0.zip",
                 get(move || {
                     let body = p_bad.clone();
                     async move {
@@ -1244,7 +1247,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/v1/fabushi/apps/packages/com.example.nonutf8/1.0.0.fapp",
+                "/api/v1/fabushi/apps/packages/com.example.nonutf8/1.0.0.zip",
                 get(move || {
                     let body = p_non_utf8.clone();
                     async move {
@@ -1258,7 +1261,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/v1/fabushi/apps/packages/com.example.malformed/1.0.0.fapp",
+                "/api/v1/fabushi/apps/packages/com.example.malformed/1.0.0.zip",
                 get(move || {
                     let body = p_short.clone();
                     async move {
@@ -1272,7 +1275,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/v1/fabushi/apps/packages/com.example.stream/1.0.0.fapp",
+                "/api/v1/fabushi/apps/packages/com.example.stream/1.0.0.zip",
                 get(|| async { (StatusCode::OK, vec![b'x'; 2048]).into_response() }),
             );
 

@@ -1036,8 +1036,8 @@ fn render_distribution_filter_pills(
         (
             Some(AppDistributionKind::FappBundle),
             "fapp",
-            ".fapp 应用",
-            ".fapp Apps",
+            "插件压缩包 (.zip)",
+            "Plugin Archives (.zip)",
         ),
         (
             Some(AppDistributionKind::HostedUrl),
@@ -1253,7 +1253,7 @@ fn render_store_dual_track_card(
     let dist_label = if is_hosted {
         tr_str(lang, "网站应用", "Web App")
     } else {
-        ".fapp"
+        ".zip"
     };
     let primary_label = if is_hosted {
         if is_hosted_installed {
@@ -2064,6 +2064,10 @@ pub fn render_plugins_embedded_body(
         .cloned()
         .collect();
 
+    let pending_import = ws.pending_plugin_archive_import.clone();
+    let import_error = ws.plugin_archive_import_error.clone();
+    let danger = ob.danger();
+
     let content_col = div()
         .w_full()
         .flex()
@@ -2101,8 +2105,8 @@ pub fn render_plugins_embedded_body(
                                         .text_color(ob.text_muted())
                                         .child(tr_str(
                                             &lang,
-                                            "本地离线运行的 .fapp 插件包，可在独立标签页中与在线小程序同时运行，互不覆盖",
-                                            "Offline .fapp plugin packages that run locally in independent tabs alongside online Mini Apps without overwriting them.",
+                                            "支持直接上传标准 .zip / .tar.gz 插件压缩包（兼容 Codex / Agent 插件、技能包与 Web 小程序），在独立标签页中本地运行",
+                                            "Upload standard .zip / .tar.gz plugin archives (Codex/Agent plugins, Skill packs, or Web MiniApps) and run them locally in independent tabs.",
                                         )),
                                 ),
                         )
@@ -2114,6 +2118,23 @@ pub fn render_plugins_embedded_body(
                                 .gap(px(8.0))
                                 .child(
                                     openbot_primary_cta_btn(
+                                        "plugins-upload-archive-btn",
+                                        tr_str(
+                                            &lang,
+                                            "↑ 上传插件压缩包 (.zip / .tar.gz)",
+                                            "↑ Upload Plugin (.zip / .tar.gz)",
+                                        ),
+                                        pal,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _, _, cx| {
+                                            cx.emit(ContentHubEvent::PickAndImportPluginArchive);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    openbot_secondary_btn(
                                         "plugins-embedded-submit-btn",
                                         tr_str(&lang, "+ 发布插件", "+ Submit Plugin"),
                                         pal,
@@ -2171,7 +2192,7 @@ pub fn render_plugins_embedded_body(
                             render_editable_field_box(
                                 "content-hub-catalog-search-input",
                                 &search_field,
-                                tr_str(&lang, "搜索离线 .fapp 插件…", "Search offline .fapp plugins…"),
+                                tr_str(&lang, "搜索插件 (.zip / .tar.gz)…", "Search plugins…"),
                                 search_focused,
                                 false,
                                 pal,
@@ -2188,10 +2209,55 @@ pub fn render_plugins_embedded_body(
                         ),
                 ),
         )
+        .when_some(import_error, |col, err| {
+            col.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .bg(Rgba { a: 0.12, ..danger })
+                    .border_1()
+                    .border_color(Rgba { a: 0.30, ..danger })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .text_color(danger)
+                            .child(err),
+                    )
+                    .child(
+                        openbot_secondary_btn(
+                            "plugins-import-err-dismiss",
+                            tr_str(&lang, "关闭", "Dismiss"),
+                            pal,
+                        )
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .text_size(px(11.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.plugin_archive_import_error = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+        })
+        .when_some(pending_import, |col, staged| {
+            col.child(render_plugin_archive_import_preview_card(
+                &staged, pal, &lang, cx,
+            ))
+        })
         .when(!installed_plugins.is_empty(), |inner| {
             inner
                 .child(apple_shelf_header(
-                    tr_str(&lang, "已安装插件 (.fapp)", "Installed Plugins (.fapp)"),
+                    tr_str(&lang, "已安装插件", "Installed Plugins"),
                     Some(format!(
                         "{} {}",
                         installed_plugins.len(),
@@ -2308,7 +2374,7 @@ pub fn render_plugins_embedded_body(
         .when(!remote_plugins.is_empty(), |inner| {
             inner
                 .child(apple_shelf_header(
-                    tr_str(&lang, "官方插件商店 (.fapp)", "Official Plugin Store (.fapp)"),
+                    tr_str(&lang, "官方插件商店 (.zip)", "Official Plugin Store (.zip)"),
                     Some(format!(
                         "{} {}",
                         remote_plugins.len(),
@@ -2336,25 +2402,27 @@ pub fn render_plugins_embedded_body(
         })
         .when(installed_plugins.is_empty() && remote_plugins.is_empty(), |inner| {
             let cta = openbot_primary_cta_btn(
-                "plugins-empty-submit-btn",
-                tr_str(&lang, "+ 发布插件", "+ Submit Plugin"),
+                "plugins-empty-upload-btn",
+                tr_str(
+                    &lang,
+                    "↑ 上传插件压缩包 (.zip / .tar.gz)",
+                    "↑ Upload Plugin (.zip / .tar.gz)",
+                ),
                 pal,
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, _, _, cx| {
-                    cx.emit(ContentHubEvent::OpenMiniAppPublishStudio {
-                        initial_tab: MiniAppStudioTab::FappPackage,
-                    });
+                    cx.emit(ContentHubEvent::PickAndImportPluginArchive);
                 }),
             );
             inner.child(empty_state_card_shell(
                 IconName::MarketplacePlug,
-                tr_str(&lang, "暂无离线插件 (.fapp)", "No Offline Plugins Yet"),
+                tr_str(&lang, "暂无本地插件", "No Local Plugins Yet"),
                 tr_str(
                     &lang,
-                    "离线 .fapp 插件包支持断网运行、本地 WASM 加速，并可与在线小程序同时在独立标签页中运行。",
-                    "Offline .fapp plugins run locally with WASM acceleration and coexist side-by-side with online Mini Apps in independent tabs.",
+                    "直接上传标准 .zip / .tar.gz 压缩包即可安装使用（支持 Codex / Claude Agent 插件、技能包与 Web 小程序），在独立标签页中运行。",
+                    "Upload any standard .zip or .tar.gz archive (Codex/Claude Agent plugin, Skill pack, or Web MiniApp) to install and run locally in an independent tab.",
                 ),
                 cta,
                 pal,
@@ -2366,6 +2434,408 @@ pub fn render_plugins_embedded_body(
         .w_full()
         .child(content_col)
         .into_any_element()
+}
+
+/// Renders the inline inspection preview & confirmation card for a user-selected standard plugin
+/// archive (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or legacy `.fapp`).
+fn render_plugin_archive_import_preview_card(
+    staged: &crate::views::content_hub::PendingPluginArchiveImport,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContentHubWorkspace>,
+) -> Div {
+    use crate::views::content_hub::miniapp_publish_modal::badge_pill;
+
+    let ob = pal.openbot_palette();
+    let is_zh = lang.starts_with("zh");
+    let preview = &staged.preview;
+    let succ = ob.success();
+    let warn = ob.warning();
+    let danger = ob.danger();
+    let accent = ob.accent();
+    let is_installing = staged.is_installing;
+
+    let kind_label = preview.package_kind.display_label(is_zh);
+    let format_badge = format!(".{}", preview.source_format.as_str());
+    let scan_ok = preview.security_scan.passed;
+    let file_summary = if is_zh {
+        format!(
+            "{} · {} 个文件 · ID: {}",
+            staged.file_name, preview.file_count, preview.app_id
+        )
+    } else {
+        format!(
+            "{} · {} file(s) · ID: {}",
+            staged.file_name, preview.file_count, preview.app_id
+        )
+    };
+
+    apple_grouped_card(pal)
+        .p(px(16.0))
+        .border_color(Rgba { a: 0.45, ..accent })
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        // Header row: Name + Version + Kind/Format/Security Badges + Cancel
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(15.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(format!("{} v{}", preview.name, preview.version)),
+                                )
+                                .child(badge_pill(
+                                    kind_label,
+                                    accent,
+                                    Rgba { a: 0.14, ..accent },
+                                    Rgba { a: 0.30, ..accent },
+                                ))
+                                .child(badge_pill(
+                                    format_badge,
+                                    ob.text_secondary(),
+                                    ob.bg_control_active(),
+                                    ob.border_hairline(),
+                                ))
+                                .child(if scan_ok {
+                                    badge_pill(
+                                        tr_str(lang, "✓ 安全扫描通过", "✓ Security Scan Passed"),
+                                        succ,
+                                        Rgba { a: 0.14, ..succ },
+                                        Rgba { a: 0.30, ..succ },
+                                    )
+                                } else {
+                                    badge_pill(
+                                        tr_str(lang, "⚠ 存在安全阻断", "⚠ Security Blocked"),
+                                        danger,
+                                        Rgba { a: 0.14, ..danger },
+                                        Rgba { a: 0.32, ..danger },
+                                    )
+                                })
+                                .when(preview.auto_generated_manifest, |row| {
+                                    row.child(badge_pill(
+                                        tr_str(lang, "标准压缩包自动识别", "Auto-Wrapped Archive"),
+                                        ob.text_secondary(),
+                                        ob.bg_control(),
+                                        ob.border_hairline(),
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(ob.text_muted())
+                                .child(file_summary),
+                        ),
+                )
+                .child(
+                    openbot_secondary_btn(
+                        "plugin-import-preview-close",
+                        tr_str(lang, "取消", "Cancel"),
+                        pal,
+                    )
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .text_size(px(11.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _, _, cx| {
+                            cx.emit(ContentHubEvent::CancelImportPluginArchive);
+                        }),
+                    ),
+                ),
+        )
+        // Description
+        .when(!preview.description.trim().is_empty(), |col| {
+            col.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(ob.text_secondary())
+                    .child(preview.description.clone()),
+            )
+        })
+        // Upgrade indicator
+        .when_some(preview.already_installed_version.clone(), |col, old_ver| {
+            col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(Rgba { a: 0.10, ..accent })
+                    .border_1()
+                    .border_color(Rgba { a: 0.25, ..accent })
+                    .text_size(px(11.5))
+                    .text_color(accent)
+                    .child(if is_zh {
+                        format!(
+                            "已安装 v{old_ver}，确认安装将安全升级至 v{}（支持一键回滚）",
+                            preview.version
+                        )
+                    } else {
+                        format!(
+                            "Already installed v{old_ver} — installing will safely upgrade to v{} (A/B rollback supported)",
+                            preview.version
+                        )
+                    }),
+            )
+        })
+        // Bundled Skills
+        .when(!preview.skills.is_empty(), |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(format!(
+                                "{} ({})",
+                                tr_str(
+                                    lang,
+                                    "包含 AI 技能 (安装后自动导入 ~/.fabushi/skills)",
+                                    "Bundled AI Skills (auto-activated on install)"
+                                ),
+                                preview.skills.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(preview.skills.iter().map(|sk| {
+                                badge_pill(
+                                    format!("${} · {}", sk.slug, sk.title),
+                                    succ,
+                                    Rgba { a: 0.12, ..succ },
+                                    Rgba { a: 0.28, ..succ },
+                                )
+                            })),
+                    ),
+            )
+        })
+        // Bundled MCP Servers
+        .when(!preview.mcp_servers.is_empty(), |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(format!(
+                                "{} ({})",
+                                tr_str(
+                                    lang,
+                                    "包含 MCP 服务 (安装后自动接入 MCP Hub)",
+                                    "Bundled MCP Servers (auto-registered on install)"
+                                ),
+                                preview.mcp_servers.len()
+                            )),
+                    )
+                    .children(preview.mcp_servers.iter().map(|srv| {
+                        let target = srv
+                            .url
+                            .as_deref()
+                            .or(srv.command.as_deref())
+                            .unwrap_or("-");
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(badge_pill(
+                                format!("{} [{}]", srv.name, srv.transport.to_uppercase()),
+                                ob.text_primary(),
+                                ob.bg_surface(),
+                                ob.border_hairline(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(ob.text_muted())
+                                    .child(target.to_string()),
+                            )
+                            .when(srv.requires_local_execution, |row| {
+                                row.child(badge_pill(
+                                    tr_str(lang, "仅本机运行", "Local Execution"),
+                                    warn,
+                                    Rgba { a: 0.14, ..warn },
+                                    Rgba { a: 0.30, ..warn },
+                                ))
+                            })
+                    })),
+            )
+        })
+        // Hooks notice
+        .when(!preview.hooks.is_empty(), |col| {
+            col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(Rgba { a: 0.12, ..warn })
+                    .border_1()
+                    .border_color(Rgba { a: 0.30, ..warn })
+                    .text_size(px(11.5))
+                    .text_color(warn)
+                    .child(if is_zh {
+                        format!(
+                            "检测到 {} 条生命周期 Hook（hooks.json）：出于安全隔离策略，导入时不会自动执行外部 Hook 命令，可在信任审查后再启用。",
+                            preview.hooks.len()
+                        )
+                    } else {
+                        format!(
+                            "Detected {} lifecycle hook(s) (hooks.json): hooks are recorded for trust review and never auto-executed on import.",
+                            preview.hooks.len()
+                        )
+                    }),
+            )
+        })
+        // Capabilities & Network Allowlist
+        .when(
+            !preview.required_capabilities.is_empty() || !preview.network_allow_hosts.is_empty(),
+            |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(preview.required_capabilities.iter().map(|cap| {
+                            badge_pill(
+                                format!("cap:{cap}"),
+                                ob.text_secondary(),
+                                ob.bg_control_active(),
+                                ob.border_hairline(),
+                            )
+                        }))
+                        .children(preview.network_allow_hosts.iter().map(|host| {
+                            badge_pill(
+                                format!("net:{host}"),
+                                ob.text_secondary(),
+                                ob.bg_control_active(),
+                                ob.border_hairline(),
+                            )
+                        })),
+                )
+            },
+        )
+        // Warnings
+        .when(!preview.warnings.is_empty(), |col| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .children(preview.warnings.iter().map(|w| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(warn)
+                            .child(format!("• {w}"))
+                    })),
+            )
+        })
+        // Error banner
+        .when_some(staged.error.clone(), |col, err| {
+            col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(Rgba { a: 0.12, ..danger })
+                    .border_1()
+                    .border_color(Rgba { a: 0.30, ..danger })
+                    .text_size(px(11.5))
+                    .text_color(danger)
+                    .child(err),
+            )
+        })
+        // Footer action buttons
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    openbot_primary_cta_btn(
+                        "plugin-import-confirm-local-btn",
+                        if is_installing {
+                            tr_str(lang, "正在安装…", "Installing…")
+                        } else {
+                            tr_str(lang, "立即本地安装并使用", "Install & Open Locally")
+                        },
+                        pal,
+                    )
+                    .when(is_installing || !scan_ok, |el| el.opacity(0.45))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            if is_installing || !scan_ok {
+                                return;
+                            }
+                            cx.emit(ContentHubEvent::ConfirmImportPluginArchive {
+                                publish_to_store: false,
+                            });
+                        }),
+                    ),
+                )
+                .child(
+                    openbot_secondary_btn(
+                        "plugin-import-submit-store-btn",
+                        tr_str(lang, "提交发布到商店", "Submit to Store"),
+                        pal,
+                    )
+                    .when(is_installing || !scan_ok, |el| el.opacity(0.45))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            if is_installing || !scan_ok {
+                                return;
+                            }
+                            cx.emit(ContentHubEvent::ConfirmImportPluginArchive {
+                                publish_to_store: true,
+                            });
+                        }),
+                    ),
+                ),
+        )
 }
 
 /// Renders the Mini-Apps & Storefront body embedded inside the unified OpenBot Marketplace
@@ -2548,8 +3018,8 @@ fn render_app_store_inner(
                                             .text_color(ob.text_muted())
                                             .child(tr_str(
                                                 &lang,
-                                                "在线 Web App 小程序，支持多标签页同时打开，并与「插件」中的离线 .fapp 并行运行",
-                                                "Online Web App Mini Apps that open across multiple tabs alongside offline .fapp Plugins without overwriting.",
+                                                "在线 Web App 小程序，支持多标签页同时打开，并与「插件」中的本地插件压缩包并行运行",
+                                                "Online Web App Mini Apps that open across multiple tabs alongside local Plugins without overwriting.",
                                             )),
                                     ),
                             )

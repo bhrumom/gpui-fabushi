@@ -387,16 +387,16 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
         )),
         "app" => Some(format!(
             "Usage: {p} app <SUBCOMMAND> [OPTIONS]\n\
-Launch Fabushi Desktop, inspect OS permissions, manage local `.fapp` Mini-Apps, or publish\n\
-BOTH third-party HTTPS websites (`hostedUrl`) and local `.fapp` MiniApp bundles to the\n\
-Official Fabushi App Store (server-side Official AI Review auto-publish or private bypass).\n\
+Launch Fabushi Desktop, inspect OS permissions, manage local standard `.zip`/`.tar.gz` plugins\n\
+(Codex/Claude Agent Plugins, Web MiniApps, Skill Packs, and legacy `.fapp`), or publish BOTH\n\
+third-party HTTPS websites (`hostedUrl`) and plugin archives to the Official Fabushi App Store.\n\
 \n\
-DUAL-TRACK APP STORE PUBLISHING (Website URL & `.fapp`):\n\
+DUAL-TRACK APP STORE PUBLISHING (Website URL & Plugin Archive `.zip` / `.tar.gz`):\n\
   inspect-url <URL> [--json]\n\
       Normalize & safely inspect a public HTTPS website (metadata, icon, embeddability, attribution).\n\
-  preflight <URL|DIR|PKG.fapp> [--allow-local-dev] [--allow-community] [--json]\n\
+  preflight <URL|DIR|PKG.zip|PKG.tar.gz> [--allow-local-dev] [--allow-community] [--json]\n\
       Run deterministic Stage-1 preflight & SAST (0 AI tokens); exits non-zero if blockers exist.\n\
-  publish <URL|DIR|PKG.fapp> [--visibility public|private] [--name NAME] [--description DESC] [--category CAT]\n\
+  publish <URL|DIR|PKG.zip|PKG.tar.gz> [--visibility public|private] [--name NAME] [--description DESC] [--category CAT]\n\
           [--tags a,b] [--tagline TEXT] [--privacy-disclosure TEXT] [--release-notes TEXT]\n\
           [--confirm-review-quota] [--provider ID] [--model MODEL] [--api-base-url URL]\n\
           [--api-key KEY] [--data-dir DIR] [--server-url URL] [--token TOKEN] [--json]\n\
@@ -405,7 +405,7 @@ DUAL-TRACK APP STORE PUBLISHING (Website URL & `.fapp`):\n\
       Official AI Reviewer using official subscription models (local/BYOK/free models are never\n\
       authoritative) and auto-publish upon approval; private submissions (`--visibility private`)\n\
       bypass AI review completely and stay visible only to the owner.\n\
-      Supports verified HTTPS websites (e.g. sarvakosa.com) and local `.fapp` projects/bundles.\n\
+      Supports verified HTTPS websites (e.g. sarvakosa.com), plain `.zip`/`.tar.gz` plugin archives, and legacy `.fapp`.\n\
   submissions [--server-url URL] [--token TOKEN] [--json]\n\
       List your App Store submissions with status, visibility, distribution kind, review score, and installs.\n\
   unpublish <APP_ID> [--reason TEXT] [--server-url URL] [--token TOKEN] [--json]\n\
@@ -429,7 +429,7 @@ DOMAIN OWNERSHIP VERIFICATION, MODERATION & PERSONAL WEB SHORTCUTS:\n\
 \n\
 MINIAPP REPOSITORY, VERSIONING, CHANNELS, GITHUB & REMIX:\n\
   pull <APP_ID> [--dir DIR] [--rev REV_ID]\n\
-      Pull a cloud revision tree (or latest store .fapp) into a local Git workspace.\n\
+      Pull a cloud revision tree (or latest store `.zip` package) into a local Git workspace.\n\
   push <DIR> [-m MESSAGE] [--app-id APP_ID]\n\
       Commit local MiniApp directory to cloud repo and record a local Git checkpoint.\n\
   history <APP_ID> [--local DIR] [--limit N]\n\
@@ -449,13 +449,13 @@ MINIAPP REPOSITORY, VERSIONING, CHANNELS, GITHUB & REMIX:\n\
   key-sync [--direction push|pull] [--vault-key HEX|FILE] [--data-dir DIR]\n\
       End-to-end encrypted sync of your developer Ed25519 signing key via UserVault.\n\
 \n\
-DESKTOP & LOCAL `.fapp` LIFECYCLE:\n\
+DESKTOP & LOCAL PLUGIN ARCHIVE (`.zip` / `.tar.gz` / legacy `.fapp`) LIFECYCLE:\n\
   open | permissions\n\
   init <DIR> [--id ID] [--slug SLUG] [--name NAME] [--version VER] [--trust-tier TIER]\n\
   pack <DIR> [--out PATH] [--key HEX|FILE] [--key-id ID]\n\
-  sign <PKG.fapp> [--out PATH] [--key HEX|FILE | --generate-key [--save-key PATH]] [--key-id ID]\n\
-  verify <PKG.fapp> [--public-key HEX] [--key-id ID] [--allow-local-dev] [--allow-community]\n\
-  install <PKG.fapp> [--apps-dir DIR] [--public-key HEX] [--key-id ID] [--allow-local-dev] [--approve-diff|-y] [--pin]\n\
+  sign <PKG.zip> [--out PATH] [--key HEX|FILE | --generate-key [--save-key PATH]] [--key-id ID]\n\
+  verify <PKG.zip|PKG.tar.gz> [--public-key HEX] [--key-id ID] [--allow-local-dev] [--allow-community]\n\
+  install <PKG.zip|PKG.tar.gz> [--apps-dir DIR] [--public-key HEX] [--key-id ID] [--allow-local-dev] [--approve-diff|-y] [--pin]\n\
   list [--apps-dir DIR]\n\
   info <APP_ID> [--apps-dir DIR]\n\
   rollback <APP_ID> [--apps-dir DIR]\n\

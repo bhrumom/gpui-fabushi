@@ -231,7 +231,7 @@ async fn flagship_catalog_seed_and_download_verify_sha256_and_etag() {
     assert_eq!(flagship.trust_tier, AppTrustTier::Official);
     assert_eq!(
         flagship.download_url,
-        format!("/api/v1/fabushi/apps/packages/{FLAGSHIP_APP_ID}/{FLAGSHIP_APP_VERSION}.fapp")
+        format!("/api/v1/fabushi/apps/packages/{FLAGSHIP_APP_ID}/{FLAGSHIP_APP_VERSION}.zip")
     );
 
     // 2. Conditional If-None-Match -> 304 Not Modified.
@@ -296,13 +296,19 @@ async fn flagship_catalog_seed_and_download_verify_sha256_and_etag() {
     assert_eq!(detail.versions[0].version, FLAGSHIP_APP_VERSION);
     assert_eq!(detail.versions[0].sha256, flagship.sha256);
 
-    // 5. Binary download serves exact MIME, SHA-256 header, ETag, immutable Cache-Control,
-    //    and passes fabushi_harness::apps::inspect_and_verify_fapp!
+    // 5. Binary download serves canonical .zip AND legacy .fapp alias with exact application/zip MIME,
+    //    SHA-256 header, ETag, immutable Cache-Control, and passes inspect_and_verify_fapp!
     let dl_path =
-        format!("/api/v1/fabushi/apps/packages/{FLAGSHIP_APP_ID}/{FLAGSHIP_APP_VERSION}.fapp");
+        format!("/api/v1/fabushi/apps/packages/{FLAGSHIP_APP_ID}/{FLAGSHIP_APP_VERSION}.zip");
     let (st_dl, dl_headers, dl_bytes) =
         send_raw(&app, "GET", &dl_path, None, None, &[], Vec::new()).await;
     assert_eq!(st_dl, StatusCode::OK);
+    let legacy_dl_path =
+        format!("/api/v1/fabushi/apps/packages/{FLAGSHIP_APP_ID}/{FLAGSHIP_APP_VERSION}.fapp");
+    let (st_legacy, _, legacy_bytes) =
+        send_raw(&app, "GET", &legacy_dl_path, None, None, &[], Vec::new()).await;
+    assert_eq!(st_legacy, StatusCode::OK);
+    assert_eq!(legacy_bytes, dl_bytes);
     assert_eq!(
         dl_headers
             .get(header::CONTENT_TYPE)
@@ -350,7 +356,7 @@ async fn flagship_catalog_seed_and_download_verify_sha256_and_etag() {
     let (st_bad_ext, _, _) = send_raw(
         &app,
         "GET",
-        &format!("/api/v1/fabushi/apps/packages/{FLAGSHIP_APP_ID}/1.4.0.zip"),
+        &format!("/api/v1/fabushi/apps/packages/{FLAGSHIP_APP_ID}/1.4.0.txt"),
         None,
         None,
         &[],
@@ -1557,4 +1563,154 @@ async fn security_hardening_reserved_namespace_etag_invalidation_u64max_rev_and_
     assert!(!all_rows.entries.iter().any(|e| e.key == "tomb_00000"));
     assert!(all_rows.entries.iter().any(|e| e.key == "tomb_04499" && e.deleted));
 }
+
+#[tokio::test]
+async fn publish_plain_codex_zip_and_static_web_tar_gz_normalizes_and_serves_zip_and_legacy_fapp() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    let state = new_test_state();
+    let (_uid, tok) = seed_user(&state, 8101, "plugin_author", false);
+    let app = build_router_with_state(state);
+
+    // 1. Plain Codex-style .zip (wrapper dir + __MACOSX junk + .codex-plugin/plugin.json + SKILL.md + mcp.json)
+    let codex_zip = {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("__MACOSX/.DS_Store", opts).unwrap();
+            zw.write_all(b"junk").unwrap();
+            zw.start_file("my-codex-plugin/.codex-plugin/plugin.json", opts)
+                .unwrap();
+            zw.write_all(
+                br#"{
+                  "name": "my-codex-plugin",
+                  "version": "1.0.0",
+                  "description": "Direct plain zip upload without proprietary tooling",
+                  "interface": { "displayName": "My Codex Plugin" }
+                }"#,
+            )
+            .unwrap();
+            zw.start_file("my-codex-plugin/skills/review/SKILL.md", opts)
+                .unwrap();
+            zw.write_all(
+                b"---\nname: code-review\ndescription: Review diffs safely\n---\n\n# Code Review\nCheck invariants.\n",
+            )
+            .unwrap();
+            zw.start_file("my-codex-plugin/mcp.json", opts).unwrap();
+            zw.write_all(
+                br#"{
+                  "mcpServers": {
+                    "tracker": { "url": "https://api.example.com/mcp" }
+                  }
+                }"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+
+    let (st_pub, _, body_pub) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/packages",
+        Some(&tok),
+        Some("application/zip"),
+        &[("x-fabushi-filename", "my-codex-plugin.zip")],
+        codex_zip,
+    )
+    .await;
+    assert_eq!(
+        st_pub,
+        StatusCode::CREATED,
+        "plain Codex .zip publish failed: {}",
+        String::from_utf8_lossy(&body_pub)
+    );
+    let pub_resp: PublishAppPackageResponse = serde_json::from_slice(&body_pub).unwrap();
+    assert!(
+        pub_resp.download_url.ends_with("/1.0.0.zip"),
+        "canonical download_url must end with .zip, got {}",
+        pub_resp.download_url
+    );
+
+    // Download via canonical .zip AND legacy .fapp alias
+    let (st_zip, hdrs_zip, dl_zip) = send_raw(
+        &app,
+        "GET",
+        &pub_resp.download_url,
+        None,
+        None,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st_zip, StatusCode::OK);
+    assert_eq!(
+        hdrs_zip
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(FABUSHI_FAPP_MIME_TYPE)
+    );
+    let legacy_url = pub_resp.download_url.replace(".zip", ".fapp");
+    let (st_fapp, _, dl_fapp) =
+        send_raw(&app, "GET", &legacy_url, None, None, &[], Vec::new()).await;
+    assert_eq!(st_fapp, StatusCode::OK);
+    assert_eq!(dl_fapp, dl_zip);
+
+    let verify_policy = FappVerificationPolicy::default().allow_self_signed_community(true);
+    let verified = inspect_and_verify_fapp(&dl_zip, &verify_policy)
+        .expect("server-normalized plain zip must pass strict verification");
+    assert_eq!(verified.manifest.id, pub_resp.app_id);
+
+    // 2. Plain static web .tar.gz containing only index.html (no manifest.json)
+    let web_tar_gz = {
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let html = b"<!doctype html><html><head><title>Plain Web Archive</title></head><body><p>Hello</p></body></html>";
+        let mut h = tar::Header::new_gnu();
+        h.set_size(html.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append_data(&mut h, "plain-web/index.html", &html[..])
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    };
+
+    let (st_web, _, body_web) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/packages",
+        Some(&tok),
+        Some("application/gzip"),
+        &[("x-fabushi-filename", "plain-web.tar.gz")],
+        web_tar_gz,
+    )
+    .await;
+    assert_eq!(
+        st_web,
+        StatusCode::CREATED,
+        "plain static web .tar.gz publish failed: {}",
+        String::from_utf8_lossy(&body_web)
+    );
+    let web_resp: PublishAppPackageResponse = serde_json::from_slice(&body_web).unwrap();
+    assert!(web_resp.download_url.ends_with(".zip"));
+    let (st_web_dl, _, web_zip_bytes) = send_raw(
+        &app,
+        "GET",
+        &web_resp.download_url,
+        None,
+        None,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st_web_dl, StatusCode::OK);
+    let web_verified = inspect_and_verify_fapp(&web_zip_bytes, &verify_policy)
+        .expect("server-normalized tar.gz web app must verify cleanly");
+    assert_eq!(web_verified.manifest.name, "Plain Web Archive");
+}
+
 

@@ -485,12 +485,12 @@ impl HttpClient {
         let rev = validate_optional_ref("rev_id", rev_id)?;
         let path = match rev.as_deref() {
             Some(r) => format!(
-                "/api/v1/fabushi/apps/{}/repo/preview.fapp?rev_id={}",
+                "/api/v1/fabushi/apps/{}/repo/preview.zip?rev_id={}",
                 percent_encode_rfc3986(app_id),
                 percent_encode_rfc3986(r)
             ),
             None => format!(
-                "/api/v1/fabushi/apps/{}/repo/preview.fapp",
+                "/api/v1/fabushi/apps/{}/repo/preview.zip",
                 percent_encode_rfc3986(app_id)
             ),
         };
@@ -942,7 +942,7 @@ mod tests {
                 ),
             )
             .route(
-                "/api/v1/fabushi/apps/{app_id}/repo/preview.fapp",
+                "/api/v1/fabushi/apps/{app_id}/repo/preview.zip",
                 get(move |Query(q): Query<HashMap<String, String>>| {
                     let body = p_bytes_ok.clone();
                     let sha = p_sha_ok.clone();

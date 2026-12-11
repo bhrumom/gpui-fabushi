@@ -360,7 +360,63 @@ impl FabushiAppInstaller {
         })
     }
 
-    /// Transactionally installs or upgrades a `.fapp` archive into the inactive A/B slot.
+    /// Inspects and normalizes ANY standard plugin archive (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or
+    /// legacy `.fapp`) — including Codex/Claude `plugin.json` + `skills/` + `mcp.json`, plain
+    /// static web zips, and pure skill packs — computing upgrade Permission Diff without disk mutation.
+    pub fn inspect_standard_archive(
+        &self,
+        raw_bytes: &[u8],
+        file_name_hint: Option<&str>,
+        policy: &FappVerificationPolicy,
+    ) -> Result<
+        (
+            super::archive_normalize::NormalizedPluginPackage,
+            super::archive_normalize::PluginArchivePreviewReport,
+        ),
+        InstallerError,
+    > {
+        let normalized = super::archive_normalize::normalize_plugin_archive_for_local_install(
+            raw_bytes,
+            file_name_hint,
+            policy,
+        )?;
+        let reg = self.registry.lock();
+        let existing = reg.apps.get(&normalized.verified.manifest.id);
+        let permission_diff = existing
+            .map(|prev| compute_permission_diff(&prev.manifest, &normalized.verified.manifest));
+        let preview = normalized.to_preview_report(
+            existing.map(|e| e.version.clone()),
+            permission_diff,
+        );
+        Ok((normalized, preview))
+    }
+
+    /// Transactionally installs or upgrades ANY standard plugin archive (`.zip`, `.tar.gz`, `.tgz`,
+    /// `.tar`, or legacy `.fapp`) into the inactive A/B slot and returns both install outcome and
+    /// discovered skills/MCP/hooks metadata.
+    pub fn install_standard_archive(
+        &self,
+        raw_bytes: &[u8],
+        file_name_hint: Option<&str>,
+        policy: &FappVerificationPolicy,
+        options: &InstallOptions,
+    ) -> Result<(InstallOutcome, super::archive_normalize::NormalizedPluginPackage), InstallerError> {
+        let normalized = super::archive_normalize::normalize_plugin_archive_for_local_install(
+            raw_bytes,
+            file_name_hint,
+            policy,
+        )?;
+        let mut install_policy = policy.clone();
+        if normalized.verified.manifest.trust_tier == AppTrustTier::LocalDev {
+            install_policy.allow_unsigned_local_dev = true;
+        }
+        install_policy.allow_self_signed_community = true;
+        let outcome =
+            self.install_from_bytes(&normalized.canonical_zip_bytes, &install_policy, options)?;
+        Ok((outcome, normalized))
+    }
+
+    /// Transactionally installs or upgrades a verified package archive into the inactive A/B slot.
     pub fn install_from_bytes(
         &self,
         fapp_bytes: &[u8],

@@ -202,7 +202,7 @@ impl RevisionRow {
 }
 
 pub(crate) fn preview_fapp_url(app_id: &str, rev_id: &str) -> String {
-    format!("/api/v1/fabushi/apps/{app_id}/repo/preview.fapp?rev_id={rev_id}")
+    format!("/api/v1/fabushi/apps/{app_id}/repo/preview.zip?rev_id={rev_id}")
 }
 
 /// Converts a Layer-1 [`MiniAppUpgradeDiffReport`] into a wire [`MiniAppDiffResponse`].

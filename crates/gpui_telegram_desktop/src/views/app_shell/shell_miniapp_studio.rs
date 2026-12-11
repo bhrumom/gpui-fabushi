@@ -78,26 +78,27 @@ fn expand_user_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Reads a `.fapp` archive strictly from a regular non-symlink file bounded to
-/// `MAX_FAPP_COMPRESSED_BYTES` to prevent symlink traversal and OOM DoS.
+/// Reads a plugin archive (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or legacy `.fapp`) strictly from a
+/// regular non-symlink file bounded to `MAX_FAPP_COMPRESSED_BYTES` to prevent symlink traversal
+/// and OOM DoS.
 pub(crate) fn read_bounded_fapp_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("无法检查 .fapp 文件 '{}': {e}", path.display()))?;
+        .map_err(|e| format!("无法检查插件压缩包 '{}': {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!(
-            "拒绝读取非普通文件或符号链接 .fapp 路径 '{}'",
+            "拒绝读取非普通文件或符号链接路径 '{}'",
             path.display()
         ));
     }
     if meta.len() > MAX_FAPP_COMPRESSED_BYTES as u64 {
         return Err(format!(
-            ".fapp 文件 '{}' 超出最大允许体积 ({} > {} bytes)",
+            "插件压缩包 '{}' 超出最大允许体积 ({} > {} bytes)",
             path.display(),
             meta.len(),
             MAX_FAPP_COMPRESSED_BYTES
         ));
     }
-    fs::read(path).map_err(|e| format!("读取 .fapp 文件 '{}' 失败: {e}", path.display()))
+    fs::read(path).map_err(|e| format!("读取插件压缩包 '{}' 失败: {e}", path.display()))
 }
 
 /// Builds a [`SubmitStoreAppRequest`] for a **Private** (`仅自己可见 · 免审核`) Mini-App draft
@@ -221,7 +222,7 @@ pub(crate) fn write_staged_fapp_artifact_in(
         safe_slug.as_str()
     };
     let digest = sha256_hex(fapp_bytes);
-    let staged_path = staged_dir.join(format!("{slug_part}-{}.fapp", &digest[..12]));
+    let staged_path = staged_dir.join(format!("{slug_part}-{}.zip", &digest[..12]));
     fs::write(&staged_path, fapp_bytes)
         .map_err(|e| format!("写入打包文件 '{}' 失败: {e}", staged_path.display()))?;
     Ok(staged_path)
@@ -713,8 +714,40 @@ impl AppShell {
                         let out_file = write_staged_fapp_artifact(&manifest.slug, &bytes)?;
                         (bytes, Some(target), Some(out_file), AppSourceTrack::BotCoCreated)
                     } else if target.exists() {
-                        let bytes = read_bounded_fapp_bytes(&target)?;
-                        (bytes, None, Some(target), AppSourceTrack::SdkUploaded)
+                        let raw_bytes = read_bounded_fapp_bytes(&target)?;
+                        let hint = target.file_name().and_then(|n| n.to_str());
+                        let is_plain = fabushi_harness::apps::extract_standard_archive(&raw_bytes, hint)
+                            .map(|ex| !ex.had_integrity_or_signature)
+                            .unwrap_or(false);
+                        if is_plain {
+                            let key_store = DeveloperSigningKeyStore::open_default()
+                                .map_err(|e| format!("无法初始化开发者签名密钥库: {e}"))?;
+                            let dev_key = key_store
+                                .load_or_create_signing_key(&uid)
+                                .map_err(|e| format!("无法加载开发者 Ed25519 密钥: {e}"))?;
+                            let store_policy =
+                                FappVerificationPolicy::default().allow_self_signed_community(true);
+                            let normalized =
+                                fabushi_harness::apps::normalize_plugin_archive_for_store_publish(
+                                    &raw_bytes,
+                                    hint,
+                                    Some((dev_key.signing_key(), dev_key.key_id.as_str())),
+                                    &store_policy,
+                                )
+                                .map_err(|e| format!("规范化插件压缩包失败: {e}"))?;
+                            let out_file = write_staged_fapp_artifact(
+                                &normalized.verified.manifest.slug,
+                                &normalized.canonical_zip_bytes,
+                            )?;
+                            (
+                                normalized.canonical_zip_bytes,
+                                None,
+                                Some(out_file),
+                                AppSourceTrack::SdkUploaded,
+                            )
+                        } else {
+                            (raw_bytes, None, Some(target), AppSourceTrack::SdkUploaded)
+                        }
                     } else {
                         return Err(format!("路径不存在: {}", target.display()));
                     };
@@ -763,6 +796,372 @@ impl AppShell {
                     }
                     hcx.notify();
                 });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the native OS file picker to select ANY standard plugin archive (`.zip`, `.tar.gz`,
+    /// `.tgz`, `.tar`, or legacy `.fapp`), inspects & validates it safely on a blocking thread,
+    /// and stages a [`crate::views::content_hub::PendingPluginArchiveImport`] preview card.
+    pub fn pick_and_inspect_plugin_archive(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.is_passcode_locked {
+            return;
+        }
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let prompt_title = if is_zh {
+            "选择插件压缩包 (.zip / .tar.gz / .tgz / .tar)"
+        } else {
+            "Choose Plugin Archive (.zip / .tar.gz / .tgz / .tar)"
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(gpui::SharedString::from(prompt_title)),
+        });
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.inspect_plugin_archive_from_path(path, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Reads and inspects a selected plugin archive path without mutating disk, then displays an
+    /// interactive preview & confirm card inside Marketplace → Plugins.
+    pub fn inspect_plugin_archive_from_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let host = self.ensure_fapp_host();
+        let tokio_handle = self.client.runtime().handle().clone();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin.zip")
+            .to_string();
+        let source_path = path.to_string_lossy().into_owned();
+        let is_zh = self.active_lang_id().starts_with("zh");
+
+        // Navigate user to Marketplace -> Plugins so the preview card is immediately visible.
+        self.content_hub.update(cx, |h, hcx| {
+            h.plugin_archive_import_error = None;
+            if h.active_section != ContentHubSection::Marketplace
+                || h.marketplace.active_tab
+                    != crate::views::content_hub::MarketplaceNavTab::Plugins
+            {
+                h.active_section = ContentHubSection::Marketplace;
+                h.marketplace
+                    .select_tab(crate::views::content_hub::MarketplaceNavTab::Plugins);
+            }
+            hcx.notify();
+        });
+        self.active_panel = ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace);
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let file_name_bg = file_name.clone();
+            let res = tokio_handle
+                .spawn_blocking(move || {
+                    let bytes = read_bounded_fapp_bytes(&path)?;
+                    let (_normalized, preview) = host
+                        .inspect_standard_plugin_archive(&bytes, Some(&file_name_bg))
+                        .map_err(|e| format!("{e}"))?;
+                    Ok::<fabushi_harness::apps::PluginArchivePreviewReport, String>(preview)
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("解析插件压缩包任务异常: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                match outcome {
+                    Ok(preview) => {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.plugin_archive_import_error = None;
+                            h.pending_plugin_archive_import = Some(
+                                crate::views::content_hub::PendingPluginArchiveImport {
+                                    source_path,
+                                    file_name,
+                                    preview,
+                                    is_installing: false,
+                                    error: None,
+                                },
+                            );
+                            hcx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        let friendly = if is_zh {
+                            format!("无法解析插件压缩包「{file_name}」: {err}")
+                        } else {
+                            format!("Could not inspect plugin archive '{file_name}': {err}")
+                        };
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.pending_plugin_archive_import = None;
+                            h.plugin_archive_import_error = Some(friendly.clone());
+                            hcx.notify();
+                        });
+                        shell.show_non_chat_toast(friendly, 3_600, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Confirms installation (or store submission) of the currently staged
+    /// [`crate::views::content_hub::PendingPluginArchiveImport`].
+    pub fn confirm_import_plugin_archive(
+        &mut self,
+        publish_to_store: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(staged) = self
+            .content_hub
+            .read(cx)
+            .pending_plugin_archive_import
+            .clone()
+        else {
+            return;
+        };
+        if staged.is_installing {
+            return;
+        }
+        let is_zh = self.active_lang_id().starts_with("zh");
+
+        if publish_to_store {
+            if !self.is_authenticated {
+                let msg = if is_zh {
+                    "请先登录 Fabushi 账号后再提交插件到商店（本地安装使用无需登录）"
+                } else {
+                    "Sign in to your Fabushi account to publish to the store (local install works offline)."
+                };
+                self.show_non_chat_toast(msg.to_string(), 3_200, cx);
+                return;
+            }
+            self.content_hub.update(cx, |h, hcx| {
+                h.pending_plugin_archive_import = None;
+                h.plugin_archive_import_error = None;
+                hcx.notify();
+            });
+            let prompt = if is_zh {
+                format!(
+                    "请帮我把本地插件压缩包 `{}`（{} v{}）完成预检并提交发布到 Fabushi 商店（支持私密发布免审核，或通过官方 AI 审核自动上架）。",
+                    staged.source_path, staged.preview.name, staged.preview.version
+                )
+            } else {
+                format!(
+                    "Please run preflight and publish my local plugin archive `{}` ({} v{}) to the Fabushi Store (supports private publish or Official AI Review auto-publish).",
+                    staged.source_path, staged.preview.name, staged.preview.version
+                )
+            };
+            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), true, cx);
+            return;
+        }
+
+        // Local installation flow: mark busy, run transactional A/B install, activate bundled
+        // Skills + MCP servers, sync contributions, and open the plugin tab immediately.
+        self.content_hub.update(cx, |h, hcx| {
+            if let Some(ref mut pending) = h.pending_plugin_archive_import {
+                pending.is_installing = true;
+                pending.error = None;
+            }
+            hcx.notify();
+        });
+
+        let host = self.ensure_fapp_host();
+        let tokio_handle = self.client.runtime().handle().clone();
+        let path = PathBuf::from(&staged.source_path);
+        let file_name = staged.file_name.clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn_blocking(move || {
+                    let bytes = read_bounded_fapp_bytes(&path)?;
+                    host.install_standard_plugin_archive_with_gate(
+                        &bytes,
+                        Some(&file_name),
+                        true,
+                    )
+                    .map_err(|e| format!("{e}"))
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("安装插件压缩包任务异常: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                match outcome {
+                    Ok(
+                        crate::components::bots::fapp_host::DesktopStandardPluginInstallResult::PendingPermissionDiff(
+                            gate,
+                        ),
+                    ) => {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.pending_plugin_archive_import = None;
+                            hcx.notify();
+                        });
+                        let msg = if is_zh {
+                            format!("插件「{}」升级新增了权限，请在弹窗中确认后完成安装", gate.app_name)
+                        } else {
+                            format!(
+                                "Plugin '{}' upgrade requests new permissions — review the prompt to approve.",
+                                gate.app_name
+                            )
+                        };
+                        shell.show_non_chat_toast(msg, 3_200, cx);
+                    }
+                    Ok(
+                        crate::components::bots::fapp_host::DesktopStandardPluginInstallResult::Installed {
+                            outcome,
+                            normalized,
+                        },
+                    ) => {
+                        let app_id = outcome.record.app_id.clone();
+                        let app_name = outcome.record.name.clone();
+                        let plugin_slug = normalized.verified.manifest.slug.clone();
+
+                        // 1. Install all discovered SKILL.md assets into ~/.fabushi/skills and active bot.
+                        let mut skills_installed = 0usize;
+                        for sk in &normalized.discovered_skills {
+                            if shell.bot_fusion_install_skill_markdown(
+                                sk.slug.clone(),
+                                sk.title.clone(),
+                                sk.description.clone(),
+                                sk.content.clone(),
+                                cx,
+                            ) {
+                                skills_installed += 1;
+                            }
+                        }
+
+                        // 2. Register all discovered MCP servers into local Fabushi runtime.
+                        let mut mcp_installed = 0usize;
+                        if !normalized.discovered_mcp_servers.is_empty() {
+                            if let Some(rt) = shell.ensure_native_openbot_runtime() {
+                                for mcp_spec in &normalized.discovered_mcp_servers {
+                                    let cfg = mcp_spec.to_marketplace_config(&plugin_slug);
+                                    if rt.save_server(cfg.clone()).is_ok() {
+                                        mcp_installed += 1;
+                                        let now_ms = chrono::Utc::now().timestamp_millis();
+                                        let is_local = matches!(
+                                            cfg.transport,
+                                            fabushi_harness::marketplace::McpTransport::Stdio
+                                        ) || mcp_spec.requires_local_execution;
+                                        let mut meta = std::collections::BTreeMap::new();
+                                        meta.insert("plugin_app_id".to_string(), app_id.clone());
+                                        meta.insert("plugin_slug".to_string(), plugin_slug.clone());
+                                        if is_local {
+                                            meta.insert(
+                                                "local_only".to_string(),
+                                                "true".to_string(),
+                                            );
+                                        }
+                                        let transport_str = match cfg.transport {
+                                            fabushi_harness::marketplace::McpTransport::Stdio => {
+                                                "stdio"
+                                            }
+                                            fabushi_harness::marketplace::McpTransport::Http
+                                            | fabushi_harness::marketplace::McpTransport::Sse
+                                                if is_local =>
+                                            {
+                                                "local_http"
+                                            }
+                                            fabushi_harness::marketplace::McpTransport::Sse => {
+                                                "sse"
+                                            }
+                                            fabushi_harness::marketplace::McpTransport::Http => {
+                                                "http"
+                                            }
+                                        };
+                                        let dto = gpui_telegram_proto::marketplace::MarketplaceConnectionDto {
+                                            app_id: format!(
+                                                "plugin-mcp:{plugin_slug}:{}",
+                                                mcp_spec.name
+                                            ),
+                                            kind: "custom".to_string(),
+                                            name: cfg.name.clone(),
+                                            status: "connected".to_string(),
+                                            account_label: cfg
+                                                .url
+                                                .clone()
+                                                .or_else(|| cfg.command.clone()),
+                                            endpoint: cfg
+                                                .url
+                                                .clone()
+                                                .or_else(|| cfg.command.clone()),
+                                            transport: transport_str.to_string(),
+                                            mcp_server_id: Some(format!("custom_mcp_{}", cfg.id)),
+                                            discovered_tools: Vec::new(),
+                                            last_error: None,
+                                            metadata: meta,
+                                            connected_at_ms: now_ms,
+                                            verified_at_ms: Some(now_ms),
+                                        };
+                                        let _ = rt.upsert_local_connection(dto);
+                                    }
+                                }
+                            }
+                            if mcp_installed > 0 {
+                                shell.sync_marketplace_connections_to_local_fabushi(cx);
+                            }
+                        }
+
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.pending_plugin_archive_import = None;
+                            h.plugin_archive_import_error = None;
+                            hcx.notify();
+                        });
+                        shell.sync_fapp_contributions(cx);
+                        let _ = shell.launch_installed_fapp_offline_with_reload(&app_id, true, cx);
+
+                        let summary = if is_zh {
+                            match (skills_installed, mcp_installed) {
+                                (0, 0) => format!("已安装并启动插件「{app_name}」"),
+                                (s, 0) => format!("已安装插件「{app_name}」（已自动导入 {s} 个技能）"),
+                                (0, m) => format!("已安装插件「{app_name}」（已自动接入 {m} 个 MCP 服务）"),
+                                (s, m) => format!(
+                                    "已安装插件「{app_name}」（已导入 {s} 个技能 + {m} 个 MCP 服务）"
+                                ),
+                            }
+                        } else {
+                            match (skills_installed, mcp_installed) {
+                                (0, 0) => format!("Installed & launched plugin '{app_name}'"),
+                                (s, 0) => format!(
+                                    "Installed plugin '{app_name}' (+ {s} skill(s) activated)"
+                                ),
+                                (0, m) => format!(
+                                    "Installed plugin '{app_name}' (+ {m} MCP server(s) registered)"
+                                ),
+                                (s, m) => format!(
+                                    "Installed plugin '{app_name}' (+ {s} skill(s), {m} MCP server(s))"
+                                ),
+                            }
+                        };
+                        shell.show_non_chat_toast(summary, 3_600, cx);
+                    }
+                    Err(err) => {
+                        let friendly = if is_zh {
+                            format!("安装插件失败: {err}")
+                        } else {
+                            format!("Failed to install plugin: {err}")
+                        };
+                        shell.content_hub.update(cx, |h, hcx| {
+                            if let Some(ref mut pending) = h.pending_plugin_archive_import {
+                                pending.is_installing = false;
+                                pending.error = Some(friendly.clone());
+                            } else {
+                                h.plugin_archive_import_error = Some(friendly.clone());
+                            }
+                            hcx.notify();
+                        });
+                        shell.show_non_chat_toast(friendly, 3_600, cx);
+                    }
+                }
                 cx.notify();
             });
         })

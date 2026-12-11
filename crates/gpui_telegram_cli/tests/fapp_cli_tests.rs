@@ -1057,7 +1057,7 @@ fn cli_headless_app_tools_and_call_with_streaming_large_file_and_requires_ui() {
     assert_eq!(tools_data["appId"], "com.fabushi.global-dharma");
     assert_eq!(tools_data["hasLogicWasm"], true);
     let tools = tools_data["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     assert!(
         tools
             .iter()
@@ -2446,4 +2446,131 @@ async fn cli_moderation_models_report_reports_audits_and_visibility_roundtrip() 
 
     server_handle.abort();
 }
+
+#[test]
+fn cli_verify_and_install_plain_codex_zip_and_static_web_tar_gz() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let apps_dir = tmp.path().join("apps");
+
+    // 1. Build a plain Codex-style .zip with wrapper root dir, macOS junk, plugin.json, SKILL.md, and mcp.json
+    let codex_zip_path = tmp.path().join("codex-assistant.zip");
+    {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("__MACOSX/._codex-assistant", opts).unwrap();
+            zw.write_all(b"mac junk").unwrap();
+            zw.start_file("codex-assistant/.codex-plugin/plugin.json", opts)
+                .unwrap();
+            zw.write_all(
+                br#"{
+                  "name": "codex-assistant",
+                  "version": "1.2.0",
+                  "description": "Portable Codex plugin packaged as a plain zip",
+                  "interface": { "displayName": "Codex Assistant" }
+                }"#,
+            )
+            .unwrap();
+            zw.start_file("codex-assistant/skills/triage/SKILL.md", opts)
+                .unwrap();
+            zw.write_all(
+                b"---\nname: triage\ndescription: Triage issues cleanly\n---\n\n# Triage\nFollow standard triage steps.\n",
+            )
+            .unwrap();
+            zw.start_file("codex-assistant/mcp.json", opts).unwrap();
+            zw.write_all(
+                br#"{
+                  "mcpServers": {
+                    "docs": { "url": "https://docs.example.com/mcp" }
+                  }
+                }"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        fs::write(&codex_zip_path, cursor.into_inner()).unwrap();
+    }
+
+    let verified_zip = parse_ok_data(&run_cli(&[
+        "app",
+        "verify",
+        codex_zip_path.to_str().unwrap(),
+    ]));
+    assert_eq!(verified_zip["verified"], true);
+    assert_eq!(verified_zip["packageKind"], "agentPlugin");
+    assert_eq!(verified_zip["sourceFormat"], "zip");
+    assert_eq!(verified_zip["skillsCount"], 1);
+    assert_eq!(verified_zip["mcpServersCount"], 1);
+
+    let installed_zip = parse_ok_data(&run_cli(&[
+        "app",
+        "install",
+        codex_zip_path.to_str().unwrap(),
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+    ]));
+    let codex_app_id = installed_zip["record"]["appId"]
+        .as_str()
+        .expect("appId")
+        .to_string();
+    assert_eq!(installed_zip["packageKind"], "agentPlugin");
+    assert_eq!(installed_zip["discoveredSkills"], serde_json::json!(["triage"]));
+    assert_eq!(installed_zip["discoveredMcpServers"], serde_json::json!(["docs"]));
+
+    // 2. Build a plain static web .tar.gz containing only index.html + app.js (no manifest.json)
+    let web_tgz_path = tmp.path().join("mini-calc.tar.gz");
+    {
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let html = b"<!doctype html><html><head><title>Mini Calc</title></head><body><h1>Calc</h1><script src=\"app.js\"></script></body></html>";
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_size(html.len() as u64);
+        h1.set_mode(0o644);
+        h1.set_cksum();
+        tar.append_data(&mut h1, "mini-calc/index.html", &html[..])
+            .unwrap();
+
+        let js = b"console.log('ready');";
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(js.len() as u64);
+        h2.set_mode(0o644);
+        h2.set_cksum();
+        tar.append_data(&mut h2, "mini-calc/app.js", &js[..])
+            .unwrap();
+
+        let gz = tar.into_inner().unwrap();
+        fs::write(&web_tgz_path, gz.finish().unwrap()).unwrap();
+    }
+
+    let installed_tgz = parse_ok_data(&run_cli(&[
+        "app",
+        "install",
+        web_tgz_path.to_str().unwrap(),
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+    ]));
+    assert_eq!(installed_tgz["packageKind"], "staticWebApp");
+    assert_eq!(installed_tgz["sourceFormat"], "tar.gz");
+
+    let listed = parse_ok_data(&run_cli(&[
+        "app",
+        "list",
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+    ]));
+    assert_eq!(listed["count"], 2);
+    assert!(
+        listed["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["appId"] == codex_app_id)
+    );
+}
+
 

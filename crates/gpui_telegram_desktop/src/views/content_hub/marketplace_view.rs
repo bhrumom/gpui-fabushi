@@ -4792,14 +4792,36 @@ fn render_skills_browse(
                                         )),
                                 ),
                         )
-                        .child(render_source_switch(
-                            "mkt-skill-src",
-                            ws.marketplace.skill_source,
-                            false,
-                            pal,
-                            lang,
-                            cx,
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    openbot_secondary_btn(
+                                        "mkt-skills-import-archive-btn",
+                                        tr_str(lang, "导入插件压缩包", "Import Archive (.zip)"),
+                                        pal,
+                                    )
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .text_size(px(12.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _, _, cx| {
+                                            cx.emit(ContentHubEvent::PickAndImportPluginArchive);
+                                        }),
+                                    ),
+                                )
+                                .child(render_source_switch(
+                                    "mkt-skill-src",
+                                    ws.marketplace.skill_source,
+                                    false,
+                                    pal,
+                                    lang,
+                                    cx,
+                                )),
+                        ),
                 )
                 .child(
                     div()

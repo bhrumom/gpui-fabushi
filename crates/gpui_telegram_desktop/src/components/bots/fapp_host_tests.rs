@@ -584,7 +584,7 @@ fn contribution_projection_navrail_composer_inspector_aitools_and_sync() {
         endpoints
             .package_download_url("com.fabushi.global-dharma", "1.4.0")
             .expect("valid package download url"),
-        "https://api.fabushi.app/api/v1/fabushi/apps/packages/com.fabushi.global-dharma/1.4.0.fapp"
+        "https://api.fabushi.app/api/v1/fabushi/apps/packages/com.fabushi.global-dharma/1.4.0.zip"
     );
     let coordinator = DesktopFappSyncCoordinator::new(Arc::clone(&host));
     let flagship_bytes = fabushi_miniapp::build_flagship_fapp_bytes().expect("flagship bytes");
@@ -4690,3 +4690,114 @@ fn desktop_miniapp_studio_bridge_tree_conversion_git_checkpoint_and_release_tag(
         assert!(cps[0].tags.iter().any(|t| t == "v1.0.0"));
     }
 }
+
+fn build_plain_tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(name, data) in entries {
+        let mut hdr = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"14700000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let cksum_str = format!("{cksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(cksum_str.as_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+#[test]
+fn desktop_fapp_host_inspects_and_installs_plain_codex_and_static_web_archives() {
+    use super::DesktopStandardPluginInstallResult;
+    use fabushi_harness::apps::{PluginArchiveFormat, PluginPackageKind};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+
+    // 1. Plain Codex-style plugin archive (wrapper dir + plugin.json + SKILL.md + mcp.json)
+    let codex_tar = build_plain_tar_bytes(&[
+        (
+            "codex-demo/.codex-plugin/plugin.json",
+            br#"{
+              "name": "codex-demo",
+              "version": "1.1.0",
+              "description": "Portable Codex plugin archive",
+              "interface": { "displayName": "Codex Demo" }
+            }"#,
+        ),
+        (
+            "codex-demo/skills/helper/SKILL.md",
+            b"---\nname: helper\ndescription: Helpful skill\n---\n\n# Helper\nDo useful things.\n",
+        ),
+        (
+            "codex-demo/mcp.json",
+            br#"{
+              "mcpServers": {
+                "notes": { "url": "https://notes.example.com/mcp" }
+              }
+            }"#,
+        ),
+    ]);
+
+    let (_norm, preview) = host
+        .inspect_standard_plugin_archive(&codex_tar, Some("codex-demo.tar"))
+        .expect("inspect plain codex tar");
+    assert_eq!(preview.source_format, PluginArchiveFormat::Tar);
+    assert_eq!(preview.package_kind, PluginPackageKind::AgentPlugin);
+    assert_eq!(preview.skills.len(), 1);
+    assert_eq!(preview.mcp_servers.len(), 1);
+    assert!(preview.security_scan.passed);
+
+    let res = host
+        .install_standard_plugin_archive_with_gate(&codex_tar, Some("codex-demo.tar"), true)
+        .expect("install plain codex tar");
+    match res {
+        DesktopStandardPluginInstallResult::Installed { outcome, normalized } => {
+            assert_eq!(outcome.record.name, "Codex Demo");
+            assert_eq!(normalized.discovered_skills.len(), 1);
+            assert_eq!(normalized.discovered_mcp_servers.len(), 1);
+        }
+        other => panic!("expected Installed, got {other:?}"),
+    }
+
+    // 2. Plain static HTML bundle (no manifest.json at all)
+    let web_tar = build_plain_tar_bytes(&[(
+        "quick-tool/index.html",
+        b"<!doctype html><html><head><title>Quick Tool</title></head><body><h1>Hi</h1></body></html>",
+    )]);
+    let res_web = host
+        .install_standard_plugin_archive_with_gate(&web_tar, Some("quick-tool.tar"), false)
+        .expect("install plain static web tar");
+    match res_web {
+        DesktopStandardPluginInstallResult::Installed { outcome, normalized } => {
+            assert_eq!(normalized.package_kind, PluginPackageKind::StaticWebApp);
+            assert_eq!(outcome.record.name, "Quick Tool");
+            assert_eq!(
+                outcome.record.manifest.entry.web_index.as_deref(),
+                Some("index.html")
+            );
+            let html = host
+                .resolve_verified_asset(&outcome.record.app_id, "index.html")
+                .expect("serve synthesized index.html offline");
+            assert!(String::from_utf8_lossy(&html.bytes).contains("Quick Tool"));
+        }
+        other => panic!("expected Installed, got {other:?}"),
+    }
+    assert_eq!(host.list_installed().len(), 2);
+}
+

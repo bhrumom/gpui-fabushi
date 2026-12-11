@@ -2089,16 +2089,61 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                     AppSourceTrack::BotCoCreated,
                 )
             } else if verified_target.is_file() {
-                let bytes = match read_bounded_fapp_bytes(&verified_target) {
+                let raw_bytes = match read_bounded_fapp_bytes(&verified_target) {
                     Ok(b) => b,
                     Err(err) => return HermesToolResult::err("miniapp_prepare_submission", err),
                 };
-                (bytes, None, Some(verified_target), AppSourceTrack::SdkUploaded)
+                let hint = verified_target.file_name().and_then(|n| n.to_str());
+                let is_plain = fabushi_harness::apps::extract_standard_archive(&raw_bytes, hint)
+                    .map(|ex| !ex.had_integrity_or_signature)
+                    .unwrap_or(false);
+                if is_plain {
+                    let dev_key = match load_developer_signing_key(&bridge.current_user_id()) {
+                        Ok(k) => k,
+                        Err(err) => {
+                            return HermesToolResult::err(
+                                "miniapp_prepare_submission",
+                                format!("Developer signing key unavailable: {err}"),
+                            );
+                        }
+                    };
+                    let store_policy =
+                        FappVerificationPolicy::default().allow_self_signed_community(true);
+                    let normalized = match fabushi_harness::apps::normalize_plugin_archive_for_store_publish(
+                        &raw_bytes,
+                        hint,
+                        Some((dev_key.signing_key(), dev_key.key_id.as_str())),
+                        &store_policy,
+                    ) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            return HermesToolResult::err(
+                                "miniapp_prepare_submission",
+                                format!("Failed normalizing plugin archive: {err}"),
+                            );
+                        }
+                    };
+                    let staged = match write_staged_fapp_artifact(
+                        &normalized.verified.manifest.slug,
+                        &normalized.canonical_zip_bytes,
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => return HermesToolResult::err("miniapp_prepare_submission", err),
+                    };
+                    (
+                        normalized.canonical_zip_bytes,
+                        None,
+                        Some(staged),
+                        AppSourceTrack::SdkUploaded,
+                    )
+                } else {
+                    (raw_bytes, None, Some(verified_target), AppSourceTrack::SdkUploaded)
+                }
             } else {
                 return HermesToolResult::err(
                     "miniapp_prepare_submission",
                     format!(
-                        "Target path '{}' does not exist as a directory or .fapp file",
+                        "Target path '{}' does not exist as a directory or plugin archive (.zip/.tar.gz/.fapp)",
                         verified_target.display()
                     ),
                 );
@@ -3523,7 +3568,7 @@ fn infer_distribution_kind_from_target(
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with('~')
-        || lower.ends_with(".fapp")
+        || fabushi_harness::apps::is_supported_plugin_archive_filename(&lower)
         || trimmed.contains('\\');
     if looks_like_local_path {
         return AppDistributionKind::FappBundle;
@@ -3909,7 +3954,7 @@ fn write_staged_fapp_artifact(slug: &str, fapp_bytes: &[u8]) -> Result<PathBuf, 
         safe_slug.as_str()
     };
     let digest = sha256_hex(fapp_bytes);
-    let staged_path = staged_dir.join(format!("{slug_part}-{}.fapp", &digest[..12]));
+    let staged_path = staged_dir.join(format!("{slug_part}-{}.zip", &digest[..12]));
     fs::write(&staged_path, fapp_bytes).map_err(|e| {
         format!(
             "Failed writing staged .fapp artifact '{}': {e}",

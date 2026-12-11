@@ -1726,6 +1726,19 @@ impl AppShell {
             ContentHubEvent::MiniAppStudioPrepareFappDraft { path } => {
                 self.miniapp_studio_prepare_fapp_draft(path.clone(), cx);
             }
+            ContentHubEvent::PickAndImportPluginArchive => {
+                self.pick_and_inspect_plugin_archive(cx);
+            }
+            ContentHubEvent::ConfirmImportPluginArchive { publish_to_store } => {
+                self.confirm_import_plugin_archive(*publish_to_store, cx);
+            }
+            ContentHubEvent::CancelImportPluginArchive => {
+                self.content_hub.update(cx, |h, hcx| {
+                    h.pending_plugin_archive_import = None;
+                    h.plugin_archive_import_error = None;
+                    hcx.notify();
+                });
+            }
             ContentHubEvent::MiniAppStudioConfirmOfficialReview { draft_id } => {
                 self.run_headless_miniapp_review_and_publish(draft_id.clone(), None, cx);
             }

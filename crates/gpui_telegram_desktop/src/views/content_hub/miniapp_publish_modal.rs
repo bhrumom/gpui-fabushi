@@ -137,7 +137,8 @@ pub fn scan_local_miniapp_studio_projects() -> Vec<LocalStudioProjectEntry> {
     scan_studio_projects_in_dir(&root)
 }
 
-/// Scans an explicit studio root directory for valid MiniApp project directories or `.fapp` archives.
+/// Scans an explicit studio root directory for valid MiniApp/Plugin project directories or
+/// standard plugin archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or legacy `.fapp`).
 pub fn scan_studio_projects_in_dir(root: &std::path::Path) -> Vec<LocalStudioProjectEntry> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
@@ -156,12 +157,9 @@ pub fn scan_studio_projects_in_dir(root: &std::path::Path) -> Vec<LocalStudioPro
             continue;
         }
         let is_dir = path.is_dir();
-        let is_fapp = path.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("fapp"));
-        if !is_dir && !is_fapp {
+        let is_archive = path.is_file()
+            && fabushi_harness::apps::is_supported_plugin_archive_filename(&folder_name);
+        if !is_dir && !is_archive {
             continue;
         }
         let mut display_name = folder_name.clone();
@@ -229,13 +227,13 @@ pub fn default_bot_my_submissions_prompt(is_zh: bool) -> String {
     }
 }
 
-/// Builds the default conversational prompt for co-creating a standalone `.fapp` MiniApp with Bot.
+/// Builds the default conversational prompt for co-creating a standalone plugin/MiniApp `.zip` package with Bot.
 pub fn default_bot_cocreate_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我共创一个 Fabushi 独立离线小程序（.fapp），创建并完善后直接本地预览，支持私密发布（免审核）或经 Fabushi 官方订阅模型 AI 审核通过后自动上架。我想做的主题是："
+        "帮我共创一个 Fabushi 标准插件压缩包（.zip，兼容 Codex/Agent 插件、Web 小程序与 Skill 包），创建并完善后直接本地预览，支持私密发布（免审核）或经 Fabushi 官方订阅模型 AI 审核通过后自动上架。我想做的主题是："
             .to_string()
     } else {
-        "Help me co-create a standalone Fabushi MiniApp (.fapp), preview it locally, and either publish privately (no review) or submit for Official Subscription AI Reviewer auto-publishing. My app idea is: "
+        "Help me co-create a standard Fabushi plugin archive (.zip, compatible with Codex/Agent plugins, Web MiniApps, and Skill packs), preview it locally, and either publish privately (no review) or submit for Official Subscription AI Reviewer auto-publishing. My idea is: "
             .to_string()
     }
 }
@@ -741,14 +739,14 @@ pub(crate) fn badge_pill(label: impl Into<String>, fg: Rgba, bg: Rgba, border: R
 fn distribution_badge_label(kind: HarnessDistributionKind, lang: &str) -> &'static str {
     match kind {
         HarnessDistributionKind::HostedUrl => tr_str(lang, "网站应用", "Web App"),
-        HarnessDistributionKind::FappBundle => ".fapp",
+        HarnessDistributionKind::FappBundle => ".zip",
     }
 }
 
 fn proto_distribution_badge_label(kind: ProtoDistributionKind, lang: &str) -> &'static str {
     match kind {
         ProtoDistributionKind::HostedUrl => tr_str(lang, "网站应用", "Web App"),
-        ProtoDistributionKind::FappBundle => ".fapp",
+        ProtoDistributionKind::FappBundle => ".zip",
     }
 }
 
@@ -1056,7 +1054,7 @@ pub fn render_miniapp_publish_modal_body(hub: Entity<ContentHubWorkspace>, cx: &
                 .child(
                     filter_pill(
                         "miniapp-studio-tab-fapp",
-                        tr_str(&lang, "📦 发布小程序包 (.fapp)", "📦 Publish .fapp Package"),
+                        tr_str(&lang, "📦 发布插件压缩包 (.zip / .tar.gz)", "📦 Publish Plugin (.zip / .tar.gz)"),
                         modal.active_tab == MiniAppStudioTab::FappPackage,
                         pal,
                     )
@@ -1614,8 +1612,8 @@ fn render_fapp_package_tab(
                                         .text_color(ob.text_primary())
                                         .child(tr_str(
                                             lang,
-                                            "还没有小程序包？直接和你的 Fabushi Bot 对话共创",
-                                            "No .fapp yet? Co-create one directly with your Fabushi Bot",
+                                            "还没有插件包？直接和你的 Fabushi Bot 对话共创",
+                                            "No plugin archive yet? Co-create one directly with your Fabushi Bot",
                                         )),
                                 )
                                 .child(
@@ -1663,8 +1661,8 @@ fn render_fapp_package_tab(
                                 .text_color(ob.text_primary())
                                 .child(tr_str(
                                     lang,
-                                    "本地工程与 .fapp 包（~/.fabushi/miniapp-studio/*）",
-                                    "Local Projects & .fapp Bundles (~/.fabushi/miniapp-studio/*)",
+                                    "本地工程与插件压缩包（~/.fabushi/miniapp-studio/*）",
+                                    "Local Projects & Plugin Archives (~/.fabushi/miniapp-studio/*)",
                                 )),
                         )
                         .child(
@@ -1730,15 +1728,19 @@ fn render_fapp_package_tab(
                             .text_color(ob.text_muted())
                             .child(tr_str(
                                 lang,
-                                "暂未在 ~/.fabushi/miniapp-studio/ 发现本地工程；可点击上方「和 Bot 共创小程序」或在下方粘贴本地目录 / .fapp 文件路径。",
-                                "No projects found in ~/.fabushi/miniapp-studio/ yet. Click 'Co-Create with Bot' above or paste a project directory / .fapp path below.",
+                                "暂未在 ~/.fabushi/miniapp-studio/ 发现本地工程；可点击上方「和 Bot 共创小程序」或在下方粘贴本地目录或 .zip / .tar.gz 插件压缩包路径。",
+                                "No projects found in ~/.fabushi/miniapp-studio/ yet. Click 'Co-Create with Bot' above or paste a project directory or .zip / .tar.gz plugin archive path below.",
                             )),
                     )
                 })
                 .child(render_studio_field(
                     "miniapp-studio-package-path",
-                    tr_str(lang, "工程目录或 .fapp 文件路径", "Project Directory or .fapp File Path"),
-                    "~/.fabushi/miniapp-studio/my-app  or  /path/to/app.fapp",
+                    tr_str(
+                        lang,
+                        "工程目录或插件压缩包路径 (.zip / .tar.gz)",
+                        "Project Directory or Plugin Archive (.zip / .tar.gz)",
+                    ),
+                    "~/.fabushi/miniapp-studio/my-app  or  /path/to/plugin.zip",
                     MiniAppPublishField::PackagePath,
                     false,
                     modal,
@@ -2020,8 +2022,8 @@ fn render_my_submissions_tab(
                                 .text_color(ob.text_muted())
                                 .child(tr_str(
                                     lang,
-                                    "可在「发布网站」粘贴公开 HTTPS 网址，或在「发布小程序包」与 Bot 共创 .fapp 小程序。",
-                                    "Submit a public HTTPS website in 'Publish Website' or co-create a .fapp package with your Bot.",
+                                    "可在「发布网站」粘贴公开 HTTPS 网址，或在「发布插件压缩包」上传 .zip / .tar.gz 或与 Bot 共创插件。",
+                                    "Submit a public HTTPS website in 'Publish Website' or upload a .zip / .tar.gz plugin archive or co-create one with your Bot.",
                                 )),
                         ),
                 )

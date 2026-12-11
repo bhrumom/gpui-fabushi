@@ -5059,3 +5059,36 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
     - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
     - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` `<= 800` lines).
     - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.47.0 Unified Standard Plugin Archive System (`.zip` / `.tar.gz`) & `.fapp` Migration (Append-Only Verification Record)
+
+- **Release Tag / Version**: `v2.47.0` (rebased cleanly atop `v2.46.3` `b898805b`; lockstep across `Cargo.toml`, `Cargo.lock` [28 workspace crates], `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` [158 entries, `2.47.0` at index `0`, zero legacy brand names]).
+- **Architecture & Scope Delivered**:
+  1. **Single-Kernel Standard Archive Ingestion (`crates/fabushi_harness/src/apps/{archive_ingest,archive_metadata,archive_synth,archive_normalize,tests_archive_ingest}.rs`, `installer.rs`, `manifest.rs`, `package_verify.rs`)**:
+     - Unified single-kernel ingestion accepting plain `.zip`, `.tar.gz`, `.tgz`, `.tar`, and legacy `.fapp` archives across all plugin shapes: Codex/Claude/Cursor Agent Plugins (`plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`, `.cursor-plugin/plugin.json`, `mcp.json`/`.mcp.json`, `skills/*/SKILL.md`, `hooks/hooks.json`), Fabushi Web/WASM plugins (`manifest.json`), plain static HTML/JS/CSS folders (`index.html`), and pure `SKILL.md` skill packs.
+     - Security & hygiene invariants: Trojan-Zip central directory checks, zip-slip / symlink / hardlink / device rejection, bounded zip/gzip bomb streaming (`BoundedBombReader`), automatic single-root wrapper stripping & OS/VCS junk filtering (`__MACOSX`, `.DS_Store`, `.git`, `node_modules`, `target`), full-archive HTML & `SKILL.md` prompt-injection scanning, SSRF-validated MCP URLs, non-auto-executing hook trust warnings, reserved `com.fabushi.*` namespace protection, and fail-closed strict signature verification whenever an archive already contains `integrity.sha256` or `signature.ed25519`.
+  2. **End-to-End `.fapp` → Standard `.zip` Format Migration with Backward Compatibility (`gpui_telegram_proto`, `gpui_telegram_server`, `gpui_telegram_client`, `gpui_telegram_cli`, `gpui_telegram_agent`)**:
+     - Canonical `FABUSHI_FAPP_MIME_TYPE` switched to `application/zip` (preserving `FABUSHI_LEGACY_FAPP_MIME_TYPE = "application/vnd.fabushi.app+zip"` for read/compression compatibility).
+     - Server catalog download URLs switched to `/api/v1/fabushi/apps/packages/{app_id}/{version}.zip`, cloud repo preview URLs switched to `/api/v1/fabushi/apps/{app_id}/repo/preview.zip`, and `POST /api/v1/fabushi/apps/packages` accepts plain `.zip` / `.tar.gz` archives while preserving legacy `.fapp` aliases.
+     - CLI `app pack`, `pack-flagship`, `verify`, `install`, `preflight`, and `publish` default to `.zip` and accept plain `.zip` / `.tar.gz` / `.tgz` / `.tar` / legacy `.fapp`.
+  3. **Desktop One-Click Upload, Inspection Preview & Local Activation UX (`gpui_telegram_desktop`)**:
+     - Added `DesktopFappHost::{inspect_standard_plugin_archive, install_standard_plugin_archive_with_gate}`, `AppShell::{pick_and_inspect_plugin_archive, inspect_plugin_archive_from_path, confirm_import_plugin_archive, bot_fusion_install_skill_markdown}`, primary **「↑ 上传插件压缩包 (.zip / .tar.gz)」** CTA in Marketplace → Plugins and **「导入插件压缩包」** in Skills, inline Inspection Preview & Confirm Card (auto-installing skills to `~/.fabushi/skills/`, registering MCP servers into Fabushi MCP Hub, and launching immediately), and migrated all user-facing `.fapp` UI labels/badges to `.zip` / `.tar.gz`.
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=4`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `fabushi_harness` `--lib apps::`: **75 / 75 PASS** (post-rebase atop `v2.46.3`, incl. 6 new `apps::tests_archive_ingest` tests covering Codex `.zip`, static web `.tar.gz`, pure skill packs + prompt-injection blocking, SSRF MCP rejection, tar symlink rejection, tampered signed zip fail-closed, and reserved namespace blocking).
+  - `gpui_telegram_proto` `--lib miniapp_package_contracts`: **PASS**.
+  - `gpui_telegram_client` `--lib api_fapp`: **10 / 10 PASS**.
+  - `gpui_telegram_agent` `--lib miniapp_studio`: **15 / 15 PASS**.
+  - `gpui_telegram_server` `--test fapp_apps_routes_tests`: **7 / 7 PASS** (incl. new `publish_plain_codex_zip_and_static_web_tar_gz_normalizes_and_serves_zip_and_legacy_fapp` and dual `.zip` + legacy `.fapp` download parity).
+  - `gpui_telegram_server` `--test fapp_repo_server_tests`: **4 / 4 PASS** (verifying canonical `/repo/preview.zip` + legacy `/repo/preview.fapp` download).
+  - `gpui_telegram_cli` `--test fapp_cli_tests`: **13 / 13 PASS** (incl. new `cli_verify_and_install_plain_codex_zip_and_static_web_tar_gz`).
+  - `gpui_telegram_desktop` `--lib components::bots::fapp_host`: **35 / 35 PASS** (at `v2.47.0`, incl. new `desktop_fapp_host_inspects_and_installs_plain_codex_and_static_web_archives`).
+  - `gpui_telegram_desktop` `--test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (at `v2.47.0`, verifying `whats_new_releases.json[0]["version"] == "2.47.0"` and zero legacy brand names).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **EXIT 0** (post-rebase at `v2.47.0`).
+  - **Total Verified**: **171+ targeted tests PASS (`0` failures)**.
+- **Mandatory Delivery Guardrails (Post-Rebase `v2.47.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` `<= 800` lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

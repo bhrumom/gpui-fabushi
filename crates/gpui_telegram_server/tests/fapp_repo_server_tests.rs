@@ -357,7 +357,7 @@ async fn cloud_repo_commit_conflict_diff_revert_preview_bump_and_preflight_e2e()
     let c1: MiniAppCommitResponse = serde_json::from_slice(&b1).unwrap();
     assert_eq!(c1.repo.owner_user_id, alice_id.0 as i64);
     assert_eq!(c1.repo.revision_count, 1);
-    assert!(c1.preview_url.contains("/repo/preview.fapp?rev_id="));
+    assert!(c1.preview_url.contains("/repo/preview.zip?rev_id="));
     let rev1 = c1.revision.rev_id.clone();
 
     // Private repo access checks: unauthenticated -> 401, Bob -> 403.
@@ -1038,7 +1038,7 @@ async fn lazy_auto_hydration_cloud_bridge_fail_closed_consent_and_vault_dev_key_
         .await
         .expect("bridge cloud preview by app_id");
     assert!(!preview.opened_in_desktop);
-    assert!(preview.launch_url.contains("/repo/preview.fapp?rev_id="));
+    assert!(preview.launch_url.contains("/repo/preview.zip?rev_id="));
 
     // P0 Multi-tenant confinement regression: arbitrary out-of-root directories (`/etc`, `..`,
     // and an external sibling TempDir containing a valid manifest.json) MUST be rejected fail-closed.

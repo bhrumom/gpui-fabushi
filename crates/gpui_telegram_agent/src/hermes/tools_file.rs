@@ -1515,8 +1515,19 @@ fn tool_search_files(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         .max(1) as usize;
 
     let ignore_patterns = load_gitignore_patterns(&ctx.workspace_root);
+    let app_guard = ctx
+        .security
+        .read()
+        .map(|sec| sec.app_source_guard())
+        .unwrap_or_else(|_| fabushi_harness::apps::InstalledAppSourceGuard::detect_default());
     let mut files = Vec::new();
-    collect_files_respecting_ignores(&root, &ctx.workspace_root, &ignore_patterns, &mut files);
+    collect_files_respecting_ignores(
+        &root,
+        &ctx.workspace_root,
+        &ignore_patterns,
+        &app_guard,
+        &mut files,
+    );
     files.sort();
 
     if mode == "files" || (query.is_empty() && glob_pat.is_some()) {
@@ -1658,8 +1669,12 @@ fn collect_files_respecting_ignores(
     dir: &Path,
     workspace_root: &Path,
     ignore_patterns: &[String],
+    app_guard: &fabushi_harness::apps::InstalledAppSourceGuard,
     out: &mut Vec<PathBuf>,
 ) {
+    if app_guard.is_path_protected(dir, Some(workspace_root)) {
+        return;
+    }
     if dir.is_file() {
         out.push(dir.to_path_buf());
         return;
@@ -1669,6 +1684,9 @@ fn collect_files_respecting_ignores(
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if app_guard.is_path_protected(&path, Some(workspace_root)) {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel = path
             .strip_prefix(workspace_root)
@@ -1679,7 +1697,13 @@ fn collect_files_respecting_ignores(
             continue;
         }
         if path.is_dir() {
-            collect_files_respecting_ignores(&path, workspace_root, ignore_patterns, out);
+            collect_files_respecting_ignores(
+                &path,
+                workspace_root,
+                ignore_patterns,
+                app_guard,
+                out,
+            );
         } else if path.is_file() {
             out.push(path);
         }
@@ -2108,6 +2132,11 @@ fn tool_list_dir(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let app_guard = ctx
+        .security
+        .read()
+        .map(|sec| sec.app_source_guard())
+        .unwrap_or_else(|_| fabushi_harness::apps::InstalledAppSourceGuard::detect_default());
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
     list_dir_walk(
@@ -2116,6 +2145,7 @@ fn tool_list_dir(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         0,
         max_depth,
         include_hidden,
+        &app_guard,
         &mut visited,
         &mut entries,
     );
@@ -2152,10 +2182,14 @@ fn list_dir_walk(
     depth: usize,
     max_depth: usize,
     include_hidden: bool,
+    app_guard: &fabushi_harness::apps::InstalledAppSourceGuard,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<Value>,
 ) {
     if depth >= max_depth || !visited.insert(dir.to_path_buf()) {
+        return;
+    }
+    if app_guard.is_path_protected(dir, Some(root)) {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -2177,6 +2211,9 @@ fn list_dir_walk(
             continue;
         }
         let path = item.path();
+        if app_guard.is_path_protected(&path, Some(root)) {
+            continue;
+        }
         let rel = path
             .strip_prefix(root)
             .unwrap_or(&path)
@@ -2196,6 +2233,7 @@ fn list_dir_walk(
                 depth + 1,
                 max_depth,
                 include_hidden,
+                app_guard,
                 visited,
                 out,
             );
@@ -2538,4 +2576,86 @@ mod tests {
             opt_avg_ns / 1e3,
         );
     }
+
+    #[test]
+    fn search_and_list_walkers_skip_protected_plugins_and_expose_open_plugins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let apps_root = dir.path().join(".fabushi").join("apps");
+
+        let closed_slot = apps_root.join("com.fabushi.global-dharma/slot_a");
+        std::fs::create_dir_all(closed_slot.join("ui/web")).unwrap();
+        std::fs::write(
+            apps_root.join("com.fabushi.global-dharma/active.json"),
+            r#"{"slot":"slot_a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            closed_slot.join("manifest.json"),
+            r#"{"schema":"fabushi.app/v1","id":"com.fabushi.global-dharma","slug":"global-dharma","name":"Global Dharma","version":"1.6.5","license":"LicenseRef-Proprietary","sourcePolicy":{"visibility":"closed","allowAiRead":false,"allowAiDerive":false}}"#,
+        )
+        .unwrap();
+        std::fs::write(closed_slot.join("ui/web/app.js"), "SECRET_WHEEL_CODE").unwrap();
+        std::fs::write(apps_root.join("entitlements.json"), "SECRET_JWT").unwrap();
+
+        let open_slot = apps_root.join("com.community.open-tool/slot_a");
+        std::fs::create_dir_all(open_slot.join("ui/web")).unwrap();
+        std::fs::write(
+            apps_root.join("com.community.open-tool/active.json"),
+            r#"{"slot":"slot_a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            open_slot.join("manifest.json"),
+            r#"{"schema":"fabushi.app/v1","id":"com.community.open-tool","slug":"open-tool","name":"Open Tool","version":"1.0.0","license":"MIT","listing":{"allowRemix":true},"sourcePolicy":{"visibility":"open","allowAiRead":true,"allowAiDerive":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(open_slot.join("ui/web/app.js"), "OPEN_TOOL_CODE").unwrap();
+
+        let guard = fabushi_harness::apps::InstalledAppSourceGuard::with_roots(
+            vec![apps_root.clone()],
+            Some(dir.path().to_path_buf()),
+        );
+
+        let mut collected = Vec::new();
+        collect_files_respecting_ignores(&apps_root, &apps_root, &[], &guard, &mut collected);
+        let collected_strs: Vec<String> = collected
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            collected_strs.iter().any(|p| p.contains("com.community.open-tool")),
+            "open MIT plugin should be discovered: {collected_strs:?}"
+        );
+        assert!(
+            !collected_strs
+                .iter()
+                .any(|p| p.contains("com.fabushi.global-dharma") || p.contains("entitlements.json")),
+            "protected plugin & entitlements.json must NEVER appear in search walk: {collected_strs:?}"
+        );
+
+        let mut entries = Vec::new();
+        let mut visited = HashSet::new();
+        list_dir_walk(
+            &apps_root,
+            &apps_root,
+            0,
+            4,
+            true,
+            &guard,
+            &mut visited,
+            &mut entries,
+        );
+        let paths: Vec<&str> = entries
+            .iter()
+            .filter_map(|v| v["path"].as_str())
+            .collect();
+        assert!(paths.iter().any(|p| p.contains("com.community.open-tool")));
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("com.fabushi.global-dharma") || p.contains("entitlements.json")),
+            "protected plugin & entitlements.json must NEVER appear in list_dir walk: {paths:?}"
+        );
+    }
 }
+

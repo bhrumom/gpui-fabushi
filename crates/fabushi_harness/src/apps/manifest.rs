@@ -696,41 +696,31 @@ pub struct FabushiAppManifestV1 {
     pub hosted_web: Option<HostedWebAppSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<AppStoreListingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<super::source_policy::AppSourcePolicySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monetization: Option<super::source_policy::AppMonetizationSpec>,
 }
 
 impl Default for FabushiAppManifestV1 {
     fn default() -> Self {
         Self {
             schema: FABUSHI_APP_SCHEMA_V1.to_string(),
-            id: String::new(),
-            slug: String::new(),
-            name: String::new(),
-            version: "0.1.0".to_string(),
-            description: String::new(),
-            author: AppAuthorSpec::default(),
-            license: None,
-            icon: None,
-            icon_emoji: None,
-            category: "productivity".to_string(),
-            trust_tier: AppTrustTier::LocalDev,
+            id: String::new(), slug: String::new(), name: String::new(),
+            version: "0.1.0".to_string(), description: String::new(),
+            author: AppAuthorSpec::default(), license: None, icon: None, icon_emoji: None,
+            category: "productivity".to_string(), trust_tier: AppTrustTier::LocalDev,
             min_host_api: FABUSHI_HOST_API_VERSION.to_string(),
             target_host_api: FABUSHI_HOST_API_VERSION.to_string(),
             platforms: vec![
-                AppPlatform::Desktop,
-                AppPlatform::Ios,
-                AppPlatform::Android,
-                AppPlatform::Web,
-                AppPlatform::Extension,
+                AppPlatform::Desktop, AppPlatform::Ios, AppPlatform::Android,
+                AppPlatform::Web, AppPlatform::Extension,
             ],
-            i18n: BTreeMap::new(),
-            entry: AppEntrypointsSpec::default(),
-            capabilities: AppCapabilitiesSpec::default(),
-            network: AppNetworkPolicy::default(),
-            contributions: AppContributions::default(),
-            compat: None,
+            i18n: BTreeMap::new(), entry: AppEntrypointsSpec::default(),
+            capabilities: AppCapabilitiesSpec::default(), network: AppNetworkPolicy::default(),
+            contributions: AppContributions::default(), compat: None,
             distribution_kind: AppDistributionKind::FappBundle,
-            hosted_web: None,
-            listing: None,
+            hosted_web: None, listing: None, source_policy: None, monetization: None,
         }
     }
 }
@@ -739,41 +729,27 @@ impl Default for FabushiAppManifestV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FappSignatureEnvelope {
-    pub algorithm: String,
-    pub key_id: String,
-    pub public_key: String,
-    pub signature: String,
-    pub signed_target: String,
-    pub signed_at: String,
+    pub algorithm: String, pub key_id: String, pub public_key: String,
+    pub signature: String, pub signed_target: String, pub signed_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustTierChange {
-    pub from: AppTrustTier,
-    pub to: AppTrustTier,
-    pub downgraded: bool,
+    pub from: AppTrustTier, pub to: AppTrustTier, pub downgraded: bool,
 }
 
 /// Upgrade delta produced by the Permission Diff Gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionDiffReport {
-    pub app_id: String,
-    pub from_version: String,
-    pub to_version: String,
-    #[serde(default)]
-    pub added_required: Vec<String>,
-    #[serde(default)]
-    pub added_optional: Vec<String>,
-    #[serde(default)]
-    pub removed_capabilities: Vec<String>,
-    #[serde(default)]
-    pub added_hosts: Vec<String>,
-    #[serde(default)]
-    pub removed_hosts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust_tier_changed: Option<TrustTierChange>,
+    pub app_id: String, pub from_version: String, pub to_version: String,
+    #[serde(default)] pub added_required: Vec<String>,
+    #[serde(default)] pub added_optional: Vec<String>,
+    #[serde(default)] pub removed_capabilities: Vec<String>,
+    #[serde(default)] pub added_hosts: Vec<String>,
+    #[serde(default)] pub removed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub trust_tier_changed: Option<TrustTierChange>,
     pub requires_user_approval: bool,
 }
 
@@ -781,13 +757,15 @@ pub struct PermissionDiffReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NegotiatedCapabilities {
-    pub app_id: String,
-    pub platform: AppPlatform,
-    pub host_api_version: String,
-    pub granted: BTreeSet<String>,
-    pub degraded_optional: BTreeSet<String>,
+    pub app_id: String, pub platform: AppPlatform, pub host_api_version: String,
+    pub granted: BTreeSet<String>, pub degraded_optional: BTreeSet<String>,
     pub unsupported_by_host: BTreeSet<String>,
 }
 
-
 pub use super::manifest_validation::*;
+pub use super::source_policy::{
+    AppMonetizationSpec, AppPricingModel, AppSourcePolicySpec, AppSourceVisibility,
+    EffectiveAppSourcePolicy, is_permissive_spdx_license, is_proprietary_license,
+    requires_entitlement_for_download, requires_entitlement_for_launch,
+    resolve_effective_source_policy, validate_source_policy_and_monetization,
+};

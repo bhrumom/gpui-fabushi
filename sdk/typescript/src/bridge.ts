@@ -78,7 +78,8 @@ export type HostBridgeMethod =
   | 'auth.getScopes'
   | 'payments.requestPayment'
   | 'payments.getOrderStatus'
-  | 'payments.requestSubscription';
+  | 'payments.requestSubscription'
+  | 'payments.getEntitlement';
 
 export const HOST_EVENT_STATE_INVALIDATED = 'host.stateInvalidated' as const;
 
@@ -267,6 +268,23 @@ export interface PaymentOrderStatusResult {
   paidAtMs?: number | null;
   receiptId?: string | null;
   refundedMinor?: number;
+}
+
+export interface PaymentEntitlementResult {
+  appId: string;
+  entitled: boolean;
+  entitlementKind: 'free' | 'owner' | 'purchased' | 'subscription' | 'trial' | string;
+  openId?: string | null;
+  planId?: string | null;
+  orderId?: string | null;
+  deviceId?: string | null;
+  entitlementToken?: string | null;
+  issuedAt?: number;
+  expiresAt?: number;
+  subscriptionExpiresAt?: number | null;
+  pricingModel?: string | null;
+  offlineVerified?: boolean;
+  reason?: string;
 }
 
 export interface InvoiceClosedEventPayload {
@@ -1188,6 +1206,7 @@ export class FabushiHostClient {
     requestPayment: (params: RequestPaymentParams) => Promise<PaymentOrderResult>;
     getOrderStatus: (orderId: string) => Promise<PaymentOrderStatusResult>;
     requestSubscription: (params: RequestPaymentParams) => Promise<PaymentOrderResult>;
+    getEntitlement: (deviceId?: string) => Promise<PaymentEntitlementResult>;
   };
 
   constructor(options: FabushiHostClientOptions) {
@@ -1296,6 +1315,11 @@ export class FabushiHostClient {
         this.call<PaymentOrderStatusResult>('payments.getOrderStatus', { orderId: normalizeOrderId(orderId) }),
       requestSubscription: async (params) =>
         this.call<PaymentOrderResult>('payments.requestSubscription', normalizePaymentRequestParams(params)),
+      getEntitlement: async (deviceId) =>
+        this.call<PaymentEntitlementResult>(
+          'payments.getEntitlement',
+          deviceId && deviceId.trim() ? { deviceId: deviceId.trim() } : {},
+        ),
     };
   }
 

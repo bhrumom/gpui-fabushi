@@ -455,6 +455,14 @@ impl HostRpcBuilder {
         }
         self.request("payments.requestSubscription", Value::Object(map))
     }
+
+    pub fn payments_get_entitlement(&mut self, device_id: Option<&str>) -> HostBridgeRequest {
+        let mut map = Map::new();
+        if let Some(dev) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            map.insert("deviceId".to_string(), json!(dev));
+        }
+        self.request("payments.getEntitlement", Value::Object(map))
+    }
 }
 
 /// Canonical MiniApp identity consent scopes.

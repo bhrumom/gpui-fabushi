@@ -5119,3 +5119,37 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, `markdown_docs.rs` 411 lines & `markdown_curation.rs` 541 lines `<= 800`).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### Fabushi v2.49.0 Plugin Source Protection, Deterministic AI Interception, Paid Download Gating & ES256 Offline Entitlement Verification (2026-12-11, Append-Only)
+
+- **Scope Verified (Full-Stack Source Protection & Commercial Plugin Entitlements)**:
+  1. **Layer-0 Source-Policy, Monetization & ES256 Offline Entitlement Contracts (`crates/fabushi_subscription/src/{miniapp_entitlement.rs, lib.rs}`, `crates/gpui_telegram_proto/src/{miniapp_package_contracts.rs, miniapp_auth_payments_contracts.rs}`)**:
+     - Added `#![forbid(unsafe_code)]` ES256 signed Offline Entitlement Lease JWT (`typ: "fabushi-entitlement+jwt"`, `374` lines) bound to `aud` (`app_id`), `sub` (per-app `openid`), optional `device_id`, bounded lease TTL (`1h..=30d`), and `subscription_expires_at` (`verify_miniapp_entitlement_token`).
+     - Added `AppSourceVisibility` (`Closed` / `InspectOnly` / `Open`), `AppSourcePolicySpec`, `AppPricingModel` (`Free` / `OneTime` / `Subscription` / `Freemium`), `AppMonetizationSpec`, `MiniAppEntitlementKind`, `MiniAppEntitlementIssueRequest`, and `MiniAppEntitlementResponse` across `FabushiAppManifestV1` and `AppCatalogItemDto`.
+  2. **Layer-1 Single-Kernel Guard, Entitlement Store & OS Sandbox Masking (`crates/fabushi_harness/src/apps/{source_policy.rs (436L), source_guard.rs (711L), entitlement_store.rs (570L), mod.rs, manifest.rs, manifest_validation.rs, runtime.rs, runtime_auth_payments.rs, archive_synth.rs, submission_scaffold.rs, web_inspect.rs, tests.rs}`, `crates/fabushi_harness/src/security/{sandbox.rs, sandbox_tests.rs}`)**:
+     - Fail-closed `resolve_effective_source_policy` deriving visibility & AI read/derive gates from `sourcePolicy`, SPDX `license`, and `allowRemix` (unknown/proprietary defaults to `Closed` + deny AI read/derive).
+     - `InstalledAppSourceGuard` blocking reads/writes/searches/shell-access & symlink escapes into installed closed-source plugin slots and `entitlements.json`, while preserving open/remixable plugins and MiniApp Studio authoring trees.
+     - `FabushiEntitlementStore` (`~/.fabushi/apps/entitlements.json`, atomic `0600`) + `HostBridgeDispatcher` `payments.getEntitlement` RPC (online refresh + stale lease revocation + offline ES256 fallback) + `check_app_launch_entitlement`.
+     - OS-level sandbox masking (`denied_read_paths`) in macOS Seatbelt `(deny file-read* ...)` and Linux `bwrap` (`--tmpfs` / `--ro-bind /dev/null`).
+  3. **Layer-2 Local AI Agent Enforcement, Flagship Hardening & Server/Client/CLI/Desktop/SDK Parity (`crates/gpui_telegram_agent/src/hermes/{security,tools_file,tools_terminal,tools_agentic,context}.rs`, `crates/fabushi_miniapp/{Cargo.toml, fapp/manifest.json, src/flagship_fapp.rs}`, `crates/gpui_telegram_server/src/{db/{migrations,miniapp_auth_payments_store}.rs, routes/{fapp_apps,miniapp_payments,fapp_apps_submissions_tests}.rs}`, `crates/gpui_telegram_client/src/net/api_fapp_apps.rs`, `crates/gpui_telegram_cli/src/app_commands.rs`, `crates/gpui_telegram_desktop/src/{components/bots/{fapp_auth_payments,fapp_host,fapp_host_tests}.rs, views/{app_shell/{local_miniapp_bridge,side_panel_markdown_editor}.rs, content_hub/app_store_view.rs}}`, `sdk/typescript`, `sdk/rust`)**:
+     - Unconditional fail-closed `InstalledAppSourceGuard` enforcement across file tools (`read_file`, `write_file`, `patch`, `search_files`, `list_dir`), terminal/script tools (`terminal`, `execute_code`), local computer tools (`computer_file`, `computer_exec`), TIR pre-execution hooks (even under full-access profile), and Tier-1 Clean-Room system prompt policy.
+     - Server SQLite **Migration v68** (`miniapp_entitlements`) granting atomically on Stars/Fiat settlement and revoking atomically on full refund; paid package download gate (`401` / `402 Payment Required` + `Cache-Control: private, no-store`); `POST /api/v1/fabushi/apps/{app_id}/entitlement` minting ES256 leases verifiable offline via `/.well-known/jwks.json`.
+     - Hardened Flagship Global Dharma (`com.fabushi.global-dharma` `v1.6.5`) with `LicenseRef-Proprietary`, `Closed` `sourcePolicy`, and `Freemium` `monetization`; added Desktop App Store source-policy & pricing badges, `FabushiEntitlementStore` wiring, CLI `app verify` policy surfacing, and dual TypeScript/Rust SDK parity.
+     - Fixed latent `#[test]` vs `use gpui::*` (`gpui_macros::test`) infinite macro recursion in `side_panel_markdown_editor.rs` (`#[std::prelude::v1::test]`).
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=2 RUST_MIN_STACK=33554432`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `fabushi_subscription` `--lib miniapp_entitlement`: **3 / 3 PASS**.
+  - `gpui_telegram_proto` `--lib miniapp_package_contracts`: **6 / 6 PASS**.
+  - `fabushi_harness` `--lib -- apps::source_policy apps::source_guard apps::entitlement_store security::sandbox`: **13 / 13 PASS**.
+  - `fabushi_miniapp` `--lib flagship_fapp`: **7 / 7 PASS** (incl. `flagship_v1_6_5_declares_closed_source_protection_and_freemium_monetization`).
+  - `gpui_telegram_agent` `--lib`: `test_installed_app_source_protection_blocks_closed_plugins_even_under_full_access` & `search_and_list_walkers_skip_protected_plugins_and_expose_open_plugins` (**2 / 2 PASS**).
+  - `gpui_telegram_server` `--lib paid_fapp_download_gating_entitlement_jwt_and_revocation_e2e`: **1 / 1 PASS** (401/402 download gate, owner bypass, ES256 lease + `/.well-known/jwks.json` offline verify, refund revocation).
+  - `gpui_telegram_client` `--lib api_fapp_apps`: **8 / 8 PASS**.
+  - `gpui_telegram_cli` `--lib` (**30 / 30 PASS**) + `--test fapp_cli_tests` (**13 / 13 PASS**).
+  - `gpui_telegram_desktop` `--lib components::bots::fapp_host`: **36 / 36 PASS** (incl. new `app_store_catalog_source_policy_and_pricing_badges`); `--lib side_panel_markdown_editor`: **2 / 2 PASS**; `--test browser_task_spaces_and_overlay_tests` (at `v2.49.0`): **12 / 12 PASS** (verifying `whats_new_releases.json[0]["version"] == "2.49.0"` and zero legacy brand names).
+  - `sdk/typescript` (`npm test`): **32 / 32 PASS**; `sdk/rust` (`cargo test --manifest-path sdk/rust/Cargo.toml`): **9 / 9 PASS** (`sdk/rust/target` cleaned immediately after test run).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli` (at `v2.49.0`): **EXIT 0**.
+- **Mandatory Delivery Guardrails (`v2.49.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all new files strictly `<= 800` lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

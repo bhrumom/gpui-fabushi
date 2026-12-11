@@ -1207,7 +1207,65 @@ pub fn catalog_item_forked_from(item: &AppCatalogItemDto) -> Option<&AppForkSour
 
 /// Returns `true` when the author enabled community Remix/Fork for this store MiniApp.
 pub fn catalog_item_allows_remix(item: &AppCatalogItemDto) -> bool {
+    if let Some(sp) = item
+        .source_policy
+        .as_ref()
+        .or_else(|| item.manifest.as_ref().and_then(|m| m.source_policy.as_ref()))
+    {
+        if !sp.allow_ai_derive {
+            return false;
+        }
+    }
     item.allow_remix || item.listing.as_ref().is_some_and(|l| l.allow_remix)
+}
+
+/// Returns a human-readable source-protection badge (`(label, is_protected)`) for `.fapp` store items.
+pub fn catalog_item_source_policy_badge(
+    item: &AppCatalogItemDto,
+    lang: &str,
+) -> Option<(&'static str, bool)> {
+    if item.distribution_kind != AppDistributionKind::FappBundle {
+        return None;
+    }
+    let sp = item
+        .source_policy
+        .as_ref()
+        .or_else(|| item.manifest.as_ref().and_then(|m| m.source_policy.as_ref()));
+    match sp {
+        Some(policy) => match policy.visibility {
+            gpui_telegram_proto::miniapp_package_contracts::AppSourceVisibility::Closed => {
+                Some((tr_str(lang, "闭源受保护", "Source Protected"), true))
+            }
+            gpui_telegram_proto::miniapp_package_contracts::AppSourceVisibility::InspectOnly => {
+                Some((tr_str(lang, "源码只读", "Inspect Only"), false))
+            }
+            gpui_telegram_proto::miniapp_package_contracts::AppSourceVisibility::Open => None,
+        },
+        None if !catalog_item_allows_remix(item) => {
+            Some((tr_str(lang, "闭源受保护", "Source Protected"), true))
+        }
+        None => None,
+    }
+}
+
+/// Returns a concise monetization/pricing badge label for paid, subscription, or freemium apps.
+pub fn catalog_item_pricing_badge(item: &AppCatalogItemDto, lang: &str) -> Option<&'static str> {
+    let mon = item
+        .monetization
+        .as_ref()
+        .or_else(|| item.manifest.as_ref().and_then(|m| m.monetization.as_ref()))?;
+    match mon.pricing_model {
+        gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Free => None,
+        gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::OneTime => {
+            Some(tr_str(lang, "付费买断", "Paid"))
+        }
+        gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Subscription => {
+            Some(tr_str(lang, "订阅制", "Subscription"))
+        }
+        gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Freemium => {
+            Some(tr_str(lang, "含内购", "Freemium"))
+        }
+    }
 }
 
 fn render_store_dual_track_card(
@@ -1228,6 +1286,8 @@ fn render_store_dual_track_card(
     let repo_url = catalog_item_repository_url(item).map(str::to_string);
     let forked_from = catalog_item_forked_from(item).cloned();
     let allow_remix = catalog_item_allows_remix(item);
+    let source_policy_badge = catalog_item_source_policy_badge(item, lang);
+    let pricing_badge = catalog_item_pricing_badge(item, lang);
     let beta_badge_ver = item
         .beta_version
         .as_deref()
@@ -1604,6 +1664,38 @@ fn render_store_dual_track_card(
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(succ)
                                                     .child(tr_str(lang, "允许二创", "Remixable")),
+                                            )
+                                        })
+                                        .when_some(source_policy_badge, |row, (label, is_protected)| {
+                                            let badge_color = if is_protected { warn } else { ob.text_secondary() };
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(Rgba { a: 0.11, ..badge_color })
+                                                    .border_1()
+                                                    .border_color(Rgba { a: 0.26, ..badge_color })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(badge_color)
+                                                    .child(label),
+                                            )
+                                        })
+                                        .when_some(pricing_badge, |row, label| {
+                                            let accent = ob.accent();
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(Rgba { a: 0.12, ..accent })
+                                                    .border_1()
+                                                    .border_color(Rgba { a: 0.28, ..accent })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(accent)
+                                                    .child(label),
                                             )
                                         }),
                                 ),

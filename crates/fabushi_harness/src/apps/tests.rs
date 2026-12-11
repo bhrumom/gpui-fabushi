@@ -128,6 +128,8 @@ pub(super) fn sample_manifest(id: &str, slug: &str, version: &str) -> FabushiApp
         distribution_kind: AppDistributionKind::FappBundle,
         hosted_web: None,
         listing: None,
+        source_policy: None,
+        monetization: None,
     }
 }
 

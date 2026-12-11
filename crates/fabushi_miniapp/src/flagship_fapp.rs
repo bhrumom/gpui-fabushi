@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.4";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.5";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -689,4 +689,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn flagship_v1_6_5_declares_closed_source_protection_and_freemium_monetization() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(flagship_manifest_json()).expect("valid manifest.json");
+        assert_eq!(manifest["version"], FLAGSHIP_APP_VERSION);
+        assert_eq!(manifest["license"], "LicenseRef-Proprietary");
+        assert!(
+            !manifest["listing"]["allowRemix"].as_bool().unwrap_or(false),
+            "flagship manifest must not enable allowRemix"
+        );
+        assert_eq!(manifest["sourcePolicy"]["visibility"], "closed");
+        assert_eq!(manifest["sourcePolicy"]["allowAiRead"], false);
+        assert_eq!(manifest["sourcePolicy"]["allowAiDerive"], false);
+        assert_eq!(manifest["sourcePolicy"]["requireAttribution"], true);
+        assert_eq!(manifest["monetization"]["pricingModel"], "freemium");
+        assert_eq!(manifest["monetization"]["requireEntitlementForDownload"], false);
+        assert_eq!(manifest["monetization"]["requireEntitlementForLaunch"], false);
+    }
 }
+

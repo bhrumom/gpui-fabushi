@@ -670,3 +670,89 @@ pub struct MerchantPaymentWebhookEvent {
     pub receipt_id: Option<String>,
     #[serde(alias = "occurredAtMs")] pub occurred_at_ms: i64,
 }
+
+// ---------------------------------------------------------------------------
+// Signed Offline Entitlement Lease Contracts (`fabushi-entitlement+jwt`)
+// ---------------------------------------------------------------------------
+
+/// Authoritative entitlement grant classification for a Fabushi MiniApp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppEntitlementKind {
+    #[default]
+    Free,
+    Owner,
+    Purchased,
+    Subscription,
+    Trial,
+}
+
+impl MiniAppEntitlementKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Owner => "owner",
+            Self::Purchased => "purchased",
+            Self::Subscription => "subscription",
+            Self::Trial => "trial",
+        }
+    }
+}
+
+impl fmt::Display for MiniAppEntitlementKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MiniAppEntitlementKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "free" => Ok(Self::Free),
+            "owner" => Ok(Self::Owner),
+            "purchased" | "one_time" | "onetime" => Ok(Self::Purchased),
+            "subscription" => Ok(Self::Subscription),
+            "trial" => Ok(Self::Trial),
+            other => Err(format!("unknown miniapp entitlement kind: {other}")),
+        }
+    }
+}
+
+/// Request body for `POST /api/v1/fabushi/apps/{app_id}/entitlement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MiniAppEntitlementIssueRequest {
+    #[serde(default, alias = "deviceId", skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, alias = "appVersion", skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+}
+
+/// Response body for `POST /api/v1/fabushi/apps/{app_id}/entitlement` and `payments.getEntitlement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniAppEntitlementResponse {
+    #[serde(alias = "appId")]
+    pub app_id: String,
+    pub entitled: bool,
+    #[serde(alias = "entitlementKind")]
+    pub entitlement_kind: MiniAppEntitlementKind,
+    #[serde(default, alias = "openId", alias = "openid", skip_serializing_if = "Option::is_none")]
+    pub open_id: Option<String>,
+    #[serde(default, alias = "planId", skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, alias = "orderId", skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    #[serde(default, alias = "deviceId", skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, alias = "entitlementToken", skip_serializing_if = "Option::is_none")]
+    pub entitlement_token: Option<String>,
+    #[serde(alias = "issuedAt")]
+    pub issued_at: i64,
+    #[serde(alias = "expiresAt")]
+    pub expires_at: i64,
+    #[serde(default, alias = "subscriptionExpiresAt", skip_serializing_if = "Option::is_none")]
+    pub subscription_expires_at: Option<i64>,
+    #[serde(default, alias = "pricingModel", skip_serializing_if = "Option::is_none")]
+    pub pricing_model: Option<String>,
+}
+

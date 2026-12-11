@@ -361,6 +361,68 @@ pub struct AppReviewBadgeSpec {
     pub reviewer_model: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSourceVisibility {
+    #[default]
+    Closed,
+    InspectOnly,
+    Open,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSourcePolicySpec {
+    #[serde(default)]
+    pub visibility: AppSourceVisibility,
+    #[serde(default)]
+    pub allow_ai_read: bool,
+    #[serde(default)]
+    pub allow_ai_derive: bool,
+    #[serde(default = "default_true")]
+    pub require_attribution: bool,
+}
+
+impl Default for AppSourcePolicySpec {
+    fn default() -> Self {
+        Self {
+            visibility: AppSourceVisibility::Closed,
+            allow_ai_read: false,
+            allow_ai_derive: false,
+            require_attribution: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppPricingModel {
+    #[default]
+    Free,
+    OneTime,
+    Subscription,
+    Freemium,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppMonetizationSpec {
+    #[serde(default)]
+    pub pricing_model: AppPricingModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_minor: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_period_secs: Option<i64>,
+    #[serde(default)]
+    pub require_entitlement_for_download: bool,
+    #[serde(default)]
+    pub require_entitlement_for_launch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement_lease_secs: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStoreListingSpec {
@@ -378,6 +440,10 @@ pub struct AppStoreListingSpec {
     pub source_track: AppSourceTrack,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_badge: Option<AppReviewBadgeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    #[serde(default)]
+    pub allow_remix: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -419,6 +485,10 @@ pub struct FabushiAppManifest {
     pub hosted_web: Option<HostedWebAppSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<AppStoreListingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<AppSourcePolicySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monetization: Option<AppMonetizationSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -815,6 +885,37 @@ pub fn validate_manifest(m: &FabushiAppManifest) -> Result<(), Vec<String>> {
             }
         }
     }
+    if let Some(ref sp) = m.source_policy {
+        if sp.allow_ai_derive && !sp.allow_ai_read {
+            errs.push("sourcePolicy.allowAiDerive=true requires allowAiRead=true".to_string());
+        }
+        if sp.visibility == AppSourceVisibility::Closed && (sp.allow_ai_read || sp.allow_ai_derive) {
+            errs.push(
+                "sourcePolicy.visibility='closed' cannot enable allowAiRead or allowAiDerive"
+                    .to_string(),
+            );
+        }
+        if sp.visibility == AppSourceVisibility::InspectOnly && sp.allow_ai_derive {
+            errs.push(
+                "sourcePolicy.visibility='inspectOnly' cannot enable allowAiDerive".to_string(),
+            );
+        }
+    }
+    if let Some(ref mon) = m.monetization {
+        if let Some(price) = mon.price_minor {
+            if price < 0 {
+                errs.push("monetization.priceMinor must be non-negative".to_string());
+            }
+        }
+        if let Some(lease) = mon.entitlement_lease_secs {
+            if !(3_600..=2_592_000).contains(&lease) {
+                errs.push(
+                    "monetization.entitlementLeaseSecs must be between 3600 and 2592000"
+                        .to_string(),
+                );
+            }
+        }
+    }
     if errs.is_empty() {
         Ok(())
     } else {
@@ -945,12 +1046,29 @@ impl ManifestBuilder {
                 distribution_kind: AppDistributionKind::FappBundle,
                 hosted_web: None,
                 listing: None,
+                source_policy: None,
+                monetization: None,
             },
         }
     }
 
     pub fn description(mut self, desc: impl Into<String>) -> Self {
         self.inner.description = desc.into();
+        self
+    }
+
+    pub fn license(mut self, license: impl Into<String>) -> Self {
+        self.inner.license = Some(license.into());
+        self
+    }
+
+    pub fn source_policy(mut self, policy: AppSourcePolicySpec) -> Self {
+        self.inner.source_policy = Some(policy);
+        self
+    }
+
+    pub fn monetization(mut self, monetization: AppMonetizationSpec) -> Self {
+        self.inner.monetization = Some(monetization);
         self
     }
 
@@ -1088,6 +1206,8 @@ mod tests {
                 reviewed_at: "2026-12-06T18:00:00Z".to_string(),
                 reviewer_model: "claude-sonnet-4".to_string(),
             }),
+            repository_url: None,
+            allow_remix: false,
         })
         .build_validated()
         .expect("valid hostedUrl manifest");
@@ -1116,5 +1236,45 @@ mod tests {
             "http://169.254.169.254".to_string();
         assert!(validate_manifest(&bad_url).is_err());
     }
+
+    #[test]
+    fn source_policy_and_monetization_builder_and_validation() {
+        let valid = ManifestBuilder::new("com.acme.pro", "pro", "Acme Pro", "1.0.0")
+            .description("Paid closed plugin")
+            .license("LicenseRef-Proprietary")
+            .source_policy(AppSourcePolicySpec {
+                visibility: AppSourceVisibility::Closed,
+                allow_ai_read: false,
+                allow_ai_derive: false,
+                require_attribution: true,
+            })
+            .monetization(AppMonetizationSpec {
+                pricing_model: AppPricingModel::OneTime,
+                price_minor: Some(1999),
+                currency: Some("USD".to_string()),
+                subscription_period_secs: None,
+                require_entitlement_for_download: true,
+                require_entitlement_for_launch: true,
+                entitlement_lease_secs: Some(604_800),
+            })
+            .build_validated()
+            .expect("valid closed paid manifest");
+
+        let wire = serde_json::to_value(&valid).expect("serialize");
+        assert_eq!(wire["sourcePolicy"]["visibility"], "closed");
+        assert_eq!(wire["monetization"]["pricingModel"], "oneTime");
+
+        let invalid = ManifestBuilder::new("com.acme.bad", "bad", "Bad", "1.0.0")
+            .description("Contradictory sourcePolicy")
+            .source_policy(AppSourcePolicySpec {
+                visibility: AppSourceVisibility::Closed,
+                allow_ai_read: true,
+                allow_ai_derive: false,
+                require_attribution: true,
+            })
+            .build_validated();
+        assert!(invalid.is_err());
+    }
 }
+
 

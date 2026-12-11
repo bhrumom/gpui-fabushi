@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.49.0",
+    "date": "2026-12-11",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.49.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "推出机器可读的插件源码保护与商业化声明契约（`sourcePolicy` 与 `monetization`）：所有 Fabushi 插件与小程序均可在 `manifest.json` 中显式声明源码可见性（`closed` 闭源受保护 / `inspect-only` 源码只读 / `open` 开放二创）、AI 读取与衍生复刻权限（`allowAiRead` / `allowAiDerive` / `requireAttribution`）及定价模式（`free` / `one-time` 付费买断 / `subscription` 订阅制 / `freemium` 含内购），未声明时按 SPDX 许可证与 `allowRemix` 自动安全推导（未知或专有协议默认 fail-closed 闭源保护）。",
+            "建立确定性本地 AI 源码读取与复刻拦截防线（`InstalledAppSourceGuard`）：在文件工具（`read_file` / `write_file` / `patch` / `search_files` / `list_dir`）、终端与代码执行工具（`terminal` / `execute_code`）、本地计算机工具（`computer_file` / `computer_exec`）、工具调用前置校验钩子及操作系统级沙盒（macOS Seatbelt `deny file-read*` 与 Linux Bubblewrap 遮蔽挂载）全面强制拦截对已安装闭源插件源码目录的读取、搜索与复制，即便开启完全访问权限亦不可绕过，并同步升级系统提示词洁净室（Clean-Room）规范。",
+            "构建商业化付费插件防盗版与离线权益凭证体系：服务端新增 SQLite 权益账本（Migration v68），在 Stars 与法币支付结算事务内原子授予权益、全额退款时原子吊销；付费下载端点强制鉴权与付费门禁（未登录返回 `401`、未购返回 `402 Payment Required`，下发响应附 `Cache-Control: private, no-store`）；新增 `POST /api/v1/fabushi/apps/{app_id}/entitlement` 签发绑定用户 `openid`、应用 `app_id` 与设备的 ES256 离线权益租约 JWT（`fabushi-entitlement+jwt`），桌面端自动缓存并通过 `/.well-known/jwks.json` 公钥离线验签，同时开放宿主 RPC `payments.getEntitlement` 供 TypeScript / Rust SDK 直接调用。",
+            "桌面端应用商店卡片新增源码保护徽章（「闭源受保护」/「源码只读」）与商业化定价徽章（「付费买断」/「订阅制」/「含内购」），当 `allowAiDerive = false` 时自动禁止社区 Remix/Fork；CLI `fabushi app verify` 同步输出许可证、生效源码策略与商业化摘要，旗舰小程序「全球法布施」（`com.fabushi.global-dharma`）同步升级至 `v1.6.5` 并启用 `LicenseRef-Proprietary` 闭源受保护与 `freemium` 声明。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced machine-readable plugin source-protection and monetization manifest contracts (`sourcePolicy` and `monetization`): every Fabushi plugin and Mini App can declare source visibility (`closed`, `inspect-only`, `open`), AI read/derivation permissions (`allowAiRead`, `allowAiDerive`, `requireAttribution`), and pricing models (`free`, `one-time`, `subscription`, `freemium`), with fail-closed derivation from SPDX license and `allowRemix` when omitted.",
+            "Enforced deterministic local AI source-protection interception (`InstalledAppSourceGuard`) across file tools (`read_file`, `write_file`, `patch`, `search_files`, `list_dir`), terminal/script tools (`terminal`, `execute_code`), local computer tools (`computer_file`, `computer_exec`), pre-execution invocation hooks, and OS-level sandboxes (macOS Seatbelt `deny file-read*` and Linux Bubblewrap mount masking) — blocking closed-source plugin inspection even under full-access profiles, backed by a Tier-1 Clean-Room system policy.",
+            "Built end-to-end paid plugin anti-piracy and offline entitlement verification: server SQLite Migration v68 atomically grants entitlements upon Stars/Fiat settlement and revokes them on full refund; paid package downloads enforce `401`/`402 Payment Required` with `Cache-Control: private, no-store`; `POST /api/v1/fabushi/apps/{app_id}/entitlement` mints ES256 offline entitlement leases (`fabushi-entitlement+jwt`) bound to `app_id`, per-app `openid`, and optional `device_id`, cached locally by Desktop with `/.well-known/jwks.json` offline verification and exposed to plugins via `payments.getEntitlement` in both TypeScript and Rust SDKs.",
+            "Added App Store source-policy badges (\"Source Protected\" / \"Inspect Only\") and pricing pills (\"Paid\" / \"Subscription\" / \"Freemium\") with automatic Remix gating when `allowAiDerive` is false, surfaced license/source-policy/monetization output in `fabushi app verify`, and hardened the flagship Global Dharma app (`com.fabushi.global-dharma` v1.6.5) with `LicenseRef-Proprietary` closed-source protection and `freemium` metadata."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.48.0",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.48.0",

@@ -4,6 +4,9 @@
 use crate::client::TelegramClient;
 use crate::net::http_client::{HttpClient, HttpClientError};
 use crate::net::http_helpers::{decode_json_response, extract_api_error, percent_encode_rfc3986};
+use gpui_telegram_proto::miniapp_auth_payments_contracts::{
+    MiniAppEntitlementIssueRequest, MiniAppEntitlementResponse,
+};
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppCatalogResponse, AppPlatform, AppSyncDeltaBatch, AppTrustTier,
     FABUSHI_FAPP_MIME_TYPE, InstalledAppsStateResponse, PersonalWebShortcutDto,
@@ -803,6 +806,29 @@ impl HttpClient {
         self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
             .await
     }
+
+    /// Evaluates authoritative entitlement and mints an ES256 signed offline lease JWT via
+    /// `POST /api/v1/fabushi/apps/{app_id}/entitlement`.
+    pub async fn issue_miniapp_entitlement(
+        &self,
+        token: &str,
+        app_id: &str,
+        req: &MiniAppEntitlementIssueRequest,
+    ) -> Result<MiniAppEntitlementResponse, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/{}/entitlement",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    /// Fetches the server's active P-256 ES256 public JWK Set via `GET /.well-known/jwks.json`.
+    pub async fn fetch_miniapp_jwks(&self) -> Result<serde_json::Value, HttpClientError> {
+        self.request_json(Method::GET, "/.well-known/jwks.json", None, None::<&()>)
+            .await
+    }
 }
 
 impl TelegramClient {
@@ -1049,6 +1075,21 @@ impl TelegramClient {
         self.http_client
             .delete_personal_web_shortcut(&token, shortcut_id)
             .await
+    }
+
+    pub async fn issue_miniapp_entitlement(
+        &self,
+        app_id: &str,
+        req: &MiniAppEntitlementIssueRequest,
+    ) -> Result<MiniAppEntitlementResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .issue_miniapp_entitlement(&token, app_id, req)
+            .await
+    }
+
+    pub async fn fetch_miniapp_jwks(&self) -> Result<serde_json::Value, HttpClientError> {
+        self.http_client.fetch_miniapp_jwks().await
     }
 }
 

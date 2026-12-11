@@ -169,6 +169,18 @@ pub trait HostAuthPaymentDelegate: Send + Sync {
         preferred_rail: Option<&str>,
         platform: AppPlatform,
     ) -> Result<Value, HostDelegateError>;
+
+    /// Queries or refreshes the user's authoritative entitlement lease for `app_id`.
+    /// Defaults to fail-closed `CAPABILITY_UNSUPPORTED` when not implemented by the host delegate.
+    async fn get_entitlement(
+        &self,
+        app_id: &str,
+        _device_id: Option<&str>,
+    ) -> Result<Value, HostDelegateError> {
+        Err(HostDelegateError::capability_unsupported(format!(
+            "host entitlement delegate is not implemented for `{app_id}`"
+        )))
+    }
 }
 
 /// Builds the canonical allowlisted JSON payload hashed for single-use payment `ApproveOnce`.

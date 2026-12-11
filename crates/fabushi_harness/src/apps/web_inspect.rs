@@ -633,6 +633,8 @@ pub fn build_hosted_web_manifest_from_metadata(
             allow_remix: false,
             forked_from: None,
         }),
+        source_policy: None,
+        monetization: None,
     };
 
     validate_manifest(&manifest)

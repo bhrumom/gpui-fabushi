@@ -1022,4 +1022,50 @@ describe('fabushi.host.v1 bridge RPC round-trip & capability degradation', () =>
 
     client.dispose();
   });
+
+  it('calls payments.getEntitlement and returns verified offline lease fields', async () => {
+    const requests: HostBridgeRequest[] = [];
+    const mem = createMemoryTransport((req) => {
+      requests.push(req);
+      if (req.method === 'payments.getEntitlement') {
+        assert.equal((req.params as Record<string, unknown>).deviceId, 'dev_mac_01');
+        return {
+          protocol: FABUSHI_HOST_PROTOCOL_V1,
+          id: req.id,
+          ok: true,
+          result: {
+            appId: req.appId,
+            entitled: true,
+            entitlementKind: 'purchased',
+            orderId: 'ord_mapp_ent_1',
+            deviceId: 'dev_mac_01',
+            entitlementToken: 'eyJ.eyJ.sig',
+            issuedAt: 1765000000,
+            expiresAt: 1765604800,
+            offlineVerified: false,
+          },
+        };
+      }
+      return {
+        protocol: FABUSHI_HOST_PROTOCOL_V1,
+        id: req.id,
+        ok: true,
+        result: {},
+      };
+    });
+
+    const client = new FabushiHostClient({
+      appId: 'com.acme.pro-plugin',
+      transport: mem.transport,
+    });
+    const ent = await client.payments.getEntitlement('dev_mac_01');
+    assert.equal(ent.entitled, true);
+    assert.equal(ent.entitlementKind, 'purchased');
+    assert.equal(ent.orderId, 'ord_mapp_ent_1');
+    assert.equal(ent.deviceId, 'dev_mac_01');
+    assert.equal(requests.some((r) => r.method === 'payments.getEntitlement'), true);
+    client.dispose();
+  });
 });
+
+

@@ -289,3 +289,48 @@ async fn macos_seatbelt_readonly_blocks_workspace_writes() {
     assert_ne!(out.exit_code, Some(0));
     assert!(!target.exists());
 }
+
+#[test]
+fn seatbelt_and_bwrap_mask_protected_plugin_directories_and_entitlements_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().join("workspace");
+    let home = dir.path().join("isolated-home");
+    let protected_app = dir.path().join("apps").join("com.fabushi.global-dharma");
+    let ent_file = dir.path().join("apps").join("entitlements.json");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&protected_app).unwrap();
+    std::fs::write(&ent_file, b"{}").unwrap();
+
+    let denied = vec![protected_app.clone(), ent_file.clone()];
+    let sbpl = build_seatbelt_profile_with_denied_reads(
+        SandboxProfile::WorkspaceWrite,
+        &ws,
+        &home,
+        &denied,
+    )
+    .expect("seatbelt profile");
+    assert!(
+        sbpl.contains("(deny file-read* (subpath \"") && sbpl.contains("com.fabushi.global-dharma"),
+        "Seatbelt profile must deny file-read* for protected app directory:\n{sbpl}"
+    );
+    assert!(
+        sbpl.contains("(deny file-read* (literal \"") && sbpl.contains("entitlements.json"),
+        "Seatbelt profile must deny file-read* for entitlements.json:\n{sbpl}"
+    );
+
+    let bwrap_args = bwrap_denied_read_args(&denied);
+    assert!(
+        bwrap_args
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1].contains("com.fabushi.global-dharma")),
+        "bwrap args must mask protected app directory with --tmpfs: {bwrap_args:?}"
+    );
+    assert!(
+        bwrap_args.windows(3).any(|w| {
+            w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].contains("entitlements.json")
+        }),
+        "bwrap args must mask entitlements.json with /dev/null: {bwrap_args:?}"
+    );
+}
+

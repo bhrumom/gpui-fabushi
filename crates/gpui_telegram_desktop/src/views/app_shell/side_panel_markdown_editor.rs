@@ -3013,7 +3013,7 @@ impl AppShell {
 mod tests {
     use super::*;
 
-    #[test]
+    #[std::prelude::v1::test]
     fn doc_editor_runtime_markdown_formatting_selection_undo_and_smart_list_enter() {
         let mut body = String::from("# MEMORY.md\n\n## Preferences\n- 偏好简洁回答");
         let mut ed = SidePanelDocEditorRuntime::new(body.len());
@@ -3057,7 +3057,7 @@ mod tests {
         assert!(body.ends_with("Custom Section"));
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn markdown_highlights_preserve_utf8_char_boundaries_with_cjk_comments_and_selection() {
         let mut pal = TdesktopThemePalette::default();
         pal.mode = crate::theme::TdesktopThemeMode::Night;

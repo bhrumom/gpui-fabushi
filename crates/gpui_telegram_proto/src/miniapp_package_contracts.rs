@@ -620,6 +620,96 @@ pub struct AppCompatSpec {
     pub peer_types: Vec<String>,
 }
 
+/// Machine-readable source-code visibility posture declared in `manifest.sourcePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSourceVisibility {
+    /// Closed / proprietary source: installed files are protected from AI inspection & derivation.
+    #[default]
+    Closed,
+    /// Human/AI inspection permitted for auditing/learning, but derivation/cloning is forbidden.
+    InspectOnly,
+    /// Open for inspection and Remix/derivative creation subject to license & attribution.
+    Open,
+}
+
+impl AppSourceVisibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::InspectOnly => "inspectOnly",
+            Self::Open => "open",
+        }
+    }
+}
+
+/// Machine-readable source protection & AI access policy (`manifest.sourcePolicy`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSourcePolicySpec {
+    #[serde(default)]
+    pub visibility: AppSourceVisibility,
+    #[serde(default)]
+    pub allow_ai_read: bool,
+    #[serde(default)]
+    pub allow_ai_derive: bool,
+    #[serde(default = "default_true")]
+    pub require_attribution: bool,
+}
+
+impl Default for AppSourcePolicySpec {
+    fn default() -> Self {
+        Self {
+            visibility: AppSourceVisibility::Closed,
+            allow_ai_read: false,
+            allow_ai_derive: false,
+            require_attribution: true,
+        }
+    }
+}
+
+/// Commercial pricing model declared by a Fabushi MiniApp (`manifest.monetization.pricingModel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppPricingModel {
+    #[default]
+    Free,
+    OneTime,
+    Subscription,
+    Freemium,
+}
+
+impl AppPricingModel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::OneTime => "oneTime",
+            Self::Subscription => "subscription",
+            Self::Freemium => "freemium",
+        }
+    }
+}
+
+/// Monetization, gated-download, and offline entitlement-lease contract (`manifest.monetization`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppMonetizationSpec {
+    #[serde(default)]
+    pub pricing_model: AppPricingModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_minor: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_period_secs: Option<i64>,
+    #[serde(default)]
+    pub require_entitlement_for_download: bool,
+    #[serde(default)]
+    pub require_entitlement_for_launch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement_lease_secs: Option<i64>,
+}
+
 /// Canonical `fabushi.app/v1` manifest embedded as `manifest.json` inside every `.fapp` package.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -668,6 +758,10 @@ pub struct FabushiAppManifestV1 {
     pub hosted_web: Option<HostedWebAppSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<AppStoreListingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<AppSourcePolicySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monetization: Option<AppMonetizationSpec>,
 }
 
 impl Default for FabushiAppManifestV1 {
@@ -703,6 +797,8 @@ impl Default for FabushiAppManifestV1 {
             distribution_kind: AppDistributionKind::FappBundle,
             hosted_web: None,
             listing: None,
+            source_policy: None,
+            monetization: None,
         }
     }
 }
@@ -901,6 +997,8 @@ impl FabushiAppManifestV1 {
             distribution_kind: AppDistributionKind::FappBundle,
             hosted_web: None,
             listing: None,
+            source_policy: None,
+            monetization: None,
         }
     }
 
@@ -1407,6 +1505,10 @@ pub struct AppCatalogItemDto {
     pub moderation_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moderation_verdict: Option<ModerationVerdictDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<AppSourcePolicySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monetization: Option<AppMonetizationSpec>,
 }
 
 impl Default for AppCatalogItemDto {
@@ -1449,6 +1551,8 @@ impl Default for AppCatalogItemDto {
             moderation_status: None,
             moderation_summary: None,
             moderation_verdict: None,
+            source_policy: None,
+            monetization: None,
         }
     }
 }
@@ -1793,6 +1897,64 @@ mod tests {
         assert_eq!(diff.added_optional, vec!["vault.secrets".to_string()]);
         assert_eq!(diff.added_hosts, vec!["evil.example.org".to_string()]);
         assert!(diff.trust_tier_changed.as_ref().is_some_and(|c| c.downgraded));
+    }
+
+    #[test]
+    fn source_policy_and_monetization_round_trip() {
+        let sp = AppSourcePolicySpec {
+            visibility: AppSourceVisibility::Closed,
+            allow_ai_read: false,
+            allow_ai_derive: false,
+            require_attribution: true,
+        };
+        let mon = AppMonetizationSpec {
+            pricing_model: AppPricingModel::Subscription,
+            price_minor: Some(999),
+            currency: Some("USD".to_string()),
+            subscription_period_secs: Some(2_592_000),
+            require_entitlement_for_download: true,
+            require_entitlement_for_launch: true,
+            entitlement_lease_secs: Some(604_800),
+        };
+        let manifest = FabushiAppManifestV1 {
+            id: "com.acme.paid-pro".to_string(),
+            slug: "paid-pro".to_string(),
+            name: "Paid Pro".to_string(),
+            version: "2.0.0".to_string(),
+            license: Some("LicenseRef-Proprietary".to_string()),
+            source_policy: Some(sp.clone()),
+            monetization: Some(mon.clone()),
+            ..FabushiAppManifestV1::default()
+        };
+        let wire = serde_json::to_value(&manifest).expect("serialize");
+        assert_eq!(wire["sourcePolicy"]["visibility"], "closed");
+        assert_eq!(wire["sourcePolicy"]["allowAiRead"], false);
+        assert_eq!(wire["sourcePolicy"]["allowAiDerive"], false);
+        assert_eq!(wire["monetization"]["pricingModel"], "subscription");
+        assert_eq!(wire["monetization"]["priceMinor"], 999);
+        assert_eq!(wire["monetization"]["subscriptionPeriodSecs"], 2_592_000);
+        assert_eq!(wire["monetization"]["requireEntitlementForDownload"], true);
+        assert_eq!(wire["monetization"]["requireEntitlementForLaunch"], true);
+        assert_eq!(wire["monetization"]["entitlementLeaseSecs"], 604_800);
+        let decoded: FabushiAppManifestV1 = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(decoded, manifest);
+
+        let item = AppCatalogItemDto {
+            id: manifest.id.clone(),
+            slug: manifest.slug.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            source_policy: Some(sp),
+            monetization: Some(mon),
+            ..AppCatalogItemDto::default()
+        };
+        let item_wire = serde_json::to_value(&item).expect("serialize item");
+        assert_eq!(item_wire["sourcePolicy"]["visibility"], "closed");
+        assert_eq!(item_wire["monetization"]["pricingModel"], "subscription");
+        assert_eq!(
+            serde_json::from_value::<AppCatalogItemDto>(item_wire).expect("roundtrip"),
+            item
+        );
     }
 
     #[test]

@@ -144,6 +144,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             67,
             crate::db::moderation_store::MIGRATION_V67_UNIFIED_AI_MODERATION,
         ),
+        (
+            68,
+            crate::db::miniapp_auth_payments_store::MIGRATION_V68_MINIAPP_ENTITLEMENTS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

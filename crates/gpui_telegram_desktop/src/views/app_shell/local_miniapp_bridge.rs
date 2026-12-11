@@ -4652,6 +4652,8 @@ mod tests {
                 distribution_kind: AppDistributionKind::FappBundle,
                 hosted_web: None,
                 listing: None,
+                source_policy: None,
+                monetization: None,
             };
             let mut b = FappPackageBuilder::new(html_manifest).expect("builder");
             b.add_file("ui/web/index.html", b"<!doctype html><html><body>OK</body></html>".to_vec())

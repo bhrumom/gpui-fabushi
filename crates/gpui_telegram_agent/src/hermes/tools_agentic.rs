@@ -3646,6 +3646,17 @@ async fn tool_computer_exec(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .and_then(|v| v.as_u64())
         .map(|ms| ms.clamp(1_000, 120_000));
 
+    // Deterministic deny-before-exec guard for protected installed `.fapp` plugins.
+    if let Ok(sec) = ctx.security.read() {
+        let check_cwd = cwd
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| ctx.workspace_root.clone());
+        if let Err(denial) = sec.check_app_source_command(&command, &check_cwd) {
+            return HermesToolResult::err("computer_exec", denial.message);
+        }
+    }
+
     let detailed = super::security::evaluate_command_risk_detailed(&command);
     let effective_detailed = if matches!(detailed.assessment, super::security::RiskAssessment::Safe)
         && matches!(
@@ -3758,6 +3769,13 @@ async fn tool_computer_file(args: Value, ctx: &HermesToolContext) -> HermesToolR
     let targets_local_computer = node_id
         .as_deref()
         .is_none_or(|nid| nid == "local" || nid == "local_desktop" || nid.starts_with("local-"));
+    if targets_local_computer {
+        if let Ok(sec) = ctx.security.read() {
+            if let Err(denial) = sec.check_app_source_path(std::path::Path::new(&path)) {
+                return HermesToolResult::err("computer_file", denial.message);
+            }
+        }
+    }
     if op == "write_file" {
         if targets_local_computer {
             let validation = ctx

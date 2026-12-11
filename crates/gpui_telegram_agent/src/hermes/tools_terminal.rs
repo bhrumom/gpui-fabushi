@@ -1370,12 +1370,6 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         return HermesToolResult::err("terminal", "Missing required 'command' parameter");
     };
 
-    match check_danger_gate("terminal", cmd, ctx).await {
-        Ok(Some(approval_prompt_res)) => return approval_prompt_res,
-        Ok(None) => {}
-        Err(denied_msg) => return HermesToolResult::err("terminal", denied_msg),
-    }
-
     let cwd = if let Some(wd) = args
         .get("workdir")
         .or_else(|| args.get("cwd"))
@@ -1391,6 +1385,19 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
     } else {
         ctx.workspace_root.clone()
     };
+
+    // Deterministic deny-before-exec guard for protected installed `.fapp` plugins & entitlement files.
+    if let Ok(sec) = ctx.security.read() {
+        if let Err(denial) = sec.check_app_source_command(cmd, &cwd) {
+            return HermesToolResult::err("terminal", denial.message);
+        }
+    }
+
+    match check_danger_gate("terminal", cmd, ctx).await {
+        Ok(Some(approval_prompt_res)) => return approval_prompt_res,
+        Ok(None) => {}
+        Err(denied_msg) => return HermesToolResult::err("terminal", denied_msg),
+    }
 
     let mut backend_cfg = ctx.terminal_backend.clone();
     if let Some(b_str) = args.get("backend").and_then(|v| v.as_str()) {
@@ -1703,6 +1710,13 @@ async fn run_subprocess_sandbox(
     input_val: &Value,
     ctx: &HermesToolContext,
 ) -> HermesToolResult {
+    // Deterministic deny-before-exec guard for protected installed `.fapp` plugins & entitlement files.
+    if let Ok(sec) = ctx.security.read() {
+        if let Err(denial) = sec.check_app_source_command(code, &ctx.workspace_root) {
+            return HermesToolResult::err("execute_code", denial.message);
+        }
+    }
+
     match check_danger_gate("execute_code", code, ctx).await {
         Ok(Some(approval_res)) => return approval_res,
         Ok(None) => {}

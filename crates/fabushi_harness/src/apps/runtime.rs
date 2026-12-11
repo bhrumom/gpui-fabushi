@@ -115,6 +115,7 @@ pub struct HostBridgeDispatcher {
     pub(super) skills_manager: Option<Arc<FabushiSkillsManager>>,
     pub(super) vault_backend: Option<Arc<dyn KeyringBackend>>,
     pub(super) auth_payment_delegate: RwLock<Option<Arc<dyn HostAuthPaymentDelegate>>>,
+    pub(super) entitlement_store: RwLock<Option<Arc<super::entitlement_store::FabushiEntitlementStore>>>,
     pub(super) host_server_url: RwLock<Option<String>>,
     pub(super) http_client: Option<SafeHttpClient>,
     pub(super) udp_egress_pool: UdpEgressSocketPool,
@@ -136,6 +137,11 @@ impl HostBridgeDispatcher {
         let host_caps = default_host_capabilities(platform);
         let root_capability =
             CapabilityToken::new_root(host_caps, 4, false, None, installer.apps_root());
+        let entitlement_store = super::entitlement_store::FabushiEntitlementStore::open(
+            installer.apps_root(),
+        )
+        .ok()
+        .map(Arc::new);
         Self {
             installer,
             storage,
@@ -149,6 +155,7 @@ impl HostBridgeDispatcher {
             skills_manager: None,
             vault_backend: None,
             auth_payment_delegate: RwLock::new(None),
+            entitlement_store: RwLock::new(entitlement_store),
             host_server_url: RwLock::new(None),
             http_client: SafeHttpClient::default_pooled().ok().cloned(),
             udp_egress_pool: UdpEgressSocketPool::new(),
@@ -195,6 +202,21 @@ impl HostBridgeDispatcher {
     /// Returns `true` when an auth & payment delegate is currently attached.
     pub fn has_auth_payment_delegate(&self) -> bool {
         self.auth_payment_delegate.read().is_some()
+    }
+
+    /// Installs or replaces the verified offline entitlement lease store.
+    pub fn set_entitlement_store(
+        &self,
+        store: Option<Arc<super::entitlement_store::FabushiEntitlementStore>>,
+    ) {
+        *self.entitlement_store.write() = store;
+    }
+
+    /// Returns the attached offline entitlement lease store, if configured.
+    pub fn get_entitlement_store(
+        &self,
+    ) -> Option<Arc<super::entitlement_store::FabushiEntitlementStore>> {
+        self.entitlement_store.read().clone()
     }
 
     /// Configures the connected Fabushi server base URL exposed to `.fapp` MiniApps via
@@ -652,6 +674,10 @@ impl HostBridgeDispatcher {
             }
             "payments.requestSubscription" => {
                 self.handle_payment_request(req, &cap_token, &sanitized_params, true)
+                    .await
+            }
+            "payments.getEntitlement" => {
+                self.handle_payment_get_entitlement(req, &rec, &cap_token, &sanitized_params)
                     .await
             }
             _ => HostBridgeResponse::err(

@@ -399,6 +399,8 @@ fn build_catalog_item(
         .listing
         .as_ref()
         .and_then(|l| l.release_notes.clone());
+    let source_policy = manifest.source_policy.clone();
+    let monetization = manifest.monetization.clone();
     let (publisher_username, publisher_display_name) = publisher_profiles
         .get(&latest.publisher_user_id)
         .cloned()
@@ -442,6 +444,8 @@ fn build_catalog_item(
         moderation_status: latest.moderation_status.clone(),
         moderation_summary: latest.moderation_summary.clone(),
         moderation_verdict: None,
+        source_policy,
+        monetization,
     })
 }
 
@@ -1013,7 +1017,55 @@ pub async fn apps_packages_download(
         );
     }
 
-    let download_cache_control = if blob.meta.status == APP_STATUS_PUBLISHED
+    let parsed_manifest =
+        serde_json::from_str::<FabushiAppManifestV1>(&blob.meta.manifest_json).ok();
+    let download_gated = parsed_manifest
+        .as_ref()
+        .and_then(|m| m.monetization.as_ref())
+        .is_some_and(|mon| {
+            mon.require_entitlement_for_download
+                || matches!(
+                    mon.pricing_model,
+                    gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::OneTime
+                        | gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Subscription
+                )
+        });
+    if download_gated {
+        let Some(caller) = auth.as_ref() else {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "auth_required",
+                &format!("Authentication is required to download paid plugin `{app_id}`"),
+            );
+        };
+        let is_owner_or_admin = (blob.meta.publisher_user_id > 0
+            && caller.user_id.0 as i64 == blob.meta.publisher_user_id)
+            || caller_is_admin(&state, caller.user_id);
+        if !is_owner_or_admin {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            match state
+                .db
+                .miniapp_get_active_entitlement(&app_id, caller.user_id, now_ms)
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return err_resp(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "entitlement_required",
+                        &format!(
+                            "An active purchase or subscription is required to download `{app_id}@{version}`"
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return crate::routes::miniapp_auth::map_miniapp_store_err(err);
+                }
+            }
+        }
+    }
+
+    let download_cache_control = if !download_gated
+        && blob.meta.status == APP_STATUS_PUBLISHED
         && !blob.meta.visibility.is_private()
     {
         IMMUTABLE_CACHE_CONTROL

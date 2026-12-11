@@ -16,6 +16,9 @@ use axum::{
     routing::{get, post},
 };
 use fabushi_subscription::miniapp_auth::derive_miniapp_openid;
+use fabushi_subscription::miniapp_entitlement::{
+    MiniAppEntitlementClaims, clamp_entitlement_lease_secs, sign_miniapp_entitlement_token,
+};
 use fabushi_subscription::miniapp_payments::{
     MiniAppOrderStatus, MiniAppPayTokenClaims, MiniAppPaymentRail, MiniAppPlatform,
     normalize_payment_currency, require_rail_allowed, resolve_allowed_payment_rails,
@@ -30,9 +33,11 @@ use fabushi_subscription::payments::wechat::{
 use gpui_telegram_proto::miniapp_auth_payments_contracts::{
     CancelMiniAppOrderRequest, CreateMiniAppOrderRequest, CreateMiniAppOrderResponse,
     MerchantPaymentWebhookEvent, MerchantPayoutRequest, MerchantRegisterRequest,
+    MiniAppEntitlementIssueRequest, MiniAppEntitlementKind, MiniAppEntitlementResponse,
     MiniAppOrderDetailResponse, PayMiniAppOrderRequest, PayMiniAppOrderResponse,
     PreCheckoutCallbackPayload, PreCheckoutCallbackResponse, RefundMiniAppOrderRequest,
 };
+use gpui_telegram_proto::miniapp_package_contracts::{AppPricingModel, FabushiAppManifestV1};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -70,6 +75,10 @@ pub fn router() -> Router<Arc<AppState>> {
             get(merchants_payouts_list)
                 .post(merchants_payouts_create)
                 .layer(DefaultBodyLimit::max(MAX_PAYMENT_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/entitlement",
+            post(apps_issue_entitlement).layer(DefaultBodyLimit::max(MAX_PAYMENT_BODY_BYTES)),
         )
         .route(
             "/api/v1/fabushi/apps/payments/orders",
@@ -2329,3 +2338,169 @@ pub(crate) async fn handle_verified_stripe_miniapp_webhook(
         Err(e) => map_miniapp_store_err(e),
     }
 }
+
+/// `POST /api/v1/fabushi/apps/{app_id}/entitlement` — evaluates authoritative entitlement for the
+/// authenticated user on `app_id` and mints a short-lived ES256 signed offline lease JWT
+/// (`typ: "fabushi-entitlement+jwt"`), verifiable offline against `GET /.well-known/jwks.json`.
+async fn apps_issue_entitlement(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(app_id): Path<String>,
+    maybe_body: Option<Json<MiniAppEntitlementIssueRequest>>,
+) -> Response {
+    if let Err(resp) = validate_app_id(&app_id) {
+        return resp;
+    }
+    if state.db.get_user(auth.user_id).ok().flatten().is_none() {
+        let _ = sync_mem_user_to_db(&state, auth.user_id);
+    }
+
+    let req = maybe_body.map(|j| j.0).unwrap_or_default();
+    let device_id = req
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string);
+
+    let versions = state
+        .db
+        .list_fapp_package_versions_meta(&app_id)
+        .unwrap_or_default();
+    let latest_meta = versions
+        .iter()
+        .find(|v| v.status == "published")
+        .or_else(|| versions.first());
+    let manifest = latest_meta
+        .and_then(|m| serde_json::from_str::<FabushiAppManifestV1>(&m.manifest_json).ok());
+    let monetization = manifest.as_ref().and_then(|m| m.monetization.as_ref());
+    let pricing_model = monetization
+        .map(|m| m.pricing_model.as_str().to_string())
+        .or_else(|| Some(AppPricingModel::Free.as_str().to_string()));
+    let requires_paid_entitlement = monetization.is_some_and(|mon| {
+        mon.require_entitlement_for_launch
+            || mon.require_entitlement_for_download
+            || matches!(
+                mon.pricing_model,
+                AppPricingModel::OneTime | AppPricingModel::Subscription
+            )
+    });
+
+    let (resolved_owner, _) = state
+        .db
+        .miniapp_resolve_app_owner_and_title(&app_id)
+        .unwrap_or((None, None));
+    let is_owner_or_admin = latest_meta.is_some_and(|m| {
+        m.publisher_user_id > 0 && m.publisher_user_id == auth.user_id.0 as i64
+    }) || resolved_owner == Some(auth.user_id.0 as i64)
+        || crate::routes::hermes::caller_is_admin(&state, auth.user_id);
+
+    let now_secs = chrono::Utc::now().timestamp();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let open_id = derive_miniapp_openid(&state.miniapp_identity_secret, &app_id, auth.user_id.0);
+
+    let active_ent = match state
+        .db
+        .miniapp_get_active_entitlement(&app_id, auth.user_id, now_ms)
+    {
+        Ok(ent) => ent,
+        Err(e) => return map_miniapp_store_err(e),
+    };
+
+    let (kind, plan_id, order_id, subscription_expires_at) = if let Some(ent) = active_ent {
+        (
+            ent.entitlement_kind,
+            ent.plan_id,
+            ent.order_id,
+            ent.expires_at_ms.map(|ms| ms / 1000),
+        )
+    } else if is_owner_or_admin {
+        (MiniAppEntitlementKind::Owner, None, None, None)
+    } else if !requires_paid_entitlement {
+        (MiniAppEntitlementKind::Free, None, None, None)
+    } else {
+        let resp = MiniAppEntitlementResponse {
+            app_id,
+            entitled: false,
+            entitlement_kind: MiniAppEntitlementKind::Free,
+            open_id: Some(open_id),
+            plan_id: None,
+            order_id: None,
+            device_id,
+            entitlement_token: None,
+            issued_at: now_secs,
+            expires_at: now_secs,
+            subscription_expires_at: None,
+            pricing_model,
+        };
+        return with_no_store((StatusCode::OK, Json(resp)).into_response());
+    };
+
+    let lease_secs =
+        clamp_entitlement_lease_secs(monetization.and_then(|m| m.entitlement_lease_secs));
+    let mut exp = now_secs.saturating_add(lease_secs);
+    if let Some(sub_exp) = subscription_expires_at {
+        if sub_exp <= now_secs {
+            let resp = MiniAppEntitlementResponse {
+                app_id,
+                entitled: false,
+                entitlement_kind: kind,
+                open_id: Some(open_id),
+                plan_id,
+                order_id,
+                device_id,
+                entitlement_token: None,
+                issued_at: now_secs,
+                expires_at: now_secs,
+                subscription_expires_at: Some(sub_exp),
+                pricing_model,
+            };
+            return with_no_store((StatusCode::OK, Json(resp)).into_response());
+        }
+        exp = exp.min(sub_exp);
+    }
+
+    let claims = MiniAppEntitlementClaims {
+        iss: state.config.normalized_public_base_url().to_string(),
+        sub: open_id.clone(),
+        aud: app_id.clone(),
+        jti: format!("ent_{}", &Uuid::new_v4().simple().to_string()[..20]),
+        entitlement_kind: kind,
+        plan_id: plan_id.clone(),
+        order_id: order_id.clone(),
+        device_id: device_id.clone(),
+        min_version: None,
+        max_version: None,
+        iat: now_secs,
+        exp,
+        subscription_expires_at,
+    };
+
+    let token = match sign_miniapp_entitlement_token(&state.billing_actor_signer, &claims) {
+        Ok(t) => t,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "entitlement_sign_failed",
+                &e.to_string(),
+            );
+        }
+    };
+
+    let resp = MiniAppEntitlementResponse {
+        app_id,
+        entitled: true,
+        entitlement_kind: kind,
+        open_id: Some(open_id),
+        plan_id,
+        order_id,
+        device_id,
+        entitlement_token: Some(token),
+        issued_at: now_secs,
+        expires_at: exp,
+        subscription_expires_at,
+        pricing_model,
+    };
+    with_no_store((StatusCode::OK, Json(resp)).into_response())
+}
+

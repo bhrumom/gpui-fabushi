@@ -234,6 +234,29 @@ export interface AppReviewBadgeSpec {
   reviewerModel?: string;
 }
 
+export const APP_SOURCE_VISIBILITIES = ['closed', 'inspectOnly', 'open'] as const;
+export type AppSourceVisibility = (typeof APP_SOURCE_VISIBILITIES)[number];
+
+export interface AppSourcePolicySpec {
+  visibility: AppSourceVisibility;
+  allowAiRead?: boolean;
+  allowAiDerive?: boolean;
+  requireAttribution?: boolean;
+}
+
+export const APP_PRICING_MODELS = ['free', 'oneTime', 'subscription', 'freemium'] as const;
+export type AppPricingModel = (typeof APP_PRICING_MODELS)[number];
+
+export interface AppMonetizationSpec {
+  pricingModel: AppPricingModel;
+  priceMinor?: number;
+  currency?: string;
+  subscriptionPeriodSecs?: number;
+  requireEntitlementForDownload?: boolean;
+  requireEntitlementForLaunch?: boolean;
+  entitlementLeaseSecs?: number;
+}
+
 export interface AppStoreListingSpec {
   tagline?: string;
   tags?: string[];
@@ -242,6 +265,8 @@ export interface AppStoreListingSpec {
   privacyDisclosure?: string;
   sourceTrack?: AppSourceTrack;
   reviewBadge?: AppReviewBadgeSpec;
+  repositoryUrl?: string;
+  allowRemix?: boolean;
 }
 
 export interface FabushiAppManifestV1 {
@@ -269,6 +294,8 @@ export interface FabushiAppManifestV1 {
   distributionKind?: AppDistributionKind;
   hostedWeb?: HostedWebAppSpec;
   listing?: AppStoreListingSpec;
+  sourcePolicy?: AppSourcePolicySpec;
+  monetization?: AppMonetizationSpec;
 }
 
 export interface TrustTierChange {
@@ -1083,6 +1110,55 @@ export function validateManifest(input: unknown): ManifestValidationResult {
     }
   }
 
+  // Optional sourcePolicy validation
+  if (input.sourcePolicy !== undefined) {
+    if (!isPlainObject(input.sourcePolicy)) {
+      pushErr('sourcePolicy', 'sourcePolicy must be an object');
+    } else {
+      const sp = input.sourcePolicy;
+      const vis = sp.visibility;
+      if (typeof vis !== 'string' || !(APP_SOURCE_VISIBILITIES as readonly string[]).includes(vis)) {
+        pushErr('sourcePolicy.visibility', `visibility must be one of: ${APP_SOURCE_VISIBILITIES.join(', ')}`);
+      }
+      const allowRead = sp.allowAiRead === true;
+      const allowDerive = sp.allowAiDerive === true;
+      if (allowDerive && !allowRead) {
+        pushErr('sourcePolicy.allowAiDerive', 'allowAiDerive=true requires allowAiRead=true');
+      }
+      if (vis === 'closed' && (allowRead || allowDerive)) {
+        pushErr('sourcePolicy.visibility', 'visibility="closed" cannot enable allowAiRead or allowAiDerive');
+      }
+      if (vis === 'inspectOnly' && allowDerive) {
+        pushErr('sourcePolicy.visibility', 'visibility="inspectOnly" cannot enable allowAiDerive');
+      }
+    }
+  }
+
+  // Optional monetization validation
+  if (input.monetization !== undefined) {
+    if (!isPlainObject(input.monetization)) {
+      pushErr('monetization', 'monetization must be an object');
+    } else {
+      const mon = input.monetization;
+      const model = mon.pricingModel;
+      if (typeof model !== 'string' || !(APP_PRICING_MODELS as readonly string[]).includes(model)) {
+        pushErr('monetization.pricingModel', `pricingModel must be one of: ${APP_PRICING_MODELS.join(', ')}`);
+      }
+      if (mon.priceMinor !== undefined && (typeof mon.priceMinor !== 'number' || !Number.isInteger(mon.priceMinor) || mon.priceMinor < 0)) {
+        pushErr('monetization.priceMinor', 'priceMinor must be a non-negative integer');
+      }
+      if (
+        mon.entitlementLeaseSecs !== undefined &&
+        (typeof mon.entitlementLeaseSecs !== 'number' ||
+          !Number.isInteger(mon.entitlementLeaseSecs) ||
+          mon.entitlementLeaseSecs < 3600 ||
+          mon.entitlementLeaseSecs > 2592000)
+      ) {
+        pushErr('monetization.entitlementLeaseSecs', 'entitlementLeaseSecs must be an integer between 3600 and 2592000');
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { valid: false, errors, warnings };
   }
@@ -1091,6 +1167,56 @@ export function validateManifest(input: unknown): ManifestValidationResult {
     manifest: input as unknown as FabushiAppManifestV1,
     errors,
     warnings,
+  };
+}
+
+export interface EffectiveAppSourcePolicy {
+  visibility: AppSourceVisibility;
+  license: string;
+  allowAiRead: boolean;
+  allowAiDerive: boolean;
+  allowRemix: boolean;
+  requireAttribution: boolean;
+}
+
+/**
+ * Resolves the effective fail-closed source policy for a manifest (mirroring `fabushi_harness`).
+ */
+export function resolveEffectiveSourcePolicy(manifest: FabushiAppManifestV1): EffectiveAppSourcePolicy {
+  const license = manifest.license?.trim() || 'LicenseRef-Proprietary';
+  const listingRemix = manifest.listing?.allowRemix === true;
+  if (manifest.sourcePolicy) {
+    const sp = manifest.sourcePolicy;
+    const allowAiRead = sp.visibility !== 'closed' && sp.allowAiRead === true;
+    const allowAiDerive = sp.visibility === 'open' && allowAiRead && sp.allowAiDerive === true;
+    return {
+      visibility: sp.visibility,
+      license,
+      allowAiRead,
+      allowAiDerive,
+      allowRemix: listingRemix && allowAiDerive,
+      requireAttribution: sp.requireAttribution !== false,
+    };
+  }
+  const proprietary =
+    license.toLowerCase().includes('proprietary') || license.toLowerCase() === 'all-rights-reserved';
+  if (listingRemix && !proprietary) {
+    return {
+      visibility: 'open',
+      license,
+      allowAiRead: true,
+      allowAiDerive: true,
+      allowRemix: true,
+      requireAttribution: true,
+    };
+  }
+  return {
+    visibility: 'closed',
+    license,
+    allowAiRead: false,
+    allowAiDerive: false,
+    allowRemix: false,
+    requireAttribution: true,
   };
 }
 

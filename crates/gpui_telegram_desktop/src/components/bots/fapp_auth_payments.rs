@@ -525,6 +525,7 @@ impl PendingNativePaymentSheet {
 /// credentials to MiniApps.
 pub struct DesktopHostAuthPaymentDelegate {
     client: RwLock<Option<Arc<TelegramClient>>>,
+    entitlement_store: RwLock<Option<Arc<fabushi_harness::apps::FabushiEntitlementStore>>>,
 }
 
 impl std::fmt::Debug for DesktopHostAuthPaymentDelegate {
@@ -532,6 +533,10 @@ impl std::fmt::Debug for DesktopHostAuthPaymentDelegate {
         f.debug_struct("DesktopHostAuthPaymentDelegate")
             .field("has_client", &self.client.read().is_some())
             .field("authenticated", &self.has_authenticated_session())
+            .field(
+                "has_entitlement_store",
+                &self.entitlement_store.read().is_some(),
+            )
             .finish()
     }
 }
@@ -540,11 +545,19 @@ impl DesktopHostAuthPaymentDelegate {
     pub fn new(client: Option<Arc<TelegramClient>>) -> Self {
         Self {
             client: RwLock::new(client),
+            entitlement_store: RwLock::new(None),
         }
     }
 
     pub fn set_client(&self, client: Option<Arc<TelegramClient>>) {
         *self.client.write() = client;
+    }
+
+    pub fn set_entitlement_store(
+        &self,
+        store: Option<Arc<fabushi_harness::apps::FabushiEntitlementStore>>,
+    ) {
+        *self.entitlement_store.write() = store;
     }
 
     pub fn client(&self) -> Option<Arc<TelegramClient>> {
@@ -903,4 +916,48 @@ impl HostAuthPaymentDelegate for DesktopHostAuthPaymentDelegate {
         self.execute_payment_impl(app_id, pay_token, preferred_rail, platform, true)
             .await
     }
+
+    async fn get_entitlement(
+        &self,
+        app_id: &str,
+        device_id: Option<&str>,
+    ) -> Result<Value, HostDelegateError> {
+        let client = self.require_authenticated_client()?;
+        let req = gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementIssueRequest {
+            device_id: device_id.map(str::to_string),
+            app_version: None,
+        };
+        let resp = client
+            .issue_miniapp_entitlement(app_id, &req)
+            .await
+            .map_err(|e| map_http_error(e, true))?;
+        let store_opt = self.entitlement_store.read().clone();
+        if let Some(store) = store_opt {
+            if resp.entitled {
+                if let Ok(jwks_val) = client.fetch_miniapp_jwks().await {
+                    if let Ok(jwks) = serde_json::from_value(jwks_val) {
+                        let _ = store.upsert_jwks(jwks);
+                    }
+                }
+            } else {
+                let _ = store.revoke_local_lease(app_id);
+            }
+        }
+        Ok(json!({
+            "appId": resp.app_id,
+            "entitled": resp.entitled,
+            "entitlementKind": resp.entitlement_kind.as_str(),
+            "openId": resp.open_id,
+            "planId": resp.plan_id,
+            "orderId": resp.order_id,
+            "deviceId": resp.device_id,
+            "entitlementToken": resp.entitlement_token,
+            "issuedAt": resp.issued_at,
+            "expiresAt": resp.expires_at,
+            "subscriptionExpiresAt": resp.subscription_expires_at,
+            "pricingModel": resp.pricing_model,
+            "offlineVerified": false,
+        }))
+    }
 }
+

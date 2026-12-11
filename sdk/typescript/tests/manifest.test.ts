@@ -352,4 +352,53 @@ describe('Capability negotiation', () => {
     assert.equal(neg.compatible, true);
     assert.deepEqual(neg.missingOptional, ['identity.phone']);
   });
+
+  it('validates sourcePolicy and monetization contracts and resolves fail-closed defaults', async () => {
+    const mod = await import('../src/manifest.ts');
+    const closedPaid = makeValidManifest({
+      license: 'LicenseRef-Proprietary',
+      sourcePolicy: {
+        visibility: 'closed',
+        allowAiRead: false,
+        allowAiDerive: false,
+        requireAttribution: true,
+      },
+      monetization: {
+        pricingModel: 'oneTime',
+        priceMinor: 1999,
+        currency: 'USD',
+        requireEntitlementForDownload: true,
+        requireEntitlementForLaunch: true,
+        entitlementLeaseSecs: 604800,
+      },
+    });
+    const okRes = validateManifest(closedPaid);
+    assert.equal(okRes.valid, true, JSON.stringify(okRes.errors));
+    const effClosed = mod.resolveEffectiveSourcePolicy(closedPaid);
+    assert.equal(effClosed.visibility, 'closed');
+    assert.equal(effClosed.allowAiRead, false);
+    assert.equal(effClosed.allowAiDerive, false);
+
+    // Closed with allowAiRead=true MUST fail validation
+    const contradictory = makeValidManifest({
+      sourcePolicy: {
+        visibility: 'closed',
+        allowAiRead: true,
+        allowAiDerive: false,
+      },
+    });
+    assert.equal(validateManifest(contradictory).valid, false);
+
+    // Legacy MIT + allowRemix=true resolves to open
+    const openMit = makeValidManifest({
+      license: 'MIT',
+      listing: { allowRemix: true },
+    });
+    const effOpen = mod.resolveEffectiveSourcePolicy(openMit);
+    assert.equal(effOpen.visibility, 'open');
+    assert.equal(effOpen.allowAiRead, true);
+    assert.equal(effOpen.allowAiDerive, true);
+    assert.equal(effOpen.allowRemix, true);
+  });
 });
+

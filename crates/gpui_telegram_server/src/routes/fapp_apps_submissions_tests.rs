@@ -2252,3 +2252,229 @@ async fn direct_packages_and_legacy_miniapps_bypasses_are_closed() {
         "unverified external web_url MUST NOT be published to public catalog"
     );
 }
+
+#[tokio::test]
+async fn paid_fapp_download_gating_entitlement_jwt_and_revocation_e2e() {
+    let state = new_test_state();
+    let app = build_router_with_state(Arc::clone(&state));
+    let (_owner_uid, owner_tok) = seed_user(&state, 9001, "paid_owner", false);
+    let (buyer_uid, buyer_tok) = seed_user(&state, 9002, "paid_buyer", false);
+
+    let app_id = "com.example.pro-wheel";
+    let version = "1.0.0";
+    let mut manifest = fabushi_harness::apps::FabushiAppManifestV1::default();
+    manifest.id = app_id.to_string();
+    manifest.slug = "pro-wheel".to_string();
+    manifest.name = "Pro Wheel".to_string();
+    manifest.version = version.to_string();
+    manifest.description = "Commercial paid plugin with offline entitlement lease".to_string();
+    manifest.author.name = "Pro Studio".to_string();
+    manifest.license = Some("LicenseRef-Proprietary".to_string());
+    manifest.trust_tier = fabushi_harness::apps::AppTrustTier::Community;
+    manifest.entry.web_dir = Some("ui/web".to_string());
+    manifest.entry.web_index = Some("ui/web/index.html".to_string());
+    manifest.source_policy = Some(fabushi_harness::apps::AppSourcePolicySpec {
+        visibility: fabushi_harness::apps::AppSourceVisibility::Closed,
+        allow_ai_read: false,
+        allow_ai_derive: false,
+        require_attribution: true,
+    });
+    manifest.monetization = Some(fabushi_harness::apps::AppMonetizationSpec {
+        pricing_model: fabushi_harness::apps::AppPricingModel::OneTime,
+        price_minor: Some(1999),
+        currency: Some("USD".to_string()),
+        subscription_period_secs: None,
+        require_entitlement_for_download: true,
+        require_entitlement_for_launch: true,
+        entitlement_lease_secs: Some(604_800),
+    });
+
+    let (sk, _) = generate_ed25519_keypair().expect("ed25519 keypair");
+    let mut builder = FappPackageBuilder::new(manifest).expect("valid paid manifest");
+    builder
+        .add_file(
+            "ui/web/index.html",
+            b"<!doctype html><html><body><h1>Pro Wheel</h1></body></html>".to_vec(),
+        )
+        .expect("add index.html");
+    let fapp_bytes = builder.build_signed(&sk, "paid-k1").expect("pack paid fapp");
+
+    // Publish package as owner.
+    let (st_pub, _, pub_body) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/fabushi/apps/packages",
+        Some(&owner_tok),
+        Some(FABUSHI_FAPP_MIME_TYPE),
+        fapp_bytes.clone(),
+    )
+    .await;
+    assert_eq!(
+        st_pub,
+        StatusCode::CREATED,
+        "publish failed: {}",
+        String::from_utf8_lossy(&pub_body)
+    );
+
+    // Catalog item exposes sourcePolicy and monetization metadata.
+    let (st_cat, _, cat_body) = send_raw(
+        &app,
+        "GET",
+        &format!("/api/v1/fabushi/apps/catalog/{app_id}"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st_cat, StatusCode::OK);
+    let cat_item: gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto =
+        serde_json::from_slice(&cat_body).expect("catalog item json");
+    assert_eq!(
+        cat_item.source_policy.as_ref().map(|s| s.visibility),
+        Some(gpui_telegram_proto::miniapp_package_contracts::AppSourceVisibility::Closed)
+    );
+    assert_eq!(
+        cat_item.monetization.as_ref().map(|m| m.pricing_model),
+        Some(gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::OneTime)
+    );
+
+    let dl_path = format!("/api/v1/fabushi/apps/packages/{app_id}/{version}.zip");
+
+    // 1. Anonymous download -> 401 Unauthorized.
+    let (st_anon, _, _) = send_raw(&app, "GET", &dl_path, None, None, Vec::new()).await;
+    assert_eq!(st_anon, StatusCode::UNAUTHORIZED);
+
+    // 2. Non-entitled buyer download -> 402 Payment Required.
+    let (st_unpaid, _, unpaid_body) =
+        send_raw(&app, "GET", &dl_path, Some(&buyer_tok), None, Vec::new()).await;
+    assert_eq!(
+        st_unpaid,
+        StatusCode::PAYMENT_REQUIRED,
+        "body: {}",
+        String::from_utf8_lossy(&unpaid_body)
+    );
+
+    // 3. Owner can always download with `Cache-Control: private, no-store`.
+    let (st_owner_dl, owner_headers, owner_bytes) =
+        send_raw(&app, "GET", &dl_path, Some(&owner_tok), None, Vec::new()).await;
+    assert_eq!(st_owner_dl, StatusCode::OK);
+    assert_eq!(owner_bytes, fapp_bytes);
+    assert_eq!(
+        owner_headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    // 4. Buyer entitlement check before purchase -> entitled=false, no JWT.
+    let ent_path = format!("/api/v1/fabushi/apps/{app_id}/entitlement");
+    let (st_ent0, ent0_headers, ent0_body) = send_json(
+        &app,
+        "POST",
+        &ent_path,
+        Some(&buyer_tok),
+        Some(&serde_json::json!({ "deviceId": "dev-mac-42" })),
+    )
+    .await;
+    assert_eq!(st_ent0, StatusCode::OK);
+    assert_eq!(
+        ent0_headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    let ent0: gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementResponse =
+        serde_json::from_slice(&ent0_body).expect("ent0 json");
+    assert!(!ent0.entitled);
+    assert!(ent0.entitlement_token.is_none());
+
+    // 5. Grant purchased entitlement for an order -> download 200 OK & ES256 lease verifies offline against /.well-known/jwks.json!
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    state
+        .db
+        .miniapp_grant_entitlement(
+            app_id,
+            buyer_uid,
+            gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementKind::Purchased,
+            Some("pro-lifetime"),
+            Some("ord_mapp_test_ent_01"),
+            None,
+            now_ms,
+        )
+        .expect("grant entitlement");
+
+    let (st_paid_dl, paid_headers, paid_bytes) =
+        send_raw(&app, "GET", &dl_path, Some(&buyer_tok), None, Vec::new()).await;
+    assert_eq!(st_paid_dl, StatusCode::OK);
+    assert_eq!(paid_bytes, fapp_bytes);
+    assert_eq!(
+        paid_headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    let (st_ent1, _, ent1_body) = send_json(
+        &app,
+        "POST",
+        &ent_path,
+        Some(&buyer_tok),
+        Some(&serde_json::json!({ "deviceId": "dev-mac-42" })),
+    )
+    .await;
+    assert_eq!(st_ent1, StatusCode::OK);
+    let ent1: gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementResponse =
+        serde_json::from_slice(&ent1_body).expect("ent1 json");
+    assert!(ent1.entitled);
+    assert_eq!(
+        ent1.entitlement_kind,
+        gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementKind::Purchased
+    );
+    let jwt = ent1.entitlement_token.as_deref().expect("signed lease JWT");
+
+    // Fetch public JWKS and verify the ES256 entitlement lease completely offline!
+    let (st_jwks, _, jwks_body) =
+        send_raw(&app, "GET", "/.well-known/jwks.json", None, None, Vec::new()).await;
+    assert_eq!(st_jwks, StatusCode::OK);
+    let jwks: fabushi_subscription::actor_jwt::JwksDocument =
+        serde_json::from_slice(&jwks_body).expect("jwks doc");
+    let verified = fabushi_subscription::miniapp_entitlement::verify_miniapp_entitlement_token(
+        &jwks,
+        jwt,
+        None,
+        app_id,
+        ent1.open_id.as_deref(),
+        Some("dev-mac-42"),
+        chrono::Utc::now().timestamp(),
+    )
+    .expect("offline ES256 verification must pass");
+    assert_eq!(verified.aud, app_id);
+    assert_eq!(verified.order_id.as_deref(), Some("ord_mapp_test_ent_01"));
+    assert_eq!(verified.device_id.as_deref(), Some("dev-mac-42"));
+
+    // 6. Revoke order entitlement (as on full refund) -> download returns 402 and /entitlement returns entitled=false!
+    let revoked = state
+        .db
+        .miniapp_revoke_entitlement_for_order("ord_mapp_test_ent_01", now_ms + 1000)
+        .expect("revoke");
+    assert_eq!(revoked, 1);
+
+    let (st_revoked_dl, _, _) =
+        send_raw(&app, "GET", &dl_path, Some(&buyer_tok), None, Vec::new()).await;
+    assert_eq!(st_revoked_dl, StatusCode::PAYMENT_REQUIRED);
+
+    let (st_ent2, _, ent2_body) = send_json(
+        &app,
+        "POST",
+        &ent_path,
+        Some(&buyer_tok),
+        Some(&serde_json::json!({ "deviceId": "dev-mac-42" })),
+    )
+    .await;
+    assert_eq!(st_ent2, StatusCode::OK);
+    let ent2: gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementResponse =
+        serde_json::from_slice(&ent2_body).expect("ent2 json");
+    assert!(!ent2.entitled);
+    assert!(ent2.entitlement_token.is_none());
+}
+

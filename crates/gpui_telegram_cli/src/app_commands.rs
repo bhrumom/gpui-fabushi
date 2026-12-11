@@ -352,6 +352,8 @@ pub async fn execute_fapp_op(
                 distribution_kind: AppDistributionKind::FappBundle,
                 hosted_web: None,
                 listing: None,
+                source_policy: None,
+                monetization: None,
             };
             validate_manifest(&manifest).map_err(|e| CliError::Validation(e.to_string()))?;
 
@@ -541,6 +543,9 @@ pub async fn execute_fapp_op(
                 extract_standard_archive(&bytes, Some(&package)).map_err(map_pkg_err)?;
             if extracted.had_integrity_or_signature {
                 let verified = inspect_and_verify_fapp(&bytes, &policy).map_err(map_pkg_err)?;
+                let eff_sp = fabushi_harness::apps::resolve_effective_source_policy(
+                    &verified.manifest,
+                );
                 render(
                     opts,
                     json!({
@@ -550,6 +555,9 @@ pub async fn execute_fapp_op(
                         "name": verified.manifest.name,
                         "version": verified.manifest.version,
                         "trustTier": verified.manifest.trust_tier,
+                        "license": eff_sp.license,
+                        "effectiveSourcePolicy": eff_sp,
+                        "monetization": verified.manifest.monetization,
                         "verifiedKeyId": verified.verified_key_id,
                         "fileCount": verified.files.len(),
                         "sha256": verified.package_sha256,
@@ -566,6 +574,9 @@ pub async fn execute_fapp_op(
                 )
                 .map_err(map_pkg_err)?;
                 let verified = &normalized.verified;
+                let eff_sp = fabushi_harness::apps::resolve_effective_source_policy(
+                    &verified.manifest,
+                );
                 render(
                     opts,
                     json!({
@@ -575,6 +586,9 @@ pub async fn execute_fapp_op(
                         "name": verified.manifest.name,
                         "version": verified.manifest.version,
                         "trustTier": verified.manifest.trust_tier,
+                        "license": eff_sp.license,
+                        "effectiveSourcePolicy": eff_sp,
+                        "monetization": verified.manifest.monetization,
                         "verifiedKeyId": verified.verified_key_id,
                         "fileCount": verified.files.len(),
                         "sha256": verified.package_sha256,

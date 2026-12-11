@@ -26,6 +26,7 @@ mod archive_synth;
 pub mod category;
 pub mod domain_verify;
 mod domain_verify_parse;
+pub mod entitlement_store;
 pub mod game_template;
 pub mod hosted_installer;
 pub mod installer;
@@ -52,6 +53,8 @@ mod runtime_auth_payments;
 mod runtime_handlers;
 mod runtime_types;
 mod runtime_udp;
+pub mod source_guard;
+pub mod source_policy;
 pub mod submission;
 mod submission_scaffold;
 mod submission_store;
@@ -113,6 +116,9 @@ pub use domain_verify::{
     normalize_dns_txt_value, parse_doh_txt_answer_json, verify_challenge_token_binding,
     verify_domain_ownership_live, verify_domain_ownership_with_dns_lookup,
 };
+pub use entitlement_store::{
+    EntitlementError, FabushiEntitlementStore, StoredEntitlementLease,
+};
 pub use game_template::{render_game_starter_html, render_game_starter_ui_schema};
 pub use hosted_installer::{
     FabushiHostedAppInstaller, HostedInstalledAppRecord, HostedInstallerError,
@@ -126,17 +132,24 @@ pub use installer::{
 pub use manifest::{
     AiToolContribution, AiToolExecutionMode, AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec,
     AppContributions, AppDistributionKind, AppEntrypointsSpec, AppForkSourceSpec,
-    AppLocalizedStrings, AppNetworkPolicy, AppPlatform, AppReviewBadgeSpec, AppSourceTrack,
+    AppLocalizedStrings, AppMonetizationSpec, AppNetworkPolicy, AppPlatform, AppPricingModel,
+    AppReviewBadgeSpec, AppSourcePolicySpec, AppSourceTrack, AppSourceVisibility,
     AppStoreListingSpec, AppTrustTier, CANONICAL_APP_CAPABILITIES, ContextInspectorContribution,
-    FABUSHI_APP_SCHEMA_V1, FABUSHI_APP_URI_SCHEME, FABUSHI_FAPP_MIME_TYPE,
+    EffectiveAppSourcePolicy, FABUSHI_APP_SCHEMA_V1, FABUSHI_APP_URI_SCHEME, FABUSHI_FAPP_MIME_TYPE,
     FABUSHI_HOST_API_VERSION, FABUSHI_HOST_PROTOCOL_V1, FabushiAppManifestV1,
     FappSignatureEnvelope, FloatingPipContribution, HIGH_RISK_CAPABILITIES, HookContribution,
     HostedWebAppSpec, HostedWebBridgeMode, HostedWebEmbeddability, HostedWebOwnershipMode,
     ManifestError, MessageCardContribution, NavRailContribution, NegotiatedCapabilities,
     PermissionDiffReport, SemVer, SkillContribution, SlashCommandContribution, TrustTierChange,
     WorkflowContribution, check_host_api_compatibility, compute_permission_diff,
-    default_host_capabilities, is_valid_app_id, is_valid_app_slug, negotiate_capabilities,
-    validate_manifest, validate_network_host, validate_safe_archive_rel_path,
+    default_host_capabilities, is_permissive_spdx_license, is_proprietary_license,
+    is_valid_app_id, is_valid_app_slug, negotiate_capabilities,
+    requires_entitlement_for_download, requires_entitlement_for_launch,
+    resolve_effective_source_policy, validate_manifest, validate_network_host,
+    validate_safe_archive_rel_path, validate_source_policy_and_monetization,
+};
+pub use source_guard::{
+    AppSourceAccessDenial, InstalledAppSourceGuard, SOURCE_PROTECTED_ERROR_CODE,
 };
 pub use mobile_ffi::{FabushiMobileAppCore, MobileAssetPayload, MobileCoreError};
 pub use package::{

@@ -91,6 +91,8 @@ fn make_demo_manifest(
         distribution_kind: fabushi_harness::apps::AppDistributionKind::FappBundle,
         hosted_web: None,
         listing: None,
+        source_policy: None,
+        monetization: None,
     }
 }
 
@@ -4590,6 +4592,120 @@ fn app_store_catalog_upgrade_comparator_channels_and_remix_metadata() {
         Some("https://github.com/fabushi/fallback")
     );
     assert!(catalog_item_allows_remix(&listing_only));
+}
+
+#[test]
+fn app_store_catalog_source_policy_and_pricing_badges() {
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppCatalogItemDto, AppDistributionKind, AppMonetizationSpec, AppPricingModel,
+        AppSourcePolicySpec, AppSourceVisibility,
+    };
+
+    use super::builtin_flagship_catalog_item;
+    use crate::views::content_hub::app_store_view::{
+        catalog_item_allows_remix, catalog_item_pricing_badge, catalog_item_source_policy_badge,
+    };
+
+    let flagship = builtin_flagship_catalog_item();
+    assert!(!catalog_item_allows_remix(&flagship));
+    assert_eq!(
+        catalog_item_source_policy_badge(&flagship, "zh-CN"),
+        Some(("闭源受保护", true))
+    );
+    assert_eq!(
+        catalog_item_source_policy_badge(&flagship, "en-US"),
+        Some(("Source Protected", true))
+    );
+    assert_eq!(
+        catalog_item_pricing_badge(&flagship, "zh-CN"),
+        Some("含内购")
+    );
+    assert_eq!(
+        catalog_item_pricing_badge(&flagship, "en-US"),
+        Some("Freemium")
+    );
+
+    // Closed source_policy MUST override allow_remix=true.
+    let closed_paid = AppCatalogItemDto {
+        id: "com.example.pro".to_string(),
+        slug: "pro".to_string(),
+        name: "Pro".to_string(),
+        version: "1.0.0".to_string(),
+        distribution_kind: AppDistributionKind::FappBundle,
+        allow_remix: true,
+        source_policy: Some(AppSourcePolicySpec {
+            visibility: AppSourceVisibility::Closed,
+            allow_ai_read: false,
+            allow_ai_derive: false,
+            require_attribution: true,
+        }),
+        monetization: Some(AppMonetizationSpec {
+            pricing_model: AppPricingModel::OneTime,
+            price_minor: Some(1999),
+            currency: Some("USD".to_string()),
+            require_entitlement_for_download: true,
+            require_entitlement_for_launch: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(!catalog_item_allows_remix(&closed_paid));
+    assert_eq!(
+        catalog_item_source_policy_badge(&closed_paid, "zh-CN"),
+        Some(("闭源受保护", true))
+    );
+    assert_eq!(
+        catalog_item_pricing_badge(&closed_paid, "zh-CN"),
+        Some("付费买断")
+    );
+
+    // InspectOnly + Subscription.
+    let inspect_sub = AppCatalogItemDto {
+        distribution_kind: AppDistributionKind::FappBundle,
+        source_policy: Some(AppSourcePolicySpec {
+            visibility: AppSourceVisibility::InspectOnly,
+            allow_ai_read: true,
+            allow_ai_derive: false,
+            require_attribution: true,
+        }),
+        monetization: Some(AppMonetizationSpec {
+            pricing_model: AppPricingModel::Subscription,
+            price_minor: Some(990),
+            currency: Some("CNY".to_string()),
+            subscription_period_secs: Some(2_592_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(!catalog_item_allows_remix(&inspect_sub));
+    assert_eq!(
+        catalog_item_source_policy_badge(&inspect_sub, "zh-CN"),
+        Some(("源码只读", false))
+    );
+    assert_eq!(
+        catalog_item_pricing_badge(&inspect_sub, "zh-CN"),
+        Some("订阅制")
+    );
+
+    // Open + Free -> no protection pill, no pricing pill, remix allowed when enabled.
+    let open_free = AppCatalogItemDto {
+        distribution_kind: AppDistributionKind::FappBundle,
+        allow_remix: true,
+        source_policy: Some(AppSourcePolicySpec {
+            visibility: AppSourceVisibility::Open,
+            allow_ai_read: true,
+            allow_ai_derive: true,
+            require_attribution: false,
+        }),
+        monetization: Some(AppMonetizationSpec {
+            pricing_model: AppPricingModel::Free,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(catalog_item_allows_remix(&open_free));
+    assert_eq!(catalog_item_source_policy_badge(&open_free, "zh-CN"), None);
+    assert_eq!(catalog_item_pricing_badge(&open_free, "zh-CN"), None);
 }
 
 #[test]

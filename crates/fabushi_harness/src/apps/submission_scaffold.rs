@@ -246,6 +246,8 @@ pub fn scaffold_miniapp_project(
             allow_remix: false,
             forked_from: None,
         }),
+        source_policy: None,
+        monetization: None,
     };
     validate_manifest(&manifest)?;
 

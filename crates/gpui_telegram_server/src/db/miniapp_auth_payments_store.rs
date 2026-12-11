@@ -219,6 +219,45 @@ CREATE INDEX IF NOT EXISTS idx_miniapp_wh_status
     ON miniapp_webhook_deliveries(status, next_retry_at_ms);
 "#;
 
+/// Additive SQLite migration v68 creating STRICT `miniapp_entitlements` table for
+/// paid `.fapp` download gating and ES256 signed offline entitlement leases.
+pub const MIGRATION_V68_MINIAPP_ENTITLEMENTS: &str = r#"
+CREATE TABLE IF NOT EXISTS miniapp_entitlements (
+    entitlement_id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    entitlement_kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    plan_id TEXT,
+    order_id TEXT,
+    granted_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER,
+    revoked_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_miniapp_entitlements_app_user
+    ON miniapp_entitlements(app_id, user_id, status, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_miniapp_entitlements_order
+    ON miniapp_entitlements(order_id);
+"#;
+
+/// Persisted authoritative entitlement grant for a user on a Fabushi MiniApp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniAppEntitlementRecord {
+    pub entitlement_id: String,
+    pub app_id: String,
+    pub user_id: UserId,
+    pub entitlement_kind:
+        gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementKind,
+    pub status: String,
+    pub plan_id: Option<String>,
+    pub order_id: Option<String>,
+    pub granted_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
+    pub revoked_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
 /// Structured storage error for MiniApp Auth & Payment operations.
 #[derive(Debug, Error)]
 pub enum MiniAppStoreError {
@@ -1957,6 +1996,7 @@ impl ServerDatabase {
             let settled = query_order_by_id(tx, order_id)?.ok_or_else(|| {
                 MiniAppStoreError::Database("failed to reload settled Stars order".into())
             })?;
+            grant_entitlement_for_paid_order_tx(tx, &settled, buyer_user_id, now_ms)?;
             Ok(StarsSettlementOutcome {
                 order: settled,
                 buyer_stars_balance_after: new_buyer_stars,
@@ -2115,6 +2155,9 @@ impl ServerDatabase {
             let settled = query_order_by_id(tx, order_id)?.ok_or_else(|| {
                 MiniAppStoreError::Database("failed to reload settled fiat order".into())
             })?;
+            if let Some(buyer_uid) = settled.buyer_user_id {
+                grant_entitlement_for_paid_order_tx(tx, &settled, buyer_uid, now_ms)?;
+            }
             Ok((true, settled))
         })
     }
@@ -2310,6 +2353,10 @@ impl ServerDatabase {
                 ],
             )?;
 
+            if next_status == MiniAppOrderStatus::Refunded {
+                revoke_entitlement_for_order_tx(tx, &order.order_id, input.now_ms)?;
+            }
+
             tx.execute(
                 "INSERT INTO miniapp_refunds (
                     refund_id, order_id, merchant_id, amount_minor, fee_refund_minor,
@@ -2456,4 +2503,248 @@ impl ServerDatabase {
         })?;
         Ok(out)
     }
+
+    // -----------------------------------------------------------------------
+    // Paid Plugin Entitlements (`miniapp_entitlements`)
+    // -----------------------------------------------------------------------
+
+    /// Grants or refreshes an active entitlement for `(app_id, user_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn miniapp_grant_entitlement(
+        &self,
+        app_id: &str,
+        user_id: UserId,
+        kind: gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementKind,
+        plan_id: Option<&str>,
+        order_id: Option<&str>,
+        expires_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<MiniAppEntitlementRecord, MiniAppStoreError> {
+        let entitlement_id = order_id
+            .map(|oid| format!("ent_{oid}"))
+            .unwrap_or_else(|| format!("ent_{}", &Uuid::new_v4().simple().to_string()[..20]));
+        run_immediate_tx(self, |tx| {
+            tx.execute(
+                "INSERT INTO miniapp_entitlements (
+                    entitlement_id, app_id, user_id, entitlement_kind, status,
+                    plan_id, order_id, granted_at_ms, expires_at_ms, revoked_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, NULL, ?7)
+                 ON CONFLICT(entitlement_id) DO UPDATE SET
+                    entitlement_kind = excluded.entitlement_kind,
+                    status = 'active',
+                    plan_id = excluded.plan_id,
+                    expires_at_ms = excluded.expires_at_ms,
+                    revoked_at_ms = NULL,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    &entitlement_id,
+                    app_id,
+                    user_id.0 as i64,
+                    kind.as_str(),
+                    plan_id,
+                    order_id,
+                    now_ms,
+                    expires_at_ms,
+                ],
+            )?;
+            Ok(MiniAppEntitlementRecord {
+                entitlement_id,
+                app_id: app_id.to_string(),
+                user_id,
+                entitlement_kind: kind,
+                status: "active".to_string(),
+                plan_id: plan_id.map(str::to_string),
+                order_id: order_id.map(str::to_string),
+                granted_at_ms: now_ms,
+                expires_at_ms,
+                revoked_at_ms: None,
+                updated_at_ms: now_ms,
+            })
+        })
+    }
+
+    /// Revokes all active entitlements for `(app_id, user_id)` (or for a specific `order_id`).
+    pub fn miniapp_revoke_entitlement_for_order(
+        &self,
+        order_id: &str,
+        now_ms: i64,
+    ) -> Result<usize, MiniAppStoreError> {
+        run_immediate_tx(self, |tx| revoke_entitlement_for_order_tx(tx, order_id, now_ms))
+    }
+
+    /// Resolves the best active entitlement for `(app_id, user_id)` at `now_ms`.
+    /// Checks `miniapp_entitlements` first and falls back to legacy settled `miniapp_payment_orders`
+    /// for orders settled prior to Migration v68.
+    pub fn miniapp_get_active_entitlement(
+        &self,
+        app_id: &str,
+        user_id: UserId,
+        now_ms: i64,
+    ) -> Result<Option<MiniAppEntitlementRecord>, MiniAppStoreError> {
+        use gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementKind;
+        let mut found: Option<MiniAppEntitlementRecord> = None;
+        self.pool.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT entitlement_id, app_id, user_id, entitlement_kind, status,
+                            plan_id, order_id, granted_at_ms, expires_at_ms, revoked_at_ms, updated_at_ms
+                     FROM miniapp_entitlements
+                     WHERE app_id = ?1
+                       AND user_id = ?2
+                       AND status = 'active'
+                       AND revoked_at_ms IS NULL
+                       AND (expires_at_ms IS NULL OR expires_at_ms > ?3)
+                     ORDER BY (expires_at_ms IS NULL) DESC, expires_at_ms DESC, updated_at_ms DESC
+                     LIMIT 1",
+                    params![app_id, user_id.0 as i64, now_ms],
+                    |r| {
+                        let uid: i64 = r.get(2)?;
+                        let kind_s: String = r.get(3)?;
+                        Ok(MiniAppEntitlementRecord {
+                            entitlement_id: r.get(0)?,
+                            app_id: r.get(1)?,
+                            user_id: UserId(uid.max(0) as u64),
+                            entitlement_kind: MiniAppEntitlementKind::from_str(&kind_s)
+                                .unwrap_or(MiniAppEntitlementKind::Purchased),
+                            status: r.get(4)?,
+                            plan_id: r.get(5)?,
+                            order_id: r.get(6)?,
+                            granted_at_ms: r.get(7)?,
+                            expires_at_ms: r.get(8)?,
+                            revoked_at_ms: r.get(9)?,
+                            updated_at_ms: r.get(10)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+
+            if row.is_some() {
+                found = row;
+                return Ok(());
+            }
+
+            // Backward-compatibility fallback for orders paid prior to Migration v68.
+            let legacy = conn
+                .query_row(
+                    "SELECT order_id, is_subscription, subscription_period_secs, paid_at_ms, updated_at_ms
+                     FROM miniapp_payment_orders
+                     WHERE app_id = ?1
+                       AND buyer_user_id = ?2
+                       AND status = 'paid'
+                     ORDER BY paid_at_ms DESC, updated_at_ms DESC
+                     LIMIT 1",
+                    params![app_id, user_id.0 as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+
+            if let Some((oid, is_sub, period_secs, paid_at_ms, updated_at_ms)) = legacy {
+                let granted_ms = paid_at_ms.unwrap_or(updated_at_ms);
+                let exp_ms = if is_sub {
+                    period_secs
+                        .filter(|s| *s > 0)
+                        .map(|s| granted_ms.saturating_add(s.saturating_mul(1000)))
+                } else {
+                    None
+                };
+                if exp_ms.is_none_or(|exp| exp > now_ms) {
+                    found = Some(MiniAppEntitlementRecord {
+                        entitlement_id: format!("ent_{oid}"),
+                        app_id: app_id.to_string(),
+                        user_id,
+                        entitlement_kind: if is_sub {
+                            MiniAppEntitlementKind::Subscription
+                        } else {
+                            MiniAppEntitlementKind::Purchased
+                        },
+                        status: "active".to_string(),
+                        plan_id: None,
+                        order_id: Some(oid),
+                        granted_at_ms: granted_ms,
+                        expires_at_ms: exp_ms,
+                        revoked_at_ms: None,
+                        updated_at_ms,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
 }
+
+fn grant_entitlement_for_paid_order_tx(
+    tx: &Connection,
+    order: &MiniAppPaymentOrderRecord,
+    buyer_user_id: UserId,
+    now_ms: i64,
+) -> Result<(), MiniAppStoreError> {
+    let entitlement_id = format!("ent_{}", order.order_id);
+    let kind = if order.is_subscription {
+        "subscription"
+    } else {
+        "purchased"
+    };
+    let expires_at_ms = if order.is_subscription {
+        let period_secs: Option<i64> = tx
+            .query_row(
+                "SELECT subscription_period_secs FROM miniapp_payment_orders WHERE order_id = ?1",
+                params![&order.order_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        period_secs
+            .filter(|s| *s > 0)
+            .map(|secs| now_ms.saturating_add(secs.saturating_mul(1000)))
+    } else {
+        None
+    };
+    tx.execute(
+        "INSERT INTO miniapp_entitlements (
+            entitlement_id, app_id, user_id, entitlement_kind, status,
+            plan_id, order_id, granted_at_ms, expires_at_ms, revoked_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, 'active', NULL, ?5, ?6, ?7, NULL, ?6)
+         ON CONFLICT(entitlement_id) DO UPDATE SET
+            entitlement_kind = excluded.entitlement_kind,
+            status = 'active',
+            expires_at_ms = excluded.expires_at_ms,
+            revoked_at_ms = NULL,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            &entitlement_id,
+            &order.app_id,
+            buyer_user_id.0 as i64,
+            kind,
+            &order.order_id,
+            now_ms,
+            expires_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn revoke_entitlement_for_order_tx(
+    tx: &Connection,
+    order_id: &str,
+    now_ms: i64,
+) -> Result<usize, MiniAppStoreError> {
+    let count = tx.execute(
+        "UPDATE miniapp_entitlements
+         SET status = 'revoked', revoked_at_ms = ?1, updated_at_ms = ?1
+         WHERE order_id = ?2 AND status = 'active'",
+        params![now_ms, order_id],
+    )?;
+    Ok(count)
+}
+

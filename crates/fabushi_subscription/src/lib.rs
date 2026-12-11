@@ -12,6 +12,7 @@ pub mod csv_export;
 pub mod error;
 pub mod fx;
 pub mod miniapp_auth;
+pub mod miniapp_entitlement;
 pub mod miniapp_payments;
 pub mod moderation_models;
 pub mod payments;

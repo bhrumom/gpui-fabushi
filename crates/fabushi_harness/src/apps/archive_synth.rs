@@ -374,6 +374,8 @@ pub(super) fn synthesize_agent_plugin_manifest(
             allow_remix: false,
             forked_from: None,
         }),
+        source_policy: None,
+        monetization: None,
     }
 }
 

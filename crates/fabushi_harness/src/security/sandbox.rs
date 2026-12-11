@@ -117,6 +117,9 @@ pub struct SupervisedCommandSpec {
     pub max_stdout_bytes: usize,
     pub max_stderr_bytes: usize,
     pub extra_env: Vec<(String, String)>,
+    /// Canonical directories/files that MUST be read-denied at the OS sandbox layer
+    /// (e.g. protected installed `.fapp` plugin directories and `entitlements.json`).
+    pub denied_read_paths: Vec<PathBuf>,
     /// When `false`, refuses to spawn `ReadOnly` / `WorkspaceWrite` commands if no OS sandbox exists.
     pub allow_degraded_fallback: bool,
 }
@@ -129,6 +132,8 @@ impl SupervisedCommandSpec {
         profile: SandboxProfile,
     ) -> Self {
         let root = workspace_root.into();
+        let denied_read_paths =
+            crate::apps::InstalledAppSourceGuard::detect_default().protected_app_directories();
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
@@ -140,6 +145,7 @@ impl SupervisedCommandSpec {
             max_stdout_bytes: DEFAULT_MAX_STREAM_BYTES,
             max_stderr_bytes: DEFAULT_MAX_STREAM_BYTES,
             extra_env: Vec::new(),
+            denied_read_paths,
             allow_degraded_fallback: true,
         }
     }
@@ -221,36 +227,85 @@ pub fn build_seatbelt_profile(
     workspace_root: &Path,
     isolated_home: &Path,
 ) -> Option<String> {
+    build_seatbelt_profile_with_denied_reads(profile, workspace_root, isolated_home, &[])
+}
+
+/// Builds a macOS Seatbelt profile string with explicit kernel-level `file-read*` denials
+/// (used to block subprocess reads of protected installed `.fapp` plugins and entitlement stores).
+pub fn build_seatbelt_profile_with_denied_reads(
+    profile: SandboxProfile,
+    workspace_root: &Path,
+    isolated_home: &Path,
+    denied_read_paths: &[PathBuf],
+) -> Option<String> {
     if profile == SandboxProfile::UnsandboxedApproved {
         return None;
     }
     let canon_home =
         std::fs::canonicalize(isolated_home).unwrap_or_else(|_| isolated_home.to_path_buf());
     let home_escaped = escape_sbpl_path(&canon_home);
-
-    match profile {
-        SandboxProfile::ReadOnly => Some(format!(
+    let mut sbpl = match profile {
+        SandboxProfile::ReadOnly => format!(
             "(version 1)\n\
              (allow default)\n\
              (deny file-write*)\n\
              (allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))\n\
              (allow file-write* (subpath \"{home_escaped}\"))\n"
-        )),
+        ),
         SandboxProfile::WorkspaceWrite => {
             let canon_ws = std::fs::canonicalize(workspace_root)
                 .unwrap_or_else(|_| workspace_root.to_path_buf());
             let ws_escaped = escape_sbpl_path(&canon_ws);
-            Some(format!(
+            format!(
                 "(version 1)\n\
                  (allow default)\n\
                  (deny file-write*)\n\
                  (allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))\n\
                  (allow file-write* (subpath \"{ws_escaped}\"))\n\
                  (allow file-write* (subpath \"{home_escaped}\"))\n"
-            ))
+            )
         }
-        SandboxProfile::UnsandboxedApproved => None,
+        SandboxProfile::UnsandboxedApproved => return None,
+    };
+    for path in dedup_denied_paths(denied_read_paths) {
+        let escaped = escape_sbpl_path(&path);
+        let clause = if path.is_file() { "literal" } else { "subpath" };
+        sbpl.push_str(&format!("(deny file-read* ({clause} \"{escaped}\"))\n"));
     }
+    Some(sbpl)
+}
+
+/// Returns Bubblewrap CLI flags masking existing denied read paths (`--tmpfs` for dirs,
+/// `--ro-bind /dev/null` for files).
+pub fn bwrap_denied_read_args(denied_read_paths: &[PathBuf]) -> Vec<String> {
+    let mut args = Vec::new();
+    for path in dedup_denied_paths(denied_read_paths) {
+        let rendered = path.to_string_lossy().into_owned();
+        if path.is_dir() {
+            args.push("--tmpfs".to_string());
+            args.push(rendered);
+        } else if path.is_file() {
+            args.push("--ro-bind".to_string());
+            args.push("/dev/null".to_string());
+            args.push(rendered);
+        }
+    }
+    args
+}
+
+fn dedup_denied_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in paths {
+        if !out.contains(raw) {
+            out.push(raw.clone());
+        }
+        if let Ok(canon) = std::fs::canonicalize(raw) {
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    }
+    out
 }
 
 fn escape_sbpl_path(path: &Path) -> String {
@@ -623,9 +678,12 @@ fn build_os_command(
                 binary_path,
             },
         ) => {
-            if let Some(sbpl) =
-                build_seatbelt_profile(spec.profile, &spec.workspace_root, isolated_home)
-            {
+            if let Some(sbpl) = build_seatbelt_profile_with_denied_reads(
+                spec.profile,
+                &spec.workspace_root,
+                isolated_home,
+                &spec.denied_read_paths,
+            ) {
                 let mut cmd = Command::new(binary_path);
                 cmd.arg("-p").arg(sbpl).arg(&spec.program).args(&spec.args);
                 return cmd;
@@ -647,6 +705,7 @@ fn build_os_command(
                     .unwrap_or_else(|_| spec.workspace_root.clone());
                 cmd.arg("--bind").arg(&canon_ws).arg(&canon_ws);
             }
+            cmd.args(bwrap_denied_read_args(&spec.denied_read_paths));
             cmd.arg("--bind")
                 .arg(&canon_home)
                 .arg(&canon_home)

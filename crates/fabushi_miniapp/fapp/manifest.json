@@ -3,14 +3,25 @@
   "id": "com.fabushi.global-dharma",
   "slug": "global-dharma",
   "name": "全球法布施 / 禅房",
-  "version": "1.6.4",
+  "version": "1.6.5",
   "description": "全球法布施与净心禅室 — 250 国直发（在线 HTTPS no-cors / 离线 UDP IP:9999）、本地转经轮、本地场能模式、四档发送速度与全参数精调（支持 AI 调参发送）、八大经典藏经阁与禅室共修",
   "author": {
     "name": "Fabushi Official",
     "url": "https://fabushi.app",
     "publicKeyId": "fabushi-official-v1"
   },
-  "license": "Apache-2.0",
+  "license": "LicenseRef-Proprietary",
+  "sourcePolicy": {
+    "visibility": "closed",
+    "allowAiRead": false,
+    "allowAiDerive": false,
+    "requireAttribution": true
+  },
+  "monetization": {
+    "pricingModel": "freemium",
+    "requireEntitlementForDownload": false,
+    "requireEntitlementForLaunch": false
+  },
   "icon": "assets/icon.svg",
   "iconEmoji": "🪷",
   "category": "lifestyle",

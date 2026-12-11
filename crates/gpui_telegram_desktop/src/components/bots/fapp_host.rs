@@ -280,6 +280,9 @@ impl DesktopFappHost {
         let storage_path = apps_root.join("app_storage.sqlite3");
         let storage =
             Arc::new(AppStorageStore::open(&storage_path, &dev_id).map_err(|e| e.to_string())?);
+        let entitlement_store = fabushi_harness::apps::FabushiEntitlementStore::open(&apps_root)
+            .ok()
+            .map(Arc::new);
 
         let dispatcher = Arc::new(
             HostBridgeDispatcher::new(
@@ -290,7 +293,13 @@ impl DesktopFappHost {
             .with_tool_catalog(Arc::clone(&tool_catalog))
             .with_vault_backend(Arc::new(OsKeyringProvider::new())),
         );
+        if let Some(ref store) = entitlement_store {
+            dispatcher.set_entitlement_store(Some(Arc::clone(store)));
+        }
         let auth_payment_delegate = Arc::new(DesktopHostAuthPaymentDelegate::new(None));
+        if let Some(ref store) = entitlement_store {
+            auth_payment_delegate.set_entitlement_store(Some(Arc::clone(store)));
+        }
 
         // Allow self-signed Ed25519 community `.fapp` packages published to the Official App Store,
         // while keeping `allow_unsigned_local_dev = false` for store installs (unsigned LocalDev is
@@ -1432,6 +1441,8 @@ pub fn builtin_flagship_catalog_item(
     let repository_url = listing_ref.and_then(|l| l.repository_url.clone());
     let allow_remix = listing_ref.is_some_and(|l| l.allow_remix);
     let forked_from = listing_ref.and_then(|l| l.forked_from.clone());
+    let source_policy = manifest.as_ref().and_then(|m| m.source_policy.clone());
+    let monetization = manifest.as_ref().and_then(|m| m.monetization.clone());
 
     AppCatalogItemDto {
         id: fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID.to_string(),
@@ -1460,6 +1471,8 @@ pub fn builtin_flagship_catalog_item(
         release_notes,
         publisher_username: Some("fabushi_bot".to_string()),
         publisher_display_name: Some("Fabushi Official".to_string()),
+        source_policy,
+        monetization,
         ..Default::default()
     }
 }

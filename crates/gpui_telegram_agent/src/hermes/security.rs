@@ -1253,6 +1253,10 @@ pub struct TirPolicy {
     pub blocked_system_paths: Vec<PathBuf>,
     #[serde(default)]
     pub denied_paths: Vec<PathBuf>,
+    /// Optional explicit installed-app roots monitored by `InstalledAppSourceGuard`.
+    /// When empty, defaults to `InstalledAppSourceGuard::detect_default()` (`~/.fabushi/apps` + legacy roots).
+    #[serde(default)]
+    pub protected_app_roots: Vec<PathBuf>,
     pub max_argument_bytes: usize,
 }
 
@@ -1273,7 +1277,26 @@ impl TirPolicy {
                 PathBuf::from("/System"),
             ],
             denied_paths: Vec::new(),
+            protected_app_roots: Vec::new(),
             max_argument_bytes: 2 * 1024 * 1024,
+        }
+    }
+
+    /// Resolves the active host-authoritative installed-plugin source protection guard.
+    pub fn app_source_guard(&self) -> fabushi_harness::apps::InstalledAppSourceGuard {
+        if self.protected_app_roots.is_empty() {
+            fabushi_harness::apps::InstalledAppSourceGuard::detect_default()
+        } else {
+            let home = self
+                .protected_app_roots
+                .first()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf);
+            fabushi_harness::apps::InstalledAppSourceGuard::with_roots(
+                self.protected_app_roots.clone(),
+                home,
+            )
         }
     }
 }
@@ -1398,6 +1421,18 @@ pub fn validate_path_within_workspace(
         }
     }
 
+    // Always enforce installed plugin sourcePolicy / license protection (deny-before-read),
+    // even under `allow_external_paths = true` (Full Access) or `read_allows_external_paths = true`.
+    let app_guard = policy.app_source_guard();
+    if let Err(denial) = app_guard.check_path_access(&resolved, Some(&base_root)) {
+        return Err(denial.message);
+    }
+    if resolved != raw_path {
+        if let Err(denial) = app_guard.check_path_access(raw_path, Some(&base_root)) {
+            return Err(denial.message);
+        }
+    }
+
     if policy.allow_external_paths {
         return Ok(resolved);
     }
@@ -1492,12 +1527,31 @@ pub fn check_tool_invocation_reasonableness(
     }
 
     // Check command / code execution payloads
-    if matches!(tool_name, "terminal" | "execute_code") {
+    if matches!(tool_name, "terminal" | "execute_code" | "computer_exec") {
         let cmd_str = args
             .get("command")
             .or_else(|| args.get("code"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let base_root = policy
+            .workspace_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cwd_override = args
+            .get("workdir")
+            .or_else(|| args.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from);
+        let effective_cwd = cwd_override.as_deref().unwrap_or(&base_root);
+        if let Err(denial) = policy
+            .app_source_guard()
+            .check_shell_command(cmd_str, effective_cwd)
+        {
+            return TirVerdict::Block {
+                reason: denial.message,
+            };
+        }
         let detailed = evaluate_command_risk_detailed(cmd_str);
         if detailed.assessment.is_dangerous() {
             return TirVerdict::RequireApproval {
@@ -2243,6 +2297,42 @@ impl SecurityEngine {
         validate_read_path_within_workspace(raw, &self.tir_policy)
     }
 
+    /// Returns the active host-authoritative installed-plugin source protection guard.
+    pub fn app_source_guard(&self) -> fabushi_harness::apps::InstalledAppSourceGuard {
+        self.tir_policy.app_source_guard()
+    }
+
+    /// Checks whether a direct file/directory path targets a source-protected installed plugin
+    /// or host entitlement store (independent of workspace confinement).
+    pub fn check_app_source_path(
+        &self,
+        raw: &Path,
+    ) -> Result<(), fabushi_harness::apps::AppSourceAccessDenial> {
+        let base_root = self
+            .tir_policy
+            .workspace_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let resolved = resolve_safe_target_path(raw, &base_root);
+        let guard = self.app_source_guard();
+        guard.check_path_access(&resolved, Some(&base_root))?;
+        if resolved != raw {
+            guard.check_path_access(raw, Some(&base_root))?;
+        }
+        Ok(())
+    }
+
+    /// Checks whether a shell command or script payload references a source-protected installed plugin
+    /// or host entitlement store.
+    pub fn check_app_source_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+    ) -> Result<(), fabushi_harness::apps::AppSourceAccessDenial> {
+        self.app_source_guard().check_shell_command(command, cwd)
+    }
+
     /// Returns `true` when `resolved` is outside configured `workspace_roots` and active policy
     /// requires explicit human approval before writing external files (`BotAccessLevel::Ask`).
     pub fn requires_approval_for_write_path(&self, resolved: &Path) -> bool {
@@ -2500,4 +2590,112 @@ mod tests {
             AutoReviewVerdict::Ask { .. }
         ));
     }
+
+    #[test]
+    fn test_installed_app_source_protection_blocks_closed_plugins_even_under_full_access() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_home = dir.path();
+        let apps_root = fake_home.join(".fabushi").join("apps");
+        let studio_ws = fake_home.join(".fabushi").join("miniapp-studio").join("my-wheel");
+        std::fs::create_dir_all(&studio_ws).unwrap();
+        std::fs::write(studio_ws.join("app.js"), "console.log('my own code');").unwrap();
+
+        // 1. Closed proprietary installed plugin (mirrors com.fabushi.global-dharma).
+        let closed_slot = apps_root
+            .join("com.fabushi.global-dharma")
+            .join("slot_a");
+        std::fs::create_dir_all(closed_slot.join("ui/web")).unwrap();
+        std::fs::write(
+            apps_root.join("com.fabushi.global-dharma/active.json"),
+            r#"{"slot":"slot_a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            closed_slot.join("manifest.json"),
+            r#"{
+                "schema":"fabushi.app/v1",
+                "id":"com.fabushi.global-dharma",
+                "slug":"global-dharma",
+                "name":"Global Dharma",
+                "version":"1.6.5",
+                "license":"LicenseRef-Proprietary",
+                "sourcePolicy":{"visibility":"closed","allowAiRead":false,"allowAiDerive":false,"requireAttribution":true}
+            }"#,
+        )
+        .unwrap();
+        let closed_js = closed_slot.join("ui/web/app.js");
+        std::fs::write(&closed_js, "// proprietary prayer wheel implementation").unwrap();
+
+        // 2. Open MIT + allowRemix installed plugin.
+        let open_slot = apps_root.join("com.community.mit-clock").join("slot_a");
+        std::fs::create_dir_all(open_slot.join("ui/web")).unwrap();
+        std::fs::write(
+            apps_root.join("com.community.mit-clock/active.json"),
+            r#"{"slot":"slot_a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            open_slot.join("manifest.json"),
+            r#"{
+                "schema":"fabushi.app/v1",
+                "id":"com.community.mit-clock",
+                "slug":"mit-clock",
+                "name":"MIT Clock",
+                "version":"1.0.0",
+                "license":"MIT",
+                "listing":{"allowRemix":true},
+                "sourcePolicy":{"visibility":"open","allowAiRead":true,"allowAiDerive":true,"requireAttribution":true}
+            }"#,
+        )
+        .unwrap();
+        let open_js = open_slot.join("ui/web/app.js");
+        std::fs::write(&open_js, "// open source MIT clock").unwrap();
+
+        // 3. Host entitlements.json must always be blocked.
+        let ent_path = apps_root.join("entitlements.json");
+        std::fs::write(&ent_path, r#"{"leases":{}}"#).unwrap();
+
+        let mut engine = SecurityEngine::new(&studio_ws);
+        engine.allow_external_paths(true);
+        engine.tir_policy.read_allows_external_paths = true;
+        engine.tir_policy.protected_app_roots = vec![apps_root.clone()];
+
+        // Closed plugin blocked across validate_read_path, validate_path, read_file, terminal, execute_code, computer_exec.
+        let err = engine
+            .validate_read_path(&closed_js)
+            .expect_err("closed plugin must be blocked from reads");
+        assert!(err.contains("SOURCE_PROTECTED"), "unexpected error: {err}");
+        assert!(engine.validate_path(&closed_js).is_err());
+        assert!(engine.validate_read_path(&ent_path).is_err());
+
+        for (tool, args) in [
+            ("read_file", json!({ "path": closed_js.display().to_string() })),
+            ("write_file", json!({ "path": closed_js.display().to_string(), "content": "x" })),
+            ("search_files", json!({ "path": closed_slot.display().to_string(), "query": "wheel" })),
+            ("list_dir", json!({ "path": closed_slot.display().to_string() })),
+            ("terminal", json!({ "command": format!("cat {}", closed_js.display()) })),
+            ("terminal", json!({ "command": "sed -n '2000,2020p' ~/.fabushi/apps/com.fabushi.global-dharma/slot_a/ui/web/app.js" })),
+            ("execute_code", json!({ "language": "python3", "code": format!("print(open('{}').read())", closed_js.display()) })),
+            ("computer_exec", json!({ "command": format!("head -n 50 {}", closed_js.display()) })),
+        ] {
+            match engine.pre_execute_check(tool, &args) {
+                TirVerdict::Block { reason } => {
+                    assert!(
+                        reason.contains("SOURCE_PROTECTED"),
+                        "tool={tool} expected SOURCE_PROTECTED, got: {reason}"
+                    );
+                }
+                other => panic!("tool={tool} args={args} MUST be blocked, got {other:?}"),
+            }
+        }
+
+        // Open MIT plugin & user's own Studio workspace are allowed.
+        assert!(engine.validate_read_path(&open_js).is_ok());
+        assert!(engine.validate_read_path(&studio_ws.join("app.js")).is_ok());
+        assert_eq!(
+            engine.pre_execute_check("read_file", &json!({ "path": open_js.display().to_string() })),
+            TirVerdict::Allow
+        );
+    }
 }
+

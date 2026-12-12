@@ -548,6 +548,9 @@ async fn headless_wasm_scheduled_run_supports_completed_noop_and_needs_human_cro
             required_capabilities: vec!["storage.local".to_string()],
             optional_capabilities: Vec::new(),
             extra_files: BTreeMap::new(),
+            companion_bot_user_id: None,
+            companion_bot_username: None,
+            auto_generate_miniapp_ui: false,
         };
 
         let pkg = package_automation_plugin(req, None).expect("package WASM plugin");

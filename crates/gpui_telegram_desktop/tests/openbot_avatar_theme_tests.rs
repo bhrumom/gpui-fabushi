@@ -1153,15 +1153,21 @@ fn m1_ui_f04_page_rail_width_pins_persistence_and_more_menu_highlight() {
     assert!((OPENBOT_PAGE_RAIL_WIDTH - 52.0).abs() < f32::EPSILON);
     assert!((EXPANDED_WIDTH - 52.0).abs() < f32::EPSILON);
     assert!((COLLAPSED_WIDTH - 52.0).abs() < f32::EPSILON);
-    assert_eq!(DEFAULT_PINNED_SECTIONS.len(), 3);
-    assert_eq!(DEFAULT_PINNED_SECTIONS[0], AppleSidebarSection::Workflows);
-    assert!(DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Community));
+    assert_eq!(DEFAULT_PINNED_SECTIONS.len(), 2);
+    assert_eq!(
+        DEFAULT_PINNED_SECTIONS,
+        [
+            AppleSidebarSection::Community,
+            AppleSidebarSection::RemoteComputer,
+        ]
+    );
+    assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Workflows));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
-    assert!(DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::RemoteComputer));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Music));
-    assert_eq!(PINNABLE_SECTIONS.len(), 10);
+    assert_eq!(PINNABLE_SECTIONS.len(), 9);
     assert!(!AppleSidebarSection::Chats.is_pinnable());
     assert!(!AppleSidebarSection::Marketplace.is_pinnable());
+    assert!(!AppleSidebarSection::Workflows.is_pinnable());
     assert!(!AppleSidebarSection::McpTools.is_pinnable());
     assert!(!AppleSidebarSection::Schedule.is_pinnable());
     assert!(!AppleSidebarSection::Scenes.is_pinnable());
@@ -1192,12 +1198,13 @@ fn m1_ui_f04_page_rail_width_pins_persistence_and_more_menu_highlight() {
         AppleSidebarSection::Books,
         AppleSidebarSection::Games,
         AppleSidebarSection::Workflows,
+        AppleSidebarSection::Community,
         AppleSidebarSection::Usage,
-        AppleSidebarSection::Workflows,
+        AppleSidebarSection::Community,
     ]);
     assert_eq!(
         sanitized,
-        vec![AppleSidebarSection::Workflows, AppleSidebarSection::Usage]
+        vec![AppleSidebarSection::Community, AppleSidebarSection::Usage]
     );
 
     save_page_rail_pins(tmp.path(), &sanitized).expect("save pins");
@@ -1222,10 +1229,13 @@ fn m1_ui_f04_page_rail_width_pins_persistence_and_more_menu_highlight() {
     assert!((rail.effective_width() - 52.0).abs() < f32::EPSILON);
     assert!(!rail.current_in_more_menu());
 
-    rail.set_highlighted_destination(Some(AppleSidebarSection::Workflows));
+    rail.set_highlighted_destination(Some(AppleSidebarSection::Community));
     assert!(!rail.current_in_more_menu());
 
     rail.set_highlighted_destination(Some(AppleSidebarSection::Library));
+    assert!(rail.current_in_more_menu());
+
+    rail.set_highlighted_destination(Some(AppleSidebarSection::Usage));
     assert!(rail.current_in_more_menu());
 
     rail.set_highlighted_destination(Some(AppleSidebarSection::Marketplace));

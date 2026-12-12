@@ -49,6 +49,7 @@ pub struct FabushiWorkflowService {
     pub(super) engine: Arc<DurableWorkflowEngine>,
     pub(super) scheduler: Arc<FabushiScheduler>,
     pub(super) workflows_root: PathBuf,
+    pub(super) apps_root: Option<PathBuf>,
     pub(super) default_surface: ExecutionSurface,
 }
 
@@ -79,10 +80,16 @@ impl FabushiWorkflowService {
             engine,
             scheduler,
             workflows_root: root,
+            apps_root: None,
             default_surface: ExecutionSurface::Desktop,
         };
         svc.sync_scheduler_executor();
         svc
+    }
+
+    pub fn with_apps_root(mut self, apps_root: impl Into<PathBuf>) -> Self {
+        self.apps_root = Some(apps_root.into());
+        self
     }
 
     pub fn with_default_surface(mut self, surface: ExecutionSurface) -> Self {
@@ -234,6 +241,16 @@ impl FabushiWorkflowService {
 
     pub fn workflows_root(&self) -> &Path {
         &self.workflows_root
+    }
+
+    pub fn apps_root(&self) -> PathBuf {
+        if let Some(ref root) = self.apps_root {
+            return root.clone();
+        }
+        self.workflows_root
+            .parent()
+            .map(|p| p.join("apps"))
+            .unwrap_or_else(|| self.workflows_root.join("apps"))
     }
 
     /// Validates a workflow definition, execution mode, and optional schedule fail-closed.
@@ -508,6 +525,12 @@ impl FabushiWorkflowService {
         }
         if let Some(has_ui) = patch.has_plugin_ui {
             record.has_plugin_ui = has_ui;
+        }
+        if let Some(next_bot) = patch.owner_bot_id {
+            record.owner_bot_id = next_bot.and_then(|s| {
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            });
         }
 
         validate_workflow(&record.workflow, record.mode, record.schedule.as_ref())

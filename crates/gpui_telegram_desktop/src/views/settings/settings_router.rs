@@ -17,8 +17,9 @@ use crate::views::settings::sections::{
     SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
     SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
     SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
-    SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
-    SettingsWebsitesSections, PointAndChatSettingsEvent,
+    PointAndChatSettingsEvent, SettingsPluginsEvent, SettingsPluginsSections,
+    SettingsPluginsSnapshot, SettingsPremiumSections, SettingsPrivacySecuritySections,
+    SettingsShortcutsSections, SettingsWebsitesSections,
     settings_ai_providers::{AiProviderField, SettingsAiProvidersEvent},
     settings_billing::BillingInputField,
     settings_computers::{
@@ -33,7 +34,7 @@ use crate::views::settings::sections::{
 };
 use crate::views::settings::settings_power_saving::SettingsPowerSaving;
 use crate::views::settings::settings_search::SettingsSearch;
-use crate::views::settings::settings_type::SettingsSectionType;
+use crate::views::settings::settings_type::{SettingsPluginsTab, SettingsSectionType};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter};
 use zeroize::Zeroize as _;
 
@@ -182,6 +183,7 @@ pub enum SettingsRouterEvent {
     Computers(SettingsComputersEvent),
     AiProviders(SettingsAiProvidersEvent),
     Browser(SettingsBrowserEvent),
+    Plugins(SettingsPluginsEvent),
     SelectLanguage(&'static str),
     ToggleLanguage,
     Navigated(SettingsSectionType),
@@ -216,6 +218,7 @@ pub enum SettingsActiveInputKey {
         editor_gen: u64,
     },
     Browser(SettingsBrowserInputField),
+    PluginsSearch,
     SearchQuery,
     NavSearchQuery,
 }
@@ -710,6 +713,31 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
             "诊断",
         ],
     },
+    SettingsNavSearchRow {
+        section: SettingsSectionType::Plugins,
+        title_en: "Plugins",
+        title_zh: "插件",
+        desc_en: "Manage plugins, apps, assistants, MCP servers and skills",
+        desc_zh: "管理插件、应用、小程序、助手、MCP 服务器与技能",
+        keywords: &[
+            "plugins",
+            "plugin",
+            "apps",
+            "app",
+            "miniapp",
+            "assistants",
+            "bot",
+            "mcp",
+            "skills",
+            "integrations",
+            "插件",
+            "应用",
+            "小程序",
+            "助手",
+            "技能",
+            "集成",
+        ],
+    },
 ];
 
 /// Manages settings navigation stack, modal rendering, and lazy instantiation of all settings sections.
@@ -754,12 +782,14 @@ pub struct SettingsRouter {
     pub settings_computers: Option<Entity<SettingsComputersSections>>,
     pub settings_ai_providers: Option<Entity<SettingsAiProvidersSections>>,
     pub settings_browser: Option<Entity<SettingsBrowserSections>>,
+    pub plugins: Option<Entity<SettingsPluginsSections>>,
     pub settings_search: Option<Entity<SettingsSearch>>,
     pub update_snapshot: Option<DesktopUpdateSnapshot>,
     pub browser_snapshot: Option<BrowserSettingsSnapshot>,
     pub point_and_chat_hotkey_status: crate::platform::global_hotkey::GlobalHotkeyStatus,
     pub point_and_chat_permissions: fabushi_remote_engine::PointPermissionStatus,
     pub pending_point_and_chat_events: Vec<PointAndChatSettingsEvent>,
+    pub plugins_snapshot: SettingsPluginsSnapshot,
     pub(super) last_active_input_key: Option<SettingsActiveInputKey>,
 }
 
@@ -867,12 +897,14 @@ impl SettingsRouter {
             settings_computers: None,
             settings_ai_providers: None,
             settings_browser: None,
+            plugins: None,
             settings_search: None,
             update_snapshot: None,
             browser_snapshot: None,
             point_and_chat_hotkey_status: crate::platform::global_hotkey::GlobalHotkeyStatus::default(),
             point_and_chat_permissions: fabushi_remote_engine::probe_point_permissions(),
             pending_point_and_chat_events: Vec::new(),
+            plugins_snapshot: SettingsPluginsSnapshot::default(),
             last_active_input_key: None,
         }
     }
@@ -935,6 +967,34 @@ impl SettingsRouter {
         cx.notify();
     }
 
+    /// Stores the latest plugins, apps, assistants, MCP, and skills snapshot and projects it into
+    /// `SettingsPluginsSections` if materialized.
+    pub fn sync_plugins_snapshot(
+        &mut self,
+        snapshot: SettingsPluginsSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugins_snapshot = snapshot.clone();
+        if let Some(ref ent) = self.plugins {
+            ent.update(cx, |view, vcx| {
+                view.set_snapshot(snapshot);
+                vcx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Focuses a specific sub-tab (`Plugins`, `Apps`, `Assistants`, `Mcp`, `Skills`) inside
+    /// `SettingsPluginsSections`.
+    pub fn set_plugins_tab(&mut self, tab: SettingsPluginsTab, cx: &mut Context<Self>) {
+        let ent = self.ensure_plugins(cx);
+        ent.update(cx, |view, vcx| {
+            view.set_active_tab(tab);
+            vcx.notify();
+        });
+        cx.notify();
+    }
+
     /// Updates active theme palette and locale on currently materialized sections without allocating `None` slots.
     pub fn apply_theme_and_locale(
         &mut self,
@@ -975,6 +1035,7 @@ impl SettingsRouter {
             self.settings_computers,
             self.settings_ai_providers,
             self.settings_browser,
+            self.plugins,
             self.settings_search,
         );
         cx.notify();
@@ -1669,6 +1730,24 @@ impl SettingsRouter {
         ent
     }
 
+    /// Lazily materializes `SettingsPluginsSections`, hydrates cached snapshot, applies theme/locale,
+    /// and attaches its event subscriber and focus observer.
+    pub fn ensure_plugins(&mut self, cx: &mut Context<Self>) -> Entity<SettingsPluginsSections> {
+        let was_none = self.plugins.is_none();
+        let ent = lazy_section!(
+            self,
+            cx,
+            plugins,
+            |pal, lang| SettingsPluginsSections::new(pal, lang),
+            Self::observe_plugins
+        );
+        if was_none {
+            let snap = self.plugins_snapshot.clone();
+            ent.update(cx, |view, _| view.set_snapshot(snap));
+        }
+        ent
+    }
+
     /// Lazily materializes `SettingsSearch`, applies theme/locale, and attaches its observer.
     pub fn ensure_search(&mut self, cx: &mut Context<Self>) -> Entity<SettingsSearch> {
         lazy_section!(
@@ -1744,6 +1823,7 @@ impl SettingsRouter {
             "setting:folders" => Some(SettingsSectionType::Folders),
             "setting:billing" => Some(SettingsSectionType::Billing),
             "setting:ai_providers" => Some(SettingsSectionType::AiProviders),
+            "setting:plugins" => Some(SettingsSectionType::Plugins),
             "setting:privacy" => Some(SettingsSectionType::PrivacySecurity),
             "setting:shortcuts" => Some(SettingsSectionType::Shortcuts),
             _ => None,
@@ -1927,6 +2007,22 @@ impl SettingsRouter {
                 }
             }
         }
+        if self.settings_section == SettingsSectionType::Plugins {
+            if let Some(ref pl) = self.plugins {
+                let unwound = pl.update(cx, |view, vcx| {
+                    let consumed = view.handle_escape_key();
+                    if consumed {
+                        vcx.notify();
+                    }
+                    consumed
+                });
+                if unwound {
+                    self.last_active_input_key = self.current_active_input_key(cx);
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
         if let Some(prev) = self.settings_stack.pop() {
             self.clear_all_preedits(cx);
             self.settings_section = prev;
@@ -2010,7 +2106,7 @@ impl SettingsRouter {
     }
 
     /// Zeroizes plaintext secret drafts, clears preedits & search/profile drafts, stops any active
-    /// mic test, resets navigation stack to `Main`, and drops all 25 lazily-materialized section
+    /// mic test, resets navigation stack to `Main`, and drops all lazily-materialized section
     /// entities across logout / account-switch / server-URL boundaries while preserving app-wide
     /// `palette`, `lang_id`, `is_chinese_locale`, `preferences`, and `update_snapshot`.
     pub fn reset_for_logout_or_account_switch(&mut self, cx: &mut Context<Self>) {
@@ -2086,6 +2182,14 @@ impl SettingsRouter {
                 sec.ime_preedit = None;
             });
         }
+        if let Some(pl) = self.plugins.take() {
+            pl.update(cx, |sec, _| {
+                sec.clear_search();
+                sec.blur_search();
+                sec.add_menu_open = false;
+                sec.expanded_row_key = None;
+            });
+        }
         self.is_authenticated = false;
         self.settings_main = None;
         self.settings_notifications = None;
@@ -2108,6 +2212,7 @@ impl SettingsRouter {
         self.settings_business = None;
         self.settings_browser = None;
         self.browser_snapshot = None;
+        self.plugins_snapshot = SettingsPluginsSnapshot::default();
         self.nav_search_query.clear();
         self.nav_search_focused = false;
         self.nav_search_selected_index = 0;
@@ -2218,6 +2323,11 @@ impl SettingsRouter {
                 let f = sb.read(cx).active_input;
                 (f != SettingsBrowserInputField::None).then_some(SettingsActiveInputKey::Browser(f))
             }),
+            SettingsSectionType::Plugins => self
+                .plugins
+                .as_ref()
+                .filter(|pl| pl.read(cx).is_search_focused())
+                .map(|_| SettingsActiveInputKey::PluginsSearch),
             SettingsSectionType::Search => Some(SettingsActiveInputKey::SearchQuery),
             _ => None,
         }
@@ -2314,6 +2424,11 @@ impl SettingsRouter {
                 .settings_browser
                 .as_ref()
                 .map(|sb| sb.read(cx).active_input_text().to_string())
+                .unwrap_or_default(),
+            SettingsSectionType::Plugins => self
+                .plugins
+                .as_ref()
+                .map(|pl| pl.read(cx).search_query.clone())
                 .unwrap_or_default(),
             SettingsSectionType::Search => self
                 .settings_search
@@ -2425,6 +2540,15 @@ impl SettingsRouter {
                 cx.notify();
                 true
             }
+            SettingsSectionType::Plugins => {
+                let pl = self.ensure_plugins(cx);
+                pl.update(cx, |pl, pl_cx| {
+                    pl.ime_preedit = normalized;
+                    pl_cx.notify();
+                });
+                cx.notify();
+                true
+            }
             _ => false,
         }
     }
@@ -2521,6 +2645,15 @@ impl SettingsRouter {
                 changed = true;
             }
         }
+        if let Some(pl) = self.plugins.clone() {
+            if pl.read(cx).ime_preedit.is_some() {
+                pl.update(cx, |pl, pl_cx| {
+                    pl.ime_preedit = None;
+                    pl_cx.notify();
+                });
+                changed = true;
+            }
+        }
         if changed {
             cx.notify();
         }
@@ -2601,6 +2734,13 @@ impl SettingsRouter {
                 sb.update(cx, |sb, sb_cx| {
                     sb.clear_active_input();
                     sb_cx.notify();
+                });
+            }
+            SettingsSectionType::Plugins => {
+                let pl = self.ensure_plugins(cx);
+                pl.update(cx, |pl, pl_cx| {
+                    pl.clear_search();
+                    pl_cx.notify();
                 });
             }
             SettingsSectionType::Search => {
@@ -2692,6 +2832,14 @@ impl SettingsRouter {
                     sb.ime_preedit = None;
                     sb.push_input_text(text);
                     sb_cx.notify();
+                });
+            }
+            SettingsSectionType::Plugins => {
+                let pl = self.ensure_plugins(cx);
+                pl.update(cx, |pl, pl_cx| {
+                    pl.ime_preedit = None;
+                    pl.push_search_text(text);
+                    pl_cx.notify();
                 });
             }
             SettingsSectionType::Search => {
@@ -2948,6 +3096,32 @@ impl SettingsRouter {
                         sb_cx.notify();
                     }
                     ok
+                })
+            }
+            SettingsSectionType::Plugins => {
+                if !matches!(key, "backspace" | "enter" | "escape") {
+                    return Some(false);
+                }
+                let pl = self.ensure_plugins(cx);
+                pl.update(cx, |pl, pl_cx| match key {
+                    "backspace" => {
+                        pl.backspace_search();
+                        pl_cx.notify();
+                        true
+                    }
+                    "escape" => {
+                        let consumed = pl.handle_escape_key();
+                        if consumed {
+                            pl_cx.notify();
+                        }
+                        consumed
+                    }
+                    "enter" => {
+                        pl.blur_search();
+                        pl_cx.notify();
+                        true
+                    }
+                    _ => false,
                 })
             }
             SettingsSectionType::Billing

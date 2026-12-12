@@ -732,6 +732,22 @@ impl FabushiAppInstaller {
         Ok(cloned)
     }
 
+    /// Disables an installed app without removing its A/B slots or data directory.
+    pub fn disable_app(&self, app_id: &str) -> Result<InstalledAppRecord, InstallerError> {
+        let mut reg = self.registry.lock();
+        let mut rec = (**reg.apps.get(app_id).ok_or_else(|| InstallerError::AppNotFound {
+            app_id: app_id.to_string(),
+        })?)
+        .clone();
+        rec.status = InstalledAppStatus::Disabled;
+        rec.updated_at_ms = Utc::now().timestamp_millis();
+        let cloned = rec.clone();
+        reg.apps.insert(app_id.to_string(), Arc::new(rec));
+        self.persist_registry_locked(&reg)?;
+        self.asset_cache.invalidate_app(app_id);
+        Ok(cloned)
+    }
+
     /// Resolves and verifies an offline asset as a shared `Arc<VerifiedAsset>` completely
     /// outside the registry lock, reusing the metadata-checked verification cache on hits.
     pub fn resolve_verified_asset_arc(

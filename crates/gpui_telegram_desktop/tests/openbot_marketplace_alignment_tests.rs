@@ -31,21 +31,23 @@ use parking_lot::RwLock;
 fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_marketplace() {
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::McpTools));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Schedule));
+    assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Workflows));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Music));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::McpTools));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Schedule));
+    assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Workflows));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Scenes));
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Music));
     assert!(!AppleSidebarSection::McpTools.is_pinnable());
     assert!(!AppleSidebarSection::Schedule.is_pinnable());
+    assert!(!AppleSidebarSection::Workflows.is_pinnable());
     assert!(!AppleSidebarSection::Scenes.is_pinnable());
     assert!(!AppleSidebarSection::Music.is_pinnable());
 
     assert_eq!(
         DEFAULT_PINNED_SECTIONS,
         [
-            AppleSidebarSection::Workflows,
             AppleSidebarSection::Community,
             AppleSidebarSection::RemoteComputer,
         ]
@@ -61,17 +63,17 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
     assert!(layout.bottom_items.settings_visible);
     assert_eq!(
         AppleSidebarSection::Marketplace.localized_label("zh-CN"),
-        "市场"
+        "插件"
     );
     assert_eq!(
         AppleSidebarSection::Marketplace.localized_label("en"),
-        "Marketplace"
+        "Plugins"
     );
 
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         tmp.path().join("openbot-page-rail-pins-v1.json"),
-        r#"{"version":3,"pinned_sections":["community","scenes","books","games","app_store","mcp_tools","schedule","music","browser"]}"#,
+        r#"{"version":3,"pinned_sections":["workflows","community","scenes","books","games","app_store","mcp_tools","schedule","music","browser"]}"#,
     )
     .expect("write legacy pins");
     assert_eq!(
@@ -93,8 +95,9 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
             AppleSidebarSection::AppStore,
             AppleSidebarSection::Marketplace,
             AppleSidebarSection::Workflows,
+            AppleSidebarSection::Usage,
         ]),
-        vec![AppleSidebarSection::Workflows]
+        vec![AppleSidebarSection::Usage]
     );
 }
 
@@ -103,6 +106,7 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
     assert_eq!(
         MarketplaceNavTab::PRIMARY_TABS,
         [
+            MarketplaceNavTab::Plugins,
             MarketplaceNavTab::Apps,
             MarketplaceNavTab::Agents,
             MarketplaceNavTab::Skills,
@@ -121,11 +125,13 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
 
     let mut ws = ContentHubWorkspace::new(TdesktopThemePalette::default(), "zh-CN");
     assert_eq!(ws.active_section, ContentHubSection::Marketplace);
-    assert_eq!(ws.marketplace.active_tab, MarketplaceNavTab::Apps);
+    assert_eq!(ws.marketplace.active_tab, MarketplaceNavTab::Plugins);
 
+    // Explicit section switch Marketplace -> AppStore selects MiniApps (rendered under Apps).
     ws.set_section(ContentHubSection::AppStore);
     assert_eq!(ws.marketplace.active_tab, MarketplaceNavTab::MiniApps);
 
+    // Same-section refresh while active_tab is Plugins must preserve Plugins tab.
     ws.marketplace.active_tab = MarketplaceNavTab::Plugins;
     ws.set_section(ContentHubSection::AppStore);
     assert_eq!(

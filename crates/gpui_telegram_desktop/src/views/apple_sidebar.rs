@@ -1,9 +1,9 @@
-//! OpenBot `383a35d2` unified `52px` left icon `PageRail` (`AppleAppSidebar`).
+//! Fabushi unified `52px` left icon `PageRail` (`AppleAppSidebar`).
 //!
-//! Houses Messages (`Chats`) fixed at top, user-pinnable app destinations (`工作流`, `动态`,
-//! `远程电脑`, etc.) + `...` `RailMoreMenu` (Pin/Unpin across all 10 pinnable destinations with
+//! Houses Messages (`Chats`) fixed at top, user-pinnable app destinations (`动态`,
+//! `远程电脑`, etc.) + `...` `RailMoreMenu` (Pin/Unpin across all 9 pinnable destinations with
 //! atomic JSON persistence), and a single unified bottom status/account stack (`UsageRings` canvas,
-//! Marketplace `市场`, Help `?`, Settings `⚙` with `#ff1e5e` update dot, `24×1px` hairline divider,
+//! Plugins `插件`, Help `?`, Settings `⚙` with `#ff1e5e` update dot, `24×1px` hairline divider,
 //! and sole `24×24px` Workspace Account plush switcher tile).
 
 use std::fs;
@@ -61,6 +61,7 @@ pub const RAIL_MORE_MENU_GUTTER_PX: f32 = 10.0;
 pub const RAIL_UPDATE_DOT_SIZE_PX: f32 = 8.0;
 /// Bottom divider dimensions (`24x1px`).
 pub const RAIL_DIVIDER_WIDTH_PX: f32 = 24.0;
+/// Bottom divider height (`1px`).
 pub const RAIL_DIVIDER_HEIGHT_PX: f32 = 1.0;
 /// Sole workspace account plush tile dimension (`24x24px`).
 pub const RAIL_ACCOUNT_TILE_PX: f32 = 24.0;
@@ -72,30 +73,18 @@ pub const RAIL_TOOLTIP_RADIUS_PX: f32 = 8.0;
 /// Atomic JSON filename storing user-pinned `PageRail` sections inside `preferences_dir`.
 pub const PAGE_RAIL_PINS_FILE: &str = "openbot-page-rail-pins-v1.json";
 
-/// Legacy v1 default pinned sections before Workflows was promoted into the default left rail
-/// and before Books/Games/AppStore moved into the Marketplace.
-const LEGACY_V1_DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 5] = [
-    AppleSidebarSection::Community,
-    AppleSidebarSection::Books,
-    AppleSidebarSection::Music,
-    AppleSidebarSection::Games,
-    AppleSidebarSection::AppStore,
-];
-
 /// Default pinned sections mounted directly under fixed `Chats` in the `52px` `PageRail`,
-/// exposing `Workflows`, `Community` (`动态` — hosting Code Scenes & Douyin-style browse),
+/// exposing `Community` (`动态` — hosting Code Scenes & Douyin-style browse)
 /// and `RemoteComputer` (`远程电脑`) in 1 click.
-pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 3] = [
-    AppleSidebarSection::Workflows,
+pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 2] = [
     AppleSidebarSection::Community,
     AppleSidebarSection::RemoteComputer,
 ];
 
-/// Complete ordered catalog of all 10 pinnable `RailMoreMenu` destinations
-/// (excludes fixed `Chats`, bottom-rail `Marketplace`, retired `Schedule`/`McpTools`,
+/// Complete ordered catalog of all 9 pinnable `RailMoreMenu` destinations
+/// (excludes fixed `Chats`, bottom-rail `Marketplace` (`插件`), retired `Workflows`/`Schedule`/`McpTools`,
 /// Moments-hosted `Scenes`/`Music`/`Books`/`Games`, and Marketplace-hosted `AppStore`).
-pub const PINNABLE_SECTIONS: [AppleSidebarSection; 10] = [
-    AppleSidebarSection::Workflows,
+pub const PINNABLE_SECTIONS: [AppleSidebarSection; 9] = [
     AppleSidebarSection::Community,
     AppleSidebarSection::MyCreations,
     AppleSidebarSection::Contacts,
@@ -159,13 +148,14 @@ impl AppleSidebarSection {
     }
 
     /// Returns `true` when this destination may be pinned/unpinned in `RailMoreMenu`.
-    /// Fixed `Chats`, bottom-rail `Marketplace`, Moments-hosted verticals (`Scenes`/`Music`/`Books`/`Games`),
-    /// Marketplace-hosted `AppStore`, and retired `Schedule`/`McpTools` are never pinnable on the top rail.
+    /// Fixed `Chats`, bottom-rail `Marketplace` (`插件`), Moments-hosted verticals (`Scenes`/`Music`/`Books`/`Games`),
+    /// Marketplace-hosted `AppStore`, and retired `Workflows`/`Schedule`/`McpTools` are never pinnable on the top rail.
     pub const fn is_pinnable(self) -> bool {
         !matches!(
             self,
             Self::Chats
                 | Self::Marketplace
+                | Self::Workflows
                 | Self::Scenes
                 | Self::Books
                 | Self::Music
@@ -180,7 +170,7 @@ impl AppleSidebarSection {
     pub const fn icon_name(self) -> IconName {
         match self {
             Self::Chats => IconName::BotRobot,
-            Self::Marketplace => IconName::MarketplaceStore,
+            Self::Marketplace => IconName::MarketplacePlug,
             Self::Community => IconName::CommunityGlobe,
             Self::Scenes => IconName::HubScenes,
             Self::Books => IconName::HubBooks,
@@ -205,7 +195,7 @@ impl AppleSidebarSection {
     pub fn localized_label(self, lang: &str) -> &'static str {
         match self {
             Self::Chats => tr_str(lang, "消息", "Chats"),
-            Self::Marketplace => tr_str(lang, "市场", "Marketplace"),
+            Self::Marketplace => tr_str(lang, "插件", "Plugins"),
             Self::Community => tr_str(lang, "动态", "Feed"),
             Self::Scenes => tr_str(lang, "视界", "Scenes"),
             Self::Books => tr_str(lang, "图书", "Books"),
@@ -270,7 +260,7 @@ pub struct PageRailPinsPersisted {
     pub hidden_bottom_items: Vec<PageRailHideableItem>,
 }
 
-/// Filters non-pinnable sections (`Chats`) and deduplicates pinned entries while preserving order.
+/// Filters non-pinnable sections (`Chats`, retired `Workflows`, etc.) and deduplicates pinned entries while preserving order.
 pub fn sanitize_pinned_sections(raw: Vec<AppleSidebarSection>) -> Vec<AppleSidebarSection> {
     let mut out = Vec::with_capacity(raw.len());
     for sec in raw {
@@ -295,8 +285,8 @@ pub fn sanitize_hidden_bottom_items(raw: Vec<PageRailHideableItem>) -> Vec<PageR
 /// Loads persisted `PageRail` pins from `<preferences_dir>/openbot-page-rail-pins-v1.json`.
 ///
 /// Missing or syntax-corrupt JSON falls back to [`DEFAULT_PINNED_SECTIONS`]. A valid JSON object
-/// with `"pinned_sections": [...]` leniently drops unknown/empty section strings while preserving
-/// explicit empty `[]`.
+/// with `"pinned_sections": [...]` leniently drops unknown/empty/retired section strings while
+/// preserving explicit empty `[]`.
 pub fn load_page_rail_pins(preferences_dir: &Path) -> Vec<AppleSidebarSection> {
     let path = preferences_dir.join(PAGE_RAIL_PINS_FILE);
     let Ok(bytes) = fs::read(&path) else {
@@ -308,18 +298,11 @@ pub fn load_page_rail_pins(preferences_dir: &Path) -> Vec<AppleSidebarSection> {
     let Some(arr) = val.get("pinned_sections").and_then(|v| v.as_array()) else {
         return DEFAULT_PINNED_SECTIONS.to_vec();
     };
-    let version = val.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
     let parsed: Vec<AppleSidebarSection> = arr
         .iter()
         .filter_map(|elem| serde_json::from_value::<AppleSidebarSection>(elem.clone()).ok())
         .collect();
-    let is_legacy_v1_defaults =
-        version < 2 && parsed.as_slice() == LEGACY_V1_DEFAULT_PINNED_SECTIONS.as_slice();
-    let mut pins = sanitize_pinned_sections(parsed);
-    if is_legacy_v1_defaults && !pins.contains(&AppleSidebarSection::Workflows) {
-        pins.insert(0, AppleSidebarSection::Workflows);
-    }
-    pins
+    sanitize_pinned_sections(parsed)
 }
 
 /// Loads persisted hidden optional bottom rail items from `<preferences_dir>/openbot-page-rail-pins-v1.json`.
@@ -989,9 +972,6 @@ impl AppleAppSidebar {
             .when(!is_active, |el| el.hover(move |s| s.bg(hover_bg)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
-                    if section == AppleSidebarSection::Workflows {
-                        cx.emit(AppleSidebarEvent::PreloadWorkflows);
-                    }
                     if this.hovered_tooltip.as_ref() != Some(&hover_label) {
                         this.hovered_tooltip = Some(hover_label.clone());
                         cx.notify();
@@ -1070,7 +1050,7 @@ impl Render for AppleAppSidebar {
             && !self.help_menu_open
             && self.hovered_tooltip.as_ref() == Some(&more_label);
 
-        let marketplace_label = SharedString::from(tr_str(&lang, "市场", "Marketplace"));
+        let marketplace_label = SharedString::from(tr_str(&lang, "插件", "Plugins"));
         let marketplace_hover = marketplace_label.clone();
         let show_marketplace_tip = !self.more_menu_open
             && !self.help_menu_open
@@ -1544,7 +1524,7 @@ impl Render for AppleAppSidebar {
                             }),
                         )
                         .child(tg_icon_rgba(
-                            IconName::MarketplaceStore,
+                            IconName::MarketplacePlug,
                             layout.icon_size_px,
                             if marketplace_active {
                                 icon_primary

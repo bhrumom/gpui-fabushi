@@ -15,8 +15,9 @@ use crate::views::settings::sections::{
     SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
     SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
     SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
-    SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
-    SettingsWebsitesSections, BillingCenterEvent,
+    SettingsPluginsEvent, SettingsPluginsSections, SettingsPremiumSections,
+    SettingsPrivacySecuritySections, SettingsShortcutsSections, SettingsWebsitesSections,
+    BillingCenterEvent,
 };
 use crate::views::settings::settings_power_saving::SettingsPowerSaving;
 use crate::views::settings::settings_search::SettingsSearch;
@@ -1352,6 +1353,33 @@ impl SettingsRouter {
                     cx.emit(SettingsRouterEvent::Browser(ev));
                     cx.notify();
                 }
+            },
+        )
+        .detach();
+    }
+
+    /// Subscribes to `SettingsPluginsSections` events and keeps input focus synchronized with the router.
+    pub(super) fn observe_plugins(
+        ent: &Entity<SettingsPluginsSections>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(
+            ent,
+            |_router: &mut SettingsRouter,
+             _,
+             ev: &SettingsPluginsEvent,
+             cx: &mut Context<SettingsRouter>| {
+                cx.emit(SettingsRouterEvent::Plugins(ev.clone()));
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.observe(
+            ent,
+            |router: &mut SettingsRouter,
+             _ent: Entity<SettingsPluginsSections>,
+             cx: &mut Context<SettingsRouter>| {
+                router.sync_active_input_key(cx);
             },
         )
         .detach();

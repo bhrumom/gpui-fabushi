@@ -37,6 +37,7 @@ static WHATS_NEW_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WhatsNewGroupType {
+    #[serde(alias = "new")]
     Added,
     #[serde(alias = "improved")]
     Changed,

@@ -26,6 +26,7 @@ pub mod archive_normalize;
 mod archive_script_scan;
 mod archive_synth;
 pub mod automation_lifecycle;
+pub mod automation_miniapp_ui;
 pub mod automation_packager;
 pub mod category;
 pub mod domain_verify;
@@ -79,6 +80,8 @@ mod tests_archive_ingest;
 #[cfg(test)]
 mod tests_auth_payments;
 #[cfg(test)]
+mod tests_automation_miniapp;
+#[cfg(test)]
 mod tests_automation_plugins;
 #[cfg(test)]
 mod tests_ecosystem;
@@ -117,9 +120,11 @@ pub use automation_lifecycle::{
     load_verified_installed_plugin_automations, plugin_scoped_workflow_id,
     remove_plugin_automations, set_plugin_automations_enabled, sync_installed_plugin_automations,
 };
+pub use automation_miniapp_ui::synthesize_automation_miniapp_html;
 pub use automation_packager::{
-    AutomationPluginPackageRequest, PackagedAutomationPlugin, package_automation_plugin,
-    package_workflow_record_as_plugin,
+    AutomationPluginPackageRequest, PackageWorkflowPluginOptions, PackagedAutomationPlugin,
+    package_automation_plugin, package_workflow_record_as_plugin,
+    package_workflow_record_as_plugin_with_options,
 };
 pub use category::{
     CANONICAL_MINIAPP_CATEGORIES, DEFAULT_MINIAPP_CATEGORY, is_game_miniapp_category,

@@ -1,5 +1,64 @@
 [
   {
+    "version": "2.56.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.56.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出简洁双列「插件」中心（原「市场」全面升级）：采用清爽无侧边冗余的单栏居中画布，顶部提供全局圆角搜索、刷新与「添加 ∨」下拉菜单，以「插件 | 应用 | 助手 | 技能」清晰区隔插件与小程序应用并统一纳管所有助手与个人/系统技能，悬浮柔和反馈，一键 `+` 安装或点击直达使用。",
+            "全新推出「设置 → 集成 → 插件」统一管理页：点击「插件」页右上角「管理 ↗」即可直达，提供「浏览目录」与「添加 ∨」快捷操作、「插件 / 应用 / 助手 / MCP / 技能」五栏实时计数与即时搜索，支持原生蓝色启停开关与 `>` 展开抽屉（打开小程序、一键运行插件自动化、跳转伴生 Bot 对话、A/B 回滚、测试 MCP、审批/清理技能与卸载）。",
+            "自动化插件包原生支持伴生 Bot 元数据与自动生成零依赖可交互小程序页面（`ui/web/index.html`）：通过打包与沉淀流程生成的 `.zip` 自动化插件自动附带可运行小程序界面与通用伴生 Bot 解析，并支持 `FabushiAppInstaller::disable_app` 真停用与启停往返。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面移除独立「工作流」UI 与全部入口（左侧导航栏、更多/固定菜单、输入框 `+`、伴生面板及任务中心跳转），底层 `fabushi.automation/v1` 自动化能力统一收敛至插件体系，桌面端信息架构更加极简清晰。",
+            "打通实时助手与个人技能同步：插件中心「助手」与「技能」标签页自动同步本地与托管助手、已安装技能及个人技能状态，点击助手卡片可直接打开对应对话。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复桌面端与本地自动化引擎之间 `apps_root` 目录割裂问题，确保所有插件压缩包与自动化沉淀结果共用统一 `~/.fabushi/apps` 目录，并在命令行 `fabushi app install` 时自动同步插件内嵌自动化。",
+            "修复更新日志分组类型 `new` 反序列化兼容问题，确保内置版本说明在离线与首次升级场景下完整展示。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the redesigned two-column Fabushi Plugins directory (replacing Marketplace): airy centered single-canvas layout with pill search, refresh, monochrome `+ Add` dropdown, four crisp tabs (`Plugins | Apps | Assistants | Skills`) separating plugins from Mini-Apps while unifying all assistants and personal/system skills, subtle hover highlights, and one-click `+` install or launch.",
+            "Added the unified Settings -> Integrations -> Plugins management page accessible via top-right `Manage ↗`: features `Browse Directory` and `+ Add` actions, live count tabs (`Plugins / Apps / Assistants / MCP / Skills`), instant search, native toggle switches, and expandable `>` detail drawers (open Mini-App, run plugin automation, jump to Companion Bot chat, A/B rollback, probe MCP, approve/remove skills, and uninstall).",
+            "Upgraded automation `.zip` plugin packaging with embedded Companion Bot metadata, automatic zero-dependency interactive Mini-App UI (`ui/web/index.html`) synthesis, universal Companion Bot resolution across all installed plugins, and real `disable_app` / `reenable_app` lifecycle toggles."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Removed the standalone Workflows UI and all workflow entrypoints (left sidebar rail, pin/more menu, composer `+`, companion sidepanel, bot inspector, and task center links), unifying all automation capabilities cleanly under Plugins.",
+            "Synchronized live Assistants and personal Skills into the Plugins hub and Settings manager so installed assistants, skill toggles, and direct Companion Bot chat opening stay up to date."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the `apps_root` path split between Desktop's plugin host and the local workflow service so packaged plugins install into the canonical `~/.fabushi/apps` root, and wired automatic plugin automation sync into `fabushi app install`.",
+            "Added backward-compatible `new` serde alias for bundled What's New release note groups so embedded release notes always deserialize reliably."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.55.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.55.0",
@@ -69,7 +128,7 @@
       "notices": [],
       "groups": [
         {
-          "type": "new",
+          "type": "added",
           "items": [
             "全新推出「奶油糖胶（Candy Vinyl）」3D 气球漆光头像引擎：16 款原创 3D-SDF 物件（醒神小铃、折纸飞翼、浮光灯笼、蘑菇小灯、口袋火箭、暖心茶杯、胖茶壶、折纸小船、小皇冠、漂浮气球、晴雨小伞、棱镜晶石、耳机团子、拍立得、追风风筝、秘钥小偶）搭配 16 种奶油马卡龙与果冻糖胶色系（奶油柠檬黄、薰衣草芋泥紫、薄荷海盐青、樱花牛奶粉、云朵晴空蓝、蜜桃奶霜、开心果奶绿、肥皂泡泡虹彩及 8 款果冻糖色），配合柔和漫反射、液态纯白气球高光、黑曜石 3D 珠眼与点击泡泡爆裂动效。",
             "精简并统一全部三处桌面端头像选择器（创建助手、右侧检查器弹层、助手资料编辑大弹窗）：移除佛经、山海与旧版扁平入口及多余表情网格，统一升级为清爽的「彩虹 3D | 奶油糖胶」双模切换与 16 枚立体色球色板。"
@@ -87,7 +146,7 @@
       "notices": [],
       "groups": [
         {
-          "type": "new",
+          "type": "added",
           "items": [
             "Introduced the new Fabushi Candy Vinyl 3D balloon-gloss avatar engine: all 16 original 3D-SDF sculpted objects paired with 16 creamy macaron and juicy vinyl colorways (Butter Lemon, Wisteria Lavender, Mint Seafoam, Sakura Milk, Sky Cloud, Peach Cream, Pistachio Milk, Soap Bubble Pearl, plus 8 juicy candy glazes), featuring wrapped pastel lighting, wet liquid-white balloon specular highlights, glossy 3D obsidian bead eyes, and soap-bubble click burst animations.",
             "Streamlined all three desktop avatar studios (Create Assistant, Bot Inspector popover, and Bot Identity modal): removed the legacy Sutra, Crew, and Flat avatar tabs and flat expression grid in favor of a clean two-pill Prism 3D | Candy Vinyl switcher with 16 sculpted 3D tiles and 16 glossy colorway orb swatches."

@@ -37,7 +37,6 @@ use crate::views::app_shell::shell_floating_dock::catalog_item_to_temp_creation;
 use crate::views::app_shell::shell_state::{
     FloatingGameTarget, GlobalFloatingDockMode, GlobalFloatingMediaKind,
 };
-use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::community::{
     ActiveCommunityInput, CommunityRoute, CommunityWorkspace, CommunityWorkspaceAction,
@@ -4104,7 +4103,7 @@ impl AppShell {
                 self.open_billing_center(BillingCenterTab::Plans, cx);
             }
             "workflows" => {
-                self.select_apple_sidebar_section(AppleSidebarSection::Workflows, cx);
+                self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
             }
             "feed/brief" => {
                 let cw = self.ensure_community_workspace_background(cx);
@@ -4116,7 +4115,7 @@ impl AppShell {
                 cx.notify();
             }
             other if other.starts_with("workflows/") => {
-                self.select_apple_sidebar_section(AppleSidebarSection::Workflows, cx);
+                self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
             }
             _ => {}
         }

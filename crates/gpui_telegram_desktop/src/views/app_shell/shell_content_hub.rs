@@ -38,6 +38,10 @@ use crate::views::main_menu_drawer::MainMenuCommand;
 use crate::views::modal_boxes_suite::ModalDialogKind;
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::shell_state::OpenBotPage;
+use crate::views::settings::{
+    SettingsAppItem, SettingsAssistantItem, SettingsMcpItem, SettingsPluginItem,
+    SettingsPluginsSnapshot, SettingsSkillItem,
+};
 use crate::views::settings::settings_type::SettingsSectionType;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
@@ -532,7 +536,7 @@ impl AppShell {
                     is_standalone_computers.then_some(AppleSidebarSection::RemoteComputer)
                 }
                 ActiveWorkspacePanel::OpenBot => match openbot_page {
-                    Some(OpenBotPage::Workflows) => Some(AppleSidebarSection::Workflows),
+                    Some(OpenBotPage::Workflows) => Some(AppleSidebarSection::Marketplace),
                     Some(OpenBotPage::Tasks) => Some(AppleSidebarSection::Tasks),
                     Some(OpenBotPage::Schedule) => None,
                     Some(OpenBotPage::Library) => Some(AppleSidebarSection::Library),
@@ -607,7 +611,7 @@ impl AppShell {
             return;
         }
         if section == AppleSidebarSection::Marketplace {
-            self.open_marketplace_tab(MarketplaceNavTab::Apps, cx);
+            self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
             return;
         }
         if let Some(moments_tab) = match section {
@@ -699,7 +703,7 @@ impl AppShell {
                 self.dismiss_transient_popovers_for_hub(cx);
                 self.handle_main_menu_command(MainMenuCommand::TaskCenter, cx);
             }
-            // MCP Tools and Schedule entries have been removed; connectors live in Marketplace -> Apps.
+            // MCP Tools and Schedule entries have been removed; connectors live in Marketplace -> Plugins/Apps.
             AppleSidebarSection::McpTools | AppleSidebarSection::Schedule => {
                 self.dismiss_transient_popovers_for_hub(cx);
             }
@@ -711,30 +715,26 @@ impl AppShell {
                 self.dismiss_transient_popovers_for_hub(cx);
                 self.open_browser_workspace(cx);
             }
-            AppleSidebarSection::Workflows
-            | AppleSidebarSection::Library
-            | AppleSidebarSection::Usage => {
+            AppleSidebarSection::Workflows => {
+                self.leave_workspace_modal_panel_for_hub(cx);
+                self.dismiss_transient_popovers_for_hub(cx);
+                self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
+            }
+            AppleSidebarSection::Library | AppleSidebarSection::Usage => {
                 let page = match section {
-                    AppleSidebarSection::Workflows => OpenBotPage::Workflows,
                     AppleSidebarSection::Library => OpenBotPage::Library,
                     AppleSidebarSection::Usage => OpenBotPage::Usage,
                     _ => OpenBotPage::Agents,
                 };
                 self.leave_workspace_modal_panel_for_hub(cx);
                 self.dismiss_transient_popovers_for_hub(cx);
-                let live_agents = self.collect_workflow_agent_options(cx);
                 let shared_rt = self.ensure_native_openbot_runtime();
                 let ws = self.open_openbot_workspace(cx);
                 ws.update(cx, |w, wcx| {
                     if let Some(rt) = shared_rt {
                         w.set_workflow_runtime(rt);
                     }
-                    if section == AppleSidebarSection::Workflows {
-                        w.sync_workflow_agents(live_agents);
-                        w.open_workflows_page();
-                    } else {
-                        w.select_page(page);
-                    }
+                    w.select_page(page);
                     wcx.notify();
                 });
                 if section == AppleSidebarSection::Usage
@@ -764,7 +764,7 @@ impl AppShell {
             return;
         }
         if section == ContentHubSection::Marketplace {
-            self.open_marketplace_tab(MarketplaceNavTab::Apps, cx);
+            self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
             return;
         }
         if let Some(moments_tab) = match section {
@@ -1181,21 +1181,7 @@ impl AppShell {
                     }
                 }
             }
-            AppleSidebarEvent::PreloadWorkflows => {
-                let live_agents = self.collect_workflow_agent_options(cx);
-                let shared_rt = self.ensure_native_openbot_runtime();
-                let ws = self.ensure_openbot_workspace(cx);
-                ws.update(cx, |w, _| {
-                    w.shell.page_rail.hover_workflows();
-                    if let Some(rt) = shared_rt {
-                        w.set_workflow_runtime(rt);
-                    }
-                    w.sync_workflow_agents(live_agents);
-                    if !w.workflow_canvas.hydrated_from_store {
-                        w.hydrate_workflows_live();
-                    }
-                });
-            }
+            AppleSidebarEvent::PreloadWorkflows => {}
             AppleSidebarEvent::RefreshUsageRings => {
                 self.refresh_live_provider_usage_rings(cx);
             }
@@ -1206,39 +1192,783 @@ impl AppShell {
         }
     }
 
-    /// Collects live OpenBot agents and active Fabushi bots for Workflows Studio Agent-node selection.
-    pub(crate) fn collect_workflow_agent_options(
-        &mut self,
+    pub(crate) fn lookup_bot_dm_chat_id(
+        &self,
+        bot_uid: Option<i64>,
+        username: Option<&str>,
         cx: &gpui::App,
-    ) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        if let Some(fab) = self
-            .stage
-            .read(cx)
-            .active_fabushi_bot
-            .as_ref()
-            .or_else(|| self.inspector.read(cx).active_fabushi_bot.as_ref())
+    ) -> Option<i64> {
+        if let Some(uid) = bot_uid.filter(|&id| id > 0) {
+            let uid_u64 = uid as u64;
+            if let Some(rc) = self.session_sync.rich_chats_by_id.values().find(|rc| {
+                !rc.is_group
+                    && !rc.is_channel
+                    && !matches!(rc.chat_type, 1 | 2 | 3)
+                    && rc.chat_id > 0
+                    && rc.peer_user_id == Some(uid_u64)
+            }) {
+                return Some(rc.chat_id);
+            }
+            let sb = self.sidebar.read(cx);
+            if let Some((cid, _)) = self.session_sync.chat_peer_user_ids.iter().find(|(cid, pid)| {
+                **pid == uid_u64
+                    && !sb.group_chat_ids.contains(cid)
+                    && !sb.channel_chat_ids.contains(cid)
+            }) {
+                if *cid > 0 {
+                    return Some(*cid as i64);
+                }
+            }
+        }
+        if let Some(un) = username
+            .map(|s| s.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty())
         {
-            if let Some(openbot_id) = self.bot_fusion.agent_map.get(fab.agent_id.trim()) {
-                if seen.insert(openbot_id.clone()) {
-                    let name = if fab.display_name.trim().is_empty() {
-                        fab.agent_id.clone()
+            if let Some(rc) = self.session_sync.rich_chats_by_id.values().find(|rc| {
+                !rc.is_group
+                    && !rc.is_channel
+                    && !matches!(rc.chat_type, 1 | 2 | 3)
+                    && rc.chat_id > 0
+                    && rc.peer_username.as_deref().is_some_and(|u| {
+                        u.trim().trim_start_matches('@').eq_ignore_ascii_case(un)
+                    })
+            }) {
+                return Some(rc.chat_id);
+            }
+        }
+        None
+    }
+
+    /// Synchronizes the unified `Settings -> Plugins` management snapshot across installed
+    /// `.fapp`/`.zip` plugins, Mini-Apps & hosted web apps, assistants/bots, MCP servers, and skills.
+    pub fn sync_settings_plugins_snapshot(&mut self, cx: &mut Context<Self>) {
+        use std::collections::HashSet;
+
+        use fabushi_harness::apps::InstalledAppStatus;
+        use fabushi_harness::marketplace::{McpTransport, openbot_marketplace_catalog};
+
+        let lang = self.active_lang_id().to_string();
+        let host = self.ensure_fapp_host();
+        let wf_service = self.ensure_fabushi_harness().workflow_service();
+        let installed_plugins = host.list_installed();
+        let hosted_records = host.list_hosted_installed_records();
+        let rt_opt = self.ensure_native_openbot_runtime();
+        let rt_agents = rt_opt
+            .as_ref()
+            .map(|rt| rt.agents().list_agents())
+            .unwrap_or_default();
+
+        // 1. Installed `.fapp` / `.zip` Plugins.
+        let mut plugins: Vec<SettingsPluginItem> = installed_plugins
+            .iter()
+            .map(|rec| {
+                let bound_workflows = wf_service
+                    .list_workflows_by_plugin(&rec.app_id)
+                    .unwrap_or_default();
+                let mut automation_ids: Vec<String> = bound_workflows
+                    .iter()
+                    .map(|wf| {
+                        wf.source_plugin_automation_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(wf.workflow_id.as_str())
+                            .to_string()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                automation_ids.sort();
+                automation_ids.dedup();
+
+                let companion_bot_user_id = self
+                    .resolve_plugin_companion_bot_id(&rec.app_id, Some(rec))
+                    .map(|id| id as i64);
+                let companion_bot_username = rec
+                    .manifest
+                    .compat
+                    .as_ref()
+                    .and_then(|c| c.bot_username.as_deref())
+                    .map(|s| s.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        companion_bot_user_id.and_then(|uid| {
+                            self.miniapps
+                                .fabushi_bots
+                                .iter()
+                                .find(|fb| fb.bot_user_id == uid)
+                                .map(|fb| fb.username.trim().trim_start_matches('@').to_string())
+                                .or_else(|| {
+                                    self.miniapps
+                                        .my_bots
+                                        .iter()
+                                        .find(|b| b.bot_user_id == uid)
+                                        .map(|b| {
+                                            b.username.trim().trim_start_matches('@').to_string()
+                                        })
+                                })
+                                .filter(|s| !s.is_empty())
+                        })
+                    });
+
+                let description = {
+                    let desc = rec.manifest.description.trim();
+                    if !desc.is_empty() {
+                        desc.to_string()
                     } else {
-                        fab.display_name.clone()
+                        rec.manifest
+                            .listing
+                            .as_ref()
+                            .and_then(|l| l.tagline.as_deref())
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                };
+                let version = if !rec.version.trim().is_empty() {
+                    rec.version.trim().to_string()
+                } else {
+                    rec.manifest.version.trim().to_string()
+                };
+                let status_label = match rec.status {
+                    InstalledAppStatus::Active => tr_str(&lang, "已启用", "Active"),
+                    InstalledAppStatus::Disabled => tr_str(&lang, "已停用", "Disabled"),
+                    InstalledAppStatus::Quarantined => tr_str(&lang, "已隔离", "Quarantined"),
+                    InstalledAppStatus::SafeDisabled => tr_str(&lang, "安全停用", "Safe Disabled"),
+                }
+                .to_string();
+                let has_ui = rec.manifest.entry.web_index.is_some()
+                    || rec.manifest.entry.ui_schema.is_some();
+                let has_rollback = rec.previous_slot.is_some() && rec.previous_version.is_some();
+
+                SettingsPluginItem {
+                    app_id: rec.app_id.clone(),
+                    slug: rec.slug.clone(),
+                    name: if rec.name.trim().is_empty() {
+                        rec.app_id.clone()
+                    } else {
+                        rec.name.clone()
+                    },
+                    description,
+                    version,
+                    enabled: rec.status == InstalledAppStatus::Active,
+                    status_label,
+                    has_ui,
+                    has_rollback,
+                    automation_ids,
+                    companion_bot_username,
+                    companion_bot_user_id,
+                    granted_capabilities: rec.granted_capabilities.clone(),
+                }
+            })
+            .collect();
+        plugins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        // 2. Installed Mini-Apps & Hosted Web Apps (strictly separated from `.fapp` plugins).
+        let mut apps: Vec<SettingsAppItem> = Vec::new();
+        let mut seen_app_keys: HashSet<String> = HashSet::new();
+
+        for rec in &hosted_records {
+            let id_key = rec.app_id.trim().to_ascii_lowercase();
+            let slug_key = rec.slug.trim().to_ascii_lowercase();
+            let url_key = rec.launch_url.trim().to_ascii_lowercase();
+            if id_key.is_empty() || !seen_app_keys.insert(id_key) {
+                continue;
+            }
+            if !slug_key.is_empty() {
+                seen_app_keys.insert(slug_key);
+            }
+            if !url_key.is_empty() {
+                seen_app_keys.insert(url_key);
+            }
+            let title = if !rec.name.trim().is_empty() {
+                rec.name.trim().to_string()
+            } else if !rec.slug.trim().is_empty() {
+                rec.slug.trim().to_string()
+            } else {
+                rec.app_id.clone()
+            };
+            let description = {
+                let d = rec.manifest.description.trim();
+                if !d.is_empty() {
+                    d.to_string()
+                } else {
+                    rec.attribution_text.trim().to_string()
+                }
+            };
+            let bot_username = rec
+                .manifest
+                .compat
+                .as_ref()
+                .and_then(|c| c.bot_username.as_deref())
+                .map(|s| s.trim().trim_start_matches('@').to_string())
+                .unwrap_or_default();
+            apps.push(SettingsAppItem {
+                id: rec.app_id.clone(),
+                title,
+                description,
+                category: rec.manifest.category.trim().to_string(),
+                bot_username,
+                short_name: rec.slug.clone(),
+                web_url: rec.launch_url.clone(),
+                is_hosted_fapp: true,
+                enabled: rec.status == InstalledAppStatus::Active,
+            });
+        }
+
+        for m in &self.miniapps.installed_miniapps {
+            if crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url) {
+                continue;
+            }
+            let id = if !m.app_id.trim().is_empty() {
+                m.app_id.trim().to_string()
+            } else {
+                format!("{}:{}", m.bot_username.trim(), m.short_name.trim())
+            };
+            let id_key = id.to_ascii_lowercase();
+            let pair_key = format!(
+                "bot:{}:{}",
+                m.bot_username.trim().trim_start_matches('@').to_ascii_lowercase(),
+                m.short_name.trim().to_ascii_lowercase()
+            );
+            let url_key = m.web_url.trim().to_ascii_lowercase();
+            if seen_app_keys.contains(&id_key)
+                || seen_app_keys.contains(&pair_key)
+                || (!url_key.is_empty() && seen_app_keys.contains(&url_key))
+            {
+                continue;
+            }
+            seen_app_keys.insert(id_key);
+            seen_app_keys.insert(pair_key);
+            if !url_key.is_empty() {
+                seen_app_keys.insert(url_key);
+            }
+            let title = if !m.title.trim().is_empty() {
+                m.title.trim().to_string()
+            } else if !m.short_name.trim().is_empty() {
+                m.short_name.trim().to_string()
+            } else {
+                id.clone()
+            };
+            apps.push(SettingsAppItem {
+                id,
+                title,
+                description: m.description.trim().to_string(),
+                category: m.category.trim().to_string(),
+                bot_username: m.bot_username.trim().trim_start_matches('@').to_string(),
+                short_name: m.short_name.trim().to_string(),
+                web_url: m.web_url.trim().to_string(),
+                is_hosted_fapp: false,
+                enabled: true,
+            });
+        }
+        apps.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+
+        // 3. Assistants / Bots (`fabushi_bots` + `my_bots`, deduplicated by `bot_user_id` / username).
+        let mut assistants: Vec<SettingsAssistantItem> = Vec::new();
+        let mut seen_bot_uids: HashSet<i64> = HashSet::new();
+        let mut seen_bot_uns: HashSet<String> = HashSet::new();
+
+        for fb in &self.miniapps.fabushi_bots {
+            let un = fb.username.trim().trim_start_matches('@').to_string();
+            let un_key = un.to_ascii_lowercase();
+            if (fb.bot_user_id > 0 && !seen_bot_uids.insert(fb.bot_user_id))
+                || (!un_key.is_empty() && !seen_bot_uns.insert(un_key))
+            {
+                continue;
+            }
+            let has_main_app = self.miniapps.my_bots.iter().any(|b| {
+                b.has_main_app
+                    && ((fb.bot_user_id > 0 && b.bot_user_id == fb.bot_user_id)
+                        || (!un.is_empty()
+                            && b.username
+                                .trim()
+                                .trim_start_matches('@')
+                                .eq_ignore_ascii_case(&un)))
+            });
+            let companion_chat_id = fb.companion_chat_id.filter(|&c| c > 0).or_else(|| {
+                self.lookup_bot_dm_chat_id(
+                    (fb.bot_user_id > 0).then_some(fb.bot_user_id),
+                    (!un.is_empty()).then_some(un.as_str()),
+                    cx,
+                )
+            });
+            let display_name = if !fb.display_name.trim().is_empty() {
+                fb.display_name.trim().to_string()
+            } else if !un.is_empty() {
+                format!("@{un}")
+            } else {
+                fb.agent_id.clone()
+            };
+            assistants.push(SettingsAssistantItem {
+                bot_user_id: fb.bot_user_id,
+                agent_id: fb.agent_id.clone(),
+                username: un,
+                display_name,
+                description: if !fb.description.trim().is_empty() {
+                    fb.description.trim().to_string()
+                } else {
+                    fb.title.trim().to_string()
+                },
+                preferred_model: fb.preferred_model.trim().to_string(),
+                enabled: !fb.hidden_from_sidebar,
+                companion_chat_id,
+                has_main_app,
+                skills_count: fb.skills_count as u32,
+                avatar_color: fb.avatar_color.clone(),
+            });
+        }
+
+        for bot in &self.miniapps.my_bots {
+            let un = bot.username.trim().trim_start_matches('@').to_string();
+            let un_key = un.to_ascii_lowercase();
+            if (bot.bot_user_id > 0 && !seen_bot_uids.insert(bot.bot_user_id))
+                || (!un_key.is_empty() && !seen_bot_uns.insert(un_key))
+            {
+                continue;
+            }
+            let companion_chat_id = self.lookup_bot_dm_chat_id(
+                (bot.bot_user_id > 0).then_some(bot.bot_user_id),
+                (!un.is_empty()).then_some(un.as_str()),
+                cx,
+            );
+            let display_name = if !bot.display_name.trim().is_empty() {
+                bot.display_name.trim().to_string()
+            } else if !un.is_empty() {
+                format!("@{un}")
+            } else {
+                format!("Bot #{}", bot.bot_user_id)
+            };
+            let skills_count = rt_opt
+                .as_ref()
+                .and_then(|rt| {
+                    let ob_id = self
+                        .bot_fusion
+                        .agent_map
+                        .get(bot.agent_id.trim())
+                        .map(String::as_str)
+                        .unwrap_or(bot.agent_id.trim());
+                    (!ob_id.is_empty())
+                        .then(|| rt.skills().list_skills(ob_id).ok())
+                        .flatten()
+                })
+                .map(|list| list.into_iter().filter(|s| s.enabled).count() as u32)
+                .unwrap_or(0);
+            assistants.push(SettingsAssistantItem {
+                bot_user_id: bot.bot_user_id,
+                agent_id: bot.agent_id.clone(),
+                username: un,
+                display_name,
+                description: if !bot.description.trim().is_empty() {
+                    bot.description.trim().to_string()
+                } else {
+                    bot.about.trim().to_string()
+                },
+                preferred_model: bot.preferred_model.trim().to_string(),
+                enabled: true,
+                companion_chat_id,
+                has_main_app: bot.has_main_app,
+                skills_count,
+                avatar_color: bot.avatar_color.clone(),
+            });
+        }
+
+        // 4. MCP Servers (local removable custom servers + host/panel MCP servers, deduplicated).
+        let mut mcp_servers: Vec<SettingsMcpItem> = Vec::new();
+        let mut seen_mcp_ids: HashSet<String> = HashSet::new();
+        let mut seen_mcp_names: HashSet<String> = HashSet::new();
+        let connected_apps = self.content_hub.read(cx).marketplace.connected_apps.clone();
+
+        if let Some(ref rt) = rt_opt {
+            if let Ok(local_servers) = rt.mcp().list_servers() {
+                for srv in local_servers {
+                    let id_key = srv.id.trim().to_ascii_lowercase();
+                    let name = if !srv.name.trim().is_empty() {
+                        srv.name.trim().to_string()
+                    } else {
+                        srv.id.clone()
                     };
-                    out.push((openbot_id.clone(), name));
+                    if id_key.is_empty() || !seen_mcp_ids.insert(id_key) {
+                        continue;
+                    }
+                    seen_mcp_names.insert(name.to_ascii_lowercase());
+                    let transport = match srv.transport {
+                        McpTransport::Http => "http",
+                        McpTransport::Stdio => "stdio",
+                        McpTransport::Sse => "sse",
+                    }
+                    .to_string();
+                    let endpoint = srv
+                        .url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            srv.command
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    let subtitle = if !endpoint.is_empty() {
+                        format!("{} · {endpoint}", transport.to_uppercase())
+                    } else {
+                        transport.to_uppercase()
+                    };
+                    let custom_app_id = format!("custom:{}", srv.id);
+                    let conn = connected_apps
+                        .iter()
+                        .find(|c| c.app_id == custom_app_id || c.app_id == srv.id);
+                    let connected = conn
+                        .is_some_and(|c| c.status.eq_ignore_ascii_case("connected"))
+                        && srv.enabled;
+                    let tool_count = conn.map(|c| c.discovered_tools.len()).unwrap_or(0);
+                    mcp_servers.push(SettingsMcpItem {
+                        id: srv.id,
+                        name,
+                        subtitle,
+                        transport,
+                        endpoint,
+                        enabled: srv.enabled,
+                        connected,
+                        tool_count,
+                        removable: true,
+                    });
                 }
             }
         }
+
+        for row in &self.panel_state.mcp_servers {
+            let id = if !row.server_id.trim().is_empty() {
+                row.server_id.trim().to_string()
+            } else {
+                row.name.trim().to_string()
+            };
+            let name = if !row.name.trim().is_empty() {
+                row.name.trim().to_string()
+            } else {
+                id.clone()
+            };
+            if id.is_empty() {
+                continue;
+            }
+            let id_key = id.to_ascii_lowercase();
+            let name_key = name.to_ascii_lowercase();
+            if seen_mcp_ids.contains(&id_key) || seen_mcp_names.contains(&name_key) {
+                continue;
+            }
+            seen_mcp_ids.insert(id_key);
+            seen_mcp_names.insert(name_key);
+            let tool_count = self
+                .panel_state
+                .mcp_tools
+                .iter()
+                .filter(|t| {
+                    t.server_name.eq_ignore_ascii_case(&name)
+                        || t.server_name.eq_ignore_ascii_case(&id)
+                })
+                .count();
+            let connected = row.status.eq_ignore_ascii_case("connected")
+                || row.status.eq_ignore_ascii_case("ready")
+                || row.status.eq_ignore_ascii_case("online");
+            mcp_servers.push(SettingsMcpItem {
+                id,
+                name,
+                subtitle: row.status.clone(),
+                transport: "mcp".to_string(),
+                endpoint: String::new(),
+                enabled: connected,
+                connected,
+                tool_count,
+                removable: false,
+            });
+        }
+
+        // 5. Skills (Hermes workspace skills + local agent skills + curated system catalog skills).
+        let mut skills: Vec<SettingsSkillItem> = Vec::new();
+        let mut seen_skill_keys: HashSet<String> = HashSet::new();
+        let catalog_skills = &openbot_marketplace_catalog().skills;
+        let catalog_slugs: HashSet<String> = catalog_skills
+            .iter()
+            .map(|s| s.slug.trim().to_ascii_lowercase())
+            .collect();
+
+        let hermes_skills = self.tasks_workspace.read(cx).skills.clone();
+        for sk in hermes_skills {
+            let name = sk.name.trim().to_string();
+            if name.is_empty() || !seen_skill_keys.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let category = if sk.category.trim().is_empty() {
+                "personal".to_string()
+            } else {
+                sk.category.trim().to_string()
+            };
+            skills.push(SettingsSkillItem {
+                name,
+                description: sk.description.trim().to_string(),
+                category,
+                is_system: false,
+                enabled: sk.enabled,
+                approved: sk.approved,
+            });
+        }
+
+        let mut installed_catalog_slugs: HashSet<String> = HashSet::new();
+        if let Some(ref rt) = rt_opt {
+            for ag in &rt_agents {
+                if let Ok(local_sks) = rt.skills().list_skills(&ag.id) {
+                    for sk in local_sks {
+                        let slug_key = sk.slug.trim().to_ascii_lowercase();
+                        if sk.enabled && !slug_key.is_empty() {
+                            installed_catalog_slugs.insert(slug_key.clone());
+                        }
+                        if !slug_key.is_empty() && catalog_slugs.contains(&slug_key) {
+                            continue;
+                        }
+                        let name = if !sk.name.trim().is_empty() {
+                            sk.name.trim().to_string()
+                        } else {
+                            sk.slug.trim().to_string()
+                        };
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let name_key = name.to_ascii_lowercase();
+                        if seen_skill_keys.contains(&name_key)
+                            || (!slug_key.is_empty() && seen_skill_keys.contains(&slug_key))
+                        {
+                            continue;
+                        }
+                        seen_skill_keys.insert(name_key);
+                        if !slug_key.is_empty() {
+                            seen_skill_keys.insert(slug_key);
+                        }
+                        skills.push(SettingsSkillItem {
+                            name,
+                            description: sk.description.trim().to_string(),
+                            category: "local".to_string(),
+                            is_system: false,
+                            enabled: sk.enabled,
+                            approved: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        for cat_sk in catalog_skills {
+            let slug_key = cat_sk.slug.trim().to_ascii_lowercase();
+            let name_key = cat_sk.name.trim().to_ascii_lowercase();
+            if seen_skill_keys.contains(&slug_key) || seen_skill_keys.contains(&name_key) {
+                continue;
+            }
+            seen_skill_keys.insert(slug_key.clone());
+            seen_skill_keys.insert(name_key);
+            skills.push(SettingsSkillItem {
+                name: cat_sk.name.clone(),
+                description: cat_sk.description.clone(),
+                category: cat_sk.category.clone(),
+                is_system: true,
+                enabled: installed_catalog_slugs.contains(&slug_key),
+                approved: true,
+            });
+        }
+
+        let snapshot = SettingsPluginsSnapshot {
+            plugins,
+            apps,
+            assistants,
+            mcp_servers,
+            skills,
+        };
+        self.settings_router.update(cx, |r, rcx| {
+            r.sync_plugins_snapshot(snapshot, rcx);
+        });
+    }
+
+    /// Toggles a personal (Hermes / local runtime) or system catalog skill and refreshes both
+    /// Marketplace (`插件 -> 技能`) and Settings (`设置 -> 插件 -> 技能`).
+    pub(crate) fn toggle_personal_or_system_skill(
+        &mut self,
+        name: String,
+        enabled: bool,
+        is_system: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let needle = name.trim().to_string();
+        if needle.is_empty() {
+            return;
+        }
+
+        // 1. Optimistic update & server sync for Hermes workspace skills.
+        let mut matched_hermes = false;
+        self.tasks_workspace.update(cx, |w, wcx| {
+            if let Some(sk) = w
+                .skills
+                .iter_mut()
+                .find(|s| s.name.trim().eq_ignore_ascii_case(&needle))
+            {
+                sk.enabled = enabled;
+                matched_hermes = true;
+                wcx.notify();
+            }
+        });
+        if matched_hermes && self.is_authenticated {
+            self.handle_tasks_workspace_action(
+                crate::views::global_tasks_workspace::TasksWorkspaceAction::ToggleSkillEnabled {
+                    name: needle.clone(),
+                    enabled,
+                },
+                cx,
+            );
+        }
+
+        // 2. Local native OpenBot runtime skill toggle (existing local skills across agents).
+        let mut matched_local = false;
         if let Some(rt) = self.ensure_native_openbot_runtime() {
-            for agent in rt.agents().list_agents() {
-                if !agent.id.is_empty() && seen.insert(agent.id.clone()) {
-                    out.push((agent.id, agent.name));
+            let agents = rt.agents().list_agents();
+            for ag in &agents {
+                if let Ok(list) = rt.skills().list_skills(&ag.id) {
+                    for sk in list {
+                        if sk.skill_id == needle
+                            || sk.slug.trim().eq_ignore_ascii_case(&needle)
+                            || sk.name.trim().eq_ignore_ascii_case(&needle)
+                        {
+                            let _ = rt.skills().set_skill_enabled(&ag.id, &sk.skill_id, enabled);
+                            matched_local = true;
+                        }
+                    }
+                }
+            }
+
+            // 3. System catalog skill toggle (install/remove on active or first available agent).
+            if is_system || (!matched_hermes && !matched_local) {
+                if let Some(cat_sk) = fabushi_harness::marketplace::openbot_marketplace_catalog()
+                    .skills
+                    .iter()
+                    .find(|s| {
+                        s.slug.eq_ignore_ascii_case(&needle) || s.name.eq_ignore_ascii_case(&needle)
+                    })
+                {
+                    let target_agent_id = self
+                        .content_hub
+                        .read(cx)
+                        .marketplace
+                        .bots
+                        .first()
+                        .map(|b| b.openbot_agent_id.clone())
+                        .or_else(|| agents.first().map(|a| a.id.clone()));
+                    if let Some(agent_id) = target_agent_id {
+                        self.handle_marketplace_toggle_skill_for_agent(
+                            cat_sk.slug.clone(),
+                            agent_id,
+                            enabled,
+                            cx,
+                        );
+                        return;
+                    }
                 }
             }
         }
-        out
+
+        // 4. Mirror to active bot fusion if relevant.
+        if !is_system && !matched_hermes && !matched_local {
+            self.bot_fusion_toggle_skill(needle, enabled, cx);
+        } else {
+            self.refresh_active_bot_fusion_snapshot(cx);
+        }
+
+        self.sync_marketplace_bots_and_skills(cx);
+        self.sync_settings_plugins_snapshot(cx);
+    }
+
+    /// Removes a saved online Mini-App (or locally-projected botless hosted shortcut) and re-syncs
+    /// both Content Hub and Settings -> Plugins snapshots.
+    pub(crate) fn remove_saved_online_miniapp_and_sync(
+        &mut self,
+        bot_username: String,
+        short_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let lang_c = self.active_lang_id().to_string();
+        let clean_bot =
+            crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(&bot_username)
+                .map(str::to_string);
+        if clean_bot.is_none() {
+            let host = self.ensure_fapp_host();
+            let matched_hosted: Vec<String> = host
+                .list_hosted_installed_records()
+                .into_iter()
+                .filter(|r| {
+                    r.slug.eq_ignore_ascii_case(short_name.trim())
+                        || r.app_id.eq_ignore_ascii_case(short_name.trim())
+                })
+                .map(|r| r.app_id)
+                .collect();
+            for aid in matched_hosted {
+                let _ = host.uninstall_hosted_app(&aid);
+            }
+            self.miniapps.installed_miniapps.retain(|m| {
+                !(crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                    &m.bot_username,
+                )
+                .is_none()
+                    && m.short_name.eq_ignore_ascii_case(&short_name))
+            });
+            self.show_toast(
+                tr_str(&lang_c, "已移出常用", "Removed from My Apps"),
+                2600,
+                cx,
+            );
+            self.sync_fapp_contributions(cx);
+            self.sync_settings_plugins_snapshot(cx);
+            cx.notify();
+            return;
+        }
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let bot_un = bot_username;
+        let short = short_name;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let res = fence
+                .client
+                .uninstall_mini_app_with_token(&fence.token, fence.client_epoch, &bot_un, &short)
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                match res {
+                    Ok(_) => {
+                        shell.miniapps.installed_miniapps.retain(|m| {
+                            !(m.bot_username.eq_ignore_ascii_case(&bot_un)
+                                && m.short_name.eq_ignore_ascii_case(&short))
+                        });
+                        let msg = tr_str(&lang_c, "已移出常用", "Removed from My Apps").to_string();
+                        shell.show_toast(msg, 2600, cx);
+                        shell.sync_local_miniapps_to_content_hub(cx);
+                        shell.sync_settings_plugins_snapshot(cx);
+                        shell.refresh_miniapps_catalog(None, cx);
+                    }
+                    Err(e) => {
+                        let msg = if lang_c.starts_with("zh") {
+                            format!("移出常用失败: {e}")
+                        } else {
+                            format!("Failed to remove from My Apps: {e}")
+                        };
+                        shell.show_toast(msg, 3200, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Handles events emitted by `ContentHubWorkspace`.
@@ -1549,90 +2279,11 @@ impl AppShell {
                 bot_username,
                 short_name,
             } => {
-                let bot_un = bot_username.clone();
-                let short = short_name.clone();
-                let lang_c = self.active_lang_id().to_string();
-                let clean_bot =
-                    crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
-                        &bot_un,
-                    )
-                    .map(str::to_string);
-                if clean_bot.is_none() {
-                    // Botless locally-projected web shortcut fallback: evict locally & via hosted_installer.
-                    let host = self.ensure_fapp_host();
-                    let matched_hosted: Vec<String> = host
-                        .list_hosted_installed_records()
-                        .into_iter()
-                        .filter(|r| {
-                            r.slug.eq_ignore_ascii_case(short.trim())
-                                || r.app_id.eq_ignore_ascii_case(short.trim())
-                        })
-                        .map(|r| r.app_id)
-                        .collect();
-                    for aid in matched_hosted {
-                        let _ = host.uninstall_hosted_app(&aid);
-                    }
-                    self.miniapps.installed_miniapps.retain(|m| {
-                        !(crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
-                            &m.bot_username,
-                        )
-                        .is_none()
-                            && m.short_name.eq_ignore_ascii_case(&short))
-                    });
-                    self.show_toast(
-                        tr_str(&lang_c, "已移出常用", "Removed from My Apps"),
-                        2600,
-                        cx,
-                    );
-                    self.sync_fapp_contributions(cx);
-                    cx.notify();
-                    return;
-                }
-                let Some(fence) = self.capture_client_fence() else {
-                    return;
-                };
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    let res = fence
-                        .client
-                        .uninstall_mini_app_with_token(
-                            &fence.token,
-                            fence.client_epoch,
-                            &bot_un,
-                            &short,
-                        )
-                        .await;
-                    let _ = weak.update(app, |shell, cx| {
-                        if !fence.is_valid(shell) {
-                            return;
-                        }
-                        match res {
-                            Ok(_) => {
-                                shell.miniapps.installed_miniapps.retain(|m| {
-                                    !(m.bot_username.eq_ignore_ascii_case(&bot_un)
-                                        && m.short_name.eq_ignore_ascii_case(&short))
-                                });
-                                let msg = tr_str(&lang_c, "已移出常用", "Removed from My Apps")
-                                    .to_string();
-                                shell.show_toast(msg, 2600, cx);
-                                shell.sync_local_miniapps_to_content_hub(cx);
-                                shell.refresh_miniapps_catalog(None, cx);
-                            }
-                            Err(e) => {
-                                let msg = if lang_c.starts_with("zh") {
-                                    format!("移出常用失败: {e}")
-                                } else {
-                                    format!("Failed to remove from My Apps: {e}")
-                                };
-                                shell.show_toast(msg, 3200, cx);
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.remove_saved_online_miniapp_and_sync(
+                    bot_username.clone(),
+                    short_name.clone(),
+                    cx,
+                );
             }
             ContentHubEvent::FappManage(action) => {
                 self.clear_ime_and_blur_content_hub_for_transition(true, cx);
@@ -2149,6 +2800,24 @@ impl AppShell {
             ContentHubEvent::MarketplaceCopyLink { url } => {
                 self.handle_marketplace_copy_link(url.clone(), cx);
             }
+            ContentHubEvent::OpenPluginsSettings { initial_tab } => {
+                self.navigate_settings_to(SettingsSectionType::Plugins, cx);
+                self.settings_router.update(cx, |r, rcx| {
+                    r.set_plugins_tab(*initial_tab, rcx);
+                });
+                self.sync_settings_plugins_snapshot(cx);
+            }
+            ContentHubEvent::OpenCreateAssistantModal => {
+                self.open_fabushi_creator_modal(cx);
+            }
+            ContentHubEvent::TogglePersonalSkill { name, enabled } => {
+                self.toggle_personal_or_system_skill(name.clone(), *enabled, false, cx);
+            }
+            ContentHubEvent::OpenBotChatByUsername { bot_username } => {
+                self.leave_workspace_modal_panel_for_hub(cx);
+                self.dismiss_transient_popovers_for_hub(cx);
+                self.open_bot_chat_by_username(bot_username, cx);
+            }
             ContentHubEvent::CloseQuickDrawer => {
                 self.toggle_quick_creations_drawer(false, cx);
             }
@@ -2442,7 +3111,9 @@ impl AppShell {
                     && matches!(
                         (shell.content_hub.read(cx).marketplace.active_tab, section),
                         (
-                            MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins,
+                            MarketplaceNavTab::Apps
+                                | MarketplaceNavTab::MiniApps
+                                | MarketplaceNavTab::Plugins,
                             ContentHubSection::AppStore
                         )
                             | (MarketplaceNavTab::Books, ContentHubSection::Books)
@@ -2496,7 +3167,9 @@ impl AppShell {
                             == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
                             && matches!(
                                 shell.content_hub.read(cx).marketplace.active_tab,
-                                MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins
+                                MarketplaceNavTab::Apps
+                                    | MarketplaceNavTab::MiniApps
+                                    | MarketplaceNavTab::Plugins
                             ));
                     shell.sync_fapp_contributions(cx);
                     shell.content_hub.update(cx, |h, hcx| {

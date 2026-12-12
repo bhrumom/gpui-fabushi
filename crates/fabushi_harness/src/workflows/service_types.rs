@@ -168,6 +168,9 @@ pub struct UpdateWorkflowInput {
     pub source_plugin_automation_id: Option<Option<String>>,
     #[serde(default)]
     pub has_plugin_ui: Option<bool>,
+    /// `Some(Some(bot_id))` sets/replaces owning companion bot; `Some(None)` clears it; `None` leaves unchanged.
+    #[serde(default)]
+    pub owner_bot_id: Option<Option<String>>,
 }
 
 /// Ergonomic builder input for creating a pure-script scheduled workflow in one call.

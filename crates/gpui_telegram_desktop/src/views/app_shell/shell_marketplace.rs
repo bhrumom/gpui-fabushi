@@ -43,7 +43,8 @@ use crate::views::app_shell::shell_marketplace_drivers::{
     test_custom_mcp_server_live, to_harness_tools, to_proto_tools,
 };
 use crate::views::content_hub::marketplace_state::{
-    ConnectorOAuthPhase, ConnectorWizardModal, GitHubDevicePhase, McpOAuthPhase,
+    ConnectorOAuthPhase, ConnectorWizardModal, GitHubDevicePhase, MarketplaceBotSummary,
+    MarketplacePersonalSkill, McpOAuthPhase,
 };
 use crate::views::content_hub::{ContentHubSection, MarketplaceNavTab, MarketplaceRoute};
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
@@ -405,6 +406,275 @@ impl AppShell {
                 live_ctx_src,
             );
         }
+
+        self.sync_marketplace_bots_and_skills(cx);
+        self.sync_settings_plugins_snapshot(cx);
+    }
+
+    /// Synchronizes live bots/assistants (`hub.marketplace.bots`) and personal skills
+    /// (`hub.marketplace.personal_skills`) into `ContentHubWorkspace` so the `助手` and `技能`
+    /// tabs reflect real deduplicated state across server bots, local OpenBot agents, and skills.
+    pub fn sync_marketplace_bots_and_skills(&mut self, cx: &mut Context<Self>) {
+        use std::collections::HashSet;
+
+        let rt_opt = self.ensure_native_openbot_runtime();
+        let rt_agents = rt_opt
+            .as_ref()
+            .map(|rt| rt.agents().list_agents())
+            .unwrap_or_default();
+
+        let skill_slugs_for = |ob_id: &str| -> Vec<String> {
+            let mut slugs: Vec<String> = rt_opt
+                .as_ref()
+                .and_then(|rt| rt.skills().list_skills(ob_id).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.slug.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            slugs.sort();
+            slugs.dedup();
+            slugs
+        };
+
+        let mut bots: Vec<MarketplaceBotSummary> = Vec::new();
+        let mut seen_usernames: HashSet<String> = HashSet::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        // 1. First-class Fabushi Bots (richest metadata).
+        for fb in &self.miniapps.fabushi_bots {
+            let un = {
+                let trimmed = fb.username.trim().trim_start_matches('@');
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            let fab_aid = {
+                let trimmed = fb.agent_id.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            let mapped_ob_id = fab_aid
+                .as_deref()
+                .and_then(|aid| self.bot_fusion.agent_map.get(aid))
+                .cloned();
+            let openbot_agent_id = mapped_ob_id
+                .or_else(|| fab_aid.clone())
+                .or_else(|| (fb.bot_user_id > 0).then(|| format!("bot-{}", fb.bot_user_id)))
+                .or_else(|| un.clone())
+                .unwrap_or_default();
+            if openbot_agent_id.is_empty() {
+                continue;
+            }
+            let un_key = un.as_deref().map(str::to_ascii_lowercase);
+            let ob_key = openbot_agent_id.to_ascii_lowercase();
+            let fab_key = fab_aid.as_deref().map(str::to_ascii_lowercase);
+            if un_key.as_ref().is_some_and(|k| seen_usernames.contains(k))
+                || seen_ids.contains(&ob_key)
+                || fab_key.as_ref().is_some_and(|k| seen_ids.contains(k))
+            {
+                continue;
+            }
+            if let Some(uk) = un_key {
+                seen_usernames.insert(uk.clone());
+                seen_ids.insert(uk);
+            }
+            seen_ids.insert(ob_key);
+            if let Some(fk) = fab_key {
+                seen_ids.insert(fk);
+            }
+            if fb.bot_user_id > 0 {
+                seen_ids.insert(format!("bot-{}", fb.bot_user_id));
+            }
+            let name = if !fb.display_name.trim().is_empty() {
+                fb.display_name.trim().to_string()
+            } else if let Some(ref u) = un {
+                format!("@{u}")
+            } else {
+                openbot_agent_id.clone()
+            };
+            let title = if !fb.title.trim().is_empty() {
+                fb.title.trim().to_string()
+            } else if !fb.description.trim().is_empty() {
+                fb.description.trim().to_string()
+            } else {
+                un.as_ref().map(|u| format!("@{u}")).unwrap_or_default()
+            };
+            let installed_skill_slugs = skill_slugs_for(&openbot_agent_id);
+            bots.push(MarketplaceBotSummary {
+                openbot_agent_id,
+                fabushi_agent_id: fab_aid,
+                username: un,
+                name,
+                title,
+                avatar_shape: fb.avatar_shape.clone(),
+                avatar_color: fb.avatar_color.clone(),
+                installed_skill_slugs,
+            });
+        }
+
+        // 2. User-owned managed bots (`my_bots`).
+        for bot in &self.miniapps.my_bots {
+            let un = {
+                let trimmed = bot.username.trim().trim_start_matches('@');
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            let fab_aid = {
+                let trimmed = bot.agent_id.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            let mapped_ob_id = fab_aid
+                .as_deref()
+                .and_then(|aid| self.bot_fusion.agent_map.get(aid))
+                .cloned();
+            let openbot_agent_id = mapped_ob_id
+                .or_else(|| fab_aid.clone())
+                .or_else(|| (bot.bot_user_id > 0).then(|| format!("bot-{}", bot.bot_user_id)))
+                .or_else(|| un.clone())
+                .unwrap_or_default();
+            if openbot_agent_id.is_empty() {
+                continue;
+            }
+            let un_key = un.as_deref().map(str::to_ascii_lowercase);
+            let ob_key = openbot_agent_id.to_ascii_lowercase();
+            let fab_key = fab_aid.as_deref().map(str::to_ascii_lowercase);
+            if un_key.as_ref().is_some_and(|k| seen_usernames.contains(k))
+                || seen_ids.contains(&ob_key)
+                || fab_key.as_ref().is_some_and(|k| seen_ids.contains(k))
+            {
+                continue;
+            }
+            if let Some(uk) = un_key {
+                seen_usernames.insert(uk.clone());
+                seen_ids.insert(uk);
+            }
+            seen_ids.insert(ob_key);
+            if let Some(fk) = fab_key {
+                seen_ids.insert(fk);
+            }
+            if bot.bot_user_id > 0 {
+                seen_ids.insert(format!("bot-{}", bot.bot_user_id));
+            }
+            let name = if !bot.display_name.trim().is_empty() {
+                bot.display_name.trim().to_string()
+            } else if let Some(ref u) = un {
+                format!("@{u}")
+            } else {
+                openbot_agent_id.clone()
+            };
+            let title = if !bot.description.trim().is_empty() {
+                bot.description.trim().to_string()
+            } else if !bot.about.trim().is_empty() {
+                bot.about.trim().to_string()
+            } else {
+                un.as_ref().map(|u| format!("@{u}")).unwrap_or_default()
+            };
+            let installed_skill_slugs = skill_slugs_for(&openbot_agent_id);
+            bots.push(MarketplaceBotSummary {
+                openbot_agent_id,
+                fabushi_agent_id: fab_aid,
+                username: un,
+                name,
+                title,
+                avatar_shape: bot.avatar_shape.clone(),
+                avatar_color: bot.avatar_color.clone(),
+                installed_skill_slugs,
+            });
+        }
+
+        // 3. Local native runtime agents not already represented above.
+        for ag in &rt_agents {
+            let ob_id = ag.id.trim().to_string();
+            if ob_id.is_empty() {
+                continue;
+            }
+            let ob_key = ob_id.to_ascii_lowercase();
+            if !seen_ids.insert(ob_key) {
+                continue;
+            }
+            let name = if !ag.name.trim().is_empty() {
+                ag.name.trim().to_string()
+            } else {
+                ob_id.clone()
+            };
+            let title = if !ag.title.trim().is_empty() {
+                ag.title.trim().to_string()
+            } else {
+                ag.description.trim().to_string()
+            };
+            let installed_skill_slugs = skill_slugs_for(&ob_id);
+            bots.push(MarketplaceBotSummary {
+                openbot_agent_id: ob_id,
+                fabushi_agent_id: None,
+                username: None,
+                name,
+                title,
+                avatar_shape: String::new(),
+                avatar_color: String::new(),
+                installed_skill_slugs,
+            });
+        }
+
+        // Personal skills: merge `self.tasks_workspace` Hermes skills + local runtime skills (deduped by name).
+        let mut personal_skills: Vec<MarketplacePersonalSkill> = Vec::new();
+        let mut seen_skill_names: HashSet<String> = HashSet::new();
+
+        let hermes_skills = self.tasks_workspace.read(cx).skills.clone();
+        for sk in hermes_skills {
+            let name = sk.name.trim().to_string();
+            if name.is_empty() || !seen_skill_names.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let category = if sk.category.trim().is_empty() {
+                "personal".to_string()
+            } else {
+                sk.category.trim().to_string()
+            };
+            personal_skills.push(MarketplacePersonalSkill {
+                name,
+                description: sk.description.trim().to_string(),
+                category,
+                enabled: sk.enabled,
+            });
+        }
+
+        if let Some(ref rt) = rt_opt {
+            for ag in &rt_agents {
+                if let Ok(skills) = rt.skills().list_skills(&ag.id) {
+                    for sk in skills {
+                        let name = if !sk.name.trim().is_empty() {
+                            sk.name.trim().to_string()
+                        } else {
+                            sk.slug.trim().to_string()
+                        };
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let name_key = name.to_ascii_lowercase();
+                        let slug_key = sk.slug.trim().to_ascii_lowercase();
+                        if seen_skill_names.contains(&name_key)
+                            || (!slug_key.is_empty() && seen_skill_names.contains(&slug_key))
+                        {
+                            continue;
+                        }
+                        seen_skill_names.insert(name_key);
+                        if !slug_key.is_empty() {
+                            seen_skill_names.insert(slug_key);
+                        }
+                        personal_skills.push(MarketplacePersonalSkill {
+                            name,
+                            description: sk.description.trim().to_string(),
+                            category: "local".to_string(),
+                            enabled: sk.enabled,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.content_hub.update(cx, |hub, hcx| {
+            hub.marketplace.bots = bots;
+            hub.marketplace.personal_skills = personal_skills;
+            hcx.notify();
+        });
     }
 
     pub fn open_marketplace_app_detail(&mut self, app_id: String, cx: &mut Context<Self>) {
@@ -547,7 +817,11 @@ impl AppShell {
             hcx.notify();
         });
         self.sync_apple_sidebar_to_active_panel(cx);
-        if matches!(tab, MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins) {
+        self.sync_marketplace_bots_and_skills(cx);
+        if matches!(
+            tab,
+            MarketplaceNavTab::Plugins | MarketplaceNavTab::Apps | MarketplaceNavTab::MiniApps
+        ) {
             self.sync_fapp_contributions(cx);
             self.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
         }
@@ -2102,10 +2376,131 @@ impl AppShell {
             })
             .detach();
         }
+        self.sync_marketplace_bots_and_skills(cx);
+        self.sync_settings_plugins_snapshot(cx);
         self.show_non_chat_toast(format!("Added Fabushi agent: {name}"), 2200, cx);
     }
 
-    pub fn handle_marketplace_open_agent_chat(&mut self, _slug: String, cx: &mut Context<Self>) {
+    pub fn handle_marketplace_open_agent_chat(&mut self, slug: String, cx: &mut Context<Self>) {
+        let needle = slug.trim().trim_start_matches('@').to_string();
+        let catalog_name = openbot_marketplace_catalog()
+            .agents
+            .iter()
+            .find(|a| a.slug.eq_ignore_ascii_case(&needle))
+            .map(|a| a.name.clone());
+        let marker = format!("marketplace:{needle}").to_ascii_lowercase();
+
+        if !needle.is_empty() {
+            // 1. Match against first-class Fabushi Bots.
+            if let Some(fb) = self
+                .miniapps
+                .fabushi_bots
+                .iter()
+                .find(|fb| {
+                    fb.username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(&needle)
+                        || fb.agent_id.trim().eq_ignore_ascii_case(&needle)
+                        || fb.display_name.trim().eq_ignore_ascii_case(&needle)
+                        || catalog_name
+                            .as_deref()
+                            .is_some_and(|n| fb.display_name.trim().eq_ignore_ascii_case(n))
+                        || fb.title.to_ascii_lowercase().contains(&marker)
+                })
+                .cloned()
+            {
+                if let Some(cid) = fb.companion_chat_id.filter(|&c| c > 0) {
+                    let title = (!fb.display_name.trim().is_empty())
+                        .then(|| fb.display_name.clone())
+                        .or_else(|| (!fb.username.trim().is_empty()).then(|| fb.username.clone()));
+                    self.open_or_select_chat(cid as u64, title, true, cx);
+                    return;
+                }
+                if !fb.username.trim().is_empty() {
+                    self.open_bot_chat_by_username(&fb.username, cx);
+                    return;
+                }
+                if fb.bot_user_id > 0 {
+                    self.open_bot_message_chat_or_prestart(
+                        fb.bot_user_id as u64,
+                        &fb.username,
+                        &fb.display_name,
+                        &fb.description,
+                        None,
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+            }
+
+            // 2. Match against user-owned bots (`my_bots`).
+            if let Some(bot) = self
+                .miniapps
+                .my_bots
+                .iter()
+                .find(|b| {
+                    b.username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(&needle)
+                        || b.agent_id.trim().eq_ignore_ascii_case(&needle)
+                        || b.display_name.trim().eq_ignore_ascii_case(&needle)
+                        || catalog_name
+                            .as_deref()
+                            .is_some_and(|n| b.display_name.trim().eq_ignore_ascii_case(n))
+                })
+                .cloned()
+            {
+                if !bot.username.trim().is_empty() {
+                    self.open_bot_chat_by_username(&bot.username, cx);
+                    return;
+                }
+                if bot.bot_user_id > 0 {
+                    self.open_bot_message_chat_or_prestart(
+                        bot.bot_user_id as u64,
+                        &bot.username,
+                        &bot.display_name,
+                        &bot.description,
+                        None,
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+            }
+
+            // 3. Match against synced `hub.marketplace.bots`.
+            let matched_username = self
+                .content_hub
+                .read(cx)
+                .marketplace
+                .bots
+                .iter()
+                .find(|b| {
+                    b.username
+                        .as_deref()
+                        .map(|u| u.trim().trim_start_matches('@'))
+                        .is_some_and(|u| u.eq_ignore_ascii_case(&needle))
+                        || b.openbot_agent_id.trim().eq_ignore_ascii_case(&needle)
+                        || b.fabushi_agent_id
+                            .as_deref()
+                            .is_some_and(|id| id.trim().eq_ignore_ascii_case(&needle))
+                        || b.name.trim().eq_ignore_ascii_case(&needle)
+                        || catalog_name
+                            .as_deref()
+                            .is_some_and(|n| b.name.trim().eq_ignore_ascii_case(n))
+                        || b.title.to_ascii_lowercase().contains(&marker)
+                })
+                .and_then(|b| b.username.clone())
+                .filter(|u| !u.trim().is_empty());
+            if let Some(un) = matched_username {
+                self.open_bot_chat_by_username(&un, cx);
+                return;
+            }
+        }
+
         self.active_panel = ActiveWorkspacePanel::Chats;
         self.sync_apple_sidebar_to_active_panel(cx);
         cx.notify();
@@ -2170,6 +2565,8 @@ impl AppShell {
                 .detach();
             }
         }
+        self.sync_marketplace_bots_and_skills(cx);
+        self.sync_settings_plugins_snapshot(cx);
         self.content_hub.update(cx, |_, hcx| hcx.notify());
     }
 

@@ -20,10 +20,10 @@ use super::archive_ingest::sanitize_slug;
 use super::archive_synth::all_platforms;
 use super::category::normalize_miniapp_category;
 use super::manifest::{
-    AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppDistributionKind, AppEntrypointsSpec,
-    AppNetworkPolicy, AppPlatform, AppSourceTrack, AppStoreListingSpec, AppTrustTier,
-    FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION, FabushiAppManifestV1, NavRailContribution,
-    SkillContribution, is_valid_app_id, is_valid_app_slug,
+    AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec, AppContributions, AppDistributionKind,
+    AppEntrypointsSpec, AppNetworkPolicy, AppPlatform, AppSourceTrack, AppStoreListingSpec,
+    AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION, FabushiAppManifestV1,
+    NavRailContribution, SkillContribution, is_valid_app_id, is_valid_app_slug,
 };
 use super::package::{
     FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH, PackageError,
@@ -75,6 +75,12 @@ pub struct AutomationPluginPackageRequest {
     pub optional_capabilities: Vec<String>,
     #[serde(default)]
     pub extra_files: BTreeMap<String, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_bot_user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_bot_username: Option<String>,
+    #[serde(default)]
+    pub auto_generate_miniapp_ui: bool,
 }
 
 fn default_version() -> String {
@@ -235,6 +241,9 @@ impl AutomationPluginPackageRequest {
             required_capabilities: Vec::new(),
             optional_capabilities: Vec::new(),
             extra_files: BTreeMap::new(),
+            companion_bot_user_id: None,
+            companion_bot_username: None,
+            auto_generate_miniapp_ui: false,
         }
     }
 
@@ -303,6 +312,9 @@ impl AutomationPluginPackageRequest {
             required_capabilities: Vec::new(),
             optional_capabilities: Vec::new(),
             extra_files: BTreeMap::new(),
+            companion_bot_user_id: None,
+            companion_bot_username: None,
+            auto_generate_miniapp_ui: false,
         }
     }
 
@@ -338,12 +350,33 @@ impl AutomationPluginPackageRequest {
     }
 }
 
-/// Convenience 1-call packager turning any persisted [`WorkflowRecord`] into a verified standard `.zip` plugin.
-pub fn package_workflow_record_as_plugin(
+/// Options for packaging a persisted [`WorkflowRecord`] into a standard `.zip` automation plugin
+/// with optional Companion Bot metadata and auto-generated interactive Mini-App UI.
+#[derive(Debug, Clone, Default)]
+pub struct PackageWorkflowPluginOptions {
+    pub skill_markdown: Option<String>,
+    pub ui_web_files: BTreeMap<String, Vec<u8>>,
+    pub ui_schema: Option<Value>,
+    pub companion_bot_user_id: Option<i64>,
+    pub companion_bot_username: Option<String>,
+    pub auto_generate_miniapp_ui: bool,
+}
+
+/// Packages a [`WorkflowRecord`] into a verified standard `.zip` automation plugin using
+/// [`PackageWorkflowPluginOptions`] (Companion Bot binding + auto-generated Mini-App UI).
+pub fn package_workflow_record_as_plugin_with_options(
     record: &WorkflowRecord,
-    skill_markdown: Option<String>,
-    ui_web_index: Option<String>,
-    ui_schema: Option<Value>,
+    options: PackageWorkflowPluginOptions,
+    signer: Option<&SigningKey>,
+) -> Result<PackagedAutomationPlugin, PackageError> {
+    let key_id = signer.map(|sk| super::reviewer::key_id_for_verifying_key(&sk.verifying_key()));
+    let signer_pair = signer.zip(key_id.as_deref());
+    package_workflow_record_with_signer(record, options, signer_pair)
+}
+
+fn package_workflow_record_with_signer(
+    record: &WorkflowRecord,
+    options: PackageWorkflowPluginOptions,
     signer: Option<(&SigningKey, &str)>,
 ) -> Result<PackagedAutomationPlugin, PackageError> {
     let mut req = AutomationPluginPackageRequest::from_durable_workflow(
@@ -359,16 +392,39 @@ pub fn package_workflow_record_as_plugin(
     if !record.description.trim().is_empty() {
         req.description = record.description.clone();
     }
-    if let Some(md) = skill_markdown {
-        req = req.with_skill_markdown(md);
-    }
-    if let Some(html) = ui_web_index {
-        req = req.with_ui_web_index(html);
-    }
-    if let Some(schema) = ui_schema {
-        req = req.with_ui_schema(schema);
-    }
+    req.skill_markdown = options.skill_markdown;
+    req.ui_web_files = options.ui_web_files;
+    req.ui_schema = options.ui_schema;
+    req.companion_bot_user_id = options.companion_bot_user_id;
+    req.companion_bot_username = options.companion_bot_username;
+    req.auto_generate_miniapp_ui = options.auto_generate_miniapp_ui;
     package_automation_plugin(req, signer)
+}
+
+/// Convenience 1-call packager turning any persisted [`WorkflowRecord`] into a verified standard `.zip` plugin.
+pub fn package_workflow_record_as_plugin(
+    record: &WorkflowRecord,
+    skill_markdown: Option<String>,
+    ui_web_index: Option<String>,
+    ui_schema: Option<Value>,
+    signer: Option<(&SigningKey, &str)>,
+) -> Result<PackagedAutomationPlugin, PackageError> {
+    let mut ui_web_files = BTreeMap::new();
+    if let Some(html) = ui_web_index {
+        ui_web_files.insert("ui/web/index.html".to_string(), html.into_bytes());
+    }
+    package_workflow_record_with_signer(
+        record,
+        PackageWorkflowPluginOptions {
+            skill_markdown,
+            ui_web_files,
+            ui_schema,
+            companion_bot_user_id: None,
+            companion_bot_username: None,
+            auto_generate_miniapp_ui: false,
+        },
+        signer,
+    )
 }
 
 /// Produces a deterministic, verified standard `.zip` automation plugin archive that passes
@@ -463,6 +519,13 @@ pub fn package_automation_plugin(
         files.insert("SKILL.md".to_string(), skill_md.into_bytes());
     }
 
+    let clean_bot_username = req
+        .companion_bot_username
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('@').trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let had_custom_ui_files = !req.ui_web_files.is_empty();
     let mut web_index: Option<String> = None;
     for (raw_rel, bytes) in req.ui_web_files {
         let rel = if raw_rel.starts_with("ui/web/") {
@@ -499,6 +562,19 @@ pub fn package_automation_plugin(
     } else {
         None
     };
+
+    if req.auto_generate_miniapp_ui && !had_custom_ui_files && ui_schema_path.is_none() {
+        let html = super::automation_miniapp_ui::synthesize_automation_miniapp_html(
+            &name,
+            &description,
+            &req.version,
+            &app_id,
+            clean_bot_username.as_deref(),
+            &req.automations,
+        );
+        files.insert("ui/web/index.html".to_string(), html);
+        web_index = Some("ui/web/index.html".to_string());
+    }
 
     for (rel, bytes) in req.extra_files {
         if matches!(
@@ -592,6 +668,11 @@ pub fn package_automation_plugin(
     } else {
         Vec::new()
     };
+    let compat = clean_bot_username.map(|bot_username| AppCompatSpec {
+        bot_username: Some(bot_username),
+        short_name: Some(slug.clone()),
+        peer_types: vec!["private".to_string()],
+    });
 
     let manifest = FabushiAppManifestV1 {
         schema: FABUSHI_APP_SCHEMA_V1.to_string(),
@@ -608,7 +689,7 @@ pub fn package_automation_plugin(
             },
             url: req.author_url,
             public_key_id: None,
-            creator_bot_user_id: None,
+            creator_bot_user_id: req.companion_bot_user_id,
         },
         license: None,
         icon: None,
@@ -640,7 +721,7 @@ pub fn package_automation_plugin(
             skills,
             ..AppContributions::default()
         },
-        compat: None,
+        compat,
         distribution_kind: AppDistributionKind::FappBundle,
         hosted_web: None,
         listing: Some(AppStoreListingSpec {

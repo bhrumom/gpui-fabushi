@@ -3444,15 +3444,21 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = target_tab {
+            let normalized = match tab {
+                BotCompanionTab::Workflow => BotCompanionTab::Knowledge,
+                other => other,
+            };
             self.bot_fusion.companion_open = true;
-            self.bot_fusion.companion_tab = tab;
+            self.bot_fusion.companion_tab = normalized;
         } else {
             self.bot_fusion.companion_open = !self.bot_fusion.companion_open;
+            if self.bot_fusion.companion_tab == BotCompanionTab::Workflow {
+                self.bot_fusion.companion_tab = BotCompanionTab::Knowledge;
+            }
         }
         if self.bot_fusion.companion_open {
             let pane = match self.bot_fusion.companion_tab {
-                BotCompanionTab::Workflow => SidePanelPaneKind::Threads,
-                BotCompanionTab::Knowledge => SidePanelPaneKind::Files,
+                BotCompanionTab::Workflow | BotCompanionTab::Knowledge => SidePanelPaneKind::Files,
                 BotCompanionTab::Activity => SidePanelPaneKind::Subagent,
             };
             self.bot_fusion.side_panel.open_pane(pane);
@@ -4791,7 +4797,7 @@ impl AppShell {
             Ok(saved) => {
                 self.bot_fusion.selected_workflow_id = Some(saved.workflow_id);
                 self.bot_fusion.companion_open = true;
-                self.bot_fusion.companion_tab = BotCompanionTab::Workflow;
+                self.bot_fusion.companion_tab = BotCompanionTab::Knowledge;
                 self.push_bot_fusion_step(
                     "Workflow",
                     "created",
@@ -5499,8 +5505,8 @@ impl AppShell {
             return true;
         }
         if lower == "workflow" {
-            self.select_apple_sidebar_section(
-                crate::views::apple_sidebar::AppleSidebarSection::Workflows,
+            self.open_marketplace_tab(
+                crate::views::content_hub::MarketplaceNavTab::Plugins,
                 cx,
             );
             return true;
@@ -7277,7 +7283,10 @@ impl AppShell {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id();
         let snap = self.bot_fusion.snapshot.clone();
-        let active_tab = self.bot_fusion.companion_tab;
+        let active_tab = match self.bot_fusion.companion_tab {
+            BotCompanionTab::Workflow => BotCompanionTab::Knowledge,
+            other => other,
+        };
 
         let tab_btn = |id: &'static str,
                        label: &'static str,
@@ -7379,12 +7388,6 @@ impl AppShell {
             .items_center()
             .gap(px(2.0))
             .child(tab_btn(
-                "bot-comp-tab-workflow",
-                tr_str(lang, "工作流画布", "Workflow"),
-                BotCompanionTab::Workflow,
-                cx,
-            ))
-            .child(tab_btn(
                 "bot-comp-tab-knowledge",
                 tr_str(lang, "记忆与技能", "Knowledge"),
                 BotCompanionTab::Knowledge,
@@ -7398,170 +7401,7 @@ impl AppShell {
             ));
 
         let body: AnyElement = match active_tab {
-            BotCompanionTab::Workflow => {
-                let mut col = div().flex().flex_col().gap(px(10.0)).child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .child(format!(
-                                    "{} ({})",
-                                    tr_str(lang, "DAG 工作流", "DAG Workflows"),
-                                    snap.workflows.len()
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("bot-comp-wf-create")
-                                .cursor_pointer()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded_full()
-                                .bg(rgb(pal.accent))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.bot_fusion_create_starter_workflow(cx);
-                                    }),
-                                )
-                                .child(tr_str(lang, "+ 新建审批流", "+ New Flow")),
-                        ),
-                );
-
-                if snap.workflows.is_empty() {
-                    col = col.child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(rgb(pal.input_bg))
-                            .border_1()
-                            .border_color(pal.separator_rgba())
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(tr_str(
-                                lang,
-                                "点击「+ 新建审批流」创建一个 4 节点工作流（触发器 → Bot 智能体 → 人工审批 → 交付），运行后会在聊天下方直接弹出可交互审批卡片。",
-                                "Click '+ New Flow' to create a 4-node DAG (Trigger -> Agent -> Approval -> Output) with inline chat approval cards.",
-                            )),
-                    );
-                } else {
-                    for (idx, wf) in snap.workflows.iter().enumerate() {
-                        let wid_run = wf.id.clone();
-                        let wid_sel = wf.id.clone();
-                        let is_sel = snap.selected_workflow_id.as_deref() == Some(wf.id.as_str());
-                        let mut node_chain = div().flex().flex_wrap().items_center().gap(px(4.0));
-                        for (ni, lbl) in wf.node_labels.iter().enumerate() {
-                            if ni > 0 {
-                                node_chain = node_chain.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(pal.text_secondary))
-                                        .child("→"),
-                                );
-                            }
-                            node_chain = node_chain.child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.card_bg))
-                                    .border_1()
-                                    .border_color(pal.separator_rgba())
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(lbl.clone()),
-                            );
-                        }
-
-                        col = col.child(
-                            div()
-                                .id(SharedString::from(format!("bot-comp-wf-card-{idx}")))
-                                .p(px(10.0))
-                                .rounded(px(10.0))
-                                .bg(rgb(pal.input_bg))
-                                .border_1()
-                                .border_color(if is_sel {
-                                    rgb(pal.accent).into()
-                                } else {
-                                    pal.separator_rgba()
-                                })
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.bot_fusion.selected_workflow_id =
-                                            Some(wid_sel.clone());
-                                        this.refresh_active_bot_fusion_snapshot(cx);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(pal.text_primary))
-                                                .truncate()
-                                                .child(wf.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "bot-comp-wf-run-{idx}"
-                                                )))
-                                                .cursor_pointer()
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(6.0))
-                                                .bg(rgb(pal.accent))
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xFFFFFF))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.bot_fusion_run_workflow(
-                                                            wid_run.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(tr_str(lang, "▶ 运行", "▶ Run")),
-                                        ),
-                                )
-                                .child(node_chain)
-                                .when_some(wf.last_run_status.clone(), |c, st| {
-                                    c.child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(pal.accent))
-                                            .child(format!(
-                                                "{}: {st}",
-                                                tr_str(lang, "最近状态", "Last Status")
-                                            )),
-                                    )
-                                }),
-                        );
-                    }
-                }
-                col.into_any_element()
-            }
-            BotCompanionTab::Knowledge => {
+            BotCompanionTab::Workflow | BotCompanionTab::Knowledge => {
                 let mut col = div().flex().flex_col().gap(px(12.0));
                 col = col.child(
                     div()
@@ -8420,8 +8260,9 @@ impl AppShell {
         } else if cur_comp != self.bot_fusion.side_panel.last_synced_companion_open {
             if cur_comp {
                 let pane = match self.bot_fusion.companion_tab {
-                    BotCompanionTab::Workflow => SidePanelPaneKind::Threads,
-                    BotCompanionTab::Knowledge => SidePanelPaneKind::Files,
+                    BotCompanionTab::Workflow | BotCompanionTab::Knowledge => {
+                        SidePanelPaneKind::Files
+                    }
                     BotCompanionTab::Activity => SidePanelPaneKind::Subagent,
                 };
                 self.bot_fusion.side_panel.open_pane(pane);
@@ -11008,8 +10849,8 @@ impl AppShell {
                 self.open_unified_side_panel_pane(pane, cx);
             }
             OpenBotInspectorAction::OpenWorkflowsPage => {
-                self.select_apple_sidebar_section(
-                    crate::views::apple_sidebar::AppleSidebarSection::Workflows,
+                self.open_marketplace_tab(
+                    crate::views::content_hub::MarketplaceNavTab::Plugins,
                     cx,
                 );
             }

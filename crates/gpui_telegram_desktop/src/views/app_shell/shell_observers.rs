@@ -25,14 +25,14 @@ use crate::views::chat_sidebar::{
 };
 use crate::views::composer::bot_keyboard::BotKeyboardButtonKind;
 use crate::views::composer::limit_tray::LimitTrayEvent;
-use crate::views::content_hub::ContentHubInputTarget;
+use crate::views::content_hub::{ContentHubInputTarget, MarketplaceNavTab, MarketplaceRoute};
 use crate::views::drawer::inspector_tabs::{
     BotConfigFocusField, InspectorAction, InspectorSubpage, InspectorTab,
 };
 use crate::views::global_tasks_workspace::StudioInputTarget;
 use crate::views::nav_rail::NavDestination;
 use crate::views::settings::{
-    SettingsRouterEvent,
+    SettingsPluginsEvent, SettingsPluginsTab, SettingsRouterEvent,
     sections::{BillingCenterTab, settings_billing::format_usd_micros},
     settings_type::SettingsSectionType,
 };
@@ -4334,6 +4334,8 @@ impl AppShell {
                     });
                     self.sync_vault_custody_to_settings(cx);
                     self.refresh_pending_device_sync_requests(cx);
+                } else if *sec == SettingsSectionType::Plugins {
+                    self.sync_settings_plugins_snapshot(cx);
                 } else if matches!(
                     *sec,
                     SettingsSectionType::Billing
@@ -4344,6 +4346,404 @@ impl AppShell {
                 }
                 cx.notify();
             }
+            SettingsRouterEvent::Plugins(ev) => match ev {
+                SettingsPluginsEvent::BrowseDirectory { tab } => {
+                    let nav_tab = match tab {
+                        SettingsPluginsTab::Plugins => MarketplaceNavTab::Plugins,
+                        SettingsPluginsTab::Apps => MarketplaceNavTab::Apps,
+                        SettingsPluginsTab::Assistants => MarketplaceNavTab::Agents,
+                        SettingsPluginsTab::Mcp => MarketplaceNavTab::Plugins,
+                        SettingsPluginsTab::Skills => MarketplaceNavTab::Skills,
+                    };
+                    self.open_marketplace_tab(nav_tab, cx);
+                }
+                SettingsPluginsEvent::ImportPluginArchive => {
+                    self.pick_and_inspect_plugin_archive(cx);
+                }
+                SettingsPluginsEvent::AddCustomMcp => {
+                    self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
+                    self.content_hub.update(cx, |hub, hcx| {
+                        hub.marketplace.custom_form.reset_new();
+                        hub.marketplace.push_route(MarketplaceRoute::CustomServerForm {
+                            edit_server_id: None,
+                        });
+                        hcx.notify();
+                    });
+                }
+                SettingsPluginsEvent::CreateAssistant => {
+                    self.open_fabushi_creator_modal(cx);
+                }
+                SettingsPluginsEvent::OpenPublishStudio => {
+                    self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
+                    self.miniapp_studio_open_chat_publish_flow(
+                        crate::views::content_hub::MiniAppStudioTab::FappPackage,
+                        cx,
+                    );
+                }
+                SettingsPluginsEvent::RefreshAll => {
+                    self.sync_fapp_contributions(cx);
+                    self.refresh_miniapps_catalog(None, cx);
+                    self.refresh_marketplace_from_server(cx);
+                    self.refresh_tasks_and_mcp(cx);
+                    self.sync_marketplace_bots_and_skills(cx);
+                    self.sync_settings_plugins_snapshot(cx);
+                }
+                SettingsPluginsEvent::TogglePluginEnabled { app_id, enabled } => {
+                    let action = if *enabled {
+                        crate::components::bots::fapp_host_ui::FappManageAction::Reenable {
+                            app_id: app_id.clone(),
+                        }
+                    } else {
+                        crate::components::bots::fapp_host_ui::FappManageAction::Disable {
+                            app_id: app_id.clone(),
+                        }
+                    };
+                    self.handle_fapp_manage_action(action, cx);
+                }
+                SettingsPluginsEvent::OpenPluginApp { app_id } => {
+                    self.cleanup_settings_panel_if_active(cx);
+                    let _ = self.launch_installed_fapp_offline(app_id, cx);
+                }
+                SettingsPluginsEvent::RunPluginAutomation {
+                    app_id,
+                    automation_id,
+                } => {
+                    let action = fabushi_harness::apps::HostShellAction {
+                        app_id: app_id.clone(),
+                        method: "workflow.trigger".to_string(),
+                        payload: serde_json::json!({
+                            "workflowId": automation_id,
+                        }),
+                    };
+                    self.dispatch_fapp_workflow_trigger(&action, cx);
+                    self.enqueue_localized_non_chat_toast(
+                        "已触发插件自动化运行",
+                        "Plugin automation triggered",
+                        2400,
+                        cx,
+                    );
+                }
+                SettingsPluginsEvent::RollbackPlugin { app_id } => {
+                    self.handle_fapp_manage_action(
+                        crate::components::bots::fapp_host_ui::FappManageAction::Rollback {
+                            app_id: app_id.clone(),
+                        },
+                        cx,
+                    );
+                }
+                SettingsPluginsEvent::UninstallPlugin { app_id, purge_data } => {
+                    self.handle_fapp_manage_action(
+                        crate::components::bots::fapp_host_ui::FappManageAction::Uninstall {
+                            app_id: app_id.clone(),
+                            purge_data: *purge_data,
+                        },
+                        cx,
+                    );
+                }
+                SettingsPluginsEvent::OpenApp {
+                    id,
+                    bot_username,
+                    short_name,
+                    web_url,
+                    is_hosted_fapp,
+                    new_tab,
+                } => {
+                    self.cleanup_settings_panel_if_active(cx);
+                    if *is_hosted_fapp {
+                        if *new_tab {
+                            let _ = self.launch_installed_hosted_url_app_with_policy(
+                                id,
+                                crate::views::app_shell::shell_state::MiniAppTabOpenPolicy::NewTab,
+                                cx,
+                            );
+                        } else {
+                            let _ = self.launch_installed_hosted_url_app(id, cx);
+                        }
+                    } else {
+                        let url_opt = (!web_url.trim().is_empty()).then(|| web_url.clone());
+                        if *new_tab {
+                            self.launch_miniapp_online_new_tab(
+                                bot_username,
+                                short_name,
+                                None,
+                                MiniAppLaunchMode::DirectLink,
+                                None,
+                                url_opt,
+                                cx,
+                            );
+                        } else {
+                            self.launch_miniapp_online_explicit(
+                                bot_username,
+                                short_name,
+                                None,
+                                MiniAppLaunchMode::DirectLink,
+                                None,
+                                url_opt,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                SettingsPluginsEvent::RemoveApp {
+                    id,
+                    bot_username,
+                    short_name,
+                    is_hosted_fapp,
+                } => {
+                    if *is_hosted_fapp {
+                        let host = self.ensure_fapp_host();
+                        match host.uninstall_hosted_app(id) {
+                            Ok(_) => {
+                                self.sync_fapp_contributions(cx);
+                                self.enqueue_localized_non_chat_toast(
+                                    "已移除网页应用",
+                                    "Web app removed",
+                                    2600,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                let is_zh = self.active_lang_id().starts_with("zh");
+                                let msg = if is_zh {
+                                    format!("移除应用失败: {err}")
+                                } else {
+                                    format!("Failed to remove app: {err}")
+                                };
+                                self.show_non_chat_toast(msg, 3400, cx);
+                            }
+                        }
+                    } else {
+                        self.remove_saved_online_miniapp_and_sync(
+                            bot_username.clone(),
+                            short_name.clone(),
+                            cx,
+                        );
+                    }
+                }
+                SettingsPluginsEvent::ToggleAssistantEnabled {
+                    bot_user_id,
+                    enabled,
+                } => {
+                    if *bot_user_id > 0 {
+                        let hidden = !*enabled;
+                        if let Some(fb) = self
+                            .miniapps
+                            .fabushi_bots
+                            .iter_mut()
+                            .find(|b| b.bot_user_id == *bot_user_id)
+                        {
+                            fb.hidden_from_sidebar = hidden;
+                        }
+                        self.patch_fabushi_bot_from_ui(
+                            *bot_user_id as u64,
+                            gpui_telegram_proto::miniapp_contracts::PatchFabushiBotRequest {
+                                hidden_from_sidebar: Some(hidden),
+                                ..Default::default()
+                            },
+                            None,
+                            cx,
+                        );
+                        self.sync_settings_plugins_snapshot(cx);
+                    }
+                }
+                SettingsPluginsEvent::OpenAssistantChat {
+                    bot_user_id,
+                    username,
+                    chat_id,
+                } => {
+                    self.cleanup_settings_panel_if_active(cx);
+                    if let Some(cid) = chat_id.filter(|&c| c > 0) {
+                        let title_hint = (!username.trim().is_empty()).then(|| username.clone());
+                        self.open_or_select_chat(cid as u64, title_hint, true, cx);
+                    } else if !username.trim().is_empty() {
+                        self.open_bot_chat_by_username(username, cx);
+                    } else if *bot_user_id > 0 {
+                        let display_name = self
+                            .miniapps
+                            .fabushi_bots
+                            .iter()
+                            .find(|b| b.bot_user_id == *bot_user_id)
+                            .map(|b| b.display_name.clone())
+                            .or_else(|| {
+                                self.miniapps
+                                    .my_bots
+                                    .iter()
+                                    .find(|b| b.bot_user_id == *bot_user_id)
+                                    .map(|b| b.display_name.clone())
+                            })
+                            .unwrap_or_else(|| format!("Bot #{bot_user_id}"));
+                        self.open_bot_message_chat_or_prestart(
+                            *bot_user_id as u64,
+                            username,
+                            &display_name,
+                            "",
+                            None,
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                SettingsPluginsEvent::OpenAssistantProfile {
+                    bot_user_id,
+                    username,
+                } => {
+                    let target = if !username.trim().is_empty() {
+                        username.clone()
+                    } else if *bot_user_id > 0 {
+                        bot_user_id.to_string()
+                    } else {
+                        String::new()
+                    };
+                    if !target.is_empty() {
+                        self.open_bot_profile_popup(&target, cx);
+                    }
+                }
+                SettingsPluginsEvent::ToggleMcpServerEnabled { server_id, enabled } => {
+                    if let Some(rt) = self.ensure_native_openbot_runtime() {
+                        if let Ok(servers) = rt.mcp().list_servers() {
+                            if let Some(mut srv) = servers.into_iter().find(|s| s.id == *server_id)
+                            {
+                                srv.enabled = *enabled;
+                                if let Err(err) = rt.mcp().save_server(srv) {
+                                    let is_zh = self.active_lang_id().starts_with("zh");
+                                    let msg = if is_zh {
+                                        format!("保存 MCP 配置失败: {err}")
+                                    } else {
+                                        format!("Failed to save MCP server: {err}")
+                                    };
+                                    self.show_non_chat_toast(msg, 3200, cx);
+                                }
+                            }
+                        }
+                    }
+                    self.sync_marketplace_connections_to_local_fabushi(cx);
+                    self.sync_settings_plugins_snapshot(cx);
+                }
+                SettingsPluginsEvent::ProbeMcpServer { server_id } => {
+                    let probe_id = if server_id.contains(':') {
+                        server_id.clone()
+                    } else if self
+                        .ensure_native_openbot_runtime()
+                        .and_then(|rt| rt.mcp().list_servers().ok())
+                        .is_some_and(|list| list.iter().any(|s| s.id == *server_id))
+                    {
+                        format!("custom:{server_id}")
+                    } else {
+                        server_id.clone()
+                    };
+                    self.handle_marketplace_probe_app(probe_id, cx);
+                }
+                SettingsPluginsEvent::EditMcpServer { server_id } => {
+                    let existing_srv = self
+                        .ensure_native_openbot_runtime()
+                        .and_then(|rt| rt.mcp().list_servers().ok())
+                        .and_then(|list| list.into_iter().find(|s| s.id == *server_id));
+                    self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
+                    self.content_hub.update(cx, |hub, hcx| {
+                        if let Some(ref srv) = existing_srv {
+                            hub.marketplace.custom_form.load_from_server(srv);
+                        } else {
+                            hub.marketplace.custom_form.reset_new();
+                            hub.marketplace.custom_form.edit_server_id = Some(server_id.clone());
+                        }
+                        hub.marketplace.push_route(MarketplaceRoute::CustomServerForm {
+                            edit_server_id: Some(server_id.clone()),
+                        });
+                        hcx.notify();
+                    });
+                }
+                SettingsPluginsEvent::RemoveMcpServer { server_id } => {
+                    self.handle_marketplace_remove_custom_mcp(server_id.clone(), cx);
+                    self.sync_settings_plugins_snapshot(cx);
+                }
+                SettingsPluginsEvent::ToggleSkillEnabled {
+                    name,
+                    enabled,
+                    is_system,
+                } => {
+                    self.toggle_personal_or_system_skill(name.clone(), *enabled, *is_system, cx);
+                }
+                SettingsPluginsEvent::ApproveSkill { name } => {
+                    self.tasks_workspace.update(cx, |w, wcx| {
+                        if let Some(sk) = w
+                            .skills
+                            .iter_mut()
+                            .find(|s| s.name.trim().eq_ignore_ascii_case(name.trim()))
+                        {
+                            sk.approved = true;
+                            wcx.notify();
+                        }
+                    });
+                    if self.is_authenticated {
+                        self.handle_tasks_workspace_action(
+                            crate::views::global_tasks_workspace::TasksWorkspaceAction::ApproveSkill(
+                                name.clone(),
+                            ),
+                            cx,
+                        );
+                    }
+                    self.sync_marketplace_bots_and_skills(cx);
+                    self.sync_settings_plugins_snapshot(cx);
+                }
+                SettingsPluginsEvent::DeleteSkill { name } => {
+                    self.tasks_workspace.update(cx, |w, wcx| {
+                        w.skills
+                            .retain(|s| !s.name.trim().eq_ignore_ascii_case(name.trim()));
+                        wcx.notify();
+                    });
+                    if let Some(rt) = self.ensure_native_openbot_runtime() {
+                        for ag in rt.agents().list_agents() {
+                            if let Ok(sks) = rt.skills().list_skills(&ag.id) {
+                                for sk in sks {
+                                    if sk.slug.trim().eq_ignore_ascii_case(name.trim())
+                                        || sk.name.trim().eq_ignore_ascii_case(name.trim())
+                                        || sk.skill_id == *name
+                                    {
+                                        rt.skills().remove_skill(&ag.id, &sk.slug);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if self.is_authenticated {
+                        self.handle_tasks_workspace_action(
+                            crate::views::global_tasks_workspace::TasksWorkspaceAction::DeleteSkill(
+                                name.clone(),
+                            ),
+                            cx,
+                        );
+                    }
+                    self.sync_marketplace_bots_and_skills(cx);
+                    self.sync_settings_plugins_snapshot(cx);
+                }
+                SettingsPluginsEvent::OpenCompanionBotChat {
+                    bot_user_id,
+                    username,
+                } => {
+                    self.cleanup_settings_panel_if_active(cx);
+                    let resolved_cid = self.lookup_bot_dm_chat_id(
+                        *bot_user_id,
+                        (!username.trim().is_empty()).then_some(username.as_str()),
+                        cx,
+                    );
+                    if let Some(cid) = resolved_cid.filter(|&c| c > 0) {
+                        let title_hint = (!username.trim().is_empty()).then(|| username.clone());
+                        self.open_or_select_chat(cid as u64, title_hint, true, cx);
+                    } else if !username.trim().is_empty() {
+                        self.open_bot_chat_by_username(username, cx);
+                    } else if let Some(uid) = bot_user_id.filter(|&id| id > 0) {
+                        self.open_bot_message_chat_or_prestart(
+                            uid as u64,
+                            username,
+                            username,
+                            "",
+                            None,
+                            false,
+                            cx,
+                        );
+                    }
+                }
+            },
             SettingsRouterEvent::CheckForUpdates => self.trigger_update_check(true, cx),
             SettingsRouterEvent::TriggerOneClickUpdate => self.trigger_one_click_update(cx),
             SettingsRouterEvent::OpenWhatsNew => self.open_whats_new_dialog(cx),

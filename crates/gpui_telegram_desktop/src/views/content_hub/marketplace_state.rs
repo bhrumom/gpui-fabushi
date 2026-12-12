@@ -1,5 +1,5 @@
-//! State model & pure catalog filtering for the unified OpenBot 1:1 Marketplace
-//! (`应用 / 助手 / 技能` + separated `小程序应用` entry below `技能`).
+//! State model & pure catalog filtering for the unified Fabushi Plugins Hub
+//! (`插件 / 应用 / 助手 / 技能`).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -21,27 +21,24 @@ use gpui_telegram_proto::marketplace::{
 use crate::i18n::tr_str;
 use crate::views::content_hub::EditableFieldState;
 
-/// Top-level Marketplace navigation entries in the left `260px` sidebar.
+/// Top-level Plugins Hub navigation tabs (`插件 / 应用 / 助手 / 技能`).
 ///
-/// The primary three (`Apps`, `Agents`, `Skills`) mirror OpenBot's `MARKETPLACE_TABS` 1:1.
-/// Below `Skills`, `MiniApps` (`小程序`, online Web Apps including `game`-category MiniApps) and
-/// `Plugins` (`插件`, local offline `.fapp` packages) live as separate top-level categories.
-/// Legacy `Books` and `Games` variants are kept only for internal compatibility while standalone
-/// media verticals live inside Moments (`动态`).
+/// Legacy `MiniApps`, `Books`, and `Games` variants are kept for internal and deep-link
+/// compatibility while standalone media verticals live inside Moments (`动态`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MarketplaceNavTab {
-    #[default]
     Apps,
     Agents,
     Skills,
     MiniApps,
+    #[default]
     Plugins,
     Books,
     Games,
 }
 
 impl MarketplaceNavTab {
-    pub const PRIMARY_TABS: [Self; 3] = [Self::Apps, Self::Agents, Self::Skills];
+    pub const PRIMARY_TABS: [Self; 4] = [Self::Plugins, Self::Apps, Self::Agents, Self::Skills];
     pub const MEDIA_STORE_TABS: [Self; 2] = [Self::MiniApps, Self::Plugins];
 
     pub const fn slug(self) -> &'static str {
@@ -59,7 +56,7 @@ impl MarketplaceNavTab {
     pub fn localized_label(self, lang: &str) -> &'static str {
         match self {
             Self::Apps => tr_str(lang, "应用", "Apps"),
-            Self::Agents => tr_str(lang, "助手", "Agents"),
+            Self::Agents => tr_str(lang, "助手", "Assistants"),
             Self::Skills => tr_str(lang, "技能", "Skills"),
             Self::MiniApps => tr_str(lang, "小程序", "Mini Apps"),
             Self::Plugins => tr_str(lang, "插件", "Plugins"),
@@ -69,7 +66,7 @@ impl MarketplaceNavTab {
     }
 }
 
-/// Source trust filter matching OpenBot `SourceSwitch` (`全部 | 已验证 | 公开`).
+/// Source trust filter matching `SourceSwitch` (`全部 | 已验证 | 公开`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MarketplaceSourceChoice {
     #[default]
@@ -78,7 +75,7 @@ pub enum MarketplaceSourceChoice {
     Public,
 }
 
-/// Skill sort mode matching OpenBot `MarketplaceSkillSort`.
+/// Skill sort mode for the Plugins Hub catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MarketplaceSkillSortMode {
     #[default]
@@ -87,7 +84,7 @@ pub enum MarketplaceSkillSortMode {
     Name,
 }
 
-/// Breadcrumb stack route mirroring OpenBot `MarketplaceView`.
+/// Breadcrumb stack route for Plugins Hub detail and custom MCP views.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarketplaceRoute {
     Browse,
@@ -100,7 +97,7 @@ pub enum MarketplaceRoute {
     SkillDetail { slug: String },
 }
 
-/// Live assistant/bot summary synchronized from `AppShell` + `OpenBotHostRuntime`.
+/// Live assistant/bot summary synchronized from `AppShell` and local runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketplaceBotSummary {
     pub openbot_agent_id: String,
@@ -111,6 +108,15 @@ pub struct MarketplaceBotSummary {
     pub avatar_shape: String,
     pub avatar_color: String,
     pub installed_skill_slugs: Vec<String>,
+}
+
+/// Personal / user-managed skill synchronized from workspace and local skill store.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MarketplacePersonalSkill {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub enabled: bool,
 }
 
 /// Unified connector/plugin/published/custom app item shown in the Marketplace `应用` tab.
@@ -537,12 +543,13 @@ pub enum ConnectorWizardModal {
     },
 }
 
-/// Complete OpenBot Marketplace state owned by `ContentHubWorkspace`.
+/// Complete Plugins Hub state owned by `ContentHubWorkspace`.
 #[derive(Debug, Clone)]
 pub struct MarketplaceHubState {
     pub active_tab: MarketplaceNavTab,
     pub stack: Vec<MarketplaceRoute>,
     pub search: EditableFieldState,
+    pub add_menu_open: bool,
     pub agent_source: MarketplaceSourceChoice,
     pub skill_source: MarketplaceSourceChoice,
     pub skill_sort: MarketplaceSkillSortMode,
@@ -550,6 +557,7 @@ pub struct MarketplaceHubState {
     pub mcp_servers: Vec<McpServerConfig>,
     pub server_access: BTreeMap<String, Option<Vec<String>>>,
     pub bots: Vec<MarketplaceBotSummary>,
+    pub personal_skills: Vec<MarketplacePersonalSkill>,
     pub added_agent_slugs: HashSet<String>,
     pub skill_picker_slug: Option<String>,
     pub setup_draft: Option<ConnectorSetupDraft>,
@@ -584,9 +592,10 @@ impl Default for MarketplaceHubState {
 impl MarketplaceHubState {
     pub fn new() -> Self {
         Self {
-            active_tab: MarketplaceNavTab::Apps,
+            active_tab: MarketplaceNavTab::Plugins,
             stack: vec![MarketplaceRoute::Browse],
             search: EditableFieldState::default(),
+            add_menu_open: false,
             agent_source: MarketplaceSourceChoice::All,
             skill_source: MarketplaceSourceChoice::All,
             skill_sort: MarketplaceSkillSortMode::Installs,
@@ -594,6 +603,7 @@ impl MarketplaceHubState {
             mcp_servers: Vec::new(),
             server_access: BTreeMap::new(),
             bots: Vec::new(),
+            personal_skills: Vec::new(),
             added_agent_slugs: HashSet::new(),
             skill_picker_slug: None,
             setup_draft: None,
@@ -739,6 +749,7 @@ impl MarketplaceHubState {
     pub fn select_tab(&mut self, tab: MarketplaceNavTab) {
         self.active_tab = tab;
         self.stack = vec![MarketplaceRoute::Browse];
+        self.add_menu_open = false;
         self.skill_picker_slug = None;
         self.setup_draft = None;
         self.close_wizard_modal();
@@ -747,6 +758,7 @@ impl MarketplaceHubState {
 
     pub fn push_route(&mut self, route: MarketplaceRoute) {
         self.stack.push(route);
+        self.add_menu_open = false;
         self.skill_picker_slug = None;
         self.error_banner = None;
     }
@@ -754,6 +766,7 @@ impl MarketplaceHubState {
     pub fn back_to(&mut self, index: usize) {
         let keep = (index + 1).max(1).min(self.stack.len());
         self.stack.truncate(keep);
+        self.add_menu_open = false;
         self.skill_picker_slug = None;
         self.error_banner = None;
     }
@@ -761,6 +774,7 @@ impl MarketplaceHubState {
     pub fn pop_route(&mut self) -> bool {
         if self.stack.len() > 1 {
             self.stack.pop();
+            self.add_menu_open = false;
             self.skill_picker_slug = None;
             self.error_banner = None;
             true
@@ -1023,6 +1037,52 @@ impl MarketplaceHubState {
             }
         }
         groups
+    }
+
+    /// Returns MCP plugin integrations (`Plugin`, `Published`, `Custom`) filtered by search query.
+    pub fn filtered_plugin_integrations(&self, lang: &str) -> Vec<MarketplaceAppEntry> {
+        self.filtered_apps(lang)
+            .into_iter()
+            .filter(|entry| !matches!(entry, MarketplaceAppEntry::Connector(_)))
+            .collect()
+    }
+
+    /// Returns first-party app connectors (`Connector`) filtered by search query.
+    pub fn filtered_app_connectors(&self, lang: &str) -> Vec<MarketplaceAppEntry> {
+        self.filtered_apps(lang)
+            .into_iter()
+            .filter(|entry| matches!(entry, MarketplaceAppEntry::Connector(_)))
+            .collect()
+    }
+
+    /// Returns synced user/official assistant bots filtered by search query.
+    pub fn filtered_bots(&self) -> Vec<&MarketplaceBotSummary> {
+        let q = self.search.text.trim().to_lowercase();
+        self.bots
+            .iter()
+            .filter(|b| {
+                q.is_empty()
+                    || b.name.to_lowercase().contains(&q)
+                    || b.title.to_lowercase().contains(&q)
+                    || b.username
+                        .as_deref()
+                        .is_some_and(|u| u.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    /// Returns synced personal skills filtered by search query.
+    pub fn filtered_personal_skills(&self) -> Vec<&MarketplacePersonalSkill> {
+        let q = self.search.text.trim().to_lowercase();
+        self.personal_skills
+            .iter()
+            .filter(|s| {
+                q.is_empty()
+                    || s.name.to_lowercase().contains(&q)
+                    || s.description.to_lowercase().contains(&q)
+                    || s.category.to_lowercase().contains(&q)
+            })
+            .collect()
     }
 
     pub fn filtered_agents(&self) -> Vec<&'static OpenBotAgentCatalogItem> {

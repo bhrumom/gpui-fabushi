@@ -247,8 +247,21 @@ pub fn sync_installed_plugin_automations(
     let existing = workflow_service
         .list_workflows_by_plugin(app_id)
         .map_err(|e| format!("failed listing existing workflows for plugin `{app_id}`: {e}"))?;
-    let existing_ids: BTreeSet<String> = existing.iter().map(|r| r.workflow_id.clone()).collect();
+    let existing_by_id: BTreeMap<String, _> = existing
+        .into_iter()
+        .map(|r| (r.workflow_id.clone(), r))
+        .collect();
+    let existing_ids: BTreeSet<String> = existing_by_id.keys().cloned().collect();
     let mut active_ids = BTreeSet::new();
+
+    let manifest_bot_id = resolve_plugin_manifest_companion_bot_id(&verified_rec.manifest);
+    let seed_owner_bot_id = options
+        .owner_bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(manifest_bot_id);
 
     for asset in &automations {
         let wf_id = plugin_scoped_workflow_id(&verified_rec.slug, &asset.spec.id);
@@ -263,7 +276,17 @@ pub fn sync_installed_plugin_automations(
             .unwrap_or(asset.spec.deliver_to_chat);
         active_ids.insert(wf_id.clone());
 
-        if existing_ids.contains(&wf_id) {
+        if let Some(prev_rec) = existing_by_id.get(&wf_id) {
+            let has_existing_bot = prev_rec
+                .owner_bot_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let owner_bot_patch = if has_existing_bot {
+                None
+            } else {
+                seed_owner_bot_id.clone().map(Some)
+            };
             workflow_service
                 .update_workflow(
                     &wf_id,
@@ -280,6 +303,7 @@ pub fn sync_installed_plugin_automations(
                         source_plugin_app_id: Some(Some(app_id.to_string())),
                         source_plugin_automation_id: Some(Some(asset.spec.id.clone())),
                         has_plugin_ui: Some(has_plugin_ui),
+                        owner_bot_id: owner_bot_patch,
                     },
                 )
                 .map_err(|e| format!("failed updating plugin workflow `{wf_id}`: {e}"))?;
@@ -287,7 +311,7 @@ pub fn sync_installed_plugin_automations(
         } else {
             workflow_service
                 .create_workflow(CreateWorkflowInput {
-                    owner_bot_id: options.owner_bot_id.clone(),
+                    owner_bot_id: seed_owner_bot_id.clone(),
                     owner_user_id: options.owner_user_id.clone(),
                     target_chat_id: options.target_chat_id,
                     deliver_to_chat,
@@ -313,6 +337,21 @@ pub fn sync_installed_plugin_automations(
     }
 
     Ok(report)
+}
+
+fn resolve_plugin_manifest_companion_bot_id(
+    manifest: &super::manifest::FabushiAppManifestV1,
+) -> Option<String> {
+    if let Some(bot_uid) = manifest.author.creator_bot_user_id.filter(|id| *id > 0) {
+        return Some(bot_uid.to_string());
+    }
+    manifest
+        .compat
+        .as_ref()
+        .and_then(|c| c.bot_username.as_deref())
+        .map(|u| u.trim().trim_start_matches('@').trim())
+        .filter(|u| !u.is_empty())
+        .map(ToString::to_string)
 }
 
 /// Enables or disables all scheduled workflows owned by `app_id` (e.g. when disabling,

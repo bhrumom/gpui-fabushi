@@ -85,9 +85,8 @@ impl OpenBotPage {
     }
 }
 
-/// Exact 7 pinnable pages in `PageRail` (`PageRail.tsx:L454-L462`).
-pub const PAGE_RAIL_PINNABLE_PAGES: [OpenBotPage; 7] = [
-    OpenBotPage::Workflows,
+/// Pinnable pages in `PageRail` (retired `Workflows` is excluded).
+pub const PAGE_RAIL_PINNABLE_PAGES: [OpenBotPage; 6] = [
     OpenBotPage::Tasks,
     OpenBotPage::Schedule,
     OpenBotPage::Usage,
@@ -96,10 +95,9 @@ pub const PAGE_RAIL_PINNABLE_PAGES: [OpenBotPage; 7] = [
     OpenBotPage::Crm,
 ];
 
-/// Default 5 pinned pages on initial workspace load (`TEST-T1-OB-F14-01`).
-pub const PAGE_RAIL_DEFAULT_PINNED_PAGES: [OpenBotPage; 5] = [
+/// Default pinned pages on initial workspace load.
+pub const PAGE_RAIL_DEFAULT_PINNED_PAGES: [OpenBotPage; 4] = [
     OpenBotPage::Tasks,
-    OpenBotPage::Workflows,
     OpenBotPage::Usage,
     OpenBotPage::Library,
     OpenBotPage::Crm,

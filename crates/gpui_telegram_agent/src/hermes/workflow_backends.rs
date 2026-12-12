@@ -1221,11 +1221,7 @@ fn build_bound_plugins_context_section(
         .filter(|s| !s.is_empty());
 
     let workflow_svc = engine.workflow_service();
-    let apps_root = workflow_svc
-        .workflows_root()
-        .parent()
-        .unwrap_or_else(|| workflow_svc.workflows_root())
-        .join("apps");
+    let apps_root = workflow_svc.apps_root();
     let installer = apps_root
         .join("registry.json")
         .is_file()

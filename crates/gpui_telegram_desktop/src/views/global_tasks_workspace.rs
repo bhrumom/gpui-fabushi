@@ -991,8 +991,8 @@ impl Render for GlobalTasksWorkspace {
                                         .text_color(rgb(pal.text_primary))
                                         .child(tr_str(
                                             &lang,
-                                            "已与 Fabushi 自动化工作台实时同步",
-                                            "Synced with Fabushi Automations Studio",
+                                            "已与 Fabushi 插件与本地调度实时同步",
+                                            "Synced with Fabushi Plugins & Local Scheduler",
                                         )),
                                 )
                                 .child(
@@ -1001,33 +1001,10 @@ impl Render for GlobalTasksWorkspace {
                                         .text_color(rgb(pal.text_secondary))
                                         .child(tr_str(
                                             &lang,
-                                            "可在「自动化」中统一编辑 0-Token PEP 723 脚本、导入/导出 .zip 自动化插件并查看完整运行时间线。",
-                                            "Manage 0-Token PEP 723 scripts, .zip automation plugins, and full run timelines in Automations Studio.",
+                                            "可在「插件」中统一管理自动化插件与 0-Token 脚本，并在此创建定时任务与查看运行状态。",
+                                            "Manage automation plugins and 0-Token scripts in Plugins, and schedule or monitor runs here.",
                                         )),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .px(px(11.0))
-                                .py(px(5.5))
-                                .rounded(px(7.0))
-                                .bg(rgb(pal.accent))
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.active_button_fg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.pending_action = Some(
-                                            TasksWorkspaceAction::OpenAutomationsStudio {
-                                                workflow_id: None,
-                                            },
-                                        );
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(tr_str(&lang, "打开自动化工作台 →", "Open Automations →")),
                         )
                         .into_any_element(),
                 );
@@ -1423,8 +1400,8 @@ impl Render for GlobalTasksWorkspace {
                             .to_string(),
                         tr_str(
                             &lang,
-                            "当前暂无内部定时工作流。可在上方直接创建，或在对话/「工作流」画布中蒸馏生成 0 Token 自动化工作流。",
-                            "No internal scheduled workflows yet. Create one above or distill a 0-Token workflow in chat or Workflows Studio.",
+                            "当前暂无内部定时工作流。可在上方直接创建，或在对话/「插件」中导入或蒸馏生成 0 Token 自动化插件。",
+                            "No internal scheduled workflows yet. Create one above or import/distill a 0-Token automation plugin in chat or Plugins.",
                         )
                         .to_string(),
                     ));
@@ -1434,7 +1411,6 @@ impl Render for GlobalTasksWorkspace {
                         let id_run = item.id.clone();
                         let id_tog = item.id.clone();
                         let id_del = item.id.clone();
-                        let id_studio = item.id.clone();
                         let plugin_ui_app = item
                             .has_plugin_ui
                             .then(|| item.source_plugin_app_id.clone())
@@ -1752,30 +1728,6 @@ impl Render for GlobalTasksWorkspace {
                                             tr_str(&lang, "恢复", "Resume")
                                         }),
                                 )
-                                .when(is_local, |el| {
-                                    el.child(
-                                        div()
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(pal.input_bg))
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(pal.accent))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.pending_action = Some(
-                                                        TasksWorkspaceAction::OpenAutomationsStudio {
-                                                            workflow_id: Some(id_studio.clone()),
-                                                        },
-                                                    );
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(tr_str(&lang, "工作台详情 →", "Open in Studio →")),
-                                    )
-                                })
                                 .when_some(plugin_ui_app, |el, app_id| {
                                     el.child(
                                         div()

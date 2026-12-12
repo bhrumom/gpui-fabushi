@@ -36,8 +36,20 @@ pub enum SettingsSectionType {
     Computers,
     AiProviders,
     Browser,
+    Plugins,
     Language,
     Search,
+}
+
+/// Sub-tabs displayed inside the Settings -> Plugins management page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsPluginsTab {
+    #[default]
+    Plugins,
+    Apps,
+    Assistants,
+    Mcp,
+    Skills,
 }
 
 impl SettingsSectionType {
@@ -69,6 +81,7 @@ impl SettingsSectionType {
             Self::Computers => "computers",
             Self::AiProviders => "ai_providers",
             Self::Browser => "browser",
+            Self::Plugins => "plugins",
             Self::Language => "language",
             Self::Search => "search",
         }
@@ -107,6 +120,7 @@ impl SettingsSectionType {
                 Self::Computers => "电脑",
                 Self::AiProviders => "服务商",
                 Self::Browser => "浏览器",
+                Self::Plugins => "插件",
                 Self::Language => "语言",
                 Self::Search => "搜索设置",
             }
@@ -138,6 +152,7 @@ impl SettingsSectionType {
                 Self::Computers => "Computers",
                 Self::AiProviders => "Providers",
                 Self::Browser => "Browser",
+                Self::Plugins => "Plugins",
                 Self::Language => "Language",
                 Self::Search => "Search Settings",
             }
@@ -184,6 +199,7 @@ impl SettingsSectionType {
                 Self::AiProviders => "管理 AI 订阅、模型供应商、路由组与脱敏导入。",
                 Self::Computers => "连接并管理本地与云端远程电脑及协助会话。",
                 Self::Browser => "管理内置 Chromium 引擎、链接打开方式、搜索引擎、数据导入与站点权限。",
+                Self::Plugins => "管理插件、应用、助手、MCP 和技能",
                 Self::Advanced => "检查软件更新、管理本地存储、网络代理与系统集成。",
                 Self::LocalStorage => "查看媒体缓存磁盘占用、配额上限并清理临时文件。",
                 Self::PowerSaving => "在低电量时自动减少动画与媒体自动播放以节省能耗。",
@@ -215,6 +231,7 @@ impl SettingsSectionType {
                 Self::AiProviders => "Manage AI subscriptions, model providers, routing, and privacy redaction.",
                 Self::Computers => "Connect and manage remote computers, terminals, and assist sessions.",
                 Self::Browser => "Manage the built-in Chromium engine, link handling, search engine, import, and site permissions.",
+                Self::Plugins => "Manage plugins, apps, assistants, MCP, and skills",
                 Self::Advanced => "Keep Fabushi up to date, manage storage, proxy, and system integration.",
                 Self::LocalStorage => "Inspect media cache disk usage, limits, and clear cached files.",
                 Self::PowerSaving => "Reduce animations and media autoplay to conserve battery life.",
@@ -228,7 +245,7 @@ impl SettingsSectionType {
         }
     }
 
-    /// Returns `true` if this section is one of the 12 top-level destinations shown in the left rail.
+    /// Returns `true` if this section is one of the top-level destinations shown in the left rail.
     pub fn is_top_level_nav_tab(&self) -> bool {
         matches!(
             self,
@@ -244,6 +261,7 @@ impl SettingsSectionType {
                 | Self::Computers
                 | Self::Browser
                 | Self::Advanced
+                | Self::Plugins
         )
     }
 
@@ -289,6 +307,7 @@ impl SettingsSectionType {
             Self::Computers => "💻",
             Self::AiProviders => "🤖",
             Self::Browser => "🌐",
+            Self::Plugins => "🔌",
             Self::Language => "🗣️",
             Self::Search => "🔍",
         }
@@ -318,6 +337,7 @@ impl SettingsSectionType {
             Self::Computers => IconName::ComputerDesktop,
             Self::AiProviders => IconName::HubSparkles,
             Self::Browser => IconName::CommunityGlobe,
+            Self::Plugins => IconName::MarketplacePlug,
             Self::Language => IconName::Translate,
             Self::Search => IconName::Search,
         }

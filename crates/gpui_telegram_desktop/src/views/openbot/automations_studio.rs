@@ -1095,6 +1095,7 @@ impl AutomationsStudioState {
                 enabled: None,
                 target_chat_id: Some(target_chat_id),
                 deliver_to_chat: Some(deliver_to_chat),
+                owner_bot_id: None,
                 ..Default::default()
             },
         )
@@ -1408,6 +1409,7 @@ fn apply_self_heal_proposal(
         workflow_id,
         UpdateWorkflowInput {
             workflow: Some(updated_wf),
+            owner_bot_id: None,
             ..Default::default()
         },
     )

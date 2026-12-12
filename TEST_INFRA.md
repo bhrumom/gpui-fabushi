@@ -5451,3 +5451,32 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+### v2.56.0 — Unified Codex-Style Plugins Hub, Settings Plugins/Apps/Assistants/MCP/Skills Manager, Workflow UI Removal & Automation Plugin Mini-App Unification (2026-12-12, Append-Only)
+- **Scope**: Rebased cleanly atop `v2.55.0` (`ffade76e`):
+  - **Layer 1 Kernel, Agent, CLI & Server (`fabushi_harness`, `gpui_telegram_agent`, `gpui_telegram_cli`, `gpui_telegram_server`)**:
+    - Added pure-Rust zero-external-URL interactive Mini-App HTML generator [`crates/fabushi_harness/src/apps/automation_miniapp_ui.rs`](crates/fabushi_harness/src/apps/automation_miniapp_ui.rs) (`synthesize_automation_miniapp_html`, 321 lines, strict HTML/JS escaping & BiDi stripping) wired into `package_workflow_record_as_plugin_with_options` in `crates/fabushi_harness/src/apps/automation_packager.rs` (788 lines) along with `companion_bot_user_id` & `companion_bot_username` embedding.
+    - Added real plugin disable lifecycle `FabushiAppInstaller::disable_app` in `crates/fabushi_harness/src/apps/installer.rs` (793 lines, strictly ≤ 800) + `DesktopFappHost::disable_app` + `FappManageAction::Disable`.
+    - Fixed live Desktop/Agent `apps_root` path-split via `FabushiWorkflowService::with_apps_root` / `apps_root()` (`workflows/service.rs`, 757 lines) and added durable `owner_bot_id` update persistence (`workflows/service_types.rs`, `apps/automation_lifecycle.rs`, `workflow_tools.rs`, `workflow_backends.rs`, `toolsets.rs`, `routes/fabushi_workflows.rs`).
+    - Wired automatic plugin automation sync on `fabushi app install` in `crates/gpui_telegram_cli/src/app_commands.rs` (zero `gpui_telegram_desktop` dependency; H5 PASS).
+  - **Desktop UI Overhaul (`gpui_telegram_desktop`)**:
+    - Completely removed standalone Workflows (`工作流`) UI and entrypoints across `apple_sidebar.rs` (`DEFAULT_PINNED_SECTIONS = [Community, RemoteComputer]`, `PINNABLE_SECTIONS` = 9 items, R5 `OPENBOT_PAGE_RAIL_WIDTH = 52.0` untouched), `shell_composer_actions.rs`, `inspector_tabs.rs` (`BotCompanionTab` default → `Knowledge`), `shell_bot_fusion.rs`, `bot_computer_inspector.rs`, `global_tasks_workspace.rs`, `shell_hermes_studio_sync.rs`, `shell_community.rs`, `shell.rs`, and `views/openbot/*`.
+    - Renamed `市场` → **`插件`** (`Plugins`) and rebuilt the directory into a spacious single-column two-col Codex Desktop layout (`views/content_hub/codex_plugins_view.rs`, `marketplace_state.rs`, `marketplace_view.rs`, `mod.rs`): top pill search, refresh, monochrome `添加 ∨` dropdown, 4 clean pill tabs (**`插件 | 应用 | 助手 | 技能`** separating Plugins from Mini-Apps while unifying Assistants and Personal/System Skills), top-right **`管理 ↗`**, and whisper-soft 2-column borderless rows with `+`/`✓`.
+    - Added **`设置 → 集成 → 插件`** (`SettingsSectionType::Plugins`, `SettingsPluginsTab`, `views/settings/sections/settings_plugins.rs`, `settings_router*.rs`) with `浏览目录` / `添加 ∨`, 5 live-count tabs (`插件 / 应用 / 助手 / MCP / 技能`), instant search, real macOS blue/slate toggle switches, and expandable `>` detail drawers wired end-to-end in `shell_observers.rs`, `shell_content_hub.rs`, `shell_marketplace.rs`, and `shell_fapp_host.rs` (including universal Companion Bot resolution across all `.zip`/`.fapp` plugins and live `hub.marketplace.{bots,personal_skills}` sync).
+    - Added `#[serde(alias = "new")]` on `WhatsNewGroupType::Added` in `crates/gpui_telegram_desktop/src/app/whats_new.rs` and bumped lockstep `v2.56.0` across `Cargo.toml`, `Cargo.lock` (17 workspace-versioned crates), macOS/Windows installers, and bilingual `whats_new_releases.json`.
+- **Automated Verification Executed (`v2.56.0` post-rebase atop `ffade76e`, `CARGO_BUILD_JOBS=2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p fabushi_harness --lib apps:: -- --test-threads=2`: **91 / 91 PASS** (plus `apps::tests_automation_miniapp` **5 / 5 PASS** incl. `installer_disable_and_reenable_plugin_roundtrip` and `workflows::tests` **24 / 24 PASS**).
+  - `cargo test --offline -p gpui_telegram_agent --lib workflow -- --test-threads=2`: **16 / 16 PASS**.
+  - `cargo test --offline -p gpui_telegram_cli -- --test-threads=2`: **65 / 65 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --lib fapp_host -- --test-threads=2`: **38 / 38 PASS**; `--lib automations_studio`: **4 / 4 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests --test openbot_marketplace_alignment_tests --test milestone_3_settings_regression_tests --test native_bot_fusion_tests --test point_and_chat_desktop_tests -- --test-threads=2`: **41 / 41 PASS** (`12 + 5 + 10 + 7 + 7`, verifying `v2.56.0` `whats_new_releases.json` parity, `插件` sidebar/tab contracts, Point and Chat non-regression, and all settings/bot-fusion contracts).
+  - `cargo test --offline -p gpui_telegram_desktop --test account_isolation_e2e --test desktop_text_input_ime_tests -- --test-threads=2`: **11 / 11 PASS** (`3 + 8`).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`v2.56.0`, `0` errors).
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (17 files).
+- **Mandatory Delivery Guardrails (`v2.56.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

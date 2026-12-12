@@ -11,20 +11,26 @@ use std::sync::Arc;
 
 use fabushi_harness::apps::manifest::FabushiAppManifestV1;
 use fabushi_harness::apps::{
-    AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppDistributionKind, AppEntrypointsSpec,
-    AppNetworkPolicy, AppPlatform, AppStorageStore, AppTrustTier, FABUSHI_APP_SCHEMA_V1,
-    FABUSHI_HOST_API_VERSION, FabushiAppInstaller, FappPackageBuilder, FappVerificationPolicy,
-    HeadlessWasmOutcome, HostBridgeDispatcher, INTEGRITY_PATH, InstallOptions, InstalledAppStatus,
-    InstallerError, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES,
-    MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, SIGNATURE_PATH,
-    SlashCommandContribution, extract_standard_archive, generate_ed25519_keypair,
-    inspect_and_verify_fapp, init_miniapp_git_repo, normalize_plugin_archive_for_local_install,
-    sha256_hex, signing_key_from_hex, validate_manifest, validate_safe_archive_rel_path,
-    verify_bytes_sha256_ct, verifying_key_from_hex,
+    AUTOMATIONS_MANIFEST_PATH, AppAuthorSpec, AppCapabilitiesSpec, AppContributions,
+    AppDistributionKind, AppEntrypointsSpec, AppNetworkPolicy, AppPlatform, AppStorageStore,
+    AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION, FabushiAppInstaller,
+    FappPackageBuilder, FappVerificationPolicy, HeadlessWasmOutcome, HostBridgeDispatcher,
+    INTEGRITY_PATH, InstallOptions, InstalledAppRecord, InstalledAppStatus, InstallerError,
+    MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES, MAX_FAPP_SINGLE_FILE_BYTES,
+    MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, PluginAutomationSyncOptions,
+    PluginAutomationSyncReport, SIGNATURE_PATH, SlashCommandContribution,
+    extract_standard_archive, generate_ed25519_keypair, init_miniapp_git_repo,
+    inspect_and_verify_fapp, is_bundled_script_path, normalize_plugin_archive_for_local_install,
+    sha256_hex, signing_key_from_hex, sync_installed_plugin_automations, validate_manifest,
+    validate_safe_archive_rel_path, verify_bytes_sha256_ct, verifying_key_from_hex,
 };
 use fabushi_harness::miniapp::{
     DEFAULT_HEADLESS_MAX_FILE_BYTES, WebMcpFileResolutionPolicy,
     resolve_webmcp_file_arguments_staged,
+};
+use fabushi_harness::{
+    BrandConfigPaths, BrandEnvResolver, ExecutionSurface, FabushiStateDb, FabushiWorkflowService,
+    SafeWorkflowHttpClient, VaultWorkflowSecretResolver,
 };
 use fabushi_miniapp::flagship_fapp::{
     FLAGSHIP_APP_ID, FLAGSHIP_APP_VERSION, FLAGSHIP_BUILTIN_KEY_ID, FLAGSHIP_DEFAULT_SIGNED_AT,
@@ -57,6 +63,124 @@ fn open_installer(apps_dir: Option<&str>) -> Result<FabushiAppInstaller, CliErro
     match apps_dir {
         Some(dir) => FabushiAppInstaller::open(PathBuf::from(dir)).map_err(map_inst_err),
         None => FabushiAppInstaller::open_default().map_err(map_inst_err),
+    }
+}
+
+fn resolve_cli_workflow_data_dir_for_apps(
+    installer: &FabushiAppInstaller,
+    explicit_apps_dir: Option<&str>,
+) -> PathBuf {
+    if explicit_apps_dir.is_some() {
+        return installer
+            .apps_root()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| installer.apps_root().to_path_buf());
+    }
+    if let Some(resolved) = BrandEnvResolver::resolve("DATA_DIR") {
+        let trimmed = resolved.value.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(paths) = BrandConfigPaths::detect() {
+        let primary_dir = paths.primary_config_dir();
+        if !primary_dir.join("fabushi_state.db").is_file() {
+            let breadcrumb = primary_dir.join("last_desktop_data_dir.txt");
+            if let Ok(raw) = fs::read_to_string(&breadcrumb) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let cand = PathBuf::from(trimmed);
+                    if cand.is_absolute() && cand.join("fabushi_state.db").is_file() {
+                        return cand;
+                    }
+                }
+            }
+        }
+        return primary_dir.to_path_buf();
+    }
+    installer
+        .apps_root()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| installer.apps_root().to_path_buf())
+}
+
+fn installed_record_has_automations_or_scripts(rec: &InstalledAppRecord) -> bool {
+    rec.file_hashes.keys().any(|p| {
+        p == AUTOMATIONS_MANIFEST_PATH
+            || ((p.starts_with("automations/") || p.starts_with("workflows/"))
+                && p.ends_with(".json"))
+            || is_bundled_script_path(p)
+    })
+}
+
+fn sync_cli_installed_plugin_automations(
+    installer: &FabushiAppInstaller,
+    explicit_apps_dir: Option<&str>,
+    app_id: &str,
+) -> Result<PluginAutomationSyncReport, CliError> {
+    let data_dir = resolve_cli_workflow_data_dir_for_apps(installer, explicit_apps_dir);
+    fs::create_dir_all(&data_dir).map_err(|e| {
+        CliError::Execution(format!(
+            "create Fabushi data directory {}: {e}",
+            data_dir.display()
+        ))
+    })?;
+    let workflows_root = data_dir.join("workflows");
+    fs::create_dir_all(&workflows_root).map_err(|e| {
+        CliError::Execution(format!(
+            "create Fabushi workflows directory {}: {e}",
+            workflows_root.display()
+        ))
+    })?;
+    let state_db = Arc::new(
+        FabushiStateDb::open(data_dir.join("fabushi_state.db"))
+            .map_err(|e| CliError::Execution(format!("open FabushiStateDb: {e}")))?,
+    );
+    let mut wf_service = FabushiWorkflowService::new(state_db, workflows_root)
+        .with_apps_root(installer.apps_root().to_path_buf())
+        .with_default_surface(ExecutionSurface::Desktop)
+        .with_secret_resolver(Arc::new(
+            VaultWorkflowSecretResolver::open_default_os_keyring(),
+        ));
+    if let Ok(http) = SafeWorkflowHttpClient::default_client() {
+        wf_service = wf_service.with_http_client(Arc::new(http));
+    }
+    sync_installed_plugin_automations(
+        installer,
+        &wf_service,
+        app_id,
+        &PluginAutomationSyncOptions::default(),
+    )
+    .map_err(CliError::Execution)
+}
+
+fn format_automation_sync_notice(report: &PluginAutomationSyncReport) -> Option<String> {
+    let mut parts = Vec::new();
+    if !report.registered_workflow_ids.is_empty() {
+        parts.push(format!(
+            "registered {} ({})",
+            report.registered_workflow_ids.len(),
+            report.registered_workflow_ids.join(", ")
+        ));
+    }
+    if !report.updated_workflow_ids.is_empty() {
+        parts.push(format!(
+            "updated {} ({})",
+            report.updated_workflow_ids.len(),
+            report.updated_workflow_ids.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Synced plugin automations for `{}`: {}",
+            report.app_id,
+            parts.join("; ")
+        ))
     }
 }
 
@@ -630,15 +754,13 @@ pub async fn execute_fapp_op(
             };
             let extracted =
                 extract_standard_archive(&bytes, Some(&package)).map_err(map_pkg_err)?;
-            if extracted.had_integrity_or_signature {
+            let (outcome, mut val) = if extracted.had_integrity_or_signature {
                 let outcome = installer
                     .install_from_bytes(&bytes, &policy, &install_opts)
                     .map_err(map_inst_err)?;
-                render(
-                    opts,
-                    serde_json::to_value(&outcome)
-                        .map_err(|e| CliError::Execution(e.to_string()))?,
-                )
+                let val = serde_json::to_value(&outcome)
+                    .map_err(|e| CliError::Execution(e.to_string()))?;
+                (outcome, val)
             } else {
                 let (outcome, normalized) = installer
                     .install_standard_archive(&bytes, Some(&package), &policy, &install_opts)
@@ -675,6 +797,36 @@ pub async fn execute_fapp_op(
                         ),
                     );
                 }
+                (outcome, val)
+            };
+
+            let mut sync_notice: Option<String> = None;
+            if installed_record_has_automations_or_scripts(&outcome.record) {
+                let sync_report = sync_cli_installed_plugin_automations(
+                    &installer,
+                    apps_dir.as_deref(),
+                    &outcome.record.app_id,
+                )?;
+                sync_notice = format_automation_sync_notice(&sync_report);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "automationSync".to_string(),
+                        serde_json::to_value(&sync_report)
+                            .map_err(|e| CliError::Execution(e.to_string()))?,
+                    );
+                    if let Some(ref notice) = sync_notice {
+                        obj.insert("automationSyncNotice".to_string(), json!(notice));
+                    }
+                }
+            }
+
+            if opts.output_format == Some(OutputFormat::Text) {
+                let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                match sync_notice {
+                    Some(notice) => Ok(CliOutcome::ok(format!("{notice}\n{pretty}"))),
+                    None => Ok(CliOutcome::ok(pretty)),
+                }
+            } else {
                 render(opts, val)
             }
         }

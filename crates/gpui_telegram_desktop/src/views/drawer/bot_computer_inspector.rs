@@ -2454,7 +2454,7 @@ const QUICK_BOT_SKILLS: [(&str, &str, &str, &str); 4] = [
     ),
 ];
 
-/// Native OpenBot + Orca capabilities fused directly inside the Bot Inspector (`记忆 / 技能 / 定时任务 / 工作流`).
+/// Native Fabushi capabilities fused directly inside the Bot Inspector (`记忆 / 技能 / 定时任务`).
 fn render_bot_fusion_inspector_sections(
     inspector: &ContextInspector,
     pal: TdesktopThemePalette,
@@ -2466,7 +2466,6 @@ fn render_bot_fusion_inspector_sections(
     let mem_collapsed = inspector.is_section_collapsed("bot-sec-memory");
     let skills_collapsed = inspector.is_section_collapsed("bot-sec-skills");
     let routines_collapsed = inspector.is_section_collapsed("bot-sec-routines");
-    let wf_collapsed = inspector.is_section_collapsed("bot-sec-workflows");
 
     let (mem_text, mem_preedit) = if let Some(ref ctrl) = inspector.memory_input {
         ctrl.read(cx)
@@ -3009,148 +3008,6 @@ fn render_bot_fusion_inspector_sections(
         );
     }
 
-    // 4. Workflows section
-    let wf_title = format!(
-        "{} ({})",
-        tr_str(lang, "工作流与画布", "Workflows & Canvas"),
-        snap.workflows.len()
-    );
-    let mut wf_sec = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(muse_collapsible_header(
-            "bot-sec-workflows-hdr",
-            "bot-sec-workflows",
-            &wf_title,
-            wf_collapsed,
-            pal,
-            cx,
-        ));
-    if !wf_collapsed {
-        for (idx, wf) in snap.workflows.iter().take(4).enumerate() {
-            let wid = wf.id.clone();
-            let status_txt = wf
-                .last_run_status
-                .clone()
-                .unwrap_or_else(|| format!("{} steps", wf.step_count));
-            wf_sec = wf_sec.child(
-                div()
-                    .id(SharedString::from(format!("bot-fusion-wf-row-{idx}")))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(pal.input_bg))
-                    .border_1()
-                    .border_color(pal.separator_rgba())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .truncate()
-                                    .child(wf.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .truncate()
-                                    .child(status_txt),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("bot-fusion-wf-run-{idx}")))
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.accent))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.pending_action = Some(InspectorAction::RunBotWorkflow {
-                                        workflow_id: wid.clone(),
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tr_str(lang, "▶ 运行", "▶ Run")),
-                    ),
-            );
-        }
-
-        wf_sec = wf_sec.child(
-            div()
-                .px(px(4.0))
-                .flex()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id("bot-fusion-wf-create-starter")
-                        .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(999.0))
-                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
-                        .border_1()
-                        .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.28))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.pending_action = Some(InspectorAction::CreateStarterWorkflow);
-                                cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "+ 新建审批工作流", "+ New Approval Flow")),
-                )
-                .child(
-                    div()
-                        .id("bot-fusion-wf-open-companion")
-                        .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(999.0))
-                        .bg(rgb(pal.input_bg))
-                        .border_1()
-                        .border_color(pal.separator_rgba())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(pal.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.pending_action = Some(InspectorAction::OpenBotCompanion(
-                                    BotCompanionTab::Workflow,
-                                ));
-                                cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "打开伴生工作台", "Open Workbench")),
-                ),
-        );
-    }
-
     div()
         .w_full()
         .flex()
@@ -3159,7 +3016,6 @@ fn render_bot_fusion_inspector_sections(
         .child(mem_sec)
         .child(skills_sec)
         .child(routines_sec)
-        .child(wf_sec)
         .into_any_element()
 }
 
@@ -6412,24 +6268,6 @@ pub fn render_openbot_bot_settings_root(
                         );
                     }
                 }
-                activity_sec = activity_sec.child(dot_row(
-                    cx,
-                    "openbot-bot-workflows-row".into(),
-                    OpenBotStageIcon::Workflow,
-                    tr_str(lang, "工作流", "Workflows").to_string(),
-                    Some(if snap.workflows.is_empty() {
-                        tr_str(lang, "创建多步骤审批流", "Build multi-step flows").to_string()
-                    } else if is_zh {
-                        format!("{} 个工作流", snap.workflows.len())
-                    } else {
-                        format!("{} workflows", snap.workflows.len())
-                    }),
-                    Some(format!("{}", snap.workflows.len())),
-                    true,
-                    Box::new(|this, _| {
-                        let _ = this.open_bot_subpage(OpenBotSettingsSubpage::Workflows);
-                    }),
-                ));
             }
 
             // Devices, Usage, Apps & Actions (Dot "设备" + OpenBot "Does")
@@ -8539,129 +8377,52 @@ pub fn render_openbot_bot_subpage(
                 .into_any_element()
         }
         OpenBotSettingsSubpage::Workflows => {
-            let mut rows: Vec<AnyElement> = snap
-                .workflows
-                .iter()
-                .enumerate()
-                .map(|(idx, wf)| {
-                    let wid = wf.id.clone();
-                    div()
-                        .id(SharedString::from(format!("openbot-bot-wf-{idx}")))
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(13.0))
-                                .text_color(ob.text_primary())
-                                .truncate()
-                                .child(wf.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("bot-fusion-wf-run-{idx}")))
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .bg(ob.bg_control_hover())
-                                .text_size(px(11.5))
-                                .text_color(ob.text_primary())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.pending_action =
-                                            Some(InspectorAction::RunBotWorkflow {
-                                                workflow_id: wid.clone(),
-                                            });
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(tr_str(lang, "▶ 运行", "▶ Run")),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            if rows.is_empty() {
-                rows.push(
-                    div()
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_muted())
-                        .child(tr_str(lang, "暂无审批工作流。", "No workflows yet."))
-                        .into_any_element(),
-                );
-            }
             div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
                 .child(ob_inset_group(
-                    tr_str(lang, "DAG 工作流", "Workflows"),
+                    tr_str(lang, "插件与自动化", "Plugins & Automations"),
                     &ob,
-                    rows,
+                    vec![
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(12.5))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(
+                                lang,
+                                "工作流能力已统一收口至「插件」，可在「插件」页面统一管理自动化插件与定时能力。",
+                                "Workflow capabilities are now unified under Plugins. Manage automation plugins and schedules in Plugins.",
+                            ))
+                            .into_any_element(),
+                    ],
                 ))
                 .child(
                     div()
+                        .id("openbot-bot-workflows-open-plugins")
+                        .cursor_pointer()
+                        .w_full()
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("bot-fusion-wf-create-starter")
-                                .cursor_pointer()
-                                .flex_1()
-                                .py(px(7.0))
-                                .rounded(px(7.0))
-                                .bg(ob.bg_control_hover())
-                                .border_1()
-                                .border_color(ob.border_strong_hairline())
-                                .flex()
-                                .justify_center()
-                                .text_size(px(12.0))
-                                .text_color(ob.text_primary())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.pending_action =
-                                            Some(InspectorAction::CreateStarterWorkflow);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(tr_str(lang, "+ 新建审批流", "+ New Flow")),
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.pending_openbot_action =
+                                    Some(OpenBotInspectorAction::OpenWorkflowsPage);
+                                cx.notify();
+                            }),
                         )
-                        .child(
-                            div()
-                                .id("bot-fusion-wf-open-companion")
-                                .cursor_pointer()
-                                .flex_1()
-                                .py(px(7.0))
-                                .rounded(px(7.0))
-                                .bg(ob.bg_surface())
-                                .border_1()
-                                .border_color(ob.border_hairline())
-                                .flex()
-                                .justify_center()
-                                .text_size(px(12.0))
-                                .text_color(ob.text_secondary())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.pending_openbot_action =
-                                            Some(OpenBotInspectorAction::OpenWorkflowsPage);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(tr_str(lang, "打开工作流画布", "Open Workflows")),
-                        ),
+                        .child(tr_str(lang, "前往「插件」", "Open Plugins")),
                 )
                 .into_any_element()
         }

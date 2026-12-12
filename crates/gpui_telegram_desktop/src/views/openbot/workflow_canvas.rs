@@ -245,12 +245,12 @@ pub enum WorkflowSubToolPanel {
     Shape,
 }
 
-/// Active presentation mode inside `OpenBotPage::Workflows` (`画布编排` ↔ `列表与历史`).
+/// Active presentation mode inside `OpenBotPage::Workflows` (defaults to unified Shortcuts / Automations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkflowStudioViewMode {
-    #[default]
     Canvas,
+    #[default]
     Automations,
 }
 
@@ -266,6 +266,16 @@ pub struct InstalledPluginPickerItem {
     pub has_zero_token_automations: bool,
     #[serde(default)]
     pub automation_ids: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub companion_bot_id: Option<String>,
+    #[serde(default)]
+    pub companion_bot_username: Option<String>,
 }
 
 /// Pending edge-wiring origin when connecting a node's output port to a target input port.
@@ -535,7 +545,7 @@ impl WorkflowCanvasState {
             import_error: None,
             available_agents: Vec::new(),
             available_plugins: Vec::new(),
-            view_mode: WorkflowStudioViewMode::Canvas,
+            view_mode: WorkflowStudioViewMode::Automations,
             pending_approval: None,
             window_topbar_hosted: false,
             pointer_drag: None,

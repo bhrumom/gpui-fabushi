@@ -179,7 +179,7 @@ fn test_desktop_account_storage_layout_hermetic_sandboxes_and_owner_verified_leg
     let mut legacy_prefs = AppPreferences::default();
     legacy_prefs.local_passcode_hash = Some("hashed_alice_pin".to_string());
     legacy_prefs.save_to_dir(root).expect("save legacy prefs");
-    save_page_rail_pins(root, &[AppleSidebarSection::Workflows]).expect("save alice pins");
+    save_page_rail_pins(root, &[AppleSidebarSection::Usage]).expect("save alice pins");
     fs::create_dir_all(root.join("orca_u1001")).expect("mkdir legacy orca");
     fs::write(root.join("orca_u1001").join("marker.txt"), "alice-orca").expect("write orca marker");
 
@@ -205,7 +205,7 @@ fn test_desktop_account_storage_layout_hermetic_sandboxes_and_owner_verified_leg
     assert!(dir_a.join("orca").join("marker.txt").exists());
     assert_eq!(
         load_page_rail_pins(&dir_a),
-        vec![AppleSidebarSection::Workflows]
+        vec![AppleSidebarSection::Usage]
     );
 
     let rt_a =
@@ -291,7 +291,7 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         s.preferences
             .save_to_dir(&s.preferences_dir)
             .expect("save alice prefs");
-        save_page_rail_pins(&s.preferences_dir, &[AppleSidebarSection::Workflows])
+        save_page_rail_pins(&s.preferences_dir, &[AppleSidebarSection::Usage])
             .expect("save alice pins");
         s.inspector.update(cx, |insp, _| {
             insp.memory_draft = "Alice private memory".to_string();
@@ -393,7 +393,7 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         assert_eq!(s.stage.read(cx).active_chat_id, Some(5001));
         assert_eq!(
             s.apple_sidebar.read(cx).pinned_sections,
-            vec![AppleSidebarSection::Workflows]
+            vec![AppleSidebarSection::Usage]
         );
     }
     let bw_a_profile = shell.update(cx, |s, cx| {

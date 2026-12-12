@@ -378,11 +378,19 @@ impl FabushiLocalHarness {
         } else {
             storage_root.join("workflows")
         };
+        let apps_root = if ephemeral_state_db {
+            db_dir.join("apps")
+        } else if std::env::var("GPUI_OFFLINE_TEST").is_ok() {
+            storage_root.join("fapp_apps")
+        } else {
+            brand_paths.primary_file_for_write("apps")
+        };
         let (state_db, _recovery) = FabushiStateDb::open_with_recovery(db_path)?;
         let state_db = Arc::new(state_db);
         let workflow_browser_backend = Arc::new(DynamicBotBrowserWorkflowBackend::new_empty());
         let workflow_service = Arc::new(
             FabushiWorkflowService::new(Arc::clone(&state_db), workflows_root.clone())
+                .with_apps_root(apps_root)
                 .with_default_surface(ExecutionSurface::Desktop)
                 .with_browser_backend(
                     Arc::clone(&workflow_browser_backend) as Arc<dyn WorkflowBrowserBackend>

@@ -2,6 +2,11 @@
 //! `distill_automation_workflow`, `replay_browser_script_app`, and unified `cronjob_manage`
 //! routing) directly to the canonical Layer-1 `fabushi_harness::FabushiWorkflowService`
 //! and `bot-browser`.
+//!
+//! Fabushi workflows are **code-first automation plugins**: prefer concise PEP 723 Python /
+//! Node / Shell / BrowserScript / ComputerScript units crystallized into standard `.zip`
+//! automation plugins with a mounted Companion Bot and interactive Mini-App UI rather than
+//! complex multi-node visual DAG graphs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,9 +19,9 @@ use bot_browser::script_app::{
 };
 use chrono::Utc;
 use fabushi_harness::apps::{
-    AutomationPluginPackageRequest, FabushiAppInstaller, FappVerificationPolicy, InstallOptions,
-    InstallerError, PackagedAutomationPlugin, PluginAutomationSyncOptions,
-    package_automation_plugin, package_workflow_record_as_plugin, parse_pep723_metadata,
+    FabushiAppInstaller, FappVerificationPolicy, InstallOptions, InstallerError,
+    PackageWorkflowPluginOptions, PackagedAutomationPlugin, PluginAutomationSyncOptions,
+    package_workflow_record_as_plugin_with_options, parse_pep723_metadata,
     scan_script_content_safety, sync_installed_plugin_automations,
 };
 use fabushi_harness::{
@@ -653,6 +658,8 @@ fn inspect_workflow_script_contract(wf: &DurableWorkflow) -> Result<Value, Strin
 
     Ok(json!({
         "protocol": "fabushi.automation/v1",
+        "paradigm": "code_first_automation_plugin",
+        "recommendation": "Prefer concise PEP 723 Python / Node / Shell / BrowserScript / ComputerScript crystallized into a standard `.zip` automation plugin with a mounted Companion Bot and auto-generated Mini-App UI rather than multi-node DAG graphs.",
         "exit_codes": { "success": 0, "no_op_skip": 10, "needs_human_takeover": 20 },
         "scripts": script_summaries,
         "guidance": guidance,
@@ -661,7 +668,7 @@ fn inspect_workflow_script_contract(wf: &DurableWorkflow) -> Result<Value, Strin
 
 fn default_skill_markdown_for_workflow(wf: &DurableWorkflow, schedule_str: Option<&str>) -> String {
     let desc = if wf.description.trim().is_empty() {
-        format!("Automated Fabushi workflow `{}`.", wf.name)
+        format!("Code-first Fabushi automation plugin `{}`.", wf.name)
     } else {
         wf.description.trim().to_string()
     };
@@ -669,9 +676,40 @@ fn default_skill_markdown_for_workflow(wf: &DurableWorkflow, schedule_str: Optio
         .map(|s| format!("- Schedule: `{s}`\n"))
         .unwrap_or_default();
     format!(
-        "---\nname: {}\ndescription: {}\n---\n\n# {}\n\n{}\n\n## Automation Contract (`fabushi.automation/v1`)\n{}- Runtime: `{}` (zero-token deterministic execution)\n- Exit Codes: `0` success, `10` no-op skip (no notification spam), `20` human takeover checkpoint\n- I/O & State: `$FABUSHI_INPUT`, `$FABUSHI_OUTPUT`, `$FABUSHI_STATE_FILE`\n",
+        "---\nname: {}\ndescription: {}\n---\n\n# {}\n\n{}\n\n## Code-First Automation Plugin Contract (`fabushi.automation/v1`)\n{}- Runtime: `{}` (zero-token deterministic execution, optionally paired with a Companion Bot & interactive Mini-App UI)\n- Exit Codes: `0` success, `10` no-op skip (no notification spam), `20` human takeover checkpoint\n- I/O & State: `$FABUSHI_INPUT`, `$FABUSHI_OUTPUT`, `$FABUSHI_STATE_FILE`\n",
         wf.workflow_id, desc, wf.name, desc, sched_line, FABUSHI_INTERNAL_RUNTIME
     )
+}
+
+fn resolve_companion_bot_metadata(
+    args: &Value,
+    owner_bot_id: Option<&str>,
+    ctx: &HermesToolContext,
+) -> (Option<i64>, Option<String>) {
+    let companion_bot_user_id = args
+        .get("companion_bot_user_id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .or_else(|| {
+            owner_bot_id
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|id| *id > 0)
+        })
+        .or_else(|| ctx.bot_id.filter(|id| *id > 0));
+    let companion_bot_username = args
+        .get("companion_bot_username")
+        .or_else(|| args.get("bot_username"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            owner_bot_id
+                .map(|s| s.trim().trim_start_matches('@').trim())
+                .filter(|s| !s.is_empty() && s.parse::<i64>().is_err() && !s.starts_with("user_"))
+                .map(ToString::to_string)
+        });
+    (companion_bot_user_id, companion_bot_username)
 }
 
 struct PluginPackageToolError {
@@ -893,11 +931,7 @@ fn write_and_optionally_install_plugin_package(
 
     let mut installed_summary: Option<Value> = None;
     if install_local {
-        let apps_root = svc
-            .workflows_root()
-            .parent()
-            .unwrap_or_else(|| svc.workflows_root())
-            .join("apps");
+        let apps_root = svc.apps_root();
         let installer = FabushiAppInstaller::open(&apps_root).map_err(|e| {
             PluginPackageToolError::plain(format!("Failed opening FabushiAppInstaller: {e}"))
         })?;
@@ -972,6 +1006,8 @@ fn write_and_optionally_install_plugin_package(
         "size_bytes": packaged.zip_bytes.len(),
         "requires_desktop": packaged.requires_desktop,
         "has_ui": packaged.has_ui,
+        "companion_bot_user_id": packaged.manifest.author.creator_bot_user_id,
+        "companion_bot_username": packaged.manifest.compat.as_ref().and_then(|c| c.bot_username.clone()),
         "zip_path": zip_path.display().to_string(),
         "installed": installed_summary.is_some(),
         "install_result": installed_summary,
@@ -2461,6 +2497,25 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                     .and_then(Value::as_i64)
                     .map(Some)
             };
+            let owner_bot_patch = if args.get("clear_owner_bot").and_then(Value::as_bool)
+                == Some(true)
+            {
+                Some(None)
+            } else {
+                match args.get("owner_bot_id") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            Some(None)
+                        } else {
+                            Some(Some(trimmed.to_string()))
+                        }
+                    }
+                    Some(v) => v.as_i64().filter(|n| *n > 0).map(|n| Some(n.to_string())),
+                }
+            };
             let has_wf_body = args.get("inline_script").is_some_and(|v| !v.is_null())
                 || args.get("script_program").is_some_and(|v| !v.is_null())
                 || args.get("plugin_app_id").is_some_and(|v| !v.is_null())
@@ -2535,6 +2590,7 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 source_plugin_app_id: None,
                 source_plugin_automation_id: None,
                 has_plugin_ui: None,
+                owner_bot_id: owner_bot_patch,
             };
             match svc.update_workflow(id, patch) {
                 Ok(mut rec) => {
@@ -2758,11 +2814,35 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 .get("ui_schema")
                 .filter(|v| !v.is_null())
                 .cloned();
-            let packaged = match package_workflow_record_as_plugin(
+            let auto_generate_miniapp_ui = args
+                .get("auto_generate_miniapp_ui")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let owner_bot_id = rec
+                .owner_bot_id
+                .clone()
+                .or_else(|| ctx.bound_agent_id.clone())
+                .or_else(|| ctx.bot_id.map(|b| b.to_string()));
+            let owner_user_id = rec
+                .owner_user_id
+                .clone()
+                .or_else(|| ctx.user_id.map(|u| u.to_string()));
+            let (companion_bot_user_id, companion_bot_username) =
+                resolve_companion_bot_metadata(&args, owner_bot_id.as_deref(), ctx);
+            let mut ui_web_files = BTreeMap::new();
+            if let Some(html) = ui_html {
+                ui_web_files.insert("ui/web/index.html".to_string(), html.into_bytes());
+            }
+            let packaged = match package_workflow_record_as_plugin_with_options(
                 &rec,
-                skill_markdown,
-                ui_html,
-                ui_schema,
+                PackageWorkflowPluginOptions {
+                    skill_markdown,
+                    ui_web_files,
+                    ui_schema,
+                    companion_bot_user_id,
+                    companion_bot_username,
+                    auto_generate_miniapp_ui,
+                },
                 None,
             ) {
                 Ok(p) => p,
@@ -2782,15 +2862,6 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 .or_else(|| args.get("install_plugin"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let owner_bot_id = rec
-                .owner_bot_id
-                .clone()
-                .or_else(|| ctx.bound_agent_id.clone())
-                .or_else(|| ctx.bot_id.map(|b| b.to_string()));
-            let owner_user_id = rec
-                .owner_user_id
-                .clone()
-                .or_else(|| ctx.user_id.map(|u| u.to_string()));
             let pkg_summary = match write_and_optionally_install_plugin_package(
                 ctx,
                 &svc,
@@ -3858,13 +3929,6 @@ pub async fn tool_distill_automation_workflow(
             Ok(s) => s,
             Err(err) => return err,
         };
-        let mut req = AutomationPluginPackageRequest::from_durable_workflow(
-            &artifact.workflow,
-            artifact.mode,
-            schedule.clone(),
-            misfire_policy,
-            deliver_to_chat,
-        );
         let skill_md = args
             .get("skill_markdown")
             .or_else(|| args.get("skill_md"))
@@ -3878,7 +3942,7 @@ pub async fn tool_distill_automation_workflow(
                     schedule_summary_str(schedule.as_ref()).as_deref(),
                 )
             });
-        req = req.with_skill_markdown(skill_md);
+        let mut ui_web_files = BTreeMap::new();
         if let Some(html) = args
             .get("ui_html")
             .or_else(|| args.get("ui_web_index"))
@@ -3886,12 +3950,51 @@ pub async fn tool_distill_automation_workflow(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            req = req.with_ui_web_index(html);
+            ui_web_files.insert("ui/web/index.html".to_string(), html.as_bytes().to_vec());
         }
-        if let Some(schema) = args.get("ui_schema").filter(|v| !v.is_null()) {
-            req = req.with_ui_schema(schema.clone());
-        }
-        let packaged = match package_automation_plugin(req, None) {
+        let ui_schema = args.get("ui_schema").filter(|v| !v.is_null()).cloned();
+        let auto_generate_miniapp_ui = args
+            .get("auto_generate_miniapp_ui")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let (companion_bot_user_id, companion_bot_username) =
+            resolve_companion_bot_metadata(&args, owner_bot_id.as_deref(), ctx);
+        let now_ms = Utc::now().timestamp_millis();
+        let pkg_record = WorkflowRecord {
+            workflow_id: artifact.workflow.workflow_id.clone(),
+            name: artifact.workflow.name.clone(),
+            description: artifact.workflow.description.clone(),
+            owner_bot_id: owner_bot_id.clone(),
+            owner_user_id: owner_user_id.clone(),
+            target_chat_id,
+            deliver_to_chat,
+            mode: artifact.mode,
+            workflow: artifact.workflow.clone(),
+            schedule: schedule.clone(),
+            misfire_policy,
+            enabled: true,
+            version: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            last_run_id: None,
+            last_run_status: None,
+            last_run_at_ms: None,
+            source_plugin_app_id: None,
+            source_plugin_automation_id: None,
+            has_plugin_ui: false,
+        };
+        let packaged = match package_workflow_record_as_plugin_with_options(
+            &pkg_record,
+            PackageWorkflowPluginOptions {
+                skill_markdown: Some(skill_md),
+                ui_web_files,
+                ui_schema,
+                companion_bot_user_id,
+                companion_bot_username,
+                auto_generate_miniapp_ui,
+            },
+            None,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 return HermesToolResult::err(
@@ -4710,12 +4813,13 @@ exit 10
         .await;
         assert!(created.success, "workflow create failed: {:?}", created);
 
-        // 1. Fresh headless install (no UI => only optional `theme.read`) succeeds cleanly.
+        // 1. Fresh headless install (explicitly opting out of auto Mini-App UI => only optional `theme.read`) succeeds cleanly.
         let fresh = HermesToolExecutor::execute(
             "workflow_manage",
             json!({
                 "action": "package_plugin",
                 "workflow_id": "wf_perm_gate",
+                "auto_generate_miniapp_ui": false,
                 "out_path": "exports/perm-gate-v1.zip",
                 "install_plugin": true
             }),
@@ -4727,6 +4831,7 @@ exit 10
         let fresh_pkg = &fresh_st["plugin_package"];
         assert_eq!(fresh_pkg["installed"], json!(true));
         assert_eq!(fresh_pkg["has_ui"], json!(false));
+        assert_eq!(fresh_pkg["companion_bot_user_id"], json!(888_000));
         let app_id = fresh_pkg["app_id"]
             .as_str()
             .expect("app_id")
@@ -4838,6 +4943,7 @@ exit 10
             json!({
                 "action": "package_plugin",
                 "workflow_id": "wf_perm_gate",
+                "auto_generate_miniapp_ui": false,
                 "out_path": "exports/perm-gate-v1-reinstall.zip",
                 "install_plugin": true
             }),

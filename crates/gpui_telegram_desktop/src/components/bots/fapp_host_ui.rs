@@ -40,6 +40,9 @@ pub enum FappManageAction {
     Reenable {
         app_id: String,
     },
+    Disable {
+        app_id: String,
+    },
     Uninstall {
         app_id: String,
         purge_data: bool,

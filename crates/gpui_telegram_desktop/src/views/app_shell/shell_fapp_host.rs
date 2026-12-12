@@ -73,13 +73,7 @@ impl AppShell {
         }
 
         let harness = self.ensure_fabushi_harness();
-        let apps_root = if !self.persist_account_stores
-            || std::env::var("GPUI_OFFLINE_TEST").is_ok()
-        {
-            harness.storage_root().join("fapp_apps")
-        } else {
-            harness.canonical_brand_write_path("apps")
-        };
+        let apps_root = harness.workflow_service().apps_root();
         let device_id = format!(
             "fabushi-desktop-{}",
             harness.account_scope_slug().unwrap_or("default")
@@ -361,6 +355,7 @@ impl AppShell {
 
         self.sync_installed_plugin_automations_with_scheduler(&host, cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
+        self.sync_settings_plugins_snapshot(cx);
     }
 
     /// Installs or upgrades `.fapp` bytes through the Permission Diff Gate.
@@ -512,6 +507,193 @@ impl AppShell {
         .is_some()
     }
 
+    /// Resolves a numeric Telegram `bot_user_id` from a numeric ID string, `@username`,
+    /// `FabushiBotSummaryDto.agent_id`, or mapped OpenBot agent ID across live Desktop registries.
+    fn resolve_bot_user_id_by_ref(&self, raw_ref: &str) -> Option<u64> {
+        let trimmed = raw_ref.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let clean = trimmed.trim_start_matches('@');
+        if let Ok(uid) = clean.parse::<u64>() {
+            if uid > 0 {
+                return Some(uid);
+            }
+        }
+        if let Some(fb) = self.miniapps.fabushi_bots.iter().find(|fb| {
+            fb.bot_user_id > 0
+                && (fb
+                    .username
+                    .trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(clean)
+                    || fb.agent_id.trim().eq_ignore_ascii_case(trimmed)
+                    || self
+                        .bot_fusion
+                        .agent_map
+                        .get(fb.agent_id.trim())
+                        .is_some_and(|mapped| mapped.eq_ignore_ascii_case(trimmed)))
+        }) {
+            return Some(fb.bot_user_id as u64);
+        }
+        if let Some(entry) = self
+            .miniapps
+            .catalog_miniapps
+            .iter()
+            .chain(self.miniapps.installed_miniapps.iter())
+            .find(|e| {
+                e.bot_user_id > 0
+                    && e.bot_username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(clean)
+            })
+        {
+            return Some(entry.bot_user_id as u64);
+        }
+        if let Some(bot) = self
+            .miniapps
+            .my_bots
+            .iter()
+            .chain(self.miniapps.attach_menu_bots.iter())
+            .find(|b| {
+                b.bot_user_id > 0
+                    && b.username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(clean)
+            })
+        {
+            return Some(bot.bot_user_id as u64);
+        }
+        None
+    }
+
+    /// Resolves `(companion_bot_user_id, companion_bot_username)` for a workflow's `owner_bot_id`
+    /// so packaged automation plugins automatically carry their mounted Companion Bot identity.
+    fn resolve_companion_bot_identity_for_owner(
+        &self,
+        owner_bot_id: Option<&str>,
+    ) -> (Option<i64>, Option<String>) {
+        let Some(raw) = owner_bot_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, None);
+        };
+        let clean = raw.trim_start_matches('@');
+        let parsed_uid = clean.parse::<i64>().ok().filter(|&id| id > 0);
+
+        if let Some(fb) = self.miniapps.fabushi_bots.iter().find(|fb| {
+            parsed_uid.is_some_and(|uid| fb.bot_user_id == uid)
+                || fb
+                    .username
+                    .trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(clean)
+                || fb.agent_id.trim().eq_ignore_ascii_case(raw)
+                || self
+                    .bot_fusion
+                    .agent_map
+                    .get(fb.agent_id.trim())
+                    .is_some_and(|mapped| mapped.eq_ignore_ascii_case(raw))
+        }) {
+            let uid = (fb.bot_user_id > 0).then_some(fb.bot_user_id);
+            let un = fb.username.trim().trim_start_matches('@');
+            return (uid, (!un.is_empty()).then(|| un.to_string()));
+        }
+
+        if let Some(bot) = self
+            .miniapps
+            .my_bots
+            .iter()
+            .chain(self.miniapps.attach_menu_bots.iter())
+            .find(|b| {
+                parsed_uid.is_some_and(|uid| b.bot_user_id == uid)
+                    || b.username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(clean)
+            })
+        {
+            let uid = (bot.bot_user_id > 0).then_some(bot.bot_user_id);
+            let un = bot.username.trim().trim_start_matches('@');
+            return (uid, (!un.is_empty()).then(|| un.to_string()));
+        }
+
+        if let Some(entry) = self
+            .miniapps
+            .catalog_miniapps
+            .iter()
+            .chain(self.miniapps.installed_miniapps.iter())
+            .find(|e| {
+                parsed_uid.is_some_and(|uid| e.bot_user_id == uid)
+                    || e.bot_username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(clean)
+            })
+        {
+            let uid = (entry.bot_user_id > 0).then_some(entry.bot_user_id);
+            let un = entry.bot_username.trim().trim_start_matches('@');
+            return (uid, (!un.is_empty()).then(|| un.to_string()));
+        }
+
+        if parsed_uid.is_some() {
+            return (parsed_uid, None);
+        }
+        if raw.starts_with('@') && !clean.is_empty() {
+            return (None, Some(clean.to_string()));
+        }
+        (None, None)
+    }
+
+    /// Universally resolves the mounted Companion Bot `bot_user_id` for any installed plugin:
+    /// 1. Official flagship `.fapp` (`FLAGSHIP_APP_ID`) -> `resolve_flagship_companion_bot_id()`.
+    /// 2. `installed_rec.manifest.author.creator_bot_user_id` (`> 0`).
+    /// 3. `installed_rec.manifest.compat.bot_username` matched across local bot/miniapp registries.
+    /// 4. Bound workflows in `FabushiWorkflowService::list_workflows_by_plugin(app_id)` via `owner_bot_id`.
+    pub(crate) fn resolve_plugin_companion_bot_id(
+        &self,
+        app_id: &str,
+        installed_rec: Option<&InstalledAppRecord>,
+    ) -> Option<u64> {
+        if app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID {
+            return self.resolve_flagship_companion_bot_id();
+        }
+        if let Some(rec) = installed_rec {
+            if let Some(bid) = rec.manifest.author.creator_bot_user_id.filter(|&id| id > 0) {
+                return Some(bid as u64);
+            }
+            if let Some(un) = rec
+                .manifest
+                .compat
+                .as_ref()
+                .and_then(|c| c.bot_username.as_deref())
+                .map(|s| s.trim().trim_start_matches('@'))
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(bid) = self.resolve_bot_user_id_by_ref(un) {
+                    return Some(bid);
+                }
+            }
+        }
+        if let Some(svc) = self.fabushi_harness.as_ref().map(|h| h.workflow_service()) {
+            if let Ok(bound) = svc.list_workflows_by_plugin(app_id) {
+                for wf in bound {
+                    if let Some(owner) = wf
+                        .owner_bot_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(bid) = self.resolve_bot_user_id_by_ref(owner) {
+                            return Some(bid);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Policy-aware offline `.fapp` Plugin launcher returning the opened/focused/replaced `tab_id`.
     ///
     /// Invariants:
@@ -565,9 +747,8 @@ impl AppShell {
             .as_ref()
             .map(|r| r.slug.clone())
             .unwrap_or_default();
-        let flagship_companion_bot_id = (app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
-            .then(|| self.resolve_flagship_companion_bot_id())
-            .flatten();
+        let plugin_companion_bot_id =
+            self.resolve_plugin_companion_bot_id(app_id, installed_rec.as_ref());
 
         // Policy branch A: `ReuseSameKindOrNew` -> ONLY reuse an already-open OFFLINE `.fapp` tab
         // for the same `app_id`. Never clobber an open online Mini App tab!
@@ -662,7 +843,7 @@ impl AppShell {
                             let companion_bid = if prev_bot_id > 0 {
                                 Some(prev_bot_id as i64)
                             } else {
-                                flagship_companion_bot_id.map(|id| id as i64)
+                                plugin_companion_bot_id.map(|id| id as i64)
                             };
                             if let Some(bid) = companion_bid {
                                 wv.set_fapp_companion_bot_id(bid);
@@ -851,7 +1032,7 @@ impl AppShell {
             let companion_bid = if prev_bot_id > 0 {
                 Some(prev_bot_id as i64)
             } else {
-                flagship_companion_bot_id.map(|id| id as i64)
+                plugin_companion_bot_id.map(|id| id as i64)
             };
             let (transition_res, prev_queued) = existing_ov.update(cx, |wv, wv_cx| {
                 let prev_cmds = wv.take_pending_webmcp_commands();
@@ -995,7 +1176,7 @@ impl AppShell {
             wv.presentation_mode = MiniAppPresentationMode::SidePanel;
             wv.source_chat_id = owner_chat_id.map(|id| id as i64);
             if res.is_ok() {
-                if let Some(bid) = flagship_companion_bot_id {
+                if let Some(bid) = plugin_companion_bot_id {
                     wv.set_fapp_companion_bot_id(bid as i64);
                 }
             }
@@ -1449,10 +1630,9 @@ impl AppShell {
         if host.prepare_offline_launch(clean_app_id).is_err() {
             return None;
         }
-        let flagship_companion_bot_id =
-            (clean_app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
-                .then(|| self.resolve_flagship_companion_bot_id())
-                .flatten();
+        let installed_rec = host.get_installed(clean_app_id);
+        let plugin_companion_bot_id =
+            self.resolve_plugin_companion_bot_id(clean_app_id, installed_rec.as_ref());
         let instance_id = self
             .bot_fusion
             .reserve_miniapp_instance_id(preferred_instance_id);
@@ -1464,7 +1644,7 @@ impl AppShell {
             wv.presentation_mode = presentation_mode;
             wv.source_chat_id = owner_chat_id.map(|id| id as i64);
             if res.is_ok() {
-                if let Some(bid) = flagship_companion_bot_id {
+                if let Some(bid) = plugin_companion_bot_id {
                     wv.set_fapp_companion_bot_id(bid as i64);
                 }
             }
@@ -1664,6 +1844,30 @@ impl AppShell {
                 }
                 Err(err) => {
                     let msg = format!("回滚失败: {err}");
+                    self.miniapps.fapp_status_notice = Some(msg.clone());
+                    self.show_toast(msg, 4_000, cx);
+                }
+            },
+            FappManageAction::Disable { app_id } => match host.disable_app(&app_id) {
+                Ok(rec) => {
+                    let is_zh = self.active_lang_id().starts_with("zh");
+                    let msg = if is_zh {
+                        format!("已停用插件 {}", rec.name)
+                    } else {
+                        format!("Plugin disabled: {}", rec.name)
+                    };
+                    self.miniapps.fapp_status_notice = Some(msg.clone());
+                    self.show_toast(msg, 3_500, cx);
+                    self.sync_fapp_contributions(cx);
+                    self.sync_settings_plugins_snapshot(cx);
+                }
+                Err(err) => {
+                    let is_zh = self.active_lang_id().starts_with("zh");
+                    let msg = if is_zh {
+                        format!("停用插件失败: {err}")
+                    } else {
+                        format!("Failed to disable plugin: {err}")
+                    };
                     self.miniapps.fapp_status_notice = Some(msg.clone());
                     self.show_toast(msg, 4_000, cx);
                 }
@@ -3426,17 +3630,61 @@ impl AppShell {
             .map(|rec| {
                 let has_ui = rec.manifest.entry.web_index.is_some()
                     || rec.manifest.entry.ui_schema.is_some();
-                let mut automation_ids: Vec<String> = wf_service
+                let bound_workflows = wf_service
                     .list_workflows_by_plugin(&rec.app_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|wf| wf.source_plugin_automation_id)
+                    .unwrap_or_default();
+                let mut automation_ids: Vec<String> = bound_workflows
+                    .iter()
+                    .filter_map(|wf| wf.source_plugin_automation_id.clone())
                     .filter(|s| !s.trim().is_empty())
                     .collect();
                 automation_ids.sort();
                 automation_ids.dedup();
                 let has_zero_token_automations = !automation_ids.is_empty()
                     || rec.manifest.entry.logic_wasm.is_some();
+                let description = {
+                    let desc = rec.manifest.description.trim();
+                    if !desc.is_empty() {
+                        desc.to_string()
+                    } else {
+                        rec.manifest
+                            .listing
+                            .as_ref()
+                            .and_then(|l| l.tagline.as_deref())
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                };
+                let version = if !rec.version.trim().is_empty() {
+                    rec.version.trim().to_string()
+                } else {
+                    rec.manifest.version.trim().to_string()
+                };
+                let category = rec.manifest.category.trim().to_string();
+                let companion_bot_id = rec
+                    .manifest
+                    .author
+                    .creator_bot_user_id
+                    .filter(|&id| id > 0)
+                    .map(|id| id.to_string())
+                    .or_else(|| {
+                        bound_workflows.iter().find_map(|wf| {
+                            wf.owner_bot_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                    });
+                let companion_bot_username = rec
+                    .manifest
+                    .compat
+                    .as_ref()
+                    .and_then(|c| c.bot_username.as_deref())
+                    .map(|s| s.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 crate::views::openbot::workflow_canvas::InstalledPluginPickerItem {
                     app_id: rec.app_id.clone(),
                     slug: rec.slug.clone(),
@@ -3448,6 +3696,11 @@ impl AppShell {
                     has_ui,
                     has_zero_token_automations,
                     automation_ids,
+                    description,
+                    version,
+                    category,
+                    companion_bot_id,
+                    companion_bot_username,
                 }
             })
             .collect();
@@ -3652,11 +3905,18 @@ impl AppShell {
             record.workflow_id,
             record.mode.as_str()
         );
-        let packaged = match fabushi_harness::apps::automation_packager::package_workflow_record_as_plugin(
+        let (companion_bot_user_id, companion_bot_username) =
+            self.resolve_companion_bot_identity_for_owner(record.owner_bot_id.as_deref());
+        let packaged = match fabushi_harness::apps::automation_packager::package_workflow_record_as_plugin_with_options(
             &record,
-            Some(skill_md),
-            None,
-            None,
+            fabushi_harness::apps::automation_packager::PackageWorkflowPluginOptions {
+                skill_markdown: Some(skill_md),
+                ui_web_files: std::collections::BTreeMap::new(),
+                ui_schema: None,
+                companion_bot_user_id,
+                companion_bot_username,
+                auto_generate_miniapp_ui: true,
+            },
             None,
         ) {
             Ok(pkg) => pkg,
@@ -3685,6 +3945,14 @@ impl AppShell {
                 },
             ) => {
                 self.sync_fapp_contributions(cx);
+                let picker_items = self.installed_plugin_picker_items();
+                if let Some(ws) = self.openbot_workspace.clone() {
+                    ws.update(cx, |w, wcx| {
+                        w.sync_installed_plugins(picker_items);
+                        w.hydrate_workflows_live();
+                        wcx.notify();
+                    });
+                }
                 let msg = if is_zh {
                     format!(
                         "已沉淀并安装标准插件「{}」({file_name} · SHA256 {}…)",
@@ -3765,11 +4033,18 @@ impl AppShell {
                 record.description.as_str()
             }
         );
-        let packaged = match fabushi_harness::apps::automation_packager::package_workflow_record_as_plugin(
+        let (companion_bot_user_id, companion_bot_username) =
+            self.resolve_companion_bot_identity_for_owner(record.owner_bot_id.as_deref());
+        let packaged = match fabushi_harness::apps::automation_packager::package_workflow_record_as_plugin_with_options(
             &record,
-            Some(skill_md),
-            None,
-            None,
+            fabushi_harness::apps::automation_packager::PackageWorkflowPluginOptions {
+                skill_markdown: Some(skill_md),
+                ui_web_files: std::collections::BTreeMap::new(),
+                ui_schema: None,
+                companion_bot_user_id,
+                companion_bot_username,
+                auto_generate_miniapp_ui: true,
+            },
             None,
         ) {
             Ok(pkg) => pkg,

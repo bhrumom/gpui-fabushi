@@ -751,6 +751,31 @@ impl DesktopFappHost {
         Ok(rec)
     }
 
+    /// Disables an installed app without uninstalling its A/B slots or data directory,
+    /// unregistering its active tool catalog contributions and persisting desired state.
+    pub fn disable_app(&self, app_id: &str) -> Result<InstalledAppRecord, String> {
+        let rec = self
+            .installer
+            .disable_app(app_id)
+            .map_err(|e| e.to_string())?;
+        self.tool_catalog
+            .lock()
+            .unregister_mcp_server(&format!("fapp:{app_id}"));
+        let desired = InstalledAppDesiredState {
+            app_id: rec.app_id.clone(),
+            version: rec.version.clone(),
+            enabled: false,
+            pinned_nav_rail: rec.pinned_nav_rail,
+            granted_capabilities: rec.granted_capabilities.clone(),
+            trust_tier: rec.trust_tier,
+            updated_at_ms: rec.updated_at_ms,
+            deleted: false,
+        };
+        let _ = self.storage.upsert_desired_state(&desired);
+        self.state_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(rec)
+    }
+
     /// Installs an explicit local-development preview `.fapp` bundle (created during Bot co-creation
     /// in `~/.fabushi/miniapp-studio/<slug>/`) using a temporary preview-only verification policy
     /// with `allow_unsigned_local_dev = true`, without mutating the store install policy.

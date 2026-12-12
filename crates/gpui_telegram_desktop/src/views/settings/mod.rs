@@ -57,4 +57,9 @@ pub use storage_settings::StorageSettingsView;
 pub use settings_privacy_controllers::{PrivacyKey, PrivacyOption, PrivacyRule};
 pub use settings_notifications_common::{ScreenCorner, K_MAX_NOTIFICATIONS_COUNT};
 pub use settings_type::SettingsSectionType;
+pub use settings_type::SettingsPluginsTab;
+pub use sections::{
+    SettingsAppItem, SettingsAssistantItem, SettingsMcpItem, SettingsPluginItem,
+    SettingsPluginsEvent, SettingsPluginsSections, SettingsPluginsSnapshot, SettingsSkillItem,
+};
 pub use settings_credits_graphics::SmallBalanceSource;

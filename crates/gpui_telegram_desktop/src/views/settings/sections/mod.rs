@@ -22,6 +22,7 @@ pub mod settings_notifications;
 pub mod settings_notifications_reactions;
 pub mod settings_notifications_type;
 pub mod settings_passkeys;
+pub mod settings_plugins;
 pub mod settings_premium;
 pub mod settings_privacy_security;
 pub mod settings_shortcuts;
@@ -60,6 +61,10 @@ pub use settings_notifications::SettingsNotificationsSections;
 pub use settings_notifications_reactions::SettingsNotificationsReactionsSections;
 pub use settings_notifications_type::SettingsNotificationsTypeSections;
 pub use settings_passkeys::SettingsPasskeysSections;
+pub use settings_plugins::{
+    SettingsAppItem, SettingsAssistantItem, SettingsMcpItem, SettingsPluginItem,
+    SettingsPluginsEvent, SettingsPluginsSections, SettingsPluginsSnapshot, SettingsSkillItem,
+};
 pub use settings_premium::SettingsPremiumSections;
 pub use settings_privacy_security::{
     PendingDeviceSyncRow, SettingsPrivacySecuritySections, SettingsVaultAction, VaultCustodyStatus,

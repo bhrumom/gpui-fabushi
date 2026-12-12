@@ -460,12 +460,13 @@ fn body_native_bot_fusion_full_e2e_lifecycle_on_app_shell(cx: &mut App) {
 
                 // 5. Approval Workflow -> Run -> inline ask_ui card -> Approve -> Cleared
                 let wf_count_before = s.bot_fusion.snapshot.workflows.len();
+                assert_eq!(BotCompanionTab::default(), BotCompanionTab::Knowledge);
                 assert!(s.handle_bot_fusion_inspector_action(
                     InspectorAction::CreateStarterWorkflow,
                     scx
                 ));
                 assert!(s.bot_fusion.companion_open);
-                assert_eq!(s.bot_fusion.companion_tab, BotCompanionTab::Workflow);
+                assert_eq!(s.bot_fusion.companion_tab, BotCompanionTab::Knowledge);
                 assert_eq!(s.bot_fusion.snapshot.workflows.len(), wf_count_before + 1);
                 let wf_id = s
                     .bot_fusion
@@ -554,8 +555,9 @@ fn body_native_bot_fusion_full_e2e_lifecycle_on_app_shell(cx: &mut App) {
                 assert!(!s.bot_fusion.companion_open);
                 assert!(!s.stage.read(scx).is_bot_companion_open);
 
-                // Render both inline composer strip & Companion SidePanel without panic
+                // Legacy Workflow tab request normalizes to Knowledge and renders cleanly without panic
                 s.toggle_bot_companion_panel(Some(BotCompanionTab::Workflow), scx);
+                assert_eq!(s.bot_fusion.companion_tab, BotCompanionTab::Knowledge);
                 assert!(s.render_bot_fusion_composer_strip(scx).is_some());
                 let _panel = s.render_bot_companion_sidepanel(scx);
     });

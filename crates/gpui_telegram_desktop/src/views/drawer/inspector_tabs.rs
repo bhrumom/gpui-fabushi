@@ -140,8 +140,8 @@ pub enum BotConfigFocusField {
 /// Active tab of the inline Bot Companion SidePanel beside `ConversationStage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotCompanionTab {
-    #[default]
     Workflow,
+    #[default]
     Knowledge,
     Activity,
 }

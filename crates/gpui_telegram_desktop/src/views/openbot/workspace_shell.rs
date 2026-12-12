@@ -28,7 +28,6 @@ use super::automations_studio::{
     AutomationHostEffect, AutomationInputTarget, AutomationStudioAction, AutomationsStudioState,
     build_run_inputs_json,
 };
-use super::automations_studio_view::render_automations_studio;
 use super::secondary_pages::{
     CreditLedgerEntry, LibraryPanelState, UsageAndCreditsState, UsageAndCreditsUiAction,
     UsageOpenPopover, render_credits_wallet_interactive, render_library_panel,
@@ -40,10 +39,7 @@ use super::workflow_canvas::{
     WorkflowTextInputTarget,
 };
 use super::workflow_interactive::{
-    WorkflowUiAction, apply_workflow_ui_action, handle_canvas_pointer_down,
-    handle_canvas_pointer_move, handle_canvas_pointer_up, handle_canvas_scroll_wheel,
-    handle_node_pointer_down, hydrate_workflows_from_runtime, render_workflow_canvas_interactive,
-    render_workflow_view_mode_switcher,
+    WorkflowUiAction, apply_workflow_ui_action, hydrate_workflows_from_runtime,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -286,6 +282,7 @@ impl OpenBotWorkspaceShell {
                         Ok((state_db, _recovery)) => {
                             let mut svc =
                                 FabushiWorkflowService::new(Arc::new(state_db), workflows_root)
+                                    .with_apps_root(self.data_dir.join("apps"))
                                     .with_default_surface(ExecutionSurface::Desktop)
                                     .with_secret_resolver(Arc::new(
                                         VaultWorkflowSecretResolver::open_default_os_keyring(),
@@ -522,6 +519,7 @@ impl OpenBotWorkspaceShell {
     }
 
     pub fn open_workflows_page(&mut self) {
+        self.workflow_canvas.view_mode = WorkflowStudioViewMode::Automations;
         self.select_page(OpenBotPage::Workflows);
         self.hydrate_workflows_live();
     }
@@ -909,51 +907,14 @@ impl OpenBotWorkspaceShell {
         false
     }
 
-    fn apply_workflow_ui_action_cx(&mut self, action: WorkflowUiAction, cx: &mut Context<Self>) {
-        self.dispatch_workflow_action(action);
-        cx.notify();
-    }
-
-    fn workflow_canvas_pointer_down(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        handle_canvas_pointer_down(&mut self.workflow_canvas, x, y);
-        cx.notify();
-    }
-
-    fn workflow_node_pointer_down(
+    /// Dispatches an [`AutomationStudioAction`] from an external host surface into the workspace
+    /// automation state.
+    pub fn dispatch_automation_action(
         &mut self,
-        node_id: String,
-        additive: bool,
-        x: f32,
-        y: f32,
+        action: AutomationStudioAction,
         cx: &mut Context<Self>,
     ) {
-        handle_node_pointer_down(&mut self.workflow_canvas, &node_id, additive, x, y);
-        cx.notify();
-    }
-
-    fn workflow_canvas_pointer_move(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        if handle_canvas_pointer_move(&mut self.workflow_canvas, x, y) {
-            cx.notify();
-        }
-    }
-
-    fn workflow_canvas_pointer_up(&mut self, cx: &mut Context<Self>) {
-        let rt = self.ensure_workflow_runtime();
-        let lang = self.lang_id.clone();
-        if handle_canvas_pointer_up(&mut self.workflow_canvas, rt.as_deref(), &lang) {
-            cx.notify();
-        }
-    }
-
-    fn workflow_canvas_scroll_wheel(
-        &mut self,
-        dx: f32,
-        dy: f32,
-        is_zoom_gesture: bool,
-        cx: &mut Context<Self>,
-    ) {
-        handle_canvas_scroll_wheel(&mut self.workflow_canvas, dx, dy, is_zoom_gesture);
-        cx.notify();
+        self.on_automation_studio_action(action, cx);
     }
 
     fn on_automation_studio_action(
@@ -1218,94 +1179,35 @@ impl Render for OpenBotWorkspaceShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette.clone();
         let is_zh = self.lang_id.starts_with("zh");
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
         let body: Div = match self.active_page {
-            OpenBotPage::Workflows => {
-                let inner_surface = match self.workflow_canvas.view_mode {
-                    WorkflowStudioViewMode::Canvas => render_workflow_canvas_interactive(
-                        &self.workflow_canvas,
-                        &palette,
-                        &self.lang_id,
-                        now_sec,
-                        cx,
-                        Self::apply_workflow_ui_action_cx,
-                        Self::workflow_canvas_pointer_down,
-                        Self::workflow_node_pointer_down,
-                        Self::workflow_canvas_pointer_move,
-                        Self::workflow_canvas_pointer_up,
-                        Self::workflow_canvas_scroll_wheel,
-                    ),
-                    WorkflowStudioViewMode::Automations => render_automations_studio(
-                        &self.automations_studio,
-                        &palette,
-                        &self.lang_id,
-                        cx,
-                        Self::on_automation_studio_action,
-                    ),
-                };
-                if self.workflow_canvas.window_topbar_hosted {
-                    inner_surface
-                } else {
-                    let is_dark = palette.scheme == OpenBotColorScheme::Dark;
-                    let bar_bg = if is_dark { rgb(0x15181e) } else { rgb(0xe8eaef) };
-                    let border_col = if is_dark {
-                        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }
-                    } else {
-                        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
-                    };
-                    let switcher = render_workflow_view_mode_switcher(
-                        self.workflow_canvas.view_mode,
-                        &palette,
-                        &self.lang_id,
-                        cx,
-                        |this, next_mode, cx| {
-                            this.set_workflow_view_mode(next_mode);
-                            cx.notify();
-                        },
-                    );
+            OpenBotPage::Workflows => div()
+                .flex_1()
+                .size_full()
+                .p(px(28.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
                     div()
-                        .flex_1()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .id("fabushi-workflows-standalone-topbar")
-                                .h(px(38.0))
-                                .px(px(12.0))
-                                .bg(bar_bg)
-                                .border_b_1()
-                                .border_color(border_col)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary())
-                                                .child(if is_zh {
-                                                    "Fabushi 工作流与自动化"
-                                                } else {
-                                                    "Fabushi Workflows & Automations"
-                                                }),
-                                        )
-                                        .child(switcher),
-                                ),
-                        )
-                        .child(div().flex_1().min_h(px(0.0)).size_full().child(inner_surface))
-                }
-            }
+                        .text_size(px(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary())
+                        .child(if is_zh {
+                            "插件"
+                        } else {
+                            "Plugins"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(palette.text_secondary())
+                        .child(if is_zh {
+                            "自动化与工作流已统一整合至「插件」"
+                        } else {
+                            "Automations and workflows are now unified under Plugins."
+                        }),
+                ),
             OpenBotPage::Usage => render_usage_and_credits_interactive_with_rings(
                 &self.usage_credits,
                 &self.usage_rings,
@@ -1625,23 +1527,28 @@ mod pre_auth_workflow_tests {
             has_ui: false,
             has_zero_token_automations: true,
             automation_ids: vec!["check".to_string()],
+            description: "Demo automation plugin".to_string(),
+            version: "1.0.0".to_string(),
+            category: "automation".to_string(),
+            companion_bot_id: Some("77001".to_string()),
+            companion_bot_username: Some("ops_bot".to_string()),
         }]);
         ws.open_workflows_page();
 
-        // Default view mode is Canvas, and plugins are synced to both Canvas & Automations Studio.
-        assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Canvas);
+        // Default view mode is Automations (unified Shortcuts Gallery), hydrated immediately on open.
+        assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Automations);
         assert_eq!(ws.workflow_canvas.available_plugins.len(), 1);
         assert_eq!(ws.automations_studio.available_plugins.len(), 1);
         assert_eq!(
             ws.workflow_canvas.plugin_display_name("com.fabushi.demo-plugin"),
             "Demo Plugin"
         );
-
-        // Switch to Automations (`列表与历史`) via WorkflowUiAction::SetViewMode.
-        ws.dispatch_workflow_action(WorkflowUiAction::SetViewMode(
-            WorkflowStudioViewMode::Automations,
-        ));
-        assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Automations);
+        assert_eq!(
+            ws.automations_studio.available_plugins[0]
+                .companion_bot_username
+                .as_deref(),
+            Some("ops_bot")
+        );
         assert!(
             ws.automations_studio
                 .items
@@ -1649,7 +1556,7 @@ mod pre_auth_workflow_tests {
                 .any(|it| it.workflow_id == "wf_plugin_demo")
         );
 
-        // Clicking `在画布中编排` opens that exact automation as a live editable Canvas graph!
+        // Programmatic canvas projection stays functional and open_workflows_page returns to Shortcuts.
         ws.open_automation_in_canvas("wf_plugin_demo");
         assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Canvas);
         assert!(ws.workflow_canvas.has_active_workflow);
@@ -1667,5 +1574,8 @@ mod pre_auth_workflow_tests {
                 "com.fabushi.demo-plugin".to_string()
             ))
         );
+
+        ws.open_workflows_page();
+        assert_eq!(ws.workflow_view_mode(), WorkflowStudioViewMode::Automations);
     }
 }

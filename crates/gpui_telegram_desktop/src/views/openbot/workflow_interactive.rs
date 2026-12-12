@@ -10732,6 +10732,7 @@ mod schedule_and_run_mode_tests {
                 has_ui: false,
                 has_zero_token_automations: true,
                 automation_ids: vec!["fetch".to_string()],
+                ..Default::default()
             },
             InstalledPluginPickerItem {
                 app_id: "com.fabushi.tax-bot".to_string(),
@@ -10740,6 +10741,7 @@ mod schedule_and_run_mode_tests {
                 has_ui: true,
                 has_zero_token_automations: true,
                 automation_ids: vec!["audit".to_string(), "report".to_string()],
+                ..Default::default()
             },
         ];
 

@@ -2821,8 +2821,8 @@ impl AppShell {
                     }
                 }
                 ComposerOpenBotAddAction::Workflows => {
-                    self.toggle_bot_companion_panel(
-                        Some(crate::views::drawer::BotCompanionTab::Workflow),
+                    self.open_marketplace_tab(
+                        crate::views::content_hub::MarketplaceNavTab::Plugins,
                         cx,
                     );
                 }

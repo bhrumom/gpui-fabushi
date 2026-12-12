@@ -928,18 +928,11 @@ impl AppShell {
                 self.spawn_local_workflow_checkpoint_resume(run_id, workflow_id, cx);
                 return;
             }
-            TasksWorkspaceAction::OpenAutomationsStudio { workflow_id } => {
-                self.select_apple_sidebar_section(
-                    crate::views::apple_sidebar::AppleSidebarSection::Workflows,
+            TasksWorkspaceAction::OpenAutomationsStudio { workflow_id: _ } => {
+                self.open_marketplace_tab(
+                    crate::views::content_hub::MarketplaceNavTab::Plugins,
                     cx,
                 );
-                if let Some(ws) = self.openbot_workspace.clone() {
-                    ws.update(cx, |w, wcx| {
-                        w.open_automations_studio(workflow_id.as_deref());
-                        wcx.notify();
-                    });
-                }
-                cx.notify();
                 return;
             }
             TasksWorkspaceAction::OpenPluginApp(app_id) => {

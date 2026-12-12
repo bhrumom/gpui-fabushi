@@ -16,7 +16,9 @@ use axum::{
 use base64::Engine as _;
 use bot_browser::script_app::{AutomationScriptApp, ScriptStep};
 use chrono::Utc;
-use fabushi_harness::apps::package_workflow_record_as_plugin;
+use fabushi_harness::apps::{
+    PackageWorkflowPluginOptions, package_workflow_record_as_plugin_with_options,
+};
 use fabushi_harness::{
     ComputerParameter, ComputerScriptApp, ComputerStep, CreateWorkflowInput,
     DistillAutomationRequest, DistillSegment, DurableWorkflow, ExecutionSurface,
@@ -998,6 +1000,38 @@ pub(crate) fn create_workflow_from_json(
     ))
 }
 
+pub(crate) fn parse_owner_bot_id_patch(payload: &Value) -> Result<Option<Option<String>>, String> {
+    if payload
+        .get("clear_owner_bot")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Ok(Some(None));
+    }
+    let raw = payload
+        .get("owner_bot_id")
+        .or_else(|| payload.get("bot_id"));
+    match raw {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Some(None))
+            } else {
+                Ok(Some(Some(trimmed.to_string())))
+            }
+        }
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|n| Ok(Some(Some(n.to_string()))))
+            .unwrap_or_else(|| {
+                Err("`owner_bot_id` must be a string, positive integer, or null".to_string())
+            }),
+    }
+}
+
 pub(crate) fn build_update_input_from_json(
     payload: &Value,
 ) -> Result<UpdateWorkflowInput, WorkflowServiceError> {
@@ -1056,6 +1090,11 @@ pub(crate) fn build_update_input_from_json(
         parse_deliver_to_chat_opt(payload).map_err(WorkflowServiceError::Validation)?
     {
         patch.deliver_to_chat = Some(deliver);
+    }
+    if let Some(bot_patch) =
+        parse_owner_bot_id_patch(payload).map_err(WorkflowServiceError::Validation)?
+    {
+        patch.owner_bot_id = Some(bot_patch);
     }
     Ok(patch)
 }
@@ -1998,7 +2037,17 @@ pub async fn workflows_update(
         Ok(p) => p,
         Err(e) => return map_workflow_service_err(e),
     };
-    if let Some(Some(cid)) = patch.target_chat_id {
+    let effective_chat_id = patch.target_chat_id.unwrap_or(existing.target_chat_id);
+    if let Some(Some(ref new_bot_id)) = patch.owner_bot_id {
+        if let Err(resp) = authorize_owner_bot_and_target_chat(
+            &state,
+            auth.user_id,
+            Some(new_bot_id.as_str()),
+            effective_chat_id,
+        ) {
+            return resp;
+        }
+    } else if let Some(Some(cid)) = patch.target_chat_id {
         if !caller_is_admin(&state, auth.user_id) {
             if let Err(resp) = check_active_membership(&state, ChatId(cid), auth.user_id) {
                 return resp;
@@ -2173,7 +2222,7 @@ pub async fn workflows_runs_list(
 ///
 /// Packages an authorized persisted workflow into a verified standard `.zip` Fabushi
 /// automation plugin archive (`manifest.json` + `SKILL.md` + `automations.json` + `scripts/*`
-/// + optional `ui/web/index.html` or `ui/schema.json`).
+/// + auto-generated or custom `ui/web/index.html` / `ui/schema.json` + Companion Bot metadata).
 /// Returns JSON with `zip_base64` by default, or raw `application/zip` bytes when
 /// `?format=zip` or `{"format": "zip"}` is requested.
 pub async fn workflows_package(
@@ -2230,12 +2279,70 @@ pub async fn workflows_package(
         .get("ui_schema")
         .filter(|v| !v.is_null())
         .cloned();
+    let auto_generate_miniapp_ui = payload
+        .get("auto_generate_miniapp_ui")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
-    let packaged = match package_workflow_record_as_plugin(
+    let mut companion_bot_user_id = payload
+        .get("companion_bot_user_id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0);
+    let mut companion_bot_username = payload
+        .get("companion_bot_username")
+        .or_else(|| payload.get("bot_username"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(owner_bot) = rec
+        .owner_bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(inst) = state.fabushi_bots.get_by_agent_id_or_username(owner_bot) {
+            if companion_bot_user_id.is_none() && inst.bot_user_id > 0 {
+                companion_bot_user_id = Some(inst.bot_user_id);
+            }
+            if companion_bot_username.is_none() {
+                let uname = inst.settings().username;
+                let clean = uname.trim().trim_start_matches('@').trim();
+                if !clean.is_empty() {
+                    companion_bot_username = Some(clean.to_string());
+                }
+            }
+        } else {
+            if companion_bot_user_id.is_none() {
+                companion_bot_user_id = owner_bot.parse::<i64>().ok().filter(|id| *id > 0);
+            }
+            if companion_bot_username.is_none()
+                && owner_bot.parse::<i64>().is_err()
+                && !owner_bot.starts_with("user_")
+            {
+                let clean = owner_bot.trim_start_matches('@').trim();
+                if !clean.is_empty() {
+                    companion_bot_username = Some(clean.to_string());
+                }
+            }
+        }
+    }
+
+    let mut ui_web_files = BTreeMap::new();
+    if let Some(html) = ui_html {
+        ui_web_files.insert("ui/web/index.html".to_string(), html.into_bytes());
+    }
+    let packaged = match package_workflow_record_as_plugin_with_options(
         &rec,
-        skill_markdown,
-        ui_html,
-        ui_schema,
+        PackageWorkflowPluginOptions {
+            skill_markdown,
+            ui_web_files,
+            ui_schema,
+            companion_bot_user_id,
+            companion_bot_username,
+            auto_generate_miniapp_ui,
+        },
         None,
     ) {
         Ok(p) => p,
@@ -2291,6 +2398,8 @@ pub async fn workflows_package(
             "size_bytes": packaged.zip_bytes.len(),
             "requires_desktop": packaged.requires_desktop,
             "has_ui": packaged.has_ui,
+            "companion_bot_user_id": packaged.manifest.author.creator_bot_user_id,
+            "companion_bot_username": packaged.manifest.compat.as_ref().and_then(|c| c.bot_username.clone()),
             "zip_base64": zip_base64,
             "manifest": packaged.manifest,
         })),

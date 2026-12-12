@@ -7,6 +7,7 @@ pub mod app_store_view;
 pub mod apple_primitives;
 pub mod book_reader;
 pub mod books_view;
+pub mod codex_plugins_view;
 pub mod content_report_modal;
 pub mod creations_view;
 pub mod game_runtime_sheet;
@@ -53,8 +54,8 @@ pub use game_runtime_sheet::{ActiveGameSession, extract_game_payload};
 pub use marketplace_state::{
     ConnectorOAuthPhase, ConnectorSetupDraft, ConnectorWizardModal, CustomServerFormDraft,
     GitHubDevicePhase, MarketplaceAppEntry, MarketplaceBotSummary, MarketplaceHubState,
-    MarketplaceNavTab, MarketplaceRoute, MarketplaceSkillSortMode, MarketplaceSourceChoice,
-    McpOAuthPhase,
+    MarketplaceNavTab, MarketplacePersonalSkill, MarketplaceRoute, MarketplaceSkillSortMode,
+    MarketplaceSourceChoice, McpOAuthPhase,
 };
 pub use miniapp_governance_panels::MiniAppGovernanceState;
 pub use miniapp_publish_modal::{
@@ -516,6 +517,17 @@ pub enum ContentHubEvent {
     MarketplaceCopyLink {
         url: String,
     },
+    OpenPluginsSettings {
+        initial_tab: crate::views::settings::SettingsPluginsTab,
+    },
+    OpenCreateAssistantModal,
+    TogglePersonalSkill {
+        name: String,
+        enabled: bool,
+    },
+    OpenBotChatByUsername {
+        bot_username: String,
+    },
     CloseQuickDrawer,
     ClosePublishReviewModal,
     NavigateSection(ContentHubSection),
@@ -701,7 +713,8 @@ impl ContentHubWorkspace {
 
     pub fn set_section(&mut self, section: ContentHubSection) {
         self.set_active_input_ime_preedit(None);
-        if self.active_section != section {
+        let section_changed = self.active_section != section;
+        if section_changed {
             self.active_section = section;
             self.active_sub_tab = section.default_sub_tab().to_string();
             self.active_action_hint = None;
@@ -723,7 +736,7 @@ impl ContentHubWorkspace {
             ContentHubSection::Books => self.marketplace.select_tab(MarketplaceNavTab::Books),
             ContentHubSection::Games => self.marketplace.select_tab(MarketplaceNavTab::Games),
             ContentHubSection::AppStore => {
-                if self.marketplace.active_tab != MarketplaceNavTab::Plugins {
+                if section_changed || self.marketplace.active_tab != MarketplaceNavTab::Plugins {
                     self.marketplace.select_tab(MarketplaceNavTab::MiniApps);
                 }
             }
@@ -750,9 +763,10 @@ impl ContentHubWorkspace {
             self.active_input = ContentHubInputTarget::None;
         }
         match tab {
-            MarketplaceNavTab::MiniApps | MarketplaceNavTab::Plugins => {
+            MarketplaceNavTab::Plugins | MarketplaceNavTab::Apps | MarketplaceNavTab::MiniApps => {
                 self.active_sub_tab = ContentHubSection::AppStore.default_sub_tab().to_string();
                 cx.emit(ContentHubEvent::RefreshCatalog(ContentHubSection::AppStore));
+                cx.emit(ContentHubEvent::RefreshMarketplaceState);
             }
             MarketplaceNavTab::Books => {
                 self.active_sub_tab = ContentHubSection::Books.default_sub_tab().to_string();
@@ -762,7 +776,7 @@ impl ContentHubWorkspace {
                 self.active_sub_tab = ContentHubSection::Games.default_sub_tab().to_string();
                 cx.emit(ContentHubEvent::RefreshCatalog(ContentHubSection::Games));
             }
-            MarketplaceNavTab::Apps | MarketplaceNavTab::Agents | MarketplaceNavTab::Skills => {
+            MarketplaceNavTab::Agents | MarketplaceNavTab::Skills => {
                 cx.emit(ContentHubEvent::RefreshMarketplaceState);
             }
         }

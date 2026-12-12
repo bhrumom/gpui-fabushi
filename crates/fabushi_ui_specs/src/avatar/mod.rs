@@ -15,6 +15,8 @@ pub mod image_normalizer_decode;
 pub mod plush_motion;
 pub mod plush_renderer;
 pub mod plush_tint;
+pub mod prism_candy;
+pub mod prism_candy_render;
 pub mod prism_catalog;
 pub mod prism_motion;
 pub mod prism_render;
@@ -51,6 +53,12 @@ pub use image_normalizer::AvatarImageNormalizer;
 pub use image_normalizer_decode::AvatarNormalizeError;
 pub use plush_renderer::{PlushFeltRenderer, bloub_shape_to_engine};
 pub use plush_tint::{PAD_BLEND_MODE, tint_ramp};
+pub use prism_candy::{
+    CANDY_COLOR_COUNT, CANDY_JUICY_COUNT, CANDY_MACARON_COUNT, CandyColorGroup, CandyColorId,
+    CandyFinish, is_valid_candy_wire_token, parse_candy_shape_wire, render_candy_swatch_rgba,
+    shade_candy_vinyl_buffer,
+};
+pub use prism_candy_render::{composite_candy_live_with_sprite, composite_candy_rgba};
 pub use prism_catalog::{
     PRISM_COLOR_COUNT, PRISM_JEWEL_COUNT, PRISM_RAINBOW_COUNT, PRISM_SAFE_MARGIN,
     PRISM_SHAPE_COUNT, PrismColorGroup, PrismColorId, PrismFinish, PrismShaderMode, PrismShapeId,

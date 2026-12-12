@@ -329,7 +329,12 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
 }
 
 #[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+pub(crate) fn mix_f(a: f32, b: f32, t: f32) -> f32 {
+    mix(a, b, t)
+}
+
+#[inline]
+pub(crate) fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = clamp01((x - e0) / (e1 - e0));
     t * t * (3.0 - 2.0 * t)
 }

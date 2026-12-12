@@ -1749,131 +1749,18 @@ pub fn render_fabushi_plush_avatar_interactive(
     follow_pointer: bool,
     dark_scheme: bool,
 ) -> Div {
-    use crate::components::avatar::{
-        render_plush_bot_avatar_interactive, render_plush_bot_avatar_interactive_with_expression,
-    };
-    use crate::components::bloub_avatar::PlushCharacterId;
-
     if let Some(f) = fab {
         let seed = if f.agent_id.trim().is_empty() {
             fallback_seed
         } else {
             f.agent_id.as_str()
         };
-        let raw_shape = f.avatar_shape.trim();
-        let lower_shape = raw_shape.to_ascii_lowercase();
-        let parsed = parse_fabushi_avatar_spec(&f.avatar_shape, &f.avatar_color);
-        if parsed.style_flat {
-            let flat_seed = if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(seed)
-                == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
-            {
-                seed.to_string()
-            } else {
-                format!("{seed}:flat:0")
-            };
-            let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-                Some(
-                    fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(seed, None, None)
-                        .color,
-                )
-            } else {
-                None
-            };
-            return render_plush_bot_avatar_interactive_with_expression(
-                instance_key,
-                hover_group_key,
-                &flat_seed,
-                parsed.shape,
-                None,
-                parsed.expression,
-                parsed.hue,
-                parsed.color_hex.as_deref().or(auto_hex.as_deref()),
-                size_px,
-                mood,
-                activity,
-                working_faces,
-                motion,
-                follow_pointer,
-                None,
-                dark_scheme,
-            );
-        }
-        if let Some(prism_shape) = parsed.prism_shape {
-            let prism_color = parsed.prism_color.unwrap_or_else(|| {
-                fabushi_ui_specs::avatar::PrismColorId::resolve(None, prism_shape, seed)
-            });
-            return crate::components::avatar::render_prism_bot_avatar_interactive(
-                instance_key,
-                hover_group_key,
-                seed,
-                prism_shape,
-                prism_color,
-                size_px,
-                mood,
-                activity,
-                working_faces,
-                motion,
-                follow_pointer,
-                None,
-                dark_scheme,
-            );
-        }
-        let is_explicit_hc = lower_shape.starts_with("sutra:")
-            || lower_shape.starts_with("headcase:")
-            || lower_shape.starts_with("core:")
-            || lower_shape.starts_with("plush:");
-        if is_explicit_hc && let Some(head_case) = parsed.head_case {
-            return crate::components::avatar::render_head_case_bot_avatar_interactive(
-                instance_key,
-                hover_group_key,
-                seed,
-                head_case,
-                size_px,
-                mood,
-                activity,
-                working_faces,
-                motion,
-                follow_pointer,
-                None,
-                dark_scheme,
-            );
-        }
-        let stripped = lower_shape
-            .strip_prefix("plush:")
-            .unwrap_or(lower_shape.as_str());
-        if lower_shape.starts_with("plush:") && let Some(character) = PlushCharacterId::parse(stripped)
-        {
-            return render_plush_bot_avatar_interactive(
-                instance_key,
-                hover_group_key,
-                seed,
-                None,
-                Some(character),
-                None,
-                None,
-                size_px,
-                mood,
-                activity,
-                working_faces,
-                motion,
-                follow_pointer,
-                None,
-                dark_scheme,
-            );
-        }
-        let default_shape = parsed
-            .shape
-            .map(fabushi_ui_specs::avatar::PrismShapeId::from_bloub_shape)
-            .unwrap_or_else(|| fabushi_ui_specs::avatar::PrismShapeId::from_seed(seed));
-        let default_color = parsed.prism_color.unwrap_or_else(|| {
-            fabushi_ui_specs::avatar::PrismColorId::resolve(None, default_shape, seed)
-        });
-        crate::components::avatar::render_prism_bot_avatar_interactive(
+        crate::components::avatar::render_resolved_fabushi_bot_avatar_interactive(
             instance_key,
             hover_group_key,
             seed,
-            default_shape,
-            default_color,
+            &f.avatar_shape,
+            &f.avatar_color,
             size_px,
             mood,
             activity,
@@ -1884,15 +1771,12 @@ pub fn render_fabushi_plush_avatar_interactive(
             dark_scheme,
         )
     } else {
-        let default_shape = fabushi_ui_specs::avatar::PrismShapeId::from_seed(fallback_seed);
-        let default_color =
-            fabushi_ui_specs::avatar::PrismColorId::resolve(None, default_shape, fallback_seed);
-        crate::components::avatar::render_prism_bot_avatar_interactive(
+        crate::components::avatar::render_resolved_fabushi_bot_avatar_interactive(
             instance_key,
             hover_group_key,
             fallback_seed,
-            default_shape,
-            default_color,
+            "",
+            "",
             size_px,
             mood,
             activity,

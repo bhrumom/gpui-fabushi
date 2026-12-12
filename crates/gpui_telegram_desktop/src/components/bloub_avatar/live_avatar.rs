@@ -20,6 +20,7 @@ use fabushi_ui_specs::avatar::head_cases::{
     HEAD_CASE_POWER_DURATION_SEC, HeadCaseId, HeadCaseMotionInput, head_case_emote_envelope,
     head_case_power_envelope,
 };
+use fabushi_ui_specs::avatar::prism_candy::{CandyColorId, CandyFinish};
 use fabushi_ui_specs::avatar::prism_catalog::{PrismColorId, PrismFinish, PrismShapeId};
 use fabushi_ui_specs::avatar::prism_motion::{PRISM_POWER_DURATION_SEC, PrismMotionInput};
 use fabushi_ui_specs::contracts::avatar::{
@@ -47,7 +48,10 @@ use super::plush_felt::{
     cached_static_head_case_render_image, plush_pixels, rgba_to_gpui_render_image,
     small_size_eye_scale,
 };
-use super::prism_renderer::{cached_live_prism_render_image, cached_static_prism_render_image};
+use super::prism_renderer::{
+    cached_live_candy_render_image, cached_live_prism_render_image,
+    cached_static_candy_render_image, cached_static_prism_render_image,
+};
 use super::silhouettes::DEFAULT_PAPER;
 
 /// Duration after hover-leave, pointer-move, or state/expression change during which the live
@@ -514,7 +518,7 @@ pub fn avatar_clock_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Specification for rendering a live interactive Fabushi Prism / Head Cases / OpenBot avatar.
+/// Specification for rendering a live interactive Fabushi Prism / Candy Vinyl / Head Cases / OpenBot avatar.
 #[derive(Debug, Clone)]
 pub struct LiveAvatarSpec {
     pub instance_key: String,
@@ -523,12 +527,14 @@ pub struct LiveAvatarSpec {
     pub character: Option<PlushCharacterId>,
     pub head_case: Option<HeadCaseId>,
     pub prism: Option<(PrismShapeId, PrismColorId)>,
+    pub candy: Option<(PrismShapeId, CandyColorId)>,
 }
 
 impl LiveAvatarSpec {
     pub fn new(instance_key: impl Into<String>, props: AgentAvatarProps) -> Self {
         let head_case = props.head_case_override;
         let prism = props.prism_override;
+        let candy = props.candy_override;
         Self {
             instance_key: instance_key.into(),
             hover_group_key: None,
@@ -536,6 +542,7 @@ impl LiveAvatarSpec {
             character: None,
             head_case,
             prism,
+            candy,
         }
     }
 
@@ -561,6 +568,11 @@ impl LiveAvatarSpec {
 
     pub fn with_prism(mut self, prism: Option<(PrismShapeId, PrismColorId)>) -> Self {
         self.prism = prism;
+        self
+    }
+
+    pub fn with_candy(mut self, candy: Option<(PrismShapeId, CandyColorId)>) -> Self {
+        self.candy = candy;
         self
     }
 }
@@ -592,6 +604,7 @@ struct LiveAvatarRuntime {
     last_color: Option<String>,
     last_character: Option<PlushCharacterId>,
     last_prism: Option<(PrismShapeId, PrismColorId)>,
+    last_candy: Option<(PrismShapeId, CandyColorId)>,
     morph_settle_until_sec: f64,
     last_frame_sec: f64,
     last_seen_sec: f64,
@@ -636,6 +649,7 @@ impl LiveAvatarRuntime {
             last_color: None,
             last_character: None,
             last_prism: None,
+            last_candy: None,
             morph_settle_until_sec: 0.0,
             last_frame_sec: f64::NEG_INFINITY,
             last_seen_sec: now_sec,
@@ -1356,7 +1370,16 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         let (resolved, interacting_changed) =
                             step_runtime_controller(rt, &resolve_props, interacting, now_ms);
 
+                        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                        enum Live3dTarget {
+                            Prism(PrismShapeId, PrismColorId),
+                            Candy(PrismShapeId, CandyColorId),
+                        }
+                        let candy_target = spec_arc.candy.or(spec_arc.props.candy_override);
                         let prism_target = spec_arc.prism.or(spec_arc.props.prism_override);
+                        let live_3d_target = candy_target
+                            .map(|(s, c)| Live3dTarget::Candy(s, c))
+                            .or_else(|| prism_target.map(|(s, c)| Live3dTarget::Prism(s, c)));
 
                         if resolved.uses_custom_image
                             && let Some(url) = resolved.active_url.as_deref()
@@ -1388,7 +1411,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             && spec_arc.character.is_none()
                             && spec_arc.head_case.is_none()
                             && spec_arc.props.head_case_override.is_none()
-                            && prism_target.is_none()
+                            && live_3d_target.is_none()
                         {
                             let anim_t = now_sec + resolved.initial_phase;
                             let eng_shape = bloub_shape_to_engine(resolved.shape);
@@ -1468,11 +1491,23 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 optical_box: live_props.optical_box_px() * breathe_scale,
                                 optical_offset_y: live_props.optical_offset_px(),
                             }
-                        } else if let Some((prism_shape, prism_color)) = prism_target {
+                        } else if let Some(target_3d) = live_3d_target {
                             let mut prism_changed = interacting_changed;
-                            if rt.last_prism != Some((prism_shape, prism_color)) {
-                                rt.last_prism = Some((prism_shape, prism_color));
-                                prism_changed = true;
+                            match target_3d {
+                                Live3dTarget::Prism(ps, pc) => {
+                                    if rt.last_prism != Some((ps, pc)) || rt.last_candy.is_some() {
+                                        rt.last_prism = Some((ps, pc));
+                                        rt.last_candy = None;
+                                        prism_changed = true;
+                                    }
+                                }
+                                Live3dTarget::Candy(cs, cc) => {
+                                    if rt.last_candy != Some((cs, cc)) || rt.last_prism.is_some() {
+                                        rt.last_candy = Some((cs, cc));
+                                        rt.last_prism = None;
+                                        prism_changed = true;
+                                    }
+                                }
                             }
                             if live_props.reduced_motion || !window_focused {
                                 rt.smooth_pointer = (0.0, 0.0);
@@ -1529,13 +1564,22 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     rt.retired_image = Some(prev);
                                 }
                                 rt.current_image_pixels = 0;
-                                let static_img = cached_static_prism_render_image(
-                                    prism_shape,
-                                    prism_color,
-                                    PrismFinish::SilkyHolo,
-                                    live_props.mood,
-                                    target_pixels,
-                                );
+                                let static_img = match target_3d {
+                                    Live3dTarget::Prism(ps, pc) => cached_static_prism_render_image(
+                                        ps,
+                                        pc,
+                                        PrismFinish::SilkyHolo,
+                                        live_props.mood,
+                                        target_pixels,
+                                    ),
+                                    Live3dTarget::Candy(cs, cc) => cached_static_candy_render_image(
+                                        cs,
+                                        cc,
+                                        CandyFinish::Vinyl,
+                                        live_props.mood,
+                                        target_pixels,
+                                    ),
+                                };
                                 PaintPlan::Prism {
                                     image: static_img,
                                     left_px: 0.0,
@@ -1581,9 +1625,13 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     } else {
                                         None
                                     };
+                                    let (shape_3d, prism_col_input) = match target_3d {
+                                        Live3dTarget::Prism(ps, pc) => (ps, pc),
+                                        Live3dTarget::Candy(cs, _) => (cs, PrismColorId::PrismRainbow),
+                                    };
                                     let mut p_in = PrismMotionInput::calm(
-                                        prism_shape,
-                                        prism_color,
+                                        shape_3d,
+                                        prism_col_input,
                                         anim_t,
                                     )
                                     .with_mood(live_props.mood)
@@ -1596,8 +1644,19 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     p_in.poke_stage = rt.poke_stage;
                                     p_in.seed_hash = fnv1a_utf16_32(&live_props.seed);
                                     p_in.reduced_motion = live_props.reduced_motion;
-                                    let (fresh, evicted) =
-                                        cached_live_prism_render_image(&p_in, target_pixels);
+                                    let (fresh, evicted) = match target_3d {
+                                        Live3dTarget::Prism(_, _) => {
+                                            cached_live_prism_render_image(&p_in, target_pixels)
+                                        }
+                                        Live3dTarget::Candy(_, cc) => {
+                                            cached_live_candy_render_image(
+                                                &p_in,
+                                                cc,
+                                                CandyFinish::Vinyl,
+                                                target_pixels,
+                                            )
+                                        }
+                                    };
                                     for ev in evicted {
                                         if Arc::strong_count(&ev) <= 1 {
                                             to_drop.push(ev);

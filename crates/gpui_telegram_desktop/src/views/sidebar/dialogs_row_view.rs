@@ -916,130 +916,21 @@ fn render_openbot_bot_avatar(
         );
     }
     let (mood, activity) = map_persona_state_to_openbot(state, exec_state);
-    let parsed = crate::components::avatar::parse_fabushi_avatar_spec(trimmed, color);
-    if parsed.style_flat {
-        let base_seed = if source_id.trim().is_empty() {
-            if peer_name.trim().is_empty() {
-                "agent"
-            } else {
-                peer_name.trim()
-            }
+    let base_seed = if source_id.trim().is_empty() {
+        if peer_name.trim().is_empty() {
+            "agent"
         } else {
-            source_id.trim()
-        };
-        let flat_seed = if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(base_seed)
-            == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
-        {
-            base_seed.to_string()
-        } else {
-            format!("{base_seed}:flat:0")
-        };
-        let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-            Some(
-                fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(base_seed, None, None)
-                    .color,
-            )
-        } else {
-            None
-        };
-        return crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
-            instance_key,
-            hover_group_key,
-            &flat_seed,
-            parsed.shape,
-            None,
-            parsed.expression,
-            parsed.hue,
-            parsed.color_hex.as_deref().or(auto_hex.as_deref()),
-            avatar_size_px,
-            mood,
-            activity,
-            working_faces,
-            AvatarMotionMode::Hover,
-            false,
-            cutout_ring,
-            dark_scheme,
-        );
-    }
-    if let Some(prism_shape) = parsed.prism_shape {
-        let prism_color = parsed
-            .prism_color
-            .unwrap_or_else(|| {
-                fabushi_ui_specs::avatar::PrismColorId::resolve(None, prism_shape, source_id)
-            });
-        return crate::components::avatar::render_prism_bot_avatar_interactive(
-            instance_key,
-            hover_group_key,
-            source_id,
-            prism_shape,
-            prism_color,
-            avatar_size_px,
-            mood,
-            activity,
-            working_faces,
-            AvatarMotionMode::Hover,
-            false,
-            cutout_ring,
-            dark_scheme,
-        );
-    }
-    let lower_trim = trimmed.to_ascii_lowercase();
-    let is_explicit_hc = lower_trim.starts_with("sutra:")
-        || lower_trim.starts_with("headcase:")
-        || lower_trim.starts_with("core:")
-        || lower_trim.starts_with("plush:");
-    if is_explicit_hc && let Some(head_case) = parsed.head_case {
-        return crate::components::avatar::render_head_case_bot_avatar_interactive(
-            instance_key,
-            hover_group_key,
-            source_id,
-            head_case,
-            avatar_size_px,
-            mood,
-            activity,
-            working_faces,
-            AvatarMotionMode::Hover,
-            false,
-            cutout_ring,
-            dark_scheme,
-        );
-    }
-    let stripped = trimmed
-        .strip_prefix("plush:")
-        .or_else(|| trimmed.strip_prefix("PLUSH:"))
-        .unwrap_or(trimmed);
-    if lower_trim.starts_with("plush:") && let Some(character) = PlushCharacterId::parse(stripped) {
-        return render_plush_bot_avatar_interactive(
-            instance_key,
-            hover_group_key,
-            source_id,
-            None,
-            Some(character),
-            None,
-            None,
-            avatar_size_px,
-            mood,
-            activity,
-            working_faces,
-            AvatarMotionMode::Hover,
-            false,
-            cutout_ring,
-            dark_scheme,
-        );
-    }
-    let default_shape = parsed
-        .shape
-        .map(fabushi_ui_specs::avatar::PrismShapeId::from_bloub_shape)
-        .unwrap_or_else(|| fabushi_ui_specs::avatar::PrismShapeId::from_seed(source_id));
-    let default_color = parsed.prism_color.unwrap_or_else(|| {
-        fabushi_ui_specs::avatar::PrismColorId::resolve(None, default_shape, source_id)
-    });
-    crate::components::avatar::render_prism_bot_avatar_interactive(
+            peer_name.trim()
+        }
+    } else {
+        source_id.trim()
+    };
+    crate::components::avatar::render_resolved_fabushi_bot_avatar_interactive(
         instance_key,
         hover_group_key,
-        source_id,
-        default_shape,
-        default_color,
+        base_seed,
+        trimmed,
+        color,
         avatar_size_px,
         mood,
         activity,

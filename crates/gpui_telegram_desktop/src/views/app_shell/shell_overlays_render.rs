@@ -6472,19 +6472,13 @@ impl AppShell {
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use crate::components::avatar::parse_fabushi_avatar_spec;
-        use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
         use crate::components::ui::{
             ImeAnchorKey, notify_caret_activity, render_unified_centered_single_line_input,
             render_unified_single_line_input,
         };
-        use crate::theme::openbot_palette::parse_css_color_to_rgba;
         use crate::views::drawer::inspector_tabs::{InspectorAction, OpenBotInspectorTextField};
         use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
-        use fabushi_ui_specs::contracts::avatar::{
-            AVATAR_COLOR_CHOICES, AvatarColorChoice, AvatarMood, AvatarStyle, BloubExpression,
-            BloubShape, avatar_seed_for_face, bloub_avatar_profile, is_avatar_color_choice,
-        };
+        use fabushi_ui_specs::contracts::avatar::AvatarMood;
 
         let pal = self.theme_state.palette;
         let ob = pal.openbot_palette();
@@ -6500,7 +6494,6 @@ impl AppShell {
             preedit,
             text_focus,
             save_error,
-            avatar_cat_tab,
         ) = {
             let insp = self.inspector.read(cx);
             let fab = insp.active_fabushi_bot.clone();
@@ -6532,7 +6525,6 @@ impl AppShell {
                 insp.openbot_input_preedit(cx),
                 insp.openbot_text_focus,
                 insp.bot_autosave.save_error.clone(),
-                insp.bot_avatar_category_tab,
             )
         };
 
@@ -6544,40 +6536,25 @@ impl AppShell {
         };
 
         let target_bot_id = fab.bot_user_id.max(0) as u64;
-        let parsed_color = parse_fabushi_avatar_spec("", &draft.color);
-        let cur_hue = parsed_color.hue;
-        let cur_color_hex = parsed_color.color_hex;
-        let cur_shape = draft.shape;
-        let is_flat = draft.style_flat;
-        let cur_expr = draft.expression;
+        let is_candy = draft.style_flat;
         let custom_photo = draft.custom_photo.clone();
-        let cur_style = if is_flat {
-            AvatarStyle::Flat
-        } else {
-            AvatarStyle::Plush
-        };
         let seed_base = if fab.agent_id.trim().is_empty() {
             format!("bot-{target_bot_id}")
         } else {
             fab.agent_id.clone()
         };
-        let explicit_head_case = draft
+        let cur_3d_shape = draft
             .head_case_spec
             .as_deref()
-            .and_then(fabushi_ui_specs::avatar::head_cases::HeadCaseId::parse);
-        let cur_head_case = if is_flat { None } else { explicit_head_case };
-        let cur_prism_shape = if is_flat || cur_head_case.is_some() {
-            None
-        } else {
-            draft
-                .head_case_spec
-                .as_deref()
-                .and_then(fabushi_ui_specs::avatar::PrismShapeId::parse)
-                .or_else(|| Some(fabushi_ui_specs::avatar::PrismShapeId::from_seed(&seed_base)))
-        };
+            .and_then(|s| {
+                fabushi_ui_specs::avatar::parse_candy_shape_wire(s)
+                    .or_else(|| fabushi_ui_specs::avatar::PrismShapeId::parse(s))
+            })
+            .unwrap_or_else(|| fabushi_ui_specs::avatar::PrismShapeId::from_seed(&seed_base));
         let active_prism_color =
             fabushi_ui_specs::avatar::PrismColorId::from_color_spec(&draft.color);
-        let auto_preview_color = bloub_avatar_profile(&seed_base, None, None).color;
+        let active_candy_color =
+            fabushi_ui_specs::avatar::CandyColorId::from_color_spec(&draft.color);
 
         let modal_bg: Rgba = if is_dark {
             rgb(0x19191B).into()
@@ -6630,23 +6607,7 @@ impl AppShell {
             rgb(0xFFFFFF).into()
         };
 
-        let make_preview = |shape: BloubShape, expr: BloubExpression, sz: f32| {
-            let seed = avatar_seed_for_face(&seed_base, shape, expr, cur_style)
-                .unwrap_or_else(|_| format!("plush:{}", shape.as_str()));
-            let mut props = AgentAvatarProps::new(seed)
-                .with_size(sz)
-                .with_mood(AvatarMood::Idle);
-            props.shape_override = Some(shape);
-            props.expression_override = Some(expr);
-            props.hue = cur_hue;
-            props.color = cur_color_hex
-                .clone()
-                .or_else(|| cur_hue.is_none().then(|| auto_preview_color.clone()));
-            props.dark_scheme = is_dark;
-            render_agent_avatar(&props, None, 0.0)
-        };
-
-        // Top centered 76px live preview avatar (Dot `image_3.png`)
+        // Top centered 76px live preview avatar (Prism 3D or Candy Vinyl 3D)
         let hero_preview: AnyElement = if let Some(ref photo) = custom_photo {
             div()
                 .w(px(76.0))
@@ -6662,30 +6623,15 @@ impl AppShell {
                         .object_fit(ObjectFit::Cover),
                 )
                 .into_any_element()
-        } else if let Some(ps) = cur_prism_shape {
-            let pcol = active_prism_color.unwrap_or_else(|| ps.default_color());
-            crate::components::avatar::render_prism_bot_avatar_interactive(
+        } else if is_candy {
+            let ccol = active_candy_color
+                .unwrap_or_else(|| fabushi_ui_specs::avatar::CandyColorId::default_for_shape(cur_3d_shape));
+            crate::components::avatar::render_candy_bot_avatar_interactive(
                 format!("dot-bot-edit-hero:{target_bot_id}"),
                 None,
                 &seed_base,
-                ps,
-                pcol,
-                76.0,
-                AvatarMood::Idle,
-                None,
-                false,
-                crate::components::bloub_avatar::AvatarMotionMode::Hover,
-                true,
-                None,
-                is_dark,
-            )
-            .into_any_element()
-        } else if let Some(hc) = cur_head_case {
-            crate::components::avatar::render_head_case_bot_avatar_interactive(
-                format!("dot-bot-edit-hero:{target_bot_id}"),
-                None,
-                &seed_base,
-                hc,
+                cur_3d_shape,
+                ccol,
                 76.0,
                 AvatarMood::Idle,
                 None,
@@ -6697,7 +6643,23 @@ impl AppShell {
             )
             .into_any_element()
         } else {
-            make_preview(cur_shape, cur_expr, 76.0).into_any_element()
+            let pcol = active_prism_color.unwrap_or_else(|| cur_3d_shape.default_color());
+            crate::components::avatar::render_prism_bot_avatar_interactive(
+                format!("dot-bot-edit-hero:{target_bot_id}"),
+                None,
+                &seed_base,
+                cur_3d_shape,
+                pcol,
+                76.0,
+                AvatarMood::Idle,
+                None,
+                false,
+                crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                true,
+                None,
+                is_dark,
+            )
+            .into_any_element()
         };
 
         // Dot-style pill Name input with crisp blue focus ring (`image_3.png`)
@@ -6881,7 +6843,7 @@ impl AppShell {
                     )),
             );
 
-        // Style tabs + Reset + Shuffle toolbar (strictly draft-only until Save)
+        // Style tabs (彩虹 3D | 奶油糖胶) + Reset + Shuffle toolbar (strictly draft-only until Save)
         let agent_reset = seed_base.clone();
         let agent_shuffle = seed_base.clone();
         let has_custom_photo = custom_photo.is_some();
@@ -6908,7 +6870,7 @@ impl AppShell {
                             .px(px(10.0))
                             .py(px(3.5))
                             .rounded_full()
-                            .bg(if !is_flat {
+                            .bg(if !is_candy {
                                 if is_dark {
                                     rgb(0x36363B).into()
                                 } else {
@@ -6919,7 +6881,7 @@ impl AppShell {
                             })
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if !is_flat {
+                            .text_color(if !is_candy {
                                 ob.text_primary()
                             } else {
                                 ob.text_muted()
@@ -6935,7 +6897,7 @@ impl AppShell {
                                     cx.notify();
                                 }),
                             )
-                            .child(tr_str(lang, "彩虹3D", "Prism")),
+                            .child(tr_str(lang, "彩虹 3D", "Prism")),
                     )
                     .child(
                         div()
@@ -6944,7 +6906,7 @@ impl AppShell {
                             .px(px(10.0))
                             .py(px(3.5))
                             .rounded_full()
-                            .bg(if is_flat {
+                            .bg(if is_candy {
                                 if is_dark {
                                     rgb(0x36363B).into()
                                 } else {
@@ -6955,7 +6917,7 @@ impl AppShell {
                             })
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_flat {
+                            .text_color(if is_candy {
                                 ob.text_primary()
                             } else {
                                 ob.text_muted()
@@ -6971,7 +6933,7 @@ impl AppShell {
                                     cx.notify();
                                 }),
                             )
-                            .child(tr_str(lang, "扁平", "Flat")),
+                            .child(tr_str(lang, "奶油糖胶", "Candy")),
                     ),
             )
             .child(
@@ -7073,32 +7035,21 @@ impl AppShell {
                                         .map(|d| d.subsec_nanos() as usize)
                                         .unwrap_or(1);
                                     this.inspector.update(cx, |insp, icx| {
-                                        if !is_flat {
-                                            let ps = fabushi_ui_specs::avatar::PrismShapeId::ALL
-                                                [tick % fabushi_ui_specs::avatar::PrismShapeId::ALL.len()];
-                                            let pc = fabushi_ui_specs::avatar::PrismColorId::ALL
-                                                [(tick / 13) % fabushi_ui_specs::avatar::PrismColorId::ALL.len()];
-                                            insp.bot_avatar_category_tab = 0;
+                                        use fabushi_ui_specs::avatar::{
+                                            CandyColorId, PrismColorId, PrismShapeId,
+                                        };
+                                        let ps = PrismShapeId::ALL[tick % PrismShapeId::ALL.len()];
+                                        insp.bot_avatar_category_tab = 0;
+                                        if is_candy {
+                                            let cc = CandyColorId::ALL
+                                                [(tick / 13) % CandyColorId::ALL.len()];
+                                            insp.set_bot_avatar_draft_head_case(ps.candy_wire_id());
+                                            insp.set_bot_avatar_draft_color(cc.as_str());
+                                        } else {
+                                            let pc = PrismColorId::ALL
+                                                [(tick / 13) % PrismColorId::ALL.len()];
                                             insp.set_bot_avatar_draft_head_case(ps.wire_id());
                                             insp.set_bot_avatar_draft_color(pc.as_str());
-                                        } else {
-                                            let next_choice = AVATAR_COLOR_CHOICES
-                                                [(tick / 13) % AVATAR_COLOR_CHOICES.len()];
-                                            let color_val = match next_choice {
-                                                AvatarColorChoice::Hue { hue, .. } => {
-                                                    hue.swatch().to_string()
-                                                }
-                                                AvatarColorChoice::Preset { color, .. } => {
-                                                    color.to_string()
-                                                }
-                                            };
-                                            let next_shape =
-                                                BloubShape::ALL[tick % BloubShape::ALL.len()];
-                                            let next_expr = BloubExpression::ALL
-                                                [(tick / 7) % BloubExpression::ALL.len()];
-                                            insp.shuffle_bot_avatar_draft(
-                                                next_shape, next_expr, color_val,
-                                            );
                                         }
                                         icx.notify();
                                     });
@@ -7115,8 +7066,7 @@ impl AppShell {
             );
 
         // Dot-style 5-column rounded-square avatar tile grid:
-        // Non-flat mode shows 3-tab category switcher (彩虹 · 16 / 佛经 · 12 / 山海 · 18) + Upload;
-        // Flat mode shows Upload + all 13 silhouettes.
+        // Upload + 16 original Fabushi 3D-SDF sculpted objects rendered in either Prism or Candy Vinyl.
         let mut shape_grid = div().w_full().flex().flex_col().gap(px(5.0));
         let upload_tile = div()
             .id("dot-bot-avatar-upload-tile")
@@ -7158,400 +7108,129 @@ impl AppShell {
             )
             .into_any_element();
 
-        let mut shape_tiles: Vec<AnyElement> = Vec::with_capacity(20);
+        let mut shape_tiles: Vec<AnyElement> = Vec::with_capacity(18);
         shape_tiles.push(upload_tile);
 
-        if !is_flat {
-            let active_cat = match avatar_cat_tab {
-                1 => 1u8,
-                2 => 2u8,
-                _ => 0u8,
-            };
-            let active_pill_bg: Rgba = if is_dark {
-                rgb(0x36363B).into()
-            } else {
-                rgb(0xFFFFFF).into()
-            };
-            shape_grid = shape_grid.child(
-                div()
-                    .w_full()
-                    .p(px(2.5))
-                    .rounded(px(10.0))
-                    .bg(tile_bg)
-                    .border_1()
-                    .border_color(border_soft)
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .id("dot-bot-avatar-cat-prism")
-                            .flex_1()
-                            .cursor_pointer()
-                            .py(px(4.0))
-                            .rounded(px(7.5))
-                            .bg(if active_cat == 0 {
-                                active_pill_bg
-                            } else {
-                                Rgba::default()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(if active_cat == 0 {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active_cat == 0 {
-                                ob.text_primary()
-                            } else {
-                                ob.text_muted()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.inspector.update(cx, |insp, icx| {
-                                        insp.bot_avatar_category_tab = 0;
-                                        icx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tr_str(lang, "彩虹 · 16", "Prism · 16")),
-                    )
-                    .child(
-                        div()
-                            .id("dot-bot-avatar-cat-sutra")
-                            .flex_1()
-                            .cursor_pointer()
-                            .py(px(4.0))
-                            .rounded(px(7.5))
-                            .bg(if active_cat == 1 {
-                                active_pill_bg
-                            } else {
-                                Rgba::default()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(if active_cat == 1 {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active_cat == 1 {
-                                ob.text_primary()
-                            } else {
-                                ob.text_muted()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.inspector.update(cx, |insp, icx| {
-                                        insp.bot_avatar_category_tab = 1;
-                                        icx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tr_str(lang, "佛经 · 12", "Sutra · 12")),
-                    )
-                    .child(
-                        div()
-                            .id("dot-bot-avatar-cat-crew")
-                            .flex_1()
-                            .cursor_pointer()
-                            .py(px(4.0))
-                            .rounded(px(7.5))
-                            .bg(if active_cat == 2 {
-                                active_pill_bg
-                            } else {
-                                Rgba::default()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(if active_cat == 2 {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active_cat == 2 {
-                                ob.text_primary()
-                            } else {
-                                ob.text_muted()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.inspector.update(cx, |insp, icx| {
-                                        insp.bot_avatar_category_tab = 2;
-                                        icx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tr_str(lang, "山海 · 18", "Crew · 18")),
-                    ),
-            );
-
-            if active_cat == 0 {
-                for (idx, &(spec, label)) in
-                    crate::components::avatar::FABUSHI_PRISM_AVATAR_PRESETS
-                        .iter()
-                        .enumerate()
-                {
-                    let tile_ps = fabushi_ui_specs::avatar::PrismShapeId::parse(spec)
-                        .unwrap_or(fabushi_ui_specs::avatar::PrismShapeId::Bell);
-                    let selected = !has_custom_photo && cur_prism_shape == Some(tile_ps);
-                    let (zh_name, en_name) = match label.split_once('·') {
-                        Some((zh, en)) => (zh.trim(), en.trim()),
-                        None => (label.trim(), ""),
-                    };
-                    let agent_bounce = seed_base.clone();
-                    let shape_spec = spec.to_string();
-                    let preview_col =
-                        active_prism_color.unwrap_or_else(|| tile_ps.default_color());
-                    let preview = crate::components::avatar::render_prism_bot_avatar_interactive(
-                        format!("dot-modal-prism-{idx}-{spec}"),
-                        None,
-                        &seed_base,
-                        tile_ps,
-                        preview_col,
-                        30.0,
-                        AvatarMood::Idle,
-                        None,
-                        false,
-                        crate::components::bloub_avatar::AvatarMotionMode::Idle,
-                        false,
-                        None,
-                        is_dark,
-                    );
-                    shape_tiles.push(
-                        div()
-                            .id(SharedString::from(format!("dot-bot-prism-tile-{idx}")))
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(54.0))
-                            .px(px(2.0))
-                            .cursor_pointer()
-                            .rounded(px(12.0))
-                            .bg(tile_bg)
-                            .when(selected, |el| el.border_2().border_color(selected_ring))
-                            .when(!selected, |el| el.border_1().border_color(border_soft))
-                            .hover(move |s| s.bg(tile_hover))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(1.5))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    trigger_grok_avatar_bounce(&agent_bounce);
-                                    crate::components::bloub_avatar::trigger_live_avatar_power(
-                                        &format!("dot-bot-edit-hero:{target_bot_id}"),
-                                    );
-                                    this.inspector.update(cx, |insp, icx| {
-                                        insp.set_bot_avatar_draft_head_case(shape_spec.clone());
-                                        icx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(preview)
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .line_height(px(10.5))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if selected {
-                                        ob.text_primary()
-                                    } else {
-                                        ob.text_secondary()
-                                    })
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .child(zh_name),
-                            )
-                            .when(!en_name.is_empty(), |tile| {
-                                tile.child(
-                                    div()
-                                        .text_size(px(7.5))
-                                        .line_height(px(8.5))
-                                        .text_color(ob.text_muted())
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(en_name),
-                                )
-                            })
-                            .into_any_element(),
-                    );
-                }
-            } else {
-                let presets_slice: &[(&str, &str)] = if active_cat == 1 {
-                    &crate::components::avatar::FABUSHI_SUTRA_AVATAR_PRESETS
-                } else {
-                    &crate::components::avatar::FABUSHI_CREW_AVATAR_PRESETS
-                };
-                for (idx, &(spec, label)) in presets_slice.iter().enumerate() {
-                    let tile_hc = fabushi_ui_specs::avatar::head_cases::HeadCaseId::parse(spec);
-                    let selected = !has_custom_photo && tile_hc.is_some() && tile_hc == cur_head_case;
-                    let (zh_name, en_name) = match label.split_once('·') {
-                        Some((zh, en)) => (zh.trim(), en.trim()),
-                        None => (label.trim(), ""),
-                    };
-                    let agent_bounce = seed_base.clone();
-                    let shape_spec = spec.to_string();
-                    let preview = crate::components::avatar::render_canonical_bot_avatar(
-                        &format!("dot-modal-hc-{active_cat}-{idx}-{spec}"),
-                        Some(spec),
-                        cur_color_hex.as_deref(),
-                        30.0,
-                        AvatarMood::Idle,
-                        None,
-                        is_dark,
-                    );
-                    shape_tiles.push(
-                        div()
-                            .id(SharedString::from(format!(
-                                "dot-bot-hc-tile-{active_cat}-{idx}"
-                            )))
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(54.0))
-                            .px(px(2.0))
-                            .cursor_pointer()
-                            .rounded(px(12.0))
-                            .bg(tile_bg)
-                            .when(selected, |el| el.border_2().border_color(selected_ring))
-                            .when(!selected, |el| el.border_1().border_color(border_soft))
-                            .hover(move |s| s.bg(tile_hover))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(1.5))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    trigger_grok_avatar_bounce(&agent_bounce);
-                                    crate::components::bloub_avatar::trigger_live_avatar_power(
-                                        &format!("dot-bot-edit-hero:{target_bot_id}"),
-                                    );
-                                    this.inspector.update(cx, |insp, icx| {
-                                        insp.set_bot_avatar_draft_head_case(shape_spec.clone());
-                                        icx.notify();
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(preview)
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .line_height(px(10.5))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if selected {
-                                        ob.text_primary()
-                                    } else {
-                                        ob.text_secondary()
-                                    })
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .child(zh_name),
-                            )
-                            .when(!en_name.is_empty(), |tile| {
-                                tile.child(
-                                    div()
-                                        .text_size(px(7.5))
-                                        .line_height(px(8.5))
-                                        .text_color(ob.text_muted())
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(en_name),
-                                )
-                            })
-                            .into_any_element(),
-                    );
-                }
-            }
+        let presets_slice: &[(&str, &str)] = if is_candy {
+            &crate::components::avatar::FABUSHI_CANDY_AVATAR_PRESETS
         } else {
-            for (idx, &shape) in BloubShape::ALL.iter().enumerate() {
-                let selected = !has_custom_photo && cur_shape == shape;
-                let agent_bounce = seed_base.clone();
-                shape_tiles.push(
-                    div()
-                        .id(SharedString::from(format!("dot-bot-shape-tile-{idx}")))
-                        .relative()
-                        .flex_1()
-                        .h(px(54.0))
-                        .cursor_pointer()
-                        .rounded(px(12.0))
-                        .bg(tile_bg)
-                        .when(selected, |el| el.border_2().border_color(selected_ring))
-                        .when(!selected, |el| el.border_1().border_color(border_soft))
-                        .hover(move |s| s.bg(tile_hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                trigger_grok_avatar_bounce(&agent_bounce);
-                                this.inspector.update(cx, |insp, icx| {
-                                    insp.set_bot_avatar_draft_shape(shape);
-                                    icx.notify();
-                                });
-                                cx.notify();
-                            }),
+            &crate::components::avatar::FABUSHI_PRISM_AVATAR_PRESETS
+        };
+        for (idx, &(spec, label)) in presets_slice.iter().enumerate() {
+            let tile_ps = fabushi_ui_specs::avatar::PrismShapeId::ALL[idx];
+            let selected = !has_custom_photo && cur_3d_shape == tile_ps;
+            let (zh_name, en_name) = match label.split_once('·') {
+                Some((zh, en)) => (zh.trim(), en.trim()),
+                None => (label.trim(), ""),
+            };
+            let agent_bounce = seed_base.clone();
+            let shape_spec = spec.to_string();
+            let preview = if is_candy {
+                let preview_col = active_candy_color
+                    .unwrap_or_else(|| fabushi_ui_specs::avatar::CandyColorId::default_for_shape(tile_ps));
+                crate::components::avatar::render_candy_bot_avatar_interactive(
+                    format!("dot-modal-candy-{idx}-{spec}-{}", preview_col.as_str()),
+                    None,
+                    &seed_base,
+                    tile_ps,
+                    preview_col,
+                    30.0,
+                    AvatarMood::Idle,
+                    None,
+                    false,
+                    crate::components::bloub_avatar::AvatarMotionMode::Idle,
+                    false,
+                    None,
+                    is_dark,
+                )
+            } else {
+                let preview_col =
+                    active_prism_color.unwrap_or_else(|| tile_ps.default_color());
+                crate::components::avatar::render_prism_bot_avatar_interactive(
+                    format!("dot-modal-prism-{idx}-{spec}-{}", preview_col.as_str()),
+                    None,
+                    &seed_base,
+                    tile_ps,
+                    preview_col,
+                    30.0,
+                    AvatarMood::Idle,
+                    None,
+                    false,
+                    crate::components::bloub_avatar::AvatarMotionMode::Idle,
+                    false,
+                    None,
+                    is_dark,
+                )
+            };
+            shape_tiles.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "dot-bot-3d-tile-{}-{idx}",
+                        if is_candy { "candy" } else { "prism" }
+                    )))
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(54.0))
+                    .px(px(2.0))
+                    .cursor_pointer()
+                    .rounded(px(12.0))
+                    .bg(tile_bg)
+                    .when(selected, |el| el.border_2().border_color(selected_ring))
+                    .when(!selected, |el| el.border_1().border_color(border_soft))
+                    .hover(move |s| s.bg(tile_hover))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(1.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            trigger_grok_avatar_bounce(&agent_bounce);
+                            crate::components::bloub_avatar::trigger_live_avatar_power(&format!(
+                                "dot-bot-edit-hero:{target_bot_id}"
+                            ));
+                            this.inspector.update(cx, |insp, icx| {
+                                insp.set_bot_avatar_draft_head_case(shape_spec.clone());
+                                icx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(preview)
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .line_height(px(10.5))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if selected {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(zh_name),
+                    )
+                    .when(!en_name.is_empty(), |tile| {
+                        tile.child(
+                            div()
+                                .text_size(px(7.5))
+                                .line_height(px(8.5))
+                                .text_color(ob.text_muted())
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(en_name),
                         )
-                        .child(make_preview(shape, cur_expr, 34.0))
-                        .when(selected, |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .right(px(4.0))
-                                    .bottom(px(4.0))
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .rounded_full()
-                                    .bg(modal_bg)
-                                    .border_1()
-                                    .border_color(border_soft)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(openbot_stage_icon(
-                                        OpenBotStageIcon::Edit,
-                                        8.5,
-                                        ob.text_primary(),
-                                    )),
-                            )
-                        })
-                        .into_any_element(),
-                );
-            }
+                    })
+                    .into_any_element(),
+            );
         }
 
         let mut iter = shape_tiles.into_iter();
@@ -7571,51 +7250,13 @@ impl AppShell {
             shape_grid = shape_grid.child(row);
         }
 
-        // Compact Eyes / Expressions grid (2 rows x 8 columns; draft-only until Save)
-        let mut eyes_grid = div().w_full().flex().flex_col().gap(px(4.0));
-        for (row_idx, chunk) in BloubExpression::ALL.chunks(8).enumerate() {
-            let mut row = div().w_full().flex().items_center().gap(px(4.0));
-            for (col_idx, &expr) in chunk.iter().enumerate() {
-                let idx = row_idx * 8 + col_idx;
-                let selected = cur_expr == expr;
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("dot-bot-eye-tile-{idx}")))
-                        .flex_1()
-                        .h(px(32.0))
-                        .cursor_pointer()
-                        .rounded(px(8.0))
-                        .bg(tile_bg)
-                        .when(selected, |el| el.border_1().border_color(selected_ring))
-                        .when(!selected, |el| el.border_1().border_color(border_soft))
-                        .hover(move |s| s.bg(tile_hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.inspector.update(cx, |insp, icx| {
-                                    insp.set_bot_avatar_draft_expression(expr);
-                                    icx.notify();
-                                });
-                                cx.notify();
-                            }),
-                        )
-                        .child(make_preview(cur_shape, expr, 23.0)),
-                );
-            }
-            eyes_grid = eyes_grid.child(row);
-        }
-
-        // 9x2 Color Swatch Grid:
-        // Prism/3D mode: Auto 'A' + 8 Vivid Rainbows (row 1) + 8 Hyper Jewels (row 2).
-        // Flat mode: Auto 'A' + 17 classic palette colors.
-        let auto_selected = if !is_flat {
-            draft.color.trim().is_empty()
+        // 9×2 Glossy Orb Color Swatch Grid:
+        // Prism mode: Auto 'A' + 8 Vivid Rainbows (row 1) + 8 Hyper Jewels (row 2).
+        // Candy mode: Auto 'A' + 8 Creamy Macarons (row 1) + 8 Juicy Candies (row 2).
+        let auto_selected = if is_candy {
+            active_candy_color.is_none()
         } else {
-            cur_hue.is_none() && cur_color_hex.is_none()
+            active_prism_color.is_none()
         };
         let mut color_cells: Vec<AnyElement> = Vec::with_capacity(18);
         color_cells.push(
@@ -7661,7 +7302,54 @@ impl AppShell {
                 )
                 .into_any_element(),
         );
-        if !is_flat {
+        if is_candy {
+            for (idx, &col) in fabushi_ui_specs::avatar::CandyColorId::ALL.iter().enumerate() {
+                let is_selected = !auto_selected && active_candy_color == Some(col);
+                let swatch_img =
+                    crate::components::bloub_avatar::cached_candy_swatch_render_image(col);
+                let patch_val = col.as_str().to_string();
+                color_cells.push(
+                    div()
+                        .id(SharedString::from(format!("dot-bot-candy-color-{idx}")))
+                        .flex_1()
+                        .h(px(26.0))
+                        .cursor_pointer()
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(tile_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.inspector.update(cx, |insp, icx| {
+                                    insp.set_bot_avatar_draft_color(patch_val.clone());
+                                    icx.notify();
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .when(is_selected, |d| d.border_2().border_color(selected_ring))
+                                .when(!is_selected, |d| d.border_1().border_color(border_soft))
+                                .child(
+                                    img(swatch_img)
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        } else {
             for (idx, &col) in fabushi_ui_specs::avatar::PrismColorId::ALL.iter().enumerate() {
                 let is_selected = !auto_selected && active_prism_color == Some(col);
                 let swatch_img =
@@ -7708,52 +7396,8 @@ impl AppShell {
                         .into_any_element(),
                 );
             }
-            color_cells.push(div().flex_1().h(px(26.0)).into_any_element());
-        } else {
-            for (idx, choice) in AVATAR_COLOR_CHOICES.iter().copied().enumerate() {
-                let swatch_hex = match choice {
-                    AvatarColorChoice::Hue { swatch, .. } => swatch,
-                    AvatarColorChoice::Preset { swatch, .. } => swatch,
-                };
-                let is_selected = is_avatar_color_choice(choice, cur_hue, cur_color_hex.as_deref());
-                let swatch_rgba =
-                    parse_css_color_to_rgba(swatch_hex).unwrap_or_else(|| rgb(0x4699FE));
-                let patch_val = swatch_hex.to_string();
-                color_cells.push(
-                    div()
-                        .id(SharedString::from(format!("dot-bot-color-{idx}")))
-                        .flex_1()
-                        .h(px(24.0))
-                        .cursor_pointer()
-                        .rounded(px(6.0))
-                        .hover(move |s| s.bg(tile_hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.inspector.update(cx, |insp, icx| {
-                                    insp.set_bot_avatar_draft_color(patch_val.clone());
-                                    icx.notify();
-                                });
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .w(px(17.0))
-                                .h(px(17.0))
-                                .rounded_full()
-                                .bg(swatch_rgba)
-                                .when(is_selected, |d| d.border_2().border_color(selected_ring))
-                                .when(!is_selected, |d| d.border_1().border_color(border_soft)),
-                        )
-                        .into_any_element(),
-                );
-            }
         }
+        color_cells.push(div().flex_1().h(px(26.0)).into_any_element());
         let mut color_row_1 = div().w_full().flex().items_center().gap(px(2.0));
         let mut color_row_2 = div().w_full().flex().items_center().gap(px(2.0));
         for (i, cell) in color_cells.into_iter().enumerate() {
@@ -7845,13 +7489,12 @@ impl AppShell {
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ob.text_muted())
-                                    .child(if !is_flat {
-                                        tr_str(lang, "彩虹宝石色系", "Rainbow & Jewel Palette")
+                                    .child(if is_candy {
+                                        tr_str(lang, "奶油马卡龙色系", "Candy Vinyl Palette")
                                     } else {
-                                        tr_str(lang, "表情与颜色", "Expression & Color")
+                                        tr_str(lang, "彩虹宝石色系", "Rainbow & Jewel Palette")
                                     }),
                             )
-                            .when(is_flat, |col| col.child(eyes_grid))
                             .child(color_row_1)
                             .child(color_row_2),
                     ),

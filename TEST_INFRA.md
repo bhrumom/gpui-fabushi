@@ -5370,3 +5370,33 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/Cargo.toml` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.54.0 Candy Vinyl 3D Avatar Engine, Streamlined Prism/Candy Dual-Mode Studios & Seamless Legacy Auto-Upgrade Verification (2026-12-12, Append-Only)
+
+- **Scope**: Rebased cleanly atop `v2.53.0` (`62f0d343`), introducing the pure-Rust Layer-0 **Candy Vinyl 3D (`奶油糖胶`)** procedural balloon/vinyl avatar shader & compositor (`16` original 3D-SDF objects `candy:bell`..`candy:key` × `16` Creamy Macaron & Juicy Candy colorways with glossy midnight-indigo obsidian bead eyes, wet liquid-white specular catchlights, and pastel soap-bubble click bursts), removing **佛经 (Sutra)**, **山海 (Crew)**, and **扁平 (Flat)** selectors from all 3 desktop avatar studios in favor of a streamlined 2-pill **`[ 彩虹 3D | 奶油糖胶 ]`** switcher, seamlessly auto-upgrading legacy saved bots across all live desktop surfaces, and fixing a latent `gpui_macros::test` recursion bug in `popups_ui.rs` (`#[std::prelude::v1::test]`).
+- **Key Architectural & Behavioral Changes Verified**:
+  1. **Layer 0 Pure-Rust Candy Vinyl Engine (`crates/fabushi_ui_specs`)**:
+     - Added [`prism_candy.rs`](crates/fabushi_ui_specs/src/avatar/prism_candy.rs) (`685` lines, `<= 800L`) and [`prism_candy_render.rs`](crates/fabushi_ui_specs/src/avatar/prism_candy_render.rs) (`536` lines, `<= 800L`) with 16 `CandyColorId` colorways (8 Creamy Macarons + 8 Juicy Candies), `CandyFinish` (`Vinyl` / `Pearl` / `Jelly`), circular glossy swatch rendering, and 3D obsidian bead eyes with crisp catchlight/glint AA and soap-bubble pop bursts.
+     - Extended [`prism_catalog.rs`](crates/fabushi_ui_specs/src/avatar/prism_catalog.rs) with `PrismShapeId::candy_wire_id`, [`avatar/mod.rs`](crates/fabushi_ui_specs/src/avatar/mod.rs) with Candy exports, and [`ui_probe/fusion.rs`](crates/fabushi_ui_specs/src/ui_probe/fusion.rs) with `"candy_3d"` classification.
+  2. **Protocol Contracts (`crates/gpui_telegram_proto/src/miniapp_contracts.rs`)**:
+     - Added `CANDY_AVATAR_SHAPES` (`16`) and `CANDY_AVATAR_COLOR_IDS` (`16`), and updated `resolve_grok_persona_color` and `is_valid_openbot_avatar_shape` to accept `candy` / `candy:*` tokens and all 16 Candy colorways.
+  3. **Unified Desktop Renderer, Live Auto-Upgrade & 3 Streamlined Studios (`crates/gpui_telegram_desktop`)**:
+     - Extended `prism_renderer.rs`, `live_avatar.rs`, and `clusters_and_editor.rs` with shared `OnceLock` 3D-SDF sprite reuse, static 0-FPS cache, 256-entry quantized live LRU, pointer gaze, hover petting, 4-stage click pokes, and `Row`/`Cluster` Candy support.
+     - Unified all live surfaces (`dialogs_row_view.rs`, `openbot_stage_chrome.rs`, `stage_bubble.rs`, `shell_bot_fusion.rs`, `bot_computer_inspector.rs`) through `resolve_live_fabushi_avatar_style` & `render_resolved_fabushi_bot_avatar_interactive` (`bloub:*` → Candy Vinyl 3D; `sutra:*`/`headcase:*`/`plush:*`/`""`/`"blob"` → Prism 3D, or Candy Vinyl when paired with a Candy colorway ID) while keeping all underlying tdesktop Ledger / backward-compat parser symbols intact.
+     - Replaced Sutra/Crew/Flat pickers and flat `eyes_grid` across `shell_overlays_render.rs`, `bot_computer_inspector.rs`, `create_managed_bot_box.rs`, and `context_inspector.rs` with `[ 彩虹 3D | 奶油糖胶 ]` 16-object grids and 9×2 glossy orb palettes.
+     - Qualified `#[test]` → `#[std::prelude::v1::test]` in `crates/gpui_telegram_desktop/src/views/composer/popups_ui.rs` so `use gpui::*;` no longer triggers recursive `gpui_macros::test` expansion during `cargo test --lib`.
+- **Automated Verification Executed (`v2.54.0`, `CARGO_BUILD_JOBS=2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p fabushi_ui_specs -- --test-threads=2`: **33 / 33 PASS**.
+  - `cargo test --offline -p gpui_telegram_proto --lib miniapp_contracts -- --test-threads=2`: **12 / 12 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test prism_avatars_regression_tests -- --test-threads=2`: **5 / 5 PASS** (incl. `candy_vinyl_all_16_shapes_16_colorways_obsidian_eyes_swatches_and_live_lru`).
+  - `cargo test --offline -p gpui_telegram_desktop --test head_cases_avatars_regression_tests -- --test-threads=2`: **3 / 3 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **12 / 12 PASS** (verifying `v2.54.0` `whats_new_releases.json` top entry and strictly `Fabushi` branding).
+  - `cargo test --offline -p gpui_telegram_desktop --lib -- --test-threads=2 components::avatar::tests create_managed_bot_box::tests context_inspector::tests popups_ui::tests`: **12 / 12 PASS** (incl. `candy_avatar_presets_spec_parser_and_legacy_auto_upgrade_rules` and all 4 `popups_ui` unit tests).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`v2.54.0`, `0` errors).
+- **Mandatory Delivery Guardrails (`v2.54.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

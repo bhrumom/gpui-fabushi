@@ -154,6 +154,9 @@ pub fn classify_unified_avatar_spec(raw_spec: &str) -> &'static str {
     if lower == "prism" || lower.starts_with("prism:") {
         return "prism_3d";
     }
+    if lower == "candy" || lower.starts_with("candy:") {
+        return "candy_3d";
+    }
     if lower == "headcase"
         || lower.starts_with("headcase:")
         || lower == "sutra"

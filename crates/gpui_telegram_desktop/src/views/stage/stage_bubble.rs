@@ -3049,128 +3049,22 @@ pub fn render_message_row_openbot<V: 'static>(
                                     extra.sender_hue_name.unwrap_or(""),
                                 )
                             };
-                        let parsed = crate::components::avatar::parse_fabushi_avatar_spec(
+                        crate::components::avatar::render_resolved_fabushi_bot_avatar_interactive(
+                            format!("bubble-sender:{msg_id}"),
+                            Some(&sender_hover_key),
+                            &seed_owned,
                             raw_shape,
                             raw_color,
-                        );
-                        let lower_raw = raw_shape.trim().to_ascii_lowercase();
-                        let is_explicit_hc = lower_raw.starts_with("sutra:")
-                            || lower_raw.starts_with("headcase:")
-                            || lower_raw.starts_with("core:")
-                            || lower_raw.starts_with("plush:");
-                        if !parsed.style_flat && let Some(prism_shape) = parsed.prism_shape {
-                            let prism_color = parsed.prism_color.unwrap_or_else(|| {
-                                fabushi_ui_specs::avatar::PrismColorId::resolve(
-                                    None,
-                                    prism_shape,
-                                    &seed_owned,
-                                )
-                            });
-                            crate::components::avatar::render_prism_bot_avatar_interactive(
-                                format!("bubble-sender:{msg_id}"),
-                                Some(&sender_hover_key),
-                                &seed_owned,
-                                prism_shape,
-                                prism_color,
-                                av_size,
-                                fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
-                                None,
-                                false,
-                                crate::components::bloub_avatar::AvatarMotionMode::Hover,
-                                false,
-                                None,
-                                palette.mode.is_dark(),
-                            )
-                            .into_any_element()
-                        } else if !parsed.style_flat
-                            && is_explicit_hc
-                            && let Some(head_case) = parsed.head_case
-                        {
-                            crate::components::avatar::render_head_case_bot_avatar_interactive(
-                                format!("bubble-sender:{msg_id}"),
-                                Some(&sender_hover_key),
-                                &seed_owned,
-                                head_case,
-                                av_size,
-                                fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
-                                None,
-                                false,
-                                crate::components::bloub_avatar::AvatarMotionMode::Hover,
-                                false,
-                                None,
-                                palette.mode.is_dark(),
-                            )
-                            .into_any_element()
-                        } else if parsed.style_flat {
-                            let effective_seed = if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(&seed_owned)
-                                == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
-                            {
-                                seed_owned.clone()
-                            } else {
-                                format!("{seed_owned}:flat:0")
-                            };
-                            let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-                                Some(
-                                    fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(
-                                        &seed_owned,
-                                        None,
-                                        None,
-                                    )
-                                    .color,
-                                )
-                            } else {
-                                None
-                            };
-                            crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
-                                format!("bubble-sender:{msg_id}"),
-                                Some(&sender_hover_key),
-                                &effective_seed,
-                                parsed.shape,
-                                None,
-                                parsed.expression,
-                                parsed.hue,
-                                parsed.color_hex.as_deref().or(auto_hex.as_deref()),
-                                av_size,
-                                fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
-                                None,
-                                false,
-                                crate::components::bloub_avatar::AvatarMotionMode::Hover,
-                                false,
-                                None,
-                                palette.mode.is_dark(),
-                            )
-                            .into_any_element()
-                        } else {
-                            let default_shape = parsed
-                                .shape
-                                .map(fabushi_ui_specs::avatar::PrismShapeId::from_bloub_shape)
-                                .unwrap_or_else(|| {
-                                    fabushi_ui_specs::avatar::PrismShapeId::from_seed(&seed_owned)
-                                });
-                            let default_color = parsed.prism_color.unwrap_or_else(|| {
-                                fabushi_ui_specs::avatar::PrismColorId::resolve(
-                                    None,
-                                    default_shape,
-                                    &seed_owned,
-                                )
-                            });
-                            crate::components::avatar::render_prism_bot_avatar_interactive(
-                                format!("bubble-sender:{msg_id}"),
-                                Some(&sender_hover_key),
-                                &seed_owned,
-                                default_shape,
-                                default_color,
-                                av_size,
-                                fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
-                                None,
-                                false,
-                                crate::components::bloub_avatar::AvatarMotionMode::Hover,
-                                false,
-                                None,
-                                palette.mode.is_dark(),
-                            )
-                            .into_any_element()
-                        }
+                            av_size,
+                            fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                            None,
+                            false,
+                            crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                            false,
+                            None,
+                            palette.mode.is_dark(),
+                        )
+                        .into_any_element()
                     } else {
                         div()
                             .w(px(av_size))

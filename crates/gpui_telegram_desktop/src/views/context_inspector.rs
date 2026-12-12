@@ -270,7 +270,7 @@ pub struct ContextInspector {
     /// Intentionally preserved across `clear_peer_facts()` so `AppShell` can dispatch it reliably.
     pub pending_flushed_bot_patch: Option<InspectorAction>,
     pub bot_avatar_style_flat: bool,
-    /// Active Head Cases category tab in Inspector avatar editor: `0` = 佛经人物 · 12, `1` = 工坊山海 · 18.
+    /// Active style tab in avatar studios (`0` = Prism 3D, `1` = Candy Vinyl).
     pub bot_avatar_category_tab: u8,
     pub bot_avatar_expression: BloubExpression,
     pub bot_avatar_custom_photo: Option<String>,
@@ -907,8 +907,14 @@ impl ContextInspector {
             .and_then(|c| c.read(cx).ime_preedit.clone())
     }
 
-    /// Builds a fresh `BotAvatarEditorDraft` seeded from the currently saved `active_fabushi_bot`.
+    /// Builds a fresh `BotAvatarEditorDraft` seeded from the currently saved `active_fabushi_bot`,
+    /// resolving strictly into Fabushi Prism 3D (`prism:*`) or Fabushi Candy Vinyl (`candy:*`).
     pub fn resolve_saved_bot_avatar_draft(&self) -> Option<BotAvatarEditorDraft> {
+        use crate::components::avatar::{
+            ResolvedFabushiAvatarStyle, resolve_live_fabushi_avatar_style,
+        };
+        use fabushi_ui_specs::avatar::{CandyColorId, PrismColorId};
+
         let fab = self.active_fabushi_bot.as_ref()?;
         let bot_id = fab.bot_user_id.max(0) as u64;
         let parsed = crate::components::avatar::parse_fabushi_avatar_spec(
@@ -928,32 +934,27 @@ impl ContextInspector {
             )
             .shape
         });
-        let lower_raw = fab.avatar_shape.trim().to_ascii_lowercase();
-        let is_explicit_hc = lower_raw.starts_with("sutra:")
-            || lower_raw.starts_with("headcase:")
-            || lower_raw.starts_with("core:")
-            || lower_raw.starts_with("plush:");
-        let head_case_spec = if parsed.style_flat {
-            None
-        } else if let Some(prism_shape) = parsed.prism_shape {
-            Some(prism_shape.wire_id().to_string())
-        } else if is_explicit_hc {
-            parsed.head_case.map(|hc| hc.wire_id().to_string())
-        } else {
-            let default_prism = parsed
-                .shape
-                .map(fabushi_ui_specs::avatar::PrismShapeId::from_bloub_shape)
-                .unwrap_or_else(|| fabushi_ui_specs::avatar::PrismShapeId::from_seed(&seed_base));
-            Some(default_prism.wire_id().to_string())
+        let resolved =
+            resolve_live_fabushi_avatar_style(&fab.avatar_shape, &fab.avatar_color, &seed_base);
+        let (is_candy, wire_spec, color) = match resolved {
+            ResolvedFabushiAvatarStyle::Prism(ps, _) => {
+                let col = if PrismColorId::parse(&fab.avatar_color).is_some() {
+                    fab.avatar_color.trim().to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                (false, ps.wire_id().to_string(), col)
+            }
+            ResolvedFabushiAvatarStyle::Candy(cs, _) => {
+                let col = if CandyColorId::parse(&fab.avatar_color).is_some() {
+                    fab.avatar_color.trim().to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                (true, cs.candy_wire_id().to_string(), col)
+            }
         };
         let expression = parsed.expression.unwrap_or(BloubExpression::Neutre);
-        let color = if fabushi_ui_specs::avatar::PrismColorId::parse(&fab.avatar_color).is_some() {
-            fab.avatar_color.trim().to_ascii_lowercase()
-        } else {
-            parsed
-                .color_hex
-                .unwrap_or_else(|| fab.avatar_color.trim().to_string())
-        };
         let custom_photo = self
             .bot_avatar_custom_photo
             .clone()
@@ -961,8 +962,8 @@ impl ContextInspector {
         Some(BotAvatarEditorDraft {
             bot_id,
             shape,
-            head_case_spec,
-            style_flat: parsed.style_flat,
+            head_case_spec: Some(wire_spec),
+            style_flat: is_candy,
             expression,
             color,
             custom_photo,
@@ -977,18 +978,40 @@ impl ContextInspector {
         self.bot_avatar_editor_draft.as_mut()
     }
 
-    /// Updates only the modal draft's 3D Prism/Head Cases vs Flat style (does not persist until Save).
-    pub fn set_bot_avatar_draft_style_flat(&mut self, style_flat: bool) {
+    /// Switches the modal draft between Fabushi Prism 3D (`false`, `prism:*`) and
+    /// Fabushi Candy Vinyl (`true`, `candy:*`), preserving the chosen 3D sculpted object.
+    pub fn set_bot_avatar_draft_style_flat(&mut self, candy_mode: bool) {
+        use fabushi_ui_specs::avatar::{
+            CandyColorId, PrismColorId, PrismShapeId, parse_candy_shape_wire,
+        };
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
-            draft.style_flat = style_flat;
+            let cur_obj = draft
+                .head_case_spec
+                .as_deref()
+                .and_then(|s| parse_candy_shape_wire(s).or_else(|| PrismShapeId::parse(s)))
+                .unwrap_or(PrismShapeId::Bell);
+            draft.style_flat = candy_mode;
+            if candy_mode {
+                draft.head_case_spec = Some(cur_obj.candy_wire_id().to_string());
+                if CandyColorId::parse(&draft.color).is_none() {
+                    draft.color.clear();
+                }
+            } else {
+                draft.head_case_spec = Some(cur_obj.wire_id().to_string());
+                if PrismColorId::parse(&draft.color).is_none() {
+                    draft.color.clear();
+                }
+            }
         }
     }
 
-    /// Updates only the modal draft's explicit wire spec (`prism:*`, `sutra:*`, or `headcase:*`).
+    /// Updates only the modal draft's explicit wire spec (`prism:*` or `candy:*`).
     pub fn set_bot_avatar_draft_head_case(&mut self, spec: impl Into<String>) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
-            draft.style_flat = false;
-            draft.head_case_spec = Some(spec.into());
+            let spec_str = spec.into();
+            let lower = spec_str.trim().to_ascii_lowercase();
+            draft.style_flat = lower == "candy" || lower.starts_with("candy:");
+            draft.head_case_spec = Some(spec_str);
             draft.custom_photo = None;
             draft.remove_custom_photo = true;
         }
@@ -1011,7 +1034,7 @@ impl ContextInspector {
         }
     }
 
-    /// Updates only the modal draft's color (`""` for Auto, Prism colorway ID, `#rrggbb`, or named hue).
+    /// Updates only the modal draft's color (`""` for Auto, Prism/Candy colorway ID, `#rrggbb`, or named hue).
     pub fn set_bot_avatar_draft_color(&mut self, color: impl Into<String>) {
         if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
             draft.color = color.into();
@@ -1128,22 +1151,16 @@ impl ContextInspector {
 
         let avatar_draft = self.bot_avatar_editor_draft.take();
         let (avatar_shape, avatar_color) = if let Some(ref draft) = avatar_draft {
-            let shape_spec = if !draft.style_flat {
-                if let Some(ref hc_spec) = draft.head_case_spec {
-                    hc_spec.clone()
-                } else {
-                    crate::components::avatar::format_fabushi_avatar_shape_spec(
-                        false,
-                        draft.shape,
-                        draft.expression,
-                    )
-                }
+            use fabushi_ui_specs::avatar::{PrismShapeId, parse_candy_shape_wire};
+            let resolved_obj = draft
+                .head_case_spec
+                .as_deref()
+                .and_then(|s| parse_candy_shape_wire(s).or_else(|| PrismShapeId::parse(s)))
+                .unwrap_or_else(|| PrismShapeId::from_bloub_shape(draft.shape));
+            let shape_spec = if draft.style_flat {
+                resolved_obj.candy_wire_id().to_string()
             } else {
-                crate::components::avatar::format_fabushi_avatar_shape_spec(
-                    true,
-                    draft.shape,
-                    draft.expression,
-                )
+                resolved_obj.wire_id().to_string()
             };
             let color_spec = draft.color.trim().to_string();
             self.bot_avatar_style_flat = draft.style_flat;
@@ -1586,19 +1603,23 @@ impl ContextInspector {
                 &b.avatar_shape,
                 &b.avatar_color,
             );
+            let avatar_seed = if b.agent_id.trim().is_empty() {
+                format!("bot-{}", b.bot_user_id.max(0))
+            } else {
+                b.agent_id.clone()
+            };
+            let resolved_style = crate::components::avatar::resolve_live_fabushi_avatar_style(
+                &b.avatar_shape,
+                &b.avatar_color,
+                &avatar_seed,
+            );
             self.active_fabushi_bot = bot.clone();
-            self.bot_avatar_style_flat = parsed_avatar.style_flat;
+            self.bot_avatar_style_flat = matches!(
+                resolved_style,
+                crate::components::avatar::ResolvedFabushiAvatarStyle::Candy(_, _)
+            );
             if !same_modal_bot {
-                let lower_raw = b.avatar_shape.trim().to_ascii_lowercase();
-                let is_explicit_hc = lower_raw.starts_with("sutra:")
-                    || lower_raw.starts_with("headcase:")
-                    || lower_raw.starts_with("core:")
-                    || lower_raw.starts_with("plush:");
-                if parsed_avatar.prism_shape.is_some() || !is_explicit_hc {
-                    self.bot_avatar_category_tab = 0;
-                } else if let Some(hc) = parsed_avatar.head_case {
-                    self.bot_avatar_category_tab = if hc.is_crew() { 2 } else { 1 };
-                }
+                self.bot_avatar_category_tab = 0;
             }
             self.bot_avatar_expression =
                 parsed_avatar.expression.unwrap_or(BloubExpression::Neutre);

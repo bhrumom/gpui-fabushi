@@ -98,6 +98,27 @@ impl PrismShapeId {
         }
     }
 
+    pub const fn candy_wire_id(self) -> &'static str {
+        match self {
+            Self::Bell => "candy:bell",
+            Self::Paperplane => "candy:paperplane",
+            Self::Lantern => "candy:lantern",
+            Self::Mushroom => "candy:mushroom",
+            Self::Rocket => "candy:rocket",
+            Self::Teacup => "candy:teacup",
+            Self::Teapot => "candy:teapot",
+            Self::Boat => "candy:boat",
+            Self::Crown => "candy:crown",
+            Self::Balloon => "candy:balloon",
+            Self::Umbrella => "candy:umbrella",
+            Self::Prism => "candy:prism",
+            Self::Earphone => "candy:earphone",
+            Self::Camera => "candy:camera",
+            Self::Kite => "candy:kite",
+            Self::Key => "candy:key",
+        }
+    }
+
     pub const fn display_zh(self) -> &'static str {
         match self {
             Self::Bell => "醒神小铃",

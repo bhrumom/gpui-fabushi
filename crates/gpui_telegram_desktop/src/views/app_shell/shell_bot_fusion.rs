@@ -8303,10 +8303,6 @@ impl AppShell {
                 );
             let flight_instance_key = format!("profile-flight-avatar:{}", snap.chat_id);
             if let Some(ref fab) = snap.active_fabushi_bot {
-                let parsed = crate::components::avatar::parse_fabushi_avatar_spec(
-                    &fab.avatar_shape,
-                    &fab.avatar_color,
-                );
                 let seed_base = if fab.agent_id.trim().is_empty() {
                     if snap.title.trim().is_empty() {
                         format!("bot-{}", fab.bot_user_id)
@@ -8316,110 +8312,12 @@ impl AppShell {
                 } else {
                     fab.agent_id.clone()
                 };
-                let lower_raw = fab.avatar_shape.trim().to_ascii_lowercase();
-                let is_explicit_hc = lower_raw.starts_with("sutra:")
-                    || lower_raw.starts_with("headcase:")
-                    || lower_raw.starts_with("core:")
-                    || lower_raw.starts_with("plush:");
-                if !parsed.style_flat {
-                    if let Some(prism_shape) = parsed.prism_shape {
-                        let prism_color = parsed.prism_color.unwrap_or_else(|| {
-                            fabushi_ui_specs::avatar::PrismColorId::resolve(
-                                None,
-                                prism_shape,
-                                &seed_base,
-                            )
-                        });
-                        return crate::components::avatar::render_prism_bot_avatar_interactive(
-                            flight_instance_key,
-                            None,
-                            &seed_base,
-                            prism_shape,
-                            prism_color,
-                            size_px,
-                            mood,
-                            activity,
-                            false,
-                            crate::components::bloub_avatar::AvatarMotionMode::Idle,
-                            false,
-                            None,
-                            is_dark,
-                        )
-                        .into_any_element();
-                    }
-                    if is_explicit_hc && let Some(head_case) = parsed.head_case {
-                        return crate::components::avatar::render_head_case_bot_avatar_interactive(
-                            flight_instance_key,
-                            None,
-                            &seed_base,
-                            head_case,
-                            size_px,
-                            mood,
-                            activity,
-                            false,
-                            crate::components::bloub_avatar::AvatarMotionMode::Idle,
-                            false,
-                            None,
-                            is_dark,
-                        )
-                        .into_any_element();
-                    }
-                    let default_shape = parsed
-                        .shape
-                        .map(fabushi_ui_specs::avatar::PrismShapeId::from_bloub_shape)
-                        .unwrap_or_else(|| {
-                            fabushi_ui_specs::avatar::PrismShapeId::from_seed(&seed_base)
-                        });
-                    let default_color = parsed.prism_color.unwrap_or_else(|| {
-                        fabushi_ui_specs::avatar::PrismColorId::resolve(
-                            None,
-                            default_shape,
-                            &seed_base,
-                        )
-                    });
-                    return crate::components::avatar::render_prism_bot_avatar_interactive(
-                        flight_instance_key,
-                        None,
-                        &seed_base,
-                        default_shape,
-                        default_color,
-                        size_px,
-                        mood,
-                        activity,
-                        false,
-                        crate::components::bloub_avatar::AvatarMotionMode::Idle,
-                        false,
-                        None,
-                        is_dark,
-                    )
-                    .into_any_element();
-                }
-                let effective_seed = if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(&seed_base)
-                    == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
-                {
-                    seed_base.clone()
-                } else {
-                    format!("{seed_base}:flat:0")
-                };
-                let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-                    Some(
-                        fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(
-                            &seed_base, None, None,
-                        )
-                        .color,
-                    )
-                } else {
-                    None
-                };
-                return crate::components::avatar::render_plush_bot_avatar_interactive_with_expression(
+                return crate::components::avatar::render_resolved_fabushi_bot_avatar_interactive(
                     flight_instance_key,
                     None,
-                    &effective_seed,
-                    parsed.shape,
-                    None,
-                    parsed.expression,
-                    parsed.hue,
-                    parsed.color_hex.as_deref().or(auto_hex.as_deref()),
+                    &seed_base,
+                    &fab.avatar_shape,
+                    &fab.avatar_color,
                     size_px,
                     mood,
                     activity,
@@ -8432,18 +8330,12 @@ impl AppShell {
                 .into_any_element();
             }
             let fallback_seed = format!("bot_{}_{}", snap.chat_id, snap.title);
-            let default_shape = fabushi_ui_specs::avatar::PrismShapeId::from_seed(&fallback_seed);
-            let default_color = fabushi_ui_specs::avatar::PrismColorId::resolve(
-                None,
-                default_shape,
-                &fallback_seed,
-            );
-            return crate::components::avatar::render_prism_bot_avatar_interactive(
+            return crate::components::avatar::render_resolved_fabushi_bot_avatar_interactive(
                 flight_instance_key,
                 None,
                 &fallback_seed,
-                default_shape,
-                default_color,
+                "",
+                "",
                 size_px,
                 mood,
                 activity,

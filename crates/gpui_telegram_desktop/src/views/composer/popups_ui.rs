@@ -1222,14 +1222,14 @@ mod tests {
     use super::*;
     use crate::views::openbot::composer::ComposerAddMenuItem;
 
-    #[test]
+    #[std::prelude::v1::test]
     fn apple_add_menu_excludes_global_miniapps_and_has_bounded_scroll_heights() {
         assert!(!apple_add_menu_shows_global_miniapps());
         assert!(APPLE_ADD_MENU_MAX_HEIGHT_PX >= 320.0);
         assert!(CLASSIC_ATTACH_MINIAPPS_MAX_HEIGHT_PX >= 160.0);
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn bot_dm_add_menu_includes_teach_task_and_keeps_extra_tools_focused() {
         let primary = compute_composer_add_menu_layout(true, false);
         assert!(primary.items.contains(&ComposerAddMenuItem::TeachBrowserTask));
@@ -1245,7 +1245,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn group_and_human_dm_extra_tools_match_peer_context() {
         let group_extras = compute_composer_extra_tools(false, true);
         assert_eq!(
@@ -1274,7 +1274,7 @@ mod tests {
         assert!(!dm_extras.contains(&ComposerAddMenuExtraTool::CreatePoll));
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn attach_menu_labels_localize_cleanly_in_zh_and_en() {
         assert_eq!(tr_key_or("zh-CN", "lng_polls_create", "Poll"), "投票");
         assert_eq!(tr_key_or("zh-CN", "lng_attach_location", "Location"), "位置");

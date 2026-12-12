@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.54.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.54.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "new",
+          "items": [
+            "全新推出「奶油糖胶（Candy Vinyl）」3D 气球漆光头像引擎：16 款原创 3D-SDF 物件（醒神小铃、折纸飞翼、浮光灯笼、蘑菇小灯、口袋火箭、暖心茶杯、胖茶壶、折纸小船、小皇冠、漂浮气球、晴雨小伞、棱镜晶石、耳机团子、拍立得、追风风筝、秘钥小偶）搭配 16 种奶油马卡龙与果冻糖胶色系（奶油柠檬黄、薰衣草芋泥紫、薄荷海盐青、樱花牛奶粉、云朵晴空蓝、蜜桃奶霜、开心果奶绿、肥皂泡泡虹彩及 8 款果冻糖色），配合柔和漫反射、液态纯白气球高光、黑曜石 3D 珠眼与点击泡泡爆裂动效。",
+            "精简并统一全部三处桌面端头像选择器（创建助手、右侧检查器弹层、助手资料编辑大弹窗）：移除佛经、山海与旧版扁平入口及多余表情网格，统一升级为清爽的「彩虹 3D | 奶油糖胶」双模切换与 16 枚立体色球色板。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "存量助手头像无缝自动升级：已保存为旧版扁平、佛经或山海形象的助手将在侧边栏、固定停靠栏、对话顶栏、消息气泡、群组叠层与检查器中自动平滑切换为全新的 Fabushi 3D 彩虹/奶油糖胶头像，同时共享预烘焙 3D-SDF 法线缓存与 0 FPS 静默驻留优化，零额外算力负担。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "new",
+          "items": [
+            "Introduced the new Fabushi Candy Vinyl 3D balloon-gloss avatar engine: all 16 original 3D-SDF sculpted objects paired with 16 creamy macaron and juicy vinyl colorways (Butter Lemon, Wisteria Lavender, Mint Seafoam, Sakura Milk, Sky Cloud, Peach Cream, Pistachio Milk, Soap Bubble Pearl, plus 8 juicy candy glazes), featuring wrapped pastel lighting, wet liquid-white balloon specular highlights, glossy 3D obsidian bead eyes, and soap-bubble click burst animations.",
+            "Streamlined all three desktop avatar studios (Create Assistant, Bot Inspector popover, and Bot Identity modal): removed the legacy Sutra, Crew, and Flat avatar tabs and flat expression grid in favor of a clean two-pill Prism 3D | Candy Vinyl switcher with 16 sculpted 3D tiles and 16 glossy colorway orb swatches."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Seamless automatic upgrade for existing saved assistants: bots with legacy flat, Sutra, or Crew avatar specs automatically render as vibrant Fabushi Candy Vinyl or Prism 3D avatars across the sidebar, pinned dock, stage header, message bubbles, channel clusters, and inspector while sharing the pre-baked 3D-SDF normal sprite cache and 0-FPS idle static caching."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.53.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.53.0",

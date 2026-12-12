@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use fabushi_ui_specs::avatar::prism_candy::{CandyColorId, CandyFinish, render_candy_swatch_rgba};
+use fabushi_ui_specs::avatar::prism_candy_render::composite_candy_live_with_sprite;
 use fabushi_ui_specs::avatar::prism_catalog::{PrismColorId, PrismFinish, PrismShapeId};
 use fabushi_ui_specs::avatar::prism_motion::{PRISM_LOOP_SEC, PrismMotionInput};
 use fabushi_ui_specs::avatar::prism_render::composite_prism_live_with_sprite;
@@ -65,11 +67,31 @@ pub fn composite_prism_live(input: &PrismMotionInput, pixel_size: u32) -> RgbaIm
     composite_prism_live_with_sprite(&sprite, input, pixel_size)
 }
 
+/// Composites a live Fabushi Candy Vinyl avatar RGBA frame using the shared cached 3D-SDF normal sprite.
+pub fn composite_candy_live(
+    input: &PrismMotionInput,
+    color: CandyColorId,
+    finish: CandyFinish,
+    pixel_size: u32,
+) -> RgbaImage {
+    let sprite = cached_prism_normal_sprite(input.shape, pixel_size);
+    composite_candy_live_with_sprite(&sprite, input, color, finish, pixel_size)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StaticPrismKey {
     shape: PrismShapeId,
     color: PrismColorId,
     finish: PrismFinish,
+    mood_code: u8,
+    pixel_size: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StaticCandyKey {
+    shape: PrismShapeId,
+    color: CandyColorId,
+    finish: CandyFinish,
     mood_code: u8,
     pixel_size: u32,
 }
@@ -166,6 +188,36 @@ pub fn cached_static_prism_render_image(
     rendered
 }
 
+/// Permanently caches static 0-FPS Fabushi Candy Vinyl avatar `RenderImage` frames for idle rows/tiles.
+pub fn cached_static_candy_render_image(
+    shape: PrismShapeId,
+    color: CandyColorId,
+    finish: CandyFinish,
+    mood: AvatarMood,
+    pixel_size: u32,
+) -> Arc<RenderImage> {
+    static STATIC_CANDY_CACHE: OnceLock<Mutex<PrismLru<StaticCandyKey>>> = OnceLock::new();
+    let cache = STATIC_CANDY_CACHE
+        .get_or_init(|| Mutex::new(PrismLru::new(MAX_STATIC_PRISM_CACHE_ENTRIES)));
+    let key = StaticCandyKey {
+        shape,
+        color,
+        finish,
+        mood_code: mood_to_code(mood),
+        pixel_size,
+    };
+    if let Some(hit) = cache.lock().get(&key) {
+        return hit;
+    }
+    let mut input = PrismMotionInput::calm(shape, PrismColorId::PrismRainbow, 0.0).with_mood(mood);
+    input.reduced_motion = true;
+    let rgba = composite_candy_live(&input, color, finish, pixel_size);
+    let rendered = rgba_to_gpui_render_image(rgba);
+    let evicted = cache.lock().insert(key, rendered.clone());
+    crate::ui::enqueue_evicted_render_images(evicted);
+    rendered
+}
+
 /// Permanently caches crisp multi-stop rainbow/jewel circular swatch orbs for desktop color pickers.
 pub fn cached_prism_swatch_render_image(color: PrismColorId) -> Arc<RenderImage> {
     static SWATCH_CACHE: OnceLock<Mutex<HashMap<PrismColorId, Arc<RenderImage>>>> = OnceLock::new();
@@ -174,6 +226,20 @@ pub fn cached_prism_swatch_render_image(color: PrismColorId) -> Arc<RenderImage>
         return hit;
     }
     let rgba = render_prism_swatch_rgba(color, 36);
+    let rendered = rgba_to_gpui_render_image(rgba);
+    let mut guard = cache.lock();
+    guard.entry(color).or_insert_with(|| rendered.clone()).clone()
+}
+
+/// Permanently caches glossy balloon-vinyl circular swatch orbs for Candy Vinyl color pickers.
+pub fn cached_candy_swatch_render_image(color: CandyColorId) -> Arc<RenderImage> {
+    static CANDY_SWATCH_CACHE: OnceLock<Mutex<HashMap<CandyColorId, Arc<RenderImage>>>> =
+        OnceLock::new();
+    let cache = CANDY_SWATCH_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(16)));
+    if let Some(hit) = cache.lock().get(&color).cloned() {
+        return hit;
+    }
+    let rgba = render_candy_swatch_rgba(color, 36);
     let rendered = rgba_to_gpui_render_image(rgba);
     let mut guard = cache.lock();
     guard.entry(color).or_insert_with(|| rendered.clone()).clone()
@@ -285,6 +351,28 @@ pub fn cached_live_prism_render_image(
         return (hit, Vec::new());
     }
     let rgba = composite_prism_live(&q_in, target_pixels);
+    let rendered = rgba_to_gpui_render_image(rgba);
+    let evicted = cache.lock().insert(key, rendered.clone());
+    (rendered, evicted)
+}
+
+/// Bounded quantized LRU frame cache for animated Fabushi Candy Vinyl avatars.
+pub fn cached_live_candy_render_image(
+    input: &PrismMotionInput,
+    color: CandyColorId,
+    finish: CandyFinish,
+    target_pixels: u32,
+) -> (Arc<RenderImage>, Vec<Arc<RenderImage>>) {
+    static CANDY_LIVE_CACHE: OnceLock<Mutex<PrismLru<PrismLiveFrameKey>>> = OnceLock::new();
+    let cache =
+        CANDY_LIVE_CACHE.get_or_init(|| Mutex::new(PrismLru::new(MAX_PRISM_LIVE_CACHE_ENTRIES)));
+    let (mut key, q_in) = quantize_prism_motion_input(input, target_pixels);
+    key.color = color.index() as u8;
+    key.finish = finish as u8;
+    if let Some(hit) = cache.lock().get(&key) {
+        return (hit, Vec::new());
+    }
+    let rgba = composite_candy_live(&q_in, color, finish, target_pixels);
     let rendered = rgba_to_gpui_render_image(rgba);
     let evicted = cache.lock().insert(key, rendered.clone());
     (rendered, evicted)

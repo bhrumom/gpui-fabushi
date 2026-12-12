@@ -20,7 +20,7 @@ const CONFETTI_RGB: [[u8; 3]; 6] = [
 ];
 
 #[derive(Clone, Copy)]
-enum EyeKind {
+pub(crate) enum EyeKind {
     Capsule {
         w: f32,
         h: f32,
@@ -49,7 +49,7 @@ const DEFAULT_CAP: EyeKind = EyeKind::Capsule {
     bottom_curve: 0.0,
 };
 
-fn face_eye_defs(face: PrismEyeFace) -> [EyeKind; 2] {
+pub(crate) fn face_eye_defs(face: PrismEyeFace) -> [EyeKind; 2] {
     let cap = |w, h, dx, dy, top, top_tilt, bottom, bottom_tilt, bottom_curve| EyeKind::Capsule {
         w,
         h,
@@ -145,7 +145,7 @@ fn seg_dist_2d(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (px - (ax + abx * t)).hypot(py - (ay + aby * t))
 }
 
-fn eval_eye_sdf(
+pub(crate) fn eval_eye_sdf(
     kind: EyeKind,
     w_base: f32,
     h_base: f32,
@@ -261,7 +261,7 @@ fn eval_eye_sdf(
 }
 
 #[inline]
-fn sample_bilinear(buf: &[u8], res: usize, fx: f32, fy: f32) -> [f32; 4] {
+pub(crate) fn sample_bilinear(buf: &[u8], res: usize, fx: f32, fy: f32) -> [f32; 4] {
     if fx < -0.5 || fy < -0.5 || fx > res as f32 - 0.5 || fy > res as f32 - 0.5 {
         return [0.0; 4];
     }
@@ -303,7 +303,7 @@ fn sample_bilinear(buf: &[u8], res: usize, fx: f32, fy: f32) -> [f32; 4] {
 }
 
 #[inline]
-fn blend_over_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 3], alpha: f32) {
+pub(crate) fn blend_over_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 3], alpha: f32) {
     if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 || alpha <= 0.002 {
         return;
     }
@@ -332,7 +332,7 @@ fn blend_over_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 3], alpha: f3
 
 /// Composites `col` *behind* existing content (`destination-over`).
 #[inline]
-fn blend_under_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 3], alpha: f32) {
+pub(crate) fn blend_under_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 3], alpha: f32) {
     if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 || alpha <= 0.002 {
         return;
     }

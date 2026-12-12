@@ -358,3 +358,182 @@ fn prism_proto_contracts_presets_live_lifecycle_and_lru_cache_hits() {
     assert!(!r_end.is_animating);
     assert!(!is_live_avatar_animating(key));
 }
+
+#[test]
+fn candy_vinyl_all_16_shapes_16_colorways_obsidian_eyes_swatches_and_live_lru() {
+    use fabushi_ui_specs::avatar::{
+        CANDY_COLOR_COUNT, CANDY_JUICY_COUNT, CANDY_MACARON_COUNT, CandyColorGroup, CandyColorId,
+        CandyFinish, is_valid_candy_wire_token, render_candy_swatch_rgba,
+    };
+    use gpui_telegram_desktop::components::avatar::{
+        FABUSHI_CANDY_AVATAR_PRESETS, ResolvedFabushiAvatarStyle, candy_preset_label,
+        resolve_live_fabushi_avatar_style,
+    };
+    use gpui_telegram_desktop::components::bloub_avatar::{
+        cached_candy_swatch_render_image, cached_live_candy_render_image,
+        cached_static_candy_render_image, composite_candy_live,
+    };
+    use gpui_telegram_proto::miniapp_contracts::{CANDY_AVATAR_COLOR_IDS, CANDY_AVATAR_SHAPES};
+
+    assert_eq!(CandyColorId::ALL.len(), CANDY_COLOR_COUNT);
+    assert_eq!(CandyColorId::MACARON_ALL.len(), CANDY_MACARON_COUNT);
+    assert_eq!(CandyColorId::JUICY_ALL.len(), CANDY_JUICY_COUNT);
+    assert_eq!(CANDY_AVATAR_SHAPES.len(), PRISM_SHAPE_COUNT);
+    assert_eq!(CANDY_AVATAR_COLOR_IDS.len(), CANDY_COLOR_COUNT);
+    assert_eq!(FABUSHI_CANDY_AVATAR_PRESETS.len(), PRISM_SHAPE_COUNT);
+
+    // 1. All 16 sculpted objects render cleanly in Candy Vinyl at 36px, 64px, and 128px with
+    //    opaque dark midnight-navy 3D obsidian bead eyes (NOT transparent holes).
+    for (idx, &shape) in PrismShapeId::ALL.iter().enumerate() {
+        let (spec, label) = FABUSHI_CANDY_AVATAR_PRESETS[idx];
+        assert_eq!(spec, shape.candy_wire_id());
+        assert_eq!(CANDY_AVATAR_SHAPES[idx], spec);
+        assert!(is_valid_candy_wire_token(spec));
+        assert!(is_valid_openbot_avatar_shape(spec));
+        assert_eq!(normalize_fabushi_avatar_shape(spec, "bot-seed"), spec);
+        assert_eq!(candy_preset_label(spec), Some(label));
+
+        let default_cc = CandyColorId::default_for_shape(shape);
+        for &sz in &[36_u32, 64, 128] {
+            let inp = PrismMotionInput::calm(shape, PrismColorId::PrismRainbow, 0.0);
+            let img = composite_candy_live(&inp, default_cc, CandyFinish::Vinyl, sz);
+            assert_clean_sculpted_prism_silhouette(&img, sz, &format!("{spec}@{sz}px"));
+
+            // At 128px, verify dark glossy midnight-indigo obsidian bead eye pixels exist inside the body
+            if sz == 128 {
+                let dark_eye_px = img
+                    .pixels()
+                    .filter(|p| {
+                        p.0[3] > 235
+                            && u16::from(p.0[0]) + u16::from(p.0[1]) + u16::from(p.0[2]) < 165
+                    })
+                    .count();
+                assert!(
+                    dark_eye_px >= 20,
+                    "{spec}: expected opaque dark 3D obsidian bead eye pixels, found {dark_eye_px}"
+                );
+            }
+        }
+    }
+
+    // 2. All 16 Candy Vinyl colorways (8 Creamy Macarons + 8 Juicy Candies) are visually distinct,
+    //    pass proto color normalization verbatim, and produce cached glossy balloon orb swatches.
+    let mut rendered: Vec<(CandyColorId, RgbaImage)> = Vec::with_capacity(CANDY_COLOR_COUNT);
+    for (idx, &col) in CandyColorId::ALL.iter().enumerate() {
+        assert_eq!(CANDY_AVATAR_COLOR_IDS[idx], col.as_str());
+        assert_eq!(
+            resolve_grok_persona_color("candy:bell", Some(col.as_str())),
+            col.as_str()
+        );
+        let inp = PrismMotionInput::calm(PrismShapeId::Bell, PrismColorId::PrismRainbow, 0.0);
+        let img = composite_candy_live(&inp, col, CandyFinish::Vinyl, 64);
+        assert_clean_sculpted_prism_silhouette(&img, 64, &format!("candy-bell+{}", col.as_str()));
+        rendered.push((col, img));
+
+        let swatch = render_candy_swatch_rgba(col, 36);
+        assert_eq!(swatch.dimensions(), (36, 36));
+        assert_eq!(swatch.get_pixel(0, 0).0[3], 0);
+        assert!(swatch.get_pixel(18, 18).0[3] > 240);
+
+        let a = cached_candy_swatch_render_image(col);
+        let b = cached_candy_swatch_render_image(col);
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+    for i in 0..rendered.len() {
+        for j in (i + 1)..rendered.len() {
+            let diff = count_changed_pixels(&rendered[i].1, &rendered[j].1, 14);
+            assert!(
+                diff >= 60,
+                "candy colorways {} and {} should be visually distinct (only {diff} px changed)",
+                rendered[i].0.as_str(),
+                rendered[j].0.as_str()
+            );
+        }
+    }
+    assert_eq!(
+        CandyColorId::ALL
+            .iter()
+            .filter(|c| c.group() == CandyColorGroup::Macaron)
+            .count(),
+        CANDY_MACARON_COUNT
+    );
+    assert_eq!(
+        CandyColorId::ALL
+            .iter()
+            .filter(|c| c.group() == CandyColorGroup::Juicy)
+            .count(),
+        CANDY_JUICY_COUNT
+    );
+
+    // 3. Static 0-FPS cache + quantized live LRU (>95% hits) + LiveAvatarSpec::with_candy lifecycle
+    let s1 = cached_static_candy_render_image(
+        PrismShapeId::Bell,
+        CandyColorId::ButterLemon,
+        CandyFinish::Vinyl,
+        AvatarMood::Idle,
+        64,
+    );
+    let s2 = cached_static_candy_render_image(
+        PrismShapeId::Bell,
+        CandyColorId::ButterLemon,
+        CandyFinish::Vinyl,
+        AvatarMood::Idle,
+        64,
+    );
+    assert!(Arc::ptr_eq(&s1, &s2));
+
+    let mut hits = 0usize;
+    let total_samples = 120usize;
+    let base_in = PrismMotionInput::calm(PrismShapeId::Teacup, PrismColorId::PrismRainbow, 1.01)
+        .with_mood(AvatarMood::Working);
+    let (first_img, _) =
+        cached_live_candy_render_image(&base_in, CandyColorId::WisteriaLavender, CandyFinish::Vinyl, 64);
+    for i in 0..total_samples {
+        let mut probe = base_in;
+        probe.time_sec = 1.005 + (i as f64) * 0.0005;
+        let (img, _) =
+            cached_live_candy_render_image(&probe, CandyColorId::WisteriaLavender, CandyFinish::Vinyl, 64);
+        if Arc::ptr_eq(&first_img, &img) {
+            hits += 1;
+        }
+    }
+    assert!(
+        hits * 100 >= total_samples * 95,
+        "expected >=95% quantized Candy live LRU hits, got {hits}/{total_samples}"
+    );
+
+    let key = "regression-candy-bell-click-power";
+    let props = AgentAvatarProps::new("candy:bell")
+        .with_size(72.0)
+        .with_mood(AvatarMood::Idle)
+        .with_follow_pointer(true)
+        .with_candy_override(Some((PrismShapeId::Bell, CandyColorId::ButterLemon)));
+    let spec = LiveAvatarSpec::new(key, props)
+        .with_candy(Some((PrismShapeId::Bell, CandyColorId::ButterLemon)));
+    assert!(!step_live_avatar_for_test(&spec, Some(false), 30.0, 30_000).is_animating);
+    let _ = trigger_live_avatar_power_at(key, 32.0);
+    assert!(step_live_avatar_for_test(&spec, Some(false), 33.0, 33_000).is_animating);
+    assert!(
+        !step_live_avatar_for_test(
+            &spec,
+            Some(false),
+            32.0 + HEAD_CASE_POWER_DURATION_SEC + 0.4,
+            35_400
+        )
+        .is_animating
+    );
+
+    // 4. Legacy bots seamlessly auto-upgrade: bloub:* -> Candy Vinyl; sutra:*/headcase:* -> Prism 3D
+    assert!(matches!(
+        resolve_live_fabushi_avatar_style("bloub:squircle", "#ff6b6b", "legacy-flat"),
+        ResolvedFabushiAvatarStyle::Candy(_, _)
+    ));
+    assert!(matches!(
+        resolve_live_fabushi_avatar_style("sutra:shakya", "", "legacy-sutra"),
+        ResolvedFabushiAvatarStyle::Prism(_, _)
+    ));
+    assert!(matches!(
+        resolve_live_fabushi_avatar_style("headcase:astro", "", "legacy-crew"),
+        ResolvedFabushiAvatarStyle::Prism(_, _)
+    ));
+}

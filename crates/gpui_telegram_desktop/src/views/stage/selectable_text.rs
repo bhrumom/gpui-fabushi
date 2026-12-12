@@ -804,7 +804,7 @@ impl Element for TextSelectionDragObserver {
         if let Some(on_up) = self.on_mouse_up.take() {
             let flag = self.is_dragging.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && flag.get()
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left && flag.get()
                 {
                     on_up(event, window, cx);
                 }

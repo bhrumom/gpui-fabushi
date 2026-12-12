@@ -359,6 +359,27 @@ impl SidePanelDocEditorRuntime {
         true
     }
 
+    pub fn replace_utf8_range(
+        &mut self,
+        body: &mut String,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) -> bool {
+        self.finish_mouse_selection();
+        let s = clamp_char_boundary(body, start);
+        let e = clamp_char_boundary(body, end).max(s);
+        if s == e && text.is_empty() {
+            return false;
+        }
+        self.push_undo(body);
+        body.replace_range(s..e, text);
+        self.cursor_index = s + text.len();
+        self.selection_anchor = None;
+        self.scroll_caret_into_view = true;
+        true
+    }
+
     pub fn backspace(&mut self, body: &mut String, by_word: bool) -> bool {
         self.finish_mouse_selection();
         let cur = clamp_char_boundary(body, self.cursor_index);

@@ -5329,6 +5329,14 @@ impl CefEngineHost {
         self.send(HostMsg::PasteText { tab_id, text });
     }
 
+    pub fn edit_cmd(&self, tab_id: u64, cmd: impl Into<String>) {
+        self.touch_tab_user_activity(tab_id);
+        self.send(HostMsg::EditCmd {
+            tab_id,
+            cmd: cmd.into(),
+        });
+    }
+
     pub fn set_inspect(&self, tab_id: u64, enabled: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {

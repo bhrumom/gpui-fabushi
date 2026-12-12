@@ -449,6 +449,7 @@ struct MacWindowState {
     previous_modifiers_changed_event: Option<PlatformInput>,
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
+    did_mutate_input_handler: bool,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
@@ -870,6 +871,7 @@ impl MacWindow {
                     previous_modifiers_changed_event: None,
                     keystroke_for_do_command: None,
                     do_command_handled: None,
+                    did_mutate_input_handler: false,
                     external_files_dragged: false,
                     first_mouse: false,
                     fullscreen_restore_bounds: Bounds::default(),
@@ -1861,15 +1863,46 @@ extern "C" fn dealloc_view(this: &Object, _: Sel) {
     }
 }
 
+unsafe fn is_native_child_first_responder(this: &Object) -> bool {
+    unsafe {
+        let window: id = msg_send![this, window];
+        if window == nil {
+            return false;
+        }
+        let fr: id = msg_send![window, firstResponder];
+        let this_id = this as *const Object as id;
+        if fr == nil || fr == this_id {
+            return false;
+        }
+        let is_view: BOOL = msg_send![fr, isKindOfClass: class!(NSView)];
+        if is_view == NO {
+            return false;
+        }
+        let is_descendant: BOOL = msg_send![fr, isDescendantOf: this_id];
+        is_descendant != NO
+    }
+}
+
 extern "C" fn handle_key_equivalent(this: &Object, _: Sel, native_event: id) -> BOOL {
+    if unsafe { is_native_child_first_responder(this) } {
+        return unsafe {
+            msg_send![super(this, class!(NSView)), performKeyEquivalent: native_event]
+        };
+    }
     handle_key_event(this, native_event, true)
 }
 
 extern "C" fn handle_key_down(this: &Object, _: Sel, native_event: id) {
+    if unsafe { is_native_child_first_responder(this) } {
+        return;
+    }
     handle_key_event(this, native_event, false);
 }
 
 extern "C" fn handle_key_up(this: &Object, _: Sel, native_event: id) {
+    if unsafe { is_native_child_first_responder(this) } {
+        return;
+    }
     handle_key_event(this, native_event, false);
 }
 
@@ -1957,6 +1990,7 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                     let mut lock = window_state.as_ref().lock();
                     lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
                     lock.do_command_handled.take();
+                    lock.did_mutate_input_handler = false;
                     drop(lock);
                 }
 
@@ -1964,11 +1998,24 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                     let input_context: id = msg_send![this, inputContext];
                     msg_send![input_context, handleEvent: native_event]
                 };
-                window_state.as_ref().lock().keystroke_for_do_command.take();
-                if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
+                let (do_command_handled, did_mutate) = {
+                    let mut lock = window_state.as_ref().lock();
+                    lock.keystroke_for_do_command.take();
+                    let do_cmd = lock.do_command_handled.take();
+                    let mutated = lock.did_mutate_input_handler;
+                    lock.did_mutate_input_handler = false;
+                    (do_cmd, mutated)
+                };
+                if let Some(handled) = do_command_handled {
                     return handled as BOOL;
                 } else if handled == YES {
-                    return YES;
+                    let is_delete_key = matches!(
+                        key_down_event.keystroke.key.as_str(),
+                        "backspace" | "delete"
+                    );
+                    if is_composing || did_mutate || !is_delete_key {
+                        return YES;
+                    }
                 }
 
                 let handled = run_callback(PlatformInput::KeyDown(key_down_event));
@@ -2586,7 +2633,11 @@ extern "C" fn insert_text(this: &Object, _: Sel, text: id, replacement_range: NS
         with_input_handler(this, |input_handler| {
             input_handler.replace_text_in_range(replacement_range, text)
         });
-        get_window_state(this).lock().request_frame_locked();
+        {
+            let mut lock = get_window_state(this).lock();
+            lock.did_mutate_input_handler = true;
+            lock.request_frame_locked();
+        }
     }
 }
 
@@ -2611,13 +2662,19 @@ extern "C" fn set_marked_text(
         with_input_handler(this, |input_handler| {
             input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
         });
-        get_window_state(this).lock().request_frame_locked();
+        {
+            let mut lock = get_window_state(this).lock();
+            lock.did_mutate_input_handler = true;
+            lock.request_frame_locked();
+        }
     }
 }
 extern "C" fn unmark_text(this: &Object, _: Sel) {
     with_input_handler(this, |input_handler| input_handler.unmark_text());
     unsafe {
-        get_window_state(this).lock().request_frame_locked();
+        let mut lock = get_window_state(this).lock();
+        lock.did_mutate_input_handler = true;
+        lock.request_frame_locked();
     }
 }
 

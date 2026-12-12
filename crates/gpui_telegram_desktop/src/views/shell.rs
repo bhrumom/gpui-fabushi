@@ -5538,7 +5538,17 @@ impl AppShell {
                 }
             }
         }
+        self.blur_all_chats_inline_text_inputs(cx);
+        true
+    }
+
+    /// Blurs every GPUI inline text input in `ActiveWorkspacePanel::Chats` (composer, searches,
+    /// inspector bot input, side-panel address/search/editor/terminal, floating CUA/editor,
+    /// and side-panel community feed input) and cancels any active IME preedit so an embedded
+    /// browser or Mini App WebView can take keyboard focus without dual cursors or focus snapback.
+    pub(crate) fn blur_all_chats_inline_text_inputs(&mut self, cx: &mut Context<Self>) {
         self.clear_all_ime_preedits(cx);
+        self.bot_browser.ime_preedit_input_gen = None;
         self.blur_composer_and_cancel_ime(cx);
         self.sidebar.update(cx, |sb, scx| {
             if sb.search_focused {
@@ -5582,12 +5592,19 @@ impl AppShell {
                 hcx.notify();
             });
         }
+        if let Some(cw) = self.community_workspace.clone() {
+            if cw.read(cx).has_focused_text_input() {
+                cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+            }
+        }
+        self.community_ime_preedit_input_gen = None;
         self.blur_side_terminals(cx);
+        self.floating_tabs.focused_cua_stream_window_id = None;
+        self.floating_tabs.focused_custom_tab_window_id = None;
         self.bot_fusion.side_panel.new_tab_search_focused = false;
         self.bot_fusion.side_panel.custom_tab_editor_focused = false;
         self.bot_fusion.side_panel.browser_address_focused = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
-        true
     }
 
     /// Yields keyboard focus from all embedded SidePanel/Floating Mini App WebViews back to host
@@ -5805,22 +5822,21 @@ impl Render for AppShell {
                     }
                 }
             }
-        } else if !self.overlays.login_modal_open && want_side_panel_browser && !modal_occluded {
+        } else if !self.overlays.login_modal_open
+            && self.active_panel == ActiveWorkspacePanel::Chats
+            && !modal_occluded
+            && (want_side_panel_browser
+                || !self
+                    .floating_tabs
+                    .visible_browser_tab_ids_for_chat(active_chat_for_floating)
+                    .is_empty())
+        {
             if let Some(bw) = self.browser_workspace.clone() {
                 let has_native_claim = bw.read(cx).has_pending_webview_focus_claim();
                 if has_native_claim
                     && bw.update(cx, |w, wcx| w.consume_webview_focus_claim(wcx))
                 {
-                    self.ime.clear_preedit();
-                    self.bot_browser.ime_preedit_input_gen = None;
-                    self.bot_fusion.side_panel.browser_address_focused = false;
-                    self.bot_fusion.side_panel.browser_page_menu_open = false;
-                    self.composer.update(cx, |c, ccx| {
-                        if c.is_input_focused {
-                            c.is_input_focused = false;
-                            ccx.notify();
-                        }
-                    });
+                    self.blur_all_chats_inline_text_inputs(cx);
                 }
             }
         }
@@ -7484,54 +7500,58 @@ impl Render for AppShell {
                             }
                         }
                     }
-                    if cmd
-                        && mods.shift
-                        && !mods.alt
-                        && key.eq_ignore_ascii_case("f")
-                        && this.active_panel == ActiveWorkspacePanel::Chats
-                        && this.theme_state.palette.is_apple_style()
-                    {
-                        this.toggle_unified_side_panel_maximize(cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if cmd && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("k") {
-                        this.toggle_global_search_palette(None, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if cmd && mods.shift && !mods.alt && key.eq_ignore_ascii_case("e") {
-                        this.toggle_global_search_palette(Some(GlobalSearchTab::Files), cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if cmd && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("b") {
-                        let active_panel = this.active_panel;
-                        let toggled = this.sidebar.update(cx, |sb, scx| {
-                            let changed = crate::views::app_shell::openbot_shell_layout::apply_cmd_b_sidebar_toggle(
-                                active_panel,
-                                sb,
-                            );
-                            if changed {
-                                scx.notify();
-                            }
-                            changed
-                        });
-                        if toggled {
+                    let browser_viewport_focused =
+                        this.is_browser_cdp_viewport_focused(window, cx);
+                    if !browser_viewport_focused {
+                        if cmd
+                            && mods.shift
+                            && !mods.alt
+                            && key.eq_ignore_ascii_case("f")
+                            && this.active_panel == ActiveWorkspacePanel::Chats
+                            && this.theme_state.palette.is_apple_style()
+                        {
+                            this.toggle_unified_side_panel_maximize(cx);
                             cx.stop_propagation();
-                            cx.notify();
+                            return;
                         }
-                        return;
-                    }
-                    if cmd && !mods.alt && !mods.shift && key == "[" {
-                        this.navigate_chat_history(-1, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if cmd && !mods.alt && !mods.shift && key == "]" {
-                        this.navigate_chat_history(1, cx);
-                        cx.stop_propagation();
-                        return;
+                        if cmd && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("k") {
+                            this.toggle_global_search_palette(None, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if cmd && mods.shift && !mods.alt && key.eq_ignore_ascii_case("e") {
+                            this.toggle_global_search_palette(Some(GlobalSearchTab::Files), cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if cmd && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("b") {
+                            let active_panel = this.active_panel;
+                            let toggled = this.sidebar.update(cx, |sb, scx| {
+                                let changed = crate::views::app_shell::openbot_shell_layout::apply_cmd_b_sidebar_toggle(
+                                    active_panel,
+                                    sb,
+                                );
+                                if changed {
+                                    scx.notify();
+                                }
+                                changed
+                            });
+                            if toggled {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if cmd && !mods.alt && !mods.shift && key == "[" {
+                            this.navigate_chat_history(-1, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if cmd && !mods.alt && !mods.shift && key == "]" {
+                            this.navigate_chat_history(1, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                     }
                 }
                 this.handle_window_key_down(event, window, cx);

@@ -1362,11 +1362,11 @@ impl AuthWizardView {
                     }
                     return true;
                 }
-                "backspace" => {
+                "backspace" | "delete" => {
                     if self.active_field_selected_all {
                         self.active_field_selected_all = false;
                         self.server_url_draft.clear();
-                    } else if self.ime.ime_preedit.take().is_none() {
+                    } else if key == "backspace" && self.ime.ime_preedit.take().is_none() {
                         Self::delete_token(&mut self.server_url_draft, is_alt);
                     }
                     self.ime.clear_commit_fence();
@@ -1426,13 +1426,13 @@ impl AuthWizardView {
                     cx.notify();
                     true
                 }
-                "backspace" => {
+                "backspace" | "delete" => {
                     self.auth_wizard_tab = self.effective_right_form_tab();
                     if self.active_field_selected_all {
                         self.active_field_selected_all = false;
                         let field = self.active_login_field;
                         self.clear_specific_login_field(field);
-                    } else if self.ime.ime_preedit.take().is_none() {
+                    } else if key == "backspace" && self.ime.ime_preedit.take().is_none() {
                         let field = self.active_login_field;
                         Self::delete_token(self.login_field_mut(field), is_alt);
                     }
@@ -1480,11 +1480,11 @@ impl AuthWizardView {
                     }
                     true
                 }
-                "backspace" => {
+                "backspace" | "delete" => {
                     if self.active_field_selected_all {
                         self.active_field_selected_all = false;
                         self.two_factor_password_input.zeroize();
-                    } else if self.ime.ime_preedit.take().is_none() {
+                    } else if key == "backspace" && self.ime.ime_preedit.take().is_none() {
                         Self::delete_token(&mut self.two_factor_password_input, is_alt);
                     }
                     self.ime.clear_commit_fence();
@@ -1531,7 +1531,7 @@ impl AuthWizardView {
                 }
                 true
             }
-            "backspace" | "u" => {
+            "backspace" | "delete" | "u" => {
                 self.clear_active_field(cx);
                 true
             }
@@ -1634,12 +1634,20 @@ impl EntityInputHandler for AuthWizardView {
 
     fn replace_text_in_range(
         &mut self,
-        _range_utf16: Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
         text: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let was_composing = self.ime.has_preedit();
+        if text.is_empty() && !was_composing {
+            let has_non_empty_range = range_utf16.as_ref().is_some_and(|r| r.start < r.end);
+            if self.active_field_selected_all || has_non_empty_range {
+                self.clear_active_field(cx);
+                crate::components::ui::notify_caret_activity();
+            }
+            return;
+        }
         self.insert_committed_text(text, cx);
         crate::components::ui::notify_caret_activity();
         if was_composing {

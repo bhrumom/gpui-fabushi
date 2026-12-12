@@ -260,6 +260,97 @@ fn gpui_key_to_named(key: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CefShortcutAction {
+    Reload { hard: bool },
+    Copy,
+    Cut,
+    Paste { plain: bool },
+    SelectAll,
+    Undo,
+    Redo,
+    BrowserChromePassthrough,
+    ForwardWebKey,
+    DeferToIme,
+}
+
+pub(crate) fn is_plain_printable_browser_key(
+    key: &str,
+    mods: Modifiers,
+    key_char: Option<&str>,
+) -> bool {
+    if mods.platform || mods.control || mods.alt || mods.function {
+        return false;
+    }
+    if key.eq_ignore_ascii_case("space") {
+        return true;
+    }
+    if gpui_key_to_named(key).is_some() {
+        return false;
+    }
+    if key.eq_ignore_ascii_case("insert")
+        || (key.len() >= 2
+            && (key.starts_with('f') || key.starts_with('F'))
+            && key[1..].bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    key_char.map_or(true, |s| !s.is_empty() && !s.chars().all(|c| c.is_control()))
+}
+
+pub(crate) fn classify_cef_shortcut(
+    key: &str,
+    mods: Modifiers,
+    key_char: Option<&str>,
+    is_macos: bool,
+) -> CefShortcutAction {
+    let primary = if is_macos { mods.platform } else { mods.control };
+    if (primary && !mods.alt && key.eq_ignore_ascii_case("r"))
+        || (!mods.alt && !mods.control && !mods.platform && key.eq_ignore_ascii_case("f5"))
+    {
+        return CefShortcutAction::Reload { hard: mods.shift };
+    }
+    if primary && !mods.alt {
+        if key.eq_ignore_ascii_case("c") && !mods.shift {
+            return CefShortcutAction::Copy;
+        }
+        if key.eq_ignore_ascii_case("x") && !mods.shift {
+            return CefShortcutAction::Cut;
+        }
+        if key.eq_ignore_ascii_case("v") {
+            return CefShortcutAction::Paste { plain: mods.shift };
+        }
+        if key.eq_ignore_ascii_case("a") && !mods.shift {
+            return CefShortcutAction::SelectAll;
+        }
+        if key.eq_ignore_ascii_case("z") {
+            return if mods.shift {
+                CefShortcutAction::Redo
+            } else {
+                CefShortcutAction::Undo
+            };
+        }
+        if !is_macos && key.eq_ignore_ascii_case("y") && !mods.shift {
+            return CefShortcutAction::Redo;
+        }
+    }
+    if is_macos && mods.platform && mods.alt && mods.shift && !mods.control && key.eq_ignore_ascii_case("v") {
+        return CefShortcutAction::Paste { plain: true };
+    }
+    let platform = if is_macos {
+        crate::views::browser::BrowserShortcutPlatform::Mac
+    } else {
+        crate::views::browser::BrowserShortcutPlatform::Pc
+    };
+    if crate::views::browser::resolve_browser_view_command(key, mods, platform).is_some() {
+        return CefShortcutAction::BrowserChromePassthrough;
+    }
+    if is_plain_printable_browser_key(key, mods, key_char) {
+        return CefShortcutAction::DeferToIme;
+    }
+    CefShortcutAction::ForwardWebKey
+}
+
 /// Events emitted by `CefEngineSurface` up to `BrowserWorkspace`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CefEngineSurfaceEvent {
@@ -402,6 +493,8 @@ pub struct CefEngineSurface {
     visible: bool,
     last_user_input_at: Instant,
     dismissed_download_banner: Option<(String, DownloadState)>,
+    ime_preedit: Option<String>,
+    last_plain_key_mods: u8,
 }
 
 static NEXT_CEF_SURFACE_WAKER_SLOT: std::sync::atomic::AtomicU64 =
@@ -463,6 +556,8 @@ impl CefEngineSurface {
             visible: true,
             last_user_input_at: Instant::now() - Duration::from_secs(10),
             dismissed_download_banner: None,
+            ime_preedit: None,
+            last_plain_key_mods: 0,
         };
         this.attach_host_waker(cx);
         this.sync_latest_frame(cx);
@@ -2522,6 +2617,153 @@ impl Focusable for CefEngineSurface {
     }
 }
 
+fn slice_utf16_range(s: &str, range_utf16: std::ops::Range<usize>) -> String {
+    let mut u16_off = 0usize;
+    let mut start_b = s.len();
+    let mut end_b = s.len();
+    for (b_idx, ch) in s.char_indices() {
+        if u16_off >= range_utf16.start && start_b == s.len() {
+            start_b = b_idx;
+        }
+        if u16_off >= range_utf16.end && end_b == s.len() {
+            end_b = b_idx;
+            break;
+        }
+        u16_off += ch.len_utf16();
+    }
+    if u16_off >= range_utf16.start && start_b == s.len() {
+        start_b = s.len();
+    }
+    end_b = end_b.max(start_b);
+    s.get(start_b..end_b).unwrap_or("").to_string()
+}
+
+impl EntityInputHandler for CefEngineSurface {
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let pre = self.ime_preedit.as_deref().unwrap_or("");
+        Some(slice_utf16_range(pre, range_utf16))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .ime_preedit
+            .as_deref()
+            .map_or(0, |s| s.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.ime_preedit
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| 0..s.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.ime_preedit.take().filter(|s| !s.is_empty()) {
+            if self.interactive_enabled {
+                self.last_user_input_at = Instant::now();
+                self.host.send_ime(self.tab_id, Some(p), None);
+            }
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_composing = self.ime_preedit.take().is_some_and(|p| !p.is_empty());
+        if !self.interactive_enabled {
+            return;
+        }
+        self.last_user_input_at = Instant::now();
+        if text.is_empty() {
+            if was_composing {
+                self.host.send_ime(self.tab_id, None, Some(String::new()));
+                cx.notify();
+            }
+            return;
+        }
+        if was_composing || text.chars().count() > 1 || !text.is_ascii() {
+            self.host
+                .send_ime(self.tab_id, Some(text.to_string()), None);
+        } else {
+            let mods = self.last_plain_key_mods;
+            self.last_plain_key_mods = 0;
+            self.host
+                .send_key(self.tab_id, true, Some(text.to_string()), None, mods);
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.interactive_enabled {
+            self.ime_preedit = None;
+            return;
+        }
+        self.last_user_input_at = Instant::now();
+        if new_text.is_empty() {
+            self.ime_preedit = None;
+            self.host.send_ime(self.tab_id, None, Some(String::new()));
+        } else {
+            self.ime_preedit = Some(new_text.to_string());
+            self.host
+                .send_ime(self.tab_id, None, Some(new_text.to_string()));
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let x = element_bounds.origin.x + px(48.0).min(element_bounds.size.width / 2.0);
+        let y = element_bounds.origin.y + px(48.0).min(element_bounds.size.height / 2.0);
+        Some(Bounds::new(point(x, y), size(px(2.0), px(20.0))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for CefEngineSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, prev_frame) = self.sync_latest_frame_inner();
@@ -2557,6 +2799,8 @@ impl Render for CefEngineSurface {
             .unwrap_or(CursorStyle::Arrow);
         let device = tab_snap.as_ref().and_then(|t| t.device.clone());
         let entity = cx.entity().clone();
+        let ime_focus_handle = self.focus_handle.clone();
+        let interactive_for_ime = self.interactive_enabled;
         let scale_factor = window.scale_factor();
 
         let rendered_opt = self.rendered_frame.clone();
@@ -3245,57 +3489,81 @@ impl Render for CefEngineSurface {
                 this.last_user_input_at = Instant::now();
                 let key = ev.keystroke.key.as_str();
                 let m = ev.keystroke.modifiers;
-                let primary = if cfg!(target_os = "macos") {
-                    m.platform
-                } else {
-                    m.control
-                };
-                if (primary && !m.alt && key.eq_ignore_ascii_case("r"))
-                    || (!m.alt && !m.control && !m.platform && key.eq_ignore_ascii_case("f5"))
-                {
-                    cx.emit(CefEngineSurfaceEvent::ReloadRequested { hard: m.shift });
-                    cx.stop_propagation();
-                    return;
-                }
-                if primary && !m.alt && !m.shift {
-                    if key.eq_ignore_ascii_case("c") {
+                match classify_cef_shortcut(
+                    key,
+                    m,
+                    ev.keystroke.key_char.as_deref(),
+                    cfg!(target_os = "macos"),
+                ) {
+                    CefShortcutAction::Reload { hard } => {
+                        cx.emit(CefEngineSurfaceEvent::ReloadRequested { hard });
+                        cx.stop_propagation();
+                    }
+                    CefShortcutAction::Copy => {
                         this.host.copy_selection(this.tab_id, false);
                         cx.stop_propagation();
-                        return;
                     }
-                    if key.eq_ignore_ascii_case("x") {
+                    CefShortcutAction::Cut => {
                         this.host.copy_selection(this.tab_id, true);
                         cx.stop_propagation();
-                        return;
                     }
-                    if key.eq_ignore_ascii_case("v") {
+                    CefShortcutAction::Paste { plain } => {
                         if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
                             this.host.paste_text(this.tab_id, clip);
-                            cx.stop_propagation();
-                            return;
+                        } else {
+                            this.host
+                                .edit_cmd(this.tab_id, if plain { "paste_plain" } else { "paste" });
                         }
+                        cx.stop_propagation();
+                    }
+                    CefShortcutAction::SelectAll => {
+                        this.host.edit_cmd(this.tab_id, "select_all");
+                        cx.stop_propagation();
+                    }
+                    CefShortcutAction::Undo => {
+                        this.host.edit_cmd(this.tab_id, "undo");
+                        cx.stop_propagation();
+                    }
+                    CefShortcutAction::Redo => {
+                        this.host.edit_cmd(this.tab_id, "redo");
+                        cx.stop_propagation();
+                    }
+                    CefShortcutAction::BrowserChromePassthrough => {
+                        // Let standalone BrowserWorkspace handle browser chrome shortcuts
+                        // (Cmd+T/W/L/[/]/1..9, Ctrl+Tab); AppShell absorbs them in Chats
+                        // side-panel mode without ever jumping focus to the chat composer.
+                    }
+                    CefShortcutAction::DeferToIme => {
+                        // Leave plain printable keys unstopped so GPUI's EntityInputHandler
+                        // handles both native CJK IME composition and single-char ASCII input.
+                        this.last_plain_key_mods = gpui_modifiers_to_cef_bits(m);
+                    }
+                    CefShortcutAction::ForwardWebKey => {
+                        let mods = gpui_modifiers_to_cef_bits(m);
+                        let named = gpui_key_to_named(key).map(str::to_string);
+                        let text = if named.is_some() {
+                            if key.eq_ignore_ascii_case("space") {
+                                Some(" ".to_string())
+                            } else {
+                                None
+                            }
+                        } else if m.platform || m.control {
+                            None
+                        } else {
+                            ev.keystroke.key_char.clone()
+                        };
+                        let fallback_named = if named.is_none() && text.is_none() {
+                            Some(key.to_string())
+                        } else {
+                            named
+                        };
+                        this.host
+                            .send_key(this.tab_id, true, text, fallback_named, mods);
+                        cx.stop_propagation();
                     }
                 }
-                let mods = gpui_modifiers_to_cef_bits(m);
-                let named = gpui_key_to_named(key).map(str::to_string);
-                let text = if named.is_some() {
-                    if key == "space" {
-                        Some(" ".to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    ev.keystroke.key_char.clone()
-                };
-                let fallback_named = if named.is_none() && text.is_none() {
-                    Some(key.to_string())
-                } else {
-                    named
-                };
-                this.host
-                    .send_key(this.tab_id, true, text, fallback_named, mods);
             }))
-            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| {
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
                 if !this.interactive_enabled {
                     return;
                 }
@@ -3305,12 +3573,20 @@ impl Render for CefEngineSurface {
                     .map(str::to_string)
                     .or_else(|| Some(key.to_string()));
                 this.host.send_key(this.tab_id, false, None, named, mods);
+                cx.stop_propagation();
             }))
             .child(page_content)
             .child(
                 canvas(
                     |bounds, _, _| bounds,
-                    move |bounds, _, _, cx| {
+                    move |bounds, _, window, cx| {
+                        if interactive_for_ime {
+                            window.handle_input(
+                                &ime_focus_handle,
+                                ElementInputHandler::new(bounds, entity.clone()),
+                                cx,
+                            );
+                        }
                         entity.update(cx, |this, scx| {
                             this.sync_bounds_and_resize(bounds, scale_factor, scx);
                         });
@@ -3445,6 +3721,122 @@ mod download_ui_helper_tests {
             captured_at: Instant::now(),
         };
         assert!(bgra_frame_into_render_image(bad_len).is_err());
+    }
+
+    #[std::prelude::v1::test]
+    fn test_classify_cef_shortcut_isolates_webpage_shortcuts_and_routes_ime() {
+        use super::{classify_cef_shortcut, is_plain_printable_browser_key, CefShortcutAction};
+        use gpui::Modifiers;
+
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let none = Modifiers::default();
+
+        // Standard editing commands go directly to Blink edit_cmd / copy / paste
+        assert_eq!(
+            classify_cef_shortcut("a", cmd, Some("a"), true),
+            CefShortcutAction::SelectAll
+        );
+        assert_eq!(
+            classify_cef_shortcut("c", cmd, Some("c"), true),
+            CefShortcutAction::Copy
+        );
+        assert_eq!(
+            classify_cef_shortcut("x", cmd, Some("x"), true),
+            CefShortcutAction::Cut
+        );
+        assert_eq!(
+            classify_cef_shortcut("v", cmd, Some("v"), true),
+            CefShortcutAction::Paste { plain: false }
+        );
+        assert_eq!(
+            classify_cef_shortcut("v", cmd_shift, Some("V"), true),
+            CefShortcutAction::Paste { plain: true }
+        );
+        assert_eq!(
+            classify_cef_shortcut("z", cmd, Some("z"), true),
+            CefShortcutAction::Undo
+        );
+        assert_eq!(
+            classify_cef_shortcut("z", cmd_shift, Some("Z"), true),
+            CefShortcutAction::Redo
+        );
+        assert_eq!(
+            classify_cef_shortcut("y", ctrl, Some("y"), false),
+            CefShortcutAction::Redo
+        );
+        assert_eq!(
+            classify_cef_shortcut("r", cmd, Some("r"), true),
+            CefShortcutAction::Reload { hard: false }
+        );
+        assert_eq!(
+            classify_cef_shortcut("f5", none, None, false),
+            CefShortcutAction::Reload { hard: false }
+        );
+
+        // Webpage shortcuts that previously leaked to AppShell Composer/Sidebar/Theme MUST be forwarded & stopped
+        for key in ["backspace", "delete", "left", "right", "up", "down", "b", "k", "d", "u", "enter"] {
+            assert_eq!(
+                classify_cef_shortcut(key, cmd, None, true),
+                CefShortcutAction::ForwardWebKey,
+                "macOS Cmd+{key} must stay in webpage surface"
+            );
+        }
+        assert_eq!(
+            classify_cef_shortcut("backspace", alt, None, true),
+            CefShortcutAction::ForwardWebKey
+        );
+        assert_eq!(
+            classify_cef_shortcut("backspace", none, None, true),
+            CefShortcutAction::ForwardWebKey
+        );
+        assert_eq!(
+            classify_cef_shortcut("delete", none, None, true),
+            CefShortcutAction::ForwardWebKey
+        );
+        assert_eq!(
+            classify_cef_shortcut("enter", none, Some("\n"), true),
+            CefShortcutAction::ForwardWebKey
+        );
+
+        // Browser chrome shortcuts pass through for standalone BrowserWorkspace (absorbed in Chats side panel)
+        for key in ["t", "w", "l", "[", "]", "1"] {
+            assert_eq!(
+                classify_cef_shortcut(key, cmd, None, true),
+                CefShortcutAction::BrowserChromePassthrough,
+                "macOS Cmd+{key} should classify as BrowserChromePassthrough"
+            );
+        }
+
+        // Plain printable keys defer to EntityInputHandler for native OS CJK IME & ASCII typing
+        assert!(is_plain_printable_browser_key("a", none, Some("a")));
+        assert!(is_plain_printable_browser_key("space", none, Some(" ")));
+        assert!(!is_plain_printable_browser_key("backspace", none, None));
+        assert!(!is_plain_printable_browser_key("enter", none, Some("\n")));
+        assert!(!is_plain_printable_browser_key("a", cmd, Some("a")));
+        assert_eq!(
+            classify_cef_shortcut("a", none, Some("a"), true),
+            CefShortcutAction::DeferToIme
+        );
+        assert_eq!(
+            classify_cef_shortcut("space", none, Some(" "), true),
+            CefShortcutAction::DeferToIme
+        );
     }
 }
 

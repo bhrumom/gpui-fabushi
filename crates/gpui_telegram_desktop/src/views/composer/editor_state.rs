@@ -294,17 +294,39 @@ impl ComposerEditorState {
         ime.reset_commit_fence();
     }
 
-    pub fn backspace_or_delete_sel(&mut self, ime: &mut ImeSafetyMachine) {
+    pub fn replace_utf8_range(
+        &mut self,
+        ime: &mut ImeSafetyMachine,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) -> bool {
+        let s = clamp_char_boundary(&ime.text_buffer, start);
+        let e = clamp_char_boundary(&ime.text_buffer, end).max(s);
+        if s == e && text.is_empty() {
+            return false;
+        }
         self.push_undo(ime);
+        ime.text_buffer.replace_range(s..e, text);
+        ime.cursor_index = s + text.len();
+        self.selection_anchor = None;
+        ime.reset_commit_fence();
+        true
+    }
+
+    pub fn backspace_or_delete_sel(&mut self, ime: &mut ImeSafetyMachine) {
         let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
         if let Some((s, e)) = self.clamped_selected_range(&ime.text_buffer, cur) {
+            self.push_undo(ime);
             ime.text_buffer.replace_range(s..e, "");
             ime.cursor_index = s;
             self.selection_anchor = None;
         } else if let Some((s, e)) = atomic_reference_chip_span_before_cursor(&ime.text_buffer, cur) {
+            self.push_undo(ime);
             ime.text_buffer.replace_range(s..e, "");
             ime.cursor_index = s;
         } else if cur > 0 {
+            self.push_undo(ime);
             let prev = prev_char_boundary(&ime.text_buffer, cur);
             ime.text_buffer.replace_range(prev..cur, "");
             ime.cursor_index = prev;
@@ -358,16 +380,31 @@ impl ComposerEditorState {
     }
 
     pub fn delete_forward(&mut self, ime: &mut ImeSafetyMachine) {
-        self.push_undo(ime);
         let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
         if let Some((s, e)) = self.clamped_selected_range(&ime.text_buffer, cur) {
+            self.push_undo(ime);
             ime.text_buffer.replace_range(s..e, "");
             ime.cursor_index = s;
             self.selection_anchor = None;
         } else if cur < ime.text_buffer.len() {
+            self.push_undo(ime);
             let next = next_char_boundary(&ime.text_buffer, cur);
             ime.text_buffer.replace_range(cur..next, "");
         }
+    }
+
+    pub fn delete_next_word(&mut self, ime: &mut ImeSafetyMachine) {
+        let cur = clamp_char_boundary(&ime.text_buffer, ime.cursor_index);
+        if self.clamped_selected_range(&ime.text_buffer, cur).is_some() {
+            self.delete_forward(ime);
+            return;
+        }
+        if cur >= ime.text_buffer.len() {
+            return;
+        }
+        self.push_undo(ime);
+        let next = next_word_boundary(&ime.text_buffer, cur);
+        ime.text_buffer.replace_range(cur..next, "");
     }
 
     pub fn wrap_selection(&mut self, ime: &mut ImeSafetyMachine, prefix: &str, suffix: &str) {
@@ -688,5 +725,37 @@ mod atomic_chip_tests {
         med.set_cursor_byte(&mut multi, "第一行 hello world".len(), false);
         med.delete_prev_word(&mut multi);
         assert_eq!(multi.text(), "第一行 hello \n第二行测试\n第三行");
+    }
+
+    #[std::prelude::v1::test]
+    fn replace_utf8_range_delete_next_word_and_noop_undo_guard() {
+        let mut ime = ImeSafetyMachine::with_text("你好世界 hello world");
+        let mut ed = ComposerEditorState::new();
+
+        // No-op backspace at offset 0 and no-op delete at end must not pollute undo stack
+        ime.cursor_index = 0;
+        ed.backspace_or_delete_sel(&mut ime);
+        assert!(!ed.undo(&mut ime));
+        ime.cursor_index = ime.text().len();
+        ed.delete_forward(&mut ime);
+        assert!(!ed.undo(&mut ime));
+
+        // Partial CJK range deletion via replace_utf8_range + undo restoration
+        let s = "你".len();
+        let e = "你好世".len();
+        assert!(ed.replace_utf8_range(&mut ime, s, e, ""));
+        assert_eq!(ime.text(), "你界 hello world");
+        assert_eq!(ime.cursor_index, s);
+        assert!(ed.undo(&mut ime));
+        assert_eq!(ime.text(), "你好世界 hello world");
+
+        // delete_next_word removes following word and deletes active selection first
+        ime.cursor_index = "你好世界 ".len();
+        ed.delete_next_word(&mut ime);
+        assert_eq!(ime.text(), "你好世界  world");
+
+        ed.set_selection_range(&mut ime, 0, "你好".len());
+        ed.delete_next_word(&mut ime);
+        assert_eq!(ime.text(), "世界  world");
     }
 }

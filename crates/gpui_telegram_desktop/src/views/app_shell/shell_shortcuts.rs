@@ -399,6 +399,11 @@ impl AppShell {
             self.record_user_activity();
         }
         let target = self.resolve_input_target(cx);
+        if target == ShellInputTarget::Absorbed
+            && self.is_embedded_webview_or_browser_owning_keyboard(cx)
+        {
+            return true;
+        }
         let publish_modal_ime_active = target == ShellInputTarget::PublishReviewModal
             && self.is_publish_review_modal_input_active(cx);
         let content_hub_ime_active = target == ShellInputTarget::ContentHubInput;
@@ -738,6 +743,22 @@ impl AppShell {
                         c.ime_machine.on_ime_cancel();
                     } else {
                         c.editor.delete_to_line_start(&mut c.ime_machine);
+                    }
+                    c.sync_autocomplete();
+                    ccx.notify();
+                });
+                crate::components::ui::notify_caret_activity();
+                cx.notify();
+                return true;
+            }
+            "delete" if target == ShellInputTarget::Composer => {
+                self.clear_all_ime_preedits(cx);
+                self.composer.update(cx, |c, ccx| {
+                    c.finish_text_selection_drag();
+                    if c.ime_machine.is_composing() {
+                        c.ime_machine.on_ime_cancel();
+                    } else {
+                        c.editor.delete_forward(&mut c.ime_machine);
                     }
                     c.sync_autocomplete();
                     ccx.notify();
@@ -1183,16 +1204,24 @@ impl AppShell {
             return;
         }
 
-        // 1. Handle Cmd / Ctrl shortcuts (Theme, Language, Navigation, Modals, Search, Paste)
-        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
-            if self.handle_shortcut_key(key, event.keystroke.modifiers.shift, cx) {
+        if self.is_browser_cdp_viewport_focused(window, cx) {
+            let is_plain =
+                crate::views::browser::engine_surface::is_plain_printable_browser_key(
+                    key,
+                    event.keystroke.modifiers,
+                    event.keystroke.key_char.as_deref(),
+                );
+            if !is_plain {
                 cx.stop_propagation();
             }
             return;
         }
 
-        if self.is_browser_cdp_viewport_focused(window, cx) {
-            cx.stop_propagation();
+        // 1. Handle Cmd / Ctrl shortcuts (Theme, Language, Navigation, Modals, Search, Paste)
+        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+            if self.handle_shortcut_key(key, event.keystroke.modifiers.shift, cx) {
+                cx.stop_propagation();
+            }
             return;
         }
 

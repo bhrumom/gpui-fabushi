@@ -448,7 +448,9 @@ impl GlobalSearchModal {
                 return;
             }
         }
-        if key.eq_ignore_ascii_case("backspace") {
+        if key.eq_ignore_ascii_case("backspace")
+            || (key.eq_ignore_ascii_case("delete") && self.selected_all)
+        {
             cx.stop_propagation();
             if self.selected_all {
                 self.selected_all = false;
@@ -496,7 +498,11 @@ impl EntityInputHandler for GlobalSearchModal {
             self.ime.selected_utf16_range(&self.state.query)?
         } else {
             let total = utf16_len(&self.state.query);
-            total..total
+            if self.selected_all && total > 0 {
+                0..total
+            } else {
+                total..total
+            }
         };
         Some(UTF16Selection {
             range,
@@ -528,12 +534,38 @@ impl EntityInputHandler for GlobalSearchModal {
 
     fn replace_text_in_range(
         &mut self,
-        _range_utf16: Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
         text: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let was_composing = self.ime.has_preedit();
+        if text.is_empty() && !was_composing {
+            let has_non_empty_range = range_utf16.as_ref().is_some_and(|r| r.start < r.end);
+            if self.selected_all || has_non_empty_range {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.selected_all = false;
+                if let Some(r16) = range_utf16.filter(|r| r.start < r.end) {
+                    let s = utf16_offset_to_utf8(&self.state.query, r16.start);
+                    let e = utf16_offset_to_utf8(&self.state.query, r16.end).max(s);
+                    let mut next = self.state.query.clone();
+                    next.replace_range(s..e, "");
+                    let caret_x = next.chars().count() as f64 * 8.0;
+                    self.state.set_query(next, caret_x, now_ms);
+                } else {
+                    self.state.clear_query(now_ms);
+                }
+                self.unified.set_query(self.state.query.clone());
+                self.state.selected_index = self.unified.selected_index;
+                self.schedule_debounced_remote_search(cx);
+                crate::components::ui::notify_caret_activity();
+                cx.notify();
+            }
+            return;
+        }
         self.insert_committed_text(text, cx);
         crate::components::ui::notify_caret_activity();
         if was_composing {

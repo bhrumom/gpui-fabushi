@@ -1699,10 +1699,16 @@ impl BrowserWorkspace {
     pub fn has_pending_webview_focus_claim(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            self.is_wkwebview_surface_visible()
+            let main_claim = self.is_wkwebview_surface_visible()
                 && self
                     .active_wkwebview()
+                    .is_some_and(|wv| !wv.is_hidden() && wv.has_pending_became_first_responder());
+            let floating_claim = self.floating_visible_tab_ids.iter().any(|tid| {
+                self.wkwebviews
+                    .get(tid)
                     .is_some_and(|wv| !wv.is_hidden() && wv.has_pending_became_first_responder())
+            });
+            main_claim || floating_claim
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1713,10 +1719,24 @@ impl BrowserWorkspace {
     pub fn consume_webview_focus_claim(&mut self, cx: &mut Context<Self>) -> bool {
         #[cfg(target_os = "macos")]
         {
-            let claimed = self
-                .active_wkwebview()
-                .is_some_and(|wv| wv.take_became_first_responder());
-            if claimed && self.is_wkwebview_surface_visible() {
+            let mut claimed = false;
+            if self.is_wkwebview_surface_visible()
+                && self
+                    .active_wkwebview()
+                    .is_some_and(|wv| !wv.is_hidden() && wv.take_became_first_responder())
+            {
+                claimed = true;
+            }
+            for tid in &self.floating_visible_tab_ids {
+                if self
+                    .wkwebviews
+                    .get(tid)
+                    .is_some_and(|wv| !wv.is_hidden() && wv.take_became_first_responder())
+                {
+                    claimed = true;
+                }
+            }
+            if claimed {
                 if self.active_input != ActiveBrowserInput::None {
                     self.assign_active_input(ActiveBrowserInput::None);
                     cx.notify();
@@ -1728,6 +1748,42 @@ impl BrowserWorkspace {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = cx;
+            false
+        }
+    }
+
+    /// Returns `true` when a visible floating browser tab's native `WKWebView` holds keyboard focus.
+    pub fn has_focused_floating_wkwebview(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.active_engine == BrowserEngineKind::WkWebView
+                && !self.drag_passthrough
+                && self.floating_visible_tab_ids.iter().any(|tid| {
+                    self.wkwebviews
+                        .get(tid)
+                        .is_some_and(|wv| !wv.is_hidden() && wv.has_keyboard_focus())
+                })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` when any visible `BrowserWorkspace` native `WKWebView` (standalone workspace,
+    /// side-panel preview, or visible floating browser tab) currently owns keyboard focus.
+    pub fn has_any_focused_wkwebview(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let main_focused = self.is_wkwebview_surface_visible()
+                && !self.drag_passthrough
+                && self
+                    .active_wkwebview()
+                    .is_some_and(|wv| !wv.is_hidden() && wv.has_keyboard_focus());
+            main_focused || self.has_focused_floating_wkwebview()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
             false
         }
     }
@@ -8561,12 +8617,24 @@ impl Render for BrowserWorkspace {
                     }
                 }))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    if !this.is_workspace_occluded()
-                        && this.is_cdp_viewport_focused(window, cx)
-                        && !ev.keystroke.modifiers.platform
-                        && !ev.keystroke.modifiers.control
-                    {
-                        cx.stop_propagation();
+                    if !this.is_workspace_occluded() && this.is_cdp_viewport_focused(window, cx) {
+                        let key = ev.keystroke.key.as_str();
+                        let mods = ev.keystroke.modifiers;
+                        let is_plain =
+                            crate::views::browser::engine_surface::is_plain_printable_browser_key(
+                                key,
+                                mods,
+                                ev.keystroke.key_char.as_deref(),
+                            );
+                        let is_chrome = crate::views::browser::resolve_browser_view_command(
+                            key,
+                            mods,
+                            crate::views::browser::BrowserShortcutPlatform::current(),
+                        )
+                        .is_some();
+                        if !is_plain && !is_chrome {
+                            cx.stop_propagation();
+                        }
                     }
                 }))
                 .child(body)
@@ -8644,12 +8712,24 @@ impl Render for BrowserWorkspace {
                     }
                 }))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    if !this.is_workspace_occluded()
-                        && this.is_cdp_viewport_focused(window, cx)
-                        && !ev.keystroke.modifiers.platform
-                        && !ev.keystroke.modifiers.control
-                    {
-                        cx.stop_propagation();
+                    if !this.is_workspace_occluded() && this.is_cdp_viewport_focused(window, cx) {
+                        let key = ev.keystroke.key.as_str();
+                        let mods = ev.keystroke.modifiers;
+                        let is_plain =
+                            crate::views::browser::engine_surface::is_plain_printable_browser_key(
+                                key,
+                                mods,
+                                ev.keystroke.key_char.as_deref(),
+                            );
+                        let is_chrome = crate::views::browser::resolve_browser_view_command(
+                            key,
+                            mods,
+                            crate::views::browser::BrowserShortcutPlatform::current(),
+                        )
+                        .is_some();
+                        if !is_plain && !is_chrome {
+                            cx.stop_propagation();
+                        }
                     }
                 }))
                 .child(surface.clone())

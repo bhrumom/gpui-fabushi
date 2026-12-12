@@ -69,6 +69,12 @@ fn dispatch_headless_target(target: &str, from_exit_handler: bool) -> ! {
                         "test_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection" => {
                             body_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection(cx);
                         }
+                        "test_composer_selection_delete_via_ime_range_and_delete_key" => {
+                            body_composer_selection_delete_via_ime_range_and_delete_key(cx);
+                        }
+                        "test_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_delete" => {
+                            body_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_delete(cx);
+                        }
                         other => panic!("unknown headless test target: {other}"),
                     }
                 }));
@@ -861,6 +867,303 @@ fn body_composer_cmd_a_selects_all_without_deleting_and_partial_drag_selection(c
         assert_eq!(s.auth_wizard.read(cx).username_input, "fabushi_user");
         assert_eq!(s.auth_wizard.read(cx).phone_number, "13800138000");
         assert!(s.auth_wizard.read(cx).active_field_selected_all);
+        // Forward delete key also clears selected-all field in AuthWizard
+        assert!(s.handle_non_char_key_with_alt("delete", false, false, cx));
+        assert_eq!(s.auth_wizard.read(cx).username_input, "");
+        assert!(!s.auth_wizard.read(cx).active_field_selected_all);
         s.overlays.login_modal_open = false;
     });
 }
+
+#[test]
+fn test_composer_selection_delete_via_ime_range_and_delete_key() {
+    run_in_headless_subprocess("test_composer_selection_delete_via_ime_range_and_delete_key");
+}
+
+fn body_composer_selection_delete_via_ime_range_and_delete_key(cx: &mut App) {
+    use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind;
+
+    let shell = new_test_shell(true, cx);
+    shell.update(cx, |s, cx| {
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        s.composer.update(cx, |c, ccx| {
+            c.is_input_focused = true;
+            c.set_text("你好世界测试");
+            ccx.notify();
+        });
+
+        // 1. macOS / Wayland / X11 IME deletes selected CJK range via replace_text_in_range(Some(r16), "")
+        s.composer.update(cx, |c, _| {
+            c.editor
+                .set_selection_range(&mut c.ime_machine, "你好".len(), "你好世界".len());
+        });
+        s.commit_replace_text_in_utf16_range(Some(2..4), "", cx);
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "你好测试",
+            "IME replace_text_in_range(Some(range), \"\") must delete the selected UTF-16 range"
+        );
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "你好世界测试",
+            "Cmd+Z must restore text deleted via IME replace_text_in_range"
+        );
+
+        // 2. IME calls replace_text_in_range(None, "") while text is selected (NSNotFound path)
+        s.composer.update(cx, |c, _| {
+            c.editor
+                .set_selection_range(&mut c.ime_machine, "你".len(), "你好世".len());
+        });
+        s.commit_replace_text_in_utf16_range(None, "", cx);
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "你界测试",
+            "IME replace_text_in_range(None, \"\") with active selection must delete selection"
+        );
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "你好世界测试");
+
+        // 3. IME calls replace_and_mark_text_in_range(Some(range), "") to delete selection
+        s.composer.update(cx, |c, _| {
+            c.editor
+                .set_selection_range(&mut c.ime_machine, "你好世界".len(), "你好世界测试".len());
+        });
+        s.update_ime_marked_text_in_utf16_range(Some(4..6), "", cx);
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "你好世界",
+            "IME replace_and_mark_text_in_range(Some(range), \"\") must delete selection"
+        );
+
+        // 4. Active composition commit with explicit marked UTF-16 range must NOT corrupt trailing text
+        s.composer.update(cx, |c, _| {
+            c.set_text("A B");
+            c.ime_machine.cursor_index = 1;
+            c.editor.selection_anchor = None;
+            c.ime_machine.on_ime_update("nihao", 5);
+        });
+        s.commit_replace_text_in_utf16_range(Some(1..6), "你好", cx);
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "A你好 B",
+            "Committing marked range must replace only preedit and preserve trailing text"
+        );
+
+        // 5. Delete key (both lowercase/uppercase), Option+Delete word forward, and Cmd+Delete on selection
+        s.composer.update(cx, |c, _| {
+            c.set_text("hello world 测试");
+            c.begin_text_selection("hello ".len(), 1, false);
+            assert!(c.update_text_selection_drag("hello world".len()));
+            // Intentionally do NOT call finish_text_selection_drag to verify Delete clears drag state too
+        });
+        assert!(s.handle_non_char_key_with_alt("Delete", false, false, cx));
+        assert_eq!(s.composer.read(cx).text(), "hello  测试");
+
+        s.composer.update(cx, |c, _| {
+            c.set_text("alpha beta gamma");
+            c.ime_machine.cursor_index = 0;
+            c.editor.selection_anchor = None;
+        });
+        assert!(s.handle_non_char_key_with_alt("delete", false, true, cx));
+        assert_eq!(s.composer.read(cx).text(), " beta gamma");
+
+        s.composer.update(cx, |c, _| {
+            c.editor.select_all(&mut c.ime_machine);
+        });
+        assert!(s.handle_shortcut_key("delete", false, cx));
+        assert_eq!(s.composer.read(cx).text(), "");
+
+        // 6. SidePanel Markdown Page editor honors IME empty-string range deletion too
+        s.composer.update(cx, |c, _| c.is_input_focused = false);
+        let tab_id = s
+            .bot_fusion
+            .side_panel
+            .open_custom_tab(WorkspaceCustomTabKind::Page, true, String::new());
+        s.bot_fusion.side_panel.custom_tab_editor_focused = true;
+        if let Some(tab) = s
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+        {
+            tab.body = "法布施文档测试".to_string();
+            tab.doc_editor.selection_anchor = Some("法布施".len());
+            tab.doc_editor.cursor_index = "法布施文档".len();
+        }
+        s.commit_replace_text_in_utf16_range(Some(3..5), "", cx);
+        let body_after = s
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.body.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            body_after, "法布施测试",
+            "SidePanel Page editor must delete selected UTF-16 range on IME empty replacement"
+        );
+    });
+}
+
+#[test]
+fn test_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_delete() {
+    run_in_headless_subprocess(
+        "test_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_delete",
+    );
+}
+
+fn body_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_delete(cx: &mut App) {
+    use gpui_telegram_desktop::components::bots::bot_attach_web_view::MiniAppPresentationMode;
+    use gpui_telegram_desktop::views::openbot::side_panel::SidePanelPaneKind;
+    use gpui_telegram_desktop::views::app_shell::shell_floating_tabs::SidePanelMiniAppTab;
+
+    let shell = new_test_shell(true, cx);
+
+    // Scenario A: Embedded SidePanel MiniApp holds native keyboard focus ->
+    // NO shortcut (Cmd+A/V/X/Z/Backspace/Delete/Left/Right/U/D/L) may jump focus to Composer
+    // or mutate Composer text / app theme / app language!
+    let side_wv = shell.update(cx, |s, cx| {
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        s.stage.update(cx, |st, _| {
+            st.active_chat_id = Some(42);
+            st.show_bot_start_bar = false;
+        });
+        s.composer.update(cx, |c, ccx| {
+            c.is_input_focused = true;
+            c.set_text("保持不变的聊天草稿");
+            ccx.notify();
+        });
+        let wv = s.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
+        wv.update(cx, |w, _| {
+            w.is_open = true;
+            w.disclaimer_accepted = true;
+            w.is_loading = false;
+            w.is_floating_pip = false;
+        });
+        let inst_id = s.bot_fusion.side_panel.alloc_miniapp_instance_id();
+        s.bot_fusion.side_panel.open_miniapp_tab(SidePanelMiniAppTab {
+            instance_id: inst_id,
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "web_form".to_string(),
+            app_title: "网页表单".to_string(),
+            url: "https://example.com/form".to_string(),
+            app_id: None,
+            source_chat_id: Some(42),
+            webview: wv.clone(),
+        });
+        wv
+    });
+
+    // Claim native keyboard focus in the embedded webpage MiniApp
+    side_wv.update(cx, |w, wcx| {
+        w.pending_native_focus_claim = true;
+        wcx.notify();
+    });
+
+    shell.update(cx, |s, cx| {
+        assert!(!s.composer.read(cx).is_input_focused);
+        assert!(
+            s.is_embedded_webview_or_browser_owning_keyboard(cx),
+            "Focused embedded webpage MiniApp must own keyboard"
+        );
+        let initial_theme = s.theme_state.theme_mode;
+        let initial_lang = s.active_lang_id().to_string();
+
+        for (key, shift) in [
+            ("a", false),
+            ("v", false),
+            ("x", false),
+            ("z", false),
+            ("z", true),
+            ("backspace", false),
+            ("delete", false),
+            ("left", false),
+            ("right", true),
+            ("u", false),
+            ("d", false),
+            ("l", false),
+        ] {
+            assert!(
+                s.handle_shortcut_key(key, shift, cx),
+                "Shortcut Cmd+{key} should be absorbed without leaking while webpage owns focus"
+            );
+            assert!(
+                !s.composer.read(cx).is_input_focused,
+                "Cmd+{key} in webpage input MUST NOT jump focus to chat Composer!"
+            );
+            assert_eq!(
+                s.composer.read(cx).text(),
+                "保持不变的聊天草稿",
+                "Cmd+{key} in webpage input MUST NOT mutate chat Composer text!"
+            );
+        }
+        assert_eq!(
+            s.theme_state.theme_mode, initial_theme,
+            "Cmd+D in webpage input must not toggle app theme"
+        );
+        assert_eq!(
+            s.active_lang_id(),
+            initial_lang,
+            "Cmd+L in webpage input must not toggle app language"
+        );
+    });
+
+    // Scenario B: Side Panel Browser holds surface focus -> shortcuts stay absorbed;
+    // then clicking back into Chat Composer IMMEDIATELY releases browser focus and Backspace/Delete deletes selection!
+    shell.update(cx, |s, cx| {
+        s.yield_embedded_miniapp_focus_to_host("switch_to_browser", cx);
+        s.bot_fusion.side_panel.state.open = true;
+        s.bot_fusion.side_panel.active_miniapp_tab_id = None;
+        s.bot_fusion.side_panel.active_custom_tab_id = None;
+        s.bot_fusion.side_panel.active_top_tab = Some(SidePanelPaneKind::Browser);
+        s.bot_fusion.side_panel.full_view_showing_bot = false;
+        s.bot_fusion.side_panel.browser_address_focused = false;
+        s.composer.update(cx, |c, _| {
+            c.is_input_focused = false;
+            c.set_text("选中这一段准备删除");
+        });
+        s.bot_browser.last_rendered_cdp_surface_focused = true;
+
+        assert!(
+            s.is_embedded_webview_or_browser_owning_keyboard(cx),
+            "Focused side-panel browser surface must own keyboard while Composer is blurred"
+        );
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert!(
+            !s.composer.read(cx).is_input_focused,
+            "Cmd+A inside side-panel browser MUST NOT focus chat Composer"
+        );
+        assert!(s.handle_shortcut_key("backspace", false, cx));
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "选中这一段准备删除",
+            "Cmd+Backspace inside side-panel browser MUST NOT delete chat Composer text"
+        );
+
+        // User clicks back into Chat Composer and drags to select "这一段"
+        s.composer.update(cx, |c, ccx| {
+            c.begin_text_selection("选中".len(), 1, false);
+            assert!(c.update_text_selection_drag("选中这一段".len()));
+            c.finish_text_selection_drag();
+            ccx.notify();
+        });
+        assert!(
+            s.has_active_chats_inline_text_input(cx),
+            "Clicking Chat Composer must immediately mark Chats inline text input active"
+        );
+        assert!(
+            !s.is_embedded_webview_or_browser_owning_keyboard(cx),
+            "Side-panel browser must immediately yield keyboard ownership when Composer is focused"
+        );
+        assert!(s.handle_non_char_key_with_alt("backspace", false, false, cx));
+        assert_eq!(
+            s.composer.read(cx).text(),
+            "选中准备删除",
+            "Pressing Backspace after selecting text in Composer must immediately delete selection"
+        );
+    });
+}
+

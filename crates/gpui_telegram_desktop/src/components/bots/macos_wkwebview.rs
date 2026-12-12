@@ -2328,17 +2328,24 @@ extern "C" fn gpui_wkwebview_perform_key_equivalent(
                 let has_ctrl = (flags & (1usize << 18)) != 0;
                 let has_opt = (flags & (1usize << 19)) != 0;
                 let has_shift = (flags & (1usize << 17)) != 0;
-                if has_cmd && !has_ctrl && !has_opt {
+                if has_cmd && !has_ctrl {
                     let chars_ns: *mut Object = msg_send![event, charactersIgnoringModifiers];
                     let key = nsstring_to_rust(chars_ns).to_ascii_lowercase();
-                    let action_opt = match (key.as_str(), has_shift) {
-                        ("c", false) => Some(sel!(copy:)),
-                        ("v", false) => Some(sel!(paste:)),
-                        ("x", false) => Some(sel!(cut:)),
-                        ("a", false) => Some(sel!(selectAll:)),
-                        ("z", false) => Some(sel!(undo:)),
-                        ("z", true) => Some(sel!(redo:)),
-                        _ => None,
+                    let action_opt = if !has_opt {
+                        match (key.as_str(), has_shift) {
+                            ("c", false) => Some(sel!(copy:)),
+                            ("v", false) => Some(sel!(paste:)),
+                            ("v", true) => Some(sel!(pasteAsPlainText:)),
+                            ("x", false) => Some(sel!(cut:)),
+                            ("a", false) => Some(sel!(selectAll:)),
+                            ("z", false) => Some(sel!(undo:)),
+                            ("z", true) => Some(sel!(redo:)),
+                            _ => None,
+                        }
+                    } else if has_shift && key == "v" {
+                        Some(sel!(pasteAsPlainText:))
+                    } else {
+                        None
                     };
                     if let Some(action) = action_opt {
                         let app: *mut Object =

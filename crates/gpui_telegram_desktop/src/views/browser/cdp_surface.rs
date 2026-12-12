@@ -10,10 +10,11 @@ use bot_browser::{
 };
 use futures::channel::oneshot;
 use gpui::{
-    canvas, div, img, px, rgb, AsyncApp, Bounds, Context, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point,
-    Render, ScrollDelta, ScrollWheelEvent, Styled, StyledImage, WeakEntity, Window,
+    canvas, div, img, point, px, rgb, size, AsyncApp, Bounds, Context, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Styled, StyledImage,
+    UTF16Selection, WeakEntity, Window,
 };
 use parking_lot::Mutex;
 
@@ -349,6 +350,7 @@ pub struct CdpViewportSurface {
     tokio_handle: Option<tokio::runtime::Handle>,
     palette: TdesktopThemePalette,
     language_id: String,
+    ime_preedit: Option<String>,
 }
 
 impl CdpViewportSurface {
@@ -410,6 +412,7 @@ impl CdpViewportSurface {
             tokio_handle,
             palette: TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10),
             language_id: "en".to_string(),
+            ime_preedit: None,
         }
     }
 
@@ -1599,15 +1602,134 @@ impl Focusable for CdpViewportSurface {
     }
 }
 
+impl EntityInputHandler for CdpViewportSurface {
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let pre = self.ime_preedit.as_deref().unwrap_or("");
+        let mut u16_off = 0usize;
+        let mut start_b = pre.len();
+        let mut end_b = pre.len();
+        for (b_idx, ch) in pre.char_indices() {
+            if u16_off >= range_utf16.start && start_b == pre.len() {
+                start_b = b_idx;
+            }
+            if u16_off >= range_utf16.end && end_b == pre.len() {
+                end_b = b_idx;
+                break;
+            }
+            u16_off += ch.len_utf16();
+        }
+        end_b = end_b.max(start_b);
+        Some(pre.get(start_b..end_b).unwrap_or("").to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .ime_preedit
+            .as_deref()
+            .map_or(0, |s| s.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.ime_preedit
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| 0..s.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.ime_preedit.take().filter(|s| !s.is_empty()) {
+            if self.interactive_enabled {
+                self.send_text_input(p, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_preedit = None;
+        if !self.interactive_enabled || text.is_empty() {
+            return;
+        }
+        self.send_text_input(text.to_string(), cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_preedit = (!new_text.is_empty()).then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let x = element_bounds.origin.x + px(48.0).min(element_bounds.size.width / 2.0);
+        let y = element_bounds.origin.y + px(48.0).min(element_bounds.size.height / 2.0);
+        Some(Bounds::new(point(x, y), size(px(2.0), px(20.0))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for CdpViewportSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.palette;
         let ob = pal.openbot_palette();
         let entity = cx.entity().clone();
+        let ime_focus_handle = self.focus_handle.clone();
+        let interactive_for_ime = self.interactive_enabled;
         let scale_factor = window.scale_factor();
         let bounds_tracker = canvas(
             |bounds, _, _| bounds,
-            move |bounds, _, _, cx| {
+            move |bounds, _, window, cx| {
+                if interactive_for_ime {
+                    window.handle_input(
+                        &ime_focus_handle,
+                        ElementInputHandler::new(bounds, entity.clone()),
+                        cx,
+                    );
+                }
                 entity.update(cx, |this, scx| {
                     this.sync_bounds_and_resize(bounds, scale_factor, scx);
                 });
@@ -1781,24 +1903,42 @@ impl Render for CdpViewportSurface {
                     this.handle_scroll(x, y, -dx, -dy, modifiers, cx);
                 }))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    let key = ev.keystroke.key.as_str();
                     let m = ev.keystroke.modifiers;
                     let primary = if cfg!(target_os = "macos") {
                         m.platform
                     } else {
                         m.control
                     };
-                    if primary && !m.alt && !m.shift && ev.keystroke.key.eq_ignore_ascii_case("v") {
+                    if primary && !m.alt && key.eq_ignore_ascii_case("v") {
                         if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
                             this.send_text_input(clip, cx);
-                            cx.stop_propagation();
                         }
+                        cx.stop_propagation();
                         return;
                     }
-                    if m.platform || m.control {
+                    if crate::views::browser::resolve_browser_view_command(
+                        key,
+                        m,
+                        crate::views::browser::BrowserShortcutPlatform::current(),
+                    )
+                    .is_some()
+                    {
+                        return;
+                    }
+                    if crate::views::browser::engine_surface::is_plain_printable_browser_key(
+                        key,
+                        m,
+                        ev.keystroke.key_char.as_deref(),
+                    ) {
                         return;
                     }
                     let modifiers = gpui_modifiers_to_cdp(m);
-                    let key_char = ev.keystroke.key_char.clone();
+                    let key_char = if m.platform || m.control {
+                        None
+                    } else {
+                        ev.keystroke.key_char.clone()
+                    };
                     this.handle_key_down(
                         ev.keystroke.key.clone(),
                         None,
@@ -1807,13 +1947,12 @@ impl Render for CdpViewportSurface {
                         modifiers,
                         cx,
                     );
+                    cx.stop_propagation();
                 }))
                 .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
-                    if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control {
-                        return;
-                    }
                     let modifiers = gpui_modifiers_to_cdp(ev.keystroke.modifiers);
                     this.handle_key_up(ev.keystroke.key.clone(), None, None, modifiers, cx);
+                    cx.stop_propagation();
                 }));
         }
 

@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.57.2",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "根治在内置浏览器或网页小程序输入框中使用快捷键（`Cmd/Ctrl+A/C/V/X/Z/Shift+Z`、`Cmd+Backspace/Delete`、方向键、`Cmd+B/K/D/L` 等）时焦点误跳回聊天输入框的问题：修复 macOS 原生视图事件分发抢占子视图快捷键的问题，补齐内置浏览器全套编辑命令与快捷键隔离，并在宿主层严格区分网页视图与聊天输入焦点。",
+            "根治在聊天输入框（及侧边栏文档编辑器、全局搜索框、登录表单）中选中文字后按 `Backspace` / `Delete` 删除键无反应的问题：修复系统输入法（尤其是 macOS 中文拼音与 Wayland/X11/Windows 输入法）下发空替换文本及 UTF-16 选区范围时被忽略、未组字删除事件被吞没、从侧边栏浏览器切回聊天框后焦点锁死以及跨控件松手导致选区拖拽卡死等根因。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "为内置浏览器桌面渲染视图完整接入系统原生中文/多语言 IME 组字与提交能力，支持 `Cmd/Ctrl+Shift+V` 纯文本粘贴、剪贴板为空或为图片时的网页内粘贴隔离，以及聊天输入框 `Option+Delete` / `Cmd+Delete` 向前删词与零冗余撤销历史。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed keyboard shortcuts inside embedded browser and Mini-App webpage inputs (`Cmd/Ctrl+A/C/V/X/Z/Shift+Z`, `Cmd+Backspace/Delete`, arrows, `Cmd+B/K/D/L`, etc.) hijacking focus back to the chat composer: delegated macOS native child-view key equivalents and key events cleanly, wired full browser edit commands and propagation isolation, and enforced single-source keyboard ownership across side-panel and floating web surfaces.",
+            "Fixed selecting text in the chat composer (as well as side-panel Markdown documents, global search, and login forms) and pressing `Backspace` / `Delete` having no effect: implemented full UTF-16 replacement-range and empty-string deletion in the input handler, prevented macOS IMEs from silently swallowing non-composing Backspace/Delete events, cleared the side-panel browser focus trap when returning to chat, and finalized selection drags on mouse-up capture."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Wired native OS CJK IME composition directly into embedded browser viewports, added `Cmd/Ctrl+Shift+V` plain-text paste and image/empty-clipboard paste isolation, and added `Option+Delete` / `Cmd+Delete` forward deletion with clean undo stacks in the chat composer."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.57.1",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.1",

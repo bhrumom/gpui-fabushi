@@ -1902,6 +1902,7 @@ impl AppShell {
                 pending
             };
             shell.prev_composer_focused.get().hash(&mut h);
+            shell.bot_browser.last_rendered_cdp_surface_focused.hash(&mut h);
             shell.is_chats_inline_unoccluded(cx).hash(&mut h);
             shell.should_hide_composer(cx).hash(&mut h);
             shell.is_compose_or_creation_modal_active(cx).hash(&mut h);
@@ -1987,6 +1988,8 @@ impl AppShell {
                 }
                 shell.blur_side_terminals(cx);
                 shell.clear_embedded_miniapp_focus_claims(cx);
+                shell.floating_tabs.focused_cua_stream_window_id = None;
+                shell.floating_tabs.focused_custom_tab_window_id = None;
                 shell.bot_fusion.side_panel.new_tab_search_focused = false;
                 shell.bot_fusion.side_panel.custom_tab_editor_focused = false;
                 shell.bot_fusion.side_panel.browser_address_focused = false;

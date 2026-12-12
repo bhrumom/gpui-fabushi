@@ -17972,32 +17972,12 @@ impl AppShell {
                             .bg(ob.bg_canvas())
                             .flex()
                             .flex_col()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    // Do NOT stop propagation: allow the embedded CefEngineSurface /
-                                    // CdpViewportSurface to receive the click and claim GPUI focus.
-                                    let mut changed = false;
-                                    if this.bot_fusion.side_panel.browser_address_focused {
-                                        this.bot_fusion.side_panel.browser_address_focused = false;
-                                        this.clear_all_ime_preedits(cx);
-                                        changed = true;
-                                    }
-                                    if this.bot_fusion.side_panel.browser_page_menu_open {
-                                        this.bot_fusion.side_panel.browser_page_menu_open = false;
-                                        changed = true;
-                                    }
-                                    this.composer.update(cx, |c, ccx| {
-                                        if c.is_input_focused {
-                                            c.is_input_focused = false;
-                                            ccx.notify();
-                                        }
-                                    });
-                                    if changed {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                                // Do NOT stop propagation: allow the embedded CefEngineSurface /
+                                // CdpViewportSurface to receive the click and claim GPUI focus.
+                                this.blur_all_chats_inline_text_inputs(cx);
+                                cx.notify();
+                            }))
                             .child(viewport_body)
                             .when_some(waiting_approval_overlay, |el, ov| el.child(ov)),
                     )

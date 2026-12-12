@@ -482,6 +482,10 @@ impl AppShell {
                         .min_h(px(0.0))
                         .bg(ob.bg_canvas())
                         .overflow_hidden()
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                            this.blur_all_chats_inline_text_inputs(cx);
+                            cx.notify();
+                        }))
                         .when(!cfg!(target_os = "macos") || occluded, |el| {
                             if let Some(preview_img) = cached_preview.clone() {
                                 el.child(

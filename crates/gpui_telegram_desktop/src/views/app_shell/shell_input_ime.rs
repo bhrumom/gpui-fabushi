@@ -415,7 +415,109 @@ impl AppShell {
         if self.should_hide_composer(cx) {
             return ShellInputTarget::Absorbed;
         }
+        if self.is_embedded_webview_or_browser_owning_keyboard(cx) {
+            return ShellInputTarget::Absorbed;
+        }
         ShellInputTarget::Composer
+    }
+
+    /// Returns `true` when any GPUI inline text input inside `ActiveWorkspacePanel::Chats`
+    /// currently holds logical focus (composer, sidebar search, stage search/popovers,
+    /// inspector bot input, side-panel address/search/editor/terminal, floating CUA/editor,
+    /// or side-panel community feed input).
+    pub fn has_active_chats_inline_text_input(&self, cx: &App) -> bool {
+        if self.active_panel != ActiveWorkspacePanel::Chats {
+            return false;
+        }
+        let sb = self.sidebar.read(cx);
+        let apple_compose_inline = self.theme_state.palette.is_apple_style()
+            && sb.is_plus_menu_open
+            && !sb.is_contacts_modal_open
+            && sb.active_creation_modal.is_none();
+        if self.composer.read(cx).is_input_focused || sb.search_focused || apple_compose_inline {
+            return true;
+        }
+        let st = self.stage.read(cx);
+        if st.search_open
+            || st.model_picker_open && st.model_picker.search_focused
+            || st.side_chats_popover_open && st.side_chats_search_focused
+            || st.active_bot_card_field.is_some()
+        {
+            return true;
+        }
+        if self.inspector.read(cx).is_bot_input_active()
+            || self.content_hub.read(cx).has_focused_input(false)
+            || self.active_focused_side_terminal_id(cx).is_some()
+            || self.floating_tabs.focused_cua_stream_window_id.is_some()
+            || (self.bot_fusion.side_panel.custom_tab_editor_focused
+                && self.floating_tabs.focused_custom_tab_window_id.is_some()
+                && self.active_editable_custom_tab().is_some())
+        {
+            return true;
+        }
+        if self.bot_fusion.side_panel.state.open
+            && ((self.bot_fusion.side_panel.browser_address_focused
+                && self.is_side_panel_browser_visible())
+                || (self.bot_fusion.side_panel.is_on_new_tab()
+                    && self.bot_fusion.side_panel.new_tab_search_focused)
+                || (self.bot_fusion.side_panel.active_custom_tab_id.is_some()
+                    && self.bot_fusion.side_panel.custom_tab_editor_focused))
+        {
+            return true;
+        }
+        self.is_side_panel_feed_visible(cx)
+            && self
+                .community_workspace
+                .as_ref()
+                .is_some_and(|cw| cw.read(cx).has_focused_text_input())
+    }
+
+    /// Returns `true` when an embedded webpage surface (`CefEngineSurface`, `CdpViewportSurface`,
+    /// or native macOS `WKWebView` inside SidePanel/Floating Browser or SidePanel/Floating MiniApp)
+    /// currently owns keyboard focus in `Chats`, so host shortcuts and IME must never fall through
+    /// to `ShellInputTarget::Composer`.
+    pub fn is_embedded_webview_or_browser_owning_keyboard(&self, cx: &App) -> bool {
+        if self.active_panel != ActiveWorkspacePanel::Chats
+            || self.has_active_chats_inline_text_input(cx)
+            || self.has_browser_shell_blocker(cx)
+        {
+            return false;
+        }
+        if let Some(cid) = self.stage.read(cx).active_chat_id {
+            for fw in self.floating_tabs.windows_for_chat(cid) {
+                if !fw.collapsed {
+                    if let crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(
+                        ref tab,
+                    ) = fw.content
+                    {
+                        if tab.webview.read(cx).has_native_keyboard_focus() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if self.bot_fusion.side_panel.state.open
+            && self
+                .bot_fusion
+                .side_panel
+                .active_miniapp_tab()
+                .is_some_and(|tab| tab.webview.read(cx).has_native_keyboard_focus())
+        {
+            return true;
+        }
+        if self
+            .browser_workspace
+            .as_ref()
+            .is_some_and(|bw| bw.read(cx).has_any_focused_wkwebview())
+        {
+            return true;
+        }
+        self.is_side_panel_browser_visible()
+            && !self.bot_fusion.side_panel.full_view_showing_bot
+            && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                != crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
+            && self.bot_browser.last_rendered_cdp_surface_focused
     }
 
     pub(crate) fn active_editable_custom_tab(
@@ -568,9 +670,10 @@ impl AppShell {
         self.resolve_input_target(cx) == ShellInputTarget::CommunityInput
     }
 
-    /// Returns `true` when an embedded browser surface (`CefEngineSurface` or `CdpViewportSurface`)
-    /// holds GPUI focus—either inside standalone `BrowserWorkspace` or inside the Right Side Panel
-    /// (Split View or Full View)—and no shell modal/overlay/search/text input is active.
+    /// Returns `true` when an embedded browser surface (`CefEngineSurface`, `CdpViewportSurface`,
+    /// or native `WKWebView`) holds focus—either inside standalone `BrowserWorkspace`, the Right
+    /// Side Panel (Split View or Full View), or a visible floating browser tab—and no shell
+    /// modal/overlay/search or Chats inline text input (including the chat Composer) is active.
     pub fn is_browser_cdp_viewport_focused(&self, window: &Window, cx: &App) -> bool {
         if self.has_browser_shell_blocker(cx) {
             return false;
@@ -582,17 +685,27 @@ impl AppShell {
                     !bw_read.is_externally_occluded() && bw_read.is_cdp_viewport_focused(window, cx)
                 });
         }
-        if self.active_panel == ActiveWorkspacePanel::Chats
-            && self.is_side_panel_browser_visible()
-            && !self.bot_fusion.side_panel.browser_address_focused
-            && !self.bot_fusion.side_panel.full_view_showing_bot
-            && self.bot_fusion.side_panel.full_view_bot_dock_mode
-                != crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
-        {
-            return self
+        if self.active_panel == ActiveWorkspacePanel::Chats {
+            if self.has_active_chats_inline_text_input(cx) {
+                return false;
+            }
+            if self
                 .browser_workspace
                 .as_ref()
-                .is_some_and(|bw| bw.read(cx).is_side_panel_surface_focused(window, cx));
+                .is_some_and(|bw| bw.read(cx).has_focused_floating_wkwebview())
+            {
+                return true;
+            }
+            if self.is_side_panel_browser_visible()
+                && !self.bot_fusion.side_panel.full_view_showing_bot
+                && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                    != crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
+            {
+                return self
+                    .browser_workspace
+                    .as_ref()
+                    .is_some_and(|bw| bw.read(cx).is_side_panel_surface_focused(window, cx));
+            }
         }
         false
     }
@@ -2517,6 +2630,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> bool {
         crate::components::ui::notify_caret_activity();
+        let key_lower = key.to_ascii_lowercase();
+        let key = key_lower.as_str();
         if key == "escape" {
             return self.handle_escape_key(is_shift, cx);
         }
@@ -3747,64 +3862,82 @@ impl AppShell {
                     }
                     "delete" => {
                         self.composer.update(cx, |c, ccx| {
-                            c.editor.delete_forward(&mut c.ime_machine);
+                            c.finish_text_selection_drag();
+                            if is_alt {
+                                c.editor.delete_next_word(&mut c.ime_machine);
+                            } else {
+                                c.editor.delete_forward(&mut c.ime_machine);
+                            }
                             c.sync_autocomplete();
                             ccx.notify();
                         });
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                         true
                     }
                     "left" => {
                         self.composer.update(cx, |c, ccx| {
+                            c.finish_text_selection_drag();
                             c.editor.move_left(&mut c.ime_machine, is_shift, is_alt);
                             c.sync_autocomplete();
                             ccx.notify();
                         });
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                         true
                     }
                     "right" => {
                         self.composer.update(cx, |c, ccx| {
+                            c.finish_text_selection_drag();
                             c.editor.move_right(&mut c.ime_machine, is_shift, is_alt);
                             c.sync_autocomplete();
                             ccx.notify();
                         });
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                         true
                     }
                     "up" => {
                         self.composer.update(cx, |c, ccx| {
+                            c.finish_text_selection_drag();
                             c.editor.move_up(&mut c.ime_machine, is_shift);
                             c.sync_autocomplete();
                             ccx.notify();
                         });
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                         true
                     }
                     "down" => {
                         self.composer.update(cx, |c, ccx| {
+                            c.finish_text_selection_drag();
                             c.editor.move_down(&mut c.ime_machine, is_shift);
                             c.sync_autocomplete();
                             ccx.notify();
                         });
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                         true
                     }
                     "home" => {
                         self.composer.update(cx, |c, ccx| {
+                            c.finish_text_selection_drag();
                             c.editor.move_home(&mut c.ime_machine, is_shift);
                             c.sync_autocomplete();
                             ccx.notify();
                         });
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                         true
                     }
                     "end" => {
                         self.composer.update(cx, |c, ccx| {
+                            c.finish_text_selection_drag();
                             c.editor.move_end(&mut c.ime_machine, is_shift);
                             c.sync_autocomplete();
                             ccx.notify();
                         });
+                        crate::components::ui::notify_caret_activity();
                         cx.notify();
                         true
                     }
@@ -4181,9 +4314,217 @@ impl AppShell {
     /// Commits IME replacement text (equivalent to `EntityInputHandler::replace_text_in_range`),
     /// arming the 80ms post-commit Enter fence strictly when the active target was composing.
     pub fn commit_replace_text_in_range(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.commit_replace_text_in_utf16_range(None, text, cx);
+    }
+
+    /// Commits IME replacement text for an optional UTF-16 `range_utf16` (including empty-string
+    /// deletion `text == ""` emitted by macOS/Wayland/X11/Windows IMEs when pressing Backspace /
+    /// Delete while text is selected).
+    pub fn commit_replace_text_in_utf16_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let strip_marked_utf16_offset =
+            |u: usize, marked_start: usize, marked_len: usize| -> usize {
+                if u <= marked_start {
+                    u
+                } else if u <= marked_start + marked_len {
+                    marked_start
+                } else {
+                    u - marked_len
+                }
+            };
+        let target = self.resolve_input_target(cx);
         let was_composing = self.has_active_ime_preedit(cx)
             || (!self.is_non_composer_text_capturing(cx)
                 && self.composer.read(cx).ime_machine.is_composing());
+
+        if target == ShellInputTarget::Composer {
+            let clean_multiline = sanitize_paste_text(text, true);
+            if range_utf16.is_some() || clean_multiline.is_empty() {
+                crate::components::ui::notify_caret_activity();
+                self.clear_all_ime_preedits(cx);
+                let mut mutated = false;
+                if !clean_multiline.is_empty() && !self.composer.read(cx).is_input_focused {
+                    self.yield_embedded_miniapp_focus_to_host("host_input_focused", cx);
+                }
+                self.composer.update(cx, |c, ccx| {
+                    c.finish_text_selection_drag();
+                    let pre_len_u16 = c
+                        .ime_machine
+                        .preedit_text()
+                        .filter(|p| !p.is_empty())
+                        .map_or(0, utf16_len);
+                    let cur_before = crate::views::composer::editor_state::clamp_char_boundary(
+                        c.ime_machine.text(),
+                        c.ime_machine.cursor_index,
+                    );
+                    let marked_start_u16 = utf16_len(&c.ime_machine.text()[..cur_before]);
+                    let composing_now = c.ime_machine.is_composing();
+                    if composing_now {
+                        c.ime_machine.on_ime_cancel();
+                        mutated = true;
+                    }
+                    if let Some(r16) = range_utf16.clone() {
+                        let s16 = strip_marked_utf16_offset(r16.start, marked_start_u16, pre_len_u16);
+                        let e16 = strip_marked_utf16_offset(r16.end, marked_start_u16, pre_len_u16)
+                            .max(s16);
+                        let s = utf16_offset_to_utf8(c.ime_machine.text(), s16);
+                        let e = utf16_offset_to_utf8(c.ime_machine.text(), e16).max(s);
+                        if s < e || !clean_multiline.is_empty() {
+                            c.is_input_focused = true;
+                            mutated |= c
+                                .editor
+                                .replace_utf8_range(&mut c.ime_machine, s, e, &clean_multiline);
+                        } else if !composing_now && clean_multiline.is_empty() {
+                            let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                                c.ime_machine.text(),
+                                c.ime_machine.cursor_index,
+                            );
+                            if c.editor
+                                .clamped_selected_range(c.ime_machine.text(), cur)
+                                .is_some()
+                            {
+                                c.editor.backspace_or_delete_sel(&mut c.ime_machine);
+                                mutated = true;
+                            }
+                        }
+                    } else if !composing_now && clean_multiline.is_empty() {
+                        let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                            c.ime_machine.text(),
+                            c.ime_machine.cursor_index,
+                        );
+                        if c.editor
+                            .clamped_selected_range(c.ime_machine.text(), cur)
+                            .is_some()
+                        {
+                            c.editor.backspace_or_delete_sel(&mut c.ime_machine);
+                            mutated = true;
+                        }
+                    }
+                    if mutated {
+                        c.sync_autocomplete();
+                        ccx.notify();
+                    }
+                });
+                if mutated {
+                    self.record_user_activity();
+                    if was_composing && !clean_multiline.is_empty() && !self.overlays.login_modal_open
+                    {
+                        self.ime.mark_ime_committed();
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+        } else if target == ShellInputTarget::SidePanelCustomTabEditor {
+            let clean_multiline = sanitize_paste_text(text, true);
+            let is_page = self.active_editable_custom_tab().is_some_and(|t| {
+                t.kind == crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page
+            });
+            if is_page && (range_utf16.is_some() || clean_multiline.is_empty()) {
+                crate::components::ui::notify_caret_activity();
+                let pre_len_u16 = self
+                    .ime
+                    .ime_preedit
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map_or(0, utf16_len);
+                self.clear_all_ime_preedits(cx);
+                let mut mutated = false;
+                let mut save_bot_doc_tab_id: Option<String> = None;
+                if let Some(tab) = self.active_editable_custom_tab_mut() {
+                    let marked_start_u16 = utf16_len(&tab.body);
+                    if let Some(r16) = range_utf16.clone() {
+                        let s16 = strip_marked_utf16_offset(r16.start, marked_start_u16, pre_len_u16);
+                        let e16 = strip_marked_utf16_offset(r16.end, marked_start_u16, pre_len_u16)
+                            .max(s16);
+                        let s = utf16_offset_to_utf8(&tab.body, s16);
+                        let e = utf16_offset_to_utf8(&tab.body, e16).max(s);
+                        if s < e || !clean_multiline.is_empty() {
+                            mutated = tab.doc_editor.replace_utf8_range(
+                                &mut tab.body,
+                                s,
+                                e,
+                                &clean_multiline,
+                            );
+                        } else if !was_composing
+                            && clean_multiline.is_empty()
+                            && tab.doc_editor.selected_range(&tab.body).is_some()
+                        {
+                            mutated = tab.doc_editor.backspace(&mut tab.body, false);
+                        }
+                    } else if !was_composing
+                        && clean_multiline.is_empty()
+                        && tab.doc_editor.selected_range(&tab.body).is_some()
+                    {
+                        mutated = tab.doc_editor.backspace(&mut tab.body, false);
+                    }
+                    if mutated {
+                        if let Some(ref mut d) = tab.bot_doc {
+                            d.preview_mode = false;
+                            d.more_menu_open = false;
+                            d.dirty = true;
+                            save_bot_doc_tab_id = Some(tab.id.clone());
+                        }
+                    }
+                }
+                if mutated {
+                    self.record_user_activity();
+                    if let Some(tid) = save_bot_doc_tab_id {
+                        self.save_custom_tab_if_bot_doc(&tid, false, cx);
+                    } else {
+                        self.schedule_workspace_tab_session_save(cx);
+                    }
+                    if was_composing && !clean_multiline.is_empty() && !self.overlays.login_modal_open
+                    {
+                        self.ime.mark_ime_committed();
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+        } else if text.is_empty() && !was_composing {
+            let has_non_empty_range = range_utf16.as_ref().is_some_and(|r| r.start < r.end);
+            match target {
+                ShellInputTarget::AuthWizard => {
+                    let selected_all = self.auth_wizard.read(cx).active_field_selected_all;
+                    if selected_all || has_non_empty_range {
+                        self.auth_wizard
+                            .update(cx, |w, wcx| w.clear_active_field(wcx));
+                        cx.notify();
+                    }
+                    return;
+                }
+                ShellInputTarget::ContentReportModal => {
+                    if let Some(m) = self.overlays.content_report_modal.as_mut() {
+                        if m.reason_detail.select_all || has_non_empty_range {
+                            let _ = m.handle_non_char_key("backspace", false, false);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                ShellInputTarget::PublishReviewModal => {
+                    let is_selected_all = {
+                        let pm = &self.content_hub.read(cx).publish_modal;
+                        pm.focused_field.is_some_and(|f| pm.field(f).select_all)
+                    };
+                    if is_selected_all || has_non_empty_range {
+                        self.content_hub.update(cx, |h, hcx| {
+                            let _ = h.publish_modal.handle_non_char_key("backspace", false, false);
+                            hcx.notify();
+                        });
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         self.insert_committed_text(text, cx);
         if was_composing {
             if !self.overlays.login_modal_open {
@@ -4193,6 +4534,28 @@ impl AppShell {
                     .update(cx, |w, _| w.ime.mark_ime_committed());
             }
         }
+    }
+
+    /// Updates or clears the active IME preedit for an optional UTF-16 replacement range
+    /// (equivalent to `EntityInputHandler::replace_and_mark_text_in_range`).
+    pub fn update_ime_marked_text_in_utf16_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let was_composing = self.has_active_ime_preedit(cx)
+            || (!self.is_non_composer_text_capturing(cx)
+                && self.composer.read(cx).ime_machine.is_composing());
+        if let Some(r16) = range_utf16 {
+            if !was_composing && r16.start < r16.end {
+                self.commit_replace_text_in_utf16_range(Some(r16), "", cx);
+                if new_text.is_empty() {
+                    return;
+                }
+            }
+        }
+        self.update_ime_marked_text(new_text, cx);
     }
 }
 
@@ -4216,39 +4579,71 @@ impl EntityInputHandler for AppShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if self.resolve_input_target(cx) == ShellInputTarget::Composer {
-            let c = self.composer.read(cx);
-            let text = c.text();
-            let cur = crate::views::composer::editor_state::clamp_char_boundary(
-                text,
-                c.ime_machine.cursor_index,
-            );
-            let preedit_utf16 = c
-                .ime_machine
-                .preedit_text()
-                .filter(|p| !p.is_empty())
-                .map_or(0, utf16_len);
-            if preedit_utf16 > 0 {
-                let end = utf16_len(&text[..cur]) + preedit_utf16;
+        match self.resolve_input_target(cx) {
+            ShellInputTarget::Composer => {
+                let c = self.composer.read(cx);
+                let text = c.text();
+                let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                    text,
+                    c.ime_machine.cursor_index,
+                );
+                let preedit_utf16 = c
+                    .ime_machine
+                    .preedit_text()
+                    .filter(|p| !p.is_empty())
+                    .map_or(0, utf16_len);
+                if preedit_utf16 > 0 {
+                    let end = utf16_len(&text[..cur]) + preedit_utf16;
+                    return Some(UTF16Selection {
+                        range: end..end,
+                        reversed: false,
+                    });
+                }
+                if let Some((start, end)) = c.editor.clamped_selected_range(text, cur) {
+                    let s16 = utf16_len(&text[..start]);
+                    let e16 = utf16_len(&text[..end]);
+                    let reversed = c.editor.selection_anchor.map_or(false, |a| a > cur);
+                    return Some(UTF16Selection {
+                        range: s16..e16,
+                        reversed,
+                    });
+                }
+                let pos = utf16_len(&text[..cur]);
                 return Some(UTF16Selection {
-                    range: end..end,
+                    range: pos..pos,
                     reversed: false,
                 });
             }
-            if let Some((start, end)) = c.editor.clamped_selected_range(text, cur) {
-                let s16 = utf16_len(&text[..start]);
-                let e16 = utf16_len(&text[..end]);
-                let reversed = c.editor.selection_anchor.map_or(false, |a| a > cur);
-                return Some(UTF16Selection {
-                    range: s16..e16,
-                    reversed,
-                });
+            ShellInputTarget::SidePanelCustomTabEditor => {
+                if let Some(tab) = self.active_editable_custom_tab() {
+                    if tab.kind
+                        == crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page
+                        && self.ime.ime_preedit.as_deref().is_none_or(str::is_empty)
+                    {
+                        let text = tab.body.as_str();
+                        let cur = crate::views::composer::editor_state::clamp_char_boundary(
+                            text,
+                            tab.doc_editor.cursor_index,
+                        );
+                        if let Some((start, end)) = tab.doc_editor.selected_range(text) {
+                            let s16 = utf16_len(&text[..start]);
+                            let e16 = utf16_len(&text[..end]);
+                            let reversed =
+                                tab.doc_editor.selection_anchor.map_or(false, |a| a > cur);
+                            return Some(UTF16Selection {
+                                range: s16..e16,
+                                reversed,
+                            });
+                        }
+                        let pos = utf16_len(&text[..cur]);
+                        return Some(UTF16Selection {
+                            range: pos..pos,
+                            reversed: false,
+                        });
+                    }
+                }
             }
-            let pos = utf16_len(&text[..cur]);
-            return Some(UTF16Selection {
-                range: pos..pos,
-                reversed: false,
-            });
+            _ => {}
         }
         let total = self.active_utf16_len(cx);
         Some(UTF16Selection {
@@ -4282,23 +4677,23 @@ impl EntityInputHandler for AppShell {
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
         text: &str,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_replace_text_in_range(text, cx);
+        self.commit_replace_text_in_utf16_range(range_utf16, text, cx);
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
         new_text: &str,
         _: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_ime_marked_text(new_text, cx);
+        self.update_ime_marked_text_in_utf16_range(range_utf16, new_text, cx);
     }
 
     fn bounds_for_range(

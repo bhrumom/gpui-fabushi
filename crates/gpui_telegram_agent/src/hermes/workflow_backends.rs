@@ -1641,6 +1641,19 @@ impl WorkflowAiDriver for FabushiBotWorkflowAiDriver {
             (bot_id_str.as_ref(), self.resolver.resolve_activity_store())
         {
             let source_ref = Some(format!("workflow:{}", req.workflow_id));
+            let topic_id = format!("wfrun:{}", req.run_id);
+            let _ = activity_store.upsert_topic(fabushi_harness::UpsertBotActivityTopicInput {
+                topic_id: topic_id.clone(),
+                bot_id: bid.clone(),
+                kind: BotActivityKind::Workflow,
+                title: req.workflow_name.clone(),
+                summary: truncate_concise_activity_detail(&turn_res.response_text, 180),
+                status: BotActivityStatus::Running,
+                is_scheduled: true,
+                source_ref: source_ref.clone(),
+                created_at_ms: None,
+                updated_at_ms: None,
+            });
             for step in &turn_res.tool_calls {
                 let status = if step.success {
                     BotActivityStatus::Completed
@@ -1651,10 +1664,15 @@ impl WorkflowAiDriver for FabushiBotWorkflowAiDriver {
                 let _ = activity_store.record(RecordBotActivityInput {
                     bot_id: bid.clone(),
                     kind: BotActivityKind::Tool,
-                    title: step.tool_name.clone(),
+                    title: fabushi_harness::humanize_tool_activity_title(
+                        &step.tool_name,
+                        Some(&step.tool_name),
+                        true,
+                    ),
                     detail,
                     status,
                     source_ref: source_ref.clone(),
+                    topic_id: Some(topic_id.clone()),
                     created_at_ms: None,
                 });
             }

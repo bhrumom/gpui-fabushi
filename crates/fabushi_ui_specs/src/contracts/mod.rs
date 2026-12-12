@@ -1,6 +1,7 @@
 //! Canonical pure-Rust UI/Avatar/Channel/Queue/Provider contracts owned by `fabushi_ui_specs`
 //! (zero GPUI dependency, zero legacy `openbot_contracts` dependency).
 
+pub mod activity;
 pub mod agents;
 pub mod automation_protocol;
 pub mod avatar;

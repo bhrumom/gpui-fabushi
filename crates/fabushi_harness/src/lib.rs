@@ -8,6 +8,7 @@
 //! `bot_browser::host_facts` primitives into one cohesive crate.
 
 pub mod activity;
+pub mod activity_topics;
 pub mod apps;
 pub mod atomic_io;
 pub mod brand;
@@ -143,6 +144,12 @@ pub mod runtime_core {
 pub use activity::{
     BotActivityKind, BotActivityRecord, BotActivityStatus, BotActivityStore,
     RecordBotActivityInput,
+};
+pub use activity_topics::{
+    BotActivityTopicRecord, BotActivityTopicThread, UpsertBotActivityTopicInput,
+    derive_topic_title_from_prompt, group_ungrouped_events_into_topics,
+    humanize_tool_activity_title, is_meta_discovery_tool, merge_explicit_and_legacy_topics,
+    summarize_activity_text,
 };
 pub use apps::{
     AUTOMATIONS_MANIFEST_PATH, AutomationPluginPackageRequest, CANONICAL_MINIAPP_CATEGORIES,

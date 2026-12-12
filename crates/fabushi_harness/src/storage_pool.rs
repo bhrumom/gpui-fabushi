@@ -227,6 +227,12 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> 
         tx.pragma_update(None, "user_version", 10u32)?;
         tx.commit()?;
     }
+    if current < 11 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::activity::migrate_v11(&tx)?;
+        tx.pragma_update(None, "user_version", 11u32)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 

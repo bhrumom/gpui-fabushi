@@ -84,7 +84,7 @@ fn v7_database_migrates_cleanly_and_idempotently_to_v8_preserving_v7_posts() {
 
     let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade v7 -> v10"));
     assert_eq!(db.schema_version().expect("schema_version"), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 11);
 
     // Calling migrate_v8 a second time must be strictly idempotent.
     db.with_conn_mut(|conn| {

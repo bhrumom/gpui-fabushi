@@ -56,15 +56,16 @@ pub use downloads_manager::{
     DownloadsFilterTab, DownloadsManagerAction, DownloadsManagerView, ManagedTransferItem,
     ManagedTransferStatus, TransferDirection,
 };
+pub mod bot_activity_view;
 pub mod bot_computer_inspector;
 pub mod inspector_panels;
 pub mod inspector_tabs;
 pub use inspector_tabs::{
-    BotCompanionTab, BotConfigFocusField, BotFusionAskCard, BotFusionDollarCandidate,
-    BotFusionMcpItem, BotFusionMemoryItem, BotFusionQueueItem, BotFusionQueueSenderKind,
-    BotFusionRoutineItem, BotFusionSkillItem, BotFusionSnapshot, BotFusionStepItem,
-    BotFusionWorkflowItem, InspectorAction, InspectorAiModelCatalog, InspectorSubpage,
-    InspectorTab, InspectorTabsView, MemberItem, MembersTabModel, ProfileTabModel, SharedFileItem,
-    SharedLinkItem, SharedMediaItem, SharedMediaSubTab, SharedMediaTabModel, SharedVoiceItem,
-    SettingsTabModel,
+    BotCompanionTab, BotConfigFocusField, BotFusionActivityTopic, BotFusionAskCard,
+    BotFusionDollarCandidate, BotFusionMcpItem, BotFusionMemoryItem, BotFusionQueueItem,
+    BotFusionQueueSenderKind, BotFusionRoutineItem, BotFusionSkillItem, BotFusionSnapshot,
+    BotFusionStepItem, BotFusionWorkflowItem, InspectorAction, InspectorAiModelCatalog,
+    InspectorSubpage, InspectorTab, InspectorTabsView, MemberItem, MembersTabModel,
+    ProfileTabModel, SharedFileItem, SharedLinkItem, SharedMediaItem, SharedMediaSubTab,
+    SharedMediaTabModel, SharedVoiceItem, SettingsTabModel,
 };

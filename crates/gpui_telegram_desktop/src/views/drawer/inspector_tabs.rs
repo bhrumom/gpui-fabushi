@@ -233,11 +233,28 @@ pub struct BotFusionAskCard {
 /// Collapsible execution step entry rendered in Bot Activity & inline steps timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotFusionStepItem {
+    pub event_id: String,
     pub label: String,
     pub status: String,
     pub detail: String,
     pub kind: String,
     pub created_at_ms: i64,
+}
+
+/// Two-level summarized Bot Activity topic (list summary card -> drill-down chronological steps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotFusionActivityTopic {
+    pub topic_id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub status: String,
+    pub is_scheduled: bool,
+    pub source_ref: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub is_synthetic: bool,
+    pub steps: Vec<BotFusionStepItem>,
 }
 
 /// `$` composer trigger candidate exposing THIS Bot's Skills, Routines, Workflows & quick actions.
@@ -280,6 +297,7 @@ pub struct BotFusionSnapshot {
     pub active_turn_id: Option<String>,
     pub ask_cards: Vec<BotFusionAskCard>,
     pub recent_steps: Vec<BotFusionStepItem>,
+    pub activity_topics: Vec<BotFusionActivityTopic>,
     pub side_question_last: Option<(String, String)>,
     pub dollar_candidates: Vec<BotFusionDollarCandidate>,
     pub companion_open: bool,
@@ -439,6 +457,7 @@ pub enum OpenBotSettingsSubpage {
     ChannelMemories,
     ChannelRoutines,
     ChannelFolders,
+    ActivityDetail,
 }
 
 impl OpenBotSettingsSubpage {
@@ -460,6 +479,7 @@ impl OpenBotSettingsSubpage {
             Self::ChannelMemories => tr_str(lang, "频道记忆", "Channel Memories"),
             Self::ChannelRoutines => tr_str(lang, "频道自动化任务", "Channel Routines"),
             Self::ChannelFolders => tr_str(lang, "频道文件夹", "Channel Folders"),
+            Self::ActivityDetail => tr_str(lang, "活动详情", "Activity Detail"),
         }
     }
 
@@ -481,6 +501,7 @@ impl OpenBotSettingsSubpage {
             Self::ChannelMemories => "channel_memories",
             Self::ChannelRoutines => "channel_routines",
             Self::ChannelFolders => "channel_folders",
+            Self::ActivityDetail => "activity_detail",
         }
     }
 }
@@ -614,6 +635,16 @@ pub enum OpenBotInspectorAction {
     OpenBotMarkdownDoc {
         bot_user_id: i64,
         doc_kind: fabushi_harness::BotMarkdownDocKind,
+    },
+    /// Focuses the chat composer and prefills a follow-up reference for the selected activity topic.
+    FollowUpActivityTopic {
+        title: String,
+        summary: String,
+    },
+    /// Deletes a persisted or synthetic activity topic from `BotActivityStore`.
+    DeleteActivityTopic {
+        topic_id: String,
+        event_ids: Vec<String>,
     },
     /// Dismisses the right-edge floating profile card with the avatar return-to-center animation.
     CloseFloatingProfileCard,

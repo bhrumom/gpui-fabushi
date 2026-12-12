@@ -365,7 +365,7 @@ fn personalized_mmr_ranking_promotes_aligned_items_and_enforces_diversity() {
 async fn sqlite_v10_service_feedback_audit_tool_hardening_memory_export_and_policy() {
     let (dir, db, svc) = open_test_feed();
     assert_eq!(db.schema_version().expect("ver"), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 11);
 
     // 1. Tool schema removed `trigger_reason` & blocks LLM self-escalation to user_requested
     let pub_spec = moment_tool_specs()

@@ -19,10 +19,12 @@ use crate::views::drawer::inspector_panels::{
     apple_switch_pill, muse_collapsible_header, muse_icon_row,
 };
 use crate::views::drawer::inspector_tabs::{
-    BotCompanionTab, BotConfigFocusField, BotFusionStepItem, InspectorAction,
-    InspectorAiModelCatalog, InspectorSubpage, OpenBotConfirmGuard, OpenBotInspectorAction,
-    OpenBotInspectorTextField, OpenBotSettingsSubpage,
+    BotCompanionTab, BotConfigFocusField, InspectorAction, InspectorAiModelCatalog,
+    InspectorSubpage, OpenBotConfirmGuard, OpenBotInspectorAction, OpenBotInspectorTextField,
+    OpenBotSettingsSubpage,
 };
+#[cfg(test)]
+use crate::views::drawer::inspector_tabs::BotFusionStepItem;
 use crate::views::stage::openbot_stage_chrome::{
     OpenBotStageIcon, activity_str_to_openbot_mood, openbot_stage_icon,
 };
@@ -143,6 +145,7 @@ fn render_routine_schedule_subtitle(
         .into_any_element()
 }
 
+#[cfg(test)]
 fn format_activity_day_bucket(
     created_at_ms: i64,
     now_local: chrono::DateTime<chrono::Local>,
@@ -167,6 +170,7 @@ fn format_activity_day_bucket(
     }
 }
 
+#[cfg(test)]
 fn format_activity_local_hhmm(created_at_ms: i64) -> Option<String> {
     if created_at_ms <= 0 {
         return None;
@@ -175,6 +179,7 @@ fn format_activity_local_hhmm(created_at_ms: i64) -> Option<String> {
         .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
 }
 
+#[cfg(test)]
 fn activity_icon_for_kind(
     kind_lower: &str,
     label_lower: &str,
@@ -218,6 +223,7 @@ fn activity_icon_for_kind(
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ActivityStepVisual {
     icon: OpenBotStageIcon,
@@ -226,6 +232,7 @@ struct ActivityStepVisual {
     detail_fg: Rgba,
 }
 
+#[cfg(test)]
 fn classify_activity_step_visual(
     step: &BotFusionStepItem,
     ob: &OpenBotPalette,
@@ -5955,7 +5962,6 @@ pub fn render_openbot_bot_settings_root(
         // =========================================================================
         0 => {
             let routines_collapsed = inspector.is_section_collapsed("muse-bot-routines");
-            let activity_collapsed = inspector.is_section_collapsed("muse-bot-activity");
             let devices_collapsed = inspector.is_section_collapsed("muse-bot-devices");
 
             let routines_title = if is_zh {
@@ -6147,128 +6153,20 @@ pub fn render_openbot_bot_settings_root(
                 }
             }
 
-            // Recent activity & Workflows (Muse "今天" / Dot "近期活动")
-            let mut activity_sec =
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(section_header(
-                        cx,
-                        "muse-sec-activity-hdr",
-                        "muse-bot-activity",
-                        tr_str(lang, "近期活动与工作流", "Recent Activity & Workflows").to_string(),
-                        activity_collapsed,
-                    ));
-            if !activity_collapsed {
-                if snap.recent_steps.is_empty() {
-                    activity_sec = activity_sec.child(
-                        div()
-                            .id("muse-recent-steps-empty")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(dot_surface)
-                            .border_1()
-                            .border_color(dot_border)
-                            .text_size(px(12.0))
-                            .text_color(ob.text_muted())
-                            .child(tr_str(
-                                lang,
-                                "暂无近期活动，对话调用工具或运行自动化任务后将实时记录在此",
-                                "No recent activity yet. Tool calls and scheduled runs will appear here.",
-                            )),
-                    );
-                } else {
-                    let now_local = chrono::Local::now();
-                    let mut last_day_bucket: Option<String> = None;
-                    for (idx, step) in snap.recent_steps.iter().take(6).enumerate() {
-                        let day_bucket =
-                            format_activity_day_bucket(step.created_at_ms, now_local, lang);
-                        if last_day_bucket.as_deref() != Some(day_bucket.as_str()) {
-                            activity_sec = activity_sec.child(
-                                div()
-                                    .id(SharedString::from(format!("muse-recent-day-{idx}")))
-                                    .w_full()
-                                    .px(px(10.0))
-                                    .pt(px(if idx == 0 { 2.0 } else { 6.0 }))
-                                    .pb(px(1.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ob.text_muted())
-                                    .child(day_bucket.clone()),
-                            );
-                            last_day_bucket = Some(day_bucket);
-                        }
-                        let visual = classify_activity_step_visual(step, &ob, dot_chip_bg);
-                        let time_label = format_activity_local_hhmm(step.created_at_ms);
-                        activity_sec = activity_sec.child(
-                            div()
-                                .id(SharedString::from(format!("muse-recent-step-{idx}")))
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(10.0))
-                                .hover(move |s| s.bg(dot_surface_hover))
-                                .flex()
-                                .items_start()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .mt(px(1.0))
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded_full()
-                                        .bg(visual.chip_bg)
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(openbot_stage_icon(
-                                            visual.icon,
-                                            13.0,
-                                            visual.icon_fg,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.5))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(ob.text_primary())
-                                                .truncate()
-                                                .child(step.label.clone()),
-                                        )
-                                        .when(!step.detail.trim().is_empty(), |c| {
-                                            c.child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(visual.detail_fg)
-                                                    .truncate()
-                                                    .child(step.detail.clone()),
-                                            )
-                                        })
-                                        .when_some(time_label, |c, hhmm| {
-                                            c.child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(ob.text_muted())
-                                                    .child(hhmm),
-                                            )
-                                        }),
-                                ),
-                        );
-                    }
-                }
-            }
+            // Two-level summarized Activity Topics (topic summary list -> click to view chronological flow)
+            let activity_sec =
+                crate::views::drawer::bot_activity_view::render_bot_activity_topics_section(
+                    inspector,
+                    &ob,
+                    is_dark,
+                    dot_surface,
+                    dot_surface_hover,
+                    dot_pill_active,
+                    dot_border,
+                    dot_panel_bg,
+                    lang,
+                    cx,
+                );
 
             // Devices, Usage, Apps & Actions (Dot "设备" + OpenBot "Does")
             let (explicit_comp, eff_comp) = resolve_bot_computer_binding(
@@ -9286,6 +9184,11 @@ pub fn render_openbot_bot_subpage(
                 })
                 .into_any_element()
         }
+        OpenBotSettingsSubpage::ActivityDetail => {
+            crate::views::drawer::bot_activity_view::render_bot_activity_detail_subpage(
+                inspector, pal, lang, cx,
+            )
+        }
         _ => render_openbot_bot_settings_root(inspector, pal, lang, cx),
     }
 }
@@ -9356,6 +9259,7 @@ mod tests {
         };
 
         let make_step = |label: &str, status: &str, kind: &str| BotFusionStepItem {
+            event_id: String::new(),
             label: label.to_string(),
             status: status.to_string(),
             detail: "detail".to_string(),

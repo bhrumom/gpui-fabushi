@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.57.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出两级式助手「活动」界面（主题摘要列表 → 点击下钻详细进度时间轴）：告别旧版扁平铺开的工具调用流水账，首页按「今天 / 昨天 / MM月DD日」日期分组展示高密度总结主题卡片，内置柔和分类圆角图标、定时任务时钟标记，以及语义化状态前缀（`需要输入` 橙色、`正在跟踪`/`进行中` 蓝色、`失败` 红色、`已完成` 柔和灰）与一行精炼结果摘要。",
+            "全新「活动详情」时间轴子页面：点击任意活动主题卡片即可进入专属流程详情页，顶部提供 `<` 返回、`↩` 在对话中继续跟进与 `•••` 更多菜单（一键复制完整摘要与流程、在对话中跟进、删除活动记录），下方以「进度」垂直连线时间轴清晰串联每一步执行节点（已完成实心对勾、进行中空心圆环、需人工介入暂停标识、失败节点）与智能时间标注（同日仅显示 `HH:MM`，跨日自动展示 `MM月DD日 HH:MM`）。",
+            "新增活动状态快捷筛选器：点击「活动」标题右侧三道杠筛选按钮即可按「全部 / 需要输入 / 正在跟踪 / 已完成 / 失败」即时过滤，同步覆盖助手悬浮资料卡、右侧检查器、伴生面板活动标签页与子代理面板。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "升级 Fabushi 本地状态库至 Schema v11（新增 `bot_activity_topics` 表与 `topic_id` 关联索引）：实时对话回合、自动化运行、人工审批与浏览器接管均自动生成带标题与结果摘要的活动主题并挂载时间轴步骤，同时将历史扁平工具调用（如工具检索、脚本与桌面检查）智能聚类与人性化命名，升级即刻呈现整洁主题视图。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the redesigned two-level Assistant Activity UI (Summarized Topic List -> Click-Through Progress Timeline): replaces flat raw tool-call dumps with date-grouped (`Today` / `Yesterday` / `Mon DD`) summarized topic cards featuring rounded-square tinted category icons, scheduled-task indicators, and semantic status prefixes (`Needs input` amber, `Tracking`/`In progress` blue, `Failed` red, `Completed` muted) paired with concise summaries.",
+            "Added the dedicated Activity Detail Timeline subpage: clicking any activity topic drills into a minimalist detail view with a circular `<` back button, `↩` follow-up in chat, and `•••` action menu (Copy summary & timeline, Follow up in chat, Delete activity), followed by a bold title, summary paragraph, and a vertically connected `Progress` step timeline with completion checkmarks, active hollow rings, pause/error nodes, and smart chronological timestamps.",
+            "Added inline Activity status filtering (`All`, `Needs input`, `Tracking`, `Completed`, `Failed`) via the top-right 3-bar filter toggle, unified across the floating assistant profile card, right-side inspector, companion Activity tab, and subagent pane."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded Fabushi local state storage to SQLite Schema v11 (`bot_activity_topics` + `topic_id` foreign-key indexing): live assistant turns, scheduled automation runs, approvals, and browser takeovers automatically create titled activity topics with chronological humanized steps, while legacy flat tool-call records are cleanly clustered into readable summarized topics."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.56.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.56.0",

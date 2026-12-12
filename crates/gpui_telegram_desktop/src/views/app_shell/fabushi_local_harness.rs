@@ -1456,6 +1456,7 @@ mod tests {
                 detail: "found 3 results".to_string(),
                 status: BotActivityStatus::Completed,
                 source_ref: Some("workflow:wf_ai_late_bind".to_string()),
+                topic_id: None,
                 created_at_ms: None,
             })
             .expect("record bot activity");

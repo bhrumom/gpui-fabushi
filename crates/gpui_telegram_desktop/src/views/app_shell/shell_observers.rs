@@ -2397,6 +2397,11 @@ impl AppShell {
                 i.avatar_editor_open.hash(&mut h);
                 i.bot_identity_editing.hash(&mut h);
                 i.bot_profile_card_tab.hash(&mut h);
+                i.selected_activity_topic_id.hash(&mut h);
+                i.activity_filter.hash(&mut h);
+                i.activity_filter_menu_open.hash(&mut h);
+                i.activity_detail_menu_open.hash(&mut h);
+                i.activity_show_all_topics.hash(&mut h);
                 i.channel_picture_editor_open.hash(&mut h);
                 i.floating_card_width_px.to_bits().hash(&mut h);
                 i.floating_card_height_px.to_bits().hash(&mut h);

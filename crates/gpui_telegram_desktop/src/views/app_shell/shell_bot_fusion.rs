@@ -35,10 +35,10 @@ use crate::views::composer::{
 use crate::views::content_hub::ContentHubSection;
 use crate::views::drawer::inspector_tabs::{BotPublishedCreationSummary, OpenBotInspectorAction};
 use crate::views::drawer::{
-    BotCompanionTab, BotFusionAskCard, BotFusionDollarCandidate, BotFusionMcpItem,
-    BotFusionMemoryItem, BotFusionQueueItem, BotFusionQueueSenderKind, BotFusionRoutineItem,
-    BotFusionSkillItem, BotFusionSnapshot, BotFusionStepItem, BotFusionWorkflowItem,
-    InspectorAction, InspectorSubpage, InspectorTab,
+    BotCompanionTab, BotFusionActivityTopic, BotFusionAskCard, BotFusionDollarCandidate,
+    BotFusionMcpItem, BotFusionMemoryItem, BotFusionQueueItem, BotFusionQueueSenderKind,
+    BotFusionRoutineItem, BotFusionSkillItem, BotFusionSnapshot, BotFusionStepItem,
+    BotFusionWorkflowItem, InspectorAction, InspectorSubpage, InspectorTab,
 };
 use crate::views::openbot::WorkflowCanvasState;
 use crate::views::openbot::channel_view::{
@@ -1541,6 +1541,9 @@ pub struct ShellBotFusionState {
     pub workflow_canvas: Option<WorkflowCanvasState>,
     pub pending_ask_cards: Vec<BotFusionAskCard>,
     pub recent_steps: Vec<BotFusionStepItem>,
+    pub selected_companion_activity_topic_id: Option<String>,
+    pub companion_activity_filter: fabushi_ui_specs::contracts::activity::ActivityFilterKind,
+    pub companion_activity_filter_open: bool,
     pub side_question_last: Option<(String, String)>,
     // M3 OpenBot tucked .composer-stack state (UI-F11 / UI-F14)
     pub awaiting_replies: Vec<AwaitingReplyEntry>,
@@ -2780,6 +2783,7 @@ impl AppShell {
                 detail: detail.into(),
                 status,
                 source_ref,
+                topic_id: None,
                 created_at_ms: Some(chrono::Utc::now().timestamp_millis()),
             },
         ) {
@@ -2813,6 +2817,7 @@ impl AppShell {
         self.bot_fusion.recent_steps.insert(
             0,
             BotFusionStepItem {
+                event_id: String::new(),
                 label: label_str,
                 status: status.to_string(),
                 detail: detail_str,
@@ -2830,6 +2835,7 @@ impl AppShell {
         let is_zh = self.active_lang_id().starts_with("zh");
         let Some(fab) = self.active_fabushi_bot_for_fusion(cx) else {
             self.bot_fusion.active_bot_user_id = None;
+            self.bot_fusion.selected_companion_activity_topic_id = None;
             self.bot_fusion.snapshot = BotFusionSnapshot::default();
             self.inspector.update(cx, |insp, icx| {
                 insp.set_bot_fusion_snapshot(BotFusionSnapshot::default());
@@ -2848,7 +2854,11 @@ impl AppShell {
             return;
         };
 
-        self.bot_fusion.active_bot_user_id = (fab.bot_user_id > 0).then_some(fab.bot_user_id);
+        let next_bot_uid = (fab.bot_user_id > 0).then_some(fab.bot_user_id);
+        if self.bot_fusion.active_bot_user_id != next_bot_uid {
+            self.bot_fusion.selected_companion_activity_topic_id = None;
+        }
+        self.bot_fusion.active_bot_user_id = next_bot_uid;
         let bid_str = canonical_bot_key(&fab);
         let bot_display_name = if fab.display_name.trim().is_empty() {
             fab.agent_id.clone()
@@ -2869,17 +2879,47 @@ impl AppShell {
             .workflow_service()
             .list_workflows(Some(&bid_str), None, false)
             .unwrap_or_default();
-        let recent_steps: Vec<BotFusionStepItem> = harness
-            .activity_store()
+        let activity_store = harness.activity_store();
+        let recent_steps: Vec<BotFusionStepItem> = activity_store
             .list_for_bot(&bid_str, 30)
             .unwrap_or_default()
             .into_iter()
             .map(|rec| BotFusionStepItem {
+                event_id: rec.event_id,
                 label: rec.title,
                 status: rec.status.as_str().to_string(),
                 detail: rec.detail,
                 kind: rec.kind.as_str().to_string(),
                 created_at_ms: rec.created_at_ms,
+            })
+            .collect();
+        let activity_topics: Vec<BotFusionActivityTopic> = activity_store
+            .list_topics_for_bot(&bid_str, 40, is_zh)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|thread| BotFusionActivityTopic {
+                topic_id: thread.topic.topic_id,
+                kind: thread.topic.kind.as_str().to_string(),
+                title: thread.topic.title,
+                summary: thread.topic.summary,
+                status: thread.topic.status.as_str().to_string(),
+                is_scheduled: thread.topic.is_scheduled,
+                source_ref: thread.topic.source_ref,
+                created_at_ms: thread.topic.created_at_ms,
+                updated_at_ms: thread.topic.updated_at_ms,
+                is_synthetic: thread.is_synthetic,
+                steps: thread
+                    .steps
+                    .into_iter()
+                    .map(|rec| BotFusionStepItem {
+                        event_id: rec.event_id,
+                        label: rec.title,
+                        status: rec.status.as_str().to_string(),
+                        detail: rec.detail,
+                        kind: rec.kind.as_str().to_string(),
+                        created_at_ms: rec.created_at_ms,
+                    })
+                    .collect(),
             })
             .collect();
 
@@ -3382,6 +3422,7 @@ impl AppShell {
             active_turn_id,
             ask_cards: self.bot_fusion.pending_ask_cards.clone(),
             recent_steps,
+            activity_topics,
             side_question_last: self.bot_fusion.side_question_last.clone(),
             dollar_candidates: dollar_candidates.clone(),
             companion_open: self.bot_fusion.companion_open,
@@ -7756,56 +7797,13 @@ impl AppShell {
                     }
                 }
 
-                col = col.child(
-                    div()
-                        .mt(px(4.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.text_primary))
-                        .child(format!(
-                            "{} ({})",
-                            tr_str(lang, "执行步骤 (AgentSteps)", "Agent Steps"),
-                            snap.recent_steps.len()
-                        )),
-                );
-                for (idx, st) in snap.recent_steps.iter().take(10).enumerate() {
-                    col = col.child(
-                        div()
-                            .id(SharedString::from(format!("bot-comp-step-{idx}")))
-                            .px(px(9.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(pal.input_bg))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.text_primary))
-                                            .child(st.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(pal.accent))
-                                            .child(st.status.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(st.detail.clone()),
-                            ),
-                    );
-                }
+                col = col.child(self.render_companion_activity_topics_widget(
+                    &snap.activity_topics,
+                    &pal,
+                    lang,
+                    "bot-comp-act",
+                    cx,
+                ));
                 col.into_any_element()
             }
         };
@@ -7838,6 +7836,540 @@ impl AppShell {
                     .child(body),
             )
             .into_any_element()
+    }
+
+    /// Renders the unified two-level Activity interface (Topic Summary List -> Click-through
+    /// Chronological Step Timeline) for Companion `Activity` tab and Right SidePanel `Subagent` pane.
+    fn render_companion_activity_topics_widget(
+        &self,
+        topics: &[BotFusionActivityTopic],
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::views::drawer::bot_activity_view::{
+            format_topic_day_bucket, render_activity_chronological_timeline,
+            render_activity_topic_icon, render_filter_bars_icon, render_topic_status_summary_line,
+            status_tone_color,
+        };
+        use fabushi_ui_specs::contracts::activity::{
+            ActivityFilterKind, ActivityStatusTone, classify_activity_topic_status,
+        };
+
+        let ob = pal.openbot_palette();
+        let is_dark = pal.mode.is_dark();
+        let is_zh = lang.starts_with("zh");
+        let panel_bg: Rgba = if is_dark {
+            rgb(0x1C1C1E).into()
+        } else {
+            rgb(0xFFFFFF).into()
+        };
+        let surface_bg: Rgba = if is_dark {
+            rgb(0x252528).into()
+        } else {
+            rgb(0xF4F4F6).into()
+        };
+        let surface_hover: Rgba = if is_dark {
+            rgb(0x2E2E32).into()
+        } else {
+            rgb(0xEAEAEF).into()
+        };
+        let pill_active: Rgba = if is_dark {
+            rgb(0x36363B).into()
+        } else {
+            rgb(0xFFFFFF).into()
+        };
+        let hairline: Rgba = if is_dark {
+            Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.08,
+            }
+        } else {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.07,
+            }
+        };
+
+        // Level 2: Selected Topic Detail Chronological Timeline (matches Image 2)
+        if let Some(selected_id) = self
+            .bot_fusion
+            .selected_companion_activity_topic_id
+            .as_deref()
+        {
+            if let Some(topic) = topics.iter().find(|t| t.topic_id == selected_id) {
+                let (tone, status_label) = classify_activity_topic_status(
+                    &topic.status,
+                    is_zh,
+                    topic.steps.len() >= 2,
+                );
+                let status_fg = status_tone_color(tone, &ob);
+                let follow_title = topic.title.clone();
+                let follow_summary = topic.summary.clone();
+                let delete_tid = topic.topic_id.clone();
+                let delete_eids: Vec<String> = topic
+                    .steps
+                    .iter()
+                    .map(|s| s.event_id.clone())
+                    .filter(|id| !id.trim().is_empty())
+                    .collect();
+                let fallback_steps: Vec<BotFusionStepItem>;
+                let timeline_steps: &[BotFusionStepItem] = if topic.steps.is_empty() {
+                    fallback_steps = vec![BotFusionStepItem {
+                        event_id: String::new(),
+                        label: if is_zh {
+                            "任务已发起".to_string()
+                        } else {
+                            "Task initiated".to_string()
+                        },
+                        status: topic.status.clone(),
+                        detail: topic.summary.clone(),
+                        kind: topic.kind.clone(),
+                        created_at_ms: topic.created_at_ms,
+                    }];
+                    &fallback_steps
+                } else {
+                    &topic.steps
+                };
+
+                return div()
+                    .id(SharedString::from(format!("{id_prefix}-detail-root")))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-detail-back")))
+                                    .cursor_pointer()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .bg(surface_bg)
+                                    .hover(move |s| s.bg(surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.bot_fusion.selected_companion_activity_topic_id =
+                                                None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tg_icon_rgba(
+                                        IconName::BackArrow,
+                                        13.0,
+                                        ob.text_primary(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{id_prefix}-detail-reply"
+                                            )))
+                                            .cursor_pointer()
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded_full()
+                                            .hover(move |s| s.bg(surface_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.execute_openbot_inspector_action(
+                                                        OpenBotInspectorAction::FollowUpActivityTopic {
+                                                            title: follow_title.clone(),
+                                                            summary: follow_summary.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                OpenBotStageIcon::Reply,
+                                                14.0,
+                                                ob.text_secondary(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{id_prefix}-detail-del"
+                                            )))
+                                            .cursor_pointer()
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded_full()
+                                            .hover(move |s| s.bg(surface_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.execute_openbot_inspector_action(
+                                                        OpenBotInspectorAction::DeleteActivityTopic {
+                                                            topic_id: delete_tid.clone(),
+                                                            event_ids: delete_eids.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                OpenBotStageIcon::Trash,
+                                                13.5,
+                                                ob.text_muted(),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(render_activity_topic_icon(
+                                topic, 40.0, is_dark, &ob, panel_bg,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(14.5))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .child(topic.title.clone()),
+                            ),
+                    )
+                    .when(!topic.summary.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(ob.text_secondary())
+                                .child(topic.summary.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(7.5))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(if tone == ActivityStatusTone::Completed {
+                                        surface_bg
+                                    } else {
+                                        Rgba {
+                                            r: status_fg.r,
+                                            g: status_fg.g,
+                                            b: status_fg.b,
+                                            a: 0.14,
+                                        }
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(status_fg)
+                                    .child(status_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(ob.text_dim())
+                                    .child(if is_zh {
+                                        format!("共 {} 步", timeline_steps.len())
+                                    } else {
+                                        format!("{} steps", timeline_steps.len())
+                                    }),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(hairline))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(tr_str(lang, "进度", "Progress")),
+                    )
+                    .child(render_activity_chronological_timeline(
+                        timeline_steps,
+                        is_dark,
+                        is_zh,
+                        &ob,
+                        id_prefix,
+                    ))
+                    .into_any_element();
+            }
+        }
+
+        // Level 1: Summarized Topic List (matches Image 1)
+        let active_filter = self.bot_fusion.companion_activity_filter;
+        let filter_open = self.bot_fusion.companion_activity_filter_open;
+        let filtered: Vec<&BotFusionActivityTopic> = topics
+            .iter()
+            .filter(|t| active_filter.matches_status(&t.status))
+            .collect();
+
+        let mut col = div()
+            .id(SharedString::from(format!("{id_prefix}-list-root")))
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w_full()
+                    .mt(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .child(tr_str(lang, "活动", "Activity")),
+                            )
+                            .when(active_filter != ActivityFilterKind::All, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(pill_active)
+                                        .border_1()
+                                        .border_color(hairline)
+                                        .text_size(px(10.0))
+                                        .text_color(ob.text_secondary())
+                                        .child(active_filter.label(is_zh)),
+                                )
+                            }),
+                    )
+                    .when(!topics.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-filter-toggle")))
+                                .cursor_pointer()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(7.0))
+                                .bg(if filter_open || active_filter != ActivityFilterKind::All {
+                                    pill_active
+                                } else {
+                                    Rgba::default()
+                                })
+                                .hover(move |s| s.bg(surface_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.bot_fusion.companion_activity_filter_open =
+                                            !this.bot_fusion.companion_activity_filter_open;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(render_filter_bars_icon(
+                                    if filter_open || active_filter != ActivityFilterKind::All {
+                                        ob.text_primary()
+                                    } else {
+                                        ob.text_muted()
+                                    },
+                                )),
+                        )
+                    }),
+            );
+
+        if filter_open && !topics.is_empty() {
+            let mut pills = div()
+                .w_full()
+                .pb(px(4.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0));
+            for kind in ActivityFilterKind::ALL_VARIANTS {
+                let cnt = topics
+                    .iter()
+                    .filter(|t| kind.matches_status(&t.status))
+                    .count();
+                if kind != ActivityFilterKind::All && cnt == 0 && kind != active_filter {
+                    continue;
+                }
+                let selected = kind == active_filter;
+                pills = pills.child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-flt-{kind:?}")))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded_full()
+                        .bg(if selected { pill_active } else { surface_bg })
+                        .border_1()
+                        .border_color(hairline)
+                        .hover(move |s| s.bg(surface_hover))
+                        .text_size(px(10.5))
+                        .text_color(if selected {
+                            ob.text_primary()
+                        } else {
+                            ob.text_secondary()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.bot_fusion.companion_activity_filter = kind;
+                                cx.notify();
+                            }),
+                        )
+                        .child(if kind == ActivityFilterKind::All {
+                            kind.label(is_zh).to_string()
+                        } else {
+                            format!("{} {cnt}", kind.label(is_zh))
+                        }),
+                );
+            }
+            col = col.child(pills);
+        }
+
+        if filtered.is_empty() {
+            col = col.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(surface_bg)
+                    .border_1()
+                    .border_color(hairline)
+                    .text_size(px(11.5))
+                    .text_color(ob.text_muted())
+                    .child(if topics.is_empty() {
+                        tr_str(
+                            lang,
+                            "暂无活动主题，任务与自动化执行后将按主题总结在此",
+                            "No activity topics yet. Tasks and automations will be summarized here.",
+                        )
+                    } else {
+                        tr_str(
+                            lang,
+                            "当前筛选条件下暂无活动",
+                            "No activities match this filter.",
+                        )
+                    }),
+            );
+            return col.into_any_element();
+        }
+
+        let now_local = chrono::Local::now();
+        let mut last_bucket: Option<String> = None;
+        for (idx, topic) in filtered.iter().take(16).enumerate() {
+            let bucket = format_topic_day_bucket(topic.updated_at_ms, now_local, is_zh);
+            if last_bucket.as_deref() != Some(bucket.as_str()) {
+                col = col.child(
+                    div()
+                        .px(px(6.0))
+                        .pt(px(if idx == 0 { 2.0 } else { 6.0 }))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_muted())
+                        .child(bucket.clone()),
+                );
+                last_bucket = Some(bucket);
+            }
+            let tid_click = topic.topic_id.clone();
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-topic-{idx}")))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .rounded(px(11.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(surface_hover))
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.bot_fusion.selected_companion_activity_topic_id =
+                                Some(tid_click.clone());
+                            cx.notify();
+                        }),
+                    )
+                    .child(render_activity_topic_icon(
+                        topic, 36.0, is_dark, &ob, panel_bg,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.5))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(topic.title.clone()),
+                                    )
+                                    .when(topic.is_scheduled, |r| {
+                                        r.child(div().flex_shrink_0().child(openbot_stage_icon(
+                                            OpenBotStageIcon::CalendarClock,
+                                            11.0,
+                                            ob.text_muted(),
+                                        )))
+                                    }),
+                            )
+                            .child(render_topic_status_summary_line(topic, is_zh, &ob, 11.0)),
+                    ),
+            );
+        }
+
+        col.into_any_element()
     }
 
     // -----------------------------------------------------------------------
@@ -10838,6 +11370,15 @@ impl AppShell {
         else {
             return;
         };
+        self.execute_openbot_inspector_action(action, cx);
+    }
+
+    /// Executes a single `OpenBotInspectorAction` from either `ContextInspector` or companion views.
+    pub fn execute_openbot_inspector_action(
+        &mut self,
+        action: OpenBotInspectorAction,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.active_lang_id().to_string();
         let active_chat = self
             .stage
@@ -11633,6 +12174,66 @@ impl AppShell {
                 doc_kind,
             } => {
                 self.open_bot_markdown_doc_in_side_panel(bot_user_id, doc_kind, cx);
+            }
+            OpenBotInspectorAction::FollowUpActivityTopic { title, summary: _ } => {
+                if self.inspector.read(cx).floating_card_mode {
+                    self.set_floating_profile_card_open(false, cx);
+                }
+                let is_zh = lang.starts_with("zh");
+                let prefix = if is_zh {
+                    format!("关于「{}」：", title.trim())
+                } else {
+                    format!("Regarding \"{}\": ", title.trim())
+                };
+                self.composer.update(cx, |c, ccx| {
+                    let existing = c.text();
+                    let merged = if existing.trim().is_empty() {
+                        prefix.clone()
+                    } else {
+                        format!("{existing}\n{prefix}")
+                    };
+                    c.set_text(merged);
+                    ccx.notify();
+                });
+                if let Some(cid) = active_chat {
+                    self.show_chat_toast(
+                        cid,
+                        tr_str(&lang, "已在输入框填入跟进主题", "Prefilled follow-up topic")
+                            .to_string(),
+                        1600,
+                        cx,
+                    );
+                }
+            }
+            OpenBotInspectorAction::DeleteActivityTopic {
+                topic_id,
+                event_ids,
+            } => {
+                if let Some(fab) = self.active_fabushi_bot_for_fusion(cx) {
+                    let bid_str = canonical_bot_key(&fab);
+                    let store = self.ensure_fabushi_harness().activity_store();
+                    let _ = store.delete_topic(&bid_str, &topic_id);
+                    if !event_ids.is_empty() {
+                        let _ = store.delete_events_for_bot(&bid_str, &event_ids);
+                    }
+                    if self
+                        .bot_fusion
+                        .selected_companion_activity_topic_id
+                        .as_deref()
+                        == Some(topic_id.as_str())
+                    {
+                        self.bot_fusion.selected_companion_activity_topic_id = None;
+                    }
+                    self.refresh_active_bot_fusion_snapshot(cx);
+                    if let Some(cid) = active_chat {
+                        self.show_chat_toast(
+                            cid,
+                            tr_str(&lang, "已删除活动记录", "Deleted activity record").to_string(),
+                            1800,
+                            cx,
+                        );
+                    }
+                }
             }
             OpenBotInspectorAction::CloseFloatingProfileCard => {
                 self.set_floating_profile_card_open(false, cx);
@@ -18915,106 +19516,56 @@ impl AppShell {
                     .p(px(14.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(
+                    .gap(px(10.0));
+
+                if !awaiting.is_empty() {
+                    col = col.child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ob.text_muted())
                             .child(format!(
-                                "{} ({}) · {} ({})",
-                                tr_str(lang, "执行步骤", "Steps"),
-                                snap.recent_steps.len(),
-                                tr_str(lang, "子任务", "Subtasks"),
+                                "{} ({})",
+                                tr_str(lang, "等待子任务", "Subtasks"),
                                 awaiting.len()
                             )),
                     );
-
-                for (idx, aw) in awaiting.iter().enumerate() {
-                    col = col.child(
-                        div()
-                            .id(("openbot-sp-sub-await", idx))
-                            .p(px(9.0))
-                            .rounded(px(8.0))
-                            .bg(ob.bg_surface())
-                            .border_1()
-                            .border_color(ob.border_hairline())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(ob.text_primary())
-                                    .child(aw.agent_name.clone()),
-                            )
-                            .child(
-                                div().text_size(px(11.0)).text_color(ob.text_muted()).child(
-                                    aw.preview
-                                        .clone()
-                                        .or_else(|| aw.waiting_reason.clone())
-                                        .unwrap_or_else(|| format!("{:?}", aw.state)),
-                                ),
-                            ),
-                    );
-                }
-                if snap.recent_steps.is_empty() && awaiting.is_empty() {
-                    col = col.child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(ob.bg_surface())
-                            .border_1()
-                            .border_color(ob.border_hairline())
-                            .text_size(px(12.0))
-                            .text_color(ob.text_muted())
-                            .child(tr_str(
-                                lang,
-                                "暂无子助手执行步骤。",
-                                "No subagent steps recorded yet.",
-                            )),
-                    );
-                } else {
-                    for (idx, st) in snap.recent_steps.iter().take(12).enumerate() {
+                    for (idx, aw) in awaiting.iter().enumerate() {
                         col = col.child(
                             div()
-                                .id(("openbot-sp-sub-step", idx))
+                                .id(("openbot-sp-sub-await", idx))
                                 .p(px(9.0))
                                 .rounded(px(8.0))
                                 .bg(ob.bg_surface())
                                 .border_1()
                                 .border_color(ob.border_hairline())
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(ob.text_primary())
-                                                .child(st.label.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(ob.text_muted())
-                                                .child(st.status.clone()),
-                                        ),
+                                        .text_size(px(12.5))
+                                        .text_color(ob.text_primary())
+                                        .child(aw.agent_name.clone()),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(ob.text_secondary())
-                                        .child(st.detail.clone()),
+                                    div().text_size(px(11.0)).text_color(ob.text_muted()).child(
+                                        aw.preview
+                                            .clone()
+                                            .or_else(|| aw.waiting_reason.clone())
+                                            .unwrap_or_else(|| format!("{:?}", aw.state)),
+                                    ),
                                 ),
                         );
                     }
                 }
+                col = col.child(self.render_companion_activity_topics_widget(
+                    &snap.activity_topics,
+                    pal,
+                    lang,
+                    "openbot-sp-act",
+                    cx,
+                ));
                 col.into_any_element()
             }
             SidePanelPaneKind::Tasks => {

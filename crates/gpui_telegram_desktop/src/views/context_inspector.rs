@@ -316,6 +316,11 @@ pub struct ContextInspector {
     pub bot_profile_card_tab: u8,
     pub hovered_bot_profile_tab: Option<u8>,
     pub bot_profile_scroll_handle: ScrollHandle,
+    pub selected_activity_topic_id: Option<String>,
+    pub activity_filter: fabushi_ui_specs::contracts::activity::ActivityFilterKind,
+    pub activity_filter_menu_open: bool,
+    pub activity_detail_menu_open: bool,
+    pub activity_show_all_topics: bool,
     pub floating_card_width_px: f32,
     pub floating_card_height_px: f32,
     pub floating_card_compact: bool,
@@ -460,6 +465,11 @@ impl ContextInspector {
             bot_profile_card_tab: 0,
             hovered_bot_profile_tab: None,
             bot_profile_scroll_handle: ScrollHandle::new(),
+            selected_activity_topic_id: None,
+            activity_filter: fabushi_ui_specs::contracts::activity::ActivityFilterKind::All,
+            activity_filter_menu_open: false,
+            activity_detail_menu_open: false,
+            activity_show_all_topics: false,
             floating_card_width_px:
                 crate::views::app_shell::shell_bot_fusion::PROFILE_CARD_DEFAULT_WIDTH_PX,
             floating_card_height_px:
@@ -706,6 +716,11 @@ impl ContextInspector {
         self.hovered_bot_profile_tab = None;
         self.bot_profile_scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
+        self.selected_activity_topic_id = None;
+        self.activity_filter = fabushi_ui_specs::contracts::activity::ActivityFilterKind::All;
+        self.activity_filter_menu_open = false;
+        self.activity_detail_menu_open = false;
+        self.activity_show_all_topics = false;
         self.bot_identity_editing = false;
         self.hero_avatar_hovered = false;
         self.floating_hero_avatar_hidden = false;
@@ -866,12 +881,22 @@ impl ContextInspector {
             self.close_add_member_picker();
             closed = true;
         }
+        if self.activity_detail_menu_open {
+            self.activity_detail_menu_open = false;
+            closed = true;
+        }
+        if self.activity_filter_menu_open {
+            self.activity_filter_menu_open = false;
+            closed = true;
+        }
         closed
     }
 
     pub fn navigate_back_subpage(&mut self) -> bool {
         if self.openbot_subpage.is_some() {
             self.openbot_subpage = None;
+            self.selected_activity_topic_id = None;
+            self.activity_detail_menu_open = false;
             self.pending_confirm_guard = None;
             self.openbot_text_focus = None;
             self.bot_config_focus = BotConfigFocusField::None;
@@ -1732,6 +1757,12 @@ impl ContextInspector {
             .set_offset(point(px(0.0), px(0.0)));
         self.floating_hero_avatar_hidden = false;
         self.pending_leave_chat = false;
+        self.selected_activity_topic_id = None;
+        self.activity_filter_menu_open = false;
+        self.activity_detail_menu_open = false;
+        if self.openbot_subpage == Some(OpenBotSettingsSubpage::ActivityDetail) {
+            self.openbot_subpage = None;
+        }
         self.clear_copied_feedback();
     }
     pub fn set_auto_delete_period(&mut self, period: impl Into<String>) {
@@ -2734,6 +2765,14 @@ impl ContextInspector {
         self.openbot_subpage = Some(subpage);
         subpage.title(&self.language_id)
     }
+
+    /// Drills into the chronological flow timeline for a specific summarized activity topic.
+    pub fn open_activity_topic_detail(&mut self, topic_id: String) {
+        self.selected_activity_topic_id = Some(topic_id);
+        self.activity_detail_menu_open = false;
+        self.activity_filter_menu_open = false;
+        self.openbot_subpage = Some(OpenBotSettingsSubpage::ActivityDetail);
+    }
 }
 
 impl Default for ContextInspector {
@@ -2848,6 +2887,7 @@ impl Render for ContextInspector {
                     a: 0.06,
                 }
             };
+            let is_activity_detail = ob_sub == Some(OpenBotSettingsSubpage::ActivityDetail);
             return div()
                 .id("openbot-embedded-settings-root")
                 .relative()
@@ -2859,7 +2899,14 @@ impl Render for ContextInspector {
                 .bg(if is_floating { floating_bg } else { ob.bg_canvas() })
                 .flex()
                 .flex_col()
-                .when(in_subpage, |col| {
+                .when(in_subpage && is_activity_detail, |col| {
+                    col.child(
+                        crate::views::drawer::bot_activity_view::render_bot_activity_detail_header(
+                            self, pal, lang, cx,
+                        ),
+                    )
+                })
+                .when(in_subpage && !is_activity_detail, |col| {
                     let title = subpage_title.unwrap_or("").to_string();
                     col.child(
                         div()

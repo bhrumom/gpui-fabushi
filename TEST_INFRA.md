@@ -5480,3 +5480,35 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+### v2.57.0 — Two-Level Assistant Activity UI (Summarized Topic List -> Click-Through Chronological Progress Timeline) & SQLite Schema v11 Topic Store (2026-12-12, Append-Only)
+- **Scope**: Built atop `v2.56.0` (`dc4784f1`):
+  - **Layer 0 Pure-Rust UI Specs (`crates/fabushi_ui_specs/src/contracts/activity.rs`)**:
+    - Added zero-GPUI activity contracts (`ActivityFilterKind`, `ActivityStatusTone`, `ActivityTopicIconKind`, `classify_activity_status_tone`, `classify_activity_topic_status`, `classify_activity_topic_icon`, `format_activity_day_bucket_ymd`, `format_activity_step_timestamp_parts`, `truncate_activity_preview`, `format_activity_topic_clipboard_text`).
+  - **Layer 1 Kernel Activity Topics & SQLite Schema v11 (`crates/fabushi_harness`)**:
+    - Added [`crates/fabushi_harness/src/activity_topics.rs`](crates/fabushi_harness/src/activity_topics.rs) (653 lines, strictly ≤ 800 H1) and [`crates/fabushi_harness/src/activity_topics_tests.rs`](crates/fabushi_harness/src/activity_topics_tests.rs) (274 lines): `BotActivityTopicRecord`, `UpsertBotActivityTopicInput`, `BotActivityTopicThread`, `is_meta_discovery_tool`, `humanize_tool_activity_title`, `summarize_activity_text`, `derive_topic_title_from_prompt`, `group_ungrouped_events_into_topics`, and `merge_explicit_and_legacy_topics` (automatically clustering legacy flat tool bursts into summarized topics with chronological humanized steps).
+    - Upgraded `CURRENT_SCHEMA_VERSION` from `10` to `11` (`storage.rs`, `storage_pool.rs`, `activity.rs` 742 lines): idempotent `migrate_v11` adding `bot_activity_topics` table and indexed nullable `topic_id` column on `bot_activity_events`, plus `upsert_topic`, `list_topics_for_bot`, `delete_topic`, and `delete_events_for_bot`.
+  - **Layer 2 & Layer 3 Live Topic Wiring (`gpui_telegram_agent`, `gpui_telegram_desktop`)**:
+    - Wired workflow runs (`gpui_telegram_agent/src/hermes/workflow_backends.rs` & `shell_bot_browser.rs::record_workflow_run_activity_topic`) and live local assistant chat turns (`turn:{chat_id}:{turn_seq}` in `shell_bot_browser.rs`) to lazily create titled topics (`derive_topic_title_from_prompt`, upgraded by `PlanUpdated.title`), seed initial `"任务已发起"` step, record humanized tool/approval/takeover/error steps linked by `topic_id`, and finalize status/summary on turn completion.
+  - **Layer 3 Two-Level Activity UI (`gpui_telegram_desktop`)**:
+    - Added [`crates/gpui_telegram_desktop/src/views/drawer/bot_activity_view.rs`](crates/gpui_telegram_desktop/src/views/drawer/bot_activity_view.rs): Level 1 summarized date-grouped (`今天` / `昨天` / `MM月DD日`) topic list with `≡` status filter toggle (`全部 / 需要输入 / 正在跟踪 / 已完成 / 失败`), tinted rounded-square category icons, scheduled clock indicator, and inline semantic status prefix (`需要输入` amber, `正在跟踪`/`进行中` blue, `失败` red, `已完成` muted); Level 2 click-through `OpenBotSettingsSubpage::ActivityDetail` screen with minimalist `<` back, `↩` follow-up in chat, `•••` menu (Copy summary & timeline, Follow up in chat, Delete activity), hero icon + title + summary paragraph, metadata pills, and vertically connected `进度` chronological step timeline (`✓` / `○` / pause / error nodes + smart same-day/cross-day timestamps).
+    - Unified across Bot Profile floating card & SidePanel inspector (`context_inspector.rs`, `bot_computer_inspector.rs`, `inspector_tabs.rs`, `shell_observers.rs`) as well as Companion `Activity` tab and Right SidePanel `Subagent` pane (`shell_bot_fusion.rs::render_companion_activity_topics_widget`, `execute_openbot_inspector_action`).
+    - Lockstep bumped `v2.57.0` across `Cargo.toml`, `Cargo.lock` (17 workspace crates), macOS/Windows installers, and bilingual `whats_new_releases.json`.
+- **Automated Verification Executed (`v2.57.0`, `CARGO_BUILD_JOBS=2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p fabushi_ui_specs contracts::activity -- --test-threads=2`: **5 / 5 PASS**.
+  - `cargo test --offline -p fabushi_harness --lib activity -- --test-threads=2`: **7 / 7 PASS** (verifying SQLite v11 idempotent migration, legacy tool-burst clustering, explicit topic ordering, upsert & delete).
+  - `cargo test -p fabushi_harness --lib feed:: -- --test-threads=2`: **42 / 42 PASS** (verifying Schema v11 compatibility across feed/moments/reco).
+  - `cargo test -p gpui_telegram_agent --lib workflow -- --test-threads=2`: **16 / 16 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --lib -- --test-threads=2 bot_activity_view bot_computer_inspector fabushi_local_harness`: **10 / 10 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests --test muse_apple_ui_alignment_tests --test native_bot_fusion_tests -- --test-threads=2`: **38 / 38 PASS** (`12 + 19 + 7`, verifying `v2.57.0` `whats_new_releases.json` parity, strictly `Fabushi` branding, floating profile card & bot fusion lifecycles).
+  - `cargo test --offline -p gpui_telegram_server --lib harness_service -- --test-threads=2`: **2 / 2 PASS** (verifying Schema v11 state DB health).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_cli`: **PASS** (`v2.57.0`, `0` errors).
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (17 files).
+  - **Total Verified: 120 / 120 targeted headless tests PASS (`0` failures)**.
+- **Mandatory Delivery Guardrails (`v2.57.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all 326 harness files ≤ 800 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

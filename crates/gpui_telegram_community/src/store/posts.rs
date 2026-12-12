@@ -2075,12 +2075,14 @@ pub fn is_media_referenced_publicly_conn(conn: &Connection, media_id: &str) -> R
         return Ok(true);
     }
 
+    // Use CROSS JOIN to force SQLite to drive from `comm_media_ref_index(media_id, source_kind)`
+    // instead of scanning all published posts via `idx_community_posts_feed_new` when un-analyzed.
     let post_hit: i64 = conn
         .query_row(
             "SELECT EXISTS(
                 SELECT 1
                 FROM comm_media_ref_index r
-                JOIN community_posts p ON p.post_id = r.source_id
+                CROSS JOIN community_posts p ON p.post_id = r.source_id
                 WHERE r.media_id = ?1
                   AND r.source_kind = 'post'
                   AND p.status = 'published'
@@ -2101,8 +2103,8 @@ pub fn is_media_referenced_publicly_conn(conn: &Connection, media_id: &str) -> R
             "SELECT EXISTS(
                 SELECT 1
                 FROM comm_media_ref_index r
-                JOIN community_comments c ON c.comment_id = r.source_id
-                JOIN community_posts p ON p.post_id = c.post_id
+                CROSS JOIN community_comments c ON c.comment_id = r.source_id
+                CROSS JOIN community_posts p ON p.post_id = c.post_id
                 WHERE r.media_id = ?1
                   AND r.source_kind = 'comment'
                   AND c.is_removed = 0
@@ -2565,14 +2567,14 @@ mod perf_proof_tests {
         store
             .with_conn(|conn| {
                 let queries = [
-                    "SELECT 1 FROM community_actors WHERE avatar_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM community_actors WHERE banner_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM communities WHERE icon_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM communities WHERE banner_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM comm_media_ref_index r JOIN community_posts p ON p.post_id = r.source_id WHERE r.media_id = 'x' AND r.source_kind = 'post' AND p.status = 'published' AND p.is_removed = 0 LIMIT 1",
-                    "SELECT 1 FROM comm_media_ref_index r JOIN community_comments c ON c.comment_id = r.source_id JOIN community_posts p ON p.post_id = c.post_id WHERE r.media_id = 'x' AND r.source_kind = 'comment' AND c.is_removed = 0 AND c.is_deleted = 0 AND p.status = 'published' AND p.is_removed = 0 LIMIT 1",
+                    ("SELECT 1 FROM community_actors WHERE avatar_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM community_actors WHERE banner_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM communities WHERE icon_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM communities WHERE banner_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM comm_media_ref_index r CROSS JOIN community_posts p ON p.post_id = r.source_id WHERE r.media_id = 'x' AND r.source_kind = 'post' AND p.status = 'published' AND p.is_removed = 0 AND p.visibility != 'private' LIMIT 1", true),
+                    ("SELECT 1 FROM comm_media_ref_index r CROSS JOIN community_comments c ON c.comment_id = r.source_id CROSS JOIN community_posts p ON p.post_id = c.post_id WHERE r.media_id = 'x' AND r.source_kind = 'comment' AND c.is_removed = 0 AND c.is_deleted = 0 AND p.status = 'published' AND p.is_removed = 0 LIMIT 1", true),
                 ];
-                for sql in queries {
+                for (sql, expect_media_ref_outer) in queries {
                     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                     let plans: Vec<String> = stmt
                         .query_map([], |r| r.get::<_, String>(3))
@@ -2583,6 +2585,14 @@ mod perf_proof_tests {
                         plans.iter().all(|p| !p.starts_with("SCAN ")),
                         "query plan unexpectedly performed full table SCAN for `{sql}`: {plans:?}"
                     );
+                    if expect_media_ref_outer {
+                        assert!(
+                            plans
+                                .first()
+                                .is_some_and(|p| p.starts_with("SEARCH r USING COVERING INDEX")),
+                            "join outer loop must drive from comm_media_ref_index `r` for `{sql}`: {plans:?}"
+                        );
+                    }
                 }
                 Ok(())
             })

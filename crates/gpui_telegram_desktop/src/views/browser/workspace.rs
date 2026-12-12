@@ -751,7 +751,7 @@ pub struct BrowserWorkspace {
     #[cfg(target_os = "macos")]
     wkwebview_listeners: std::collections::HashMap<String, Arc<SyncRwLock<String>>>,
     #[cfg(target_os = "macos")]
-    wkwebview_pending_urls: BTreeMap<String, String>,
+    pub(crate) wkwebview_pending_urls: BTreeMap<String, String>,
     #[cfg(target_os = "macos")]
     wkwebview_last_warm_snap_attempt: BTreeMap<String, std::time::Instant>,
     #[cfg(target_os = "macos")]

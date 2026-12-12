@@ -935,13 +935,15 @@ fn test_webmcp_d1_d2_d3_d4_root_cause_invariants() {
     assert!(wv_src.contains("pub fn schedule_webmcp_ready_recovery(&mut self, cx: &mut Context<Self>)"));
     assert!(wv_src.contains("pub fn flush_pending_webmcp_queue_force(&mut self)"));
     assert!(wv_src.contains("\"webmcp_response_deserialize_error\""));
-    assert!(wv_src.contains("if !self.pending_actions.is_empty() {\n                changed = true;\n            }"));
+    assert!(wv_src.contains(
+        "if !self.pending_actions.is_empty()\n                || (cx.is_none() && !self.deferred_fapp_rpcs.is_empty())\n            {\n                changed = true;\n            }"
+    ));
 
     let catalog_src =
         std::fs::read_to_string(root.join("views/app_shell/shell_miniapp_catalog.rs")).unwrap();
     assert!(catalog_src.contains("w.bridge_injection = fabushi_harness::apps::HostedWebBridgeMode::CompatReadOnly;"));
     assert!(catalog_src.contains("self.ensure_active_side_panel_chat_bound(cx);"));
-    assert!(catalog_src.contains("self.find_miniapp_entity_for_target_with_app_id("));
+    assert!(catalog_src.contains("find_miniapp_entity_for_target_filtered("));
     assert!(catalog_src.contains("w.has_native_webview_posture_mismatch()"));
     assert!(catalog_src.contains("let preserved = w.take_pending_webmcp_commands();"));
 

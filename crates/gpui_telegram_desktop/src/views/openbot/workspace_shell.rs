@@ -665,6 +665,31 @@ impl OpenBotWorkspaceShell {
                 }
                 return;
             }
+            if self.workflow_canvas.view_mode == WorkflowStudioViewMode::Canvas
+                && self.workflow_canvas.has_active_workflow
+                && !self.workflow_canvas.import_dialog_open
+                && text.chars().count() == 1
+            {
+                match text {
+                    "+" | "=" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::ZoomIn);
+                        return;
+                    }
+                    "-" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::ZoomOut);
+                        return;
+                    }
+                    "!" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::FitToView);
+                        return;
+                    }
+                    "T" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::TidyLayout);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let _ = self.automations_studio.push_text(text);
             return;
         }

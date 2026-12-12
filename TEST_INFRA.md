@@ -5400,3 +5400,18 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+## Fabushi v2.54.1 macOS Release Build Fix, Workflow Canvas Shortcuts & Full Desktop CI Regression Verification (2026-12-12, Append-Only)
+
+- **Scope**: Patch release atop `v2.54.0` (`e8d0cc81`) fixing the macOS release & CI build error (`E0616` on `BrowserWorkspace::wkwebview_pending_urls` accessed by `opencode_chrome.rs:5185` under `#[cfg(target_os = "macos")]`), restoring Workflow Canvas single-key viewport shortcuts (`+`/`=`, `-`, `!`, `T`) in `workspace_shell.rs`, and aligning 3 stale desktop CI regression assertions (`hermes_desktop_bugfix_tests.rs`, `native_bot_fusion_tests.rs`) so Linux, macOS, and Windows CI + Release Packaging all pass cleanly.
+- **Automated Verification Executed (`v2.54.1`, `CARGO_BUILD_JOBS=2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p gpui_telegram_desktop --test hermes_desktop_bugfix_tests --test native_bot_fusion_tests --test openbot_ui_fusion_tests --test prism_avatars_regression_tests --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **43 / 43 PASS** (`14` + `7` + `5` + `5` + `12`).
+  - Full CI desktop integration sweep (12 additional suites verified prior to bump: `bluesky_desktop_ui_e2e`, `community_shell_feed_tests`, `community_views_full_tests`, `desktop_autoupdate_e2e_tests`, `desktop_text_input_ime_tests`, `desktop_views_tests`, `openbot_context_usage_tests`, `openbot_marketplace_alignment_tests`, `openbot_staged_progress_tests`, `orca_desktop_m5_tests`, `remote_control_ui_tests`, `tdesktop_full_parity_integration_tests` + `muse_apple_ui_alignment_tests` + `browser_sync_and_paste_tests` + `milestone_1_nav_calls_regression_tests`): **0 failures**.
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`v2.54.1`, `0` errors).
+- **Mandatory Delivery Guardrails (`v2.54.1`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

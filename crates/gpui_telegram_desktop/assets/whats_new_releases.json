@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.54.1",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.54.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 macOS 专属浏览器工作区在 `WKWebView` 重载路径中因 `wkwebview_pending_urls` 字段可见性导致的构建失败，恢复 macOS Apple Silicon 正式安装包与公证流水线正常产出（完整包含 `v2.54.0` 奶油糖胶 3D 头像引擎与「彩虹 3D | 奶油糖胶」精简双模选择器）。",
+            "恢复工作流画布模式下的单键视口快捷键（`+` / `=` 放大、`-` 缩小、`!` 适配画布、`T` 整理布局），同时同步修复全平台 CI 桌面集成回归测试。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed macOS release compilation (`E0616` visibility on `BrowserWorkspace::wkwebview_pending_urls` in the `WKWebView` reload path), restoring signed and notarized macOS Apple Silicon installers with the full `v2.54.0` Candy Vinyl 3D avatar engine and streamlined Prism 3D | Candy Vinyl studios.",
+            "Restored single-key Workflow Canvas viewport shortcuts (`+`/`=`, `-`, `!`, `T`) in Canvas view mode and aligned desktop CI regression assertions across all platforms."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.54.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.54.0",

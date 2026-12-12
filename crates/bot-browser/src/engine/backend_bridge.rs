@@ -36,7 +36,7 @@ use crate::types::{
 
 /// How long an agent-driven CEF tab stays unthrottled after its last CDP command before
 /// automatically releasing back to hidden/throttled (1 FPS) mode if the browser pane is closed.
-const AGENT_UNTHROTTLED_IDLE_LEASE: Duration = Duration::from_secs(6);
+const AGENT_UNTHROTTLED_IDLE_LEASE: Duration = Duration::from_secs(20);
 
 /// Awaits the next `watch` notification before `deadline`, returning `false` on timeout or closure.
 async fn wait_watch_until(rx: &mut watch::Receiver<u64>, deadline: Instant) -> bool {
@@ -1166,7 +1166,7 @@ impl BrowserSessionBackend for CefEngineBackend {
             .map_err(|code| BotBrowserError::Cdp(format!("navigation refused: {code}")))?;
 
         let is_hash_nav = same_document_hash_nav(&prev_url, &canonical_url);
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut resolved_tab: Option<(String, String)> = None;
         if canonical_url.eq_ignore_ascii_case("about:blank") {
             resolved_tab = Some(("about:blank".to_string(), String::new()));
@@ -1183,11 +1183,12 @@ impl BrowserSessionBackend for CefEngineBackend {
                     if let Some(err) = tab.load_error {
                         return Err(BotBrowserError::Cdp(format!("navigation failed: {err}")));
                     }
-                    let doc_committed = if prev_doc > 0 {
-                        tab.document > prev_doc || (is_hash_nav && tab.url == canonical_url)
-                    } else {
-                        tab.document > 0 || tab.url != prev_url
-                    };
+                    // Require an authoritative engine commit (`tab.document > prev_doc`, or hash
+                    // fragment update on the same document). Never trust host-side optimistic
+                    // `tab.url != prev_url` set by `host.navigate()` when `prev_doc == 0`, which
+                    // would misreport a refused/stalled load as `Ok`.
+                    let doc_committed =
+                        tab.document > prev_doc || (is_hash_nav && tab.url == canonical_url);
                     if !tab.loading
                         && doc_committed
                         && !tab.url.is_empty()
@@ -1206,17 +1207,34 @@ impl BrowserSessionBackend for CefEngineBackend {
         let (final_url, title) = match resolved_tab {
             Some(pair) => pair,
             None => {
-                // Fail-Closed: if the new document never committed (e.g., stale pre-nav TabUpdate
-                // or hung redirect), check whether a newly committed document has a non-empty URL;
-                // otherwise reset to about:blank and wipe uploads/.
+                // Fail-Closed: if a new document actually committed (e.g. a heavy SPA still
+                // fetching background subresources after `on_load_start`), proceed using its
+                // authoritative URL so the mandatory post-redirect SSRF/origin check below runs.
+                // If no new document committed at all, stop the stalled load without blanking a
+                // pre-validated tab into `about:blank` (unless an unexpected non-blank URL is
+                // present) and wipe uploads/.
                 let committed_tab = self.host.tab(self.tab_id).filter(|t| {
-                    (prev_doc == 0 || t.document > prev_doc || (is_hash_nav && t.url == canonical_url))
+                    (t.document > prev_doc || (is_hash_nav && t.url == canonical_url))
                         && !t.url.trim().is_empty()
+                        && !t.url.trim().eq_ignore_ascii_case("about:blank")
                 });
                 if let Some(t) = committed_tab {
                     (t.url, t.title)
                 } else {
-                    let _ = self.host.navigate(self.tab_id, "about:blank", false);
+                    if let Some(tab) = self.host.tab(self.tab_id) {
+                        if let Some(refusal) = tab.prompts.refusal {
+                            self.cdp_delegate.clear_sandbox_uploads_and_record();
+                            return Err(BotBrowserError::Cdp(format!(
+                                "navigation refused: {}",
+                                refusal.code
+                            )));
+                        }
+                        if let Some(err) = tab.load_error {
+                            self.cdp_delegate.clear_sandbox_uploads_and_record();
+                            return Err(BotBrowserError::Cdp(format!("navigation failed: {err}")));
+                        }
+                    }
+                    self.host.stop(self.tab_id);
                     self.cdp_delegate.clear_sandbox_uploads_and_record();
                     let err = BotBrowserError::Cdp(
                         "CEF navigation failed closed: authoritative post-navigation document did not commit"

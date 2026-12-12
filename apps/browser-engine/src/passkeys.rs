@@ -358,6 +358,8 @@ pub struct TabPasskeyGate {
     /// A native failure stopped the tab's page (once).
     ended: AtomicBool,
     next_id: AtomicI32,
+    retry_count: AtomicU8,
+    pending_since: Mutex<Option<std::time::Instant>>,
     report: String,
     answer: String,
     state: Mutex<ContextState>,
@@ -376,6 +378,8 @@ impl TabPasskeyGate {
             enable_msg_id: AtomicI32::new(0),
             ended: AtomicBool::new(false),
             next_id: AtomicI32::new(0),
+            retry_count: AtomicU8::new(0),
+            pending_since: Mutex::new(None),
             report: random_token(),
             answer: random_token(),
             state: Mutex::new(ContextState::default()),
@@ -391,7 +395,8 @@ impl TabPasskeyGate {
     }
 
     fn alloc_id(&self) -> i32 {
-        let n = self.next_id.fetch_add(1, Ordering::Relaxed).rem_euclid(50_000_000);
+        // Strictly bounded to 1_500M..1_525M so notification_gate (1_525M..1_550M) never collides.
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed).rem_euclid(25_000_000);
         PASSKEY_ID_BASE + n
     }
 
@@ -484,8 +489,65 @@ impl TabPasskeyGate {
         };
         let (id, raw) = self.build_cdp(method, json!({ "enableUI": false }), None);
         self.enable_msg_id.store(id, Ordering::Release);
+        *self.pending_since.lock().unwrap() = Some(std::time::Instant::now());
         out.push(raw);
         out
+    }
+
+    /// Called when `send_dev_tools_message` returns `0` for `WebAuthn.enable` (e.g. DevTools agent
+    /// not yet attached right after `browser_host_create_browser_sync`). Reverts `ENABLE_PENDING`
+    /// back to `ENABLE_IDLE` so the next tick or command retries cleanly instead of wedging
+    /// `passkey_held` forever.
+    pub fn on_enforce_send_failed(&self) {
+        if self
+            .enable_state
+            .compare_exchange(ENABLE_PENDING, ENABLE_IDLE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            *self.pending_since.lock().unwrap() = None;
+        }
+    }
+
+    /// Retries a stalled `WebAuthn.enable` after 1.2s (up to 2 retries) and fails cleanly to
+    /// `ENABLE_FAILED` if Chromium never responds within the retry budget, preventing agent CDP
+    /// commands from waiting forever in `passkey_held`.
+    /// Returns `(retry_cdp_messages, notify_unrestricted_on_native)`.
+    pub fn pump_timeout_or_retry(&self) -> (Vec<String>, bool) {
+        if self.enable_state.load(Ordering::Acquire) != ENABLE_PENDING {
+            return (Vec::new(), false);
+        }
+        let elapsed = {
+            let guard = self.pending_since.lock().unwrap();
+            guard.map(|t| t.elapsed())
+        };
+        let Some(elapsed) = elapsed else {
+            return (Vec::new(), false);
+        };
+        if elapsed < std::time::Duration::from_millis(1200) {
+            return (Vec::new(), false);
+        }
+        let retries = self.retry_count.load(Ordering::Acquire);
+        if retries < 2 {
+            self.retry_count.fetch_add(1, Ordering::AcqRel);
+            if self
+                .enable_state
+                .compare_exchange(ENABLE_PENDING, ENABLE_IDLE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                *self.pending_since.lock().unwrap() = None;
+                return (self.enforce_messages(), false);
+            }
+            return (Vec::new(), false);
+        }
+        if self
+            .enable_state
+            .compare_exchange(ENABLE_PENDING, ENABLE_FAILED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            *self.pending_since.lock().unwrap() = None;
+            return (Vec::new(), self.native);
+        }
+        (Vec::new(), false)
     }
 
     fn build_host_reply_cdp(
@@ -546,6 +608,10 @@ impl TabPasskeyGate {
     pub fn on_reply(&self, msg_id: i32, ok: bool) -> bool {
         if self.enable_msg_id.load(Ordering::Acquire) != msg_id {
             return false;
+        }
+        *self.pending_since.lock().unwrap() = None;
+        if ok {
+            self.retry_count.store(0, Ordering::Release);
         }
         self.enable_state.store(if ok { ENABLE_ON } else { ENABLE_FAILED }, Ordering::Release);
         !ok && self.native

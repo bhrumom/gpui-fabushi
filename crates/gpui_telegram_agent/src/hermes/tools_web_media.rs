@@ -633,16 +633,38 @@ async fn resolve_and_lock_session(
     if let Some(ref guard_map) = ctx.browser_ai_guards {
         let mut guards = guard_map.lock().await;
         if !guards.contains_key(&canonical_sid) {
-            let guard = session
-                .try_begin_ai_turn()
-                .map_err(|e| HermesToolResult::err(tool_name, e.to_string()))?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+            let guard = loop {
+                if ctx.cancellation.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(HermesToolResult::err(
+                        tool_name,
+                        "CANCELLED: turn cancelled while acquiring browser session",
+                    ));
+                }
+                match session.try_begin_ai_turn() {
+                    Ok(g) => break g,
+                    Err(e) if tokio::time::Instant::now() < deadline => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(50),
+                            super::cancel_signal_notify().notified(),
+                        )
+                        .await;
+                        let _ = e;
+                    }
+                    Err(e) => return Err(HermesToolResult::err(tool_name, e.to_string())),
+                }
+            };
+            session.set_turn_cancel_flag(Some(Arc::clone(&ctx.cancellation)));
             guards.insert(canonical_sid, guard);
+        } else {
+            session.set_turn_cancel_flag(Some(Arc::clone(&ctx.cancellation)));
         }
         Ok(AcquiredBrowserSession::TurnScoped(session))
     } else {
         let guard = session
             .try_begin_standalone_step()
             .map_err(|e| HermesToolResult::err(tool_name, e.to_string()))?;
+        session.set_turn_cancel_flag(Some(Arc::clone(&ctx.cancellation)));
         Ok(AcquiredBrowserSession::Standalone(guard))
     }
 }
@@ -11401,7 +11423,12 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                         }
                         orch_res
                     }
-                    gate_res = sess.control_gate().wait_if_paused_or_cancelled(gate_info.step_index) => {
+                    gate_res = sess.control_gate().wait_if_paused_or_cancelled_with_cancel(
+                        gate_info.step_index,
+                        Some(&ctx.cancellation),
+                        Some(super::cancel_signal_notify()),
+                        Some(std::time::Duration::from_secs(300)),
+                    ) => {
                         pause_guard.armed = false;
                         sess.emit_mode_if_changed();
                         let active_qr_card_id = orchestrator

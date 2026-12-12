@@ -15965,7 +15965,11 @@ impl AppShell {
                         if ws_matches_owned { r.can_go_back } else { false },
                         if ws_matches_owned { r.can_go_forward } else { false },
                         if ws_matches_owned { r.is_loading } else { false },
-                        r.control_mode(),
+                        if ws_matches_owned {
+                            r.control_mode()
+                        } else {
+                            bot_browser::BrowserControlMode::Idle
+                        },
                         r.active_engine,
                         r.cef_surface().cloned(),
                         r.cdp_surface().cloned(),
@@ -16125,6 +16129,9 @@ impl AppShell {
                         ))
                 };
 
+                let active_tid_for_back = active_tab_id.clone();
+                let active_tid_for_fwd = active_tab_id.clone();
+                let active_tid_for_reload = active_tab_id.clone();
                 let mut left_controls = div()
                     .flex()
                     .items_center()
@@ -16138,11 +16145,21 @@ impl AppShell {
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.bot_fusion.side_panel.browser_page_menu_open = false;
                                 if let Some(ref bw) = this.browser_workspace {
-                                    bw.update(cx, |w, wcx| w.go_back(wcx));
+                                    let target_tid = active_tid_for_back.clone();
+                                    bw.update(cx, |w, wcx| {
+                                        if let Some(ref tid) = target_tid {
+                                            if w.session.active_tab_id.as_deref()
+                                                != Some(tid.as_str())
+                                            {
+                                                let _ = w.activate_tab(tid, wcx);
+                                            }
+                                        }
+                                        w.go_back(wcx);
+                                    });
                                 }
                             }),
                         ),
@@ -16155,11 +16172,21 @@ impl AppShell {
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.bot_fusion.side_panel.browser_page_menu_open = false;
                                 if let Some(ref bw) = this.browser_workspace {
-                                    bw.update(cx, |w, wcx| w.go_forward(wcx));
+                                    let target_tid = active_tid_for_fwd.clone();
+                                    bw.update(cx, |w, wcx| {
+                                        if let Some(ref tid) = target_tid {
+                                            if w.session.active_tab_id.as_deref()
+                                                != Some(tid.as_str())
+                                            {
+                                                let _ = w.activate_tab(tid, wcx);
+                                            }
+                                        }
+                                        w.go_forward(wcx);
+                                    });
                                 }
                             }),
                         ),
@@ -16176,12 +16203,20 @@ impl AppShell {
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.bot_fusion.side_panel.browser_page_menu_open = false;
                                 let force_recreate = ev.modifiers.shift;
                                 if let Some(ref bw) = this.browser_workspace {
+                                    let target_tid = active_tid_for_reload.clone();
                                     bw.update(cx, |w, wcx| {
+                                        if let Some(ref tid) = target_tid {
+                                            if w.session.active_tab_id.as_deref()
+                                                != Some(tid.as_str())
+                                            {
+                                                let _ = w.activate_tab(tid, wcx);
+                                            }
+                                        }
                                         if force_recreate {
                                             w.hard_reload(wcx);
                                         } else {
@@ -16373,6 +16408,23 @@ impl AppShell {
                                         if let Some(ref bw) = this.browser_workspace {
                                             bw.update(cx, |w, wcx| w.user_cancel_ai(wcx));
                                             this.sync_side_browser_pane_from_workspace(cx);
+                                        }
+                                        if let Some(cid) = this.stage.read(cx).active_chat_id {
+                                            if this.stop_active_local_turn(cid, cx) {
+                                                this.stage.update(cx, |st, st_cx| {
+                                                    st.set_bot_activity("idle", None);
+                                                    st_cx.notify();
+                                                });
+                                                this.sidebar.update(cx, |sb, sb_cx| {
+                                                    sb.set_typing(cid, None);
+                                                    sb.set_bot_execution_state(cid, "idle");
+                                                    sb_cx.notify();
+                                                });
+                                                this.composer.update(cx, |c, ccx| {
+                                                    c.set_agent_busy(false);
+                                                    ccx.notify();
+                                                });
+                                            }
                                         }
                                         cx.notify();
                                     }),
@@ -16591,6 +16643,7 @@ impl AppShell {
                     #[cfg(target_os = "macos")]
                     {
                         let side_panel_occluded = bw.read(cx).is_side_panel_occluded();
+                        let wk_last_error = bw.read(cx).last_error.clone();
                         let side_popover_covering = page_menu_open
                             || self.bot_fusion.side_panel.add_menu_open
                             || self.bot_fusion.side_panel.more_menu_open
@@ -16603,9 +16656,10 @@ impl AppShell {
                         let reserve_bottom_composer = maximized
                             && self.bot_fusion.side_panel.full_view_bot_dock_mode
                                 == FullViewBotDockMode::ComposerBar;
-                        let show_native = !side_popover_covering;
+                        let show_native = !side_popover_covering && wk_last_error.is_none();
                         let cached_preview = active_tab.and_then(|t| t.preview.image.clone());
                         let bw_for_canvas = bw.clone();
+                        let active_tid_for_wk = active_tab_id.clone();
                         div()
                             .id("openbot-sp-br-wkwebview-host")
                             .relative()
@@ -16631,7 +16685,16 @@ impl AppShell {
                                         canvas(
                                             |bounds, _, _| bounds,
                                             move |bounds, _, window, cx| {
+                                                let desired_tid = active_tid_for_wk.clone();
                                                 bw_for_canvas.update(cx, |this, wcx| {
+                                                    if let Some(ref tid) = desired_tid {
+                                                        if this.session.active_tab_id.as_deref()
+                                                            != Some(tid.as_str())
+                                                            && this.session.tab_by_id(tid).is_some()
+                                                        {
+                                                            let _ = this.activate_tab(tid, wcx);
+                                                        }
+                                                    }
                                                     this.sync_native_wkwebview(
                                                         window,
                                                         bounds,
@@ -16643,7 +16706,81 @@ impl AppShell {
                                         )
                                         .absolute()
                                         .inset_0(),
-                                    ),
+                                    )
+                                    .when_some(wk_last_error, |host, err_msg| {
+                                        host.child(
+                                            div()
+                                                .id("openbot-sp-br-wk-error-overlay")
+                                                .absolute()
+                                                .inset_0()
+                                                .bg(ob.bg_canvas())
+                                                .p(px(20.0))
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(10.0))
+                                                .child(crate::views::browser::openbot_browser_icon(
+                                                    crate::views::browser::OpenBotBrowserIcon::TriangleAlert,
+                                                    26.0,
+                                                    ob.warning(),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ob.text_primary())
+                                                        .child(if is_zh {
+                                                            "页面加载失败"
+                                                        } else {
+                                                            "Page failed to load"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .max_w(px(320.0))
+                                                        .text_size(px(11.5))
+                                                        .text_color(ob.text_muted())
+                                                        .child(err_msg),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("openbot-sp-br-wk-error-retry")
+                                                        .mt(px(4.0))
+                                                        .h(px(30.0))
+                                                        .px(px(14.0))
+                                                        .rounded_full()
+                                                        .bg(ob.accent())
+                                                        .hover(|s| s.bg(ob.accent_hover()))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xffffff))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(ref bw) =
+                                                                    this.browser_workspace
+                                                                {
+                                                                    bw.update(cx, |w, wcx| {
+                                                                        w.reload(wcx);
+                                                                    });
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(if is_zh {
+                                                            "重新加载"
+                                                        } else {
+                                                            "Reload"
+                                                        }),
+                                                ),
+                                        )
+                                    }),
                             )
                             .into_any_element()
                     }

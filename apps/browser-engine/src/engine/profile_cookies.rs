@@ -268,15 +268,20 @@ impl EngineManager {
             && tab.generation == generation
             && self.contexts.is_tab_ready(tab_id)
         {
-            tab.deferred_initial.store(false, Ordering::Release);
             if !url.trim().eq_ignore_ascii_case("about:blank")
-                && !tab
+                && tab
                     .clipboard_gate
                     .hold_until_root_armed(tab.prompts.agent_driven.load(Ordering::Relaxed), &url)
-                && let Some(frame) = tab.browser.main_frame()
             {
-                tab.prompts.set_pending_top_url(Some(url.clone()));
-                frame.load_url(Some(&CefString::from(url.as_str())));
+                tab.deferred_initial.store(true, Ordering::Release);
+            } else {
+                tab.deferred_initial.store(false, Ordering::Release);
+                if !url.trim().eq_ignore_ascii_case("about:blank")
+                    && let Some(frame) = tab.browser.main_frame()
+                {
+                    tab.prompts.set_pending_top_url(Some(url.clone()));
+                    frame.load_url(Some(&CefString::from(url.as_str())));
+                }
             }
         }
     }

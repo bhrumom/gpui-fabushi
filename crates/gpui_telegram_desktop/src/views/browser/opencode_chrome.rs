@@ -5145,7 +5145,8 @@ impl BrowserWorkspace {
                         .then(|| self.current_url.clone())
                     });
                 if !self.cef_host.respawn_tab(tid, fallback_url.as_deref()) {
-                    self.cef_host.reload(tid, true);
+                    self.cef_host
+                        .reload_with_fallback(tid, true, fallback_url.as_deref());
                 }
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| {
@@ -5167,8 +5168,21 @@ impl BrowserWorkspace {
             if let Some(tab) = self.session.active_tab_mut() {
                 tab.loading = true;
             }
+            let fallback_url = self
+                .session
+                .active_tab()
+                .map(|t| t.url.clone())
+                .filter(|u| !u.trim().is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+                .or_else(|| {
+                    (!self.current_url.trim().is_empty()
+                        && !self.current_url.eq_ignore_ascii_case("about:blank"))
+                    .then(|| self.current_url.clone())
+                });
             if let Some(wv) = self.active_wkwebview_mut() {
-                wv.reload_from_origin();
+                wv.reload_from_origin_or_load_url(fallback_url.as_deref());
+            } else if let Some(url) = fallback_url {
+                let key = self.active_wkwebview_tab_key();
+                self.wkwebview_pending_urls.insert(key, url);
             }
             cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             cx.notify();

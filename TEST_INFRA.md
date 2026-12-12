@@ -5309,3 +5309,34 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.52.3 Built-in Browser Black-Screen / Reload Recovery & Bot Follow-Up Hang Elimination Verification (2026-12-12, Append-Only)
+
+- **Scope**: Rebased cleanly atop `v2.52.2` (`e000e884`), fixing built-in browser black screens (where clicking Reload stayed black) and indefinite bot "Thinking..." hangs after manual browser navigation + follow-up prompts (`继续`) across the out-of-process CEF 156 sidecar (`apps/browser-engine`, `ENGINE_REVISION = 10`), shared browser runtime (`crates/bot-browser`), agent runtime (`crates/gpui_telegram_agent`), and desktop UI/shell (`crates/gpui_telegram_desktop`).
+- **Core Root Causes Eliminated**:
+  1. **CEF 156 Sidecar (`apps/browser-engine`, `ENGINE_REVISION` `9` → `10`)**:
+     - Fixed internal CDP message ID collision (`NOTIFICATION_GATE_ID_BASE` moved `1_600_000_000` → `1_525_000_000`, `TabPasskeyGate::alloc_id` bounded `1_500M..1_525M`).
+     - Added send-failure tracking and retry/release watchdogs to `TabClipboardGate` (350ms retry + 2.5s release watchdog + `take_held_first_load_for_reload`) and `TabPasskeyGate` (1.2s retry ×2 + clean `ENABLE_FAILED` fallback) so agent-driven tabs can never remain trapped on dark `about:blank` or wedge `passkey_held`.
+     - Verified `browser.main_frame()` before taking held first-load URL in `TabCdpObserver`, preserved `deferred_initial` across `TabDisplayHandler` and `profile_cookies.rs` so `about:blank` never clobbers `snap.url`/`snap.title`, registered adopted OSR popups via `ContextPool::register_default_tab`, gated macOS `shared_texture` on `mach_port != 0`, inserted agent-driven tabs into `unthrottled_tabs` before `on_tab_opened`, enforced `--force-color-profile=srgb` on macOS, and upgraded `HostMsg::Reload` to release held URLs and call `lifecycle::force_cef_relayout_and_repaint`.
+  2. **Browser Host & Bridge (`crates/bot-browser`)**:
+     - Added multi-subscriber waker fan-out (`register_waker`/`unregister_waker`), gated `SetVisibleTabs`/`FocusTab` on `ui_visible`, mapped `EngineMsg::ControlledPermissionRefused` to visible `load_error` + `refusal`, added `reload_with_fallback` and non-blank URL memory for `respawn_tab`, required authoritative document commit (`tab.document > prev_doc || is_hash_nav`) in `CefEngineBackend::navigate` without wiping stalled tabs to `about:blank`, raised `AGENT_UNTHROTTLED_IDLE_LEASE` to 20s, validated 4-BPP IOSurface pixel format + `RGBA` swap in `MachReceiver`, and added `BrowserControlGate::wait_if_paused_or_cancelled_with_cancel` with atomic `Notify` registration, 250ms poll fallback, and finite timeout.
+  3. **Agent Turn & Browser Cancellation (`crates/gpui_telegram_agent`)**:
+     - Wired session `cancel_flag` directly into `start_turn_stream_with_handle`'s `tokio::select!`, bounded `managed.turn_lock` acquisition to 15s, added 90s SSE idle timeout + 120s non-SSE HTTP body read timeout across all 5 provider handlers, added 180s deadline + 250ms cancel poll to `OriginApprovalGate::request_and_wait`, wired `turn_cancel_flag` + 300s safety deadline + 5s backend metadata timeouts into `BrowserAutomationSession` (`prepare_step`, `request_structured_takeover_and_wait`, `wait_for_qr_assist_or_resume`), and wired `ctx.cancellation` + 1.5s handoff retry into `tools_web_media.rs`.
+  4. **Desktop Browser Workspace, macOS `WKWebView` & Shell Turn Handoff (`crates/gpui_telegram_desktop`)**:
+     - Filtered `"about:blank"` across `BrowserTabEntry::{display_title,preview_title}`, `sync_from_cef_surface`, `sync_live_bot_session`, `FrameUpdated`, `cdp_surface`, `drain_wkwebview_events_for_tab`, and `WkWebViewBackend::current_url`.
+     - Fixed `BrowserWorkspace::reload` and `hard_reload` to clear `controlled_permission_refused` agent lock on user reload, use `reload_with_fallback` / `reload_or_load_url`, reconnect CEF if disconnected, and clear stale `RenderImage` on respawn.
+     - Fixed macOS `WKWebView` split-brain on bot bind via `rekey_wkwebview_tab` with mutable listener key cells, flushed `wkwebview_pending_urls` on mounted webviews, enabled `bring_to_front_on_show`, bounded all 5 `WkWebViewBackend` `oneshot` awaits & `SingleFlightNavBackend` lock to `DEFAULT_NAV_TIMEOUT` / 20s, and added visible `last_error` + Reload overlay.
+     - Fixed dead-code `engine.cancel_session` in `spawn_local_fabushi_turn_with_attachments_in_thread`, tracked `active_local_turn_sessions`, wired red `● 停止` pill to cancel both browser AI and active local turn, auto-unblocked stale takeover gates on fresh user follow-up prompts, and synced native browser backend factory across CEF Ready/Uninstall transitions.
+- **Automated Verification Executed (Post-Rebase atop `v2.52.2`, `CARGO_BUILD_JOBS=2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p bot-browser --lib -- --test-threads=2`: **43 / 43 PASS**.
+  - `cargo test --offline -p gpui_telegram_agent --lib hermes::browser -- --test-threads=2`: **4 / 4 PASS** (`0.29s`).
+  - `cargo test --offline -p gpui_telegram_desktop --lib views::browser::openbot_session::tests -- --test-threads=2`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **12 / 12 PASS** (verifying `v2.52.3` `whats_new_releases.json` top entry and strictly `Fabushi` branding).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`v2.52.3`, `0` errors).
+- **Mandatory Delivery Guardrails (Post-Rebase `v2.52.3`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

@@ -943,6 +943,12 @@ impl ContextPool {
         }
     }
 
+    /// Registers an adopted OSR popup created inside the default `CefRequestContext` so
+    /// `is_tab_ready`, `HostMsg::Navigate`, `HostMsg::Reload`, history, and CDP commands work.
+    pub fn register_default_tab(&mut self, tab_id: u64) {
+        self.default_tabs.insert(tab_id);
+    }
+
     /// Fail-closed readiness check for any tab (`#281` & `#292`):
     /// - `false` for any unknown, closed, uninitialized, failed-pref, or proxy-suspended tab;
     /// - `true` for live `ContextKind::Default` tabs;

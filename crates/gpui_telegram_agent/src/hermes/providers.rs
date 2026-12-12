@@ -6403,12 +6403,8 @@ impl ProviderRouter {
                 .unwrap_or(true);
 
         if !is_sse {
-            let body = resp.text().await.map_err(|e| {
-                ProviderError::Transport(format!(
-                    "Read Vertex body failed: {}",
-                    fabushi_harness::gateway::format_reqwest_error_chain(&e)
-                ))
-            })?;
+            let body =
+                read_response_text_with_timeout(resp, stream_tx, "Read Vertex body failed").await?;
             let parsed = parse_gemini_response_json(&cfg.id, &wire_req.model, &body)
                 .map_err(|e| ProviderError::Protocol(e.to_string()))?;
             let mut out = unified_to_provider_response(parsed, ApiMode::GoogleVertex);
@@ -8598,34 +8594,71 @@ fn parse_google_retry_delay_secs(raw_body: &str) -> Option<u64> {
     None
 }
 
+const SSE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn read_response_text_with_timeout(
+    resp: reqwest::Response,
+    stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
+    context: &str,
+) -> Result<String, ProviderError> {
+    let read_fut = tokio::time::timeout(HTTP_BODY_READ_TIMEOUT, resp.text());
+    let timed = if let Some(tx) = stream_tx {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                return Err(ProviderError::Transport("Stream client disconnected".to_string()));
+            }
+            res = read_fut => res,
+        }
+    } else {
+        read_fut.await
+    };
+    match timed {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(ProviderError::Transport(format!(
+            "{context}: {}",
+            fabushi_harness::gateway::format_reqwest_error_chain(&e)
+        ))),
+        Err(_) => Err(ProviderError::Transport(format!(
+            "{context}: response body read timed out after {}s",
+            HTTP_BODY_READ_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
 async fn read_next_sse_chunk(
     resp: &mut reqwest::Response,
     raw_bytes: &mut Vec<u8>,
     stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
     context: &str,
 ) -> Result<bool, ProviderError> {
-    let chunk_opt = if let Some(tx) = stream_tx {
+    let chunk_fut = tokio::time::timeout(SSE_CHUNK_IDLE_TIMEOUT, resp.chunk());
+    let timed = if let Some(tx) = stream_tx {
         tokio::select! {
             biased;
             _ = tx.closed() => {
                 return Err(ProviderError::Transport("Stream client disconnected".to_string()));
             }
-            res = resp.chunk() => {
-                res.map_err(|e| {
-                    ProviderError::Transport(format!(
-                        "{context}: {}",
-                        fabushi_harness::gateway::format_reqwest_error_chain(&e)
-                    ))
-                })?
-            }
+            res = chunk_fut => res,
         }
     } else {
-        resp.chunk().await.map_err(|e| {
-            ProviderError::Transport(format!(
+        chunk_fut.await
+    };
+    let chunk_opt = match timed {
+        Ok(Ok(opt)) => opt,
+        Ok(Err(e)) => {
+            return Err(ProviderError::Transport(format!(
                 "{context}: {}",
                 fabushi_harness::gateway::format_reqwest_error_chain(&e)
-            ))
-        })?
+            )));
+        }
+        Err(_) => {
+            return Err(ProviderError::Transport(format!(
+                "{context}: stream stalled with no SSE data for {}s",
+                SSE_CHUNK_IDLE_TIMEOUT.as_secs()
+            )));
+        }
     };
     if let Some(chunk) = chunk_opt {
         raw_bytes.extend_from_slice(&chunk);
@@ -9329,12 +9362,7 @@ async fn execute_chat_completions(
             .unwrap_or(true);
 
     if !is_sse {
-        let body = resp.text().await.map_err(|e| {
-            ProviderError::Transport(format!(
-                "Read body failed: {}",
-                fabushi_harness::gateway::format_reqwest_error_chain(&e)
-            ))
-        })?;
+        let body = read_response_text_with_timeout(resp, stream_tx, "Read body failed").await?;
         return parse_chat_completions_json(&cfg.id, &wire_req.model, &body);
     }
 
@@ -10007,12 +10035,8 @@ async fn execute_codex_responses(
             .unwrap_or(true);
 
     if !is_sse {
-        let body = resp.text().await.map_err(|e| {
-            ProviderError::Transport(format!(
-                "Read Codex body failed: {}",
-                fabushi_harness::gateway::format_reqwest_error_chain(&e)
-            ))
-        })?;
+        let body =
+            read_response_text_with_timeout(resp, stream_tx, "Read Codex body failed").await?;
         let parsed = parse_codex_responses_json(&cfg.id, &wire_req.model, &body)?;
         emit_provider_response_stream_events(&parsed, stream_tx).await;
         return Ok(parsed);
@@ -10986,12 +11010,8 @@ async fn execute_anthropic_messages(
             .unwrap_or(true);
 
     if !is_sse {
-        let body = resp.text().await.map_err(|e| {
-            ProviderError::Transport(format!(
-                "Read Anthropic body failed: {}",
-                fabushi_harness::gateway::format_reqwest_error_chain(&e)
-            ))
-        })?;
+        let body =
+            read_response_text_with_timeout(resp, stream_tx, "Read Anthropic body failed").await?;
         return parse_anthropic_messages_json(&cfg.id, &wire_req.model, &body);
     }
 
@@ -11671,12 +11691,8 @@ async fn execute_gemini_generate_content(
             .unwrap_or(true);
 
     if !is_sse {
-        let body = resp.text().await.map_err(|e| {
-            ProviderError::Transport(format!(
-                "Read Gemini body failed: {}",
-                fabushi_harness::gateway::format_reqwest_error_chain(&e)
-            ))
-        })?;
+        let body =
+            read_response_text_with_timeout(resp, stream_tx, "Read Gemini body failed").await?;
         let parsed = parse_gemini_response_json(&cfg.id, &wire_req.model, &body)
             .map_err(|e| ProviderError::Protocol(e.to_string()))?;
         let out = unified_to_provider_response(parsed, ApiMode::GeminiGenerateContent);

@@ -396,12 +396,16 @@ pub struct CefEngineSurface {
     palette: TdesktopThemePalette,
     language_id: String,
     wake_generation: u64,
+    waker_slot_id: u64,
     last_host_state_generation: u64,
     last_frame_notify_at: Instant,
     visible: bool,
     last_user_input_at: Instant,
     dismissed_download_banner: Option<(String, DownloadState)>,
 }
+
+static NEXT_CEF_SURFACE_WAKER_SLOT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 impl EventEmitter<CefEngineSurfaceEvent> for CefEngineSurface {}
 
@@ -417,7 +421,10 @@ impl CefEngineSurface {
         let surface_frame = host.tab_surface(tab_id);
         let initial_ready = host.status().is_ready();
         let initial_state_gen = host.state_generation();
+        let waker_slot_id =
+            NEXT_CEF_SURFACE_WAKER_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cx.on_release(|this: &mut Self, cx: &mut App| {
+            this.host.unregister_waker(this.waker_slot_id);
             if let Some(prev) = this.rendered_frame.take() {
                 crate::ui::drop_exclusive_image_app(cx, prev);
             }
@@ -450,6 +457,7 @@ impl CefEngineSurface {
             palette,
             language_id,
             wake_generation: 0,
+            waker_slot_id,
             last_host_state_generation: initial_state_gen,
             last_frame_notify_at: Instant::now() - Duration::from_secs(1),
             visible: true,
@@ -524,7 +532,7 @@ impl CefEngineSurface {
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = tx.unbounded_send(());
         });
-        self.host.set_waker(waker);
+        self.host.register_waker(self.waker_slot_id, waker);
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             while rx.next().await.is_some() {
@@ -844,33 +852,41 @@ impl CefEngineSurface {
     }
 
     fn sync_latest_frame_inner(&mut self) -> (bool, Option<Arc<RenderImage>>) {
+        let mut replaced_stale_frame: Option<Arc<RenderImage>> = None;
         let host_sf = self.host.tab_surface(self.tab_id);
         match (&self.surface_frame, &host_sf) {
             (Some(cur), Some(latest)) if Arc::ptr_eq(cur, latest) => {}
             (_, Some(latest)) => {
                 // Tab surface was newly created or replaced by `respawn_tab` on the exact same
-                // `tab_id`: rebind immediately and reset generation so the first new frame renders.
+                // `tab_id`: rebind immediately, clear any stale/blank previous frame so the
+                // loading state and `missing_frame_kick` watchdog work cleanly.
                 self.surface_frame = Some(Arc::clone(latest));
                 self.rendered_generation = 0;
                 self.last_aspect_repair_at = None;
+                replaced_stale_frame = self.rendered_frame.take();
+                self.cached_frame_key = None;
+                self.frame_pixel_size = None;
             }
             (Some(_), None) => {
                 self.surface_frame = None;
-                return (false, None);
+                replaced_stale_frame = self.rendered_frame.take();
+                self.cached_frame_key = None;
+                self.frame_pixel_size = None;
+                return (replaced_stale_frame.is_some(), replaced_stale_frame);
             }
             (None, None) => return (false, None),
         }
         let Some(sf) = self.surface_frame.as_ref() else {
-            return (false, None);
+            return (replaced_stale_frame.is_some(), replaced_stale_frame);
         };
         let generation = sf.generation();
         if generation == 0
             || (generation == self.rendered_generation && self.rendered_frame.is_some())
         {
-            return (false, None);
+            return (replaced_stale_frame.is_some(), replaced_stale_frame);
         }
         let Some(frame) = sf.latest() else {
-            return (false, None);
+            return (replaced_stale_frame.is_some(), replaced_stale_frame);
         };
         if self.rendered_frame.is_some()
             && self
@@ -883,8 +899,12 @@ impl CefEngineSurface {
         }
         let key = CachedFrameKey::from_surface_frame(sf, &frame);
         match bgra_frame_into_render_image(frame) {
-            Ok((img, dims)) => (true, self.install_rendered_frame(img, dims, generation, key)),
-            Err(_) => (false, None),
+            Ok((img, dims)) => (
+                true,
+                self.install_rendered_frame(img, dims, generation, key)
+                    .or(replaced_stale_frame),
+            ),
+            Err(_) => (replaced_stale_frame.is_some(), replaced_stale_frame),
         }
     }
 

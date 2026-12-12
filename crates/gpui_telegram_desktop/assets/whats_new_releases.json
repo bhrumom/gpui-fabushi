@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.52.3",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底根治内置浏览器偶发黑屏且点击刷新依然黑屏的全链路问题（同步升级 CEF 156 浏览器引擎至修订版 `rev 10`）：修复代理标签页首跳在剪贴板/Passkey 门控初始化阶段被永久卡死在 `about:blank`、内部 CDP 消息 ID 区间碰撞（`1_600_000_000` 冲突）、受控权限拒绝静默失败且未清除、以及点击刷新对 `about:blank` 执行空操作且未触发真实 Viz 表面重绘的根因；同时加固 macOS 共享 IOSurface 像素格式校验与 sRGB 色彩配置、多表面唤醒订阅槽位以及 `WKWebView` 空白页兜底加载、分裂标签绑定与错误可见重试层。",
+            "彻底修复用户在内置浏览器手动打开页面并发送「继续」后助手回复一句即永久卡在「正在思考…」的根因：打通新消息接管与侧栏红色「停止」按钮对进行中会话的真实取消信号链路，在用户发出后续指令时自动解除遗留的接管暂停门控，消除多处 `BrowserControlGate` / `OriginApprovalGate` 无限等待与无超时 SSE/HTTP 响应读取、以及 `WKWebView` 导航通道无界等待和单飞锁长时间阻塞问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated built-in browser black-screen states where clicking reload remained black (upgrading the bundled CEF 156 browser engine to revision `10`): fixed agent-driven first-load hangs trapped on `about:blank` behind clipboard/Passkey CDP gates, fixed an internal CDP ID range collision at `1_600_000_000`, surfaced controlled-permission refusals with clean user-reload escape, upgraded reload to recover blank tabs and force a genuine Viz surface relayout, hardened macOS IOSurface pixel format checks with sRGB enforcement, added multi-subscriber frame waker slots, and fixed macOS `WKWebView` blank-URL reload recovery, tab-key split-brain on agent bind, and visible load-error retry overlays.",
+            "Fixed bot turns hanging indefinitely in 'Thinking…' after the user manually opens a page in the built-in browser and sends a follow-up ('Continue'): wired real session cancellation and previous-turn handoff on follow-up messages and the red Stop pill, automatically released stale browser takeover gates on fresh user prompts, and added bounded cancellation wakeups and deadlines across browser control gates, origin approvals, SSE/HTTP response reads, and `WKWebView` navigation channels."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.52.2",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.2",

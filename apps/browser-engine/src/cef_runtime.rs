@@ -380,8 +380,16 @@ wrap_app! {
             // Linux stays on `--password-store=basic` because Secret Service / KWallet can prompt
             // or stall when a keyring is locked or absent on desktop/headless Linux.
             #[cfg(target_os = "macos")]
-            if crate::mac_app::cookie_key() == crate::mac_app::CookieKey::Mock {
-                cmd.append_switch(Some(&"use-mock-keychain".into()));
+            {
+                if crate::mac_app::cookie_key() == crate::mac_app::CookieKey::Mock {
+                    cmd.append_switch(Some(&"use-mock-keychain".into()));
+                }
+                // Keep OSR shared IOSurfaces in 8-bit SDR BGRA8 on macOS XDR/HDR displays so
+                // MachReceiver's 4-byte-per-pixel copy never hits 10-bit/F16 pixel formats.
+                cmd.append_switch_with_value(
+                    Some(&"force-color-profile".into()),
+                    Some(&"srgb".into()),
+                );
             }
             #[cfg(target_os = "linux")]
             cmd.append_switch_with_value(Some(&"password-store".into()), Some(&"basic".into()));

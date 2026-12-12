@@ -3126,8 +3126,14 @@ extern "C" fn nav_did_fail(
             };
             // NSURLErrorCancelled (-999) happens on normal fast redirects/back clicks;
             // WebKitErrorFrameLoadInterruptedByPolicyChange (102) happens when a navigation becomes a download.
+            // Still clear `is_loading`, advance `nav_seq`, and wake `nav_notify` so a waiting
+            // `WkWebViewBackend::navigate` call does not hang for the full 15s timeout.
             if err_code == -999 || err_code == 102 {
+                shared.is_loading.store(false, Ordering::Release);
                 sync_shared_nav_snapshot(shared, webview);
+                shared.nav_seq.fetch_add(1, Ordering::AcqRel);
+                shared.nav_notify.notify_waiters();
+                shared.push_event(WkWebViewEvent::LoadingChanged { is_loading: false });
                 return;
             }
             let err_msg = nserror_to_string(error);
@@ -3169,6 +3175,7 @@ extern "C" fn nav_process_terminated(this: &Object, _cmd: Sel, webview: *mut Obj
                 url,
                 error: err_msg,
             });
+            shared.push_event(WkWebViewEvent::LoadingChanged { is_loading: false });
         }
     }
 }
@@ -5516,8 +5523,7 @@ impl EmbeddedWkWebView {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
-                    bring_to_front_on_show: config.inject_telegram_proxy
-                        || config.require_isolated_data_store,
+                    bring_to_front_on_show: true,
                     is_hidden: true,
                     last_frame: None,
                     last_alpha: Some(1.0),
@@ -5749,20 +5755,66 @@ impl EmbeddedWkWebView {
     }
 
     pub fn reload(&mut self) {
-        if self.webview.is_null() {
-            return;
-        }
-        unsafe {
-            let _: *mut Object = msg_send![self.webview, reload];
-        }
+        self.reload_or_load_url(None);
     }
 
     pub fn reload_from_origin(&mut self) {
+        self.reload_from_origin_or_load_url(None);
+    }
+
+    /// Reloads the live `WKWebView`, or explicitly loads `fallback_url` (or `self.loaded_url`)
+    /// whenever `WKWebView.URL` is `nil` or `about:blank` (where `[WKWebView reload]` is a
+    /// silent no-op after a provisional navigation failure or WebContent termination).
+    pub fn reload_or_load_url(&mut self, fallback_url: Option<&str>) {
+        self.reload_inner(false, fallback_url);
+    }
+
+    pub fn reload_from_origin_or_load_url(&mut self, fallback_url: Option<&str>) {
+        self.reload_inner(true, fallback_url);
+    }
+
+    fn reload_inner(&mut self, from_origin: bool, fallback_url: Option<&str>) {
         if self.webview.is_null() {
             return;
         }
+        let live_url = unsafe {
+            let url_obj: *mut Object = msg_send![self.webview, URL];
+            if url_obj.is_null() {
+                String::new()
+            } else {
+                let abs: *mut Object = msg_send![url_obj, absoluteString];
+                nsstring_to_rust(abs)
+            }
+        };
+        let is_blank =
+            live_url.trim().is_empty() || live_url.trim().eq_ignore_ascii_case("about:blank");
+        if is_blank {
+            let target = fallback_url
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+                .map(str::to_string)
+                .or_else(|| {
+                    let prev = self.loaded_url.trim();
+                    (!prev.is_empty() && !prev.eq_ignore_ascii_case("about:blank"))
+                        .then(|| prev.to_string())
+                })
+                .or_else(|| {
+                    let cur = self.shared.current_url.read().clone();
+                    let t = cur.trim();
+                    (!t.is_empty() && !t.eq_ignore_ascii_case("about:blank"))
+                        .then(|| t.to_string())
+                });
+            if let Some(url) = target {
+                self.load_url(&url);
+                return;
+            }
+        }
         unsafe {
-            let _: *mut Object = msg_send![self.webview, reloadFromOrigin];
+            if from_origin {
+                let _: *mut Object = msg_send![self.webview, reloadFromOrigin];
+            } else {
+                let _: *mut Object = msg_send![self.webview, reload];
+            }
         }
     }
 
@@ -7757,14 +7809,21 @@ impl BrowserSessionBackend for WkWebViewBackend {
             });
         });
 
-        match dispatch_rx.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
+        match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, dispatch_rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => {
                 self.record_op("navigate", url, started, false, Some(e.to_string()));
                 return Err(e);
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 let err = BotBrowserError::Cdp("navigation dispatch cancelled".to_string());
+                self.record_op("navigate", url, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            Err(_) => {
+                let err = BotBrowserError::Cdp(format!(
+                    "WKWebView navigation dispatch timed out for {url}"
+                ));
                 self.record_op("navigate", url, started, false, Some(err.to_string()));
                 return Err(err);
             }
@@ -7861,9 +7920,10 @@ impl BrowserSessionBackend for WkWebViewBackend {
             });
         });
 
-        let res = match rx.await {
-            Ok(r) => r,
-            Err(_) => Err(BotBrowserError::Cdp("go_back channel closed".to_string())),
+        let res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(BotBrowserError::Cdp("go_back channel closed".to_string())),
+            Err(_) => Err(BotBrowserError::Cdp("WKWebView go_back timed out".to_string())),
         };
         self.record_op(
             "go_back",
@@ -7917,9 +7977,10 @@ impl BrowserSessionBackend for WkWebViewBackend {
             });
         });
 
-        let res = match rx.await {
-            Ok(r) => r,
-            Err(_) => Err(BotBrowserError::Cdp("go_forward channel closed".to_string())),
+        let res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(BotBrowserError::Cdp("go_forward channel closed".to_string())),
+            Err(_) => Err(BotBrowserError::Cdp("WKWebView go_forward timed out".to_string())),
         };
         self.record_op(
             "go_forward",
@@ -7944,6 +8005,11 @@ impl BrowserSessionBackend for WkWebViewBackend {
         self.ensure_alive()?;
         let id = self.shared.id;
         let shared_clone = Arc::clone(&self.shared);
+        let fallback_url = {
+            let cur = self.shared.current_url.read().clone();
+            let t = cur.trim();
+            (!t.is_empty() && !t.eq_ignore_ascii_case("about:blank")).then(|| t.to_string())
+        };
         let (tx, rx) = oneshot::channel::<Result<(), BotBrowserError>>();
 
         run_on_main_thread(move || {
@@ -7960,15 +8026,43 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     return;
                 };
                 unsafe {
+                    let url_obj: *mut Object = msg_send![handles.webview, URL];
+                    let live = if url_obj.is_null() {
+                        String::new()
+                    } else {
+                        let abs: *mut Object = msg_send![url_obj, absoluteString];
+                        nsstring_to_rust(abs)
+                    };
+                    let is_blank =
+                        live.trim().is_empty() || live.trim().eq_ignore_ascii_case("about:blank");
+                    if is_blank {
+                        if let Some(ref target) = fallback_url {
+                            let ns_str = alloc_nsstring(target);
+                            let ns_url: *mut Object =
+                                msg_send![class!(NSURL), URLWithString: ns_str];
+                            let _: () = msg_send![ns_str, release];
+                            if !ns_url.is_null() {
+                                let req: *mut Object =
+                                    msg_send![class!(NSURLRequest), requestWithURL: ns_url];
+                                if !req.is_null() {
+                                    let _: *mut Object =
+                                        msg_send![handles.webview, loadRequest: req];
+                                    let _ = tx.send(Ok(()));
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     let _: *mut Object = msg_send![handles.webview, reload];
                     let _ = tx.send(Ok(()));
                 }
             });
         });
 
-        let res = match rx.await {
-            Ok(r) => r,
-            Err(_) => Err(BotBrowserError::Cdp("reload channel closed".to_string())),
+        let res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(BotBrowserError::Cdp("reload channel closed".to_string())),
+            Err(_) => Err(BotBrowserError::Cdp("WKWebView reload timed out".to_string())),
         };
         self.record_op(
             "reload",
@@ -7992,9 +8086,17 @@ impl BrowserSessionBackend for WkWebViewBackend {
         self.ensure_alive()?;
         if let Ok(val) = self.eval_js("String(window.location.href || '')").await {
             if let Some(s) = val.as_str() {
-                if !s.is_empty() {
-                    *self.shared.current_url.write() = s.to_string();
-                    return Ok(s.to_string());
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if !trimmed.eq_ignore_ascii_case("about:blank") {
+                        *self.shared.current_url.write() = trimmed.to_string();
+                        return Ok(trimmed.to_string());
+                    }
+                    let prev = self.shared.current_url.read().clone();
+                    if !prev.trim().is_empty() && !prev.trim().eq_ignore_ascii_case("about:blank") {
+                        return Ok(prev);
+                    }
+                    return Ok(trimmed.to_string());
                 }
             }
         }
@@ -9185,6 +9287,12 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 "hard_reload" | "restart_tab" => {
                     let id = self.shared.id;
                     let shared_clone = Arc::clone(&self.shared);
+                    let fallback_url = {
+                        let cur = self.shared.current_url.read().clone();
+                        let t = cur.trim();
+                        (!t.is_empty() && !t.eq_ignore_ascii_case("about:blank"))
+                            .then(|| t.to_string())
+                    };
                     let (tx, rx) = oneshot::channel::<Result<(), BotBrowserError>>();
                     run_on_main_thread(move || {
                         if !shared_clone.alive.load(Ordering::Acquire) {
@@ -9209,16 +9317,48 @@ impl BrowserSessionBackend for WkWebViewBackend {
                             }
                             unsafe {
                                 let _: () = msg_send![handles.webview, stopLoading];
+                                let url_obj: *mut Object = msg_send![handles.webview, URL];
+                                let live = if url_obj.is_null() {
+                                    String::new()
+                                } else {
+                                    let abs: *mut Object = msg_send![url_obj, absoluteString];
+                                    nsstring_to_rust(abs)
+                                };
+                                let is_blank = live.trim().is_empty()
+                                    || live.trim().eq_ignore_ascii_case("about:blank");
+                                if is_blank {
+                                    if let Some(ref target) = fallback_url {
+                                        let ns_str = alloc_nsstring(target);
+                                        let ns_url: *mut Object =
+                                            msg_send![class!(NSURL), URLWithString: ns_str];
+                                        let _: () = msg_send![ns_str, release];
+                                        if !ns_url.is_null() {
+                                            let req: *mut Object = msg_send![
+                                                class!(NSURLRequest),
+                                                requestWithURL: ns_url
+                                            ];
+                                            if !req.is_null() {
+                                                let _: *mut Object =
+                                                    msg_send![handles.webview, loadRequest: req];
+                                                let _ = tx.send(Ok(()));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
                                 let _: *mut Object = msg_send![handles.webview, reloadFromOrigin];
                             }
                             let _ = tx.send(Ok(()));
                         });
                     });
-                    match rx.await {
-                        Ok(Ok(())) => Ok("Hard-reloaded WKWebView tab from origin.".to_string()),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err(BotBrowserError::Cdp(
+                    match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
+                        Ok(Ok(Ok(()))) => Ok("Hard-reloaded WKWebView tab from origin.".to_string()),
+                        Ok(Ok(Err(e))) => Err(e),
+                        Ok(Err(_)) => Err(BotBrowserError::Cdp(
                             "WKWebView hard_reload channel closed".to_string(),
+                        )),
+                        Err(_) => Err(BotBrowserError::Cdp(
+                            "WKWebView hard_reload timed out".to_string(),
                         )),
                     }
                 }

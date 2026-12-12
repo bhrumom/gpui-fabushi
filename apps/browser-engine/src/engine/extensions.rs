@@ -522,6 +522,7 @@ impl EngineManager {
             self.permissions.clone(),
             None,
             favicon,
+            Arc::new(AtomicBool::new(false)),
             null_out.clone(),
             self.events.clone(),
         );
@@ -1200,7 +1201,9 @@ impl EngineManager {
                 t.prompts.clear_media_gate_allows();
                 // Agent-driven tabs permanently refuse WebAuthn/passkeys (`chromium.ts:834-845`).
                 for raw in t.passkeys.enforce_messages() {
-                    t.host.send_dev_tools_message(Some(raw.as_bytes()));
+                    if t.host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+                        t.passkeys.on_enforce_send_failed();
+                    }
                 }
                 // Agent-driven tabs may never navigate to `chrome-extension://` pages.
                 t.allowed_ext_ids.lock().unwrap().clear();
@@ -1232,7 +1235,9 @@ impl EngineManager {
             return Some(msg);
         }
         for raw in t.passkeys.enforce_messages() {
-            t.host.send_dev_tools_message(Some(raw.as_bytes()));
+            if t.host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+                t.passkeys.on_enforce_send_failed();
+            }
         }
         // A command after held ones waits behind them, so the tab's commands keep their order.
         if self.passkey_held.iter().any(|held| held_tab(held) == Some(tab_id)) {

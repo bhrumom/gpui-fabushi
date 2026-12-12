@@ -130,7 +130,7 @@ fn last_painted_matches_view(t: &ManagedTab) -> bool {
 /// hidden-tab resize or dropped Viz frame). Briefly nudging `width_pt` by 1pt across two
 /// synchronous `was_resized()` calls breaks the same-rect early return without issuing CDP
 /// emulation calls.
-fn force_cef_relayout_and_repaint(t: &ManagedTab) {
+pub(super) fn force_cef_relayout_and_repaint(t: &ManagedTab) {
     let orig_w = {
         let mut v = t.view_state.lock().unwrap();
         let orig = v.width_pt;

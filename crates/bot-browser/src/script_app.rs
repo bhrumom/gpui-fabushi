@@ -967,15 +967,42 @@ impl BrowserControlGate {
         &self,
         step_idx: usize,
     ) -> Result<(), BotBrowserError> {
+        self.wait_if_paused_or_cancelled_with_cancel(step_idx, None, None, None)
+            .await
+    }
+
+    /// Waits while paused in `WaitingForTakeover` / `UserTakeover`, exiting immediately if:
+    /// - this gate is cancelled (`user_cancel_ai`),
+    /// - an external turn `cancel_flag` flips to `true` (woken via `cancel_notify`), or
+    /// - an optional safety `timeout` expires (preventing permanent hangs when no UI resume arrives).
+    pub async fn wait_if_paused_or_cancelled_with_cancel(
+        &self,
+        step_idx: usize,
+        external_cancel: Option<&AtomicBool>,
+        cancel_notify: Option<&tokio::sync::Notify>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(), BotBrowserError> {
         let _waiter_guard = self.register_waiter();
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            let ext_notified = cancel_notify.map(|cn| cn.notified());
+            tokio::pin!(ext_notified);
+            if let Some(en) = ext_notified.as_mut().as_pin_mut() {
+                en.enable();
+            }
+
             if self.cancelled.load(Ordering::Acquire) {
                 return Err(BotBrowserError::ControlCancelled(format!(
                     "cancelled at step {step_idx}"
+                )));
+            }
+            if external_cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(BotBrowserError::ControlCancelled(format!(
+                    "turn cancelled while paused at step {step_idx}"
                 )));
             }
 
@@ -988,7 +1015,51 @@ impl BrowserControlGate {
                 return Ok(());
             }
 
-            notified.await;
+            let await_ext = async {
+                if let Some(en) = ext_notified.as_mut().as_pin_mut() {
+                    en.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            if let Some(dl) = deadline {
+                if tokio::time::Instant::now() >= dl {
+                    return Err(BotBrowserError::ControlCancelled(format!(
+                        "timed out waiting for user takeover resume at step {step_idx}"
+                    )));
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = await_ext => {}
+                    _ = async {
+                        if external_cancel.is_some() {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                    _ = tokio::time::sleep_until(dl) => {
+                        return Err(BotBrowserError::ControlCancelled(format!(
+                            "timed out waiting for user takeover resume at step {step_idx}"
+                        )));
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = await_ext => {}
+                    _ = async {
+                        if external_cancel.is_some() {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
         }
     }
 }
@@ -5569,4 +5640,51 @@ mod hardening_tests {
             .iter()
             .any(|op| op.starts_with("click:")));
     }
+
+    #[tokio::test]
+    async fn control_gate_wait_wakes_immediately_on_external_cancel_and_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let gate = Arc::new(BrowserControlGate::new());
+        gate.request_takeover("Login required".to_string());
+
+        // 1. Finite timeout breaks out cleanly instead of hanging forever.
+        let timed_out = gate
+            .wait_if_paused_or_cancelled_with_cancel(
+                0,
+                None,
+                None,
+                Some(Duration::from_millis(40)),
+            )
+            .await;
+        assert!(timed_out.is_err(), "paused gate must exit on timeout");
+
+        // 2. External turn cancellation wakes a paused gate immediately.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let flag_bg = Arc::clone(&cancel_flag);
+        let notify_bg = Arc::clone(&cancel_notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            flag_bg.store(true, Ordering::SeqCst);
+            notify_bg.notify_waiters();
+        });
+        let started = std::time::Instant::now();
+        let res = gate
+            .wait_if_paused_or_cancelled_with_cancel(
+                1,
+                Some(&cancel_flag),
+                Some(&cancel_notify),
+                Some(Duration::from_secs(5)),
+            )
+            .await;
+        assert!(res.is_err(), "external cancel must abort paused gate wait");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "external cancel must wake immediately, elapsed={:?}",
+            started.elapsed()
+        );
+    }
 }
+

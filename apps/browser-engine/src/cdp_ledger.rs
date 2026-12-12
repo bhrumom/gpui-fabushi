@@ -562,6 +562,7 @@ wrap_dev_tools_message_observer! {
         permissions: Arc<crate::permissions::PermissionTracker>,
         downloads: Arc<crate::downloads::Downloads>,
         download_gen: u64,
+        deferred_initial: Arc<std::sync::atomic::AtomicBool>,
         extensions_active: bool,
         events: std::sync::mpsc::Sender<crate::Event>,
         out_tx: Output,
@@ -590,9 +591,13 @@ wrap_dev_tools_message_observer! {
                     if let Some(rm) = self.clipboard_gate.on_reply(message_id, success != 0, body.as_ref()) {
                         self.send_all(browser.as_deref(), vec![rm]);
                     }
-                    if let Some(url) = self.clipboard_gate.take_first_load()
-                        && let Some(frame) = browser.as_deref().and_then(cef::ImplBrowser::main_frame)
+                    // Verify `main_frame()` BEFORE taking the held first-load URL so a transient
+                    // `None` frame can never permanently discard the initial navigation.
+                    if let Some(frame) = browser.as_deref().and_then(cef::ImplBrowser::main_frame)
+                        && let Some(url) = self.clipboard_gate.take_first_load()
                     {
+                        self.deferred_initial
+                            .store(false, std::sync::atomic::Ordering::Release);
                         self.prompts.set_pending_top_url(Some(url.clone()));
                         cef::ImplFrame::load_url(&frame, Some(&cef::CefString::from(url.as_str())));
                     }

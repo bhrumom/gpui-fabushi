@@ -19,8 +19,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// Internal CDP message IDs for event answers (swallowed by the passkey-range reply check in
-/// `cdp_ledger.rs`, below `frame_authority::INTERNAL_ID_BASE`).
-const NOTIFICATION_GATE_ID_BASE: i32 = 1_600_000_000;
+/// `cdp_ledger.rs`, strictly disjoint from `PASSKEY_ID_BASE` 1_500M..1_525M, `MEDIA_GATE_ID_BASE`
+/// 1_550M..1_575M, and `frame_authority::INTERNAL_ID_BASE` 1_600M+).
+const NOTIFICATION_GATE_ID_BASE: i32 = 1_525_000_000;
 /// Toasts a tab keeps track of for their clicks; the oldest is forgotten past it.
 const MAX_TRACKED: usize = 64;
 const MAX_TITLE: usize = 256;

@@ -275,6 +275,8 @@ pub mod mach_pipe {
         fn IOSurfaceGetWidth(buffer: *mut c_void) -> usize;
         fn IOSurfaceGetHeight(buffer: *mut c_void) -> usize;
         fn IOSurfaceGetBytesPerRow(buffer: *mut c_void) -> usize;
+        fn IOSurfaceGetBytesPerElement(buffer: *mut c_void) -> usize;
+        fn IOSurfaceGetPixelFormat(buffer: *mut c_void) -> u32;
         fn IOSurfaceGetBaseAddress(buffer: *mut c_void) -> *const u8;
     }
 
@@ -543,11 +545,29 @@ pub mod mach_pipe {
                                     let w = IOSurfaceGetWidth(surface_ptr);
                                     let h = IOSurfaceGetHeight(surface_ptr);
                                     let bpr = IOSurfaceGetBytesPerRow(surface_ptr);
+                                    let bpe = IOSurfaceGetBytesPerElement(surface_ptr);
+                                    let pix_fmt = IOSurfaceGetPixelFormat(surface_ptr);
                                     let base = IOSurfaceGetBaseAddress(surface_ptr);
                                     let row_bytes = w.saturating_mul(4);
                                     let total_bytes = row_bytes.checked_mul(h);
+                                    // kCVPixelFormatType_32RGBA ('RGBA' = 0x52474241) needs R<->B swap to BGRA.
+                                    let needs_rb_swap = pix_fmt == u32::from_be_bytes(*b"RGBA");
+                                    let bpe_ok = bpe == 4 || bpe == 0;
+                                    if !bpe_ok {
+                                        tracing::warn!(
+                                            tab_id = t_id,
+                                            frame_id = f_id,
+                                            w,
+                                            h,
+                                            bpr,
+                                            bpe,
+                                            pix_fmt = format_args!("{pix_fmt:#010x}"),
+                                            "MachReceiver skipping non-4-byte-per-pixel IOSurface"
+                                        );
+                                    }
                                     let res = if let Some(total_bytes) = total_bytes.filter(|&n| {
-                                        !base.is_null()
+                                        bpe_ok
+                                            && !base.is_null()
                                             && w > 0
                                             && h > 0
                                             && bpr >= row_bytes
@@ -571,6 +591,11 @@ pub mod mach_pipe {
                                         }
                                         // SAFETY: all `0..total_bytes` were written above.
                                         bgra.set_len(total_bytes);
+                                        if needs_rb_swap {
+                                            for px in bgra.chunks_exact_mut(4) {
+                                                px.swap(0, 2);
+                                            }
+                                        }
                                         Some((w as u32, h as u32, bgra))
                                     } else {
                                         None

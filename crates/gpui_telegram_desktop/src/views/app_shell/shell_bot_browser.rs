@@ -837,6 +837,10 @@ pub struct ShellBotBrowserState {
     /// cancellation and wake-up coalescing without Side Chats colliding with Main Chat.
     pub active_local_turns:
         Arc<parking_lot::Mutex<HashMap<LocalTurnKey, (u64, tokio::task::JoinHandle<()>)>>>,
+    /// Hermes session ID for each active `(chat_id, thread_id)` local turn so stop/supersede
+    /// always cancels the in-flight `HermesEngine` session immediately.
+    pub active_local_turn_sessions:
+        Arc<parking_lot::Mutex<HashMap<LocalTurnKey, (u64, String)>>>,
     /// Latest synchronously-assigned local turn sequence per `(chat_id, thread_id)` so superseded
     /// turn event consumers stop immediately without posting stale bubbles or clearing UI busy state.
     pub latest_turn_seq_by_chat: Arc<parking_lot::Mutex<HashMap<LocalTurnKey, u64>>>,
@@ -971,6 +975,7 @@ impl ShellBotBrowserState {
             group_orchestrator:
                 super::shell_group_orchestrator::ShellGroupOrchestratorState::default(),
             active_local_turns: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            active_local_turn_sessions: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             latest_turn_seq_by_chat: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_turn_seq: 0,
             background_watch_tasks: Vec::new(),
@@ -1014,6 +1019,7 @@ impl ShellBotBrowserState {
 
     pub fn reset_on_logout(&mut self) {
         self.latest_turn_seq_by_chat.lock().clear();
+        self.active_local_turn_sessions.lock().clear();
         for (_, (_, handle)) in self.active_local_turns.lock().drain() {
             handle.abort();
         }
@@ -4716,6 +4722,49 @@ impl AppShell {
         guard.keys().any(|(cid, _)| *cid == chat_id)
     }
 
+    /// Cancels or resumes any paused browser automation sessions owned by `chat_id` so a
+    /// stop/follow-up turn never stays wedged behind a stale `BrowserControlGate` wait.
+    pub(crate) fn unblock_paused_browser_sessions_for_chat(
+        &mut self,
+        chat_id: u64,
+        cancel: bool,
+    ) {
+        let mut sids: Vec<String> = Vec::new();
+        if let Some(sid) = self
+            .bot_browser
+            .browser_registry
+            .active_session_id_for_chat(Some(chat_id as i64))
+        {
+            sids.push(sid);
+        }
+        for sid in self.bot_browser.browser_registry.list_session_ids() {
+            let owned = self
+                .bot_browser
+                .browser_registry
+                .tab_owner_chat_id(&sid)
+                .is_some_and(|c| c > 0 && c as u64 == chat_id)
+                || Self::extract_chat_id_from_browser_session_id(&sid) == Some(chat_id)
+                || self.bot_fusion.browser_tab_owner_chat(&sid) == Some(chat_id);
+            if owned && !sids.contains(&sid) {
+                sids.push(sid);
+            }
+        }
+        for sid in sids {
+            self.bot_browser.active_takeover_reasons.remove(&sid);
+            if let Some(sess) = self.bot_browser.browser_registry.get_session(&sid) {
+                if cancel {
+                    sess.user_cancel_ai();
+                } else if matches!(
+                    sess.control_mode(),
+                    bot_browser::BrowserControlMode::WaitingForTakeover { .. }
+                        | bot_browser::BrowserControlMode::UserTakeover { .. }
+                ) {
+                    let _ = sess.user_resume_ai_checked();
+                }
+            }
+        }
+    }
+
     /// Cancels an active 1:1 local Fabushi bot turn for a specific `(chat_id, thread_id)` pair.
     pub fn stop_active_local_turn_in_thread(
         &mut self,
@@ -4738,6 +4787,22 @@ impl AppShell {
             .latest_turn_seq_by_chat
             .lock()
             .insert(key.clone(), cancel_seq);
+        let session_id_opt = self
+            .bot_browser
+            .active_local_turn_sessions
+            .lock()
+            .remove(&key)
+            .map(|(_, sid)| sid);
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            let sid_to_cancel = session_id_opt.unwrap_or_else(|| match &key.1 {
+                Some(tid) => format!("local_chat_{chat_id}_thread_{tid}"),
+                None => format!("local_chat_{chat_id}"),
+            });
+            for (_, engine) in host.all_engines() {
+                let _ = engine.cancel_session(&sid_to_cancel);
+            }
+        }
+        self.unblock_paused_browser_sessions_for_chat(chat_id, true);
         if let Some((_, handle)) = self.bot_browser.active_local_turns.lock().remove(&key) {
             handle.abort();
             return true;
@@ -4777,6 +4842,34 @@ impl AppShell {
             }
             ks
         };
+        let cancelled_sids: Vec<String> = {
+            let mut sessions = self.bot_browser.active_local_turn_sessions.lock();
+            let skeys: Vec<LocalTurnKey> = sessions
+                .keys()
+                .filter(|(cid, _)| *cid == chat_id)
+                .cloned()
+                .collect();
+            skeys
+                .into_iter()
+                .filter_map(|k| sessions.remove(&k).map(|(_, sid)| sid))
+                .collect()
+        };
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            let engines = host.all_engines();
+            if cancelled_sids.is_empty() {
+                let fallback = format!("local_chat_{chat_id}");
+                for (_, engine) in &engines {
+                    let _ = engine.cancel_session(&fallback);
+                }
+            } else {
+                for sid in cancelled_sids {
+                    for (_, engine) in &engines {
+                        let _ = engine.cancel_session(&sid);
+                    }
+                }
+            }
+        }
+        self.unblock_paused_browser_sessions_for_chat(chat_id, true);
         let mut seqs = self.bot_browser.latest_turn_seq_by_chat.lock();
         for k in keys {
             self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
@@ -8264,15 +8357,39 @@ impl AppShell {
             .latest_turn_seq_by_chat
             .lock()
             .insert(turn_key.clone(), turn_seq);
-        if let Some((_, prev_handle)) = self
+        let prev_turn_handle = self
             .bot_browser
             .active_local_turns
             .lock()
             .remove(&turn_key)
-        {
-            prev_handle.abort();
+            .map(|(_, h)| h);
+        let prev_turn_session_id = self
+            .bot_browser
+            .active_local_turn_sessions
+            .lock()
+            .remove(&turn_key)
+            .map(|(_, sid)| sid);
+        if prev_turn_handle.is_some() || prev_turn_session_id.is_some() {
+            let sid_to_cancel = prev_turn_session_id.unwrap_or_else(|| match &turn_key.1 {
+                Some(tid) => format!("local_chat_{chat_id}_thread_{tid}"),
+                None => format!("local_chat_{chat_id}"),
+            });
+            for (_, engine_cancel) in host.all_engines() {
+                let _ = engine_cancel.cancel_session(&sid_to_cancel);
+            }
+            if let Some(ref prev_handle) = prev_turn_handle {
+                prev_handle.abort();
+            }
+        }
+        // If the user sent a fresh follow-up message (e.g. "继续" after manually opening/logging
+        // into a page in the built-in browser), unblock any paused takeover gate so the new turn
+        // can inspect the live tab immediately instead of deadlocking behind a stale gate.
+        if !is_reactive_wakeup {
+            self.bot_browser.pending_takeover_resumes.remove(&chat_id);
+            self.unblock_paused_browser_sessions_for_chat(chat_id, false);
         }
         let active_turns_arc = Arc::clone(&self.bot_browser.active_local_turns);
+        let active_turn_sessions_arc = Arc::clone(&self.bot_browser.active_local_turn_sessions);
         let latest_turn_seq_arc = Arc::clone(&self.bot_browser.latest_turn_seq_by_chat);
         let chat_commit_chain = Arc::clone(&self.session_sync.chat_commit_chain);
         let (stage_thread_id, stage_draft_side_chat, stage_is_group) = {
@@ -8576,6 +8693,8 @@ impl AppShell {
             let bot_display_name_bg = bot_display_name.clone();
             let ev_tx_bg = ev_tx.clone();
             let active_turns_bg = Arc::clone(&active_turns_arc);
+            let active_turn_sessions_bg = Arc::clone(&active_turn_sessions_arc);
+            let prev_turn_handle_bg = prev_turn_handle;
             let fence_for_bundle = fence.clone();
             let live_state_summaries_bg = self.miniapps.live_state_summaries.clone();
             let (default_bot_avatar_shape, default_bot_avatar_color) =
@@ -8871,16 +8990,23 @@ impl AppShell {
                 if latest_turn_seq_arc.lock().get(&turn_key_bg).copied() != Some(turn_seq) {
                     return;
                 }
-                let prev_handle = {
+                let racing_prev_handle = {
                     let mut guard = active_turns_bg.lock();
                     guard.remove(&turn_key_bg).map(|(_, h)| h)
                 };
-                if let Some(prev) = prev_handle {
+                if prev_turn_handle_bg.is_some() || racing_prev_handle.is_some() {
                     let _ = engine.cancel_session(&session_id_for_run);
+                }
+                if let Some(prev) = prev_turn_handle_bg {
+                    prev.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(400), prev).await;
+                }
+                if let Some(prev) = racing_prev_handle {
                     prev.abort();
                     let _ = tokio::time::timeout(Duration::from_millis(250), prev).await;
                 }
 
+                let session_id_for_tracking = session_id_for_run.clone();
                 let mut req = HermesTurnRequest::new(effective_prompt)
                     .with_chat_bot(chat_id as i64, bot_user_id.to_string())
                     .with_bot_name(bot_display_name_bg)
@@ -8908,6 +9034,7 @@ impl AppShell {
                             if latest_turn_seq_arc.lock().get(&turn_key_bg).copied()
                                 != Some(turn_seq)
                             {
+                                let _ = engine.cancel_session(&session_id_for_tracking);
                                 handle.abort();
                                 return;
                             }
@@ -8916,18 +9043,33 @@ impl AppShell {
                             {
                                 prev.abort();
                             }
+                            active_turn_sessions_bg.lock().insert(
+                                turn_key_bg.clone(),
+                                (turn_seq, session_id_for_tracking.clone()),
+                            );
                         }
                         while let Some(ev) = rx.recv().await {
                             if ev_tx_bg.send(Ok(ev)).is_err() {
                                 break;
                             }
                         }
-                        let mut guard = active_turns_bg.lock();
-                        if guard
-                            .get(&turn_key_bg)
-                            .is_some_and(|(seq, _)| *seq == turn_seq)
                         {
-                            guard.remove(&turn_key_bg);
+                            let mut guard = active_turns_bg.lock();
+                            if guard
+                                .get(&turn_key_bg)
+                                .is_some_and(|(seq, _)| *seq == turn_seq)
+                            {
+                                guard.remove(&turn_key_bg);
+                            }
+                        }
+                        {
+                            let mut sguard = active_turn_sessions_bg.lock();
+                            if sguard
+                                .get(&turn_key_bg)
+                                .is_some_and(|(seq, _)| *seq == turn_seq)
+                            {
+                                sguard.remove(&turn_key_bg);
+                            }
                         }
                     }
                     Err(err) => {
@@ -13088,6 +13230,17 @@ impl AppShell {
                             {
                                 self.bot_fusion.side_panel.open_tabs.push(browser_pane);
                             }
+                            let browser_pane_visible = self.bot_fusion.side_panel.state.open
+                                && (self.bot_fusion.side_panel.active_top_tab == Some(browser_pane)
+                                    || self.bot_fusion.side_panel.split_bottom_pane
+                                        == Some(browser_pane));
+                            if browser_pane_visible {
+                                if let Some(ref bw) = self.browser_workspace {
+                                    bw.update(cx, |w, wcx| {
+                                        w.set_side_panel_preview_active(true, wcx);
+                                    });
+                                }
+                            }
                             self.persist_workspace_tab_session_now(cx);
                         }
                     } else if let Some(ocid) = owner_chat_id {
@@ -16272,6 +16425,21 @@ impl AppShell {
                             if idle_ticks == 1
                                 && matches!(st, bot_browser::engine::EngineStatus::Ready)
                             {
+                                shell.sync_native_browser_backend_factory(cx);
+                                if !shell.effective_prefers_native_wkwebview() {
+                                    if let Some(ref bw) = shell.browser_workspace {
+                                        let needs_switch = bw.read(cx).active_engine
+                                            != crate::views::browser::BrowserEngineKind::CefEngine;
+                                        if needs_switch {
+                                            bw.update(cx, |w, wcx| {
+                                                w.set_engine_kind(
+                                                    crate::views::browser::BrowserEngineKind::CefEngine,
+                                                    wcx,
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
                                 shell.refresh_browser_settings_async(cx);
                             }
                             idle_ticks < 2
@@ -16366,6 +16534,30 @@ impl AppShell {
                 match host.uninstall_engine() {
                     Ok(()) => {
                         self.bot_browser.browser_cookie_count = None;
+                        self.sync_native_browser_backend_factory(cx);
+                        if let Some(ref bw) = self.browser_workspace {
+                            let use_wk = self.effective_prefers_native_wkwebview();
+                            bw.update(cx, |w, wcx| {
+                                if use_wk {
+                                    #[cfg(target_os = "macos")]
+                                    w.set_engine_kind(
+                                        crate::views::browser::BrowserEngineKind::WkWebView,
+                                        wcx,
+                                    );
+                                    #[cfg(not(target_os = "macos"))]
+                                    w.set_engine_kind(
+                                        crate::views::browser::BrowserEngineKind::RustCdp,
+                                        wcx,
+                                    );
+                                } else {
+                                    w.set_engine_kind(
+                                        crate::views::browser::BrowserEngineKind::RustCdp,
+                                        wcx,
+                                    );
+                                }
+                            });
+                        }
+                        self.sync_side_browser_pane_from_workspace(cx);
                         self.bot_browser.browser_settings_notice = Some((
                             false,
                             if is_zh {

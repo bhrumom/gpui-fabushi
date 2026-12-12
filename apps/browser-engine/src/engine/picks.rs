@@ -12,8 +12,37 @@ use crate::wire::{EngineMsg, PickedElement};
 
 impl EngineManager {
     pub fn poll_picks(&mut self) {
+        let mut release_passkeys = false;
+        let mut passkey_unrestricted_tabs: Vec<u64> = Vec::new();
         for (&tab_id, t) in &self.tabs {
             crate::cdp_ledger::flush_outbox(&t.cdp_ledger, &t.host);
+            let (cb_retry_msgs, cb_released_url) = t.clipboard_gate.pump_first_load_hold();
+            for raw in cb_retry_msgs {
+                if t.host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+                    t.clipboard_gate.on_root_attach_send_failed();
+                }
+            }
+            if let Some(url) = cb_released_url
+                && let Some(frame) = t.browser.main_frame()
+            {
+                t.deferred_initial.store(false, Ordering::Release);
+                t.prompts.set_pending_top_url(Some(url.clone()));
+                cef::ImplFrame::load_url(&frame, Some(&cef::CefString::from(url.as_str())));
+            }
+            let (pk_retry_msgs, pk_failed_native) = t.passkeys.pump_timeout_or_retry();
+            for raw in pk_retry_msgs {
+                if t.host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+                    t.passkeys.on_enforce_send_failed();
+                }
+            }
+            if pk_failed_native {
+                passkey_unrestricted_tabs.push(tab_id);
+                release_passkeys = true;
+            } else if !self.passkey_held.is_empty()
+                && t.passkeys.agent_gate() != crate::passkeys::AgentGate::Wait
+            {
+                release_passkeys = true;
+            }
             crate::input_guard::pump(
                 tab_id,
                 &t.input_guard,
@@ -31,6 +60,15 @@ impl EngineManager {
                 &self.next_cdp_id,
                 &self.out_tx,
             );
+        }
+        for tab_id in passkey_unrestricted_tabs {
+            let _ = self.out_tx.send(EngineMsg::Refused {
+                tab_id,
+                reason: "browser.passkeys.unrestricted".to_owned(),
+            });
+        }
+        if release_passkeys {
+            self.release_passkey_held();
         }
         for outcome in self.contexts.drain_ready_loads() {
             match outcome {

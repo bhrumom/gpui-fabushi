@@ -533,23 +533,30 @@ impl EngineManager {
                             .main_frame()
                             .map(|f| CefString::from(&f.url()).to_string())
                             .unwrap_or_default();
+                        let held_first_load = t.clipboard_gate.take_held_first_load_for_reload();
                         let snap_url = t.snap.lock().unwrap().url.clone();
                         let frame_blank = frame_url.trim().is_empty()
                             || frame_url.eq_ignore_ascii_case("about:blank");
-                        let snap_valid_web = !snap_url.trim().is_empty()
-                            && !snap_url.eq_ignore_ascii_case("about:blank")
-                            && (snap_url.starts_with("http://") || snap_url.starts_with("https://"));
-                        if frame_blank && snap_valid_web {
+                        let recover_url = held_first_load.or_else(|| {
+                            let snap_valid_web = !snap_url.trim().is_empty()
+                                && !snap_url.eq_ignore_ascii_case("about:blank")
+                                && (snap_url.starts_with("http://") || snap_url.starts_with("https://"));
+                            snap_valid_web.then_some(snap_url)
+                        });
+                        if frame_blank && let Some(url) = recover_url {
+                            t.deferred_initial.store(false, Ordering::Release);
                             if let Some(f) = t.browser.main_frame() {
-                                f.load_url(Some(&CefString::from(snap_url.as_str())));
+                                t.prompts.set_pending_top_url(Some(url.clone()));
+                                f.load_url(Some(&CefString::from(url.as_str())));
                             }
                         } else if ignore_cache {
                             t.browser.reload_ignore_cache();
                         } else {
                             t.browser.reload();
                         }
-                        t.host.was_resized();
-                        t.host.invalidate(PaintElementType::default());
+                        // Force a fresh Viz LocalSurfaceId + repaint (plain `was_resized()` +
+                        // `invalidate()` is a no-op in `CefRenderWidgetHostViewOSR` at same rect).
+                        lifecycle::force_cef_relayout_and_repaint(t);
                     } else if self.contexts.is_tab_suspended(tab_id) {
                         let _ = self.out_tx.send(EngineMsg::Refused { tab_id, reason: "browser.proxy.required".to_owned() });
                     }
@@ -1320,6 +1327,9 @@ impl EngineManager {
                 deferred_initial.store(true, Ordering::Release);
             }
             let (init, display) = crate::clipboard_gate::first_load_urls(agent_driven, resolved_ctx.defer_initial_load || sign_in_defers, is_allowed_ext_url.is_some(), target_url, &mut first_load_url);
+            if first_load_url.is_some() {
+                deferred_initial.store(true, Ordering::Release);
+            }
             (init, display, isolated, allow_ext, is_popup_valid)
         };
         let is_preview = preview_grant.is_some();
@@ -1359,7 +1369,7 @@ impl EngineManager {
         #[cfg(any(windows, target_os = "linux"))]
         let shared_texture = frames.is_some();
         #[cfg(target_os = "macos")]
-        let shared_texture = true;
+        let shared_texture = self.mach_port.load(Ordering::Acquire) != 0;
         let awake = Arc::new(AtomicBool::new(true));
         let dropped_frame = Arc::new(AtomicBool::new(false));
         let last_painted_px = Arc::new(AtomicU64::new(0));
@@ -1400,6 +1410,7 @@ impl EngineManager {
             self.permissions.clone(),
             scope_id.clone(),
             favicon,
+            deferred_initial.clone(),
             self.out_tx.clone(),
             self.events.clone(),
         );
@@ -1605,7 +1616,7 @@ impl EngineManager {
             internal_picked.clone(), pending_clears.clone(), cdp_ledger.clone(), passkeys.clone(),
             media_gate.clone(), notification_gate.clone(), clipboard_gate.clone(), allowed_ext_ids.clone(), context_ready, self.prompt_shared.clone(), input_guard.clone(), emulation_scale.clone(),
             self.next_cdp_id.clone(), prompts.clone(), self.permissions.clone(),
-            self.downloads.clone(), download_gen,
+            self.downloads.clone(), download_gen, deferred_initial.clone(),
             self.extensions.is_some(), self.events.clone(), self.out_tx.clone(),
         );
         let cdp_reg = host.add_dev_tools_message_observer(Some(&mut observer));
@@ -1614,15 +1625,23 @@ impl EngineManager {
         arm.extend(passkeys.attach_messages(None));
         arm.extend(media_gate.attach_messages(None));
         arm.extend(notification_gate.attach_messages(None));
-        arm.extend(clipboard_gate.attach_messages(None));
         if agent_driven || is_preview {
             arm.push(passkeys.file_chooser_intercept_msg(true, None));
         }
-        if (!passkeys.native() && !passkeys.host_bridge()) || agent_driven {
-            arm.extend(passkeys.enforce_messages());
-        }
         for raw in arm {
             host.send_dev_tools_message(Some(raw.as_bytes()));
+        }
+        for raw in clipboard_gate.attach_messages(None) {
+            if host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+                clipboard_gate.on_root_attach_send_failed();
+            }
+        }
+        if (!passkeys.native() && !passkeys.host_bridge()) || agent_driven {
+            for raw in passkeys.enforce_messages() {
+                if host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+                    passkeys.on_enforce_send_failed();
+                }
+            }
         }
         if let Some(dark) = self.dark {
             self.send_color_scheme(&host, dark);
@@ -1676,6 +1695,12 @@ impl EngineManager {
                 frames,
             },
         );
+        // Keep agent-driven tabs awake immediately on open so `on_tab_opened` never bounces
+        // `AwakeBackground -> Sleep (was_hidden(1)) -> Wake (was_hidden(0))` before the host's
+        // accompanying `SetTabUnthrottled { active: true }` message arrives.
+        if agent_driven {
+            self.unthrottled_tabs.insert(tab_id);
+        }
         self.on_tab_opened(tab_id, focused, is_popup);
         if !isolated && !is_preview && !is_popup {
             self.notify_ext_tab_opened(tab_id, &initial_url, width_pt, height_pt, focused, ext_open_request_id, agent_driven);

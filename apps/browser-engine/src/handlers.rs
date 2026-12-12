@@ -402,6 +402,7 @@ wrap_display_handler! {
         permissions: Arc<crate::permissions::PermissionTracker>,
         context_scope_id: Option<String>,
         favicon: Arc<crate::favicon::TabFavicon>,
+        deferred_initial: Arc<AtomicBool>,
         out_tx: Output,
         events: std::sync::mpsc::Sender<crate::Event>,
     }
@@ -424,6 +425,14 @@ wrap_display_handler! {
             if let Some(url) = url {
                 let raw = url.to_string();
                 let url = self.preview.as_ref().map_or(raw.clone(), |g| g.sanitize_reported_url(&raw));
+                // While an agent-driven or context-deferred initial URL is still waiting to load
+                // over the placeholder `about:blank` document, do not clobber `snap.url` back to
+                // `about:blank` (which would also break Reload recovery).
+                if self.deferred_initial.load(Ordering::Acquire)
+                    && url.trim().eq_ignore_ascii_case("about:blank")
+                {
+                    return;
+                }
                 // Guard 2 (commit-side eviction): run BEFORE locking `self.snap` so `stop_load()` /
                 // `load_url("about:blank")` can never re-enter `on_loading_state_change` under lock,
                 // and `snap.url` never reports the refused granted URL.
@@ -510,6 +519,12 @@ wrap_display_handler! {
                     return;
                 }
                 let raw = title.to_string();
+                if raw.trim().eq_ignore_ascii_case("about:blank")
+                    && (self.deferred_initial.load(Ordering::Acquire)
+                        || (!s.url.trim().is_empty() && !s.url.trim().eq_ignore_ascii_case("about:blank")))
+                {
+                    return;
+                }
                 // Never leak the internal `oc-preview://<uuid>` origin when a preview document has no <title>.
                 let display = if browser_policy::preview::is_preview_scheme(&raw) {
                     s.url.clone()

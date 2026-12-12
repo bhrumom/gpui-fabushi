@@ -339,6 +339,7 @@ impl OriginApprovalGate {
                 .await;
         }
 
+        let approval_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             // Register both Notify waiters BEFORE inspecting decision/cancellation so concurrent
             // `resolve()` or turn cancellation can never be lost between check and await.
@@ -358,13 +359,33 @@ impl OriginApprovalGate {
                     "Origin approval '{approval_id}' cancelled"
                 )));
             }
+            if tokio::time::Instant::now() >= approval_deadline {
+                return Err(BotBrowserError::ControlCancelled(format!(
+                    "Origin approval '{approval_id}' timed out after 180s without user response"
+                )));
+            }
             if cancellation.is_some() {
                 tokio::select! {
+                    biased;
                     _ = notified => {}
                     _ = cancel_notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = tokio::time::sleep_until(approval_deadline) => {
+                        return Err(BotBrowserError::ControlCancelled(format!(
+                            "Origin approval '{approval_id}' timed out after 180s without user response"
+                        )));
+                    }
                 }
             } else {
-                notified.await;
+                tokio::select! {
+                    biased;
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(approval_deadline) => {
+                        return Err(BotBrowserError::ControlCancelled(format!(
+                            "Origin approval '{approval_id}' timed out after 180s without user response"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -574,6 +595,7 @@ pub struct BrowserAutomationSession {
     registry_orchestrator: Option<Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>>,
     takeover_pinned_orch: SyncMutex<Option<Arc<BotBrowserOrchestrator>>>,
     control_gate: Arc<BrowserControlGate>,
+    turn_cancel_flag: SyncMutex<Option<Arc<AtomicBool>>>,
     ai_lock: Arc<AsyncMutex<()>>,
     steps_used: AtomicUsize,
     max_steps_per_run: AtomicUsize,
@@ -678,6 +700,7 @@ impl BrowserAutomationSession {
             registry_orchestrator,
             takeover_pinned_orch: SyncMutex::new(None),
             control_gate: Arc::new(BrowserControlGate::new()),
+            turn_cancel_flag: SyncMutex::new(None),
             ai_lock: Arc::new(AsyncMutex::new(())),
             steps_used: AtomicUsize::new(0),
             max_steps_per_run: AtomicUsize::new(max_steps),
@@ -894,7 +917,14 @@ impl BrowserAutomationSession {
         })
     }
 
+    /// Binds the active Hermes turn's cancellation flag so any `BrowserControlGate` pause wait
+    /// inside this session exits immediately when the turn is cancelled or superseded.
+    pub fn set_turn_cancel_flag(&self, flag: Option<Arc<AtomicBool>>) {
+        *self.turn_cancel_flag.lock() = flag;
+    }
+
     fn finish_ai_turn_internal(&self, finalize_trace: bool) {
+        *self.turn_cancel_flag.lock() = None;
         if matches!(
             self.control_gate.mode(),
             BrowserControlMode::AiControlling { .. }
@@ -1059,12 +1089,14 @@ impl BrowserAutomationSession {
                     }
                     _ => "Human takeover checkpoint".to_string(),
                 };
-                let current_url = self
-                    .backend()
-                    .current_url()
-                    .await
-                    .ok()
-                    .map(|u| redact_url_for_trace(&u));
+                let current_url = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.backend().current_url(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|u| redact_url_for_trace(&u));
                 self.trace.lock().push_action(
                     current_url,
                     RecordedActionKind::HumanCheckpoint { reason },
@@ -1072,8 +1104,14 @@ impl BrowserAutomationSession {
                 );
             }
 
+            let turn_cancel = self.turn_cancel_flag.lock().clone();
             self.control_gate
-                .wait_if_paused_or_cancelled(pre_step)
+                .wait_if_paused_or_cancelled_with_cancel(
+                    pre_step,
+                    turn_cancel.as_deref(),
+                    Some(super::cancel_signal_notify()),
+                    Some(Duration::from_secs(300)),
+                )
                 .await?;
             wait_guard.disarm();
         }
@@ -1252,12 +1290,14 @@ impl BrowserAutomationSession {
         });
 
         if record_checkpoint {
-            let current_url = self
-                .backend()
-                .current_url()
-                .await
-                .ok()
-                .map(|u| redact_url_for_trace(&u));
+            let current_url = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.backend().current_url(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|u| redact_url_for_trace(&u));
             self.pause_checkpoint_recorded.store(true, Ordering::SeqCst);
             self.trace.lock().push_action(
                 current_url,
@@ -1281,8 +1321,14 @@ impl BrowserAutomationSession {
             });
         }
 
+        let turn_cancel = self.turn_cancel_flag.lock().clone();
         self.control_gate
-            .wait_if_paused_or_cancelled(paused_at_step)
+            .wait_if_paused_or_cancelled_with_cancel(
+                paused_at_step,
+                turn_cancel.as_deref(),
+                Some(super::cancel_signal_notify()),
+                Some(Duration::from_secs(300)),
+            )
             .await?;
         wait_guard.disarm();
 
@@ -1575,27 +1621,47 @@ impl BrowserAutomationSession {
         let mut wait_guard = WaitPauseGuard::new(self);
         let _waiter_guard = self.control_gate.register_waiter();
         let backend = self.backend();
-        let initial_cookies: HashMap<String, String> = backend
-            .export_cookies(None)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| (c.name.clone(), c.value.clone()))
-            .collect();
+        let initial_cookies: HashMap<String, String> =
+            tokio::time::timeout(Duration::from_secs(5), backend.export_cookies(None))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.name.clone(), c.value.clone()))
+                .collect();
 
         let refresh_interval = refresh_interval.max(Duration::from_millis(10));
         let max_wait = max_wait.max(refresh_interval);
         let started = tokio::time::Instant::now();
         let mut poll_attempts = 0u32;
+        let turn_cancel = self.turn_cancel_flag.lock().clone();
 
         loop {
+            if turn_cancel.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+                return Err(BotBrowserError::ControlCancelled(format!(
+                    "QR assist cancelled by turn cancellation at step {step_index}"
+                )));
+            }
             tokio::select! {
-                gate_res = self.control_gate.wait_if_paused_or_cancelled(step_index) => {
+                gate_res = self.control_gate.wait_if_paused_or_cancelled_with_cancel(
+                    step_index,
+                    turn_cancel.as_deref(),
+                    Some(super::cancel_signal_notify()),
+                    None,
+                ) => {
                     gate_res?;
                     wait_guard.disarm();
                     self.pause_checkpoint_recorded.store(false, Ordering::SeqCst);
                     self.emit_mode_if_changed();
-                    let current_url = backend.current_url().await.ok().map(|u| redact_url_for_trace(&u));
+                    let current_url = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        backend.current_url(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|u| redact_url_for_trace(&u));
                     return Ok(QrAssistResult {
                         status: "qr_login_succeeded".to_string(),
                         card_id,
@@ -1607,24 +1673,29 @@ impl BrowserAutomationSession {
                 _ = tokio::time::sleep(refresh_interval) => {}
             }
 
-            if self.control_gate.is_cancelled() {
+            if self.control_gate.is_cancelled()
+                || turn_cancel.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+            {
                 return Err(BotBrowserError::ControlCancelled(format!(
                     "QR assist cancelled at step {step_index}"
                 )));
             }
 
             poll_attempts += 1;
-            let current_url = backend
-                .current_url()
+            let current_url = tokio::time::timeout(Duration::from_secs(5), backend.current_url())
                 .await
-                .unwrap_or_else(|_| initial_url.to_string());
-            let current_cookies: HashMap<String, String> = backend
-                .export_cookies(None)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| (c.name.clone(), c.value.clone()))
-                .collect();
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| initial_url.to_string());
+            let current_cookies: HashMap<String, String> =
+                tokio::time::timeout(Duration::from_secs(5), backend.export_cookies(None))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.name.clone(), c.value.clone()))
+                    .collect();
 
             let url_matched = success_url_contains
                 .map(str::trim)
@@ -4160,5 +4231,63 @@ mod native_backend_factory_tests {
         assert!(reg.can_chat_access_tab("local_chat_101", Some(101)));
         assert!(!reg.can_chat_access_tab("local_chat_101", Some(202)));
     }
+
+    #[tokio::test]
+    async fn paused_session_prepare_step_and_origin_gate_wake_on_turn_cancel() {
+        let reg = BrowserSessionRegistry::new();
+        let backend: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let sess = reg.register_backend("cancel_test_tab", backend);
+
+        // 1. Paused takeover state must exit `prepare_step` immediately when turn_cancel_flag flips.
+        sess.control_gate
+            .request_takeover("Login required".to_string());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        sess.set_turn_cancel_flag(Some(Arc::clone(&cancel_flag)));
+        let flag_bg = Arc::clone(&cancel_flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            flag_bg.store(true, Ordering::SeqCst);
+            crate::hermes::cancel_signal_notify().notify_waiters();
+        });
+        let started = std::time::Instant::now();
+        let res = sess.prepare_step("Inspecting page", None, None).await;
+        assert!(res.is_err(), "turn cancellation must abort paused prepare_step");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "prepare_step must wake immediately on cancel, elapsed={:?}",
+            started.elapsed()
+        );
+        sess.set_turn_cancel_flag(None);
+
+        // 2. OriginApprovalGate::request_and_wait must exit cleanly on cancellation.
+        let gate = OriginApprovalGate::new();
+        let gate_cancel = Arc::new(AtomicBool::new(false));
+        let gc_bg = Arc::clone(&gate_cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            gc_bg.store(true, Ordering::SeqCst);
+        });
+        let gate_started = std::time::Instant::now();
+        let gate_res = gate
+            .request_and_wait(
+                &sess,
+                None,
+                "https://gemini.google.com".into(),
+                "gemini.google.com".into(),
+                false,
+                None,
+                None,
+                None,
+                Some(&gate_cancel),
+            )
+            .await;
+        assert!(gate_res.is_err(), "OriginApprovalGate must exit on cancel");
+        assert!(
+            gate_started.elapsed() < std::time::Duration::from_secs(2),
+            "OriginApprovalGate cancel should not hang, elapsed={:?}",
+            gate_started.elapsed()
+        );
+    }
 }
+
 

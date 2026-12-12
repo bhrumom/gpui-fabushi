@@ -179,7 +179,7 @@ impl PopupFactory {
         #[cfg(target_os = "linux")]
         let shared_texture = false;
         #[cfg(target_os = "macos")]
-        let shared_texture = true;
+        let shared_texture = self.mach_port.load(Ordering::Acquire) != 0;
 
         let awake = Arc::new(AtomicBool::new(true));
         let dropped_frame = Arc::new(AtomicBool::new(false));
@@ -215,6 +215,7 @@ impl PopupFactory {
             self.permissions.clone(),
             None,
             favicon,
+            deferred_initial.clone(),
             self.out_tx.clone(),
             self.events.clone(),
         );
@@ -439,6 +440,7 @@ impl EngineManager {
                 self.permissions.clone(),
                 self.downloads.clone(),
                 pending.download_gen,
+                pending.deferred_initial.clone(),
                 self.extensions.is_some(),
                 self.events.clone(),
                 self.out_tx.clone(),
@@ -461,6 +463,7 @@ impl EngineManager {
             let focused = !pending.background;
             let url = pending.url.clone();
             let background = pending.background;
+            self.contexts.register_default_tab(tab_id);
             self.tabs.insert(
                 tab_id,
                 ManagedTab {

@@ -1076,11 +1076,13 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         let is_chrome_tab = managed.browser_session_id.starts_with("chrome:");
         let _activity_guard = SubagentActivityGuard::acquire(Arc::clone(&managed));
         // Serialize concurrent calls targeting the same `subagent_session_id` while remaining
-        // immediately responsive to parent turn cancellation via event-driven Notify.
+        // immediately responsive to parent turn cancellation via event-driven Notify, bounded by
+        // a 15s safety deadline so a wedged prior turn can never deadlock follow-up turns forever.
         let _turn_lock_guard = {
             let cancel_ref = &parent_ctx.cancellation;
             let lock_fut = managed.turn_lock.lock();
             tokio::pin!(lock_fut);
+            let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
                 let cancel_notified = super::cancel_signal_notify().notified();
                 tokio::pin!(cancel_notified);
@@ -1088,10 +1090,16 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
                 if cancel_ref.load(Ordering::SeqCst) {
                     return Err("CANCELLED: parent turn cancelled while waiting for browser subagent session lock".into());
                 }
+                if tokio::time::Instant::now() >= lock_deadline {
+                    return Err("BUSY: previous browser subagent turn did not release its session lock within 15s; please retry or stop the active browser task".into());
+                }
                 tokio::select! {
                     biased;
                     guard = &mut lock_fut => break guard,
                     _ = &mut cancel_notified => {}
+                    _ = tokio::time::sleep_until(lock_deadline) => {
+                        return Err("BUSY: previous browser subagent turn did not release its session lock within 15s; please retry or stop the active browser task".into());
+                    }
                 }
             }
         };

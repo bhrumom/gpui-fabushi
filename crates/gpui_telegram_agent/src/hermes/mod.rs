@@ -7692,26 +7692,27 @@ impl HermesEngine {
                     .await;
             };
 
-            let wait_parent_cancel = async {
-                if parent_cancel_flags_for_watch.is_empty() {
-                    std::future::pending::<()>().await;
-                } else {
-                    loop {
-                        let notified = cancel_signal_notify().notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if parent_cancel_flags_for_watch
-                            .iter()
-                            .any(|f| f.load(Ordering::SeqCst))
-                        {
-                            break;
-                        }
-                        notified.await;
+            let own_cancel_flag_for_watch = Arc::clone(&cancel_flag);
+            let wait_any_cancel = async {
+                loop {
+                    let notified = cancel_signal_notify().notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if own_cancel_flag_for_watch.load(Ordering::SeqCst) {
+                        break false;
                     }
+                    if parent_cancel_flags_for_watch
+                        .iter()
+                        .any(|f| f.load(Ordering::SeqCst))
+                    {
+                        break true;
+                    }
+                    notified.await;
                 }
             };
 
-            // Abort promptly if streaming receiver disconnects or any ancestor turn cancels
+            // Abort promptly if streaming receiver disconnects, this session is cancelled via
+            // `cancel_session()`, or any ancestor turn cancels.
             let mut parent_cancelled = false;
             tokio::select! {
                 biased;
@@ -7719,10 +7720,10 @@ impl HermesEngine {
                     cancel_flag.store(true, Ordering::SeqCst);
                     engine.inner.queues.notify_cancel();
                 }
-                _ = wait_parent_cancel => {
+                is_parent = wait_any_cancel => {
                     cancel_flag.store(true, Ordering::SeqCst);
                     engine.inner.queues.notify_cancel();
-                    parent_cancelled = true;
+                    parent_cancelled = is_parent;
                 }
                 _ = run_fut => {}
             }

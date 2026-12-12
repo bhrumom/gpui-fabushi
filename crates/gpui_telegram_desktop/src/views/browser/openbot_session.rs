@@ -732,14 +732,17 @@ impl BrowserTabEntry {
 
     /// Mirrors `useBrowserTabTitle` (`BrowserTabIcon.tsx`).
     pub fn display_title(&self, is_zh: bool) -> String {
-        if self.loading && self.title.is_empty() {
+        let title_trimmed = self.title.trim();
+        let has_valid_title =
+            !title_trimmed.is_empty() && !title_trimmed.eq_ignore_ascii_case("about:blank");
+        if self.loading && !has_valid_title {
             return if is_zh { "加载中…" } else { "Loading…" }.to_string();
         }
-        if !self.title.trim().is_empty() {
-            return self.title.trim().to_string();
+        if has_valid_title {
+            return title_trimmed.to_string();
         }
         let host = browser_display_url(&self.url);
-        if !host.is_empty() {
+        if !host.is_empty() && !host.eq_ignore_ascii_case("about:blank") {
             return host;
         }
         if is_zh {
@@ -751,11 +754,12 @@ impl BrowserTabEntry {
 
     /// Mirrors `BrowserPreviewCard` fallback title (`BrowserPreviewSidebar.tsx`).
     pub fn preview_title(&self, is_zh: bool) -> String {
-        if !self.title.trim().is_empty() {
-            return self.title.trim().to_string();
+        let title_trimmed = self.title.trim();
+        if !title_trimmed.is_empty() && !title_trimmed.eq_ignore_ascii_case("about:blank") {
+            return title_trimmed.to_string();
         }
         let host = browser_display_url(&self.url);
-        if !host.is_empty() {
+        if !host.is_empty() && !host.eq_ignore_ascii_case("about:blank") {
             return host;
         }
         if is_zh {
@@ -1503,3 +1507,29 @@ pub fn format_teach_message_for_chat(steps_summary: &[String], is_zh: bool) -> S
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_titles_never_display_about_blank() {
+        let mut tab = BrowserTabEntry::new(
+            "browser-tab-1".to_string(),
+            "https://gemini.google.com/app".to_string(),
+            None,
+            None,
+            "default",
+        );
+        tab.title = "about:blank".to_string();
+        assert_eq!(tab.display_title(true), "gemini.google.com/app");
+        assert_eq!(tab.preview_title(true), "gemini.google.com/app");
+
+        tab.url = "about:blank".to_string();
+        assert_eq!(tab.display_title(true), "新建浏览器标签页");
+        assert_eq!(tab.display_title(false), "New tab");
+        assert_eq!(tab.preview_title(true), "浏览器页面");
+        assert_eq!(tab.preview_title(false), "Browser page");
+    }
+}
+

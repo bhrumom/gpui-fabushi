@@ -342,10 +342,18 @@ pub struct TabClipboardGate {
     /// once the root session's gate script is confirmed, so the first document cannot keep a
     /// `Clipboard.prototype.writeText` reference from before the wrap (#643 first-load race).
     first_load: Mutex<Option<String>>,
+    first_load_since: Mutex<Option<std::time::Instant>>,
+    arm_retry_sent: AtomicBool,
     root_armed: AtomicBool,
 }
 
 impl TabClipboardGate {
+    /// Maximum time a tab's initial navigation may remain held on `about:blank` waiting for
+    /// `Page.addScriptToEvaluateOnNewDocument` before releasing it (note: `BrowserSettings`
+    /// already disables DOM clipboard access at Chromium startup).
+    const FIRST_LOAD_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(350);
+    const FIRST_LOAD_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
     pub fn new(
         is_popup: bool,
         is_preview: bool,
@@ -358,6 +366,7 @@ impl TabClipboardGate {
         // through without page-side wrapping; popups without `"clipboardWrite"` stay gated.
         let pass_through_popup = is_popup && initial_ext_cw && !is_preview && !agent_driven;
         let initially_blocked = !pass_through_popup && (is_preview || agent_driven || (is_popup && !initial_ext_cw));
+        let has_first_load = first_load.is_some();
         Self {
             pass_through_popup,
             is_preview,
@@ -371,20 +380,28 @@ impl TabClipboardGate {
             next_id: AtomicI32::new(0),
             state: Mutex::new(ContextState::default()),
             first_load: Mutex::new(first_load),
+            first_load_since: Mutex::new(has_first_load.then(std::time::Instant::now)),
+            arm_retry_sent: AtomicBool::new(false),
             root_armed: AtomicBool::new(false),
         }
     }
 
     /// A navigation while the first load is still held replaces it and waits for the same
-    /// confirmation (`true`: the caller must not load). Otherwise any held URL is dropped and the
-    /// caller loads as usual (`false`).
+    /// confirmation (`true`: the caller must not load). Once armed or once the safety hold
+    /// timeout has elapsed, any held URL is dropped and the caller loads immediately (`false`).
     pub fn replace_held_first_load(&self, url: &str) -> bool {
         let mut held = self.first_load.lock().unwrap();
         if held.is_none() {
             return false;
         }
-        if self.root_armed.load(Ordering::Acquire) {
+        let timed_out = self
+            .first_load_since
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() >= Self::FIRST_LOAD_RELEASE_TIMEOUT);
+        if self.root_armed.load(Ordering::Acquire) || timed_out {
             *held = None;
+            *self.first_load_since.lock().unwrap() = None;
             return false;
         }
         *held = Some(url.to_owned());
@@ -406,6 +423,10 @@ impl TabClipboardGate {
             return false;
         }
         *held = Some(url.to_owned());
+        let mut since = self.first_load_since.lock().unwrap();
+        if since.is_none() {
+            *since = Some(std::time::Instant::now());
+        }
         true
     }
 
@@ -414,7 +435,71 @@ impl TabClipboardGate {
         if !self.root_armed.load(Ordering::Acquire) {
             return None;
         }
-        self.first_load.lock().unwrap().take()
+        let url = self.first_load.lock().unwrap().take();
+        if url.is_some() {
+            *self.first_load_since.lock().unwrap() = None;
+        }
+        url
+    }
+
+    /// Forces taking any held first-load URL (used by `HostMsg::Reload` recovery when a tab is
+    /// still sitting on `about:blank`).
+    pub fn take_held_first_load_for_reload(&self) -> Option<String> {
+        let url = self.first_load.lock().unwrap().take();
+        if url.is_some() {
+            *self.first_load_since.lock().unwrap() = None;
+        }
+        url
+    }
+
+    /// Marks that initial root `send_dev_tools_message` returned `0`, accelerating retry on the
+    /// next engine pump tick without ever resetting the overall 2.5s release watchdog.
+    pub fn on_root_attach_send_failed(&self) {
+        self.arm_retry_sent.store(false, Ordering::Release);
+        let mut since = self.first_load_since.lock().unwrap();
+        if let Some(prev) = *since {
+            if prev.elapsed() < Self::FIRST_LOAD_RETRY_AFTER {
+                *since = Some(
+                    std::time::Instant::now()
+                        .checked_sub(Self::FIRST_LOAD_RETRY_AFTER)
+                        .unwrap_or_else(std::time::Instant::now),
+                );
+            }
+        }
+    }
+
+    /// Per-tick watchdog for held initial navigations:
+    /// - If `root_armed` is already true (e.g. `main_frame()` was temporarily unavailable in the
+    ///   CDP reply callback), releases the held URL immediately.
+    /// - If the initial root script reply has not arrived after 350ms, returns a retry batch of
+    ///   `attach_messages(None)` once DevTools has finished attaching (bounded to 4 attempts).
+    /// - If still unarmed after 2.5s, releases the held URL so the tab is never permanently
+    ///   trapped on a dark `about:blank` screen.
+    pub fn pump_first_load_hold(&self) -> (Vec<String>, Option<String>) {
+        if self.root_armed.load(Ordering::Acquire) {
+            return (Vec::new(), self.take_first_load());
+        }
+        let has_held = self.first_load.lock().unwrap().is_some();
+        if !has_held {
+            return (Vec::new(), None);
+        }
+        let elapsed = {
+            let mut since = self.first_load_since.lock().unwrap();
+            let start = *since.get_or_insert_with(std::time::Instant::now);
+            start.elapsed()
+        };
+        if elapsed >= Self::FIRST_LOAD_RELEASE_TIMEOUT {
+            let released = self.first_load.lock().unwrap().take();
+            *self.first_load_since.lock().unwrap() = None;
+            return (Vec::new(), released);
+        }
+        if elapsed >= Self::FIRST_LOAD_RETRY_AFTER
+            && !self.arm_retry_sent.swap(true, Ordering::AcqRel)
+            && self.next_id.load(Ordering::Acquire) < 8
+        {
+            return (self.attach_messages(None), None);
+        }
+        (Vec::new(), None)
     }
 
     pub fn ext_has_clipboard_write(&self, ext_id: &str) -> bool {
@@ -587,6 +672,11 @@ impl TabClipboardGate {
     pub fn on_reply(&self, msg_id: i32, ok: bool, body: Option<&Value>) -> Option<String> {
         let (sid, epoch) = self.state.lock().unwrap().pending_adds.remove(&msg_id)?;
         if !ok {
+            if sid.is_empty() && !self.arm_retry_sent.swap(true, Ordering::AcqRel) {
+                let blocked = self.blocked.load(Ordering::Acquire);
+                let cur_epoch = self.generation.load(Ordering::Acquire);
+                return Some(self.add_script_msg(None, blocked, cur_epoch, true));
+            }
             return None;
         }
         let ident = body

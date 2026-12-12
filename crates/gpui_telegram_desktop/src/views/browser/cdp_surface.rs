@@ -804,13 +804,15 @@ impl CdpViewportSurface {
                                 && spawn_nav_seq == this.next_nav_seq
                             {
                                 if let Some(url) = url_opt {
-                                    if this.current_url != url {
+                                    let is_blank = url.trim().eq_ignore_ascii_case("about:blank");
+                                    if !is_blank && this.current_url != url {
                                         this.current_url = url;
                                         meta_changed = true;
                                     }
                                 }
                                 if let Some(title) = title_opt {
-                                    if this.page_title != title {
+                                    let is_blank = title.trim().eq_ignore_ascii_case("about:blank");
+                                    if !is_blank && this.page_title != title {
                                         this.page_title = title;
                                         meta_changed = true;
                                     }

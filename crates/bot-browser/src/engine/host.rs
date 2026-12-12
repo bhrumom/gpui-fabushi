@@ -383,6 +383,7 @@ struct InnerState {
     last_socket_path: Option<PathBuf>,
     last_stderr_tail: Option<StderrTail>,
     waker: Option<FrameWaker>,
+    waker_slots: HashMap<u64, FrameWaker>,
     download_in_flight: bool,
     prefetch_started: bool,
     consecutive_cdp_timeouts: u32,
@@ -1050,6 +1051,7 @@ impl CefEngineHost {
                 last_socket_path: None,
                 last_stderr_tail: None,
                 waker: None,
+                waker_slots: HashMap::new(),
                 download_in_flight: false,
                 prefetch_started: false,
                 consecutive_cdp_timeouts: 0,
@@ -1250,16 +1252,70 @@ impl CefEngineHost {
         let _ = self.state_watch.send(next);
     }
 
+    fn rebuild_combined_waker(slots: &HashMap<u64, FrameWaker>) -> Option<FrameWaker> {
+        if slots.is_empty() {
+            return None;
+        }
+        if slots.len() == 1 {
+            return slots.values().next().cloned();
+        }
+        let callbacks: Vec<FrameWaker> = slots.values().cloned().collect();
+        Some(Arc::new(move || {
+            for cb in &callbacks {
+                cb();
+            }
+        }))
+    }
+
     pub fn set_waker(&self, waker: FrameWaker) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.waker = Some(waker.clone());
-            for tab in &guard.tabs {
-                tab.surface.set_waker(waker.clone());
+        self.register_waker(0, waker);
+    }
+
+    /// Registers a keyed frame/metadata waker without clobbering other active surfaces sharing
+    /// this `CefEngineHost`.
+    pub fn register_waker(&self, slot_id: u64, waker: FrameWaker) {
+        let combined = if let Ok(mut guard) = self.inner.lock() {
+            guard.waker_slots.insert(slot_id, waker);
+            let combined = Self::rebuild_combined_waker(&guard.waker_slots);
+            guard.waker = combined.clone();
+            if let Some(ref w) = combined {
+                for tab in &guard.tabs {
+                    tab.surface.set_waker(w.clone());
+                }
+            }
+            combined
+        } else {
+            None
+        };
+        if let Some(ref w) = combined {
+            if let Ok(map) = self.surfaces.lock() {
+                for surface in map.values() {
+                    surface.set_waker(w.clone());
+                }
             }
         }
-        if let Ok(map) = self.surfaces.lock() {
-            for surface in map.values() {
-                surface.set_waker(waker.clone());
+    }
+
+    /// Removes a previously registered keyed waker slot.
+    pub fn unregister_waker(&self, slot_id: u64) {
+        let combined = if let Ok(mut guard) = self.inner.lock() {
+            guard.waker_slots.remove(&slot_id);
+            let combined = Self::rebuild_combined_waker(&guard.waker_slots);
+            guard.waker = combined.clone();
+            if let Some(ref w) = combined {
+                for tab in &guard.tabs {
+                    tab.surface.set_waker(w.clone());
+                }
+            }
+            combined
+        } else {
+            None
+        };
+        if let Some(ref w) = combined {
+            if let Ok(map) = self.surfaces.lock() {
+                for surface in map.values() {
+                    surface.set_waker(w.clone());
+                }
             }
         }
     }
@@ -2422,6 +2478,7 @@ impl CefEngineHost {
             let mut msgs = Vec::with_capacity(opens.len().saturating_mul(2) + 4);
             let mut opened_agent_tabs: Vec<u64> = Vec::new();
             let ui_vp = guard.ui_viewport;
+            let ui_visible = guard.ui_visible;
             for (tab_id, url) in opens {
                 if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if tab.device.is_none() {
@@ -2441,7 +2498,7 @@ impl CefEngineHost {
                         width_pt: tab.viewport_pt.0,
                         height_pt: tab.viewport_pt.1,
                         scale: tab.scale,
-                        focused: focused == Some(tab_id),
+                        focused: ui_visible && focused == Some(tab_id),
                         file_roots: Vec::new(),
                         context: tab.context.clone(),
                         preview: None,
@@ -2483,14 +2540,14 @@ impl CefEngineHost {
                 });
             }
             let visible_ids = guard.compute_visible_tab_ids();
-            if !visible_ids.is_empty() {
-                msgs.push(HostMsg::SetVisibleTabs {
-                    tab_ids: visible_ids,
-                });
-            }
-            if let Some(fid) = focused {
-                if guard.tabs.iter().any(|t| t.id == fid && t.has_engine_tab) {
-                    msgs.push(HostMsg::FocusTab { tab_id: fid });
+            msgs.push(HostMsg::SetVisibleTabs {
+                tab_ids: visible_ids,
+            });
+            if guard.ui_visible {
+                if let Some(fid) = focused {
+                    if guard.tabs.iter().any(|t| t.id == fid && t.has_engine_tab) {
+                        msgs.push(HostMsg::FocusTab { tab_id: fid });
+                    }
                 }
             }
             msgs
@@ -2678,17 +2735,17 @@ impl CefEngineHost {
                         }
                     }
                     let visible_ids = guard.compute_visible_tab_ids();
-                    if !visible_ids.is_empty() {
-                        followups.push(HostMsg::SetVisibleTabs {
-                            tab_ids: visible_ids,
-                        });
-                    }
-                    let focused = guard
-                        .focused_tab
-                        .or_else(|| guard.tabs.last().map(|t| t.id));
-                    if let Some(fid) = focused {
-                        if guard.tabs.iter().any(|t| t.id == fid && t.has_engine_tab) {
-                            followups.push(HostMsg::FocusTab { tab_id: fid });
+                    followups.push(HostMsg::SetVisibleTabs {
+                        tab_ids: visible_ids,
+                    });
+                    if guard.ui_visible {
+                        let focused = guard
+                            .focused_tab
+                            .or_else(|| guard.tabs.last().map(|t| t.id));
+                        if let Some(fid) = focused {
+                            if guard.tabs.iter().any(|t| t.id == fid && t.has_engine_tab) {
+                                followups.push(HostMsg::FocusTab { tab_id: fid });
+                            }
                         }
                     }
                 }
@@ -3362,12 +3419,24 @@ impl CefEngineHost {
                     should_wake = false;
                 }
                 EngineMsg::ControlledPermissionRefused { tab_id, url } => {
+                    let token = self.next_notice_token.fetch_add(1, Ordering::Relaxed);
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        let target = url
+                            .clone()
+                            .filter(|u| !u.trim().is_empty())
+                            .unwrap_or_else(|| tab.url.clone());
                         tab.loading = false;
                         tab.loading_since = None;
+                        tab.load_error = Some("controlled_permission_refused".to_owned());
+                        tab.prompts.refusal = Some(RefusalNotice::new(
+                            token,
+                            "controlled_permission_refused".to_owned(),
+                            tab.url.clone(),
+                            Some(target.clone()),
+                            Instant::now(),
+                        ));
                         tab.recent_diagnostics.push(format!(
-                            "[warn] controlled_permission_refused: {}",
-                            url.as_deref().unwrap_or(&tab.url)
+                            "[warn] controlled_permission_refused: {target}"
                         ));
                         if tab.recent_diagnostics.len() > 12 {
                             let excess = tab.recent_diagnostics.len() - 12;
@@ -3656,6 +3725,8 @@ impl CefEngineHost {
                 }
             }
 
+            let snap_is_blank =
+                snap.url.trim().is_empty() || snap.url.trim().eq_ignore_ascii_case("about:blank");
             tab.url = snap.url.clone();
             tab.title = snap.title;
             tab.loading = snap.loading;
@@ -3663,7 +3734,11 @@ impl CefEngineHost {
                 tab.loading_since = Some(Instant::now());
             } else if !snap.loading {
                 tab.loading_since = None;
-                tab.last_reload_attempt = None;
+                // Do not clear reload escalation tracking when a stuck `about:blank` document
+                // finishes reloading in ~1ms.
+                if !snap_is_blank {
+                    tab.last_reload_attempt = None;
+                }
             }
             tab.audible = snap.audible;
             tab.can_go_back = snap.can_go_back;
@@ -3725,6 +3800,10 @@ impl CefEngineHost {
                     now: Instant::now(),
                 },
             );
+            let remember_url = (!snap_is_blank).then(|| (tab.id, snap.url.clone(), tab.prompts.agent_driven));
+            if let Some((rid, rurl, ragent)) = remember_url {
+                guard.remember_tab_snapshot(rid, rurl, ragent);
+            }
             meta_changed
         } else {
             false
@@ -4120,21 +4199,31 @@ impl CefEngineHost {
             }
             let existing = guard.tabs.iter().find(|t| t.id == tab_id).cloned();
             let remembered = guard.last_known_tab_urls.get(&tab_id).cloned();
+            let is_non_blank_url = |u: &str| {
+                let t = u.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+            };
             let raw_url = url_override
                 .map(str::trim)
-                .filter(|u| !u.is_empty())
+                .filter(|u| is_non_blank_url(u))
                 .map(str::to_owned)
                 .or_else(|| {
                     existing
                         .as_ref()
                         .map(|t| t.url.clone())
-                        .filter(|u| !u.trim().is_empty())
+                        .filter(|u| is_non_blank_url(u))
                 })
                 .or_else(|| {
                     remembered
                         .as_ref()
                         .map(|(u, _)| u.clone())
-                        .filter(|u| !u.trim().is_empty())
+                        .filter(|u| is_non_blank_url(u))
+                })
+                .or_else(|| {
+                    url_override
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(str::to_owned)
                 });
             let raw_url = match raw_url {
                 Some(u) => u,
@@ -4708,6 +4797,8 @@ impl CefEngineHost {
         let mut visible_ids: Vec<u64> = Vec::new();
         if let Ok(mut guard) = self.inner.lock() {
             let is_connected = guard.conn.is_some();
+            let mut tab_missing_engine = false;
+            let mut remembered_agent = is_agent_driven;
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 let will_load = !candidate.eq_ignore_ascii_case("about:blank");
                 tab.url = candidate.clone();
@@ -4717,6 +4808,7 @@ impl CefEngineHost {
                 tab.last_reload_attempt = None;
                 tab.passkey_refused = None;
                 tab.prompts.refusal = None;
+                remembered_agent = tab.prompts.agent_driven;
                 if let Some(menu) = tab.context_menu.take() {
                     cancel_menu_id = Some(menu.id);
                 }
@@ -4729,14 +4821,22 @@ impl CefEngineHost {
                         Instant::now(),
                     );
                 }
-                if !tab.has_engine_tab && is_connected {
-                    needs_respawn = true;
+                if !tab.has_engine_tab {
+                    tab_missing_engine = true;
+                    if is_connected {
+                        needs_respawn = true;
+                    }
                 }
             } else {
                 needs_respawn = true;
             }
+            if !candidate.trim().is_empty() && !candidate.eq_ignore_ascii_case("about:blank") {
+                guard.remember_tab_snapshot(tab_id, candidate.clone(), remembered_agent);
+            }
             if let Some(entry) = guard.pending_opens.iter_mut().find(|(id, _)| *id == tab_id) {
                 entry.1 = candidate.clone();
+            } else if !is_connected && tab_missing_engine {
+                guard.pending_opens.push((tab_id, candidate.clone()));
             }
             visible_ids = guard.compute_visible_tab_ids();
         }
@@ -4783,13 +4883,38 @@ impl CefEngineHost {
     }
 
     pub fn reload(&self, tab_id: u64, ignore_cache: bool) {
+        self.reload_with_fallback(tab_id, ignore_cache, None);
+    }
+
+    /// Reloads `tab_id`, recovering cleanly to `fallback_url` (or the tab's last known non-blank
+    /// URL) whenever the tab is stuck on `about:blank`, refused, crashed, stalled, or dead.
+    pub fn reload_with_fallback(
+        &self,
+        tab_id: u64,
+        ignore_cache: bool,
+        fallback_url: Option<&str>,
+    ) {
         self.touch_tab_user_activity(tab_id);
+        let clean_fallback = fallback_url
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+            .map(ToString::to_string);
         let mut cancel_menu_id: Option<u64> = None;
         let mut dismiss_dialogs: Vec<(u64, bool, String)> = Vec::new();
         let mut should_respawn = false;
+        let mut navigate_blank_to: Option<String> = None;
+        let mut respawn_url: Option<String> = clean_fallback.clone();
         let mut visible_ids: Vec<u64> = Vec::new();
         if let Ok(mut guard) = self.inner.lock() {
             let is_connected = guard.conn.is_some();
+            let remembered_non_blank = guard
+                .last_known_tab_urls
+                .get(&tab_id)
+                .map(|(u, _)| u.clone())
+                .filter(|u| !u.trim().is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+            if respawn_url.is_none() {
+                respawn_url = remembered_non_blank.clone();
+            }
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                 let frame_count = tab.surface.frame_count();
                 let frame_age_ms = tab.surface.last_frame_age_ms();
@@ -4813,6 +4938,7 @@ impl CefEngineHost {
                     && frame_count == 0
                     && !tab.is_blank()
                     && is_connected;
+                let blank_with_recovery = tab.is_blank() && respawn_url.is_some();
                 if (!tab.has_engine_tab && is_connected)
                     || crash_error
                     || stalled_loading
@@ -4820,9 +4946,12 @@ impl CefEngineHost {
                     || unpainted_non_blank
                 {
                     should_respawn = true;
+                } else if blank_with_recovery {
+                    navigate_blank_to = respawn_url.clone();
                 } else {
                     tab.load_error = None;
                     tab.passkey_refused = None;
+                    tab.prompts.refusal = None;
                     tab.loading = true;
                     tab.loading_since = Some(Instant::now());
                     tab.last_reload_attempt = Some((Instant::now(), frame_count));
@@ -4846,7 +4975,11 @@ impl CefEngineHost {
             visible_ids = guard.compute_visible_tab_ids();
         }
         if should_respawn {
-            let _ = self.respawn_tab(tab_id, None);
+            let _ = self.respawn_tab(tab_id, respawn_url.as_deref());
+            return;
+        }
+        if let Some(url) = navigate_blank_to {
+            let _ = self.navigate(tab_id, &url, false);
             return;
         }
         if let Some(menu_id) = cancel_menu_id {
@@ -7954,5 +8087,95 @@ mod download_path_tests {
         assert!(host.extensions_enabled());
         assert!(host.daily_driver());
     }
+
+    #[test]
+    fn test_controlled_permission_refused_reload_fallback_respawn_and_multi_wakers() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+
+        // 1. Multi-slot waker fan-out does not clobber sibling subscribers.
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let ha = Arc::clone(&hits_a);
+        let hb = Arc::clone(&hits_b);
+        host.register_waker(10, Arc::new(move || { ha.fetch_add(1, AtomicOrdering::SeqCst); }));
+        host.register_waker(11, Arc::new(move || { hb.fetch_add(1, AtomicOrdering::SeqCst); }));
+
+        let tid = host.open_tab("https://gemini.google.com/app", true, false);
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        // 2. ControlledPermissionRefused records refusal + visible load_error and clears loading.
+        host.handle_engine_msg(EngineMsg::ControlledPermissionRefused {
+            tab_id: tid,
+            url: Some("https://gemini.google.com".into()),
+        });
+        let snap = host.tab(tid).unwrap();
+        assert!(!snap.loading);
+        assert!(snap
+            .prompts
+            .refusal
+            .as_ref()
+            .is_some_and(|r| r.code.contains("controlled_permission_refused")));
+        assert!(snap
+            .load_error
+            .as_deref()
+            .is_some_and(|e| e.contains("controlled_permission_refused")));
+        assert!(hits_a.load(AtomicOrdering::SeqCst) > 0);
+        assert!(hits_b.load(AtomicOrdering::SeqCst) > 0);
+
+        host.unregister_waker(10);
+        let a_before = hits_a.load(AtomicOrdering::SeqCst);
+        let b_before = hits_b.load(AtomicOrdering::SeqCst);
+
+        // 3. Tab stuck on `about:blank` recovers via `reload_with_fallback` by navigating instead
+        // of sending a no-op `HostMsg::Reload` to `about:blank`.
+        host.handle_engine_msg(EngineMsg::TabUpdate {
+            tab: crate::engine::protocol::TabSnapshot {
+                tab_id: tid,
+                url: "about:blank".into(),
+                title: "about:blank".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                zoom: 1.0,
+                cursor: crate::engine::protocol::CursorKind::Default,
+                load_error: None,
+                favicon: None,
+                context: ContextKind::Default,
+                preview: None,
+                agent_driven: true,
+                document: 0,
+                audible: false,
+            },
+        });
+        assert_eq!(hits_a.load(AtomicOrdering::SeqCst), a_before);
+        assert!(hits_b.load(AtomicOrdering::SeqCst) > b_before);
+
+        host.reload_with_fallback(tid, false, Some("https://gemini.google.com/app"));
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostMsg::Navigate { tab_id, url } if *tab_id == tid && url == "https://gemini.google.com/app"
+            )),
+            "reload_with_fallback on about:blank must navigate to recovery URL, got: {msgs:?}"
+        );
+
+        // 4. respawn_tab(tid, None) ignores `about:blank` in existing.url and restores remembered URL.
+        host.handle_engine_msg(EngineMsg::TabClosed { tab_id: tid });
+        assert!(host.respawn_tab(tid, None));
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                HostMsg::OpenTab { tab_id, url, .. } if *tab_id == tid && url == "https://gemini.google.com/app"
+            )),
+            "respawn_tab must restore remembered non-blank URL, got: {msgs:?}"
+        );
+    }
 }
+
 

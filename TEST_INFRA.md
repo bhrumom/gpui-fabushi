@@ -5248,3 +5248,28 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `.rs` files under `fabushi_harness/src`, `fabushi_ui_specs/src`, and `opencode_core/src` strictly `<= 800` lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+### Fabushi `v2.52.1` Composer `+` Menu Redesign, Bot DM Peer Classification & Attach-Menu Hardening (`2026-12-12`)
+
+- **Scope & Key Changes**:
+  1. **Context-Aware Composer `+` Popover Redesign (`crates/gpui_telegram_desktop/src/views/composer/popups_ui.rs`)**:
+     - Removed the cluttered global Mini Apps / offline `.fapp` plugin dump from the Apple/OpenBot composer `+` popover (`apple_add_menu_shows_global_miniapps() == false`), keeping apps and plugins cleanly unified in NavRail, App Store, right-workspace `+` tabs, and each bot's own inline Menu Button.
+     - Introduced `ComposerAddMenuExtraTool` and `compute_composer_extra_tools(is_bot, is_group)` so Bot DMs stay focused (`EmojiPicker`, `Formatting`), Group/Channel chats expose relevant IM attachments (`CreatePoll`, `CreateTodo`, `SendLocation`, `ShareContact`), and Human 1:1 DMs omit group-only `CreatePoll`.
+     - Replaced mismatched colored Unicode emojis with unified `14.5px` monochrome vector icons (`openbot_stage_icon` / `tg_icon_rgba` in `ob.text_muted()`), aligned all icon columns to `16px`, added bounded max-height vertical scrolling (`APPLE_ADD_MENU_MAX_HEIGHT_PX = 420.0`, `CLASSIC_ATTACH_MINIAPPS_MAX_HEIGHT_PX = 200.0`), and disambiguated classic attach-menu element IDs (`att-miniapp-{idx}-{short_name}`).
+  2. **Bot DM `chat_type == 4` Peer Mask, Attach-Menu Filtering/Deduplication & Composer Launch Routing (`shell_miniapp_catalog.rs`, `composer_event_handlers.rs`, `assets/langs/{zh-CN,en}.strings`)**:
+     - Extracted `resolve_composer_peer_type_mask` fixing `chat_type == 4` (Bot DM) misclassification as `GROUP`, restoring Bot-only `TeachBrowserTask` (`教任务（浏览器演示）`) in Bot DMs.
+     - Hardened `build_attach_mini_apps` to require explicit `allow_attach_menu == true` bot authorization, exclude offline `fabushi-app://` plugins and empty-`bot_username` standalone `hostedUrl` apps, and canonically deduplicate dual-mode flagship entries across differing local/server `app_id` values.
+     - Preserved `app.short_name` in `ComposerPopupAction::ChooseMiniApp` and routed `fabushi-app://`, `fabushi://`, and standalone `hostedUrl` targets cleanly in `launch_miniapp_from_composer`.
+     - Added missing `lng_attach_photo_video`, `lng_attach_location`, `lng_attach_contact`, and `lng_polls_create` keys to `zh-CN.strings` and `en.strings`.
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=2`, `mold`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo check --offline -p gpui_telegram_desktop --lib`: **PASS** (`0` errors, `0` new warnings).
+  - `cargo check -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (at `v2.52.1`, `0` errors).
+  - `gpui_telegram_desktop --test composer_add_menu_tests`: **5 / 5 PASS** (Apple `+` menu global mini-app exclusion & scroll bounds, `chat_type == 4` Bot DM resolution & `TeachBrowserTask` restoration, context-aware extra tools across Bot DM / Group / Human DM, `build_attach_mini_apps` filtering & flagship deduplication, and `zh-CN` / `en` localization keys).
+  - `gpui_telegram_desktop --test desktop_views_tests`: **18 / 18 PASS**.
+  - `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (verifying `whats_new_releases.json[0]["version"] == "2.52.1"` and zero legacy brand names).
+- **Mandatory Delivery Guardrails (`v2.52.1`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

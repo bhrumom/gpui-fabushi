@@ -1305,7 +1305,7 @@ impl CanonicalComposer {
                 self.pending_launch_miniapp = Some((
                     app.bot_id,
                     app.bot_username,
-                    String::new(),
+                    app.short_name,
                     app.webview_url,
                 ));
             }

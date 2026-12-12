@@ -9,7 +9,7 @@ use super::formatting_bar::{FormattingBar, TextStyleKind};
 use crate::components::avatar::render_plush_bot_avatar;
 use crate::components::bots::bot_attach_web_view::peer_matches_types;
 use crate::i18n::{tr_key_or, tr_str};
-use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon, tg_icon_rgba};
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
 /// OpenBot `+` `ComposerAddMenu` semantic actions (`UI-F13`).
@@ -154,6 +154,56 @@ pub fn compute_composer_add_menu_layout(is_bot: bool, is_group: bool) -> Compose
         separator_after_indices,
         leading_or_trailing_separator,
     }
+}
+
+/// Maximum height of the Apple/OpenBot `+` popover before vertical scrolling kicks in.
+pub const APPLE_ADD_MENU_MAX_HEIGHT_PX: f32 = 420.0;
+/// Maximum height of the classic attach-menu mini-apps sub-list before vertical scrolling kicks in.
+pub const CLASSIC_ATTACH_MINIAPPS_MAX_HEIGHT_PX: f32 = 200.0;
+
+/// Secondary composer tools shown below primary `+` actions in Apple/OpenBot style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerAddMenuExtraTool {
+    EmojiPicker,
+    Formatting,
+    CreatePoll,
+    CreateTodo,
+    SendLocation,
+    ShareContact,
+}
+
+/// Computes context-aware secondary composer tools for a peer so Bot DMs stay focused
+/// on AI/formatting tools while Group/Channel and Human DM chats expose relevant IM attachments.
+pub fn compute_composer_extra_tools(is_bot: bool, is_group: bool) -> Vec<ComposerAddMenuExtraTool> {
+    if is_bot && !is_group {
+        vec![
+            ComposerAddMenuExtraTool::EmojiPicker,
+            ComposerAddMenuExtraTool::Formatting,
+        ]
+    } else if is_group {
+        vec![
+            ComposerAddMenuExtraTool::EmojiPicker,
+            ComposerAddMenuExtraTool::Formatting,
+            ComposerAddMenuExtraTool::CreatePoll,
+            ComposerAddMenuExtraTool::CreateTodo,
+            ComposerAddMenuExtraTool::SendLocation,
+            ComposerAddMenuExtraTool::ShareContact,
+        ]
+    } else {
+        vec![
+            ComposerAddMenuExtraTool::EmojiPicker,
+            ComposerAddMenuExtraTool::Formatting,
+            ComposerAddMenuExtraTool::CreateTodo,
+            ComposerAddMenuExtraTool::SendLocation,
+            ComposerAddMenuExtraTool::ShareContact,
+        ]
+    }
+}
+
+/// Apple/OpenBot composer `+` popovers do not dump global Mini Apps or offline `.fapp` plugins:
+/// apps & plugins live in NavRail, App Store, right-sidebar `+` tabs, and a bot's own Menu Button.
+pub const fn apple_add_menu_shows_global_miniapps() -> bool {
+    false
 }
 
 const EMOJI_SHORTCODES: &[(&str, &str)] = &[
@@ -644,16 +694,6 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
         ),
     ];
     let hbg = palette.menu_hover_bg;
-    let filtered_apps: Vec<ComposerAttachMiniApp> = attach_apps
-        .iter()
-        .filter(|app| {
-            current_peer_type_mask == 0
-                || app.peer_types_mask == 0
-                || peer_matches_types(current_peer_type_mask, app.peer_types_mask)
-        })
-        .cloned()
-        .collect();
-
     let is_apple = palette.is_apple_style();
     if is_apple {
         let ob = palette.openbot_palette();
@@ -707,6 +747,8 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
         let mut box_el = div()
             .id("composer-attachments-popup")
             .w(px(252.0))
+            .max_h(px(APPLE_ADD_MENU_MAX_HEIGHT_PX))
+            .overflow_y_scroll()
             .mb(px(6.0))
             .p(px(6.0))
             .rounded(px(14.0))
@@ -735,7 +777,15 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                     .flex()
                     .items_center()
                     .gap(px(9.0))
-                    .child(openbot_stage_icon(icon_kind, 14.5, ob.text_muted()))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(openbot_stage_icon(icon_kind, 14.5, ob.text_muted())),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -758,128 +808,84 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                 );
             }
         }
-        box_el = box_el.child(
-            div()
-                .w_full()
-                .h(px(1.0))
-                .my(px(4.0))
-                .bg(ob.border_hairline()),
-        );
-        let extra_tools: [(ComposerPopupAction, &str, &str); 6] = [
-            (
-                ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::EmojiPicker),
-                "😊",
-                tr_str(lang_id, "表情 / 贴纸", "Emoji & Stickers"),
-            ),
-            (
-                ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::Formatting),
-                "Aa",
-                tr_str(lang_id, "文字格式", "Formatting"),
-            ),
-            (
-                ComposerPopupAction::ChooseAttachment(AttachmentKind::CreatePoll),
-                "📊",
-                tr_key_or(lang_id, "lng_polls_create", "Poll"),
-            ),
-            (
-                ComposerPopupAction::ChooseAttachment(AttachmentKind::CreateTodo),
-                "☑️",
-                tr_str(lang_id, "任务清单", "Checklist"),
-            ),
-            (
-                ComposerPopupAction::ChooseAttachment(AttachmentKind::SendLocation),
-                "📍",
-                tr_key_or(lang_id, "lng_attach_location", "Location"),
-            ),
-            (
-                ComposerPopupAction::ChooseAttachment(AttachmentKind::ShareContact),
-                "👤",
-                tr_key_or(lang_id, "lng_attach_contact", "Contact"),
-            ),
-        ];
-        for (idx, (popup_act, glyph, label)) in extra_tools.into_iter().enumerate() {
-            let act = on_action.clone();
+        let extra_tools = compute_composer_extra_tools(is_bot, is_group);
+        if !extra_tools.is_empty() {
             box_el = box_el.child(
                 div()
-                    .id(SharedString::from(format!("att-opt-{}", idx)))
-                    .h(px(30.0))
-                    .px(px(9.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        act(this, popup_act.clone(), cx);
-                    }))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .text_color(ob.text_muted())
-                            .child(glyph),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.5))
-                            .text_color(ob.text_secondary())
-                            .child(label.to_string()),
-                    ),
+                    .w_full()
+                    .h(px(1.0))
+                    .my(px(3.0))
+                    .bg(ob.border_hairline()),
             );
-        }
-        if !filtered_apps.is_empty() {
-            box_el = box_el
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(1.0))
-                        .my(px(4.0))
-                        .bg(ob.border_hairline()),
-                )
-                .child(
-                    div()
-                        .px(px(9.0))
-                        .py(px(2.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_dim())
-                        .child(tr_str(lang_id, "小程序", "Mini Apps")),
-                );
-            for app in filtered_apps {
+            let icon_muted = ob.text_muted();
+            for (idx, tool) in extra_tools.into_iter().enumerate() {
+                let (popup_act, icon_el, label): (ComposerPopupAction, AnyElement, &str) =
+                    match tool {
+                        ComposerAddMenuExtraTool::EmojiPicker => (
+                            ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::EmojiPicker),
+                            openbot_stage_icon(OpenBotStageIcon::Smile, 14.5, icon_muted)
+                                .into_any_element(),
+                            tr_str(lang_id, "表情 / 贴纸", "Emoji & Stickers"),
+                        ),
+                        ComposerAddMenuExtraTool::Formatting => (
+                            ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::Formatting),
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(icon_muted)
+                                .child("Aa")
+                                .into_any_element(),
+                            tr_str(lang_id, "文字格式", "Formatting"),
+                        ),
+                        ComposerAddMenuExtraTool::CreatePoll => (
+                            ComposerPopupAction::ChooseAttachment(AttachmentKind::CreatePoll),
+                            tg_icon_rgba(IconName::Poll, 14.5, icon_muted).into_any_element(),
+                            tr_key_or(lang_id, "lng_polls_create", "Poll"),
+                        ),
+                        ComposerAddMenuExtraTool::CreateTodo => (
+                            ComposerPopupAction::ChooseAttachment(AttachmentKind::CreateTodo),
+                            openbot_stage_icon(OpenBotStageIcon::ListTasks, 14.5, icon_muted)
+                                .into_any_element(),
+                            tr_str(lang_id, "任务清单", "Checklist"),
+                        ),
+                        ComposerAddMenuExtraTool::SendLocation => (
+                            ComposerPopupAction::ChooseAttachment(AttachmentKind::SendLocation),
+                            tg_icon_rgba(IconName::LocationPin, 14.5, icon_muted)
+                                .into_any_element(),
+                            tr_key_or(lang_id, "lng_attach_location", "Location"),
+                        ),
+                        ComposerAddMenuExtraTool::ShareContact => (
+                            ComposerPopupAction::ChooseAttachment(AttachmentKind::ShareContact),
+                            openbot_stage_icon(OpenBotStageIcon::UsersRound, 14.5, icon_muted)
+                                .into_any_element(),
+                            tr_key_or(lang_id, "lng_attach_contact", "Contact"),
+                        ),
+                    };
                 let act = on_action.clone();
-                let app_owned = app.clone();
                 box_el = box_el.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "att-miniapp-{}",
-                            app.short_name
-                        )))
-                        .h(px(30.0))
+                        .id(SharedString::from(format!("att-opt-{}", idx)))
+                        .h(px(32.0))
                         .px(px(9.0))
                         .rounded(px(8.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            act(
-                                this,
-                                ComposerPopupAction::ChooseMiniApp(app_owned.clone()),
-                                cx,
-                            );
+                            act(this, popup_act.clone(), cx);
                         }))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(9.0))
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(icon_el),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -887,15 +893,25 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(12.5))
+                                .text_size(px(13.0))
                                 .text_color(ob.text_primary())
-                                .child(app.title),
+                                .child(label.to_string()),
                         ),
                 );
             }
         }
         return box_el.into_any_element();
     }
+
+    let filtered_apps: Vec<ComposerAttachMiniApp> = attach_apps
+        .iter()
+        .filter(|app| {
+            current_peer_type_mask == 0
+                || app.peer_types_mask == 0
+                || peer_matches_types(current_peer_type_mask, app.peer_types_mask)
+        })
+        .cloned()
+        .collect();
 
     let sep_col: Rgba = rgb(palette.border_fg).into();
     let mut box_el = div()
@@ -939,18 +955,14 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
     }
 
     if !filtered_apps.is_empty() {
-        box_el = box_el
-            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(sep_col))
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(2.0))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.text_secondary))
-                    .child(tr_str(lang_id, "已安装小程序", "Mini Apps")),
-            );
-        for app in filtered_apps {
+        let mut apps_list = div()
+            .id("composer-attachments-miniapps-scroll")
+            .max_h(px(CLASSIC_ATTACH_MINIAPPS_MAX_HEIGHT_PX))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for (idx, app) in filtered_apps.into_iter().enumerate() {
             let act = on_action.clone();
             let app_owned = app.clone();
             let badge: String = app.title.chars().take(1).collect::<String>().to_uppercase();
@@ -959,11 +971,11 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
             } else {
                 palette.accent
             };
-            box_el = box_el.child(
+            apps_list = apps_list.child(
                 div()
                     .id(SharedString::from(format!(
-                        "att-miniapp-{}",
-                        app.short_name
+                        "att-miniapp-{}-{}",
+                        idx, app.short_name
                     )))
                     .px(px(10.0))
                     .py(px(6.0))
@@ -1024,6 +1036,18 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                     ),
             );
         }
+        box_el = box_el
+            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(sep_col))
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_secondary))
+                    .child(tr_str(lang_id, "已安装小程序", "Mini Apps")),
+            )
+            .child(apps_list);
     }
 
     box_el.into_any_element()
@@ -1191,4 +1215,76 @@ pub fn render_send_options_popup<V: 'static>(
         card.shadow_lg()
     };
     card.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::openbot::composer::ComposerAddMenuItem;
+
+    #[test]
+    fn apple_add_menu_excludes_global_miniapps_and_has_bounded_scroll_heights() {
+        assert!(!apple_add_menu_shows_global_miniapps());
+        assert!(APPLE_ADD_MENU_MAX_HEIGHT_PX >= 320.0);
+        assert!(CLASSIC_ATTACH_MINIAPPS_MAX_HEIGHT_PX >= 160.0);
+    }
+
+    #[test]
+    fn bot_dm_add_menu_includes_teach_task_and_keeps_extra_tools_focused() {
+        let primary = compute_composer_add_menu_layout(true, false);
+        assert!(primary.items.contains(&ComposerAddMenuItem::TeachBrowserTask));
+        assert!(!primary.leading_or_trailing_separator);
+
+        let extras = compute_composer_extra_tools(true, false);
+        assert_eq!(
+            extras,
+            vec![
+                ComposerAddMenuExtraTool::EmojiPicker,
+                ComposerAddMenuExtraTool::Formatting,
+            ]
+        );
+    }
+
+    #[test]
+    fn group_and_human_dm_extra_tools_match_peer_context() {
+        let group_extras = compute_composer_extra_tools(false, true);
+        assert_eq!(
+            group_extras,
+            vec![
+                ComposerAddMenuExtraTool::EmojiPicker,
+                ComposerAddMenuExtraTool::Formatting,
+                ComposerAddMenuExtraTool::CreatePoll,
+                ComposerAddMenuExtraTool::CreateTodo,
+                ComposerAddMenuExtraTool::SendLocation,
+                ComposerAddMenuExtraTool::ShareContact,
+            ]
+        );
+
+        let dm_extras = compute_composer_extra_tools(false, false);
+        assert_eq!(
+            dm_extras,
+            vec![
+                ComposerAddMenuExtraTool::EmojiPicker,
+                ComposerAddMenuExtraTool::Formatting,
+                ComposerAddMenuExtraTool::CreateTodo,
+                ComposerAddMenuExtraTool::SendLocation,
+                ComposerAddMenuExtraTool::ShareContact,
+            ]
+        );
+        assert!(!dm_extras.contains(&ComposerAddMenuExtraTool::CreatePoll));
+    }
+
+    #[test]
+    fn attach_menu_labels_localize_cleanly_in_zh_and_en() {
+        assert_eq!(tr_key_or("zh-CN", "lng_polls_create", "Poll"), "投票");
+        assert_eq!(tr_key_or("zh-CN", "lng_attach_location", "Location"), "位置");
+        assert_eq!(tr_key_or("zh-CN", "lng_attach_contact", "Contact"), "联系人");
+        assert_eq!(
+            tr_key_or("zh-CN", "lng_attach_photo_video", "Photo or Video"),
+            "图片或视频"
+        );
+        assert_eq!(tr_key_or("en", "lng_polls_create", "Poll"), "Poll");
+        assert_eq!(tr_key_or("en", "lng_attach_location", "Location"), "Location");
+        assert_eq!(tr_key_or("en", "lng_attach_contact", "Contact"), "Contact");
+    }
 }

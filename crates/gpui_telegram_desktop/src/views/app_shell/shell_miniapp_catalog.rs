@@ -1,6 +1,6 @@
 //! Mini-App catalog synchronization, bot chat routing, and Mini-App launcher entry points.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{AppContext, AsyncApp, Context, WeakEntity};
 use gpui_telegram_client::net::http_client::AddContactHttpRequest;
@@ -460,21 +460,100 @@ fn build_bot_main_app_uris(shell: &AppShell) -> HashMap<u64, String> {
     map
 }
 
-fn build_attach_mini_apps(miniapps: &ShellMiniAppState) -> Vec<ComposerAttachMiniApp> {
-    let mut list: Vec<&MiniAppEntry> = Vec::new();
-    for app in &miniapps.installed_miniapps {
-        if !list.iter().any(|x| x.app_id == app.app_id) {
-            list.push(app);
-        }
+/// Resolves the canonical `peer_types::*` mask for the active chat so `chat_type == 4` (Bot DM)
+/// is never misclassified as `GROUP` (1 = group, 2 = supergroup, 3 = channel, 4 = bot DM).
+pub fn resolve_composer_peer_type_mask(
+    is_channel: bool,
+    is_group: bool,
+    chat_type: u8,
+    is_bot: bool,
+    sb_is_bot: bool,
+) -> u8 {
+    if is_channel || chat_type == 3 {
+        peer_types::BROADCAST
+    } else if is_group || matches!(chat_type, 1 | 2) {
+        peer_types::GROUP
+    } else if is_bot || sb_is_bot || chat_type == 4 {
+        peer_types::BOT
+    } else {
+        peer_types::USER
     }
-    for app in &miniapps.catalog_miniapps {
-        if app.is_installed && !list.iter().any(|x| x.app_id == app.app_id) {
-            list.push(app);
+}
+
+pub fn build_attach_mini_apps(miniapps: &ShellMiniAppState) -> Vec<ComposerAttachMiniApp> {
+    // Only explicitly attach-menu-authorized online bot Mini Apps belong in attach-menu data.
+    // Offline `.fapp` plugins (`fabushi-app://`) and standalone `hostedUrl` web apps (empty
+    // `bot_username`) live in NavRail / App Store / right-sidebar tabs instead.
+    let attach_bots_by_id: HashMap<i64, &BotRegistryEntry> = miniapps
+        .attach_menu_bots
+        .iter()
+        .filter(|b| b.allow_attach_menu && b.bot_user_id > 0)
+        .map(|b| (b.bot_user_id, b))
+        .collect();
+    let attach_bots_by_username: HashMap<String, &BotRegistryEntry> = miniapps
+        .attach_menu_bots
+        .iter()
+        .filter(|b| b.allow_attach_menu && !b.username.trim().is_empty())
+        .map(|b| {
+            (
+                b.username.trim().trim_start_matches('@').to_ascii_lowercase(),
+                b,
+            )
+        })
+        .collect();
+
+    let mut list: Vec<(&MiniAppEntry, &BotRegistryEntry)> = Vec::new();
+    let mut seen_app_ids: HashSet<String> = HashSet::new();
+    let mut seen_bot_short: HashSet<(String, String)> = HashSet::new();
+
+    for app in miniapps
+        .installed_miniapps
+        .iter()
+        .chain(miniapps.catalog_miniapps.iter().filter(|a| a.is_installed))
+    {
+        if is_fabushi_app_uri(&app.web_url) {
+            continue;
         }
+        let bot_un = app
+            .bot_username
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        let short = app.short_name.trim().to_ascii_lowercase();
+        if bot_un.is_empty() || short.is_empty() {
+            continue;
+        }
+        let Some(authorized_bot) = attach_bots_by_id
+            .get(&app.bot_user_id)
+            .copied()
+            .or_else(|| attach_bots_by_username.get(&bot_un).copied())
+        else {
+            continue;
+        };
+        let app_id_key = app.app_id.trim().to_ascii_lowercase();
+        let canonical_short = if bot_un == "fabushi_bot"
+            && (short == "global-dharma" || short == "app")
+        {
+            "fabushi".to_string()
+        } else {
+            short
+        };
+        if (!app_id_key.is_empty() && !seen_app_ids.insert(app_id_key))
+            || !seen_bot_short.insert((bot_un, canonical_short))
+        {
+            continue;
+        }
+        list.push((app, authorized_bot));
     }
+
     list.into_iter()
-        .map(|app| {
-            let mut mask = peer_types_mask_from_strings(&app.peer_types);
+        .map(|(app, authorized_bot)| {
+            let effective_peer_types = if !app.peer_types.is_empty() {
+                app.peer_types.as_slice()
+            } else {
+                authorized_bot.attach_peer_types.as_slice()
+            };
+            let mut mask = peer_types_mask_from_strings(effective_peer_types);
             if mask == 0 {
                 mask =
                     peer_types::USER | peer_types::BOT | peer_types::GROUP | peer_types::BROADCAST;
@@ -887,21 +966,19 @@ impl AppShell {
             let rc_opt = self.session_sync.rich_chats_by_id.get(&cid).cloned();
             let sb_is_bot = self.sidebar.read(cx).bot_ids.contains(&cid);
             let peer_mask = if let Some(ref rc) = rc_opt {
-                if rc.is_channel {
-                    peer_types::BROADCAST
-                } else if rc.is_group || rc.chat_type > 0 {
-                    peer_types::GROUP
-                } else if rc.is_bot || sb_is_bot {
-                    peer_types::BOT
-                } else {
-                    peer_types::USER
-                }
+                resolve_composer_peer_type_mask(
+                    rc.is_channel,
+                    rc.is_group,
+                    rc.chat_type,
+                    rc.is_bot,
+                    sb_is_bot,
+                )
             } else if sb_is_bot {
                 peer_types::BOT
             } else {
                 peer_types::USER
             };
-            let is_bot_chat = rc_opt.as_ref().is_some_and(|rc| rc.is_bot) || sb_is_bot;
+            let is_bot_chat = peer_mask == peer_types::BOT;
             if !is_bot_chat {
                 clear_bot_composer_and_inspector(self, attach_apps, peer_mask, cx);
                 if peer_mask == peer_types::GROUP {
@@ -5740,6 +5817,12 @@ impl AppShell {
         url: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.try_launch_fapp_uri(url, cx) {
+            return;
+        }
+        if self.try_launch_fabushi_app_deep_link(url, cx) {
+            return;
+        }
         if self.try_handle_or_swallow_apple_deep_link(url, false, cx) {
             return;
         }
@@ -5767,10 +5850,20 @@ impl AppShell {
             && short_trimmed
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !bot_username.trim().is_empty() && short_is_valid_slug {
-            let custom_url = sanitize_non_wrapper_webapp_custom_url(url, bot_username, short_trimmed);
+        let target_un = bot_username.trim().trim_start_matches('@');
+        if target_un.is_empty() && !short_trimmed.is_empty() {
+            if self.try_launch_standalone_hosted_or_fapp(
+                short_trimmed,
+                raw_custom_url.as_deref(),
+                cx,
+            ) {
+                return;
+            }
+        }
+        if !target_un.is_empty() && short_is_valid_slug {
+            let custom_url = sanitize_non_wrapper_webapp_custom_url(url, target_un, short_trimmed);
             self.request_launch_miniapp_with_confirm_and_url(
-                bot_username,
+                target_un,
                 short_trimmed,
                 active_chat,
                 mode,
@@ -5780,7 +5873,6 @@ impl AppShell {
             );
             return;
         }
-        let target_un = bot_username.trim().trim_start_matches('@');
         if let Some(app) = self
             .miniapps
             .catalog_miniapps
@@ -5792,6 +5884,19 @@ impl AppShell {
             })
             .cloned()
         {
+            if is_fabushi_app_uri(&app.web_url) && self.try_launch_fapp_uri(&app.web_url, cx) {
+                return;
+            }
+            if app.bot_username.trim().is_empty() {
+                if self.try_launch_standalone_hosted_or_fapp(
+                    &app.short_name,
+                    raw_custom_url.as_deref().or(Some(app.web_url.as_str())),
+                    cx,
+                ) {
+                    return;
+                }
+                return;
+            }
             let custom_url =
                 sanitize_non_wrapper_webapp_custom_url(url, &app.bot_username, &app.short_name);
             self.request_launch_miniapp_with_confirm_and_url(
@@ -6295,5 +6400,142 @@ fn normalize_miniapp_url_for_reuse(
     match query_opt {
         Some(q) if !q.is_empty() => format!("{norm_path}?{q}"),
         _ => norm_path,
+    }
+}
+
+#[cfg(test)]
+mod composer_attach_menu_tests {
+    use super::*;
+
+    fn sample_bot(bot_user_id: i64, username: &str, allow_attach_menu: bool) -> BotRegistryEntry {
+        BotRegistryEntry {
+            bot_user_id,
+            username: username.to_string(),
+            display_name: username.to_string(),
+            allow_attach_menu,
+            attach_peer_types: vec!["user".into(), "bot".into(), "group".into()],
+            ..Default::default()
+        }
+    }
+
+    fn sample_app(
+        app_id: &str,
+        bot_user_id: i64,
+        bot_username: &str,
+        short_name: &str,
+        title: &str,
+        web_url: &str,
+    ) -> MiniAppEntry {
+        MiniAppEntry {
+            app_id: app_id.to_string(),
+            bot_user_id,
+            bot_username: bot_username.to_string(),
+            short_name: short_name.to_string(),
+            title: title.to_string(),
+            web_url: web_url.to_string(),
+            is_installed: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_composer_peer_type_mask_classifies_bot_dm_chat_type_4_as_bot() {
+        assert_eq!(
+            resolve_composer_peer_type_mask(false, false, 4, true, false),
+            peer_types::BOT
+        );
+        assert_eq!(
+            resolve_composer_peer_type_mask(false, false, 4, false, false),
+            peer_types::BOT
+        );
+        assert_eq!(
+            resolve_composer_peer_type_mask(false, false, 0, true, false),
+            peer_types::BOT
+        );
+        assert_eq!(
+            resolve_composer_peer_type_mask(false, false, 0, false, true),
+            peer_types::BOT
+        );
+        assert_eq!(
+            resolve_composer_peer_type_mask(false, true, 1, false, false),
+            peer_types::GROUP
+        );
+        assert_eq!(
+            resolve_composer_peer_type_mask(false, false, 2, false, false),
+            peer_types::GROUP
+        );
+        assert_eq!(
+            resolve_composer_peer_type_mask(true, false, 3, false, false),
+            peer_types::BROADCAST
+        );
+        assert_eq!(
+            resolve_composer_peer_type_mask(false, false, 0, false, false),
+            peer_types::USER
+        );
+    }
+
+    #[test]
+    fn build_attach_mini_apps_filters_fapp_hosted_unauthorized_and_deduplicates_flagship() {
+        let mut state = ShellMiniAppState::default();
+        state.attach_menu_bots = vec![
+            sample_bot(777_000, "fabushi_bot", true),
+            sample_bot(888_001, "ordinary_bot", false),
+        ];
+        // 1. Flagship projected from `.fapp` with preserved online URL and flagship app_id
+        // 2. Offline `.fapp` game plugin (must be excluded)
+        // 3. Standalone hostedUrl app with empty bot_username (must be excluded)
+        // 4. Online bot without `allow_attach_menu` (must be excluded)
+        state.installed_miniapps = vec![
+            sample_app(
+                "com.fabushi.global-dharma",
+                777_000,
+                "fabushi_bot",
+                "fabushi",
+                "全球法布施 / 禅房",
+                "https://connect.ombhrum.com/miniapps/fabushi",
+            ),
+            sample_app(
+                "com.demo.neon-snake",
+                0,
+                "neon-snake",
+                "neon-snake",
+                "霓虹贪吃蛇",
+                "fabushi-app://com.demo.neon-snake/index.html",
+            ),
+            sample_app(
+                "web.thirdparty.com.sarvakosa",
+                42_001,
+                "",
+                "sarvakosa",
+                "梵音宝典",
+                "https://sarvakosa.com/",
+            ),
+            sample_app(
+                "app_ordinary",
+                888_001,
+                "ordinary_bot",
+                "tool",
+                "普通机器人小程序",
+                "https://example.com/tool",
+            ),
+        ];
+        // Duplicate server catalog entry for flagship under a different server `app_id`
+        state.catalog_miniapps = vec![sample_app(
+            "app_fabushi_official",
+            777_000,
+            "fabushi_bot",
+            "fabushi",
+            "全球法布施",
+            "https://connect.ombhrum.com/miniapps/fabushi",
+        )];
+
+        let apps = build_attach_mini_apps(&state);
+        assert_eq!(apps.len(), 1, "expected only 1 deduplicated authorized app: {apps:?}");
+        assert_eq!(apps[0].bot_username, "fabushi_bot");
+        assert_eq!(apps[0].short_name, "fabushi");
+        assert_eq!(
+            apps[0].peer_types_mask,
+            peer_types::USER | peer_types::BOT | peer_types::GROUP
+        );
     }
 }

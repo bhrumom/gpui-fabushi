@@ -90,6 +90,9 @@
 "lng_attach_camera" = "Camera";
 "lng_attach_document" = "Document";
 "lng_attach_photo_or_video" = "Photo or video";
+"lng_attach_photo_video" = "Photo or Video";
+"lng_attach_location" = "Location";
+"lng_attach_contact" = "Contact";
 "lng_attach_replace" = "Replace attachment";
 
 "lng_context_reply_msg" = "Reply";
@@ -104,6 +107,7 @@
 "lng_context_forward_selected" = "Forward Selected";
 "lng_context_delete_selected" = "Delete Selected";
 
+"lng_polls_create" = "Poll";
 "lng_polls_create_title" = "New Poll";
 "lng_polls_question_ph" = "Ask a question";
 "lng_polls_option_ph" = "Add an option";

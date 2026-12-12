@@ -90,6 +90,9 @@
 "lng_attach_camera" = "相机";
 "lng_attach_document" = "文档";
 "lng_attach_photo_or_video" = "图片或视频";
+"lng_attach_photo_video" = "图片或视频";
+"lng_attach_location" = "位置";
+"lng_attach_contact" = "联系人";
 "lng_attach_replace" = "替换附件";
 
 "lng_context_reply_msg" = "回复";
@@ -104,6 +107,7 @@
 "lng_context_forward_selected" = "转发所选";
 "lng_context_delete_selected" = "删除所选";
 
+"lng_polls_create" = "投票";
 "lng_polls_create_title" = "新建投票";
 "lng_polls_question_ph" = "输入投票问题";
 "lng_polls_option_ph" = "添加选项";

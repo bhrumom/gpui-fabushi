@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.52.1",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "重构桌面端聊天输入框 `+` 菜单信息架构与视觉呈现：移除被全局已安装小程序与离线插件塞满的冗余「小程序」列表（小程序与插件统一归口至左侧导航栏、小程序商店、右侧工作区 `+` 新建标签页及 Bot 专属菜单按钮），按「AI 机器人私聊 / 群组与频道 / 好友私聊」场景精准收敛附加工具项（AI 私聊仅保留文件、技能、教任务、旁问、语音、新对话、表情与文字格式，清爽克制），全面统一单色矢量图标与完整中文本地化文案（投票、位置、联系人等），并为弹出菜单补充最大高度与滚动保护，避免小窗口下内容溢屏。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 AI 机器人私聊（`chat_type == 4`）被误判为群聊导致输入框 `+` 菜单丢失「教任务（浏览器演示）」入口的缺陷。",
+            "修复附件菜单小程序汇总逻辑未校验 `allow_attach_menu` 授权、将离线 `.fapp` 插件与外部 `hostedUrl` 网页应用混入菜单、以及双模旗舰应用因 `app_id` 不一致导致同一应用重复出现两次的去重问题；同步修复从输入框启动器调用 `ChooseMiniApp` 丢失 `short_name` 以及离线 `.fapp` / `hostedUrl` 启动路径静默失效的缺陷。",
+            "优化动态社区公开媒体引用查询的执行计划（通过 `CROSS JOIN` 锁定 `comm_media_ref_index` 外层驱动表），消除数千次无效回表查询。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the desktop chat composer `+` popover menu with cleaner information architecture and visual polish: removed the cluttered global Mini Apps / offline plugin dump from the composer menu (keeping apps and plugins cleanly organized in the NavRail, App Store, right-workspace `+` tab picker, and each bot's own Menu Button), tailored secondary tools strictly to conversation context (focused AI & formatting actions in Bot DMs; Polls, Checklists, Location, and Contacts only where relevant in Groups/Channels and Human DMs), unified all menu icons to monochrome vectors with complete localization, and added bounded max-height scrolling so the popover never clips off-screen."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Bot DM chats (`chat_type == 4`) being misclassified as groups in composer peer-mask resolution, which previously hid the Bot-only 'Teach a task' action from the `+` menu.",
+            "Fixed attach-menu mini-app aggregation ignoring explicit `allow_attach_menu` authorization, leaking offline `.fapp` plugins and standalone `hostedUrl` web apps, and duplicating dual-mode flagship entries across differing server/local `app_id` values; also fixed `ChooseMiniApp` dropping `short_name` and silent no-ops when launching `.fapp` or `hostedUrl` targets from composer triggers.",
+            "Optimized community public media reference lookup query plans using `CROSS JOIN` from `comm_media_ref_index`, eliminating thousands of redundant table probes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.52.0",
     "date": "2026-12-11",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.0",

@@ -1109,7 +1109,8 @@ impl AppShell {
     }
 
     fn combined_active_text(&self, cx: &App) -> String {
-        if self.resolve_input_target(cx) == ShellInputTarget::Composer {
+        let target = self.resolve_input_target(cx);
+        if target == ShellInputTarget::Composer {
             let c = self.composer.read(cx);
             let text = c.text();
             let cur = crate::views::composer::editor_state::clamp_char_boundary(
@@ -1120,6 +1121,9 @@ impl AppShell {
                 Some(p) => format!("{}{p}{}", &text[..cur], &text[cur..]),
                 None => text.to_string(),
             };
+        }
+        if let Some(combined) = self.try_unified_combined_active_text(&target, cx) {
+            return combined;
         }
         let (committed, preedit) = self.active_text_and_preedit(cx);
         match preedit {
@@ -1168,7 +1172,7 @@ impl AppShell {
                     (String::new(), None)
                 }
             }
-            ShellInputTarget::StudioInput => (String::new(), pre()),
+            ShellInputTarget::StudioInput => (self.tasks_workspace.read(cx).active_input_text(), pre()),
             ShellInputTarget::SettingsInput => self
                 .settings_router
                 .read(cx)
@@ -1312,6 +1316,7 @@ impl AppShell {
         if target == ShellInputTarget::Absorbed {
             return;
         }
+        let anchor_key = self.anchor_key_for_target(&target, cx);
         self.clear_all_ime_preedits(cx);
         match target {
             ShellInputTarget::AuthWizard => {
@@ -1491,6 +1496,7 @@ impl AppShell {
             }
             ShellInputTarget::Absorbed => return,
         }
+        crate::components::ui::unified_input_force_reset(cx, anchor_key);
         cx.notify();
     }
 
@@ -1530,6 +1536,10 @@ impl AppShell {
             ShellInputTarget::AuthWizard | ShellInputTarget::PasscodeLock
         ) {
             self.record_user_activity();
+        }
+        if self.try_insert_unified_committed_text(&target, raw_text, cx) {
+            cx.notify();
+            return;
         }
         match target {
             ShellInputTarget::AuthWizard => {
@@ -2643,6 +2653,22 @@ impl AppShell {
         ) {
             self.record_user_activity();
         }
+        if key == "tab"
+            && !matches!(
+                target,
+                ShellInputTarget::Composer
+                    | ShellInputTarget::SidePanelTerminal
+                    | ShellInputTarget::ComputerDesktop(_)
+                    | ShellInputTarget::FloatingCuaStream(_)
+            )
+        {
+            self.reset_unified_input_for_target(&target, cx);
+        }
+        if let Some(handled) =
+            self.try_handle_unified_non_char_key(&target, key, is_shift, is_alt, cx)
+        {
+            return handled;
+        }
         match target {
             ShellInputTarget::AuthWizard => {
                 let handled = self.auth_wizard.update(cx, |w, wcx| {
@@ -3281,7 +3307,9 @@ impl AppShell {
                     self.clear_all_ime_preedits(cx);
                 }
                 if let Some(bw) = self.browser_workspace.clone() {
-                    if bw.update(cx, |w, wcx| w.handle_non_char_key_input(key, is_alt, wcx)) {
+                    if bw.update(cx, |w, wcx| {
+                        w.handle_non_char_key_input_with_shift(key, is_shift, is_alt, wcx)
+                    }) {
                         cx.notify();
                         return true;
                     }
@@ -4487,43 +4515,23 @@ impl AppShell {
                 }
                 return;
             }
-        } else if text.is_empty() && !was_composing {
-            let has_non_empty_range = range_utf16.as_ref().is_some_and(|r| r.start < r.end);
-            match target {
-                ShellInputTarget::AuthWizard => {
-                    let selected_all = self.auth_wizard.read(cx).active_field_selected_all;
-                    if selected_all || has_non_empty_range {
-                        self.auth_wizard
-                            .update(cx, |w, wcx| w.clear_active_field(wcx));
-                        cx.notify();
-                    }
-                    return;
-                }
-                ShellInputTarget::ContentReportModal => {
-                    if let Some(m) = self.overlays.content_report_modal.as_mut() {
-                        if m.reason_detail.select_all || has_non_empty_range {
-                            let _ = m.handle_non_char_key("backspace", false, false);
-                            cx.notify();
-                        }
-                    }
-                    return;
-                }
-                ShellInputTarget::PublishReviewModal => {
-                    let is_selected_all = {
-                        let pm = &self.content_hub.read(cx).publish_modal;
-                        pm.focused_field.is_some_and(|f| pm.field(f).select_all)
-                    };
-                    if is_selected_all || has_non_empty_range {
-                        self.content_hub.update(cx, |h, hcx| {
-                            let _ = h.publish_modal.handle_non_char_key("backspace", false, false);
-                            hcx.notify();
-                        });
-                        cx.notify();
-                    }
-                    return;
-                }
-                _ => {}
+        } else if self.try_commit_unified_ime_replace(
+            &target,
+            range_utf16.clone(),
+            text,
+            was_composing,
+            cx,
+        ) {
+            return;
+        } else if target == ShellInputTarget::AuthWizard
+            && (range_utf16.is_some() || text.is_empty())
+        {
+            if self.auth_wizard.update(cx, |w, wcx| {
+                w.commit_replace_text_in_utf16_range(range_utf16, text, was_composing, wcx)
+            }) {
+                cx.notify();
             }
+            return;
         }
 
         self.insert_committed_text(text, cx);
@@ -4580,7 +4588,8 @@ impl EntityInputHandler for AppShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        match self.resolve_input_target(cx) {
+        let target = self.resolve_input_target(cx);
+        match &target {
             ShellInputTarget::Composer => {
                 let c = self.composer.read(cx);
                 let text = c.text();
@@ -4644,7 +4653,19 @@ impl EntityInputHandler for AppShell {
                     }
                 }
             }
+            ShellInputTarget::AuthWizard => {
+                let (committed, preedit) = self.auth_wizard.read(cx).active_text_and_preedit();
+                return Some(crate::components::ui::unified_input_utf16_selection(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                    &committed,
+                    preedit.as_deref(),
+                ));
+            }
             _ => {}
+        }
+        if let Some(sel) = self.try_unified_selected_text_range(&target, cx) {
+            return Some(sel);
         }
         let total = self.active_utf16_len(cx);
         Some(UTF16Selection {
@@ -4654,7 +4675,8 @@ impl EntityInputHandler for AppShell {
     }
 
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        if self.resolve_input_target(cx) == ShellInputTarget::Composer {
+        let target = self.resolve_input_target(cx);
+        if target == ShellInputTarget::Composer {
             let c = self.composer.read(cx);
             let pre = c.ime_machine.preedit_text().filter(|p| !p.is_empty())?;
             let text = c.text();
@@ -4664,6 +4686,18 @@ impl EntityInputHandler for AppShell {
             );
             let start = utf16_len(&text[..cur]);
             return Some(start..start + utf16_len(pre));
+        }
+        if target == ShellInputTarget::AuthWizard {
+            let (committed, preedit) = self.auth_wizard.read(cx).active_text_and_preedit();
+            return crate::components::ui::unified_input_marked_utf16_range(
+                cx,
+                crate::components::ui::ImeAnchorKey::AuthWizard,
+                &committed,
+                preedit.as_deref(),
+            );
+        }
+        if let Some(marked) = self.try_unified_marked_text_range(&target, cx) {
+            return marked;
         }
         let (committed, preedit) = self.active_text_and_preedit(cx);
         preedit.filter(|p| !p.is_empty()).map(|p| {

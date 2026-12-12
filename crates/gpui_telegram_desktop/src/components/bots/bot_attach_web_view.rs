@@ -2416,6 +2416,35 @@ impl BotAttachWebView {
         }
     }
 
+    pub fn set_focused_input_text(&mut self, next: String) -> bool {
+        let Some(target) = self.focused_input.clone() else {
+            return false;
+        };
+        match target {
+            BotWebViewInputTarget::CopilotPrompt => {
+                self.copilot_prompt = next;
+                true
+            }
+            BotWebViewInputTarget::CloudKey => {
+                self.cloud_key_draft = next;
+                true
+            }
+            BotWebViewInputTarget::CloudValue => {
+                self.cloud_value_draft = next;
+                true
+            }
+            BotWebViewInputTarget::WidgetText(id) => {
+                if let Some(w) = self.ui_schema.widgets.iter_mut().find(|w| w.id == id) {
+                    w.value = next;
+                    self.is_dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     pub fn backspace_focused_input(&mut self) -> bool {
         let Some(target) = self.focused_input.clone() else {
             return false;

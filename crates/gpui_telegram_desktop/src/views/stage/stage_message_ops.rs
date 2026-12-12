@@ -1475,6 +1475,21 @@ impl ConversationStage {
             .unwrap_or("")
     }
 
+    /// Returns `true` when the active Bot Assist card field is masked (hidden password / TOTP).
+    pub fn is_active_bot_card_field_masked(&self) -> bool {
+        let Some((card_id, field)) = &self.active_bot_card_field else {
+            return false;
+        };
+        match field {
+            BotAssistLoginField::Password => self
+                .bot_assist_login_drafts
+                .get(card_id)
+                .map_or(true, |d| !d.show_password),
+            BotAssistLoginField::TotpSecret => true,
+            BotAssistLoginField::Username => false,
+        }
+    }
+
     /// Inserts committed/pasted text into the active Bot Assist card field.
     pub fn insert_bot_card_text(&mut self, text: &str) -> bool {
         let Some((card_id, field)) = self.active_bot_card_field.clone() else {

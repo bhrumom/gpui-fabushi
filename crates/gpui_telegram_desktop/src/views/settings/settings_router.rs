@@ -2857,6 +2857,32 @@ impl SettingsRouter {
         true
     }
 
+    /// Returns `true` when the currently active settings text field is masked (password/secret).
+    pub fn is_active_input_masked(&self, cx: &App) -> bool {
+        if self.nav_search_focused {
+            return false;
+        }
+        match self.settings_section {
+            SettingsSectionType::PrivacySecurity => true,
+            SettingsSectionType::AiProviders => self
+                .settings_ai_providers
+                .as_ref()
+                .is_some_and(|v| v.read(cx).is_active_field_masked()),
+            _ => false,
+        }
+    }
+
+    /// Atomically replaces the active settings input field text (preserving active section side effects).
+    pub fn set_active_input_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.clear_active_input(cx) {
+            return false;
+        }
+        if !text.is_empty() {
+            let _ = self.push_input_text(text, cx);
+        }
+        true
+    }
+
     /// Handles non-character key navigation/submission for an active settings text field.
     pub fn handle_non_char_key(
         &mut self,

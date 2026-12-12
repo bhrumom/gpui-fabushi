@@ -974,24 +974,145 @@ impl ChannelCreateDialogModal {
         }
     }
 
+    fn active_field_utf16_limit(&self) -> usize {
+        match self.active_field {
+            ChannelCreateInputField::Name => CHANNEL_NAME_MAX_LEN,
+            ChannelCreateInputField::Instructions => CHANNEL_INSTRUCTIONS_MAX_LEN,
+            ChannelCreateInputField::MemberSearch => 120,
+        }
+    }
+
+    fn truncate_to_utf16_limit(text: &mut String, limit: usize) {
+        if utf16_len(text) <= limit {
+            return;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut u16_acc = 0usize;
+        for ch in text.chars() {
+            let n = ch.len_utf16();
+            if u16_acc + n > limit {
+                break;
+            }
+            out.push(ch);
+            u16_acc += n;
+        }
+        *text = out;
+    }
+
+    fn try_unified_shortcut(&mut self, key: &str, is_shift: bool, cx: &mut Context<Self>) -> bool {
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "u" {
+            self.ime.clear_ime_state();
+            self.active_text_mut().clear();
+            crate::components::ui::unified_input_force_reset(
+                cx,
+                crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            );
+            self.validation_error = None;
+            cx.notify();
+            return true;
+        }
+        if !matches!(
+            key_lower.as_str(),
+            "a" | "c" | "x" | "v" | "z" | "y" | "left" | "right" | "up" | "down" | "backspace" | "delete"
+        ) {
+            return false;
+        }
+        let clip_text = if key_lower == "v" {
+            cx.read_from_clipboard().and_then(|c| c.text())
+        } else {
+            None
+        };
+        let limit = self.active_field_utf16_limit();
+        let mut buf = self.active_text().to_string();
+        let out = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            &mut buf,
+            |st, text| st.apply_shortcut(text, &key_lower, is_shift, false, false, clip_text.as_deref()),
+        );
+        if !out.handled {
+            return false;
+        }
+        if let Some(clip) = out.write_clipboard {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+        }
+        if out.mutated {
+            Self::truncate_to_utf16_limit(&mut buf, limit);
+            *self.active_text_mut() = buf.clone();
+            crate::components::ui::unified_input_with_mut(
+                cx,
+                crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+                &buf,
+                |st| st.reconcile(&buf),
+            );
+            self.validation_error = None;
+            self.ime.clear_ime_state();
+        }
+        crate::components::ui::notify_caret_activity();
+        cx.notify();
+        true
+    }
+
+    fn try_unified_non_char(
+        &mut self,
+        key: &str,
+        is_shift: bool,
+        is_alt: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key_lower = key.to_ascii_lowercase();
+        if !matches!(
+            key_lower.as_str(),
+            "backspace" | "delete" | "left" | "right" | "home" | "end"
+        ) {
+            return false;
+        }
+        let mut buf = self.active_text().to_string();
+        let out = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            &mut buf,
+            |st, text| st.apply_non_char_key(text, &key_lower, is_shift, is_alt, false),
+        );
+        if out.handled {
+            if out.mutated {
+                *self.active_text_mut() = buf;
+                self.validation_error = None;
+            }
+            crate::components::ui::notify_caret_activity();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     pub fn insert_committed_text(&mut self, raw: &str, cx: &mut Context<Self>) {
         let clean = crate::components::ui::sanitize_paste_text(raw, false);
         if clean.is_empty() {
             return;
         }
-        let limit = match self.active_field {
-            ChannelCreateInputField::Name => CHANNEL_NAME_MAX_LEN,
-            ChannelCreateInputField::Instructions => CHANNEL_INSTRUCTIONS_MAX_LEN,
-            ChannelCreateInputField::MemberSearch => 120,
-        };
-        let buf = self.active_text_mut();
-        for ch in clean.chars() {
-            if utf16_len(buf) + ch.len_utf16() <= limit {
-                buf.push(ch);
-            }
+        let limit = self.active_field_utf16_limit();
+        let mut buf = self.active_text().to_string();
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            &mut buf,
+            |st, text| st.insert_text(text, &clean),
+        );
+        if mutated {
+            Self::truncate_to_utf16_limit(&mut buf, limit);
+            *self.active_text_mut() = buf.clone();
+            crate::components::ui::unified_input_with_mut(
+                cx,
+                crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+                &buf,
+                |st| st.reconcile(&buf),
+            );
         }
         self.validation_error = None;
         self.ime.clear_preedit();
+        crate::components::ui::notify_caret_activity();
         cx.notify();
     }
 }
@@ -1005,26 +1126,8 @@ impl ChannelCreateDialogModal {
         let mods = event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
 
-        if cmd && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("v") {
+        if cmd && !mods.alt && self.try_unified_shortcut(key, mods.shift, cx) {
             cx.stop_propagation();
-            self.ime.clear_ime_state();
-            if let Some(clip) = cx.read_from_clipboard() {
-                if let Some(text) = clip.text() {
-                    self.insert_committed_text(&text, cx);
-                }
-            }
-            return;
-        }
-        if cmd
-            && !mods.shift
-            && !mods.alt
-            && (key.eq_ignore_ascii_case("backspace") || key.eq_ignore_ascii_case("u"))
-        {
-            cx.stop_propagation();
-            self.ime.clear_ime_state();
-            self.active_text_mut().clear();
-            self.validation_error = None;
-            cx.notify();
             return;
         }
 
@@ -1043,6 +1146,10 @@ impl ChannelCreateDialogModal {
         if key.eq_ignore_ascii_case("tab") {
             cx.stop_propagation();
             self.ime.clear_ime_state();
+            crate::components::ui::unified_input_force_reset(
+                cx,
+                crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            );
             self.active_field = match self.active_field {
                 ChannelCreateInputField::Name => ChannelCreateInputField::Instructions,
                 ChannelCreateInputField::Instructions => ChannelCreateInputField::MemberSearch,
@@ -1059,15 +1166,8 @@ impl ChannelCreateDialogModal {
             self.try_submit(cx);
             return;
         }
-        if key.eq_ignore_ascii_case("backspace") {
+        if !cmd && self.try_unified_non_char(key, mods.shift, mods.alt, cx) {
             cx.stop_propagation();
-            if mods.alt {
-                crate::components::ui::delete_prev_word(self.active_text_mut());
-            } else {
-                self.active_text_mut().pop();
-            }
-            self.validation_error = None;
-            cx.notify();
         }
         // Printable characters (`space`, `key_char`) are intentionally NOT stopped here so
         // GPUI routes both ASCII (`insertText:`) and CJK Pinyin (`setMarkedText:`) through
@@ -1088,6 +1188,10 @@ impl ChannelCreateDialogModal {
         if key.eq_ignore_ascii_case("tab") {
             cx.stop_propagation();
             self.ime.clear_ime_state();
+            crate::components::ui::unified_input_force_reset(
+                cx,
+                crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            );
             self.active_field = match self.active_field {
                 ChannelCreateInputField::Name => ChannelCreateInputField::Instructions,
                 ChannelCreateInputField::Instructions => ChannelCreateInputField::MemberSearch,
@@ -1112,25 +1216,18 @@ impl ChannelCreateDialogModal {
             }
             return;
         }
-        if cmd && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("v") {
+        if cmd && !mods.alt && self.try_unified_shortcut(key, mods.shift, cx) {
             cx.stop_propagation();
-            if let Some(clip) = cx.read_from_clipboard() {
-                if let Some(text) = clip.text() {
-                    self.insert_committed_text(&text, cx);
-                }
-            }
             return;
         }
-        if key.eq_ignore_ascii_case("backspace") {
+        if key.eq_ignore_ascii_case("backspace") && self.ime.has_preedit() {
             cx.stop_propagation();
-            if self.ime.has_preedit() {
-                self.ime.clear_preedit();
-                cx.notify();
-                return;
-            }
-            self.active_text_mut().pop();
-            self.validation_error = None;
+            self.ime.clear_preedit();
             cx.notify();
+            return;
+        }
+        if !cmd && self.try_unified_non_char(key, mods.shift, mods.alt, cx) {
+            cx.stop_propagation();
             return;
         }
         if !cmd && !mods.alt {
@@ -1156,14 +1253,14 @@ impl EntityInputHandler for ChannelCreateDialogModal {
         range_utf16: std::ops::Range<usize>,
         _adjusted_range: &mut Option<std::ops::Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
-        let base = self.active_text();
-        let full = self
-            .ime
-            .ime_preedit
-            .as_deref()
-            .map_or_else(|| base.to_string(), |p| format!("{base}{p}"));
+        let full = crate::components::ui::unified_input_combined_text(
+            cx,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            self.active_text(),
+            self.ime.ime_preedit.as_deref(),
+        );
         let start = crate::components::ui::utf16_offset_to_utf8(&full, range_utf16.start);
         let end = crate::components::ui::utf16_offset_to_utf8(&full, range_utf16.end).max(start);
         Some(full.get(start..end).unwrap_or("").to_string())
@@ -1173,31 +1270,27 @@ impl EntityInputHandler for ChannelCreateDialogModal {
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let base = self.active_text();
-        let range = if self.ime.has_preedit() {
-            self.ime.selected_utf16_range(base)?
-        } else {
-            let total = crate::components::ui::utf16_len(base);
-            total..total
-        };
-        Some(UTF16Selection {
-            range,
-            reversed: false,
-        })
+        Some(crate::components::ui::unified_input_utf16_selection(
+            cx,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            self.active_text(),
+            self.ime.ime_preedit.as_deref(),
+        ))
     }
 
     fn marked_text_range(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
-        if self.ime.has_preedit() {
-            self.ime.marked_utf16_range(self.active_text())
-        } else {
-            None
-        }
+        crate::components::ui::unified_input_marked_utf16_range(
+            cx,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            self.active_text(),
+            self.ime.ime_preedit.as_deref(),
+        )
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1212,15 +1305,38 @@ impl EntityInputHandler for ChannelCreateDialogModal {
 
     fn replace_text_in_range(
         &mut self,
-        _range_utf16: Option<std::ops::Range<usize>>,
+        range_utf16: Option<std::ops::Range<usize>>,
         text: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let was_composing = self.ime.has_preedit();
-        self.insert_committed_text(text, cx);
-        if was_composing {
-            self.ime.mark_ime_committed();
+        let pre_before = self.ime.ime_preedit.clone();
+        self.ime.clear_ime_state();
+        let clean = crate::components::ui::sanitize_paste_text(text, false);
+        let limit = self.active_field_utf16_limit();
+        let mut buf = self.active_text().to_string();
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+            &mut buf,
+            |st, dst| st.apply_ime_replace(dst, range_utf16, &clean, pre_before.as_deref(), false),
+        );
+        if mutated {
+            Self::truncate_to_utf16_limit(&mut buf, limit);
+            *self.active_text_mut() = buf.clone();
+            crate::components::ui::unified_input_with_mut(
+                cx,
+                crate::components::ui::ImeAnchorKey::ChannelCreateModal,
+                &buf,
+                |st| st.reconcile(&buf),
+            );
+            self.validation_error = None;
+            crate::components::ui::notify_caret_activity();
+            if was_composing && !clean.is_empty() {
+                self.ime.mark_ime_committed();
+            }
+            cx.notify();
         }
     }
 

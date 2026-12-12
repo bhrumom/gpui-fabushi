@@ -19,9 +19,7 @@ use gpui_telegram_client::{
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::components::ui::{
-    delete_prev_word, pop_last_char, sanitize_paste_text, utf16_len, utf16_offset_to_utf8,
-};
+use crate::components::ui::{sanitize_paste_text, utf16_len, utf16_offset_to_utf8};
 
 use super::auth_wizard_state::{
     next_login_field, prev_login_field, validate_email_address, AuthWizardEvent, AuthWizardTab,
@@ -1159,14 +1157,6 @@ impl AuthWizardView {
         cx.notify();
     }
 
-    fn delete_token(target: &mut String, is_alt: bool) {
-        if is_alt {
-            delete_prev_word(target);
-        } else {
-            pop_last_char(target);
-        }
-    }
-
     pub fn active_text_and_preedit(&self) -> (String, Option<String>) {
         if self.editing_server_url {
             return self.ime.text_and_preedit(self.server_url_draft.clone());
@@ -1207,9 +1197,79 @@ impl AuthWizardView {
         }
     }
 
+    fn active_field_filter_text(&self, next: String) -> String {
+        if self.editing_server_url {
+            return next;
+        }
+        match self.login_step {
+            LoginWizardStep::Start => match self.active_login_field {
+                LoginInputField::EmailCode | LoginInputField::PhoneCode => {
+                    next.chars().filter(|c| c.is_ascii_digit()).take(6).collect()
+                }
+                LoginInputField::PhoneNumber => next
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == ' ' || *c == '-')
+                    .collect(),
+                _ => next,
+            },
+            LoginWizardStep::Phone => next
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == ' ' || *c == '-')
+                .collect(),
+            LoginWizardStep::Code => next.chars().filter(|c| c.is_ascii_digit()).take(6).collect(),
+            LoginWizardStep::QrCode => String::new(),
+            LoginWizardStep::TwoFactorPassword => next,
+        }
+    }
+
+    fn set_active_field_text(&mut self, next: String, cx: &mut Context<Self>) -> bool {
+        if !self.editing_server_url && self.login_step == LoginWizardStep::QrCode {
+            return false;
+        }
+        let filtered = self.active_field_filter_text(next);
+        if self.editing_server_url {
+            self.server_url_draft = filtered;
+            return true;
+        }
+        match self.login_step {
+            LoginWizardStep::Start => {
+                self.auth_wizard_tab = self.effective_right_form_tab();
+                let field = self.active_login_field;
+                match field {
+                    LoginInputField::Password => {
+                        self.password_input.zeroize();
+                        self.password_input = filtered;
+                    }
+                    _ => {
+                        *self.login_field_mut(field) = filtered;
+                    }
+                }
+            }
+            LoginWizardStep::Phone => {
+                self.phone_number = filtered;
+            }
+            LoginWizardStep::Code => {
+                self.verification_code = filtered;
+                if self.verification_code.len() >= 6 {
+                    self.submit_phone_verify(cx);
+                }
+            }
+            LoginWizardStep::QrCode => return false,
+            LoginWizardStep::TwoFactorPassword => {
+                self.two_factor_password_input.zeroize();
+                self.two_factor_password_input = filtered;
+            }
+        }
+        true
+    }
+
     pub fn clear_active_field(&mut self, cx: &mut Context<Self>) {
         self.ime.clear_ime_state();
         self.active_field_selected_all = false;
+        crate::components::ui::unified_input_force_reset(
+            cx,
+            crate::components::ui::ImeAnchorKey::AuthWizard,
+        );
         if self.editing_server_url {
             self.server_url_draft.clear();
             cx.notify();
@@ -1232,80 +1292,93 @@ impl AuthWizardView {
             cx.notify();
             return;
         }
-        if self.active_field_selected_all {
-            self.active_field_selected_all = false;
-            if self.editing_server_url {
-                self.server_url_draft.clear();
-            } else {
-                match self.login_step {
-                    LoginWizardStep::Start => self.clear_specific_login_field(self.active_login_field),
-                    LoginWizardStep::Phone => self.phone_number.clear(),
-                    LoginWizardStep::Code => self.verification_code.clear(),
-                    LoginWizardStep::QrCode => {}
-                    LoginWizardStep::TwoFactorPassword => self.two_factor_password_input.zeroize(),
-                }
-            }
+        if !self.editing_server_url && self.login_step == LoginWizardStep::QrCode {
+            return;
         }
-        if self.editing_server_url {
-            self.server_url_draft.push_str(&clean);
+        let filtered_insert = self.active_field_filter_text(clean);
+        if filtered_insert.is_empty() {
             cx.notify();
             return;
         }
-
-        match self.login_step {
-            LoginWizardStep::Start => {
-                self.auth_wizard_tab = self.effective_right_form_tab();
-                let field = self.active_login_field;
-                if field == LoginInputField::EmailCode {
-                    for ch in clean.chars().filter(|c| c.is_ascii_digit()) {
-                        if self.email_code_input.len() < 6 {
-                            self.email_code_input.push(ch);
-                        }
-                    }
-                } else if field == LoginInputField::PhoneNumber {
-                    let digits: String = clean
-                        .chars()
-                        .filter(|c| c.is_ascii_digit() || *c == ' ' || *c == '-')
-                        .collect();
-                    if !digits.is_empty() {
-                        self.phone_number.push_str(&digits);
-                    }
-                } else if field == LoginInputField::PhoneCode {
-                    for ch in clean.chars().filter(|c| c.is_ascii_digit()) {
-                        if self.verification_code.len() < 6 {
-                            self.verification_code.push(ch);
-                        }
-                    }
-                } else {
-                    self.login_field_mut(field).push_str(&clean);
-                }
-                cx.notify();
-            }
-            LoginWizardStep::Phone => {
-                let digits: String =
-                    clean.chars().filter(|c| c.is_ascii_digit() || *c == ' ' || *c == '-').collect();
-                if !digits.is_empty() {
-                    self.phone_number.push_str(&digits);
-                    cx.notify();
-                }
-            }
-            LoginWizardStep::QrCode => {}
-            LoginWizardStep::Code => {
-                for ch in clean.chars().filter(|c| c.is_ascii_digit()) {
-                    if self.verification_code.len() < 6 {
-                        self.verification_code.push(ch);
-                    }
-                }
-                if self.verification_code.len() >= 6 {
-                    self.submit_phone_verify(cx);
-                }
-                cx.notify();
-            }
-            LoginWizardStep::TwoFactorPassword => {
-                self.two_factor_password_input.push_str(&clean);
-                cx.notify();
-            }
+        let mut buf = self.active_text_and_preedit().0;
+        if self.active_field_selected_all {
+            crate::components::ui::unified_input_select_all(
+                cx,
+                crate::components::ui::ImeAnchorKey::AuthWizard,
+                &buf,
+            );
+            self.active_field_selected_all = false;
         }
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::AuthWizard,
+            &mut buf,
+            |st, text| st.insert_text(text, &filtered_insert),
+        );
+        if mutated {
+            let final_buf = self.active_field_filter_text(buf);
+            let _ = self.set_active_field_text(final_buf.clone(), cx);
+            crate::components::ui::unified_input_with_mut(
+                cx,
+                crate::components::ui::ImeAnchorKey::AuthWizard,
+                &final_buf,
+                |st| st.reconcile(&final_buf),
+            );
+            crate::components::ui::notify_caret_activity();
+        }
+        cx.notify();
+    }
+
+    pub fn commit_replace_text_in_utf16_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        was_composing: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pre_before = self.ime.ime_preedit.clone();
+        self.ime.clear_ime_state();
+        let clean = sanitize_paste_text(text, false);
+        let filtered_insert = self.active_field_filter_text(clean);
+        let mut buf = self.active_text_and_preedit().0;
+        if self.active_field_selected_all {
+            crate::components::ui::unified_input_select_all(
+                cx,
+                crate::components::ui::ImeAnchorKey::AuthWizard,
+                &buf,
+            );
+            self.active_field_selected_all = false;
+        }
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::AuthWizard,
+            &mut buf,
+            |st, dst| {
+                st.apply_ime_replace(
+                    dst,
+                    range_utf16,
+                    &filtered_insert,
+                    pre_before.as_deref(),
+                    false,
+                )
+            },
+        );
+        if mutated {
+            let final_buf = self.active_field_filter_text(buf);
+            let _ = self.set_active_field_text(final_buf.clone(), cx);
+            crate::components::ui::unified_input_with_mut(
+                cx,
+                crate::components::ui::ImeAnchorKey::AuthWizard,
+                &final_buf,
+                |st| st.reconcile(&final_buf),
+            );
+            crate::components::ui::notify_caret_activity();
+            if was_composing && !filtered_insert.is_empty() {
+                self.ime.mark_ime_committed();
+            }
+            cx.notify();
+        }
+        mutated
     }
 
     pub fn handle_non_char_key(
@@ -1323,6 +1396,13 @@ impl AuthWizardView {
             }
             if self.active_field_selected_all {
                 self.active_field_selected_all = false;
+                let buf = self.active_text_and_preedit().0;
+                crate::components::ui::unified_input_with_mut(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                    &buf,
+                    |st| st.clear_selection(),
+                );
                 cx.notify();
                 return true;
             }
@@ -1337,6 +1417,10 @@ impl AuthWizardView {
                 self.server_settings_expanded = false;
                 self.server_settings_dismissed = true;
                 self.server_url_draft = self.client.config.server_url.clone();
+                crate::components::ui::unified_input_force_reset(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                );
                 cx.notify();
                 return true;
             }
@@ -1348,29 +1432,64 @@ impl AuthWizardView {
             return true;
         }
 
+        if self.editing_server_url || !self.is_authenticated {
+            let can_unified_edit = self.editing_server_url || self.login_step != LoginWizardStep::QrCode;
+            if can_unified_edit
+                && matches!(
+                    key,
+                    "backspace" | "delete" | "left" | "right" | "home" | "end" | "space"
+                )
+            {
+                if key == "backspace" && self.ime.ime_preedit.take().is_some() {
+                    self.ime.clear_commit_fence();
+                    cx.notify();
+                    return true;
+                }
+                let mut buf = self.active_text_and_preedit().0;
+                if self.active_field_selected_all {
+                    crate::components::ui::unified_input_select_all(
+                        cx,
+                        crate::components::ui::ImeAnchorKey::AuthWizard,
+                        &buf,
+                    );
+                    self.active_field_selected_all = false;
+                }
+                let out = crate::components::ui::unified_input_edit(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                    &mut buf,
+                    |st, text| st.apply_non_char_key(text, key, is_shift, is_alt, false),
+                );
+                if out.handled {
+                    self.ime.clear_commit_fence();
+                    if out.mutated {
+                        let final_buf = self.active_field_filter_text(buf);
+                        let _ = self.set_active_field_text(final_buf.clone(), cx);
+                        crate::components::ui::unified_input_with_mut(
+                            cx,
+                            crate::components::ui::ImeAnchorKey::AuthWizard,
+                            &final_buf,
+                            |st| st.reconcile(&final_buf),
+                        );
+                    }
+                    crate::components::ui::notify_caret_activity();
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
+
         if self.editing_server_url {
             match key {
                 "enter" => {
                     if let Some(p) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
                         self.ime.clear_commit_fence();
-                        self.server_url_draft.push_str(&sanitize_paste_text(&p, false));
-                        cx.notify();
+                        self.insert_committed_text(&p, cx);
                     } else if self.ime.take_just_committed() {
                         cx.notify();
                     } else {
                         self.apply_custom_server_url(cx);
                     }
-                    return true;
-                }
-                "backspace" | "delete" => {
-                    if self.active_field_selected_all {
-                        self.active_field_selected_all = false;
-                        self.server_url_draft.clear();
-                    } else if key == "backspace" && self.ime.ime_preedit.take().is_none() {
-                        Self::delete_token(&mut self.server_url_draft, is_alt);
-                    }
-                    self.ime.clear_commit_fence();
-                    cx.notify();
                     return true;
                 }
                 _ => return false,
@@ -1389,7 +1508,7 @@ impl AuthWizardView {
                     } else if self.ime.take_just_committed() {
                         cx.notify();
                     } else if self.auth_wizard_tab == AuthWizardTab::AlipayQr {
-                            self.open_alipay_web_auth(cx);
+                        self.open_alipay_web_auth(cx);
                     } else if self.auth_wizard_tab == AuthWizardTab::QrPairing {
                         self.start_device_qr_pair_flow(cx);
                     } else if self.auth_wizard_tab == AuthWizardTab::EmailRegister {
@@ -1416,6 +1535,10 @@ impl AuthWizardView {
                     self.ime.clear_ime_state();
                     self.active_field_selected_all = false;
                     self.country_picker_open = false;
+                    crate::components::ui::unified_input_force_reset(
+                        cx,
+                        crate::components::ui::ImeAnchorKey::AuthWizard,
+                    );
                     let form_tab = self.effective_right_form_tab();
                     self.auth_wizard_tab = form_tab;
                     self.active_login_field = if is_shift {
@@ -1423,20 +1546,6 @@ impl AuthWizardView {
                     } else {
                         next_login_field(form_tab, self.active_login_field, self.is_register_mode)
                     };
-                    cx.notify();
-                    true
-                }
-                "backspace" | "delete" => {
-                    self.auth_wizard_tab = self.effective_right_form_tab();
-                    if self.active_field_selected_all {
-                        self.active_field_selected_all = false;
-                        let field = self.active_login_field;
-                        self.clear_specific_login_field(field);
-                    } else if key == "backspace" && self.ime.ime_preedit.take().is_none() {
-                        let field = self.active_login_field;
-                        Self::delete_token(self.login_field_mut(field), is_alt);
-                    }
-                    self.ime.clear_commit_fence();
                     cx.notify();
                     true
                 }
@@ -1448,11 +1557,6 @@ impl AuthWizardView {
                     self.send_phone_code(cx);
                     true
                 }
-                "backspace" => {
-                    Self::delete_token(&mut self.phone_number, is_alt);
-                    cx.notify();
-                    true
-                }
                 _ => false,
             },
             LoginWizardStep::QrCode if key == "enter" => {
@@ -1461,11 +1565,6 @@ impl AuthWizardView {
             }
             LoginWizardStep::Code if key == "enter" => {
                 self.submit_phone_verify(cx);
-                true
-            }
-            LoginWizardStep::Code if key == "backspace" => {
-                pop_last_char(&mut self.verification_code);
-                cx.notify();
                 true
             }
             LoginWizardStep::TwoFactorPassword => match key {
@@ -1480,17 +1579,6 @@ impl AuthWizardView {
                     }
                     true
                 }
-                "backspace" | "delete" => {
-                    if self.active_field_selected_all {
-                        self.active_field_selected_all = false;
-                        self.two_factor_password_input.zeroize();
-                    } else if key == "backspace" && self.ime.ime_preedit.take().is_none() {
-                        Self::delete_token(&mut self.two_factor_password_input, is_alt);
-                    }
-                    self.ime.clear_commit_fence();
-                    cx.notify();
-                    true
-                }
                 _ => false,
             },
             _ => false,
@@ -1498,53 +1586,90 @@ impl AuthWizardView {
     }
 
     pub fn handle_shortcut_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        match key.to_ascii_lowercase().as_str() {
-            "a" => {
-                let (committed, _) = self.active_text_and_preedit();
-                self.active_field_selected_all = !committed.is_empty();
-                cx.notify();
-                true
-            }
-            "c" => {
-                if !self.is_active_field_masked() {
-                    let (committed, _) = self.active_text_and_preedit();
-                    if !committed.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(committed));
-                    }
-                }
-                true
-            }
-            "x" => {
-                if !self.is_active_field_masked() {
-                    let (committed, _) = self.active_text_and_preedit();
-                    if !committed.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(committed));
-                    }
-                }
-                self.clear_active_field(cx);
-                true
-            }
-            "v" => {
-                if let Some(clip_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let clean = sanitize_paste_text(&clip_text, false);
-                    self.insert_committed_text(&clean, cx);
-                }
-                true
-            }
-            "backspace" | "delete" | "u" => {
-                self.clear_active_field(cx);
-                true
-            }
+        self.handle_shortcut_key_with_shift(key, false, cx)
+    }
+
+    pub fn handle_shortcut_key_with_shift(
+        &mut self,
+        key: &str,
+        is_shift: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key_lower = key.to_ascii_lowercase();
+        match key_lower.as_str() {
             "d" => {
                 cx.emit(AuthWizardEvent::ToggleTheme);
-                true
+                return true;
             }
             "l" => {
                 cx.emit(AuthWizardEvent::ToggleLanguage);
-                true
+                return true;
             }
-            _ => false,
+            "u" => {
+                self.clear_active_field(cx);
+                return true;
+            }
+            _ => {}
         }
+        if matches!(
+            key_lower.as_str(),
+            "a" | "c" | "x" | "v" | "z" | "y" | "left" | "right" | "up" | "down" | "backspace" | "delete"
+        ) {
+            let masked = self.is_active_field_masked();
+            let clip_text = if key_lower == "v" {
+                cx.read_from_clipboard().and_then(|item| item.text())
+            } else {
+                None
+            };
+            let mut buf = self.active_text_and_preedit().0;
+            if self.active_field_selected_all && key_lower != "a" {
+                crate::components::ui::unified_input_select_all(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                    &buf,
+                );
+            }
+            let outcome = crate::components::ui::unified_input_edit(
+                cx,
+                crate::components::ui::ImeAnchorKey::AuthWizard,
+                &mut buf,
+                |st, text| {
+                    st.apply_shortcut(
+                        text,
+                        &key_lower,
+                        is_shift,
+                        masked,
+                        false,
+                        clip_text.as_deref(),
+                    )
+                },
+            );
+            if key_lower == "a" {
+                self.active_field_selected_all = !buf.is_empty();
+            } else if outcome.handled {
+                self.active_field_selected_all = false;
+            }
+            if let Some(clip) = outcome.write_clipboard {
+                cx.write_to_clipboard(ClipboardItem::new_string(clip));
+            }
+            if outcome.mutated {
+                self.ime.clear_ime_state();
+                let final_buf = self.active_field_filter_text(buf);
+                let _ = self.set_active_field_text(final_buf.clone(), cx);
+                crate::components::ui::unified_input_with_mut(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::AuthWizard,
+                    &final_buf,
+                    |st| st.reconcile(&final_buf),
+                );
+            }
+            if outcome.handled || matches!(key_lower.as_str(), "a" | "c" | "x" | "v") {
+                crate::components::ui::notify_caret_activity();
+                cx.notify();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn handle_window_key_down(
@@ -1555,7 +1680,7 @@ impl AuthWizardView {
     ) {
         let key = event.keystroke.key.as_str();
         if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
-            if self.handle_shortcut_key(key, cx) {
+            if self.handle_shortcut_key_with_shift(key, event.keystroke.modifiers.shift, cx) {
                 cx.stop_propagation();
             }
             return;
@@ -1568,7 +1693,7 @@ impl AuthWizardView {
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
-            self.handle_shortcut_key(key, cx);
+            self.handle_shortcut_key_with_shift(key, event.keystroke.modifiers.shift, cx);
             return;
         }
         if self.handle_non_char_key(key, event.keystroke.modifiers.shift, event.keystroke.modifiers.alt, cx) {
@@ -1588,10 +1713,15 @@ impl EntityInputHandler for AuthWizardView {
         range_utf16: Range<usize>,
         _adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
         let (committed, preedit) = self.active_text_and_preedit();
-        let full = preedit.map_or(committed.clone(), |p| format!("{}{}", committed, p));
+        let full = crate::components::ui::unified_input_combined_text(
+            cx,
+            crate::components::ui::ImeAnchorKey::AuthWizard,
+            &committed,
+            preedit.as_deref(),
+        );
         let start = utf16_offset_to_utf8(&full, range_utf16.start);
         let end = utf16_offset_to_utf8(&full, range_utf16.end).max(start);
         Some(full.get(start..end).unwrap_or("").to_string())
@@ -1601,25 +1731,29 @@ impl EntityInputHandler for AuthWizardView {
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         let (committed, preedit) = self.active_text_and_preedit();
-        let range = if preedit.is_some() {
-            self.ime.selected_utf16_range(&committed)?
-        } else {
-            let total = utf16_len(&committed);
-            total..total
-        };
-        Some(UTF16Selection { range, reversed: false })
+        Some(crate::components::ui::unified_input_utf16_selection(
+            cx,
+            crate::components::ui::ImeAnchorKey::AuthWizard,
+            &committed,
+            preedit.as_deref(),
+        ))
     }
 
     fn marked_text_range(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
         let (committed, preedit) = self.active_text_and_preedit();
-        preedit.and_then(|_| self.ime.marked_utf16_range(&committed))
+        crate::components::ui::unified_input_marked_utf16_range(
+            cx,
+            crate::components::ui::ImeAnchorKey::AuthWizard,
+            &committed,
+            preedit.as_deref(),
+        )
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1640,12 +1774,8 @@ impl EntityInputHandler for AuthWizardView {
         cx: &mut Context<Self>,
     ) {
         let was_composing = self.ime.has_preedit();
-        if text.is_empty() && !was_composing {
-            let has_non_empty_range = range_utf16.as_ref().is_some_and(|r| r.start < r.end);
-            if self.active_field_selected_all || has_non_empty_range {
-                self.clear_active_field(cx);
-                crate::components::ui::notify_caret_activity();
-            }
+        if range_utf16.is_some() || text.is_empty() {
+            let _ = self.commit_replace_text_in_utf16_range(range_utf16, text, was_composing, cx);
             return;
         }
         self.insert_committed_text(text, cx);

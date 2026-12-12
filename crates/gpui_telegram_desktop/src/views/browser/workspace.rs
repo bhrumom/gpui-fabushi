@@ -56,7 +56,7 @@ use crate::components::bots::wkwebview_automation::{
 use crate::components::bots::{
     EmbeddedWkWebView, RecordedDomEvent, WkWebViewConfig, WkWebViewEvent,
 };
-use crate::components::ui::{pop_last_char, sanitize_paste_text};
+use crate::components::ui::sanitize_paste_text;
 use crate::theme::TdesktopThemePalette;
 use crate::views::browser::agent_overlay::AgentOverlayState;
 use crate::views::browser::design_mode::{
@@ -838,6 +838,7 @@ pub struct BrowserWorkspace {
     pub login_import: LoginImportPopoverState,
     pub session: OpenBotBrowserSession,
     pub dock: BrowserDockUiState,
+    pub dock_scroll_handle: ScrollHandle,
     pub teach: BrowserTeachUiState,
     pub address_suggestions_open: bool,
     pub address_suggestion_active_idx: Option<usize>,
@@ -1125,6 +1126,7 @@ impl BrowserWorkspace {
             login_import: LoginImportPopoverState::default(),
             session,
             dock: BrowserDockUiState::new(),
+            dock_scroll_handle: ScrollHandle::new(),
             teach: BrowserTeachUiState::Inactive,
             address_suggestions_open: false,
             address_suggestion_active_idx: None,
@@ -2335,7 +2337,21 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) {
         let is_non_none = target != ActiveBrowserInput::None;
+        let changed = self.active_input != target;
         self.assign_active_input(target);
+        if changed {
+            if is_non_none {
+                crate::components::ui::unified_input_reset_on_focus_change(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::BrowserInput,
+                );
+            } else {
+                crate::components::ui::unified_input_force_reset(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::BrowserInput,
+                );
+            }
+        }
         if is_non_none {
             self.blur_active_wkwebview();
         }
@@ -2359,6 +2375,23 @@ impl BrowserWorkspace {
         }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         cx.notify();
+    }
+
+    pub fn is_active_input_masked(&self) -> bool {
+        matches!(
+            self.active_input,
+            ActiveBrowserInput::AuthPassword | ActiveBrowserInput::SaveLoginPassword
+        )
+    }
+
+    pub fn is_active_input_multiline(&self) -> bool {
+        matches!(
+            self.active_input,
+            ActiveBrowserInput::BrowserDockInput
+                | ActiveBrowserInput::CookieImport
+                | ActiveBrowserInput::CopilotPrompt
+                | ActiveBrowserInput::DesignNote
+        )
     }
 
     fn active_input_mut(&mut self) -> Option<(&mut String, bool)> {
@@ -2387,7 +2420,7 @@ impl BrowserWorkspace {
             ActiveBrowserInput::SaveLoginPassword => {
                 Some((&mut self.opencode_ui.save_login_password_draft, false))
             }
-            ActiveBrowserInput::BrowserDockInput => Some((&mut self.dock.draft, false)),
+            ActiveBrowserInput::BrowserDockInput => Some((&mut self.dock.draft, true)),
             ActiveBrowserInput::ProfileName => Some((&mut self.recorder.profile_draft, false)),
             ActiveBrowserInput::CookieImport => Some((&mut self.recorder.cookie_import_draft, true)),
             ActiveBrowserInput::CopilotPrompt => {
@@ -2414,6 +2447,35 @@ impl BrowserWorkspace {
                 Some((&mut self.design_mode.selector_query_draft, false))
             }
         }
+    }
+
+    fn apply_post_edit_side_effects(&mut self, target: &ActiveBrowserInput, cx: &mut Context<Self>) {
+        match target {
+            ActiveBrowserInput::AddressBar => {
+                self.address_suggestions_open = !self.url_input.is_empty();
+                self.address_suggestion_active_idx = None;
+            }
+            ActiveBrowserInput::FindInPage => {
+                self.update_find_query(cx);
+                return;
+            }
+            ActiveBrowserInput::DeviceWidth | ActiveBrowserInput::DeviceHeight => {
+                self.apply_device_dimensions_from_drafts(cx);
+                return;
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn set_active_input_text(&mut self, next: String, cx: &mut Context<Self>) -> bool {
+        let target = self.active_input.clone();
+        let Some((buf, _)) = self.active_input_mut() else {
+            return false;
+        };
+        *buf = next;
+        self.apply_post_edit_side_effects(&target, cx);
+        true
     }
 
     pub fn active_input_text(&self) -> String {
@@ -2461,6 +2523,10 @@ impl BrowserWorkspace {
         let target = self.active_input.clone();
         if let Some((buf, _)) = self.active_input_mut() {
             buf.clear();
+            crate::components::ui::unified_input_force_reset(
+                cx,
+                crate::components::ui::ImeAnchorKey::BrowserInput,
+            );
             if target == ActiveBrowserInput::AddressBar {
                 self.address_suggestion_active_idx = None;
             } else if target == ActiveBrowserInput::FindInPage {
@@ -2477,36 +2543,94 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let target = self.active_input.clone();
-        let Some((buf, allow_newlines)) = self.active_input_mut() else {
-            return false;
-        };
+        let allow_newlines = self.is_active_input_multiline();
         let clean = sanitize_paste_text(raw_text, allow_newlines);
-        if clean.is_empty() {
+        if clean.is_empty() || self.active_input == ActiveBrowserInput::None {
             return false;
         }
-        buf.push_str(&clean);
-        match target {
-            ActiveBrowserInput::AddressBar => {
-                self.address_suggestions_open = true;
-                self.address_suggestion_active_idx = None;
+        let mut buf = self.active_input_text();
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::BrowserInput,
+            &mut buf,
+            |st, text| st.insert_text(text, &clean),
+        );
+        if mutated {
+            if let Some((dst, _)) = self.active_input_mut() {
+                *dst = buf;
             }
-            ActiveBrowserInput::FindInPage => {
-                self.update_find_query(cx);
-                return true;
-            }
-            ActiveBrowserInput::DeviceWidth | ActiveBrowserInput::DeviceHeight => {
-                self.apply_device_dimensions_from_drafts(cx);
-                return true;
-            }
-            _ => {}
+            crate::components::ui::notify_caret_activity();
+            self.apply_post_edit_side_effects(&target, cx);
         }
-        cx.notify();
+        true
+    }
+
+    /// Handles unified Cmd/Ctrl editing shortcuts (`A`, `C`, `X`, `V`, `Z`, `Y`, arrows,
+    /// `Backspace`, `Delete`) for the active browser input field.
+    pub fn handle_active_input_shortcut(
+        &mut self,
+        key: &str,
+        is_shift: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active_input == ActiveBrowserInput::None {
+            return false;
+        }
+        let target = self.active_input.clone();
+        let masked = self.is_active_input_masked();
+        let allow_newlines = self.is_active_input_multiline();
+        let clip_text = if key.eq_ignore_ascii_case("v") {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        } else {
+            None
+        };
+        let mut buf = self.active_input_text();
+        let outcome = crate::components::ui::unified_input_edit(
+            cx,
+            crate::components::ui::ImeAnchorKey::BrowserInput,
+            &mut buf,
+            |st, text| {
+                st.apply_shortcut(
+                    text,
+                    key,
+                    is_shift,
+                    masked,
+                    allow_newlines,
+                    clip_text.as_deref(),
+                )
+            },
+        );
+        if !outcome.handled {
+            return false;
+        }
+        if let Some(clip) = outcome.write_clipboard {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip));
+        }
+        if outcome.mutated {
+            if let Some((dst, _)) = self.active_input_mut() {
+                *dst = buf;
+            }
+            self.apply_post_edit_side_effects(&target, cx);
+        } else {
+            cx.notify();
+        }
+        crate::components::ui::notify_caret_activity();
         true
     }
 
     pub fn handle_non_char_key_input(
         &mut self,
         key: &str,
+        is_alt: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.handle_non_char_key_input_with_shift(key, false, is_alt, cx)
+    }
+
+    pub fn handle_non_char_key_input_with_shift(
+        &mut self,
+        key: &str,
+        is_shift: bool,
         is_alt: bool,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -2547,6 +2671,10 @@ impl BrowserWorkspace {
                 self.address_suggestions_open = false;
                 self.address_suggestion_active_idx = None;
                 self.assign_active_input(ActiveBrowserInput::None);
+                crate::components::ui::unified_input_force_reset(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::BrowserInput,
+                );
                 cx.notify();
                 return true;
             }
@@ -2560,6 +2688,9 @@ impl BrowserWorkspace {
             }
         }
         let target = self.active_input.clone();
+        if target == ActiveBrowserInput::None {
+            return false;
+        }
         if target == ActiveBrowserInput::AddressBar && (key == "down" || key == "up") {
             let rows = self.current_address_suggestions();
             if !self.address_suggestions_open {
@@ -2592,56 +2723,51 @@ impl BrowserWorkspace {
             cx.notify();
             return true;
         }
-        let Some((buf, is_multiline)) = self.active_input_mut() else {
-            return false;
-        };
-        match key {
-            "backspace" => {
-                if is_alt {
-                    crate::components::ui::delete_prev_word(buf);
+        let is_multiline = self.is_active_input_multiline();
+        if matches!(
+            key,
+            "backspace" | "delete" | "left" | "right" | "home" | "end" | "up" | "down" | "space"
+        ) {
+            let allow_vertical = is_multiline;
+            let mut buf = self.active_input_text();
+            let out = crate::components::ui::unified_input_edit(
+                cx,
+                crate::components::ui::ImeAnchorKey::BrowserInput,
+                &mut buf,
+                |st, text| st.apply_non_char_key(text, key, is_shift, is_alt, allow_vertical),
+            );
+            if out.handled {
+                if out.mutated {
+                    if let Some((dst, _)) = self.active_input_mut() {
+                        *dst = buf;
+                    }
+                    self.apply_post_edit_side_effects(&target, cx);
                 } else {
-                    pop_last_char(buf);
+                    cx.notify();
                 }
-                match target {
-                    ActiveBrowserInput::AddressBar => {
-                        self.address_suggestion_active_idx = None;
-                    }
-                    ActiveBrowserInput::FindInPage => {
-                        self.update_find_query(cx);
-                        return true;
-                    }
-                    ActiveBrowserInput::DeviceWidth | ActiveBrowserInput::DeviceHeight => {
-                        self.apply_device_dimensions_from_drafts(cx);
-                        return true;
-                    }
-                    _ => {}
-                }
-                cx.notify();
-                true
+                crate::components::ui::notify_caret_activity();
+                return true;
             }
-            "space" => {
-                buf.push(' ');
-                if target == ActiveBrowserInput::AddressBar {
-                    self.address_suggestions_open = true;
-                    self.address_suggestion_active_idx = None;
-                } else if target == ActiveBrowserInput::FindInPage {
-                    self.update_find_query(cx);
+        }
+        match key {
+            "enter" | "return" => {
+                if target == ActiveBrowserInput::BrowserDockInput {
+                    if is_shift {
+                        return self.insert_text_to_active_input("\n", cx);
+                    }
+                    self.submit_dock_message(cx);
                     return true;
                 }
-                cx.notify();
-                true
-            }
-            "enter" => {
                 if is_multiline {
                     match target {
                         ActiveBrowserInput::CopilotPrompt => {
+                            if is_shift {
+                                return self.insert_text_to_active_input("\n", cx);
+                            }
                             self.trigger_copilot_prompt(cx);
                         }
                         _ => {
-                            if let Some((b, _)) = self.active_input_mut() {
-                                b.push('\n');
-                            }
-                            cx.notify();
+                            return self.insert_text_to_active_input("\n", cx);
                         }
                     }
                     return true;
@@ -2678,8 +2804,7 @@ impl BrowserWorkspace {
                         }
                     }
                     ActiveBrowserInput::AuthUsername => {
-                        self.assign_active_input(ActiveBrowserInput::AuthPassword);
-                        cx.notify();
+                        self.set_active_input(ActiveBrowserInput::AuthPassword, None, cx);
                     }
                     ActiveBrowserInput::AuthPassword => {
                         if let Some(tab) = self.active_cef_tab_state() {
@@ -2689,14 +2814,10 @@ impl BrowserWorkspace {
                         }
                     }
                     ActiveBrowserInput::SaveLoginUsername => {
-                        self.assign_active_input(ActiveBrowserInput::SaveLoginPassword);
-                        cx.notify();
+                        self.set_active_input(ActiveBrowserInput::SaveLoginPassword, None, cx);
                     }
                     ActiveBrowserInput::SaveLoginPassword => {
                         self.save_current_origin_login(cx);
-                    }
-                    ActiveBrowserInput::BrowserDockInput => {
-                        self.submit_dock_message(cx);
                     }
                     ActiveBrowserInput::ProfileName => {
                         let name = self.recorder.profile_draft.trim().to_string();
@@ -2721,16 +2842,16 @@ impl BrowserWorkspace {
             "tab" => {
                 match target {
                     ActiveBrowserInput::DeviceWidth => {
-                        self.assign_active_input(ActiveBrowserInput::DeviceHeight);
+                        self.set_active_input(ActiveBrowserInput::DeviceHeight, None, cx);
                     }
                     ActiveBrowserInput::DeviceHeight => {
-                        self.assign_active_input(ActiveBrowserInput::DeviceWidth);
+                        self.set_active_input(ActiveBrowserInput::DeviceWidth, None, cx);
                     }
                     ActiveBrowserInput::AuthUsername => {
-                        self.assign_active_input(ActiveBrowserInput::AuthPassword);
+                        self.set_active_input(ActiveBrowserInput::AuthPassword, None, cx);
                     }
                     ActiveBrowserInput::AuthPassword => {
-                        self.assign_active_input(ActiveBrowserInput::AuthUsername);
+                        self.set_active_input(ActiveBrowserInput::AuthUsername, None, cx);
                     }
                     ActiveBrowserInput::SaveLoginUsername => {
                         self.assign_active_input(ActiveBrowserInput::SaveLoginPassword);
@@ -2739,16 +2860,16 @@ impl BrowserWorkspace {
                         self.assign_active_input(ActiveBrowserInput::SaveLoginUsername);
                     }
                     ActiveBrowserInput::DistillName => {
-                        self.assign_active_input(ActiveBrowserInput::DistillVersion);
+                        self.set_active_input(ActiveBrowserInput::DistillVersion, None, cx);
                     }
                     ActiveBrowserInput::DistillVersion => {
-                        self.assign_active_input(ActiveBrowserInput::DistillCategory);
+                        self.set_active_input(ActiveBrowserInput::DistillCategory, None, cx);
                     }
                     ActiveBrowserInput::DistillCategory => {
-                        self.assign_active_input(ActiveBrowserInput::DistillDescription);
+                        self.set_active_input(ActiveBrowserInput::DistillDescription, None, cx);
                     }
                     ActiveBrowserInput::DistillDescription => {
-                        self.assign_active_input(ActiveBrowserInput::DistillName);
+                        self.set_active_input(ActiveBrowserInput::DistillName, None, cx);
                     }
                     _ => {}
                 }
@@ -6314,6 +6435,11 @@ impl BrowserWorkspace {
                 self.address_suggestions_open = true;
                 self.address_suggestion_active_idx = None;
                 self.set_active_input(ActiveBrowserInput::AddressBar, window, cx);
+                crate::components::ui::unified_input_select_all(
+                    cx,
+                    crate::components::ui::ImeAnchorKey::BrowserInput,
+                    &self.url_input,
+                );
                 true
             }
             BrowserViewCommand::Reload => {
@@ -6411,6 +6537,11 @@ impl BrowserWorkspace {
             return;
         };
         self.dock.draft.clear();
+        crate::components::ui::unified_input_force_reset(
+            cx,
+            crate::components::ui::ImeAnchorKey::BrowserInput,
+        );
+        self.dock_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         let cleared = self.dock.clear_picked_elements();
         let mut cleared_tabs = std::collections::HashSet::new();
         for item in cleared {
@@ -6428,8 +6559,12 @@ impl BrowserWorkspace {
     pub fn toggle_dock_tucked(&mut self, cx: &mut Context<Self>) {
         self.dock.tucked = !self.dock.tucked;
         self.dock.folded_for_takeover = false;
-        if self.dock.tucked && self.active_input == ActiveBrowserInput::BrowserDockInput {
-            self.assign_active_input(ActiveBrowserInput::None);
+        if self.dock.tucked {
+            if self.active_input == ActiveBrowserInput::BrowserDockInput {
+                self.set_active_input(ActiveBrowserInput::None, None, cx);
+            }
+        } else {
+            self.set_active_input(ActiveBrowserInput::BrowserDockInput, None, cx);
         }
         cx.notify();
     }

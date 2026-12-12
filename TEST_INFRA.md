@@ -5679,3 +5679,32 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+### v2.58.1 — Unified Desktop Text Input Editing/Selection, Scrollable Multiline BrowserDock, Live Avatar Sync & Chat Link Side-Panel Routing (2026-12-12, Append-Only)
+- **Scope**: Rebased cleanly atop `v2.58.0` (`67b3207c`, preserving `v2.57.5` Dot-style stage header / 80px avatar, `v2.57.6` picked-element dock chips, and `v2.58.0` cloud browser sync + SaveLogin password masking):
+  - **Root-Cause Unified Text Input Editing & Selection (`crates/gpui_telegram_desktop/src/components/ui/{unified_text_edit.rs,text_input_display.rs,mod.rs}`, `views/app_shell/{shell_unified_input.rs,shell_input_ime.rs,shell_shortcuts.rs}`, `views/browser/{workspace.rs,openbot_full_view.rs}`, plus standalone modals `auth_wizard_actions.rs`, `global_search_modal.rs`, `channel_editor.rs`, `command_palette.rs`, `popover_window.rs`)**:
+    - Introduced a single per-App `UnifiedTextInputRegistry` + `UnifiedTextEditState` engine and upgraded `SingleLineInputElement` / `MultilineInputElement` so `BrowserDockInput` and all ~25 desktop inputs uniformly support `Cmd/Ctrl+A`, mouse click/drag/double-click/triple-click selection, Copy/Cut/Paste/Undo/Redo, Shift/Alt/Cmd cursor navigation, and UTF-16 IME range replacement (while preserving masked passcode/`AuthPassword`/`SaveLoginPassword` clipboard isolation, first-click drag-selection survival across focus transitions, and `v2.57.6` empty-draft Backspace picked-element chip pop).
+  - **Auto-Expanding Scrollable Multiline `BrowserDockInput` (`text_input_display.rs`, `workspace.rs`, `openbot_full_view.rs`)**:
+    - Added `render_unified_scrollable_multiline_input` with `ScrollHandle` wheel/trackpad scrolling, caret auto-scroll, and a visible clickable vertical scrollbar thumb; upgraded `browser-dock-composer-pill` (both with and without picked-element chips) to an auto-expanding multiline rounded container (`44px–136px`) supporting `Shift+Enter` newlines and `Enter` submit.
+  - **Fullscreen Live Bot Avatar Sync & Shrink-to-Avatar Tucking (`openbot_session.rs`, `openbot_browser_chrome.rs`, `openbot_full_view.rs`, `workspace.rs`, `shell_bot_browser.rs`)**:
+    - Extended `BrowserTabOwner` with canonical raw shape/color/seed/is_bot/chat_id/initials metadata and rendered fullscreen browser dock/tab/island avatars via `render_resolved_fabushi_bot_avatar_interactive` (1:1 parity with outside 3D/photo avatars).
+    - Restored tucked fullscreen `BrowserDock` to shrink into a compact bottom-right `50×50` floating live bot avatar button that expands and refocuses `BrowserDockInput` on click (`toggle_dock_tucked`).
+  - **Chat Link Side-Panel Browser Routing & Return-to-Chat Tab Synchronization (`shell_bot_browser.rs`, `shell_bot_fusion.rs`)**:
+    - Fixed `open_url_in_builtin_browser` so links clicked inside `ActiveWorkspacePanel::Chats` open or reuse tabs directly inside the active chat's right `SidePanelPaneKind::Browser` and register in `side_panel.browser_tab_ids` (no standalone browser hijack, no duplicate tabs).
+    - Fixed `return_from_browser_to_chat` to switch to `NavDestination::Chats` first, adopt the active fullscreen tab and any unowned fullscreen tabs into `side_panel.browser_tab_ids`, and activate the current page in the right side panel instead of snapping back to `Google`; updated `claim_new_side_browser_tab_if_unowned` to claim newly opened fullscreen tabs.
+  - Lockstep bumped `v2.58.1` across `Cargo.toml`, `Cargo.lock` (17 workspace crates), macOS/Windows installers, and bilingual `whats_new_releases.json`.
+- **Automated Verification Executed (`v2.58.1`, `CARGO_BUILD_JOBS=2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` errors, `2.58.1` lockstep verified).
+  - `cargo test --offline -p gpui_telegram_desktop --lib unified_text_edit -- --test-threads=2`: **4 / 4 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --lib text_input_display -- --test-threads=2`: **5 / 5 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --lib views::browser:: -- --test-threads=2`: **14 / 14 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test desktop_text_input_ime_tests -- --test-threads=2`: **13 / 13 PASS** (including 3 new headless E2E regression tests).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **12 / 12 PASS** (`2.58.1` top `whats_new_releases.json` schema & `Fabushi` branding verified).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_sync_and_paste_tests --test floating_tabs_miniapp_tests --test workspace_tab_persistence_tests`: **26 / 26 PASS** (`7 + 11 + 8`).
+- **Mandatory Delivery Guardrails (`v2.58.1`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

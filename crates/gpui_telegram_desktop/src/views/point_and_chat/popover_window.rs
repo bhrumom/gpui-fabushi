@@ -19,9 +19,9 @@ use gpui::*;
 use parking_lot::RwLock;
 
 use crate::components::ui::{
-    delete_prev_word, effective_ime_container_bounds, notify_caret_activity, pop_last_char,
-    render_unified_multiline_input, resolve_ime_bounds_for_window, sanitize_paste_text, utf16_len,
-    utf16_offset_to_utf8, ImeAnchorKey, TextInputController,
+    effective_ime_container_bounds, notify_caret_activity, render_unified_multiline_input,
+    resolve_ime_bounds_for_window, sanitize_paste_text, utf16_len, utf16_offset_to_utf8,
+    ImeAnchorKey, TextInputController,
 };
 use crate::i18n::tr_str;
 use crate::theme::palette::TdesktopThemePalette;
@@ -231,14 +231,25 @@ impl PointPopoverView {
         if clean.is_empty() {
             return;
         }
+        self.ime.clear_preedit();
         if self.selected_all {
-            self.input_text.clear();
+            crate::components::ui::unified_input_select_all(
+                cx,
+                ImeAnchorKey::PointAndChat,
+                &self.input_text,
+            );
             self.selected_all = false;
         }
-        self.ime.clear_preedit();
-        self.input_text.push_str(&clean);
-        notify_caret_activity();
-        cx.notify();
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            ImeAnchorKey::PointAndChat,
+            &mut self.input_text,
+            |st, text| st.insert_text(text, &clean),
+        );
+        if mutated {
+            notify_caret_activity();
+            cx.notify();
+        }
     }
 
     fn handle_key_down(
@@ -248,46 +259,59 @@ impl PointPopoverView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        let key_lower = key.to_ascii_lowercase();
         let mods = event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
 
-        if cmd && !mods.shift && !mods.alt {
-            if key.eq_ignore_ascii_case("v") {
-                cx.stop_propagation();
-                self.ime.clear_ime_state();
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.insert_committed_text(&text, cx);
+        if cmd && !mods.alt {
+            if matches!(
+                key_lower.as_str(),
+                "a" | "c" | "x" | "v" | "z" | "y" | "left" | "right" | "up" | "down" | "backspace" | "delete"
+            ) {
+                let clip_text = if key_lower == "v" {
+                    cx.read_from_clipboard().and_then(|c| c.text())
+                } else {
+                    None
+                };
+                if self.selected_all && key_lower != "a" {
+                    crate::components::ui::unified_input_select_all(
+                        cx,
+                        ImeAnchorKey::PointAndChat,
+                        &self.input_text,
+                    );
                 }
-                return;
-            }
-            if key.eq_ignore_ascii_case("a") {
-                cx.stop_propagation();
-                self.selected_all = !self.input_text.is_empty();
-                cx.notify();
-                return;
-            }
-            if key.eq_ignore_ascii_case("c") && self.selected_all && !self.input_text.is_empty() {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(self.input_text.clone()));
-                return;
-            }
-            if key.eq_ignore_ascii_case("x") && self.selected_all && !self.input_text.is_empty() {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(self.input_text.clone()));
-                self.input_text.clear();
-                self.selected_all = false;
-                notify_caret_activity();
-                cx.notify();
-                return;
-            }
-            if key.eq_ignore_ascii_case("backspace") {
-                cx.stop_propagation();
-                self.input_text.clear();
-                self.selected_all = false;
-                self.ime.clear_ime_state();
-                notify_caret_activity();
-                cx.notify();
-                return;
+                let out = crate::components::ui::unified_input_edit(
+                    cx,
+                    ImeAnchorKey::PointAndChat,
+                    &mut self.input_text,
+                    |st, text| {
+                        st.apply_shortcut(
+                            text,
+                            &key_lower,
+                            mods.shift,
+                            false,
+                            true,
+                            clip_text.as_deref(),
+                        )
+                    },
+                );
+                if key_lower == "a" {
+                    self.selected_all = !self.input_text.is_empty();
+                } else if out.handled {
+                    self.selected_all = false;
+                }
+                if let Some(clip) = out.write_clipboard {
+                    cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                }
+                if out.mutated {
+                    self.ime.clear_ime_state();
+                }
+                if out.handled || matches!(key_lower.as_str(), "a" | "c" | "x" | "v") {
+                    cx.stop_propagation();
+                    notify_caret_activity();
+                    cx.notify();
+                    return;
+                }
             }
         }
 
@@ -296,7 +320,7 @@ impl PointPopoverView {
             return;
         }
 
-        if key.eq_ignore_ascii_case("escape") {
+        if key_lower == "escape" {
             cx.stop_propagation();
             if self.bot_dropdown_open {
                 self.bot_dropdown_open = false;
@@ -313,13 +337,13 @@ impl PointPopoverView {
             return;
         }
 
-        if key.eq_ignore_ascii_case("tab") && !cmd {
+        if key_lower == "tab" && !cmd {
             cx.stop_propagation();
             self.cycle_bot(mods.shift, cx);
             return;
         }
 
-        if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return") {
+        if key_lower == "enter" || key_lower == "return" {
             if self.ime.take_just_committed() {
                 return;
             }
@@ -328,22 +352,38 @@ impl PointPopoverView {
                 self.insert_committed_text("\n", cx);
             } else {
                 self.submit_current_input(cx);
+                crate::components::ui::unified_input_force_reset(cx, ImeAnchorKey::PointAndChat);
             }
             return;
         }
 
-        if key.eq_ignore_ascii_case("backspace") {
-            cx.stop_propagation();
+        if !cmd
+            && matches!(
+                key_lower.as_str(),
+                "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end"
+            )
+        {
             if self.selected_all {
-                self.input_text.clear();
+                crate::components::ui::unified_input_select_all(
+                    cx,
+                    ImeAnchorKey::PointAndChat,
+                    &self.input_text,
+                );
                 self.selected_all = false;
-            } else if mods.alt {
-                delete_prev_word(&mut self.input_text);
-            } else {
-                pop_last_char(&mut self.input_text);
             }
-            notify_caret_activity();
-            cx.notify();
+            let out = crate::components::ui::unified_input_edit(
+                cx,
+                ImeAnchorKey::PointAndChat,
+                &mut self.input_text,
+                |st, text| {
+                    st.apply_non_char_key(text, &key_lower, mods.shift, mods.alt, true)
+                },
+            );
+            if out.handled {
+                cx.stop_propagation();
+                notify_caret_activity();
+                cx.notify();
+            }
         }
     }
 
@@ -476,6 +516,7 @@ impl PointPopoverView {
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.submit_current_input(cx);
+                    crate::components::ui::unified_input_force_reset(cx, ImeAnchorKey::PointAndChat);
                 }))
                 .child("↑")
                 .into_any_element()
@@ -488,7 +529,7 @@ impl PointPopoverView {
             true,
             self.selected_all,
             13.0,
-            ImeAnchorKey::Generic,
+            ImeAnchorKey::PointAndChat,
             pal,
         );
         let footer_hints = tr_str(
@@ -555,13 +596,14 @@ impl EntityInputHandler for PointPopoverView {
         range_utf16: Range<usize>,
         _adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
-        let full = self
-            .ime
-            .ime_preedit
-            .as_deref()
-            .map_or(self.input_text.clone(), |p| format!("{}{}", self.input_text, p));
+        let full = crate::components::ui::unified_input_combined_text(
+            cx,
+            ImeAnchorKey::PointAndChat,
+            &self.input_text,
+            self.ime.ime_preedit.as_deref(),
+        );
         let start = utf16_offset_to_utf8(&full, range_utf16.start);
         let end = utf16_offset_to_utf8(&full, range_utf16.end).max(start);
         Some(full.get(start..end).unwrap_or("").to_string())
@@ -571,23 +613,23 @@ impl EntityInputHandler for PointPopoverView {
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let range = if self.ime.has_preedit() {
-            self.ime.selected_utf16_range(&self.input_text)?
-        } else {
-            let total = utf16_len(&self.input_text);
-            total..total
-        };
-        Some(UTF16Selection { range, reversed: false })
+        Some(crate::components::ui::unified_input_utf16_selection(
+            cx,
+            ImeAnchorKey::PointAndChat,
+            &self.input_text,
+            self.ime.ime_preedit.as_deref(),
+        ))
     }
 
-    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
-        if self.ime.has_preedit() {
-            self.ime.marked_utf16_range(&self.input_text)
-        } else {
-            None
-        }
+    fn marked_text_range(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
+        crate::components::ui::unified_input_marked_utf16_range(
+            cx,
+            ImeAnchorKey::PointAndChat,
+            &self.input_text,
+            self.ime.ime_preedit.as_deref(),
+        )
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -602,15 +644,35 @@ impl EntityInputHandler for PointPopoverView {
 
     fn replace_text_in_range(
         &mut self,
-        _range_utf16: Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
         text: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let was_composing = self.ime.has_preedit();
-        self.insert_committed_text(text, cx);
-        if was_composing {
-            self.ime.mark_ime_committed();
+        let pre_before = self.ime.ime_preedit.clone();
+        self.ime.clear_ime_state();
+        let clean = sanitize_paste_text(text, true);
+        if self.selected_all {
+            crate::components::ui::unified_input_select_all(
+                cx,
+                ImeAnchorKey::PointAndChat,
+                &self.input_text,
+            );
+            self.selected_all = false;
+        }
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            ImeAnchorKey::PointAndChat,
+            &mut self.input_text,
+            |st, dst| st.apply_ime_replace(dst, range_utf16, &clean, pre_before.as_deref(), true),
+        );
+        if mutated {
+            notify_caret_activity();
+            if was_composing && !clean.is_empty() {
+                self.ime.mark_ime_committed();
+            }
+            cx.notify();
         }
     }
 
@@ -650,7 +712,7 @@ impl EntityInputHandler for PointPopoverView {
         let fallback = Bounds::new(point(caret_x, container.origin.y + px(12.0)), size(px(2.0), px(18.0)));
         Some(resolve_ime_bounds_for_window(
             window,
-            ImeAnchorKey::Generic,
+            ImeAnchorKey::PointAndChat,
             self.ime.has_preedit(),
             fallback,
         ))

@@ -1,5 +1,40 @@
 [
   {
+    "version": "2.58.1",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.58.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源统一全端文本输入框的编辑与选区体验：引入全局统一的文本选区、光标与撤销栈引擎，彻底修复浏览器全屏底部 Bot 输入框以及搜索栏、地址栏、弹窗与设置页等 20 余处输入框无法 `Cmd/Ctrl+A` 全选、无法鼠标拖选/双击选词/三击选行、无法复制/剪切/粘贴/撤销重做及中文输入法选区替换异常的问题（同时保持密码掩码输入框禁止明文复制的安全隔离）。",
+            "修复全屏浏览器底部 Bot 输入框在输入长文本时被横向截断且无法滚动查看的问题：升级为自动换行并自适应增高（44px–136px）的可滚动多行输入胶囊，支持 `Shift+Enter` 换行、`Enter` 发送、光标自动跟随滚动及可见可点击的纵向滚动条。",
+            "修复全屏浏览器界面中 Bot 头像仍残留旧版样式、与聊天列表及对话页外侧 3D 头像不一致的问题，全链路同步实时 Bot 头像规格。",
+            "恢复全屏浏览器底部 Bot 输入框的「收起为浮动头像」交互：点击收起按钮后自动缩小为右下角紧凑的实时 Bot 头像悬浮按钮，点击即可重新展开并聚焦输入框。",
+            "修复点击 Bot 回复消息中的网页链接时跳入独立全屏浏览器、未进入当前 Bot 右侧侧边栏标签页且重复创建标签页的问题，以及从全屏点击「返回聊天」后当前页面消失并回退为默认 Google 页的标签页失步混乱问题：聊天内点击链接现直接在当前 Bot 右侧侧边栏浏览器中打开并复用已有标签页，进入全屏或返回聊天时始终保持当前页面与所属标签页完全同步。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Unified text selection, cursor editing, and undo/redo across all desktop inputs at the root: introduced a shared unified text-editing engine and upgraded single-line/multiline input widgets so the fullscreen browser bot dock input plus 20+ search bars, address bars, dialogs, and settings fields consistently support `Cmd/Ctrl+A`, mouse drag selection, double/triple-click selection, Copy/Cut/Paste/Undo/Redo, word/line navigation, and UTF-16 IME range replacement (while keeping masked passcode/password fields protected against clipboard copy/cut leakage).",
+            "Fixed long prompts clipping horizontally with no scrollbar in the fullscreen browser bot dock input: upgraded the dock composer to an auto-expanding scrollable multiline pill (44px–136px) with `Shift+Enter` newlines, `Enter` submit, caret auto-scroll, and a visible clickable vertical scrollbar.",
+            "Fixed stale legacy bot avatars appearing inside fullscreen browser chrome instead of matching the live 3D/photo avatar shown in the chat list and conversation stage.",
+            "Restored shrink-to-avatar collapsing for the fullscreen browser bot dock: tucking now collapses into a compact bottom-right floating live bot avatar button that expands and refocuses the input on click.",
+            "Fixed clicking links inside bot replies hijacking into standalone fullscreen browser tabs outside the bot's right side panel and spawning duplicate tabs, as well as returning from fullscreen to chat losing the active page and snapping back to Google: chat links now open and reuse tabs directly inside the active chat's right side-panel browser, and fullscreen/return-to-chat transitions adopt and preserve the active tab seamlessly."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.58.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.58.0",

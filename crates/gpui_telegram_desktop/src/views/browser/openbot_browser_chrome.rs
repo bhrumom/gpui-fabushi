@@ -9,9 +9,10 @@
 //! - `packages/ui/src/features/browser/BrowserDock.tsx` & `BrowserIsland.tsx`
 
 use fabushi_ui_specs::contracts::avatar::AvatarMood;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-use crate::components::avatar::render_plush_bot_avatar;
+use crate::components::avatar::render_resolved_fabushi_bot_avatar_interactive;
 use crate::theme::openbot_palette::OpenBotPalette;
 use crate::views::browser::openbot_session::{
     BrowserTabEntry, BrowserTabOwner, browser_display_url,
@@ -990,7 +991,8 @@ pub fn openbot_browser_icon(kind: OpenBotBrowserIcon, size_px: f32, color: Rgba)
         .into_any_element()
 }
 
-/// Renders a tab owner's 3D felt plush avatar (or fallback `Globe2` icon) at `size_px`.
+/// Renders a tab/dock owner's live canonical Fabushi avatar (Prism 3D / Candy Vinyl 3D for bots,
+/// custom photo or gradient initials for non-bot peers, or fallback `Globe2` icon) at `size_px`.
 pub fn render_browser_owner_avatar(
     owner: Option<&BrowserTabOwner>,
     acting: bool,
@@ -1003,15 +1005,72 @@ pub fn render_browser_owner_avatar(
         } else {
             AvatarMood::Idle
         };
-        let avatar = render_plush_bot_avatar(
-            &agent.avatar_seed,
-            agent.avatar_shape,
-            agent.avatar_hue,
-            agent.avatar_color.as_deref(),
-            size_px,
-            mood,
-            None,
-        );
+        let avatar: AnyElement = if agent.is_bot {
+            let seed = if !agent.avatar_seed.trim().is_empty() {
+                agent.avatar_seed.as_str()
+            } else if !agent.agent_id.trim().is_empty() {
+                agent.agent_id.as_str()
+            } else {
+                agent.name.as_str()
+            };
+            render_resolved_fabushi_bot_avatar_interactive(
+                format!("browser-owner:{}:{}:{size_px:.0}", agent.chat_id, agent.agent_id),
+                None,
+                seed,
+                &agent.raw_avatar_shape,
+                &agent.raw_avatar_color,
+                size_px,
+                mood,
+                None,
+                acting,
+                crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                false,
+                None,
+                ob.scheme.is_dark(),
+            )
+            .into_any_element()
+        } else {
+            let img_src = agent
+                .avatar_url
+                .as_deref()
+                .and_then(|u| crate::views::stage::rich_meta::resolve_image_source(u, None));
+            let label = if !agent.initials.trim().is_empty() {
+                agent.initials.clone()
+            } else {
+                agent
+                    .name
+                    .chars()
+                    .find(|c| !c.is_whitespace())
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".to_string())
+            };
+            let accent = ob.accent();
+            div()
+                .w(px(size_px))
+                .h(px(size_px))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(img_src, |el, src| {
+                    el.child(img(src).size_full().object_fit(ObjectFit::Cover))
+                })
+                .when(
+                    agent
+                        .avatar_url
+                        .as_deref()
+                        .map_or(true, |u| u.trim().is_empty()),
+                    |el| {
+                        el.text_size(px((size_px * 0.44).max(9.0)))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(label)
+                    },
+                )
+                .into_any_element()
+        };
         if acting {
             div()
                 .w(px(size_px + 3.0))

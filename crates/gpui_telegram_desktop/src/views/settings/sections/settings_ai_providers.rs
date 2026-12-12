@@ -1669,6 +1669,14 @@ impl SettingsAiProvidersSections {
         self.active_field != AiProviderField::None || self.connect_modal_open
     }
 
+    pub fn is_active_field_masked(&self) -> bool {
+        !self.connect_modal_open
+            && matches!(
+                self.active_field,
+                AiProviderField::BuiltInApiKey | AiProviderField::ApiKey
+            )
+    }
+
     pub fn active_field_text(&self) -> &str {
         match self.active_field {
             AiProviderField::None => "",

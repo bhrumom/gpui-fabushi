@@ -9113,11 +9113,13 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Claims a newly spawned child/popup browser tab (e.g. `target="_blank"`) into the active
-    /// chat's isolated right sidebar when browsing inside the side panel.
+    /// Claims a newly spawned child/popup/fullscreen browser tab (e.g. `target="_blank"` or `Cmd+T`)
+    /// into the active chat's isolated right sidebar so side-panel and fullscreen tab lists never diverge.
     pub fn claim_new_side_browser_tab_if_unowned(&mut self, cx: &mut Context<Self>) {
-        if self.active_panel != ActiveWorkspacePanel::Chats || !self.is_side_panel_browser_visible()
-        {
+        let allowed_panel = (self.active_panel == ActiveWorkspacePanel::Chats
+            && self.is_side_panel_browser_visible())
+            || self.active_panel == ActiveWorkspacePanel::Browser;
+        if !allowed_panel {
             return;
         }
         let Some(active_tid) = self

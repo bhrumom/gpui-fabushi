@@ -625,6 +625,14 @@ pub struct BrowserTabOwner {
     pub avatar_color: Option<String>,
     pub avatar_shape: Option<BloubShape>,
     pub avatar_url: Option<String>,
+    /// Canonical saved shape spec (e.g. `prism:*`, `candy:*`, `plush:*`) matching `FabushiBotSummaryDto.avatar_shape`.
+    pub raw_avatar_shape: String,
+    /// Canonical saved color spec (e.g. `amber`, `#F5B700`, `candy:*`) matching `FabushiBotSummaryDto.avatar_color`.
+    pub raw_avatar_color: String,
+    /// `true` for Bot/AI chats (renders canonical live Prism/Candy creature); `false` for human/channel peers.
+    pub is_bot: bool,
+    pub chat_id: u64,
+    pub initials: String,
 }
 
 impl Default for BrowserTabOwner {
@@ -632,11 +640,16 @@ impl Default for BrowserTabOwner {
         Self {
             agent_id: "default-agent".to_string(),
             name: "New agent".to_string(),
-            avatar_seed: "plush:galet".to_string(),
+            avatar_seed: "default-agent".to_string(),
             avatar_hue: Some(AvatarHue::Violet),
             avatar_color: None,
             avatar_shape: Some(BloubShape::Galet),
             avatar_url: None,
+            raw_avatar_shape: String::new(),
+            raw_avatar_color: String::new(),
+            is_bot: true,
+            chat_id: 0,
+            initials: String::new(),
         }
     }
 }

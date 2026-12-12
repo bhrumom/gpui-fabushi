@@ -15,7 +15,7 @@ use gpui::*;
 
 use crate::components::avatar::{render_canonical_bot_avatar, render_plush_bot_avatar};
 use crate::components::ui::{
-    TextInputController, sanitize_paste_text, utf16_len, utf16_offset_to_utf8,
+    ImeAnchorKey, TextInputController, sanitize_paste_text, utf16_len, utf16_offset_to_utf8,
 };
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
@@ -215,22 +215,127 @@ impl GlobalSearchModal {
         }
     }
 
+    fn apply_query_text(&mut self, next: String, cx: &mut Context<Self>) {
+        let now_ms = now_wall_ms();
+        let caret_x = next.chars().count() as f64 * 8.0;
+        self.state.set_query(next, caret_x, now_ms);
+        self.unified.set_query(self.state.query.clone());
+        self.state.selected_index = self.unified.selected_index;
+        self.ime.clear_preedit();
+        self.schedule_debounced_remote_search(cx);
+        crate::components::ui::notify_caret_activity();
+        cx.notify();
+    }
+
+    fn try_unified_shortcut(&mut self, key: &str, is_shift: bool, cx: &mut Context<Self>) -> bool {
+        let key_lower = key.to_ascii_lowercase();
+        if !matches!(
+            key_lower.as_str(),
+            "a" | "c" | "x" | "v" | "z" | "y" | "left" | "right" | "up" | "down" | "backspace" | "delete"
+        ) {
+            return false;
+        }
+        let clip_text = if key_lower == "v" {
+            cx.read_from_clipboard().and_then(|c| c.text())
+        } else {
+            None
+        };
+        let mut buf = self.state.query.clone();
+        if self.selected_all && key_lower != "a" {
+            crate::components::ui::unified_input_select_all(
+                cx,
+                ImeAnchorKey::GlobalSearchModal,
+                &buf,
+            );
+        }
+        let out = crate::components::ui::unified_input_edit(
+            cx,
+            ImeAnchorKey::GlobalSearchModal,
+            &mut buf,
+            |st, text| st.apply_shortcut(text, &key_lower, is_shift, false, false, clip_text.as_deref()),
+        );
+        if key_lower == "a" {
+            self.selected_all = !buf.is_empty();
+        } else if out.handled {
+            self.selected_all = false;
+        }
+        if let Some(clip) = out.write_clipboard {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+        }
+        if out.mutated {
+            self.ime.clear_ime_state();
+            self.apply_query_text(buf, cx);
+        } else if out.handled {
+            crate::components::ui::notify_caret_activity();
+            cx.notify();
+        }
+        out.handled
+    }
+
+    fn try_unified_non_char(
+        &mut self,
+        key: &str,
+        is_shift: bool,
+        is_alt: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key_lower = key.to_ascii_lowercase();
+        if !matches!(
+            key_lower.as_str(),
+            "backspace" | "delete" | "left" | "right" | "home" | "end"
+        ) {
+            return false;
+        }
+        let mut buf = self.state.query.clone();
+        if self.selected_all {
+            crate::components::ui::unified_input_select_all(
+                cx,
+                ImeAnchorKey::GlobalSearchModal,
+                &buf,
+            );
+            self.selected_all = false;
+        }
+        let out = crate::components::ui::unified_input_edit(
+            cx,
+            ImeAnchorKey::GlobalSearchModal,
+            &mut buf,
+            |st, text| st.apply_non_char_key(text, &key_lower, is_shift, is_alt, false),
+        );
+        if out.handled {
+            if out.mutated {
+                self.apply_query_text(buf, cx);
+            } else {
+                crate::components::ui::notify_caret_activity();
+                cx.notify();
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn insert_committed_text(&mut self, raw: &str, cx: &mut Context<Self>) {
         let clean = sanitize_paste_text(raw, false);
         if clean.is_empty() {
             return;
         }
-        let now_ms = now_wall_ms();
+        let mut buf = self.state.query.clone();
         if self.selected_all {
+            crate::components::ui::unified_input_select_all(
+                cx,
+                ImeAnchorKey::GlobalSearchModal,
+                &buf,
+            );
             self.selected_all = false;
-            self.state.clear_query(now_ms);
         }
-        self.state.push_query_text(&clean, now_ms);
-        self.unified.set_query(self.state.query.clone());
-        self.state.selected_index = self.unified.selected_index;
-        self.ime.clear_preedit();
-        self.schedule_debounced_remote_search(cx);
-        cx.notify();
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            ImeAnchorKey::GlobalSearchModal,
+            &mut buf,
+            |st, text| st.insert_text(text, &clean),
+        );
+        if mutated {
+            self.apply_query_text(buf, cx);
+        }
     }
 
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -238,7 +343,6 @@ impl GlobalSearchModal {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
-        let now_ms = now_wall_ms();
 
         if key.eq_ignore_ascii_case("escape")
             || (cmd && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("k"))
@@ -247,7 +351,7 @@ impl GlobalSearchModal {
             self.request_close(cx);
             return;
         }
-        if key.eq_ignore_ascii_case("up") {
+        if key.eq_ignore_ascii_case("up") && !cmd {
             cx.stop_propagation();
             self.selected_all = false;
             self.unified.select_prev();
@@ -255,7 +359,7 @@ impl GlobalSearchModal {
             cx.notify();
             return;
         }
-        if key.eq_ignore_ascii_case("down") {
+        if key.eq_ignore_ascii_case("down") && !cmd {
             cx.stop_propagation();
             self.selected_all = false;
             self.unified.select_next();
@@ -286,8 +390,8 @@ impl GlobalSearchModal {
             self.activate_selected_unified(cx);
             return;
         }
-        if cmd && !mods.shift && !mods.alt {
-            if key.len() == 1 {
+        if cmd && !mods.alt {
+            if !mods.shift && key.len() == 1 {
                 if let Some(ch) = key.chars().next() {
                     if ('1'..='9').contains(&ch) {
                         cx.stop_propagation();
@@ -297,39 +401,19 @@ impl GlobalSearchModal {
                     }
                 }
             }
-            if key.eq_ignore_ascii_case("a") {
+            if self.try_unified_shortcut(key, mods.shift, cx) {
                 cx.stop_propagation();
-                self.selected_all = !self.state.query.is_empty();
-                cx.notify();
-                return;
-            }
-            if key.eq_ignore_ascii_case("v") {
-                cx.stop_propagation();
-                if let Some(clip) = cx.read_from_clipboard() {
-                    if let Some(text) = clip.text() {
-                        self.insert_committed_text(&text, cx);
-                    }
-                }
                 return;
             }
         }
-        if key.eq_ignore_ascii_case("backspace") {
+        if key.eq_ignore_ascii_case("backspace") && self.ime.has_preedit() {
             cx.stop_propagation();
-            if self.ime.has_preedit() {
-                self.ime.clear_preedit();
-                cx.notify();
-                return;
-            }
-            if self.selected_all {
-                self.selected_all = false;
-                self.state.clear_query(now_ms);
-            } else {
-                self.state.backspace_query(now_ms);
-            }
-            self.unified.set_query(self.state.query.clone());
-            self.state.selected_index = self.unified.selected_index;
-            self.schedule_debounced_remote_search(cx);
+            self.ime.clear_preedit();
             cx.notify();
+            return;
+        }
+        if !cmd && self.try_unified_non_char(key, mods.shift, mods.alt, cx) {
+            cx.stop_propagation();
             return;
         }
         if !cmd && !mods.alt {
@@ -356,22 +440,25 @@ impl GlobalSearchModal {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
-        let now_ms = now_wall_ms();
 
-        if cmd && !mods.shift && !mods.alt {
-            if key.eq_ignore_ascii_case("k") {
+        if cmd && !mods.alt {
+            if !mods.shift && key.eq_ignore_ascii_case("k") {
                 cx.stop_propagation();
                 self.request_close(cx);
                 return;
             }
-            if key.eq_ignore_ascii_case("v") {
-                cx.stop_propagation();
-                self.ime.clear_ime_state();
-                if let Some(clip) = cx.read_from_clipboard() {
-                    if let Some(text) = clip.text() {
-                        self.insert_committed_text(&text, cx);
+            if !mods.shift && key.len() == 1 {
+                if let Some(ch) = key.chars().next() {
+                    if ('1'..='9').contains(&ch) {
+                        cx.stop_propagation();
+                        let digit = (ch as u8 - b'0') as usize;
+                        self.activate_shortcut_digit(digit, cx);
+                        return;
                     }
                 }
+            }
+            if self.try_unified_shortcut(key, mods.shift, cx) {
+                cx.stop_propagation();
                 return;
             }
         }
@@ -420,48 +507,8 @@ impl GlobalSearchModal {
             self.activate_selected_unified(cx);
             return;
         }
-        if cmd && !mods.shift && !mods.alt {
-            if key.len() == 1 {
-                if let Some(ch) = key.chars().next() {
-                    if ('1'..='9').contains(&ch) {
-                        cx.stop_propagation();
-                        let digit = (ch as u8 - b'0') as usize;
-                        self.activate_shortcut_digit(digit, cx);
-                        return;
-                    }
-                }
-            }
-            if key.eq_ignore_ascii_case("a") {
-                cx.stop_propagation();
-                self.selected_all = !self.state.query.is_empty();
-                cx.notify();
-                return;
-            }
-            if key.eq_ignore_ascii_case("backspace") {
-                cx.stop_propagation();
-                self.selected_all = false;
-                self.state.clear_query(now_ms);
-                self.unified.set_query("");
-                self.state.selected_index = self.unified.selected_index;
-                self.schedule_debounced_remote_search(cx);
-                cx.notify();
-                return;
-            }
-        }
-        if key.eq_ignore_ascii_case("backspace")
-            || (key.eq_ignore_ascii_case("delete") && self.selected_all)
-        {
+        if !cmd && self.try_unified_non_char(key, mods.shift, mods.alt, cx) {
             cx.stop_propagation();
-            if self.selected_all {
-                self.selected_all = false;
-                self.state.clear_query(now_ms);
-            } else {
-                self.state.backspace_query(now_ms);
-            }
-            self.unified.set_query(self.state.query.clone());
-            self.state.selected_index = self.unified.selected_index;
-            self.schedule_debounced_remote_search(cx);
-            cx.notify();
             return;
         }
         // Printable keys and space are intentionally NOT stopped so OS IME / EntityInputHandler handles them.
@@ -474,15 +521,14 @@ impl EntityInputHandler for GlobalSearchModal {
         range_utf16: Range<usize>,
         _adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
-        let full = self
-            .ime
-            .ime_preedit
-            .as_deref()
-            .map_or(self.state.query.clone(), |p| {
-                format!("{}{}", self.state.query, p)
-            });
+        let full = crate::components::ui::unified_input_combined_text(
+            cx,
+            ImeAnchorKey::GlobalSearchModal,
+            &self.state.query,
+            self.ime.ime_preedit.as_deref(),
+        );
         let start = utf16_offset_to_utf8(&full, range_utf16.start);
         let end = utf16_offset_to_utf8(&full, range_utf16.end).max(start);
         Some(full.get(start..end).unwrap_or("").to_string())
@@ -492,34 +538,27 @@ impl EntityInputHandler for GlobalSearchModal {
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let range = if self.ime.has_preedit() {
-            self.ime.selected_utf16_range(&self.state.query)?
-        } else {
-            let total = utf16_len(&self.state.query);
-            if self.selected_all && total > 0 {
-                0..total
-            } else {
-                total..total
-            }
-        };
-        Some(UTF16Selection {
-            range,
-            reversed: false,
-        })
+        Some(crate::components::ui::unified_input_utf16_selection(
+            cx,
+            ImeAnchorKey::GlobalSearchModal,
+            &self.state.query,
+            self.ime.ime_preedit.as_deref(),
+        ))
     }
 
     fn marked_text_range(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.ime.has_preedit() {
-            self.ime.marked_utf16_range(&self.state.query)
-        } else {
-            None
-        }
+        crate::components::ui::unified_input_marked_utf16_range(
+            cx,
+            ImeAnchorKey::GlobalSearchModal,
+            &self.state.query,
+            self.ime.ime_preedit.as_deref(),
+        )
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -540,36 +579,29 @@ impl EntityInputHandler for GlobalSearchModal {
         cx: &mut Context<Self>,
     ) {
         let was_composing = self.ime.has_preedit();
-        if text.is_empty() && !was_composing {
-            let has_non_empty_range = range_utf16.as_ref().is_some_and(|r| r.start < r.end);
-            if self.selected_all || has_non_empty_range {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                self.selected_all = false;
-                if let Some(r16) = range_utf16.filter(|r| r.start < r.end) {
-                    let s = utf16_offset_to_utf8(&self.state.query, r16.start);
-                    let e = utf16_offset_to_utf8(&self.state.query, r16.end).max(s);
-                    let mut next = self.state.query.clone();
-                    next.replace_range(s..e, "");
-                    let caret_x = next.chars().count() as f64 * 8.0;
-                    self.state.set_query(next, caret_x, now_ms);
-                } else {
-                    self.state.clear_query(now_ms);
-                }
-                self.unified.set_query(self.state.query.clone());
-                self.state.selected_index = self.unified.selected_index;
-                self.schedule_debounced_remote_search(cx);
-                crate::components::ui::notify_caret_activity();
-                cx.notify();
-            }
-            return;
+        let pre_before = self.ime.ime_preedit.clone();
+        self.ime.clear_ime_state();
+        let clean = sanitize_paste_text(text, false);
+        let mut buf = self.state.query.clone();
+        if self.selected_all {
+            crate::components::ui::unified_input_select_all(
+                cx,
+                ImeAnchorKey::GlobalSearchModal,
+                &buf,
+            );
+            self.selected_all = false;
         }
-        self.insert_committed_text(text, cx);
-        crate::components::ui::notify_caret_activity();
-        if was_composing {
-            self.ime.mark_ime_committed();
+        let mutated = crate::components::ui::unified_input_edit(
+            cx,
+            ImeAnchorKey::GlobalSearchModal,
+            &mut buf,
+            |st, dst| st.apply_ime_replace(dst, range_utf16, &clean, pre_before.as_deref(), false),
+        );
+        if mutated {
+            self.apply_query_text(buf, cx);
+            if was_composing && !clean.is_empty() {
+                self.ime.mark_ime_committed();
+            }
         }
     }
 

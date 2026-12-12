@@ -107,6 +107,7 @@ mod shell_tab_session_restore;
 pub(crate) use shell_tab_session::ShellTabSessionState;
 pub mod shell_theme;
 pub mod shell_truth;
+pub mod shell_unified_input;
 pub mod shell_updater;
 pub mod side_panel_markdown_editor;
 pub mod shell_whats_new;

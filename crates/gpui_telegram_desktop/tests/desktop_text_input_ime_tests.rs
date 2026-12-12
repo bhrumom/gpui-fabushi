@@ -75,6 +75,15 @@ fn dispatch_headless_target(target: &str, from_exit_handler: bool) -> ! {
                         "test_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_delete" => {
                             body_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_delete(cx);
                         }
+                        "test_browser_dock_unified_select_all_drag_multiline_and_tuck_avatar" => {
+                            body_browser_dock_unified_select_all_drag_multiline_and_tuck_avatar(cx);
+                        }
+                        "test_unified_editing_parity_across_desktop_inputs" => {
+                            body_unified_editing_parity_across_desktop_inputs(cx);
+                        }
+                        "test_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_preserves_page" => {
+                            body_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_preserves_page(cx);
+                        }
                         other => panic!("unknown headless test target: {other}"),
                     }
                 }));
@@ -1166,4 +1175,456 @@ fn body_webpage_focus_never_jumps_shortcuts_to_composer_and_composer_reclaims_de
         );
     });
 }
+
+#[test]
+fn test_browser_dock_unified_select_all_drag_multiline_and_tuck_avatar() {
+    run_in_headless_subprocess(
+        "test_browser_dock_unified_select_all_drag_multiline_and_tuck_avatar",
+    );
+}
+
+fn body_browser_dock_unified_select_all_drag_multiline_and_tuck_avatar(cx: &mut App) {
+    use gpui_telegram_desktop::components::ui::{
+        unified_input_begin_mouse_selection, unified_input_finish_mouse_selection,
+        unified_input_selected_text, unified_input_update_mouse_selection,
+    };
+    use gpui_telegram_desktop::views::browser::ActiveBrowserInput;
+
+    let shell = new_test_shell(true, cx);
+    let bw = shell.update(cx, |s, cx| s.open_browser_full_view_for_tab(None, cx));
+
+    // Focus BrowserDockInput and verify multiline Shift+Enter, Cmd+A select-all,
+    // mouse drag selection, double-click word selection, Copy/Cut/Undo/Redo, and tucking.
+    shell.update(cx, |s, cx| {
+        assert_eq!(s.active_panel, ActiveWorkspacePanel::Browser);
+        bw.update(cx, |w, wcx| {
+            w.set_active_input(ActiveBrowserInput::BrowserDockInput, None, wcx);
+        });
+
+        // 1. Long multiline text with Shift+Enter newline
+        s.insert_committed_text("你开6个子代理，6.3 Astral Ultra做3D动画", cx);
+        assert!(
+            s.handle_non_char_key_with_alt("enter", true, false, cx),
+            "Shift+Enter in BrowserDockInput must insert newline instead of submitting"
+        );
+        s.insert_committed_text("第二行补充要求：画面达到电影院级别并收集权威资料", cx);
+        let expected_multiline =
+            "你开6个子代理，6.3 Astral Ultra做3D动画\n第二行补充要求：画面达到电影院级别并收集权威资料";
+        assert_eq!(bw.read(cx).dock.draft, expected_multiline);
+
+        // 2. Cmd+A selects ALL text without wiping it, and subsequent typing replaces selection
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert_eq!(bw.read(cx).dock.draft, expected_multiline);
+        assert_eq!(
+            unified_input_selected_text(cx, ImeAnchorKey::BrowserInput, &bw.read(cx).dock.draft)
+                .as_deref(),
+            Some(expected_multiline)
+        );
+        s.insert_committed_text("全新任务提示词", cx);
+        assert_eq!(bw.read(cx).dock.draft, "全新任务提示词");
+
+        // Cmd+Z restores previous long multiline prompt, Cmd+Shift+Z redoes
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(bw.read(cx).dock.draft, expected_multiline);
+        assert!(s.handle_shortcut_key("z", true, cx));
+        assert_eq!(bw.read(cx).dock.draft, "全新任务提示词");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(bw.read(cx).dock.draft, expected_multiline);
+
+        // 3. Partial mouse drag selection (right-to-left & left-to-right) + Cut/Undo/Backspace
+        let draft = bw.read(cx).dock.draft.clone();
+        let start = "你开6个子代理，".len();
+        let end = "你开6个子代理，6.3 Astral Ultra".len();
+        unified_input_begin_mouse_selection(
+            cx,
+            ImeAnchorKey::BrowserInput,
+            &draft,
+            start,
+            1,
+            false,
+            true,
+        );
+        assert!(unified_input_update_mouse_selection(
+            cx,
+            ImeAnchorKey::BrowserInput,
+            &draft,
+            end,
+            true,
+        ));
+        unified_input_finish_mouse_selection(cx, ImeAnchorKey::BrowserInput);
+        assert_eq!(
+            unified_input_selected_text(cx, ImeAnchorKey::BrowserInput, &draft).as_deref(),
+            Some("6.3 Astral Ultra")
+        );
+
+        assert!(s.handle_shortcut_key("x", false, cx));
+        assert_eq!(
+            bw.read(cx).dock.draft,
+            "你开6个子代理，做3D动画\n第二行补充要求：画面达到电影院级别并收集权威资料"
+        );
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(bw.read(cx).dock.draft, expected_multiline);
+
+        // Double-click word selection selects "Astral" and Backspace deletes only that word
+        let astral_pos = "你开6个子代理，6.3 Ast".len();
+        unified_input_begin_mouse_selection(
+            cx,
+            ImeAnchorKey::BrowserInput,
+            &draft,
+            astral_pos,
+            2,
+            false,
+            true,
+        );
+        unified_input_finish_mouse_selection(cx, ImeAnchorKey::BrowserInput);
+        assert_eq!(
+            unified_input_selected_text(cx, ImeAnchorKey::BrowserInput, &draft).as_deref(),
+            Some("Astral")
+        );
+        assert!(s.handle_non_char_key_with_alt("backspace", false, false, cx));
+        assert_eq!(
+            bw.read(cx).dock.draft,
+            "你开6个子代理，6.3  Ultra做3D动画\n第二行补充要求：画面达到电影院级别并收集权威资料"
+        );
+
+        // 4. Tucking shrinks BrowserDock into compact bottom-right live Bot Avatar;
+        // clicking/untucking expands and refocuses BrowserDockInput cleanly.
+        assert!(!bw.read(cx).dock.tucked);
+        bw.update(cx, |w, wcx| w.toggle_dock_tucked(wcx));
+        assert!(bw.read(cx).dock.tucked);
+        bw.update(cx, |w, wcx| w.toggle_dock_tucked(wcx));
+        assert!(!bw.read(cx).dock.tucked);
+        assert_eq!(bw.read(cx).active_input, ActiveBrowserInput::BrowserDockInput);
+    });
+}
+
+#[test]
+fn test_unified_editing_parity_across_desktop_inputs() {
+    run_in_headless_subprocess("test_unified_editing_parity_across_desktop_inputs");
+}
+
+fn body_unified_editing_parity_across_desktop_inputs(cx: &mut App) {
+    use gpui::{ClipboardItem, KeyDownEvent, Keystroke, Modifiers};
+    use gpui_telegram_desktop::components::ui::{
+        unified_input_begin_mouse_selection, unified_input_finish_mouse_selection,
+        unified_input_selected_text, unified_input_update_mouse_selection,
+    };
+    use gpui_telegram_desktop::theme::TdesktopThemePalette;
+    use gpui_telegram_desktop::views::browser::ActiveBrowserInput;
+    use gpui_telegram_desktop::views::openbot::channel_editor::ChannelCreateDialogModal;
+    use gpui_telegram_desktop::views::openbot::side_panel::SidePanelPaneKind;
+    use gpui_telegram_desktop::views::sidebar::global_search_modal::GlobalSearchModal;
+
+    fn make_key_event(key: &str, cmd: bool, shift: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform: cmd,
+                    shift,
+                    ..Modifiers::default()
+                },
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+        }
+    }
+
+    let shell = new_test_shell(true, cx);
+    shell.update(cx, |s, cx| {
+        // 1. BrowserWorkspace AddressBar: Cmd+A, partial drag replace, Undo
+        let bw = s.open_browser_full_view_for_tab(None, cx);
+        bw.update(cx, |w, wcx| {
+            w.set_active_input(ActiveBrowserInput::AddressBar, None, wcx);
+            w.url_input = "https://fabushi.ai/docs".to_string();
+        });
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert_eq!(
+            unified_input_selected_text(cx, ImeAnchorKey::BrowserInput, "https://fabushi.ai/docs")
+                .as_deref(),
+            Some("https://fabushi.ai/docs")
+        );
+        s.insert_committed_text("https://chatgpt.com/dots", cx);
+        assert_eq!(bw.read(cx).url_input, "https://chatgpt.com/dots");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(bw.read(cx).url_input, "https://fabushi.ai/docs");
+
+        // 2. SidebarSearch: partial drag selection + replace + Undo
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        s.sidebar.update(cx, |sb, _| {
+            sb.focus_search();
+            sb.set_search_query("法布施全部会话");
+        });
+        let sb_text = s.sidebar.read(cx).search_query.clone();
+        unified_input_begin_mouse_selection(
+            cx,
+            ImeAnchorKey::SidebarSearch,
+            &sb_text,
+            "法布施".len(),
+            1,
+            false,
+            false,
+        );
+        unified_input_update_mouse_selection(
+            cx,
+            ImeAnchorKey::SidebarSearch,
+            &sb_text,
+            "法布施全部".len(),
+            false,
+        );
+        unified_input_finish_mouse_selection(cx, ImeAnchorKey::SidebarSearch);
+        s.insert_committed_text("机器人", cx);
+        assert_eq!(s.sidebar.read(cx).search_query, "法布施机器人会话");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(s.sidebar.read(cx).search_query, "法布施全部会话");
+        s.sidebar.update(cx, |sb, _| sb.search_focused = false);
+
+        // 3. StageSearch: Cmd+A + replace + Undo
+        s.stage.update(cx, |st, _| {
+            st.search_open = true;
+            st.search_query = "历史记录关键词".to_string();
+        });
+        assert!(s.handle_shortcut_key("a", false, cx));
+        s.insert_committed_text("新搜索词", cx);
+        assert_eq!(s.stage.read(cx).search_query, "新搜索词");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(s.stage.read(cx).search_query, "历史记录关键词");
+        s.stage.update(cx, |st, _| st.search_open = false);
+
+        // 4. SidePanelBrowserAddress: Cmd+A + partial drag delete + Undo
+        s.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+        s.bot_fusion.side_panel.browser_address_focused = true;
+        s.bot_fusion.side_panel.browser_url_draft = "https://google.com/search".to_string();
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert_eq!(
+            unified_input_selected_text(
+                cx,
+                ImeAnchorKey::BrowserInput,
+                &s.bot_fusion.side_panel.browser_url_draft,
+            )
+            .as_deref(),
+            Some("https://google.com/search")
+        );
+        assert!(s.handle_non_char_key_with_alt("backspace", false, false, cx));
+        assert_eq!(s.bot_fusion.side_panel.browser_url_draft, "");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(
+            s.bot_fusion.side_panel.browser_url_draft,
+            "https://google.com/search"
+        );
+        s.bot_fusion.side_panel.browser_address_focused = false;
+
+        // 5. SettingsNavSearch: Cmd+A + replace + Undo
+        s.active_panel = ActiveWorkspacePanel::Settings;
+        s.settings_router.update(cx, |sr, _| {
+            sr.is_open = true;
+            sr.nav_search_focused = true;
+            sr.nav_search_query = "外观主题".to_string();
+        });
+        assert!(s.handle_shortcut_key("a", false, cx));
+        s.insert_committed_text("快捷键", cx);
+        assert_eq!(s.settings_router.read(cx).nav_search_query, "快捷键");
+        assert!(s.handle_shortcut_key("z", false, cx));
+        assert_eq!(s.settings_router.read(cx).nav_search_query, "外观主题");
+        s.settings_router.update(cx, |sr, _| {
+            sr.is_open = false;
+            sr.nav_search_focused = false;
+        });
+
+        // 6. PasscodeLock (masked): Cmd+A works, but Cmd+C/Cmd+X NEVER leak password to clipboard
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel_clip".to_string()));
+        s.overlays.is_passcode_locked = true;
+        s.overlays.passcode_unlock_input = "987654".to_string();
+        assert!(s.handle_shortcut_key("a", false, cx));
+        assert!(s.handle_shortcut_key("c", false, cx));
+        if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            assert_eq!(
+                clip, "sentinel_clip",
+                "Masked passcode input must never leak secret text to clipboard on Cmd+C"
+            );
+        }
+        assert!(s.handle_non_char_key_with_alt("backspace", false, false, cx));
+        assert_eq!(s.overlays.passcode_unlock_input, "");
+        s.overlays.is_passcode_locked = false;
+    });
+
+    let palette = TdesktopThemePalette::build_openbot(
+        gpui_telegram_desktop::theme::TdesktopThemeMode::Night,
+        0x3390ec,
+        14,
+        14,
+    );
+
+    // 7. Standalone GlobalSearchModal: Cmd+A + replace + Undo
+    let gsm = cx.new(|cx| GlobalSearchModal::new(palette.clone(), "zh", cx));
+    gsm.update(cx, |m, mcx| {
+        m.insert_committed_text("全局搜索测试", mcx);
+        assert_eq!(m.state.query, "全局搜索测试");
+        m.handle_key_down(&make_key_event("a", true, false), mcx);
+        assert_eq!(m.state.query, "全局搜索测试");
+        m.insert_committed_text("已替换", mcx);
+        assert_eq!(m.state.query, "已替换");
+        m.handle_key_down(&make_key_event("z", true, false), mcx);
+        assert_eq!(m.state.query, "全局搜索测试");
+    });
+
+    // 8. Standalone ChannelCreateDialogModal: Cmd+A + replace + Undo
+    let ccm = cx.new(|cx| ChannelCreateDialogModal::new(Vec::new(), palette, "zh", cx));
+    ccm.update(cx, |m, mcx| {
+        m.insert_committed_text("法布施工作组", mcx);
+        assert_eq!(m.name, "法布施工作组");
+        m.handle_key_down(&make_key_event("a", true, false), mcx);
+        assert_eq!(m.name, "法布施工作组");
+        m.insert_committed_text("研发协同频道", mcx);
+        assert_eq!(m.name, "研发协同频道");
+        m.handle_key_down(&make_key_event("z", true, false), mcx);
+        assert_eq!(m.name, "法布施工作组");
+    });
+}
+
+#[test]
+fn test_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_preserves_page() {
+    run_in_headless_subprocess(
+        "test_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_preserves_page",
+    );
+}
+
+fn body_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_preserves_page(
+    cx: &mut App,
+) {
+    use gpui_telegram_desktop::views::openbot::side_panel::SidePanelPaneKind;
+    use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
+
+    let shell = new_test_shell(true, cx);
+    shell.update(cx, |s, cx| {
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        let chat_id = 777u64;
+        s.stage.update(cx, |st, _| {
+            st.active_chat_id = Some(chat_id);
+            st.chat_title = "openai".to_string();
+            st.chat_avatar_initials = "OA".to_string();
+            st.active_fabushi_bot = Some(FabushiBotSummaryDto {
+                agent_id: "bot_openai_live".to_string(),
+                display_name: "openai".to_string(),
+                avatar_shape: "prism:mochi".to_string(),
+                avatar_color: "amber".to_string(),
+                ..FabushiBotSummaryDto::default()
+            });
+        });
+
+        // 1. Live avatar metadata matches outside Prism 3D / Candy Vinyl bot avatar 1:1
+        let owner = s.active_browser_dock_owner(cx);
+        assert_eq!(owner.name, "openai");
+        assert_eq!(owner.avatar_seed, "bot_openai_live");
+        assert_eq!(owner.raw_avatar_shape, "prism:mochi");
+        assert_eq!(owner.raw_avatar_color, "amber");
+        assert!(owner.is_bot);
+        assert_eq!(owner.chat_id, chat_id);
+
+        // 2. Start with chat's side-panel browser open on its default Google tab
+        s.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+        let initial_tab_count = s.bot_fusion.side_panel.browser_tab_ids.len();
+        assert_eq!(initial_tab_count, 1);
+        let initial_google_tid = s.bot_fusion.side_panel.browser_tab_ids[0].clone();
+
+        // 3. Clicking a link in a bot reply stays in Chats, opens directly inside the bot's right
+        // side-panel browser, registers ownership, and activates the page immediately.
+        let dot_url = "https://chatgpt.com/dots/7903558e3b018854059b";
+        s.open_url_in_builtin_browser(dot_url, cx);
+        assert_eq!(
+            s.active_panel,
+            ActiveWorkspacePanel::Chats,
+            "Clicking a bot reply link from Chats must open inside the right side-panel browser, not hijack into standalone Browser panel"
+        );
+        assert!(s.bot_fusion.side_panel.state.open);
+        assert_eq!(
+            s.bot_fusion.side_panel.active_top_tab,
+            Some(SidePanelPaneKind::Browser)
+        );
+        assert_eq!(
+            s.bot_fusion.side_panel.browser_tab_ids.len(),
+            2,
+            "Opened link tab must be registered in the active chat's right side-panel tab list"
+        );
+        assert!(
+            s.bot_fusion.side_panel.browser_page_tabs_shown,
+            "Page tab strip must be shown once the chat has multiple browser tabs"
+        );
+        let dot_tid = s
+            .bot_fusion
+            .side_panel
+            .active_browser_tab_id
+            .clone()
+            .expect("active side-panel browser tab id must be set");
+        assert_ne!(dot_tid, initial_google_tid);
+        let bw = s.browser_workspace.clone().expect("browser workspace initialized");
+        assert_eq!(
+            bw.read(cx).session.active_tab().map(|t| t.url.as_str()),
+            Some(dot_url)
+        );
+
+        // 4. Clicking the exact same bot reply link again reuses the live tab with zero duplicates
+        let total_tabs_before = bw.read(cx).session.tabs.len();
+        s.open_url_in_builtin_browser(dot_url, cx);
+        assert_eq!(
+            bw.read(cx).session.tabs.len(),
+            total_tabs_before,
+            "Clicking an already-open bot reply link must reuse the existing tab instead of spawning duplicates"
+        );
+        assert_eq!(
+            s.bot_fusion.side_panel.browser_tab_ids.len(),
+            2
+        );
+        assert_eq!(
+            s.bot_fusion.side_panel.active_browser_tab_id.as_deref(),
+            Some(dot_tid.as_str())
+        );
+
+        // 5. Entering fullscreen preserves the active dot tab, and creating/navigating a new page in
+        // fullscreen + clicking "返回聊天" adopts it into the chat's right sidebar (never snaps back to Google!)
+        let _ = s.open_browser_full_view_for_tab(None, cx);
+        assert_eq!(s.active_panel, ActiveWorkspacePanel::Browser);
+        assert_eq!(
+            bw.read(cx).session.active_tab().map(|t| t.url.as_str()),
+            Some(dot_url)
+        );
+        assert_eq!(bw.read(cx).dock.active_agent.raw_avatar_shape, "prism:mochi");
+        assert_eq!(bw.read(cx).dock.active_agent.raw_avatar_color, "amber");
+
+        let fs_url = "https://example.com/dot-fullscreen";
+        let fs_tid = bw.update(cx, |w, wcx| {
+            w.open_new_tab(Some(fs_url), None, false, None, wcx)
+                .expect("open new tab in fullscreen")
+        });
+        assert_eq!(
+            bw.read(cx).session.active_tab().map(|t| t.url.as_str()),
+            Some(fs_url)
+        );
+
+        s.return_from_browser_to_chat(true, cx);
+        assert_eq!(s.active_panel, ActiveWorkspacePanel::Chats);
+        assert!(s.bot_fusion.side_panel.state.open);
+        assert_eq!(
+            s.bot_fusion.side_panel.active_top_tab,
+            Some(SidePanelPaneKind::Browser)
+        );
+        assert!(
+            s.bot_fusion
+                .side_panel
+                .browser_tab_ids
+                .contains(&fs_tid),
+            "Fullscreen active tab must be adopted into active chat's right side-panel tabs on Return to Chat"
+        );
+        assert_eq!(
+            s.bot_fusion.side_panel.active_browser_tab_id.as_deref(),
+            Some(fs_tid.as_str()),
+            "Return to Chat must stay on the active fullscreen page instead of snapping back to Google"
+        );
+        assert_eq!(
+            bw.read(cx).session.active_tab().map(|t| t.url.as_str()),
+            Some(fs_url)
+        );
+    });
+}
+
 

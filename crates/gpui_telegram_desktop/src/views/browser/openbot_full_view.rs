@@ -193,6 +193,7 @@ impl BrowserWorkspace {
 
         let is_teach_recording = self.teach.is_recording();
 
+        let dock_tucked = self.dock.tucked;
         let viewport_stack = if dock_floats_over_viewport {
             div()
                 .relative()
@@ -213,9 +214,10 @@ impl BrowserWorkspace {
                         .left_0()
                         .right_0()
                         .bottom(px(16.0))
-                        .px(px(24.0))
+                        .px(px(20.0))
                         .flex()
-                        .justify_center()
+                        .when(dock_tucked, |el| el.justify_end())
+                        .when(!dock_tucked, |el| el.justify_center())
                         .child(dock_element),
                 )
         } else {
@@ -238,13 +240,14 @@ impl BrowserWorkspace {
                     div()
                         .flex_shrink_0()
                         .w_full()
-                        .px(px(24.0))
-                        .py(px(10.0))
+                        .px(px(20.0))
+                        .py(px(if dock_tucked { 6.0 } else { 10.0 }))
                         .bg(ob.bg_canvas())
                         .border_t_1()
                         .border_color(ob.border_hairline())
                         .flex()
-                        .justify_center()
+                        .when(dock_tucked, |el| el.justify_end())
+                        .when(!dock_tucked, |el| el.justify_center())
                         .child(dock_element),
                 )
         };
@@ -263,12 +266,20 @@ impl BrowserWorkspace {
                 } else {
                     mods.control
                 };
-                if primary && !mods.alt && key.eq_ignore_ascii_case("v") {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        this.insert_text_to_active_input(&clip, cx);
+                let edit_mod = mods.platform || mods.control;
+                let has_ime_preedit = crate::components::ui::active_shell_ime_preedit_for(
+                    crate::components::ui::ImeAnchorKey::BrowserInput,
+                )
+                .is_some();
+
+                // Unified editing shortcuts (`Cmd/Ctrl+A/C/X/V/Z/Y/Left/Right/Up/Down/Backspace/Delete`)
+                // run first whenever any browser text input (BrowserDockInput, AddressBar, FindInPage, etc.)
+                // is focused so Cmd+A select-all and selection editing work uniformly everywhere.
+                if this.has_focused_text_input() && edit_mod && !mods.alt {
+                    if this.handle_active_input_shortcut(key, mods.shift, cx) {
                         cx.stop_propagation();
+                        return;
                     }
-                    return;
                 }
                 // OpenCode browser shortcuts: Find (`Cmd/Ctrl+F`), Device toolbar (`Cmd/Ctrl+Shift+M`),
                 // Hard reload (`Cmd/Ctrl+Shift+R`), Zoom (`Cmd/Ctrl + = / - / 0`).
@@ -321,7 +332,10 @@ impl BrowserWorkspace {
                         return;
                     }
                 }
-                if this.handle_non_char_key_input(key, mods.alt, cx) {
+                if has_ime_preedit {
+                    return;
+                }
+                if this.handle_non_char_key_input_with_shift(key, mods.shift, mods.alt, cx) {
                     cx.stop_propagation();
                     return;
                 }
@@ -1419,7 +1433,9 @@ impl BrowserWorkspace {
         let glass_bg = dock_glass_bg(ob);
         let glass_border = dock_glass_border(ob);
 
-        // Tucked compact pill mode (`BrowserDock.tsx` `.browser-dock-tab`)
+        // Tucked compact floating Bot Avatar mode (mirrors `FullViewBotDockMode::MinimizedIcon`):
+        // shrinks into a clean bottom-right live Bot Avatar button, optionally flanked by a compact
+        // activity/reply/takeover pill when the bot is actively working or waiting for user takeover.
         if self.dock.tucked {
             let label = self.dock.tucked_label(island.as_ref(), is_zh);
             let show_done = matches!(
@@ -1427,96 +1443,140 @@ impl BrowserWorkspace {
                 Some(BrowserIslandView::ActivityUser | BrowserIslandView::ActivityRequest { .. })
             );
             let has_unread = matches!(island, Some(BrowserIslandView::Reply { .. }));
+            let show_status_pill = self.dock.working || has_unread || show_done;
+            let dot_color = if show_done {
+                rgb(0xFF9F0A)
+            } else {
+                ob.accent()
+            };
             return div()
                 .id("browser-dock-tucked-pill")
-                .max_w(px(360.0))
-                .h(px(36.0))
-                .pl(px(8.0))
-                .pr(px(if show_done { 5.0 } else { 10.0 }))
-                .rounded_full()
-                .bg(glass_bg)
-                .border_1()
-                .border_color(glass_border)
-                .shadow_lg()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .id("browser-dock-tucked-open-btn")
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w(px(0.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_dock_tucked(cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .child(render_browser_owner_avatar(
-                                    Some(&self.dock.active_agent),
-                                    self.dock.working,
-                                    20.0,
-                                    ob,
-                                ))
-                                .when(has_unread && !self.dock.working, |el| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .top(px(-1.0))
-                                            .right(px(-2.0))
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(ob.accent()),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(ob.text_primary())
-                                .child(label),
-                        )
-                        .child(openbot_browser_icon(
-                            OpenBotBrowserIcon::ChevronUp,
-                            14.0,
-                            ob.text_secondary(),
-                        )),
-                )
-                .when(show_done, |pill| {
-                    pill.child(
+                .when(show_status_pill, |row| {
+                    row.child(
                         div()
-                            .id("browser-dock-tucked-done-btn")
-                            .h(px(26.0))
-                            .px(px(10.0))
+                            .id("browser-dock-tucked-status-pill")
+                            .max_w(px(280.0))
+                            .h(px(34.0))
+                            .pl(px(11.0))
+                            .pr(px(if show_done { 5.0 } else { 11.0 }))
                             .rounded_full()
-                            .bg(ob.surface_light())
+                            .bg(glass_bg)
+                            .border_1()
+                            .border_color(glass_border)
+                            .shadow_lg()
                             .cursor_pointer()
+                            .hover(|s| s.border_color(ob.border_strong_hairline()))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_on_light())
+                            .gap(px(7.0))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.user_resume_ai_from_dock(cx);
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_dock_tucked(cx);
+                                    this.set_active_input(
+                                        ActiveBrowserInput::BrowserDockInput,
+                                        Some(window),
+                                        cx,
+                                    );
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(if is_zh { "完成" } else { "Done" }),
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .child(label),
+                            )
+                            .when(show_done, |pill| {
+                                pill.child(
+                                    div()
+                                        .id("browser-dock-tucked-done-btn")
+                                        .h(px(24.0))
+                                        .px(px(10.0))
+                                        .rounded_full()
+                                        .bg(ob.surface_light())
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_on_light())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.user_resume_ai_from_dock(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if is_zh { "完成" } else { "Done" }),
+                                )
+                            }),
                     )
-                });
+                })
+                .child(
+                    div()
+                        .id("browser-dock-tucked-open-btn")
+                        .relative()
+                        .w(px(50.0))
+                        .h(px(50.0))
+                        .rounded_full()
+                        .bg(glass_bg)
+                        .border_1()
+                        .border_color(glass_border)
+                        .shadow_lg()
+                        .hover(|s| s.border_color(ob.border_strong_hairline()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_dock_tucked(cx);
+                                this.set_active_input(
+                                    ActiveBrowserInput::BrowserDockInput,
+                                    Some(window),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(render_browser_owner_avatar(
+                            Some(&self.dock.active_agent),
+                            self.dock.working,
+                            40.0,
+                            ob,
+                        ))
+                        .when(has_unread && !self.dock.working, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .right(px(2.0))
+                                    .w(px(9.0))
+                                    .h(px(9.0))
+                                    .rounded_full()
+                                    .bg(ob.accent())
+                                    .border_1()
+                                    .border_color(glass_bg),
+                            )
+                        }),
+                );
         }
 
         // Expanded floating BrowserDock stack (`max-w: 640px`)
@@ -1948,24 +2008,34 @@ impl BrowserWorkspace {
 
         let input_row = div()
             .w_full()
-            .h(px(if has_picked { 42.0 } else { 44.0 }))
+            .min_h(px(if has_picked { 42.0 } else { 44.0 }))
             .pl(px(10.0))
             .pr(px(6.0))
+            .py(px(6.0))
             .flex()
-            .items_center()
+            .items_end()
             .gap(px(8.0))
-            .child(render_browser_owner_avatar(
-                Some(&self.dock.active_agent),
-                self.dock.working,
-                22.0,
-                ob,
-            ))
+            .child(
+                div()
+                    .h(px(32.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(render_browser_owner_avatar(
+                        Some(&self.dock.active_agent),
+                        self.dock.working,
+                        24.0,
+                        ob,
+                    )),
+            )
             .child(
                 div()
                     .id("browser-dock-input")
                     .flex_1()
                     .min_w(px(0.0))
-                    .h_full()
+                    .min_h(px(32.0))
+                    .py(px(4.0))
                     .flex()
                     .items_center()
                     .cursor_text()
@@ -1982,43 +2052,54 @@ impl BrowserWorkspace {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(crate::components::ui::render_unified_single_line_input(
-                        &self.dock.draft,
-                        None,
-                        &placeholder,
-                        dock_focused,
-                        false,
-                        false,
-                        13.5,
-                        crate::components::ui::ImeAnchorKey::BrowserInput,
-                        &self.palette,
-                    )),
+                    .child(
+                        crate::components::ui::render_unified_scrollable_multiline_input(
+                            "browser-dock-input-scroll",
+                            &self.dock_scroll_handle,
+                            &self.dock.draft,
+                            None,
+                            &placeholder,
+                            dock_focused,
+                            false,
+                            13.5,
+                            136.0,
+                            crate::components::ui::ImeAnchorKey::BrowserInput,
+                            &self.palette,
+                        ),
+                    ),
             )
-            // Tuck chevron (`⌄`)
+            // Tuck chevron (`⌄`) — shrinks dock into compact bottom-right floating live Bot Avatar
             .child(
                 div()
-                    .id("browser-dock-tuck-btn")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded_full()
+                    .h(px(32.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ob.hover()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_dock_tucked(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(openbot_browser_icon(
-                        OpenBotBrowserIcon::ChevronDown,
-                        15.0,
-                        ob.text_secondary(),
-                    )),
+                    .child(
+                        div()
+                            .id("browser-dock-tuck-btn")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ob.hover()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_dock_tucked(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(openbot_browser_icon(
+                                OpenBotBrowserIcon::ChevronDown,
+                                15.0,
+                                ob.text_secondary(),
+                            )),
+                    ),
             )
             // Send (`↑`) or Stop (`■`) circular white button
             .child(
@@ -2205,8 +2286,8 @@ impl BrowserWorkspace {
             div()
                 .id("browser-dock-composer-pill")
                 .w_full()
-                .h(px(44.0))
-                .rounded_full()
+                .min_h(px(44.0))
+                .rounded(px(22.0))
                 .bg(glass_bg)
                 .border_1()
                 .border_color(if dock_focused {

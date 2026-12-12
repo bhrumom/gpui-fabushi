@@ -17001,29 +17001,33 @@ impl AppShell {
     /// Resolves the active chat/bot identity for `BrowserDock` and tab owner avatars.
     pub fn active_browser_dock_owner(&self, cx: &App) -> crate::views::browser::BrowserTabOwner {
         let st = self.stage.read(cx);
+        let chat_id = st.active_chat_id.unwrap_or(0);
+        let initials = st.chat_avatar_initials.clone();
+        let fallback_name = if !st.chat_title.trim().is_empty() {
+            st.chat_title.trim().to_string()
+        } else {
+            "Assistant".to_string()
+        };
         if let Some(ref fab) = st.active_fabushi_bot {
             let (shape, hue, color_hex) =
                 crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
                     &fab.avatar_shape,
                     &fab.avatar_color,
                 );
-            let avatar_seed = shape
-                .map(|s| format!("plush:{}", s.as_str()))
-                .unwrap_or_else(|| {
-                    if fab.avatar_shape.trim().is_empty() {
-                        "plush:galet".to_string()
-                    } else {
-                        fab.avatar_shape.clone()
-                    }
-                });
             let name = if fab.display_name.trim().is_empty() {
                 if fab.agent_id.trim().is_empty() {
-                    "New agent".to_string()
+                    fallback_name.clone()
                 } else {
                     fab.agent_id.clone()
                 }
             } else {
                 fab.display_name.trim().to_string()
+            };
+            // Match `render_fabushi_plush_avatar_interactive` seed resolution 1:1.
+            let avatar_seed = if !fab.agent_id.trim().is_empty() {
+                fab.agent_id.clone()
+            } else {
+                format!("bot_{chat_id}_{name}")
             };
             return crate::views::browser::BrowserTabOwner {
                 agent_id: fab.agent_id.clone(),
@@ -17034,16 +17038,38 @@ impl AppShell {
                 avatar_shape: shape
                     .or(Some(fabushi_ui_specs::contracts::avatar::BloubShape::Galet)),
                 avatar_url: st.chat_avatar_url.clone(),
+                raw_avatar_shape: fab.avatar_shape.clone(),
+                raw_avatar_color: fab.avatar_color.clone(),
+                is_bot: true,
+                chat_id,
+                initials,
             };
         }
-        let mut owner = crate::views::browser::BrowserTabOwner::default();
-        if !st.chat_title.trim().is_empty() {
-            owner.name = st.chat_title.trim().to_string();
+        let is_bot = st.is_bot_chat;
+        let agent_id = if chat_id != 0 {
+            format!("chat-{chat_id}")
+        } else {
+            "default-agent".to_string()
+        };
+        let avatar_seed = if is_bot {
+            format!("bot_{chat_id}_{fallback_name}")
+        } else {
+            agent_id.clone()
+        };
+        crate::views::browser::BrowserTabOwner {
+            agent_id,
+            name: fallback_name,
+            avatar_seed,
+            avatar_hue: Some(fabushi_ui_specs::contracts::avatar::AvatarHue::Violet),
+            avatar_color: None,
+            avatar_shape: Some(fabushi_ui_specs::contracts::avatar::BloubShape::Galet),
+            avatar_url: st.chat_avatar_url.clone(),
+            raw_avatar_shape: String::new(),
+            raw_avatar_color: String::new(),
+            is_bot,
+            chat_id,
+            initials,
         }
-        if let Some(cid) = st.active_chat_id {
-            owner.agent_id = format!("chat-{cid}");
-        }
-        owner
     }
 
     /// Synchronizes active chat/bot state into `BrowserWorkspace`'s floating `BrowserDock`.
@@ -17355,16 +17381,20 @@ impl AppShell {
         created
     }
 
-    /// Opens `BrowserFullView` directly onto `tab_id` (or creates a default tab if empty),
-    /// matching OpenBot's click-to-open transition from `BrowserPreviewSidebar` (`image_3.png` -> `image_2.png`).
+    /// Opens `BrowserFullView` directly onto `tab_id` (defaulting to the active side-panel browser
+    /// tab if `tab_id` is `None`, or creating a default tab if empty), matching OpenBot's
+    /// click-to-open transition from `BrowserPreviewSidebar` (`image_3.png` -> `image_2.png`).
     pub fn open_browser_full_view_for_tab(
         &mut self,
         tab_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Entity<BrowserWorkspace> {
+        let effective_tid = tab_id
+            .map(str::to_string)
+            .or_else(|| self.bot_fusion.side_panel.active_browser_tab_id.clone());
         let bw = self.open_browser_workspace(cx);
         bw.update(cx, |w, wcx| {
-            if let Some(tid) = tab_id {
+            if let Some(ref tid) = effective_tid {
                 w.activate_tab(tid, wcx);
             } else if w.session.tabs.is_empty() {
                 let _ = w.open_new_tab(None, None, false, None, wcx);
@@ -17377,21 +17407,57 @@ impl AppShell {
     }
 
     /// Returns cleanly from `BrowserFullView` (`image_2.png`) back to Chat (`image.png`),
-    /// optionally opening the right `SidePanel` to the `"浏览器"` (`Browser`) preview tab.
+    /// adopting the active fullscreen tab (and any unowned user tabs created in fullscreen)
+    /// into the active chat's right `SidePanel` so returning to Chat never drops the active page
+    /// or snaps back to a stale default tab.
     pub fn return_from_browser_to_chat(
         &mut self,
         open_browser_side_panel: bool,
         cx: &mut Context<Self>,
     ) {
+        let (fs_active_tid, fs_live_tab_ids): (Option<String>, Vec<String>) = self
+            .browser_workspace
+            .as_ref()
+            .map(|bw| {
+                let r = bw.read(cx);
+                let active = r.session.active_tab_id.clone();
+                let ids = r.session.tabs.iter().map(|t| t.id.clone()).collect();
+                (active, ids)
+            })
+            .unwrap_or_else(|| (None, Vec::new()));
+
         self.hide_browser_native_webview(cx);
+        // Switch back to `Chats` FIRST so `activate_nav_destination` does not later hide/occlude
+        // the side-panel browser surface opened below.
+        self.activate_nav_destination(NavDestination::Chats, cx);
+
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
+        for tid in &fs_live_tab_ids {
+            if !self.is_browser_tab_owned_anywhere(tid) {
+                let make_active = fs_active_tid.as_deref() == Some(tid.as_str());
+                self.register_browser_tab_for_chat(active_cid, tid.clone(), make_active, false, cx);
+            }
+        }
+        if let Some(ref active_tid) = fs_active_tid {
+            if self
+                .bot_fusion
+                .side_panel
+                .browser_tab_ids
+                .iter()
+                .any(|id| id == active_tid)
+            {
+                self.bot_fusion.side_panel.active_browser_tab_id = Some(active_tid.clone());
+            }
+        }
+        if self.bot_fusion.side_panel.browser_tab_ids.len() > 1 {
+            self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+        }
+
         if open_browser_side_panel {
             self.open_unified_side_panel_pane(
                 crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
                 cx,
             );
-        }
-        self.activate_nav_destination(NavDestination::Chats, cx);
-        if open_browser_side_panel {
             self.notify_browser_surface_view_transition(cx);
         }
         self.sync_side_browser_pane_from_workspace(cx);
@@ -17685,21 +17751,155 @@ impl AppShell {
         host
     }
 
-    /// Opens an HTTP/HTTPS URL inside Fabushi's built-in browser workspace.
+    fn normalize_url_for_tab_reuse(url: &str) -> String {
+        let trimmed = url.trim();
+        if let Some((scheme, rest)) = trimmed.split_once("://") {
+            let (host_port, tail) = match rest.find(['/', '?', '#']) {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            let clean_tail = if tail == "/" { "" } else { tail };
+            format!(
+                "{}://{}{}",
+                scheme.to_ascii_lowercase(),
+                host_port.to_ascii_lowercase(),
+                clean_tail
+            )
+        } else {
+            trimmed.trim_end_matches('/').to_string()
+        }
+    }
+
+    /// Opens an HTTP/HTTPS URL inside Fabushi's built-in browser:
+    /// - When invoked from `Chats` (e.g., clicking a link inside a Bot reply), opens or reuses a
+    ///   tab directly inside the active chat/bot's right `SidePanel` Browser and registers it in
+    ///   `side_panel.browser_tab_ids` so it stays visible in split view, full view, and never gets
+    ///   orphaned in standalone browser limbo.
+    /// - When invoked outside `Chats` (e.g., already in `ActiveWorkspacePanel::Browser`), opens
+    ///   or reuses the tab in `BrowserWorkspace` and claims it for the active chat.
     pub fn open_url_in_builtin_browser(&mut self, url: &str, cx: &mut Context<Self>) {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return;
         }
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            if w.open_new_tab(Some(trimmed), None, false, None, wcx)
-                .is_err()
-            {
-                w.navigate(trimmed, wcx);
+        let target_norm = Self::normalize_url_for_tab_reuse(trimmed);
+
+        if self.active_panel == ActiveWorkspacePanel::Chats {
+            let active_cid = self.ensure_active_side_panel_chat_bound(cx);
+            let bw = self.ensure_browser_workspace_background(cx);
+            let owned_ids = self.bot_fusion.side_panel.browser_tab_ids.clone();
+
+            // 1. Reuse an existing live tab already owned by this chat with the same URL.
+            let matching_owned_tid: Option<String> = {
+                let r = bw.read(cx);
+                owned_ids.iter().find_map(|tid| {
+                    r.session.tab_by_id(tid).and_then(|t| {
+                        (Self::normalize_url_for_tab_reuse(&t.url) == target_norm)
+                            .then(|| tid.clone())
+                    })
+                })
+            };
+
+            // 2. Otherwise adopt an unowned live tab that already loaded this exact URL
+            // (e.g., opened earlier by the bot's own browser tool) instead of spawning duplicates.
+            let matching_unowned_tid: Option<String> = if matching_owned_tid.is_none() {
+                let candidate_ids: Vec<String> = {
+                    let r = bw.read(cx);
+                    r.session
+                        .tabs
+                        .iter()
+                        .filter(|t| Self::normalize_url_for_tab_reuse(&t.url) == target_norm)
+                        .map(|t| t.id.clone())
+                        .collect()
+                };
+                candidate_ids
+                    .into_iter()
+                    .find(|tid| !self.is_browser_tab_owned_anywhere(tid))
+            } else {
+                None
+            };
+
+            let target_tid = if let Some(tid) = matching_owned_tid {
+                self.bot_fusion.side_panel.active_browser_tab_id = Some(tid.clone());
+                Some(tid)
+            } else if let Some(tid) = matching_unowned_tid {
+                self.register_browser_tab_for_chat(active_cid, tid.clone(), true, false, cx);
+                Some(tid)
+            } else {
+                let created_tid = bw.update(cx, |w, wcx| {
+                    match w.open_new_tab(Some(trimmed), None, false, None, wcx) {
+                        Ok(tid) => Some(tid),
+                        Err(_) => {
+                            w.navigate(trimmed, wcx);
+                            w.session.active_tab_id.clone()
+                        }
+                    }
+                });
+                if let Some(ref tid) = created_tid {
+                    self.register_browser_tab_for_chat(active_cid, tid.clone(), true, false, cx);
+                }
+                created_tid
+            };
+
+            if self.bot_fusion.side_panel.browser_tab_ids.len() > 1 {
+                self.bot_fusion.side_panel.browser_page_tabs_shown = true;
             }
+            if self.bot_fusion.side_panel.state.maximized
+                && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                    == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
+            {
+                self.set_full_view_bot_dock_mode(
+                    crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::MinimizedIcon,
+                    cx,
+                );
+            }
+            if let Some(ref tid) = target_tid {
+                bw.update(cx, |w, wcx| {
+                    w.activate_tab(tid, wcx);
+                    w.session.mark_all_tabs_noticed();
+                });
+            }
+            self.open_unified_side_panel_pane(
+                crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
+                cx,
+            );
+            self.sync_browser_dock_context(cx);
+            self.sync_side_browser_pane_from_workspace(cx);
+            cx.notify();
+            return;
+        }
+
+        let bw = self.open_browser_workspace(cx);
+        let existing_tid = {
+            let r = bw.read(cx);
+            r.session
+                .tabs
+                .iter()
+                .find(|t| Self::normalize_url_for_tab_reuse(&t.url) == target_norm)
+                .map(|t| t.id.clone())
+        };
+        let active_tid = bw.update(cx, |w, wcx| {
+            let tid = if let Some(tid) = existing_tid {
+                w.activate_tab(&tid, wcx);
+                Some(tid)
+            } else {
+                match w.open_new_tab(Some(trimmed), None, false, None, wcx) {
+                    Ok(tid) => Some(tid),
+                    Err(_) => {
+                        w.navigate(trimmed, wcx);
+                        w.session.active_tab_id.clone()
+                    }
+                }
+            };
             w.session.mark_all_tabs_noticed();
+            tid
         });
+        if let Some(tid) = active_tid {
+            if !self.is_browser_tab_owned_anywhere(&tid) {
+                let active_cid = self.ensure_active_side_panel_chat_bound(cx);
+                self.register_browser_tab_for_chat(active_cid, tid, true, false, cx);
+            }
+        }
         self.sync_browser_dock_context(cx);
         self.sync_side_browser_pane_from_workspace(cx);
         cx.notify();

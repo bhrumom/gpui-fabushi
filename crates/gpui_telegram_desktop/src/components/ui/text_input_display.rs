@@ -13,21 +13,35 @@
 //!    always visible even in narrow search pills, caret before placeholder when empty, subtle
 //!    baseline-underlined IME preedit, I-beam pointer cursor, consistent focus colors).
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ContentMask, CursorStyle,
-    Element, ElementId, EntityId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Rgba, SharedString, Size,
-    Style, Styled, TextRun, UnderlineStyle, Window, div, fill, point, px, rgb, size,
+    AlignSelf, AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ContentMask,
+    CursorStyle, DispatchPhase, Element, ElementId, EntityId, GlobalElementId, HighlightStyle,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Rgba,
+    ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, Size, StatefulInteractiveElement,
+    Style, Styled, StyledText, TextRun, UnderlineStyle, Window, div, fill, point, px, rgb, size,
 };
 use parking_lot::Mutex;
 
+use crate::components::ui::unified_text_edit::{
+    closest_utf8_index_for_x, compute_single_line_caret_scroll, display_byte_to_raw_byte,
+    raw_byte_to_display_byte, unified_input_begin_mouse_selection,
+    unified_input_finish_mouse_selection, unified_input_is_dragging, unified_input_snapshot,
+    unified_input_update_mouse_selection, unified_input_update_scroll_x,
+    unified_input_wheel_scroll_x,
+};
 use crate::theme::TdesktopThemePalette;
+use crate::views::composer::editor_state::clamp_char_boundary;
+use crate::views::stage::selectable_text::closest_byte_offset_for_position;
 
 /// Standard native macOS / desktop caret blink half-period (`530ms` ON, `530ms` OFF).
 pub const CARET_BLINK_HALF_PERIOD_MS: u64 = 530;
@@ -58,6 +72,8 @@ pub enum ImeAnchorKey {
     StageSideChatsSearch,
     GlobalSearchModal,
     ChannelCreateModal,
+    CommandPalette,
+    PointAndChat,
     AuthWizard,
     SidePanelSearch,
     SidePanelEditor,
@@ -632,13 +648,15 @@ pub struct SingleLineInputProps<'a> {
 
 /// Custom single-line input text element featuring:
 /// - Native shaped text via GPUI `TextSystem::shape_line`
-/// - Caret positioned cleanly BEFORE placeholder when empty & focused
-/// - Subtle baseline underline on IME preedit without layout jumping
-/// - Automatic horizontal tail-scrolling when focused text overflows narrow search boxes
+/// - Exact cursor placement, partial/full range selection highlight, and inline mid-text IME preedit
+/// - Built-in mouse click-to-caret, Shift+click, double-click word, triple-click select-all, and
+///   window-level mouse drag selection (including edge auto-scroll on overflow)
+/// - Caret-following horizontal scrolling + mouse-wheel / trackpad horizontal scrolling
 /// - Pixel-exact window-space IME caret & preedit anchor registration
 /// - Native 530ms blinking caret + I-beam cursor
 struct SingleLineInputElement {
-    committed: String,
+    raw_text: String,
+    masked: bool,
     preedit: String,
     placeholder: String,
     focused: bool,
@@ -727,9 +745,10 @@ impl Element for SingleLineInputElement {
         let mut style = Style::default();
         style.flex_grow = 1.0;
         style.flex_shrink = 1.0;
+        style.align_self = Some(AlignSelf::Stretch);
         style.size.width = gpui::relative(1.0).into();
         style.min_size.width = px(0.0).into();
-        style.size.height = px(line_h).into();
+        style.min_size.height = px(line_h).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -759,14 +778,14 @@ impl Element for SingleLineInputElement {
 
         let font = window.text_style().font();
         let font_size = px(self.font_size_px);
-        let line_h = bounds
-            .size
-            .height
-            .max(px((self.font_size_px * 1.42).round().max(18.0)));
+        let nominal_line_h = px((self.font_size_px * 1.42).round().max(18.0));
+        let line_h = nominal_line_h;
+        let text_y = bounds.origin.y + ((bounds.size.height - line_h) * 0.5).max(px(0.0));
         let caret_h = (line_h - px(3.0)).max(px((self.font_size_px + 2.0).max(14.0)));
-        let caret_y = bounds.origin.y + (line_h - caret_h) * 0.5;
+        let caret_y = text_y + (line_h - caret_h) * 0.5;
         let has_preedit = self.focused && !self.preedit.is_empty();
-        let is_empty = self.committed.is_empty() && !has_preedit;
+        let is_empty = self.raw_text.is_empty() && !has_preedit;
+        let view_id = window.current_view();
 
         if is_empty {
             let ph_text = sanitize_single_line_text(&self.placeholder);
@@ -799,6 +818,26 @@ impl Element for SingleLineInputElement {
                 let caret_anchor = Bounds::new(point(caret_x, caret_y), size(px(2.0), caret_h));
                 record_ime_caret_anchor(window, self.anchor_key, caret_anchor, None);
             }
+            let hb_down = hitbox.clone();
+            let anchor_key = self.anchor_key;
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hb_down.is_hovered(window)
+                {
+                    unified_input_begin_mouse_selection(
+                        cx,
+                        anchor_key,
+                        "",
+                        0,
+                        event.click_count,
+                        event.modifiers.shift,
+                        false,
+                    );
+                    notify_caret_activity();
+                    cx.notify(view_id);
+                }
+            });
             let show_caret = self.focused && evaluate_and_schedule_caret_blink(window, cx, false);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if show_caret {
@@ -811,39 +850,84 @@ impl Element for SingleLineInputElement {
                     );
                 }
                 if let Some(shaped) = shaped_ph {
-                    let ph_origin = point(px(ph_x_f), bounds.origin.y);
+                    let ph_origin = point(px(ph_x_f), text_y);
                     let _ = shaped.paint(ph_origin, line_h, window, cx);
                 }
             });
             return;
         }
 
-        let committed_clean = sanitize_single_line_text(&self.committed);
+        let snap = if self.focused {
+            unified_input_snapshot(cx, self.anchor_key, &self.raw_text, self.selected_all)
+        } else {
+            crate::components::ui::unified_text_edit::UnifiedInputSnapshot {
+                cursor_byte: self.raw_text.len(),
+                selected_range: None,
+                scroll_x: 0.0,
+                is_dragging: false,
+                caret_moved_since_scroll: true,
+            }
+        };
+
+        let raw_clean = sanitize_single_line_text(&self.raw_text);
+        let committed_clean = if self.masked {
+            "•".repeat(raw_clean.chars().count())
+        } else {
+            raw_clean.clone()
+        };
         let preedit_clean = if has_preedit {
             sanitize_single_line_text(&self.preedit)
         } else {
             String::new()
         };
         let committed_len = committed_clean.len();
-        let full_text = if preedit_clean.is_empty() {
-            committed_clean
+        let cursor_raw = clamp_char_boundary(&raw_clean, snap.cursor_byte);
+        let cursor_disp = raw_byte_to_display_byte(&raw_clean, self.masked, cursor_raw)
+            .min(committed_len);
+
+        let sel_disp_range: Option<Range<usize>> = if self.focused && preedit_clean.is_empty() {
+            snap.selected_range.as_ref().and_then(|r| {
+                let s = raw_byte_to_display_byte(&raw_clean, self.masked, r.start)
+                    .min(committed_len);
+                let e = raw_byte_to_display_byte(&raw_clean, self.masked, r.end)
+                    .min(committed_len);
+                (s < e).then_some(s..e)
+            })
         } else {
-            format!("{committed_clean}{preedit_clean}")
+            None
         };
 
-        let mut runs = Vec::with_capacity(2);
-        if committed_len > 0 {
-            runs.push(TextRun {
+        let (full_text, runs, preedit_start_byte, caret_display_byte) = if preedit_clean.is_empty()
+        {
+            let run = TextRun {
                 len: committed_len,
                 font: font.clone(),
                 color: Hsla::from(self.text_color),
-                background_color: (self.focused && self.selected_all)
-                    .then(|| Hsla::from(self.selection_bg)),
+                background_color: None,
                 underline: None,
                 strikethrough: None,
-            });
-        }
-        if !preedit_clean.is_empty() {
+            };
+            let runs = if committed_len > 0 {
+                vec![run]
+            } else {
+                Vec::new()
+            };
+            (committed_clean.clone(), runs, cursor_disp, cursor_disp)
+        } else {
+            let prefix = &committed_clean[..cursor_disp];
+            let suffix = &committed_clean[cursor_disp..];
+            let full = format!("{prefix}{preedit_clean}{suffix}");
+            let mut runs = Vec::with_capacity(3);
+            if !prefix.is_empty() {
+                runs.push(TextRun {
+                    len: prefix.len(),
+                    font: font.clone(),
+                    color: Hsla::from(self.text_color),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
             runs.push(TextRun {
                 len: preedit_clean.len(),
                 font: font.clone(),
@@ -856,23 +940,68 @@ impl Element for SingleLineInputElement {
                 }),
                 strikethrough: None,
             });
+            if !suffix.is_empty() {
+                runs.push(TextRun {
+                    len: suffix.len(),
+                    font: font.clone(),
+                    color: Hsla::from(self.text_color),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            (
+                full,
+                runs,
+                cursor_disp,
+                cursor_disp + preedit_clean.len(),
+            )
+        };
+
+        let shaped = Rc::new(window.text_system().shape_line(
+            SharedString::from(full_text),
+            font_size,
+            &runs,
+            None,
+        ));
+        let preedit_start_x = shaped.x_for_index(preedit_start_byte);
+        let caret_raw_x = shaped.x_for_index(caret_display_byte);
+        let text_w_f = f32::from(shaped.width);
+        let bounds_w_f = f32::from(bounds.size.width).max(1.0);
+        let max_scroll = (text_w_f + 3.0 - bounds_w_f).max(0.0);
+
+        let (text_origin_x_f, next_scroll_x) = if self.focused {
+            if snap.caret_moved_since_scroll || snap.is_dragging || max_scroll <= 0.0 {
+                compute_single_line_caret_scroll(
+                    f32::from(bounds.origin.x),
+                    bounds_w_f,
+                    text_w_f,
+                    f32::from(caret_raw_x),
+                    snap.scroll_x,
+                    true,
+                    self.centered,
+                )
+            } else {
+                let held = snap.scroll_x.clamp(0.0, max_scroll);
+                (f32::from(bounds.origin.x) - held, held)
+            }
+        } else {
+            compute_single_line_caret_scroll(
+                f32::from(bounds.origin.x),
+                bounds_w_f,
+                text_w_f,
+                f32::from(caret_raw_x),
+                0.0,
+                false,
+                self.centered,
+            )
+        };
+        if self.focused {
+            unified_input_update_scroll_x(cx, self.anchor_key, &self.raw_text, next_scroll_x);
         }
 
-        let shaped =
-            window
-                .text_system()
-                .shape_line(SharedString::from(full_text), font_size, &runs, None);
-        let preedit_start_x = shaped.x_for_index(committed_len);
-        let caret_raw_x = shaped.width;
-        let (text_origin_x_f, _scroll_x_f) = compute_single_line_horizontal_layout(
-            f32::from(bounds.origin.x),
-            f32::from(bounds.size.width),
-            f32::from(caret_raw_x),
-            self.focused,
-            self.centered,
-        );
         let text_origin_x = px(text_origin_x_f);
-        let text_origin = point(text_origin_x, bounds.origin.y);
+        let text_origin = point(text_origin_x, text_y);
         let caret_x = (text_origin_x + caret_raw_x)
             .clamp(bounds.left(), (bounds.right() - px(2.0)).max(bounds.left()));
 
@@ -888,13 +1017,156 @@ impl Element for SingleLineInputElement {
             record_ime_caret_anchor(window, self.anchor_key, caret_anchor, preedit_anchor);
         }
 
+        // Register unified mouse click, double/triple-click, Shift+click, drag selection,
+        // and horizontal wheel scrolling directly on every single-line input element.
+        let shaped_for_hit = if preedit_clean.is_empty() {
+            Rc::clone(&shaped)
+        } else {
+            let run = TextRun {
+                len: committed_len,
+                font: font.clone(),
+                color: Hsla::from(self.text_color),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            Rc::new(window.text_system().shape_line(
+                SharedString::from(committed_clean.clone()),
+                font_size,
+                &[run],
+                None,
+            ))
+        };
+
+        {
+            let hb_down = hitbox.clone();
+            let shaped_down = Rc::clone(&shaped_for_hit);
+            let committed_down = committed_clean.clone();
+            let raw_down = self.raw_text.clone();
+            let masked = self.masked;
+            let anchor_key = self.anchor_key;
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hb_down.is_hovered(window)
+                {
+                    let local_x = event.position.x - text_origin_x;
+                    let disp_byte = closest_utf8_index_for_x(&shaped_down, &committed_down, local_x);
+                    let raw_byte = display_byte_to_raw_byte(&raw_down, masked, disp_byte);
+                    unified_input_begin_mouse_selection(
+                        cx,
+                        anchor_key,
+                        &raw_down,
+                        raw_byte,
+                        event.click_count,
+                        event.modifiers.shift,
+                        false,
+                    );
+                    notify_caret_activity();
+                    cx.notify(view_id);
+                }
+            });
+        }
+
+        {
+            let shaped_move = Rc::clone(&shaped_for_hit);
+            let committed_move = committed_clean.clone();
+            let raw_move = self.raw_text.clone();
+            let masked = self.masked;
+            let anchor_key = self.anchor_key;
+            let focused_flag = self.focused;
+            let bounds_move = bounds;
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Capture
+                    && unified_input_is_dragging(cx, anchor_key, &raw_move)
+                {
+                    if !focused_flag && !bounds_move.contains(&event.position) && next_scroll_x == 0.0
+                    {
+                        // Still allow frame-0 drag before focus repaint commits.
+                    }
+                    let local_x = if event.position.x < bounds_move.left() {
+                        let overflow = f32::from(bounds_move.left() - event.position.x);
+                        px((next_scroll_x - overflow * 2.0).max(0.0))
+                    } else if event.position.x > bounds_move.right() {
+                        let overflow = f32::from(event.position.x - bounds_move.right());
+                        px(next_scroll_x + bounds_w_f + overflow * 2.0)
+                    } else {
+                        event.position.x - text_origin_x
+                    };
+                    let disp_byte =
+                        closest_utf8_index_for_x(&shaped_move, &committed_move, local_x);
+                    let raw_byte = display_byte_to_raw_byte(&raw_move, masked, disp_byte);
+                    let changed = unified_input_update_mouse_selection(
+                        cx, anchor_key, &raw_move, raw_byte, false,
+                    );
+                    if changed || event.position.x < bounds_move.left() || event.position.x > bounds_move.right() {
+                        notify_caret_activity();
+                        cx.notify(view_id);
+                    }
+                    cx.stop_propagation();
+                }
+            });
+        }
+
+        {
+            let raw_up = self.raw_text.clone();
+            let anchor_key = self.anchor_key;
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Capture
+                    && event.button == MouseButton::Left
+                    && unified_input_is_dragging(cx, anchor_key, &raw_up)
+                {
+                    unified_input_finish_mouse_selection(cx, anchor_key);
+                    cx.notify(view_id);
+                }
+            });
+        }
+
+        if self.focused && max_scroll > 0.0 {
+            let hb_wheel = hitbox.clone();
+            let raw_wheel = self.raw_text.clone();
+            let anchor_key = self.anchor_key;
+            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && hb_wheel.is_hovered(window) {
+                    let delta_px = match event.delta {
+                        ScrollDelta::Pixels(p) => {
+                            let dx = f32::from(p.x);
+                            let dy = f32::from(p.y);
+                            if dx.abs() >= dy.abs() { -dx } else { -dy }
+                        }
+                        ScrollDelta::Lines(l) => {
+                            if l.x.abs() >= l.y.abs() {
+                                -l.x * 24.0
+                            } else {
+                                -l.y * 24.0
+                            }
+                        }
+                    };
+                    if unified_input_wheel_scroll_x(cx, anchor_key, &raw_wheel, delta_px, max_scroll)
+                    {
+                        cx.notify(view_id);
+                    }
+                    cx.stop_propagation();
+                }
+            });
+        }
+
         let show_caret = self.focused
-            && !(self.selected_all && preedit_clean.is_empty())
+            && (sel_disp_range.is_none() || !preedit_clean.is_empty())
             && evaluate_and_schedule_caret_blink(window, cx, !preedit_clean.is_empty());
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if self.focused && self.selected_all && committed_len > 0 {
-                let _ = shaped.paint_background(text_origin, line_h, window, cx);
+            if let Some(ref sel_r) = sel_disp_range {
+                let sel_left = text_origin_x + shaped.x_for_index(sel_r.start);
+                let sel_right = text_origin_x + shaped.x_for_index(sel_r.end);
+                let sel_w = (sel_right - sel_left).max(px(2.0));
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(sel_left, caret_y), size(sel_w, caret_h)),
+                        self.selection_bg,
+                    )
+                    .corner_radii(px(2.0)),
+                );
             }
             let _ = shaped.paint(text_origin, line_h, window, cx);
             if show_caret {
@@ -922,11 +1194,6 @@ fn render_single_line_input_text_impl(
     props: SingleLineInputProps<'_>,
     centered: bool,
 ) -> AnyElement {
-    let committed = if props.masked {
-        "•".repeat(props.text.chars().count())
-    } else {
-        props.text.to_string()
-    };
     let effective_preedit = if props.focused {
         props
             .preedit
@@ -938,7 +1205,8 @@ fn render_single_line_input_text_impl(
         String::new()
     };
     SingleLineInputElement {
-        committed,
+        raw_text: props.text.to_string(),
+        masked: props.masked,
         preedit: effective_preedit,
         placeholder: props.placeholder.to_string(),
         focused: props.focused,
@@ -957,7 +1225,7 @@ fn render_single_line_input_text_impl(
 }
 
 /// Renders a unified single-line input text display element with blinking caret, baseline-underlined
-/// IME preedit, automatic horizontal overflow scrolling, and exact IME candidate anchor tracking.
+/// IME preedit, automatic horizontal overflow scrolling, mouse selection, and exact IME anchor tracking.
 pub fn render_single_line_input_text(props: SingleLineInputProps<'_>) -> AnyElement {
     render_single_line_input_text_impl(props, false)
 }
@@ -1033,8 +1301,440 @@ pub fn render_unified_centered_single_line_input(
     )
 }
 
-/// Renders a unified multi-line text input body (with wrapping, caret before placeholder when empty,
-/// baseline-underlined IME preedit, and blinking caret + IME anchor tracking).
+struct MultilineLayoutState {
+    styled: StyledText,
+    display_text: SharedString,
+    raw_cursor: usize,
+    preedit_len: usize,
+    caret_display_byte: usize,
+    has_selection: bool,
+    caret_moved_since_scroll: bool,
+}
+
+/// Custom wrapping multi-line input element backed by [`UnifiedTextInputRegistry`] with:
+/// - Multi-line selection highlight, exact caret placement, and inline mid-text IME preedit
+/// - Click-to-caret, Shift+click, double-click word, triple-click line, and window-level drag selection
+/// - Optional [`ScrollHandle`] caret auto-scroll + live content-height reporting for scrollbars
+struct MultilineInputElement {
+    raw_text: String,
+    preedit: String,
+    focused: bool,
+    selected_all: bool,
+    font_size_px: f32,
+    caret_color: Rgba,
+    preedit_color: Rgba,
+    preedit_underline_color: Rgba,
+    selection_bg: Rgba,
+    anchor_key: ImeAnchorKey,
+    scroll_handle: Option<ScrollHandle>,
+    measured_content_height: Option<Rc<Cell<f32>>>,
+}
+
+impl Element for MultilineInputElement {
+    type RequestLayoutState = MultilineLayoutState;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let snap = if self.focused {
+            unified_input_snapshot(cx, self.anchor_key, &self.raw_text, self.selected_all)
+        } else {
+            crate::components::ui::unified_text_edit::UnifiedInputSnapshot {
+                cursor_byte: self.raw_text.len(),
+                selected_range: None,
+                scroll_x: 0.0,
+                is_dragging: false,
+                caret_moved_since_scroll: false,
+            }
+        };
+        let raw_cursor = clamp_char_boundary(&self.raw_text, snap.cursor_byte);
+        let preedit = if self.focused {
+            self.preedit.as_str()
+        } else {
+            ""
+        };
+        let preedit_len = preedit.len();
+        let display_str = if preedit_len > 0 {
+            format!(
+                "{}{preedit}{}",
+                &self.raw_text[..raw_cursor],
+                &self.raw_text[raw_cursor..]
+            )
+        } else {
+            self.raw_text.clone()
+        };
+        let caret_display_byte = raw_cursor + preedit_len;
+        let display_text = SharedString::from(display_str);
+
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut has_selection = false;
+        if self.focused && preedit_len == 0 {
+            if let Some(sel) = snap.selected_range {
+                if sel.start < sel.end && sel.end <= display_text.len() {
+                    has_selection = true;
+                    highlights.push((
+                        sel,
+                        HighlightStyle {
+                            background_color: Some(Hsla::from(self.selection_bg)),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+        if preedit_len > 0 && raw_cursor + preedit_len <= display_text.len() {
+            highlights.push((
+                raw_cursor..raw_cursor + preedit_len,
+                HighlightStyle {
+                    color: Some(Hsla::from(self.preedit_color)),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(Hsla::from(self.preedit_underline_color)),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            ));
+        }
+
+        let mut styled = StyledText::new(display_text.clone());
+        if !highlights.is_empty() {
+            styled = styled.with_highlights(highlights);
+        }
+        let (layout_id, _) = styled.request_layout(None, inspector_id, window, cx);
+        (
+            layout_id,
+            MultilineLayoutState {
+                styled,
+                display_text,
+                raw_cursor,
+                preedit_len,
+                caret_display_byte,
+                has_selection,
+                caret_moved_since_scroll: snap.caret_moved_since_scroll,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        state
+            .styled
+            .prepaint(None, inspector_id, bounds, &mut (), window, cx);
+        let h = f32::from(bounds.size.height);
+        if let Some(ref cell) = self.measured_content_height {
+            if h > 0.5 {
+                cell.set(h);
+            }
+        }
+        if self.focused && state.caret_moved_since_scroll {
+            if let Some(ref scroll_handle) = self.scroll_handle {
+                let viewport = scroll_handle.bounds();
+                let vp_h = f32::from(viewport.size.height);
+                if vp_h > 1.0 && h > vp_h {
+                    let layout = state.styled.layout();
+                    if let Some(caret_pos) = layout.position_for_index(state.caret_display_byte) {
+                        let caret_rel_y = f32::from(caret_pos.y - bounds.origin.y);
+                        let line_h = f32::from(layout.line_height()).max(self.font_size_px * 1.38);
+                        let cur_off = scroll_handle.offset();
+                        let visible_top = -f32::from(cur_off.y);
+                        let visible_bottom = visible_top + vp_h;
+                        let pad = 4.0;
+                        let mut next_off_y = f32::from(cur_off.y);
+                        if caret_rel_y < visible_top + pad {
+                            next_off_y = -(caret_rel_y - pad).max(0.0);
+                        } else if caret_rel_y + line_h > visible_bottom - pad {
+                            let max_scroll = (h - vp_h).max(0.0);
+                            next_off_y =
+                                -((caret_rel_y + line_h + pad - vp_h).clamp(0.0, max_scroll));
+                        }
+                        if (next_off_y - f32::from(cur_off.y)).abs() > 0.5 {
+                            scroll_handle.set_offset(point(cur_off.x, px(next_off_y)));
+                        }
+                    }
+                }
+            }
+            unified_input_update_scroll_x(cx, self.anchor_key, &self.raw_text, 0.0);
+        }
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let text_layout = state.styled.layout().clone();
+        let view_id = window.current_view();
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+
+        let raw_cursor = state.raw_cursor;
+        let preedit_len = state.preedit_len;
+        let raw_len = self.raw_text.len();
+        let map_display_to_raw = move |display_byte: usize| -> usize {
+            let raw_byte = if display_byte <= raw_cursor {
+                display_byte
+            } else if display_byte <= raw_cursor.saturating_add(preedit_len) {
+                raw_cursor
+            } else {
+                display_byte.saturating_sub(preedit_len)
+            };
+            raw_byte.min(raw_len)
+        };
+
+        {
+            let hb_down = hitbox.clone();
+            let layout_down = text_layout.clone();
+            let display_down = state.display_text.clone();
+            let raw_down = self.raw_text.clone();
+            let anchor_key = self.anchor_key;
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hb_down.is_hovered(window)
+                {
+                    let top = bounds.top() + px(0.5);
+                    let bottom = (bounds.bottom() - px(0.5)).max(top);
+                    let clamped_pos = point(event.position.x, event.position.y.clamp(top, bottom));
+                    let disp_byte =
+                        closest_byte_offset_for_position(&display_down, &layout_down, clamped_pos);
+                    let raw_byte = map_display_to_raw(disp_byte);
+                    unified_input_begin_mouse_selection(
+                        cx,
+                        anchor_key,
+                        &raw_down,
+                        raw_byte,
+                        event.click_count,
+                        event.modifiers.shift,
+                        true,
+                    );
+                    notify_caret_activity();
+                    cx.notify(view_id);
+                }
+            });
+        }
+
+        {
+            let layout_move = text_layout.clone();
+            let display_move = state.display_text.clone();
+            let raw_move = self.raw_text.clone();
+            let anchor_key = self.anchor_key;
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Capture
+                    && unified_input_is_dragging(cx, anchor_key, &raw_move)
+                {
+                    let raw_byte = if event.position.y < bounds.top() {
+                        0
+                    } else if event.position.y > bounds.bottom() {
+                        raw_move.len()
+                    } else {
+                        let disp_byte = closest_byte_offset_for_position(
+                            &display_move,
+                            &layout_move,
+                            event.position,
+                        );
+                        map_display_to_raw(disp_byte)
+                    };
+                    if unified_input_update_mouse_selection(
+                        cx, anchor_key, &raw_move, raw_byte, true,
+                    ) {
+                        notify_caret_activity();
+                        cx.notify(view_id);
+                    }
+                    cx.stop_propagation();
+                }
+            });
+        }
+
+        {
+            let raw_up = self.raw_text.clone();
+            let anchor_key = self.anchor_key;
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Capture
+                    && event.button == MouseButton::Left
+                    && unified_input_is_dragging(cx, anchor_key, &raw_up)
+                {
+                    unified_input_finish_mouse_selection(cx, anchor_key);
+                    cx.notify(view_id);
+                }
+            });
+        }
+
+        state
+            .styled
+            .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
+
+        if self.focused {
+            let lh = f32::from(text_layout.line_height()).max((self.font_size_px * 1.38).max(18.0));
+            let fallback_caret_pos = if state.caret_display_byte == state.display_text.len()
+                && state.display_text.ends_with('\n')
+            {
+                point(bounds.left(), (bounds.bottom() - px(lh)).max(bounds.top()))
+            } else {
+                bounds.origin
+            };
+            let caret_pos = text_layout
+                .position_for_index(state.caret_display_byte)
+                .unwrap_or(fallback_caret_pos);
+            let caret_h = (lh - 3.0).max((self.font_size_px + 2.0).max(14.0));
+            let caret_y = caret_pos.y + px((lh - caret_h) * 0.5);
+            let caret_x = caret_pos
+                .x
+                .min((bounds.right() - px(2.0)).max(bounds.left()))
+                .max(bounds.left());
+
+            let caret_anchor = Bounds::new(point(caret_x, caret_y), size(px(2.0), px(caret_h)));
+            let preedit_anchor = if state.preedit_len > 0 {
+                let pre_pos = text_layout
+                    .position_for_index(state.raw_cursor)
+                    .unwrap_or(caret_pos);
+                let pre_x = pre_pos
+                    .x
+                    .min((bounds.right() - px(2.0)).max(bounds.left()))
+                    .max(bounds.left());
+                let pre_y = pre_pos.y + px((lh - caret_h) * 0.5);
+                let pre_w = if (f32::from(pre_pos.y) - f32::from(caret_pos.y)).abs() < 1.0 {
+                    (caret_x - pre_x).max(px(2.0))
+                } else {
+                    (bounds.right() - pre_x).max(px(2.0))
+                };
+                Some(Bounds::new(point(pre_x, pre_y), size(pre_w, px(caret_h))))
+            } else {
+                None
+            };
+            record_ime_caret_anchor(window, self.anchor_key, caret_anchor, preedit_anchor);
+
+            let show_caret = (!state.has_selection || state.preedit_len > 0)
+                && evaluate_and_schedule_caret_blink(window, cx, state.preedit_len > 0);
+            if show_caret {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(caret_x, caret_y), size(px(2.0), px(caret_h))),
+                        self.caret_color,
+                    )
+                    .corner_radii(px(1.0)),
+                );
+            }
+        }
+    }
+}
+
+impl IntoElement for MultilineInputElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_unified_multiline_body(
+    text: &str,
+    preedit: Option<&str>,
+    placeholder: &str,
+    focused: bool,
+    selected_all: bool,
+    font_size_px: f32,
+    anchor_key: ImeAnchorKey,
+    palette: &TdesktopThemePalette,
+    scroll_handle: Option<ScrollHandle>,
+    measured_content_height: Option<Rc<Cell<f32>>>,
+) -> AnyElement {
+    let colors = unified_input_colors(palette);
+    let pre_owned = if focused {
+        preedit
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| active_shell_ime_preedit_for(anchor_key))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let is_empty = text.is_empty() && pre_owned.is_empty();
+    let line_h = px((font_size_px * 1.42).round().max(18.0));
+    let caret_h = px((font_size_px + 2.5).max(15.0));
+
+    if is_empty {
+        if let Some(ref cell) = measured_content_height {
+            cell.set(f32::from(line_h));
+        }
+        return div()
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(line_h)
+            .flex()
+            .items_center()
+            .text_size(px(font_size_px))
+            .line_height(line_h)
+            .when(focused, |row| {
+                row.child(div().mr(px(2.0)).flex_shrink_0().child(blinking_caret(
+                    caret_h,
+                    colors.caret,
+                    anchor_key,
+                    false,
+                )))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(colors.placeholder)
+                    .child(placeholder.to_string()),
+            )
+            .into_any_element();
+    }
+
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .text_size(px(font_size_px))
+        .line_height(line_h)
+        .text_color(colors.text)
+        .child(MultilineInputElement {
+            raw_text: text.to_string(),
+            preedit: pre_owned,
+            focused,
+            selected_all,
+            font_size_px,
+            caret_color: colors.caret,
+            preedit_color: colors.preedit_text,
+            preedit_underline_color: colors.preedit_underline,
+            selection_bg: colors.selection_bg,
+            anchor_key,
+            scroll_handle,
+            measured_content_height,
+        })
+        .into_any_element()
+}
+
+/// Renders a unified multi-line text input body (with wrapping, selection highlight,
+/// click/drag selection, baseline-underlined mid-text IME preedit, blinking caret, and IME anchor).
 #[allow(clippy::too_many_arguments)]
 pub fn render_unified_multiline_input(
     text: &str,
@@ -1046,80 +1746,158 @@ pub fn render_unified_multiline_input(
     anchor_key: ImeAnchorKey,
     palette: &TdesktopThemePalette,
 ) -> AnyElement {
-    let colors = unified_input_colors(palette);
-    let pre_owned = if focused {
-        preedit
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| active_shell_ime_preedit_for(anchor_key))
-    } else {
-        None
-    };
-    let pre = pre_owned.as_deref();
-    let is_empty = text.is_empty() && pre.is_none();
-    let caret_h = px((font_size_px + 2.5).max(15.0));
+    build_unified_multiline_body(
+        text,
+        preedit,
+        placeholder,
+        focused,
+        selected_all,
+        font_size_px,
+        anchor_key,
+        palette,
+        None,
+        None,
+    )
+}
 
-    let mut row = div()
+/// Renders a unified auto-expanding, vertically scrollable multi-line text input with a visible
+/// subtle scrollbar thumb whenever text overflows `max_height_px` (used by floating chat/bot docks).
+#[allow(clippy::too_many_arguments)]
+pub fn render_unified_scrollable_multiline_input(
+    scroll_id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    text: &str,
+    preedit: Option<&str>,
+    placeholder: &str,
+    focused: bool,
+    selected_all: bool,
+    font_size_px: f32,
+    max_height_px: f32,
+    anchor_key: ImeAnchorKey,
+    palette: &TdesktopThemePalette,
+) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let thumb_color = if palette.mode.is_dark() {
+        Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.34,
+        }
+    } else {
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.28,
+        }
+    };
+    let track_color = if palette.mode.is_dark() {
+        Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.08,
+        }
+    } else {
+        ob.border_hairline()
+    };
+    let measured_content_h = Rc::new(Cell::new(0.0f32));
+    let body = build_unified_multiline_body(
+        text,
+        preedit,
+        placeholder,
+        focused,
+        selected_all,
+        font_size_px,
+        anchor_key,
+        palette,
+        Some(scroll_handle.clone()),
+        Some(Rc::clone(&measured_content_h)),
+    );
+
+    let sh_paint = scroll_handle.clone();
+    let measured_paint = Rc::clone(&measured_content_h);
+    let scrollbar_overlay = gpui::canvas(
+        |bounds, _, _| bounds,
+        move |bounds, _, window, cx| {
+            let vp_h = f32::from(sh_paint.bounds().size.height).max(f32::from(bounds.size.height));
+            let max_off = f32::from(sh_paint.max_offset().height);
+            let content_h = measured_paint.get().max(vp_h + max_off);
+            let effective_max = max_off.max((content_h - vp_h).max(0.0));
+            if effective_max <= 1.5 || vp_h <= 8.0 {
+                return;
+            }
+            let track_h = (f32::from(bounds.size.height) - 4.0).max(12.0);
+            let track_top = f32::from(bounds.origin.y) + 2.0;
+            let track_w = 4.0f32;
+            let track_x = f32::from(bounds.right()) - track_w - 1.0;
+            let visible_ratio = (vp_h / content_h.max(vp_h)).clamp(0.18, 1.0);
+            let thumb_h = (track_h * visible_ratio).clamp(20.0, track_h);
+            let scrolled = (-f32::from(sh_paint.offset().y)).clamp(0.0, effective_max);
+            let scroll_frac = (scrolled / effective_max).clamp(0.0, 1.0);
+            let thumb_y = track_top + (track_h - thumb_h) * scroll_frac;
+
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(track_x), px(track_top)), size(px(track_w), px(track_h))),
+                    track_color,
+                )
+                .corner_radii(px(2.0)),
+            );
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(track_x), px(thumb_y)), size(px(track_w), px(thumb_h))),
+                    thumb_color,
+                )
+                .corner_radii(px(2.0)),
+            );
+
+            // Allow clicking directly along the vertical scrollbar track to jump-scroll immediately.
+            let sh_click = sh_paint.clone();
+            let view_id = window.current_view();
+            let click_rect = Bounds::new(
+                point(px(track_x - 4.0), px(track_top)),
+                size(px(track_w + 8.0), px(track_h)),
+            );
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && click_rect.contains(&event.position)
+                {
+                    let rel = ((f32::from(event.position.y) - track_top - thumb_h * 0.5)
+                        / (track_h - thumb_h).max(1.0))
+                    .clamp(0.0, 1.0);
+                    let next_y = -(rel * effective_max);
+                    let cur = sh_click.offset();
+                    sh_click.set_offset(point(cur.x, px(next_y)));
+                    cx.notify(view_id);
+                    cx.stop_propagation();
+                }
+            });
+            let _ = cx;
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    div()
+        .relative()
         .w_full()
         .min_w(px(0.0))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .text_size(px(font_size_px));
-
-    if is_empty {
-        if focused {
-            row = row.child(div().mr(px(2.0)).flex_shrink_0().child(blinking_caret(
-                caret_h,
-                colors.caret,
-                anchor_key,
-                false,
-            )));
-        }
-        row = row.child(
+        .child(
             div()
-                .text_color(colors.placeholder)
-                .child(placeholder.to_string()),
-        );
-    } else {
-        if !text.is_empty() {
-            row = row.child(
-                div()
-                    .when(focused && selected_all, |el| {
-                        el.bg(colors.selection_bg).rounded(px(3.0))
-                    })
-                    .text_color(colors.text)
-                    .child(text.to_string()),
-            );
-        }
-        if let Some(p) = pre {
-            row = row.child(
-                div()
-                    .relative()
-                    .border_b_1()
-                    .border_color(colors.preedit_underline)
-                    .text_color(colors.preedit_text)
-                    .child(p.to_string())
-                    .child(
-                        gpui::canvas(
-                            |bounds, _, _| bounds,
-                            move |bounds, _, window, _| {
-                                record_ime_preedit_anchor(window, anchor_key, bounds);
-                            },
-                        )
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                    ),
-            );
-        }
-        if focused && !(selected_all && pre.is_none()) {
-            row = row.child(div().ml(px(0.5)).flex_shrink_0().child(
-                blinking_caret_preserving_preedit(caret_h, colors.caret, anchor_key, pre.is_some()),
-            ));
-        }
-    }
-    row.into_any_element()
+                .id(scroll_id)
+                .w_full()
+                .min_w(px(0.0))
+                .max_h(px(max_height_px))
+                .pr(px(10.0))
+                .overflow_y_scroll()
+                .track_scroll(scroll_handle)
+                .child(body),
+        )
+        .child(scrollbar_overlay)
+        .into_any_element()
 }
 
 #[cfg(test)]

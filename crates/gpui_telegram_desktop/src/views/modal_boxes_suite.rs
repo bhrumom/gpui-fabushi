@@ -553,6 +553,26 @@ impl ActiveModalDialog {
         self.validation_error = None;
     }
 
+    pub fn set_active_field_text(&mut self, next: String) -> bool {
+        if !self.has_text_input() {
+            return false;
+        }
+        match self.active_field {
+            ActiveTextField::Primary => self.primary_input = next,
+            ActiveTextField::Secondary => self.secondary_input = next,
+            ActiveTextField::Tertiary => self.tertiary_input = next,
+            ActiveTextField::OptionIndex(idx) => {
+                if let Some(opt) = self.poll_options.get_mut(idx) {
+                    *opt = next;
+                } else {
+                    self.primary_input = next;
+                }
+            }
+        }
+        self.validation_error = None;
+        true
+    }
+
     pub fn handle_key_input(&mut self, key: &str, key_char: Option<&str>) -> bool {
         if self.kind.is_none() {
             return false;

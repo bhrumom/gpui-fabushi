@@ -705,6 +705,49 @@ impl CommunityWorkspace {
         cx.notify();
     }
 
+    pub fn is_active_input_multiline(&self) -> bool {
+        self.state.active_input.allows_newlines()
+    }
+
+    pub fn set_active_input_text(&mut self, next: String, cx: &mut Context<Self>) -> bool {
+        if self.state.active_input == ActiveCommunityInput::None {
+            return false;
+        }
+        self.state.ime_preedit = None;
+        if self.state.active_input == ActiveCommunityInput::QuickPostBody {
+            self.state.quick_post_validation_error = None;
+        } else if self.state.active_input.is_composer_input() {
+            self.state.composer.validation_error = None;
+            if self.state.active_input == ActiveCommunityInput::ComposerBody {
+                self.state.composer.autocomplete_dismissed = false;
+            }
+        } else if self.state.active_input.is_create_comm_input() {
+            self.state.create_community.error = None;
+        } else if self.state.active_input.is_profile_edit_input() {
+            self.state.edit_profile.error = None;
+        } else if self.state.active_input.is_list_editor_input() {
+            self.state.list_editor.error = None;
+        } else if self.state.active_input.is_automod_input() {
+            self.state.automod_draft.error = None;
+        } else if self.state.active_input.is_bot_studio_create_input() {
+            self.state.bot_studio_error = None;
+        } else if self.state.active_input.is_bot_studio_edit_input() {
+            self.state.bot_studio_edit.error = None;
+        } else if self.state.active_input.is_report_dialog_input() {
+            self.state.bsky_report_dialog_error = None;
+        } else if matches!(
+            self.state.active_input,
+            ActiveCommunityInput::OzoneLabelVal | ActiveCommunityInput::OzoneComment
+        ) {
+            self.state.bsky_ozone_console.error = None;
+        }
+        if let Some(buf) = self.state.active_input_text_mut() {
+            *buf = next;
+        }
+        cx.notify();
+        true
+    }
+
     pub fn blur_active_input(&mut self, cx: &mut Context<Self>) {
         self.state.blur_input();
         cx.notify();

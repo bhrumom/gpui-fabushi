@@ -761,6 +761,69 @@ impl GlobalTasksWorkspace {
     pub fn handle_key_input(&mut self, key: &str) {
         self.apply_text_key_to_active_input(key, None);
     }
+
+    pub fn is_active_input_multiline(&self) -> bool {
+        matches!(
+            self.active_input,
+            StudioInputTarget::SkillEditorContent
+                | StudioInputTarget::MemoryMarkdown
+                | StudioInputTarget::UserMarkdown
+                | StudioInputTarget::SoulContent
+                | StudioInputTarget::CronPrompt
+        )
+    }
+
+    pub fn active_input_text(&self) -> String {
+        match self.active_input {
+            StudioInputTarget::None => String::new(),
+            StudioInputTarget::NewTask => self.task_draft.clone(),
+            StudioInputTarget::KanbanBoardName => self.kanban_board_draft.clone(),
+            StudioInputTarget::KanbanCardTitle => self.kanban_card_draft.clone(),
+            StudioInputTarget::SkillSearch => self.skill_search_query.clone(),
+            StudioInputTarget::SkillEditorName => self.skill_editor_name.clone(),
+            StudioInputTarget::SkillEditorContent => self.skill_editor_content.clone(),
+            StudioInputTarget::SkillLearnName => self.skill_learn_draft.clone(),
+            StudioInputTarget::MemoryMarkdown => self.memory_edit_draft.clone(),
+            StudioInputTarget::UserMarkdown => self.user_edit_draft.clone(),
+            StudioInputTarget::SoulPersonaName => self.soul_persona_draft.clone(),
+            StudioInputTarget::SoulContent => self.soul_content_draft.clone(),
+            StudioInputTarget::HonchoQuery => self.honcho_query_draft.clone(),
+            StudioInputTarget::CronName => self.cron_name_draft.clone(),
+            StudioInputTarget::CronSchedule => self.cron_schedule_draft.clone(),
+            StudioInputTarget::CronTimezone => self.cron_timezone_draft.clone(),
+            StudioInputTarget::CronPrompt => self.cron_prompt_draft.clone(),
+            StudioInputTarget::CronTargetChat => self.cron_chat_draft.clone(),
+            StudioInputTarget::SessionSearch => self.session_search_draft.clone(),
+            StudioInputTarget::FallbackChain => self.fallback_chain_draft.clone(),
+        }
+    }
+
+    pub fn set_active_input_text(&mut self, next: String) -> bool {
+        let buf = match self.active_input {
+            StudioInputTarget::None => return false,
+            StudioInputTarget::NewTask => &mut self.task_draft,
+            StudioInputTarget::KanbanBoardName => &mut self.kanban_board_draft,
+            StudioInputTarget::KanbanCardTitle => &mut self.kanban_card_draft,
+            StudioInputTarget::SkillSearch => &mut self.skill_search_query,
+            StudioInputTarget::SkillEditorName => &mut self.skill_editor_name,
+            StudioInputTarget::SkillEditorContent => &mut self.skill_editor_content,
+            StudioInputTarget::SkillLearnName => &mut self.skill_learn_draft,
+            StudioInputTarget::MemoryMarkdown => &mut self.memory_edit_draft,
+            StudioInputTarget::UserMarkdown => &mut self.user_edit_draft,
+            StudioInputTarget::SoulPersonaName => &mut self.soul_persona_draft,
+            StudioInputTarget::SoulContent => &mut self.soul_content_draft,
+            StudioInputTarget::HonchoQuery => &mut self.honcho_query_draft,
+            StudioInputTarget::CronName => &mut self.cron_name_draft,
+            StudioInputTarget::CronSchedule => &mut self.cron_schedule_draft,
+            StudioInputTarget::CronTimezone => &mut self.cron_timezone_draft,
+            StudioInputTarget::CronPrompt => &mut self.cron_prompt_draft,
+            StudioInputTarget::CronTargetChat => &mut self.cron_chat_draft,
+            StudioInputTarget::SessionSearch => &mut self.session_search_draft,
+            StudioInputTarget::FallbackChain => &mut self.fallback_chain_draft,
+        };
+        *buf = next;
+        true
+    }
 }
 
 impl Default for GlobalTasksWorkspace {

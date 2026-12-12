@@ -1121,20 +1121,108 @@ impl Render for UnifiedCommandPalette {
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.as_str();
-                let shift = event.keystroke.modifiers.shift;
-                if let Some(ch) = event.keystroke.key_char.as_deref() {
-                    if !event.keystroke.modifiers.platform
-                        && !event.keystroke.modifiers.control
-                        && !event.keystroke.modifiers.alt
-                        && ch.chars().count() == 1
-                        && !matches!(key, "escape" | "enter" | "tab" | "backspace" | "up" | "down")
-                    {
-                        this.handle_palette_key(ch, shift, cx);
+                let key_lower = key.to_ascii_lowercase();
+                let mods = event.keystroke.modifiers;
+                let cmd = mods.platform || mods.control;
+
+                if cmd && !mods.alt {
+                    if matches!(
+                        key_lower.as_str(),
+                        "a" | "c" | "x" | "v" | "z" | "y" | "left" | "right" | "up" | "down" | "backspace" | "delete"
+                    ) {
+                        let clip_text = if key_lower == "v" {
+                            cx.read_from_clipboard().and_then(|c| c.text())
+                        } else {
+                            None
+                        };
+                        let mut buf = this.state.query.clone();
+                        let out = crate::components::ui::unified_input_edit(
+                            cx,
+                            crate::components::ui::ImeAnchorKey::CommandPalette,
+                            &mut buf,
+                            |st, text| {
+                                st.apply_shortcut(
+                                    text,
+                                    &key_lower,
+                                    mods.shift,
+                                    false,
+                                    false,
+                                    clip_text.as_deref(),
+                                )
+                            },
+                        );
+                        if out.handled {
+                            if let Some(clip) = out.write_clipboard {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                            }
+                            if out.mutated {
+                                this.state.set_query(buf);
+                            }
+                            crate::components::ui::notify_caret_activity();
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
+                if !cmd
+                    && matches!(
+                        key_lower.as_str(),
+                        "backspace" | "delete" | "left" | "right" | "home" | "end" | "space"
+                    )
+                {
+                    let mut buf = this.state.query.clone();
+                    let out = crate::components::ui::unified_input_edit(
+                        cx,
+                        crate::components::ui::ImeAnchorKey::CommandPalette,
+                        &mut buf,
+                        |st, text| {
+                            st.apply_non_char_key(
+                                text,
+                                &key_lower,
+                                mods.shift,
+                                mods.alt,
+                                false,
+                            )
+                        },
+                    );
+                    if out.handled {
+                        if out.mutated {
+                            this.state.set_query(buf);
+                        }
+                        crate::components::ui::notify_caret_activity();
+                        cx.notify();
                         cx.stop_propagation();
                         return;
                     }
                 }
-                this.handle_palette_key(key, shift, cx);
+                if let Some(ch) = event.keystroke.key_char.as_deref() {
+                    if !cmd
+                        && !mods.alt
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                        && !matches!(key_lower.as_str(), "escape" | "enter" | "return" | "tab" | "backspace" | "up" | "down")
+                    {
+                        let clean = crate::components::ui::sanitize_paste_text(ch, false);
+                        if !clean.is_empty() {
+                            let mut buf = this.state.query.clone();
+                            let mutated = crate::components::ui::unified_input_edit(
+                                cx,
+                                crate::components::ui::ImeAnchorKey::CommandPalette,
+                                &mut buf,
+                                |st, text| st.insert_text(text, &clean),
+                            );
+                            if mutated {
+                                this.state.set_query(buf);
+                            }
+                            crate::components::ui::notify_caret_activity();
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
+                this.handle_palette_key(key, mods.shift, cx);
                 cx.stop_propagation();
             }))
             .child(
@@ -1168,22 +1256,25 @@ impl Render for UnifiedCommandPalette {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .text_size(px(14.0))
-                                    .text_color(if query_empty {
-                                        ob.text_muted()
-                                    } else {
-                                        ob.text_primary()
-                                    })
-                                    .child(if query_empty {
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .child(crate::components::ui::render_unified_single_line_input(
+                                        &self.state.query,
+                                        None,
                                         tr_str(
                                             &lang,
                                             "搜索发布士会话、命令、文件、服务商与账单...",
                                             "Search Fabushi sessions, commands, files, providers, billing...",
-                                        )
-                                        .to_string()
-                                    } else {
-                                        self.state.query.clone()
-                                    }),
+                                        ),
+                                        true,
+                                        false,
+                                        false,
+                                        14.0,
+                                        crate::components::ui::ImeAnchorKey::CommandPalette,
+                                        &self.palette,
+                                    )),
                             )
                             .when(!query_empty, |el| {
                                 el.child(
@@ -1194,6 +1285,10 @@ impl Render for UnifiedCommandPalette {
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
                                                 this.state.set_query("");
+                                                crate::components::ui::unified_input_force_reset(
+                                                    cx,
+                                                    crate::components::ui::ImeAnchorKey::CommandPalette,
+                                                );
                                                 cx.notify();
                                             }),
                                         )

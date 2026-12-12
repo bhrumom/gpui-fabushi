@@ -377,15 +377,16 @@ impl AppShell {
     ) -> bool {
         let key_lower = key.to_ascii_lowercase();
         if !self.overlays.login_modal_open && self.overlays.is_passcode_locked {
+            if self.try_handle_unified_shortcut_key(
+                &ShellInputTarget::PasscodeLock,
+                &key_lower,
+                is_shift,
+                cx,
+            ) {
+                return true;
+            }
             match key_lower.as_str() {
-                "v" => {
-                    if let Some(clip_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.insert_committed_text(&clip_text, cx);
-                    }
-                    return true;
-                }
-                "a" => return true,
-                "backspace" | "u" => {
+                "u" => {
                     self.clear_active_field(cx);
                     return true;
                 }
@@ -559,6 +560,18 @@ impl AppShell {
                     _ => {}
                 }
             }
+        }
+        if target == ShellInputTarget::AuthWizard {
+            let handled = self.auth_wizard.update(cx, |w, wcx| {
+                w.handle_shortcut_key_with_shift(&key_lower, is_shift, wcx)
+            });
+            if handled {
+                cx.notify();
+                return true;
+            }
+        }
+        if self.try_handle_unified_shortcut_key(&target, &key_lower, is_shift, cx) {
+            return true;
         }
         match key_lower.as_str() {
             "v" => {

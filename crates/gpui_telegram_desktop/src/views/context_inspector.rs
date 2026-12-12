@@ -2316,6 +2316,34 @@ impl ContextInspector {
         false
     }
 
+    pub fn is_active_bot_input_multiline(&self) -> bool {
+        matches!(
+            self.openbot_text_focus,
+            Some(
+                OpenBotInspectorTextField::BotDescription
+                    | OpenBotInspectorTextField::BotInstructions
+                    | OpenBotInspectorTextField::ChannelInstructions
+                    | OpenBotInspectorTextField::ChannelMemoryDraft
+            )
+        )
+    }
+
+    pub fn set_active_bot_input_text(&mut self, next: String, cx: &mut Context<Self>) -> bool {
+        if !self.is_bot_input_active() {
+            return false;
+        }
+        if let Some(ctrl) = self.active_bot_controller().cloned() {
+            ctrl.update(cx, |c, _| c.clear_preedit());
+        }
+        if let Some(dst) = self.active_bot_draft_mut() {
+            *dst = next;
+            self.sync_bot_autosave_from_active_field();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     pub fn handle_bot_non_char_key(
         &mut self,
         key: &str,

@@ -13,24 +13,32 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use chrono::Utc;
 use gpui_telegram_proto::miniapp_repo_contracts::USER_VAULT_CATEGORY_DEVELOPER_KEYS;
 use gpui_telegram_proto::user_vault::{
-    ApproveDeviceSyncRequest, Argon2KdfParamsDto, AuthCustodyUpdateResponse, ChangePasswordRequest,
-    DEVICE_SYNC_CODE_DOMAIN_V1, DeviceSyncActionResponse, DeviceSyncRequestBody, KdfParamsResponse,
+    AccountWrapKeyResponse, ApproveDeviceSyncRequest, Argon2KdfParamsDto,
+    AuthCustodyUpdateResponse, ChangePasswordRequest, DEVICE_SYNC_CODE_DOMAIN_V1,
+    DeviceSyncActionResponse, DeviceSyncRequestBody, KdfParamsResponse,
     PendingDeviceSyncListResponse, USER_VAULT_CATEGORY_AI_OAUTH,
-    USER_VAULT_CATEGORY_BROWSER_COOKIE, USER_VAULT_CATEGORY_PASSWORD, USER_VAULT_KDF_ALG_ARGON2ID,
-    USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2, USER_VAULT_KDF_ALG_SPLIT_KEY_V2, UpgradeSplitKeyRequest,
-    UpsertUserVaultItemRequest, UserVaultEnvelopeResponse, UserVaultKeyEnvelopeDto,
+    USER_VAULT_CATEGORY_BROWSER_BOOKMARKS, USER_VAULT_CATEGORY_BROWSER_COOKIE,
+    USER_VAULT_CATEGORY_BROWSER_HISTORY, USER_VAULT_CATEGORY_BROWSER_SETTINGS,
+    USER_VAULT_CATEGORY_BROWSER_TABS, USER_VAULT_CATEGORY_PASSWORD,
+    USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1, USER_VAULT_KDF_ALG_ARGON2ID,
+    USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2, USER_VAULT_KDF_ALG_SPLIT_KEY_V2,
+    UpgradeSplitKeyRequest, UpsertUserVaultItemRequest, UserVaultEnvelopeResponse,
+    UserVaultKeyEnvelopeDto,
 };
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const MAX_VAULT_CIPHERTEXT_BYTES: usize = 24 * 1024 * 1024;
 const MAX_VAULT_NONCE_BYTES: usize = 128;
 const MAX_VAULT_ITEM_KEY_LEN: usize = 128;
 const DEVICE_SYNC_TTL_SECS: i64 = 600;
 const MAX_DEVICE_NAME_LEN: usize = 128;
+const ACCOUNT_SYNC_KEK_HKDF_SALT: &[u8] = b"fabushi-account-browser-sync-kek-v1";
 
 fn validate_category(category: &str) -> Result<&'static str, Response> {
     match category.trim() {
@@ -38,10 +46,14 @@ fn validate_category(category: &str) -> Result<&'static str, Response> {
         USER_VAULT_CATEGORY_BROWSER_COOKIE => Ok(USER_VAULT_CATEGORY_BROWSER_COOKIE),
         USER_VAULT_CATEGORY_AI_OAUTH => Ok(USER_VAULT_CATEGORY_AI_OAUTH),
         USER_VAULT_CATEGORY_DEVELOPER_KEYS => Ok(USER_VAULT_CATEGORY_DEVELOPER_KEYS),
+        USER_VAULT_CATEGORY_BROWSER_HISTORY => Ok(USER_VAULT_CATEGORY_BROWSER_HISTORY),
+        USER_VAULT_CATEGORY_BROWSER_BOOKMARKS => Ok(USER_VAULT_CATEGORY_BROWSER_BOOKMARKS),
+        USER_VAULT_CATEGORY_BROWSER_TABS => Ok(USER_VAULT_CATEGORY_BROWSER_TABS),
+        USER_VAULT_CATEGORY_BROWSER_SETTINGS => Ok(USER_VAULT_CATEGORY_BROWSER_SETTINGS),
         _ => Err(err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_category",
-            "category must be one of: password, browser_cookie, ai_oauth, developer_keys",
+            "category must be one of: password, browser_cookie, ai_oauth, developer_keys, browser_history, browser_bookmarks, browser_tabs, browser_settings",
         )),
     }
 }
@@ -149,11 +161,12 @@ fn validate_envelope(env: &UserVaultKeyEnvelopeDto) -> Result<(), Response> {
         USER_VAULT_KDF_ALG_ARGON2ID
             | USER_VAULT_KDF_ALG_SPLIT_KEY_V2
             | USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2
+            | USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1
     ) {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_kdf_alg",
-            "kdf_alg must be one of: split_key_v2, device_keychain_v2, argon2id",
+            "kdf_alg must be one of: split_key_v2, device_keychain_v2, account_key_v1, argon2id",
         ));
     }
     validate_kdf_params(Argon2KdfParamsDto {
@@ -181,6 +194,16 @@ fn validate_envelope(env: &UserVaultKeyEnvelopeDto) -> Result<(), Response> {
                 )
             })?;
         decode_b64_bounded(rec, "recovery_wrapped_root_key_b64", 16, 256)?;
+    } else if alg == USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1 {
+        if !env.kdf_salt_b64.trim().is_empty() {
+            decode_b64_bounded(&env.kdf_salt_b64, "kdf_salt_b64", 8, 64)?;
+        }
+        decode_b64_bounded(&env.wrapped_root_key_b64, "wrapped_root_key_b64", 16, 256)?;
+        if let Some(ref rec) = env.recovery_wrapped_root_key_b64 {
+            if !rec.trim().is_empty() {
+                decode_b64_bounded(rec, "recovery_wrapped_root_key_b64", 16, 256)?;
+            }
+        }
     } else {
         decode_b64_bounded(&env.kdf_salt_b64, "kdf_salt_b64", 8, 64)?;
         decode_b64_bounded(&env.wrapped_root_key_b64, "wrapped_root_key_b64", 16, 256)?;
@@ -829,3 +852,46 @@ pub async fn device_sync_status(
         Err(e) => map_telegram_err(e),
     }
 }
+
+/// Returns a deterministic, per-user 256-bit wrap key derived via HKDF-SHA256 from the server's
+/// persistent master key (`state.computers.master_key_bytes()`) strictly for the authenticated
+/// `AuthBearer` user. Enables Chrome-style automatic cross-device browser sync (`account_key_v1`)
+/// for passwordless (email OTP, QR, passkey, OAuth) and restored sessions without exposing keys
+/// across accounts.
+pub async fn get_user_vault_account_wrap_key(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let master_key = state.computers.master_key_bytes();
+    if master_key.len() < 32 {
+        return err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "vault_master_key_unavailable",
+            "Server persistent vault wrap master key is not initialized",
+        );
+    }
+    let hk = Hkdf::<Sha256>::new(Some(ACCOUNT_SYNC_KEK_HKDF_SALT), master_key);
+    let info = format!("fabushi-account-sync:v1|user:{}", auth.user_id.0);
+    let mut wrap_key = Zeroizing::new([0u8; 32]);
+    if hk.expand(info.as_bytes(), &mut *wrap_key).is_err() {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wrap_key_derivation_failed",
+            "Failed deriving account sync wrap key",
+        );
+    }
+    let body = AccountWrapKeyResponse {
+        key_version: 1,
+        wrap_key_b64: BASE64_STD.encode(&*wrap_key),
+    };
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store, private"),
+        )],
+        Json(body),
+    )
+        .into_response()
+}
+

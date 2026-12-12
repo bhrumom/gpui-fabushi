@@ -28,6 +28,7 @@ pub const LEGACY_USER_VAULT_KEYRING_SERVICE: &str = "com.gpui-telegram.user-vaul
 pub const USER_VAULT_KDF_ALG_ARGON2ID: &str = "argon2id";
 pub const USER_VAULT_KDF_ALG_SPLIT_KEY_V2: &str = "split_key_v2";
 pub const USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2: &str = "device_keychain_v2";
+pub const USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1: &str = "account_key_v1";
 const USER_VAULT_KDF_ALG: &str = USER_VAULT_KDF_ALG_ARGON2ID;
 const USER_VAULT_KEY_VERSION: u32 = 1;
 const USER_VAULT_KEY_VERSION_V2: u32 = 2;
@@ -48,6 +49,10 @@ pub enum UserVaultCategory {
     Password,
     BrowserCookie,
     AiOauth,
+    BrowserHistory,
+    BrowserBookmarks,
+    BrowserTabs,
+    BrowserSettings,
 }
 
 impl UserVaultCategory {
@@ -56,6 +61,10 @@ impl UserVaultCategory {
             Self::Password => "password",
             Self::BrowserCookie => "browser_cookie",
             Self::AiOauth => "ai_oauth",
+            Self::BrowserHistory => "browser_history",
+            Self::BrowserBookmarks => "browser_bookmarks",
+            Self::BrowserTabs => "browser_tabs",
+            Self::BrowserSettings => "browser_settings",
         }
     }
 
@@ -65,6 +74,10 @@ impl UserVaultCategory {
             "password" => Ok(Self::Password),
             "browser_cookie" => Ok(Self::BrowserCookie),
             "ai_oauth" => Ok(Self::AiOauth),
+            "browser_history" => Ok(Self::BrowserHistory),
+            "browser_bookmarks" => Ok(Self::BrowserBookmarks),
+            "browser_tabs" => Ok(Self::BrowserTabs),
+            "browser_settings" => Ok(Self::BrowserSettings),
             other => Err(BotBrowserError::Storage(format!(
                 "unknown user vault category `{other}`"
             ))),
@@ -500,6 +513,44 @@ impl SplitKeyVaultKek {
     }
 }
 
+/// 256-bit account-linked wrap key for Chrome-style automatic cloud browser sync (`account_key_v1`).
+/// Strictly zeroized on drop, never serialized, and redacted in `Debug`.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct AccountSyncWrapKey([u8; 32]);
+
+impl std::fmt::Debug for AccountSyncWrapKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AccountSyncWrapKey")
+            .field(&"[REDACTED]")
+            .finish()
+    }
+}
+
+impl AccountSyncWrapKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn from_b64(encoded: &str) -> Result<Self, BotBrowserError> {
+        let decoded = Zeroizing::new(BASE64_STANDARD.decode(encoded.trim()).map_err(|e| {
+            BotBrowserError::Crypto(format!("invalid account wrap key base64: {e}"))
+        })?);
+        if decoded.len() != 32 {
+            return Err(BotBrowserError::Crypto(format!(
+                "invalid account wrap key length: {} bytes (expected 32)",
+                decoded.len()
+            )));
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&decoded);
+        Ok(Self(*arr))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// Output of Split-Key V2 local password derivation: separates `auth_verifier_b64` (sent to server)
 /// from `vault_kek` (strictly client-side KEK wrapping `VaultRootKey`).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -839,6 +890,80 @@ impl UserVaultCrypto {
         ))
     }
 
+    /// Initializes a Chrome-style account-linked sync vault (`account_key_v1`) wrapped with the
+    /// authenticated per-user `AccountSyncWrapKey` plus an `EK-...` Emergency Kit backup.
+    pub fn initialize_with_account_key(
+        user_id: u64,
+        account_wrap_key: &AccountSyncWrapKey,
+    ) -> Result<(UserVaultKeyEnvelope, UnlockedUserVaultKey, Zeroizing<String>), BotBrowserError> {
+        let (root_key, recovery_wrapped_root_key_b64, recovery_raw) =
+            generate_root_and_recovery_wrapping(user_id)?;
+        let wrapped_root_key_b64 = wrap_root_key_with_aad(
+            account_wrap_key.as_bytes(),
+            &root_key,
+            &build_wrapped_root_aad(user_id),
+        )?;
+        let recovery_key = format_emergency_kit_key(&*recovery_raw);
+        let envelope = UserVaultKeyEnvelope {
+            key_version: USER_VAULT_KEY_VERSION_V2,
+            kdf_alg: USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1.to_string(),
+            kdf_salt_b64: String::new(),
+            kdf_params: Argon2KdfParams::default(),
+            wrapped_root_key_b64,
+            recovery_wrapped_root_key_b64: Some(recovery_wrapped_root_key_b64),
+            updated_at_ms: Utc::now().timestamp_millis(),
+        };
+        Ok((
+            envelope,
+            UnlockedUserVaultKey { root_key },
+            recovery_key,
+        ))
+    }
+
+    /// Unwraps `VaultRootKey` from an `account_key_v1` envelope using the authenticated per-user wrap key.
+    pub fn unlock_with_account_key(
+        user_id: u64,
+        envelope: &UserVaultKeyEnvelope,
+        account_wrap_key: &AccountSyncWrapKey,
+    ) -> Result<UnlockedUserVaultKey, BotBrowserError> {
+        if envelope.kdf_alg.trim() != USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1 {
+            return Err(BotBrowserError::Crypto(format!(
+                "unsupported envelope kdf_alg `{}` for account-key unlock",
+                envelope.kdf_alg
+            )));
+        }
+        let root_key = unwrap_root_key_with_aad(
+            account_wrap_key.as_bytes(),
+            &envelope.wrapped_root_key_b64,
+            &build_wrapped_root_aad(user_id),
+        )?;
+        Ok(UnlockedUserVaultKey { root_key })
+    }
+
+    /// Re-wraps an already-unlocked `VaultRootKey` into `account_key_v1` without re-encrypting
+    /// existing vault items and preserving the Emergency Kit wrapping.
+    pub fn rewrap_root_key_with_account_key(
+        user_id: u64,
+        existing: &UnlockedUserVaultKey,
+        envelope: &UserVaultKeyEnvelope,
+        account_wrap_key: &AccountSyncWrapKey,
+    ) -> Result<UserVaultKeyEnvelope, BotBrowserError> {
+        let wrapped_root_key_b64 = wrap_root_key_with_aad(
+            account_wrap_key.as_bytes(),
+            existing.as_bytes(),
+            &build_wrapped_root_aad(user_id),
+        )?;
+        Ok(UserVaultKeyEnvelope {
+            key_version: USER_VAULT_KEY_VERSION_V2,
+            kdf_alg: USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1.to_string(),
+            kdf_salt_b64: String::new(),
+            kdf_params: Argon2KdfParams::default(),
+            wrapped_root_key_b64,
+            recovery_wrapped_root_key_b64: envelope.recovery_wrapped_root_key_b64.clone(),
+            updated_at_ms: Utc::now().timestamp_millis(),
+        })
+    }
+
     pub fn unlock_with_passphrase(
         user_id: u64,
         passphrase: &str,
@@ -848,6 +973,10 @@ impl UserVaultCrypto {
             return Err(BotBrowserError::Crypto(
                 "vault passphrase cannot be empty".to_string(),
             ));
+        }
+        if envelope.kdf_alg == USER_VAULT_KDF_ALG_SPLIT_KEY_V2 {
+            let bundle = derive_split_key(passphrase, &envelope.kdf_salt_b64, &envelope.kdf_params)?;
+            return Self::unlock_with_split_key(user_id, envelope, &bundle.vault_kek);
         }
         if envelope.kdf_alg != USER_VAULT_KDF_ALG {
             return Err(BotBrowserError::Crypto(format!(
@@ -886,6 +1015,11 @@ impl UserVaultCrypto {
             USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2 => {
                 return Err(BotBrowserError::Crypto(
                     "device_keychain_v2 envelope has no password-wrapped root key; unlock via Keychain, Device Sync, or Emergency Kit".to_string(),
+                ));
+            }
+            USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1 => {
+                return Err(BotBrowserError::Crypto(
+                    "account_key_v1 envelope uses account-linked sync wrap key; unlock via unlock_with_account_key or Emergency Kit".to_string(),
                 ));
             }
             other => {
@@ -939,7 +1073,8 @@ impl UserVaultCrypto {
         match envelope.kdf_alg.trim() {
             USER_VAULT_KDF_ALG_ARGON2ID
             | USER_VAULT_KDF_ALG_SPLIT_KEY_V2
-            | USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2 => {}
+            | USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2
+            | USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1 => {}
             other => {
                 return Err(BotBrowserError::Crypto(format!(
                     "unsupported envelope kdf_alg `{other}` for recovery unlock"

@@ -184,6 +184,48 @@ fn default_point_and_chat_hotkey() -> String {
         .to_config_string()
 }
 
+/// Granular Chrome-style account browser synchronization toggles.
+/// All categories default to `true` so signing into a Fabushi account automatically
+/// syncs and restores website sessions, saved logins, history, bookmarks, tabs, and site settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSyncPreferences {
+    /// Master switch for automatic account-linked browser data synchronization.
+    #[serde(default = "default_true")]
+    pub sync_enabled: bool,
+    /// Sync active website login sessions (Cookies + per-origin localStorage).
+    #[serde(default = "default_true")]
+    pub sync_sessions_and_cookies: bool,
+    /// Sync saved website logins, passwords, and TOTP secrets (`CredentialVault`).
+    #[serde(default = "default_true")]
+    pub sync_passwords: bool,
+    /// Sync browsing history (including deletions and clear-all watermarks).
+    #[serde(default = "default_true")]
+    pub sync_history: bool,
+    /// Sync persistent browser bookmarks.
+    #[serde(default = "default_true")]
+    pub sync_bookmarks: bool,
+    /// Sync open tabs and recently closed tabs across devices.
+    #[serde(default = "default_true")]
+    pub sync_open_tabs: bool,
+    /// Sync site permissions, per-site zoom levels, and portable browser preferences.
+    #[serde(default = "default_true")]
+    pub sync_settings: bool,
+}
+
+impl Default for BrowserSyncPreferences {
+    fn default() -> Self {
+        Self {
+            sync_enabled: true,
+            sync_sessions_and_cookies: true,
+            sync_passwords: true,
+            sync_history: true,
+            sync_bookmarks: true,
+            sync_open_tabs: true,
+            sync_settings: true,
+        }
+    }
+}
+
 /// Built-in browser behavior, search engine, remote sign-in sharing, engine prefetch,
 /// and AI browser subagent domain-policy preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +267,9 @@ pub struct BrowserPreferences {
     /// Optional dedicated model ID for the browser subagent (`None` inherits the primary model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_subagent_model: Option<String>,
+    /// Chrome-style account-linked browser data synchronization settings.
+    #[serde(default)]
+    pub sync: BrowserSyncPreferences,
 }
 
 impl Default for BrowserPreferences {
@@ -240,6 +285,7 @@ impl Default for BrowserPreferences {
             agent_blocked_origins: Vec::new(),
             agent_allow_loopback_dev: false,
             browser_subagent_model: None,
+            sync: BrowserSyncPreferences::default(),
         }
     }
 }

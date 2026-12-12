@@ -44,6 +44,7 @@ pub struct PendingDeviceSyncRow {
 #[derive(Clone, PartialEq, Eq)]
 pub enum SettingsVaultAction {
     RefreshVaultState,
+    SyncNow,
     CopyEmergencyKit,
     SubmitRecoveryKey(Zeroizing<String>),
     RequestDeviceSync,
@@ -67,6 +68,7 @@ impl std::fmt::Debug for SettingsVaultAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RefreshVaultState => f.write_str("RefreshVaultState"),
+            Self::SyncNow => f.write_str("SyncNow"),
             Self::CopyEmergencyKit => f.write_str("CopyEmergencyKit"),
             Self::SubmitRecoveryKey(_) => f
                 .debug_tuple("SubmitRecoveryKey")
@@ -481,25 +483,57 @@ impl SettingsPrivacySecuritySections {
                     ))
                     .child(
                         div()
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.input_bg))
-                            .border_1()
-                            .border_color(rgb(pal.border_fg))
-                            .hover(move |s| s.bg(rgb(pal.hover_bg)))
-                            .text_size(px(11.0))
-                            .text_color(rgb(pal.accent))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.pending_vault_action =
-                                        Some(SettingsVaultAction::RefreshVaultState);
-                                    cx.notify();
-                                }),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(
+                                matches!(self.vault_status, VaultCustodyStatus::UnlockedAndSynced),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .id("settings-vault-sync-now-btn")
+                                            .cursor_pointer()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(pal.accent))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _e, _w, cx| {
+                                                    this.pending_vault_action =
+                                                        Some(SettingsVaultAction::SyncNow);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "立即同步", "Sync Now")),
+                                    )
+                                },
                             )
-                            .child(tr_str(lang, "刷新", "Refresh")),
+                            .child(
+                                div()
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.input_bg))
+                                    .border_1()
+                                    .border_color(rgb(pal.border_fg))
+                                    .hover(move |s| s.bg(rgb(pal.hover_bg)))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.pending_vault_action =
+                                                Some(SettingsVaultAction::RefreshVaultState);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "刷新", "Refresh")),
+                            ),
                     ),
             )
             .child(

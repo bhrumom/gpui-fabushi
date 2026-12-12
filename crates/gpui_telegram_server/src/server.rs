@@ -2238,6 +2238,14 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
                 .put(routes::user_vault::put_user_vault_envelope),
         )
         .route(
+            "/api/v1/user-vault/account-wrap-key",
+            get(routes::user_vault::get_user_vault_account_wrap_key),
+        )
+        .route(
+            "/api/v1/fabushi/user-vault/account-wrap-key",
+            get(routes::user_vault::get_user_vault_account_wrap_key),
+        )
+        .route(
             "/api/v1/user-vault/items",
             get(routes::user_vault::pull_user_vault_items),
         )

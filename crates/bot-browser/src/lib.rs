@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod browser_run;
+pub mod browser_sync;
 pub mod cdp;
 pub mod code_runner;
 pub mod design_mode;
@@ -103,6 +104,7 @@ pub use design_mode::{
     DesignViewport, DomAncestorNode, RawSourceMapProbe, SourceMapFramework, SourceMapResolution,
     SourceMapV3,
 };
+pub use browser_sync::*;
 pub use e2ee_sync::*;
 pub use script_app::{
     AutomationScriptApp, BrowserActionTrace, BrowserControlGate, BrowserControlMode,

@@ -184,6 +184,8 @@ impl BrowserWorkspace {
         let page_menu_overlay = self.render_opencode_options_menu(&ob, is_zh, cx);
         let site_info_overlay = self.render_opencode_site_info_popover(&ob, is_zh, cx);
         let downloads_overlay = self.render_opencode_downloads_popover(&ob, is_zh, cx);
+        let bookmarks_overlay = self.render_opencode_bookmarks_popover(&ob, is_zh, cx);
+        let saved_logins_overlay = self.render_opencode_saved_logins_popover(&ob, is_zh, cx);
         let login_import_overlay = self.render_login_import_popover(&ob, is_zh, cx);
         let device_popover_overlay = self.render_opencode_device_popovers(&ob, is_zh, cx);
         let page_context_menu_overlay = self.render_opencode_page_context_menu(&ob, is_zh, cx);
@@ -549,6 +551,8 @@ impl BrowserWorkspace {
             .when_some(suggestions_overlay, |root, ov| root.child(ov))
             .when_some(site_info_overlay, |root, ov| root.child(ov))
             .when_some(downloads_overlay, |root, ov| root.child(ov))
+            .when_some(bookmarks_overlay, |root, ov| root.child(ov))
+            .when_some(saved_logins_overlay, |root, ov| root.child(ov))
             .when_some(login_import_overlay, |root, ov| root.child(ov))
             .when_some(page_menu_overlay, |root, ov| root.child(ov))
             .when_some(device_popover_overlay, |root, ov| root.child(ov))

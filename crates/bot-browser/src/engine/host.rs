@@ -23,6 +23,7 @@ use crate::backend::{BrowserHealthReport, BrowserHealthState};
 use crate::cdp::NetworkInflightTracker;
 use crate::engine::address::{SearchEngine, resolve_address_with_search_engine};
 use crate::types::{BrowserBackendKind, BrowserTransientEvent};
+use crate::engine::bookmarks::{BookmarkStore, BrowserBookmark};
 use crate::engine::device::Device;
 use crate::engine::engine_log::{self, Ended, StderrTail};
 use crate::engine::find::{FindEvent, FindState};
@@ -932,6 +933,8 @@ pub struct CefEngineHost {
     observers: Arc<Mutex<HashMap<u64, CefTabObserverBuffer>>>,
     /// Separate lock for SQLite history writes so disk I/O never stalls `inner` or GPUI UI reads.
     history: Arc<Mutex<Option<HistoryStore>>>,
+    /// Separate lock for persistent JSON bookmarks (`browser-bookmarks.json`) with LWW tombstones.
+    bookmarks: Arc<Mutex<BookmarkStore>>,
     /// Incremented strictly on tab/engine metadata changes (NOT on raw video frames or CDP replies).
     state_generation: AtomicU64,
     /// Event-driven broadcast of `state_generation` for zero-polling async waiters.
@@ -1003,6 +1006,7 @@ impl CefEngineHost {
         let history = HistoryStore::open(data_dir.join("browser-history.sqlite"))
             .ok()
             .or_else(|| HistoryStore::open_in_memory().ok());
+        let bookmarks = BookmarkStore::open(data_dir.join("browser-bookmarks.json"));
         let site_zoom = SiteZoomStore::open(data_dir.join("browser-site-zoom.json"));
         let site_permissions = SitePermissions::open(data_dir.join("browser-site-permissions.json"));
         let (state_watch, _) = watch::channel(1u64);
@@ -1060,6 +1064,7 @@ impl CefEngineHost {
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             observers: Arc::new(Mutex::new(HashMap::new())),
             history: Arc::new(Mutex::new(history)),
+            bookmarks: Arc::new(Mutex::new(bookmarks)),
             state_generation: AtomicU64::new(1),
             state_watch,
             next_tab_id: AtomicU64::new(1),
@@ -5802,6 +5807,216 @@ impl CefEngineHost {
             .ok()
             .and_then(|h| h.as_ref().map(|s| s.count()))
             .unwrap_or(0)
+    }
+
+    /// Records a visited web page into persistent `browser-history.sqlite` (used by both CEF and
+    /// macOS native `WKWebView` / `RustCdp` tabs so browsing history persists and syncs uniformly).
+    pub fn record_history(&self, url: &str, title: &str, favicon: Option<&str>) {
+        if let Ok(hist_guard) = self.history.lock() {
+            if let Some(ref hist) = *hist_guard {
+                hist.record(url, title, favicon);
+            }
+        }
+    }
+
+    /// Exports persistent history visits, deletion tombstones, and `cleared_before_ms` for cloud sync.
+    pub fn export_history_for_sync(&self, max_entries: usize) -> crate::browser_sync::BrowserHistorySyncPayload {
+        let (visits, deleted_urls, cleared_before_ms) = self
+            .history
+            .lock()
+            .ok()
+            .and_then(|h| h.as_ref().map(|s| s.export_for_sync(max_entries)))
+            .unwrap_or_default();
+        crate::browser_sync::BrowserHistorySyncPayload {
+            schema_version: crate::browser_sync::BROWSER_SYNC_SCHEMA_VERSION,
+            visits,
+            deleted_urls,
+            cleared_before_ms,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    /// Merges a cloud-synced history payload into persistent `browser-history.sqlite`.
+    pub fn merge_history_from_sync(
+        &self,
+        payload: &crate::browser_sync::BrowserHistorySyncPayload,
+    ) -> usize {
+        let changed = self
+            .history
+            .lock()
+            .ok()
+            .and_then(|h| {
+                h.as_ref().map(|s| {
+                    s.merge_from_sync(
+                        &payload.visits,
+                        &payload.deleted_urls,
+                        payload.cleared_before_ms,
+                    )
+                })
+            })
+            .unwrap_or(0);
+        if changed > 0 {
+            self.wake();
+        }
+        changed
+    }
+
+    /// Lists all active (non-deleted) bookmarks ordered newest-first.
+    pub fn list_bookmarks(&self) -> Vec<BrowserBookmark> {
+        self.bookmarks
+            .lock()
+            .ok()
+            .map(|b| b.list())
+            .unwrap_or_default()
+    }
+
+    pub fn bookmark_count(&self) -> usize {
+        self.bookmarks
+            .lock()
+            .ok()
+            .map(|b| b.count())
+            .unwrap_or(0)
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        self.bookmarks
+            .lock()
+            .ok()
+            .is_some_and(|b| b.is_bookmarked(url))
+    }
+
+    pub fn toggle_bookmark(
+        &self,
+        url: &str,
+        title: &str,
+        favicon: Option<&str>,
+    ) -> Option<(bool, BrowserBookmark)> {
+        let res = self
+            .bookmarks
+            .lock()
+            .ok()
+            .and_then(|mut b| b.toggle(url, title, favicon));
+        if res.is_some() {
+            self.wake();
+        }
+        res
+    }
+
+    pub fn upsert_bookmark(
+        &self,
+        url: &str,
+        title: &str,
+        folder: &str,
+        favicon: Option<&str>,
+    ) -> Option<BrowserBookmark> {
+        let res = self
+            .bookmarks
+            .lock()
+            .ok()
+            .and_then(|mut b| b.upsert(url, title, folder, favicon));
+        if res.is_some() {
+            self.wake();
+        }
+        res
+    }
+
+    pub fn remove_bookmark_by_url(&self, url: &str) -> bool {
+        let removed = self
+            .bookmarks
+            .lock()
+            .ok()
+            .is_some_and(|mut b| b.remove_by_url(url));
+        if removed {
+            self.wake();
+        }
+        removed
+    }
+
+    pub fn export_bookmarks_for_sync(&self) -> crate::browser_sync::BrowserBookmarksSyncPayload {
+        let bookmarks = self
+            .bookmarks
+            .lock()
+            .ok()
+            .map(|b| b.export_all_for_sync())
+            .unwrap_or_default();
+        crate::browser_sync::BrowserBookmarksSyncPayload {
+            schema_version: crate::browser_sync::BROWSER_SYNC_SCHEMA_VERSION,
+            bookmarks,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    pub fn merge_bookmarks_from_sync(
+        &self,
+        payload: &crate::browser_sync::BrowserBookmarksSyncPayload,
+    ) -> usize {
+        let changed = self
+            .bookmarks
+            .lock()
+            .ok()
+            .map(|mut b| b.merge_from_sync(&payload.bookmarks))
+            .unwrap_or(0);
+        if changed > 0 {
+            self.wake();
+        }
+        changed
+    }
+
+    pub fn export_site_zoom_for_sync(&self) -> std::collections::BTreeMap<String, f64> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|g| g.site_zoom.export_all())
+            .unwrap_or_default()
+    }
+
+    pub fn merge_site_zoom_from_sync(
+        &self,
+        remote: &std::collections::BTreeMap<String, f64>,
+    ) -> usize {
+        let changed = self
+            .inner
+            .lock()
+            .ok()
+            .map(|mut g| g.site_zoom.merge_from_sync(remote))
+            .unwrap_or(0);
+        if changed > 0 {
+            self.wake();
+        }
+        changed
+    }
+
+    pub fn merge_site_permissions_from_sync(&self, remote: &[SiteDecision]) -> usize {
+        let (changed, sync_entries) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return 0;
+            };
+            let changed = guard.site_permissions.merge_from_sync(remote);
+            let entries = if changed > 0 && guard.caps.permission_sync && guard.conn.is_some() {
+                Some(
+                    guard
+                        .site_permissions
+                        .list()
+                        .iter()
+                        .map(|d| SitePermissionEntry {
+                            origin: d.origin.clone(),
+                            kind: d.permission,
+                            allow: d.setting == SiteSetting::Allow,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            (changed, entries)
+        };
+        if let Some(entries) = sync_entries {
+            self.send(HostMsg::SyncSitePermissions { entries });
+        }
+        if changed > 0 {
+            self.wake();
+        }
+        changed
     }
 
     /// Snapshots an external browser's history SQLite DB off-lock and records visits into Fabushi's history.

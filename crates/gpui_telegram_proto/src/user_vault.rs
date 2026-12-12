@@ -3,10 +3,15 @@ use serde::{Deserialize, Serialize};
 pub const USER_VAULT_CATEGORY_PASSWORD: &str = "password";
 pub const USER_VAULT_CATEGORY_BROWSER_COOKIE: &str = "browser_cookie";
 pub const USER_VAULT_CATEGORY_AI_OAUTH: &str = "ai_oauth";
+pub const USER_VAULT_CATEGORY_BROWSER_HISTORY: &str = "browser_history";
+pub const USER_VAULT_CATEGORY_BROWSER_BOOKMARKS: &str = "browser_bookmarks";
+pub const USER_VAULT_CATEGORY_BROWSER_TABS: &str = "browser_tabs";
+pub const USER_VAULT_CATEGORY_BROWSER_SETTINGS: &str = "browser_settings";
 
 pub const USER_VAULT_KDF_ALG_ARGON2ID: &str = "argon2id";
 pub const USER_VAULT_KDF_ALG_SPLIT_KEY_V2: &str = "split_key_v2";
 pub const USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2: &str = "device_keychain_v2";
+pub const USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1: &str = "account_key_v1";
 pub const DEVICE_SYNC_CODE_DOMAIN_V1: &[u8] = b"gpui-telegram/device-sync-code/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +64,23 @@ pub struct UpsertUserVaultItemResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserVaultEnvelopeResponse {
     pub envelope: Option<UserVaultKeyEnvelopeDto>,
+}
+
+/// Authenticated per-user 256-bit wrap key returned by `GET /api/v1/user-vault/account-wrap-key`
+/// for Chrome-style zero-friction account sync (`account_key_v1`). Redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountWrapKeyResponse {
+    pub key_version: u32,
+    pub wrap_key_b64: String,
+}
+
+impl std::fmt::Debug for AccountWrapKeyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountWrapKeyResponse")
+            .field("key_version", &self.key_version)
+            .field("wrap_key_b64", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

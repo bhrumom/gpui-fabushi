@@ -39,8 +39,8 @@ pub use settings_billing::{
 };
 pub use settings_blocked_peers::SettingsBlockedPeersSections;
 pub use settings_browser::{
-    BrowserSettingsSnapshot, SettingsBrowserEvent, SettingsBrowserInputField,
-    SettingsBrowserSections,
+    BrowserSettingsSnapshot, BrowserSyncStatusSnapshot, SettingsBrowserEvent,
+    SettingsBrowserInputField, SettingsBrowserSections,
 };
 pub use settings_business::SettingsBusinessSections;
 pub use settings_calls::SettingsCallsSections;

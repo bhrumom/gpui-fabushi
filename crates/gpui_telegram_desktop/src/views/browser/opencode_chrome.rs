@@ -50,6 +50,10 @@ use crate::views::browser::{BrowserEngineKind, BrowserWorkspaceEvent};
 pub struct OpenCodeBrowserUiState {
     pub site_popover_open: bool,
     pub downloads_popover_open: bool,
+    pub bookmarks_popover_open: bool,
+    pub saved_logins_popover_open: bool,
+    pub save_login_username_draft: String,
+    pub save_login_password_draft: String,
     pub options_more_tools_open: bool,
     pub device_toolbar_open: bool,
     pub device_preset_menu_open: bool,
@@ -73,6 +77,8 @@ impl OpenCodeBrowserUiState {
     pub fn has_open_popover(&self) -> bool {
         self.site_popover_open
             || self.downloads_popover_open
+            || self.bookmarks_popover_open
+            || self.saved_logins_popover_open
             || self.options_more_tools_open
             || self.device_preset_menu_open
             || self.device_more_menu_open
@@ -83,6 +89,9 @@ impl OpenCodeBrowserUiState {
         let had = self.has_open_popover();
         self.site_popover_open = false;
         self.downloads_popover_open = false;
+        self.bookmarks_popover_open = false;
+        self.saved_logins_popover_open = false;
+        self.save_login_password_draft.clear();
         self.options_more_tools_open = false;
         self.device_preset_menu_open = false;
         self.device_more_menu_open = false;
@@ -570,6 +579,84 @@ impl BrowserWorkspace {
                 )
         });
 
+        let is_bookmarked = show_site_btn && self.is_current_page_bookmarked();
+        let bookmark_btn = show_site_btn.then(|| {
+            div()
+                .id("browser-address-bookmark-btn")
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_current_page_bookmark(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(openbot_browser_icon(
+                    if is_bookmarked {
+                        OpenBotBrowserIcon::StarFilled
+                    } else {
+                        OpenBotBrowserIcon::Star
+                    },
+                    13.0,
+                    if is_bookmarked {
+                        ob.accent()
+                    } else {
+                        ob.text_muted()
+                    },
+                ))
+        });
+
+        let saved_logins_btn = show_site_btn.then(|| {
+            let open = self.opencode_ui.saved_logins_popover_open;
+            let has_saved = !self.saved_logins_cache.is_empty();
+            div()
+                .id("browser-address-logins-btn")
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(if open {
+                    ob.bg_control_active()
+                } else {
+                    transparent()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        let next = !this.opencode_ui.saved_logins_popover_open;
+                        this.close_all_browser_popovers();
+                        this.opencode_ui.saved_logins_popover_open = next;
+                        if next {
+                            this.refresh_saved_logins_for_current_origin(cx);
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(openbot_browser_icon(
+                    OpenBotBrowserIcon::KeyRound,
+                    13.0,
+                    if open || has_saved {
+                        ob.accent()
+                    } else {
+                        ob.text_muted()
+                    },
+                ))
+        });
+
         let capsule = div()
             .id("browser-address-bar-input")
             .w_full()
@@ -577,7 +664,7 @@ impl BrowserWorkspace {
             .min_w(px(160.0))
             .h(px(30.0))
             .pl(px(if show_site_btn { 8.0 } else { 12.0 }))
-            .pr(px(12.0))
+            .pr(px(if show_site_btn { 6.0 } else { 12.0 }))
             .rounded_full()
             .bg(if addr_active {
                 ob.bg_surface()
@@ -600,7 +687,7 @@ impl BrowserWorkspace {
             .cursor_text()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(4.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -613,7 +700,9 @@ impl BrowserWorkspace {
             )
             .child(leading_el)
             .child(capsule_content)
-            .when_some(zoom_badge, |row, pill| row.child(pill));
+            .when_some(zoom_badge, |row, pill| row.child(pill))
+            .when_some(saved_logins_btn, |row, btn| row.child(btn))
+            .when_some(bookmark_btn, |row, btn| row.child(btn));
 
         let show_profile_pill = self.active_profile_id != "default"
             || active_tab.is_some_and(|t| t.proxy_name.is_some());
@@ -3024,6 +3113,574 @@ impl BrowserWorkspace {
         )
     }
 
+    /// Renders the synced Bookmarks popover (`...` -> Bookmarks) for quick access and management.
+    pub(crate) fn render_opencode_bookmarks_popover(
+        &self,
+        ob: &OpenBotPalette,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.opencode_ui.bookmarks_popover_open {
+            return None;
+        }
+        let top_offset = BROWSER_FULL_TOP_HEIGHT_PX + BROWSER_ADDRESS_ROW_HEIGHT_PX + 2.0;
+        let bookmarks = self.cef_host.list_bookmarks();
+        let current_bookmarked = self.is_current_page_bookmarked();
+        let current_is_http = {
+            let u = if !self.current_url.is_empty() {
+                self.current_url.trim()
+            } else {
+                self.url_input.trim()
+            };
+            u.starts_with("http://") || u.starts_with("https://")
+        };
+
+        let mut list_col = div()
+            .id("browser-bookmarks-popover-list")
+            .w_full()
+            .max_h(px(300.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+
+        if bookmarks.is_empty() {
+            list_col = list_col.child(
+                div()
+                    .w_full()
+                    .py(px(22.0))
+                    .px(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::Star,
+                        20.0,
+                        ob.text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(ob.text_secondary())
+                            .text_center()
+                            .child(if is_zh {
+                                "暂无书签，点击地址栏星标即可收藏并自动同步"
+                            } else {
+                                "No bookmarks yet. Click the star in the address bar to save & sync."
+                            }),
+                    ),
+            );
+        } else {
+            for (idx, bm) in bookmarks.into_iter().take(60).enumerate() {
+                let nav_url = bm.url.clone();
+                let del_url = bm.url.clone();
+                let shown_url = bare_url(&bm.url);
+                let title = if bm.title.trim().is_empty() {
+                    shown_url.clone()
+                } else {
+                    bm.title.clone()
+                };
+                list_col = list_col.child(
+                    div()
+                        .id(SharedString::from(format!("browser-bm-row-{idx}")))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("browser-bm-open-{idx}")))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.close_all_browser_popovers();
+                                        this.navigate(&nav_url, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(ob.text_primary())
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_muted())
+                                        .child(shown_url),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("browser-bm-del-{idx}")))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.remove_bookmark_url(&del_url, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(openbot_browser_icon(
+                                    OpenBotBrowserIcon::Trash2,
+                                    12.0,
+                                    ob.text_muted(),
+                                )),
+                        ),
+                );
+            }
+        }
+
+        let card = div()
+            .id("browser-bookmarks-popover-card")
+            .w(px(330.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.border_strong_hairline())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(if is_zh { "书签（自动云同步）" } else { "Bookmarks (Auto-Synced)" }),
+                    )
+                    .when(current_is_http, |hdr| {
+                        hdr.child(
+                            div()
+                                .id("browser-bm-toggle-current")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(ob.accent_text())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_current_page_bookmark(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(if current_bookmarked {
+                                    if is_zh { "取消收藏" } else { "Remove" }
+                                } else if is_zh {
+                                    "收藏当前页"
+                                } else {
+                                    "Bookmark Page"
+                                }),
+                        )
+                    }),
+            )
+            .child(list_col);
+
+        Some(
+            deferred(
+                div()
+                    .id("browser-bookmarks-popover-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.opencode_ui.bookmarks_popover_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(top_offset))
+                            .right(px(44.0))
+                            .child(card),
+                    ),
+            )
+            .with_priority(75)
+            .into_any_element(),
+        )
+    }
+
+    /// Renders the Saved Logins / Passwords popover anchored beneath the address bar key icon.
+    /// Allows 1-click autofill of synced `CredentialVault` entries for the current origin and
+    /// saving new website credentials that sync across devices.
+    pub(crate) fn render_opencode_saved_logins_popover(
+        &self,
+        ob: &OpenBotPalette,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.opencode_ui.saved_logins_popover_open {
+            return None;
+        }
+        let top_offset = BROWSER_FULL_TOP_HEIGHT_PX + BROWSER_ADDRESS_ROW_HEIGHT_PX + 2.0;
+        let cur_url = if !self.current_url.is_empty() {
+            self.current_url.as_str()
+        } else {
+            self.url_input.as_str()
+        };
+        let origin_label = bot_browser::NormalizedOrigin::parse(cur_url)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| cur_url.to_string());
+        let vault_unlocked = self.orchestrator.is_some() || self.unlocked_vault_key.is_some();
+
+        let mut list_col = div()
+            .id("browser-saved-logins-list")
+            .w_full()
+            .max_h(px(160.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+
+        if !vault_unlocked {
+            list_col = list_col.child(
+                div()
+                    .w_full()
+                    .py(px(10.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(ob.bg_control())
+                    .text_size(px(11.5))
+                    .text_color(ob.text_secondary())
+                    .child(if is_zh {
+                        "请先登录 Fabushi 账号以解锁并自动同步已保存的密码。"
+                    } else {
+                        "Sign in to your Fabushi account to unlock and sync saved logins."
+                    }),
+            );
+        } else if self.saved_logins_cache.is_empty() {
+            list_col = list_col.child(
+                div()
+                    .w_full()
+                    .py(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(ob.text_muted())
+                    .child(if is_zh {
+                        "当前站点暂无已保存密码，可在下方保存并自动云同步。"
+                    } else {
+                        "No saved logins for this site yet. Save one below to sync across devices."
+                    }),
+            );
+        } else {
+            for (idx, meta) in self.saved_logins_cache.iter().enumerate() {
+                let cred_id = meta.credential_id.clone();
+                let hint = meta.account_hint.clone();
+                list_col = list_col.child(
+                    div()
+                        .id(SharedString::from(format!("browser-saved-login-{idx}")))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_primary())
+                                .child(hint),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("browser-autofill-login-{idx}")))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(ob.accent())
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.autofill_saved_login(cred_id.clone(), cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(if is_zh { "自动填充" } else { "Autofill" }),
+                        ),
+                );
+            }
+        }
+
+        let user_active = self.active_input == ActiveBrowserInput::SaveLoginUsername;
+        let pass_active = self.active_input == ActiveBrowserInput::SaveLoginPassword;
+        let user_text = if self.opencode_ui.save_login_username_draft.is_empty() {
+            if is_zh { "用户名或邮箱" } else { "Username or email" }.to_string()
+        } else {
+            self.opencode_ui.save_login_username_draft.clone()
+        };
+        let pass_masked = if self.opencode_ui.save_login_password_draft.is_empty() {
+            if is_zh { "密码" } else { "Password" }.to_string()
+        } else {
+            "•".repeat(self.opencode_ui.save_login_password_draft.chars().count().min(28))
+        };
+
+        let card = div()
+            .id("browser-saved-logins-card")
+            .w(px(336.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.border_strong_hairline())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(if is_zh { "已保存的登录信息" } else { "Saved Logins" }),
+                    )
+                    .child(
+                        div()
+                            .id("browser-saved-logins-sync-settings")
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(ob.accent_text())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_all_browser_popovers();
+                                    cx.emit(BrowserWorkspaceEvent::OpenSyncSettings);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if is_zh { "同步设置" } else { "Sync settings" }),
+                    ),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(ob.text_muted())
+                    .child(origin_label),
+            )
+            .child(list_col)
+            .when(vault_unlocked, |c| {
+                c.child(oc_divider(ob))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_secondary())
+                            .child(if is_zh {
+                                "保存当前站点账号密码"
+                            } else {
+                                "Save login for this site"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("browser-save-login-user")
+                            .w_full()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(if user_active {
+                                ob.accent()
+                            } else {
+                                ob.border_hairline()
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .text_size(px(12.0))
+                            .text_color(if self.opencode_ui.save_login_username_draft.is_empty() {
+                                ob.text_muted()
+                            } else {
+                                ob.text_primary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_active_input(
+                                        ActiveBrowserInput::SaveLoginUsername,
+                                        Some(window),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(user_text),
+                    )
+                    .child(
+                        div()
+                            .id("browser-save-login-pass")
+                            .w_full()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(if pass_active {
+                                ob.accent()
+                            } else {
+                                ob.border_hairline()
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .text_size(px(12.0))
+                            .text_color(if self.opencode_ui.save_login_password_draft.is_empty() {
+                                ob.text_muted()
+                            } else {
+                                ob.text_primary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_active_input(
+                                        ActiveBrowserInput::SaveLoginPassword,
+                                        Some(window),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(pass_masked),
+                    )
+                    .child(
+                        div()
+                            .id("browser-save-login-submit")
+                            .w_full()
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .bg(ob.accent())
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.save_current_origin_login(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if is_zh {
+                                "保存并同步到账号"
+                            } else {
+                                "Save & Sync to Account"
+                            }),
+                    )
+            })
+            .when_some(self.saved_login_status.clone(), |c, msg| {
+                c.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.success())
+                        .child(msg),
+                )
+            })
+            .when_some(self.saved_login_error.clone(), |c, err| {
+                c.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.danger())
+                        .child(err),
+                )
+            });
+
+        Some(
+            deferred(
+                div()
+                    .id("browser-saved-logins-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.opencode_ui.saved_logins_popover_open = false;
+                            this.opencode_ui.save_login_password_draft.clear();
+                            if matches!(
+                                this.active_input,
+                                ActiveBrowserInput::SaveLoginUsername
+                                    | ActiveBrowserInput::SaveLoginPassword
+                            ) {
+                                this.assign_active_input(ActiveBrowserInput::None);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(top_offset))
+                            .right(px(84.0))
+                            .child(card),
+                    ),
+            )
+            .with_priority(75)
+            .into_any_element(),
+        )
+    }
+
     /// Renders OpenCode's exact 220px `...` Options popover and nested `More tools` submenu (`options.luau`).
     pub(crate) fn render_opencode_options_menu(
         &self,
@@ -3264,6 +3921,39 @@ impl BrowserWorkspace {
                 }),
             ))
             .child(oc_divider(ob))
+            // Bookmarks popover trigger
+            .child(oc_menu_row(
+                "browser-menu-bookmarks",
+                if is_zh { "书签" } else { "Bookmarks" },
+                None,
+                true,
+                false,
+                false,
+                ob,
+                cx.listener(|this, _, _, cx| {
+                    this.close_all_browser_popovers();
+                    this.opencode_ui.bookmarks_popover_open = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
+            // Saved logins / passwords popover trigger
+            .child(oc_menu_row(
+                "browser-menu-saved-logins",
+                if is_zh { "已保存的密码" } else { "Saved passwords" },
+                None,
+                true,
+                false,
+                false,
+                ob,
+                cx.listener(|this, _, _, cx| {
+                    this.close_all_browser_popovers();
+                    this.opencode_ui.saved_logins_popover_open = true;
+                    this.refresh_saved_logins_for_current_origin(cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
             // Downloads popover trigger
             .child(oc_menu_row(
                 "browser-menu-downloads",
@@ -3297,6 +3987,26 @@ impl BrowserWorkspace {
                 }),
             ))
             .child(oc_divider(ob))
+            // Account browser sync shortcut
+            .child(oc_menu_row(
+                "browser-menu-account-sync",
+                if is_zh {
+                    "账号浏览器同步"
+                } else {
+                    "Account browser sync"
+                },
+                None,
+                true,
+                false,
+                false,
+                ob,
+                cx.listener(|this, _, _, cx| {
+                    this.close_all_browser_popovers();
+                    cx.emit(BrowserWorkspaceEvent::OpenSyncSettings);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
             // Browser settings (opens Settings > Browser, matching OpenCode options.luau)
             .child(oc_menu_row(
                 "browser-menu-settings",
@@ -3983,6 +4693,7 @@ impl BrowserWorkspace {
         is_zh: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let bookmarks = self.cef_host.list_bookmarks();
         let mut visits = self.cef_host.recent_history(5);
         if visits.is_empty() {
             for h in self.session.history.iter().take(5) {
@@ -3996,7 +4707,7 @@ impl BrowserWorkspace {
             }
         }
 
-        if visits.is_empty() {
+        if visits.is_empty() && bookmarks.is_empty() {
             return div()
                 .id("browser-home")
                 .flex_1()
@@ -4041,8 +4752,53 @@ impl BrowserWorkspace {
                 .into_any_element();
         }
 
+        let mut bookmarks_wrap = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for (idx, bm) in bookmarks.iter().take(8).enumerate() {
+            let open_url = bm.url.clone();
+            let label = if bm.title.trim().is_empty() {
+                bare_url(&bm.url)
+            } else {
+                bm.title.clone()
+            };
+            bookmarks_wrap = bookmarks_wrap.child(
+                div()
+                    .id(SharedString::from(format!("browser-home-bm-{idx}")))
+                    .max_w(px(176.0))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded_full()
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.navigate(&open_url, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::StarFilled,
+                        11.0,
+                        ob.accent(),
+                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(ob.text_primary())
+                            .child(label),
+                    ),
+            );
+        }
+
         let mut rows_col = div().w_full().flex().flex_col().gap(px(4.0));
-        for (idx, v) in visits.into_iter().take(5).enumerate() {
+        for (idx, v) in visits.iter().take(5).enumerate() {
             let open_url = v.url.clone();
             let shown_url = bare_url(&v.url);
             rows_col = rows_col.child(
@@ -4076,7 +4832,7 @@ impl BrowserWorkspace {
                                 .truncate()
                                 .text_size(px(13.0))
                                 .text_color(ob.text_primary())
-                                .child(v.title),
+                                .child(v.title.clone()),
                         )
                         .child(div().text_size(px(12.5)).text_color(ob.text_muted()).child("-"))
                     })
@@ -4091,6 +4847,9 @@ impl BrowserWorkspace {
                     ),
             );
         }
+
+        let has_bookmarks = !bookmarks.is_empty();
+        let has_visits = !visits.is_empty();
 
         div()
             .id("browser-home")
@@ -4113,23 +4872,58 @@ impl BrowserWorkspace {
                     .max_w(px(580.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(ob.text_secondary())
-                                    .child(if is_zh { "最近访问" } else { "Recent" }),
-                            )
-                            .child(self.render_login_import_home_cta(ob, is_zh, cx)),
-                    )
-                    .child(rows_col),
+                    .gap(px(16.0))
+                    .when(has_bookmarks, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(ob.text_secondary())
+                                                .child(if is_zh { "已同步书签" } else { "Bookmarks" }),
+                                        )
+                                        .when(!has_visits, |row| {
+                                            row.child(self.render_login_import_home_cta(ob, is_zh, cx))
+                                        }),
+                                )
+                                .child(div().px(px(6.0)).child(bookmarks_wrap)),
+                        )
+                    })
+                    .when(has_visits, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(ob.text_secondary())
+                                                .child(if is_zh { "最近访问" } else { "Recent" }),
+                                        )
+                                        .child(self.render_login_import_home_cta(ob, is_zh, cx)),
+                                )
+                                .child(rows_col),
+                        )
+                    }),
             )
             .into_any_element()
     }

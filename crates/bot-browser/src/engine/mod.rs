@@ -4,6 +4,7 @@
 
 pub mod address;
 pub mod backend_bridge;
+pub mod bookmarks;
 pub mod device;
 pub mod engine_log;
 pub mod failure;
@@ -24,6 +25,7 @@ pub use address::{
     is_web_search_query, resolve_address, resolve_address_with_search_engine,
 };
 pub use backend_bridge::{CefEngineBackend, CefEngineCdpTransport, CefEngineSessionFactory};
+pub use bookmarks::{BookmarkStore, BrowserBookmark, MAX_BOOKMARKS};
 pub use device::{
     DEVICE_SCALE_OPTIONS, Device, DevicePreset, MORE_DEVICE_PRESETS, Profile, QUICK_DEVICE_PRESETS,
     find_device_preset, valid_device_dimension,

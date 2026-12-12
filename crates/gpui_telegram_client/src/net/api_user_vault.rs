@@ -1,11 +1,11 @@
 use crate::net::http_client::{HttpClient, HttpClientError};
 use crate::net::http_helpers::percent_encode_rfc3986;
 use gpui_telegram_proto::user_vault::{
-    ApproveDeviceSyncRequest, ArchiveLocalBotReplyRequest, ArchiveLocalBotReplyResponse,
-    DeviceSyncActionResponse, DeviceSyncRequestBody, DeviceSyncRequestResponse,
-    DeviceSyncStatusResponse, PendingDeviceSyncListResponse, UpsertUserVaultItemRequest,
-    UpsertUserVaultItemResponse, UserVaultEnvelopeResponse, UserVaultKeyEnvelopeDto,
-    UserVaultSyncPullResponse,
+    AccountWrapKeyResponse, ApproveDeviceSyncRequest, ArchiveLocalBotReplyRequest,
+    ArchiveLocalBotReplyResponse, DeviceSyncActionResponse, DeviceSyncRequestBody,
+    DeviceSyncRequestResponse, DeviceSyncStatusResponse, PendingDeviceSyncListResponse,
+    UpsertUserVaultItemRequest, UpsertUserVaultItemResponse, UserVaultEnvelopeResponse,
+    UserVaultKeyEnvelopeDto, UserVaultSyncPullResponse,
 };
 use reqwest::Method;
 
@@ -17,6 +17,19 @@ impl HttpClient {
         self.request_json(
             Method::GET,
             "/api/v1/user-vault/envelope",
+            Some(token),
+            None::<&()>,
+        )
+        .await
+    }
+
+    pub async fn get_user_vault_account_wrap_key(
+        &self,
+        token: &str,
+    ) -> Result<AccountWrapKeyResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/user-vault/account-wrap-key",
             Some(token),
             None::<&()>,
         )

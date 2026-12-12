@@ -271,6 +271,37 @@ impl SitePermissions {
         }
     }
 
+    pub fn merge_from_sync(&mut self, remote: &[SiteDecision]) -> usize {
+        let mut changed = 0usize;
+        for dec in remote {
+            let origin = dec.origin.trim();
+            if origin.is_empty() || !trustworthy_origin(origin) {
+                continue;
+            }
+            if let Some(existing) = self
+                .decisions
+                .iter_mut()
+                .find(|d| d.origin == origin && d.permission == dec.permission)
+            {
+                if existing.setting != dec.setting {
+                    existing.setting = dec.setting;
+                    changed += 1;
+                }
+            } else {
+                self.decisions.push(SiteDecision {
+                    origin: origin.to_owned(),
+                    permission: dec.permission,
+                    setting: dec.setting,
+                });
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.flush();
+        }
+        changed
+    }
+
     fn flush(&self) {
         let Some(ref path) = self.storage_path else {
             return;

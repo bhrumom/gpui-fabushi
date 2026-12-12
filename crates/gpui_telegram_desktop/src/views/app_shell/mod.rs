@@ -46,6 +46,7 @@ pub mod semantic_tree;
 pub mod session;
 pub mod shell_actions;
 pub mod shell_bot_browser;
+pub mod shell_browser_sync;
 pub mod shell_bot_fusion;
 pub mod shell_bot_interactive;
 pub mod shell_calls_rtc;

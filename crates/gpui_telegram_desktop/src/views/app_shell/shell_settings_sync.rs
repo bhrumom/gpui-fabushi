@@ -1049,6 +1049,9 @@ impl AppShell {
                 self.sync_vault_custody_to_settings(cx);
                 self.refresh_pending_device_sync_requests(cx);
             }
+            SettingsVaultAction::SyncNow => {
+                self.trigger_browser_sync_now(true, true, cx);
+            }
             SettingsVaultAction::CopyEmergencyKit => {
                 if let Some(ek) = self.bot_browser.last_recovery_key_notice.clone() {
                     cx.write_to_clipboard(ClipboardItem::new_string(ek.as_str().to_string()));

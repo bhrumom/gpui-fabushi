@@ -643,6 +643,11 @@ impl BrowserWorkspace {
                                     "Imported {imported_count} local login cookie(s) from {browser_name} ({profile_name}); reloading…"
                                 )
                             });
+                            cx.emit(
+                                crate::views::browser::design_mode::BrowserWorkspaceEvent::BrowserDataMutated {
+                                    kind: crate::views::browser::design_mode::BrowserDataMutationKind::ImportedData,
+                                },
+                            );
                             this.reload(cx);
                         } else {
                             cx.notify();

@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bot_browser::e2ee_sync::{
-    AiOauthVaultBundle, Argon2KdfParams, BrowserProfileSnapshot, DeviceKeyTransfer,
-    DeviceSyncKeypair, EncryptedVaultBlob, USER_VAULT_KDF_ALG_ARGON2ID,
-    USER_VAULT_KDF_ALG_SPLIT_KEY_V2, UnlockedUserVaultKey, UserVaultCategory, UserVaultCrypto,
-    UserVaultKeyEnvelope, derive_split_key,
+    AccountSyncWrapKey, AiOauthVaultBundle, Argon2KdfParams, BrowserProfileSnapshot,
+    DeviceKeyTransfer, DeviceSyncKeypair, EncryptedVaultBlob, USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1,
+    USER_VAULT_KDF_ALG_ARGON2ID, USER_VAULT_KDF_ALG_SPLIT_KEY_V2, UnlockedUserVaultKey,
+    UserVaultCategory, UserVaultCrypto, UserVaultKeyEnvelope, derive_split_key,
 };
 use bot_browser::orchestrator::{BotBrowserOrchestrator, OrchestratorConfig};
 use bot_browser::vault::{
@@ -1040,6 +1040,31 @@ pub struct ShellBotBrowserState {
     pub local_bootstrap_in_progress: bool,
     /// True while startup local AI subscription discovery/hydration is still in flight.
     pub local_subscriptions_bootstrap_in_progress: bool,
+    /// Active cloud vault key-wrapping algorithm (`account_key_v1`, `split_key_v2`, `device_keychain_v2`).
+    pub vault_kdf_alg: Option<String>,
+    /// True while a bidirectional browser cloud sync pass is running (single-flight guard).
+    pub browser_sync_in_flight: bool,
+    /// Set if another mutation arrived while a sync pass was in flight so a follow-up pass runs.
+    pub browser_sync_rerun_needed: bool,
+    /// Coalescing debounce generation for event-driven browser sync triggers.
+    pub browser_sync_debounce_generation: u64,
+    /// Generation guard for the periodic 120s background browser sync loop.
+    pub browser_sync_loop_generation: u64,
+    /// Most recent browser cloud sync error (cleared on next successful sync).
+    pub browser_sync_last_error: Option<String>,
+    /// Human-readable summary of the most recent browser sync pass.
+    pub browser_sync_last_summary: Option<String>,
+    /// SHA-256 content fingerprints per synced browser category to skip unchanged uploads.
+    pub browser_sync_fingerprints: HashMap<String, String>,
+    /// Epoch ms watermark set when user runs "Clear All Browsing Data" so remote sessions clear too.
+    pub browser_session_cleared_before_ms: i64,
+    /// Cached counts of synced browser items for the Settings > Browser status card.
+    pub browser_synced_cookies_count: usize,
+    pub browser_synced_history_count: usize,
+    pub browser_synced_bookmarks_count: usize,
+    pub browser_synced_tabs_count: usize,
+    /// Guard set while applying pulled cloud settings so applying remote state does not bounce back.
+    pub suppress_browser_sync_schedule: bool,
 }
 
 impl Default for ShellBotBrowserState {
@@ -1129,6 +1154,20 @@ impl ShellBotBrowserState {
             pending_tool_approval_meta: HashMap::new(),
             local_bootstrap_in_progress: false,
             local_subscriptions_bootstrap_in_progress: false,
+            vault_kdf_alg: None,
+            browser_sync_in_flight: false,
+            browser_sync_rerun_needed: false,
+            browser_sync_debounce_generation: 0,
+            browser_sync_loop_generation: 0,
+            browser_sync_last_error: None,
+            browser_sync_last_summary: None,
+            browser_sync_fingerprints: HashMap::new(),
+            browser_session_cleared_before_ms: 0,
+            browser_synced_cookies_count: 0,
+            browser_synced_history_count: 0,
+            browser_synced_bookmarks_count: 0,
+            browser_synced_tabs_count: 0,
+            suppress_browser_sync_schedule: false,
         }
     }
 
@@ -1166,6 +1205,21 @@ impl ShellBotBrowserState {
         self.pending_tool_approval_meta.clear();
         self.local_bootstrap_in_progress = false;
         self.local_subscriptions_bootstrap_in_progress = false;
+        self.vault_kdf_alg = None;
+        self.browser_sync_in_flight = false;
+        self.browser_sync_rerun_needed = false;
+        self.browser_sync_debounce_generation =
+            self.browser_sync_debounce_generation.wrapping_add(1);
+        self.browser_sync_loop_generation = self.browser_sync_loop_generation.wrapping_add(1);
+        self.browser_sync_last_error = None;
+        self.browser_sync_last_summary = None;
+        self.browser_sync_fingerprints.clear();
+        self.browser_session_cleared_before_ms = 0;
+        self.browser_synced_cookies_count = 0;
+        self.browser_synced_history_count = 0;
+        self.browser_synced_bookmarks_count = 0;
+        self.browser_synced_tabs_count = 0;
+        self.suppress_browser_sync_schedule = false;
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -1591,6 +1645,7 @@ pub struct VaultPullReport {
     pub passwords_applied: usize,
     pub cookies_applied: usize,
     pub ai_oauth_bundle: Option<AiOauthVaultBundle>,
+    pub browser_sync: super::shell_browser_sync::BrowserSyncPullApplyData,
 }
 
 /// Summary of sealed & uploaded E2EE vault items.
@@ -1600,6 +1655,7 @@ pub struct VaultPushReport {
     pub passwords_pushed: usize,
     pub cookies_pushed: usize,
     pub ai_oauth_pushed: bool,
+    pub browser_sync: super::shell_browser_sync::BrowserSyncPushCounts,
 }
 
 pub fn user_bot_browser_dir(preferences_dir: &Path, user_id: u64) -> PathBuf {
@@ -2044,7 +2100,7 @@ pub async fn seal_and_put_vault_item_pinned(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn seal_and_put_vault_item_with_session(
+pub(crate) async fn seal_and_put_vault_item_with_session(
     client: &gpui_telegram_client::TelegramClient,
     pinned: Option<(&str, u64)>,
     key: &UnlockedUserVaultKey,
@@ -2107,7 +2163,7 @@ pub async fn pull_and_apply_user_vault_items(
     profiles_root: &Path,
     since_revision: i64,
 ) -> Result<VaultPullReport, String> {
-    pull_and_apply_user_vault_items_with_session(
+    pull_and_apply_user_vault_items_with_context(
         client,
         None,
         key,
@@ -2115,6 +2171,7 @@ pub async fn pull_and_apply_user_vault_items(
         vault,
         profiles_root,
         since_revision,
+        None,
     )
     .await
 }
@@ -2130,7 +2187,7 @@ pub async fn pull_and_apply_user_vault_items_pinned(
     profiles_root: &Path,
     since_revision: i64,
 ) -> Result<VaultPullReport, String> {
-    pull_and_apply_user_vault_items_with_session(
+    pull_and_apply_user_vault_items_with_context(
         client,
         Some((token, expected_epoch)),
         key,
@@ -2138,12 +2195,15 @@ pub async fn pull_and_apply_user_vault_items_pinned(
         vault,
         profiles_root,
         since_revision,
+        None,
     )
     .await
 }
 
+/// Pulls encrypted vault items and applies both legacy vault records and full Chrome-style
+/// browser sync domains when `browser_ctx` is provided.
 #[allow(clippy::too_many_arguments)]
-async fn pull_and_apply_user_vault_items_with_session(
+pub async fn pull_and_apply_user_vault_items_with_context(
     client: &gpui_telegram_client::TelegramClient,
     pinned: Option<(&str, u64)>,
     key: &UnlockedUserVaultKey,
@@ -2151,6 +2211,7 @@ async fn pull_and_apply_user_vault_items_with_session(
     vault: &CredentialVault,
     profiles_root: &Path,
     since_revision: i64,
+    browser_ctx: Option<&super::shell_browser_sync::BrowserSyncLocalContext>,
 ) -> Result<VaultPullReport, String> {
     let pulled = match pinned {
         Some((tok, epoch)) => {
@@ -2178,17 +2239,28 @@ async fn pull_and_apply_user_vault_items_with_session(
         if item.deleted {
             match category {
                 UserVaultCategory::Password => {
-                    let _ = vault.delete_credential_if_exists(&item.item_key);
+                    let allow = browser_ctx
+                        .map(|c| c.sync_prefs.sync_enabled && c.sync_prefs.sync_passwords)
+                        .unwrap_or(true);
+                    if allow {
+                        let _ = vault.delete_credential_if_exists(&item.item_key);
+                    }
                 }
                 UserVaultCategory::BrowserCookie => {
-                    if is_safe_profile_item_key(&item.item_key) {
+                    if item.item_key != bot_browser::browser_sync::BROWSER_SESSION_SYNC_ITEM_KEY
+                        && is_safe_profile_item_key(&item.item_key)
+                    {
                         let target_dir = profiles_root.join(&item.item_key);
                         if target_dir.exists() {
                             let _ = fs::remove_dir_all(&target_dir);
                         }
                     }
                 }
-                UserVaultCategory::AiOauth => {}
+                UserVaultCategory::AiOauth
+                | UserVaultCategory::BrowserHistory
+                | UserVaultCategory::BrowserBookmarks
+                | UserVaultCategory::BrowserTabs
+                | UserVaultCategory::BrowserSettings => {}
             }
             continue;
         }
@@ -2211,27 +2283,66 @@ async fn pull_and_apply_user_vault_items_with_session(
 
         match category {
             UserVaultCategory::Password => {
-                let record: VaultSyncCredentialPayload = serde_json::from_slice(&plaintext)
-                    .map_err(|e| format!("Corrupt password payload '{}': {e}", item.item_key))?;
-                if vault
-                    .import_from_sync(&record)
-                    .map_err(|e| format!("Vault import failed '{}': {e}", item.item_key))?
-                {
-                    report.passwords_applied += 1;
+                let allow = browser_ctx
+                    .map(|c| c.sync_prefs.sync_enabled && c.sync_prefs.sync_passwords)
+                    .unwrap_or(true);
+                if allow {
+                    let record: VaultSyncCredentialPayload = serde_json::from_slice(&plaintext)
+                        .map_err(|e| format!("Corrupt password payload '{}': {e}", item.item_key))?;
+                    if vault
+                        .import_from_sync(&record)
+                        .map_err(|e| format!("Vault import failed '{}': {e}", item.item_key))?
+                    {
+                        report.passwords_applied += 1;
+                    }
+                }
+            }
+            UserVaultCategory::BrowserCookie
+                if item.item_key == bot_browser::browser_sync::BROWSER_SESSION_SYNC_ITEM_KEY =>
+            {
+                if let Some(ctx) = browser_ctx {
+                    if super::shell_browser_sync::apply_pulled_browser_sync_item(
+                        category,
+                        &item.item_key,
+                        &plaintext,
+                        ctx,
+                        &mut report.browser_sync,
+                    )? {
+                        report.cookies_applied += 1;
+                    }
                 }
             }
             UserVaultCategory::BrowserCookie => {
-                if !is_safe_profile_item_key(&item.item_key) {
-                    return Err(format!(
-                        "Rejected unsafe browser_cookie item_key '{}'",
-                        item.item_key
-                    ));
+                let allow = browser_ctx
+                    .map(|c| c.sync_prefs.sync_enabled && c.sync_prefs.sync_sessions_and_cookies)
+                    .unwrap_or(true);
+                if allow {
+                    if !is_safe_profile_item_key(&item.item_key) {
+                        return Err(format!(
+                            "Rejected unsafe browser_cookie item_key '{}'",
+                            item.item_key
+                        ));
+                    }
+                    let target_dir = profiles_root.join(&item.item_key);
+                    BrowserProfileSnapshot::unpack_storage_dir(&plaintext, &target_dir).map_err(
+                        |e| format!("Failed unpacking cookie profile '{}': {e}", item.item_key),
+                    )?;
+                    report.cookies_applied += 1;
                 }
-                let target_dir = profiles_root.join(&item.item_key);
-                BrowserProfileSnapshot::unpack_storage_dir(&plaintext, &target_dir).map_err(
-                    |e| format!("Failed unpacking cookie profile '{}': {e}", item.item_key),
-                )?;
-                report.cookies_applied += 1;
+            }
+            UserVaultCategory::BrowserHistory
+            | UserVaultCategory::BrowserBookmarks
+            | UserVaultCategory::BrowserTabs
+            | UserVaultCategory::BrowserSettings => {
+                if let Some(ctx) = browser_ctx {
+                    let _ = super::shell_browser_sync::apply_pulled_browser_sync_item(
+                        category,
+                        &item.item_key,
+                        &plaintext,
+                        ctx,
+                        &mut report.browser_sync,
+                    )?;
+                }
             }
             UserVaultCategory::AiOauth => {
                 let bundle = AiOauthVaultBundle::from_json_bytes(&plaintext)
@@ -2255,7 +2366,7 @@ pub async fn push_all_local_vault_items(
     ai_bundle: Option<&AiOauthVaultBundle>,
     known_latest_rev: &mut i64,
 ) -> Result<VaultPushReport, String> {
-    push_all_local_vault_items_with_session(
+    push_all_local_vault_items_with_context(
         client,
         None,
         key,
@@ -2264,6 +2375,8 @@ pub async fn push_all_local_vault_items(
         profiles_root,
         ai_bundle,
         known_latest_rev,
+        None,
+        None,
     )
     .await
 }
@@ -2280,7 +2393,7 @@ pub async fn push_all_local_vault_items_pinned(
     ai_bundle: Option<&AiOauthVaultBundle>,
     known_latest_rev: &mut i64,
 ) -> Result<VaultPushReport, String> {
-    push_all_local_vault_items_with_session(
+    push_all_local_vault_items_with_context(
         client,
         Some((token, expected_epoch)),
         key,
@@ -2289,12 +2402,16 @@ pub async fn push_all_local_vault_items_pinned(
         profiles_root,
         ai_bundle,
         known_latest_rev,
+        None,
+        None,
     )
     .await
 }
 
+/// Pushes encrypted vault items and, when `browser_ctx` is provided, pushes all changed
+/// Chrome-style browser sync domains (sessions, history, bookmarks, open tabs, site settings).
 #[allow(clippy::too_many_arguments)]
-async fn push_all_local_vault_items_with_session(
+pub async fn push_all_local_vault_items_with_context(
     client: &gpui_telegram_client::TelegramClient,
     pinned: Option<(&str, u64)>,
     key: &UnlockedUserVaultKey,
@@ -2303,51 +2420,102 @@ async fn push_all_local_vault_items_with_session(
     profiles_root: &Path,
     ai_bundle: Option<&AiOauthVaultBundle>,
     known_latest_rev: &mut i64,
+    browser_ctx: Option<&super::shell_browser_sync::BrowserSyncLocalContext>,
+    mut fingerprints: Option<&mut HashMap<String, String>>,
 ) -> Result<VaultPushReport, String> {
     let mut report = VaultPushReport {
         latest_revision: *known_latest_rev,
         ..Default::default()
     };
 
-    let creds = vault
-        .export_all_for_sync()
-        .map_err(|e| format!("Failed exporting local credentials: {e}"))?;
-    for cred in creds {
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(&cred)
-                .map_err(|e| format!("Failed serializing credential payload: {e}"))?,
-        );
-        seal_and_put_vault_item_with_session(
-            client,
-            pinned,
-            key,
-            user_id,
-            UserVaultCategory::Password,
-            &cred.credential_id,
-            &bytes,
-            known_latest_rev,
-        )
-        .await?;
-        report.passwords_pushed += 1;
-    }
-
-    for (profile_key, dir_path) in collect_nonempty_profile_dirs(profiles_root, None) {
-        if let Ok(packed) =
-            BrowserProfileSnapshot::pack_storage_dir(&dir_path, None, MAX_PROFILE_BUNDLE_BYTES)
-        {
+    let sync_passwords = browser_ctx
+        .map(|c| c.sync_prefs.sync_enabled && c.sync_prefs.sync_passwords)
+        .unwrap_or(true);
+    if sync_passwords {
+        let creds = vault
+            .export_all_for_sync()
+            .map_err(|e| format!("Failed exporting local credentials: {e}"))?;
+        for cred in creds {
+            let bytes = Zeroizing::new(
+                serde_json::to_vec(&cred)
+                    .map_err(|e| format!("Failed serializing credential payload: {e}"))?,
+            );
+            let fp_key = format!("password:{}", cred.credential_id);
+            let fp = bot_browser::browser_sync::sync_payload_fingerprint_hex(&cred)
+                .unwrap_or_default();
+            let unchanged = fingerprints
+                .as_deref()
+                .and_then(|m| m.get(&fp_key))
+                .is_some_and(|prev| prev == &fp);
+            if unchanged {
+                continue;
+            }
             seal_and_put_vault_item_with_session(
                 client,
                 pinned,
                 key,
                 user_id,
-                UserVaultCategory::BrowserCookie,
-                &profile_key,
-                &packed,
+                UserVaultCategory::Password,
+                &cred.credential_id,
+                &bytes,
                 known_latest_rev,
             )
             .await?;
-            report.cookies_pushed += 1;
+            if let Some(ref mut map) = fingerprints {
+                map.insert(fp_key, fp);
+            }
+            report.passwords_pushed += 1;
         }
+    }
+
+    let sync_sessions = browser_ctx
+        .map(|c| c.sync_prefs.sync_enabled && c.sync_prefs.sync_sessions_and_cookies)
+        .unwrap_or(true);
+    if sync_sessions {
+        for (profile_key, dir_path) in collect_nonempty_profile_dirs(profiles_root, None) {
+            if let Ok(packed) =
+                BrowserProfileSnapshot::pack_storage_dir(&dir_path, None, MAX_PROFILE_BUNDLE_BYTES)
+            {
+                let fp_key = format!("legacy_profile:{profile_key}");
+                let fp = bot_browser::browser_sync::sync_payload_fingerprint_hex(&packed.as_slice())
+                    .unwrap_or_default();
+                let unchanged = fingerprints
+                    .as_deref()
+                    .and_then(|m| m.get(&fp_key))
+                    .is_some_and(|prev| prev == &fp);
+                if unchanged {
+                    continue;
+                }
+                seal_and_put_vault_item_with_session(
+                    client,
+                    pinned,
+                    key,
+                    user_id,
+                    UserVaultCategory::BrowserCookie,
+                    &profile_key,
+                    &packed,
+                    known_latest_rev,
+                )
+                .await?;
+                if let Some(ref mut map) = fingerprints {
+                    map.insert(fp_key, fp);
+                }
+                report.cookies_pushed += 1;
+            }
+        }
+    }
+
+    if let Some(ctx) = browser_ctx {
+        report.browser_sync = super::shell_browser_sync::push_browser_sync_categories_with_session(
+            client,
+            pinned,
+            key,
+            user_id,
+            ctx,
+            known_latest_rev,
+            fingerprints,
+        )
+        .await?;
     }
 
     if let Some(bundle) = ai_bundle {
@@ -2418,14 +2586,14 @@ pub fn project_credential_metas(records: Vec<VaultSyncCredentialPayload>) -> Vec
     metas
 }
 
-fn collect_credential_metas_from_vault(vault: &CredentialVault) -> Vec<CredentialMeta> {
+pub(crate) fn collect_credential_metas_from_vault(vault: &CredentialVault) -> Vec<CredentialMeta> {
     vault
         .export_all_for_sync()
         .map(project_credential_metas)
         .unwrap_or_default()
 }
 
-fn resolve_device_display_name() -> String {
+pub(crate) fn resolve_device_display_name() -> String {
     let host = gpui_telegram_client::detect_local_hostname();
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -2435,7 +2603,7 @@ fn resolve_device_display_name() -> String {
     }
 }
 
-fn current_epoch_ms() -> i64 {
+pub(crate) fn current_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -2453,7 +2621,9 @@ fn export_unmigrated_local_credentials_if_any(
         .unwrap_or_default()
 }
 
-async fn fetch_pending_device_sync_rows(fence: &ClientCallFence) -> Vec<PendingDeviceSyncRow> {
+pub(crate) async fn fetch_pending_device_sync_rows(
+    fence: &ClientCallFence,
+) -> Vec<PendingDeviceSyncRow> {
     match fence
         .client
         .device_sync_pending_with_token(&fence.token, fence.client_epoch)
@@ -2487,6 +2657,7 @@ struct UnlockedVaultRuntimeBundle {
     recovery_key: Option<Zeroizing<String>>,
     is_first_creation: bool,
     keychain_saved: bool,
+    kdf_alg: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2506,6 +2677,8 @@ async fn finalize_unlocked_vault_runtime(
     recovery_key: Option<Zeroizing<String>>,
     is_first_creation: bool,
     pull_from_cloud: bool,
+    browser_sync_ctx: Option<&super::shell_browser_sync::BrowserSyncLocalContext>,
+    kdf_alg: Option<String>,
 ) -> Result<UnlockedVaultRuntimeBundle, String> {
     fence
         .client
@@ -2555,15 +2728,15 @@ async fn finalize_unlocked_vault_runtime(
         .map_err(|e| format!("Session changed during vault open: {e}"))?;
 
     let mut pull_report = if pull_from_cloud {
-        pull_and_apply_user_vault_items_pinned(
+        pull_and_apply_user_vault_items_with_context(
             &fence.client,
-            &fence.token,
-            fence.client_epoch,
+            Some((&fence.token, fence.client_epoch)),
             &unlocked_key,
             user_id,
             &vault,
             &profiles_root,
             0,
+            browser_sync_ctx,
         )
         .await
         .unwrap_or_default()
@@ -2582,19 +2755,20 @@ async fn finalize_unlocked_vault_runtime(
                 );
             }
         }
-        // Cloud AI credential sync is disabled: keep browser cookies & passwords synced,
-        // never upload local AI OAuth/CLI credentials to cloud vault.
+        // Cloud AI credential sync is disabled: keep browser cookies, passwords, history,
+        // bookmarks, tabs, and settings synced; never upload local AI OAuth/CLI credentials.
         let mut known_rev = pull_report.latest_revision;
-        if let Ok(push_r) = push_all_local_vault_items_pinned(
+        if let Ok(push_r) = push_all_local_vault_items_with_context(
             &fence.client,
-            &fence.token,
-            fence.client_epoch,
+            Some((&fence.token, fence.client_epoch)),
             &unlocked_key,
             user_id,
             &vault,
             &profiles_root,
             None,
             &mut known_rev,
+            browser_sync_ctx,
+            None,
         )
         .await
         {
@@ -2625,6 +2799,7 @@ async fn finalize_unlocked_vault_runtime(
         recovery_key,
         is_first_creation,
         keychain_saved,
+        kdf_alg,
     })
 }
 
@@ -6194,6 +6369,7 @@ impl AppShell {
         let base_url = self.client.http_client.base_url.clone();
         let runtime = self.client.runtime().clone();
         let shared_cef_host = self.ensure_cef_host();
+        let local_browser_sync_ctx = self.build_browser_sync_local_context(user_id, cx);
 
         enum BootstrapOutcome {
             Unlocked(UnlockedVaultRuntimeBundle),
@@ -6275,6 +6451,7 @@ impl AppShell {
                                 .await;
                             }
                             let pull_from_cloud = existing_env.is_some();
+                            let kdf_alg = existing_env.as_ref().map(|e| e.kdf_alg.clone());
                             let bundle = finalize_unlocked_vault_runtime(
                                 &fence,
                                 user_id,
@@ -6291,6 +6468,8 @@ impl AppShell {
                                 None,
                                 false,
                                 pull_from_cloud,
+                                Some(&local_browser_sync_ctx),
+                                kdf_alg,
                             )
                             .await?;
                             return Ok::<_, String>(BootstrapOutcome::Unlocked(bundle));
@@ -6377,105 +6556,256 @@ impl AppShell {
                                     Some(recovery_key),
                                     true,
                                     false,
+                                    Some(&local_browser_sync_ctx),
+                                    Some(USER_VAULT_KDF_ALG_SPLIT_KEY_V2.to_string()),
                                 )
                                 .await?;
                                 Ok(BootstrapOutcome::Unlocked(bundle))
                             }
-                            Some(PendingAuthVaultBootstrap::PasswordlessDeviceOnly) => {
-                                let browser_dir_clone = user_browser_dir.clone();
-                                let scope_clone = scope_slug.clone();
-                                let (pre_exported, envelope, unlocked_key, recovery_key) =
-                                    tokio::task::spawn_blocking(move || -> Result<_, String> {
-                                        let pre_exported =
-                                            export_unmigrated_local_credentials_if_any(
-                                                &browser_dir_clone,
-                                                Some(&scope_clone),
-                                            );
-                                        let (env, key, ek) =
-                                            UserVaultCrypto::initialize_keychain_only(user_id)
-                                                .map_err(|e| {
-                                                    format!(
-                                                        "Device keychain vault initialization failed: {e}"
-                                                    )
-                                                })?;
-                                        Ok((pre_exported, env, Arc::new(key), ek))
-                                    })
-                                    .await
-                                    .map_err(|e| format!("vault init join error: {e}"))??;
-
-                                let env_dto = user_vault_envelope_to_proto(&envelope);
-                                fence
+                            Some(PendingAuthVaultBootstrap::PasswordlessDeviceOnly) | None => {
+                                // Chrome-style automatic account browser sync for passwordless
+                                // logins (Email OTP / Alipay QR / Passkey / OAuth) and restored
+                                // sessions: initialize `account_key_v1` backed by the server's
+                                // authenticated per-user wrap key so any future device automatically
+                                // restores cookies, passwords, history, bookmarks, tabs, and settings.
+                                let account_wrap_res = fence
                                     .client
-                                    .put_user_vault_envelope_with_token(
+                                    .get_user_vault_account_wrap_key_with_token(
                                         &fence.token,
                                         fence.client_epoch,
-                                        &env_dto,
                                     )
-                                    .await
-                                    .map_err(|e| {
-                                        format!("Failed uploading device_keychain_v2 envelope: {e}")
-                                    })?;
-
-                                let bundle = finalize_unlocked_vault_runtime(
-                                    &fence,
-                                    user_id,
-                                    &user_browser_dir,
-                                    &fabushi_dir,
-                                    Arc::clone(&shared_cef_host),
-                                    &base_url,
-                                    &cached_subs,
-                                    unlocked_key,
-                                    true,
-                                    false,
-                                    true,
-                                    pre_exported,
-                                    Some(recovery_key),
-                                    true,
-                                    false,
-                                )
-                                .await?;
-                                Ok(BootstrapOutcome::Unlocked(bundle))
-                            }
-                            None => {
-                                // Restored session without password bootstrap and no cloud envelope yet:
-                                // keep local orchestrator + Fabushi operational cleanly.
-                                let scope_clone = scope_slug.clone();
-                                let cef_for_orch = Arc::clone(&shared_cef_host);
-                                let (orch, host, local_subs, metas) =
-                                    tokio::task::spawn_blocking(move || -> Result<_, String> {
-                                        let vault = Arc::new(
-                                            open_default_local_vault(
-                                                &user_browser_dir.join("vault.db"),
-                                                &user_browser_dir.join("vault.key"),
-                                                Some(&scope_clone),
+                                    .await;
+                                if let Ok(wrap_resp) = account_wrap_res {
+                                    if let Ok(wrap_key) =
+                                        AccountSyncWrapKey::from_b64(&wrap_resp.wrap_key_b64)
+                                    {
+                                        let browser_dir_clone = user_browser_dir.clone();
+                                        let scope_clone = scope_slug.clone();
+                                        let (pre_exported, envelope, unlocked_key, recovery_key) =
+                                            tokio::task::spawn_blocking(
+                                                move || -> Result<_, String> {
+                                                    let pre_exported =
+                                                        export_unmigrated_local_credentials_if_any(
+                                                            &browser_dir_clone,
+                                                            Some(&scope_clone),
+                                                        );
+                                                    let (env, key, ek) =
+                                                        UserVaultCrypto::initialize_with_account_key(
+                                                            user_id,
+                                                            &wrap_key,
+                                                        )
+                                                        .map_err(|e| {
+                                                            format!(
+                                                                "Account-key vault initialization failed: {e}"
+                                                            )
+                                                        })?;
+                                                    Ok((pre_exported, env, Arc::new(key), ek))
+                                                },
                                             )
-                                            .map_err(|e| format!("local vault open error: {e}"))?,
-                                        );
-                                        let metas = collect_credential_metas_from_vault(&vault);
-                                        let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
-                                            OrchestratorConfig::new(&user_browser_dir),
-                                            vault,
-                                            cef_for_orch,
-                                        ));
-                                        let subs = cached_subs;
-                                        let host =
-                                            build_local_fabushi_host(&fabushi_dir, Arc::clone(&orch))
+                                            .await
+                                            .map_err(|e| format!("vault init join error: {e}"))??;
+
+                                        let env_dto = user_vault_envelope_to_proto(&envelope);
+                                        if fence
+                                            .client
+                                            .put_user_vault_envelope_with_token(
+                                                &fence.token,
+                                                fence.client_epoch,
+                                                &env_dto,
+                                            )
+                                            .await
+                                            .is_ok()
+                                        {
+                                            let bundle = finalize_unlocked_vault_runtime(
+                                                &fence,
+                                                user_id,
+                                                &user_browser_dir,
+                                                &fabushi_dir,
+                                                Arc::clone(&shared_cef_host),
+                                                &base_url,
+                                                &cached_subs,
+                                                unlocked_key,
+                                                true,
+                                                false,
+                                                true,
+                                                pre_exported,
+                                                Some(recovery_key),
+                                                true,
+                                                false,
+                                                Some(&local_browser_sync_ctx),
+                                                Some(USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1.to_string()),
+                                            )
+                                            .await?;
+                                            return Ok(BootstrapOutcome::Unlocked(bundle));
+                                        }
+                                    }
+                                }
+
+                                // Graceful fallback for older servers without `/account-wrap-key`:
+                                if matches!(
+                                    auth_bootstrap,
+                                    Some(PendingAuthVaultBootstrap::PasswordlessDeviceOnly)
+                                ) {
+                                    let browser_dir_clone = user_browser_dir.clone();
+                                    let scope_clone = scope_slug.clone();
+                                    let (pre_exported, envelope, unlocked_key, recovery_key) =
+                                        tokio::task::spawn_blocking(
+                                            move || -> Result<_, String> {
+                                                let pre_exported =
+                                                    export_unmigrated_local_credentials_if_any(
+                                                        &browser_dir_clone,
+                                                        Some(&scope_clone),
+                                                    );
+                                                let (env, key, ek) =
+                                                    UserVaultCrypto::initialize_keychain_only(
+                                                        user_id,
+                                                    )
+                                                    .map_err(|e| {
+                                                        format!(
+                                                            "Device keychain vault initialization failed: {e}"
+                                                        )
+                                                    })?;
+                                                Ok((pre_exported, env, Arc::new(key), ek))
+                                            },
+                                        )
+                                        .await
+                                        .map_err(|e| format!("vault init join error: {e}"))??;
+
+                                    let env_dto = user_vault_envelope_to_proto(&envelope);
+                                    let kdf_alg = Some(envelope.kdf_alg.clone());
+                                    fence
+                                        .client
+                                        .put_user_vault_envelope_with_token(
+                                            &fence.token,
+                                            fence.client_epoch,
+                                            &env_dto,
+                                        )
+                                        .await
+                                        .map_err(|e| {
+                                            format!(
+                                                "Failed uploading device_keychain_v2 envelope: {e}"
+                                            )
+                                        })?;
+
+                                    let bundle = finalize_unlocked_vault_runtime(
+                                        &fence,
+                                        user_id,
+                                        &user_browser_dir,
+                                        &fabushi_dir,
+                                        Arc::clone(&shared_cef_host),
+                                        &base_url,
+                                        &cached_subs,
+                                        unlocked_key,
+                                        true,
+                                        false,
+                                        true,
+                                        pre_exported,
+                                        Some(recovery_key),
+                                        true,
+                                        false,
+                                        Some(&local_browser_sync_ctx),
+                                        kdf_alg,
+                                    )
+                                    .await?;
+                                    Ok(BootstrapOutcome::Unlocked(bundle))
+                                } else {
+                                    let scope_clone = scope_slug.clone();
+                                    let cef_for_orch = Arc::clone(&shared_cef_host);
+                                    let (orch, host, local_subs, metas) =
+                                        tokio::task::spawn_blocking(
+                                            move || -> Result<_, String> {
+                                                let vault = Arc::new(
+                                                    open_default_local_vault(
+                                                        &user_browser_dir.join("vault.db"),
+                                                        &user_browser_dir.join("vault.key"),
+                                                        Some(&scope_clone),
+                                                    )
+                                                    .map_err(|e| {
+                                                        format!("local vault open error: {e}")
+                                                    })?,
+                                                );
+                                                let metas =
+                                                    collect_credential_metas_from_vault(&vault);
+                                                let orch = Arc::new(
+                                                    BotBrowserOrchestrator::with_cef_host(
+                                                        OrchestratorConfig::new(&user_browser_dir),
+                                                        vault,
+                                                        cef_for_orch,
+                                                    ),
+                                                );
+                                                let subs = cached_subs;
+                                                let host = build_local_fabushi_host(
+                                                    &fabushi_dir,
+                                                    Arc::clone(&orch),
+                                                )
                                                 .ok();
-                                        Ok((orch, host, subs, metas))
+                                                Ok((orch, host, subs, metas))
+                                            },
+                                        )
+                                        .await
+                                        .map_err(|e| format!("local vault task error: {e}"))??;
+                                    Ok(BootstrapOutcome::LocalOnlyFallback {
+                                        orchestrator: orch,
+                                        host,
+                                        local_subs,
+                                        credential_metas: metas,
                                     })
-                                    .await
-                                    .map_err(|e| format!("local vault task error: {e}"))??;
-                                Ok(BootstrapOutcome::LocalOnlyFallback {
-                                    orchestrator: orch,
-                                    host,
-                                    local_subs,
-                                    credential_metas: metas,
-                                })
+                                }
                             }
                         },
                         Ok(resp) => {
                             let env_dto = resp.envelope.expect("checked Some above");
                             let envelope = user_vault_envelope_from_proto(&env_dto);
+
+                            // Chrome-style automatic cross-device unlock for `account_key_v1`:
+                            if envelope.kdf_alg == USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1 {
+                                if let Ok(wrap_resp) = fence
+                                    .client
+                                    .get_user_vault_account_wrap_key_with_token(
+                                        &fence.token,
+                                        fence.client_epoch,
+                                    )
+                                    .await
+                                {
+                                    if let Ok(wrap_key) =
+                                        AccountSyncWrapKey::from_b64(&wrap_resp.wrap_key_b64)
+                                    {
+                                        let env_clone = envelope.clone();
+                                        let acct_unlock = tokio::task::spawn_blocking(move || {
+                                            UserVaultCrypto::unlock_with_account_key(
+                                                user_id, &env_clone, &wrap_key,
+                                            )
+                                        })
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok());
+
+                                        if let Some(unlocked_key) = acct_unlock {
+                                            let bundle = finalize_unlocked_vault_runtime(
+                                                &fence,
+                                                user_id,
+                                                &user_browser_dir,
+                                                &fabushi_dir,
+                                                Arc::clone(&shared_cef_host),
+                                                &base_url,
+                                                &cached_subs,
+                                                Arc::new(unlocked_key),
+                                                true,
+                                                false,
+                                                false,
+                                                Vec::new(),
+                                                None,
+                                                false,
+                                                true,
+                                                Some(&local_browser_sync_ctx),
+                                                Some(USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1.to_string()),
+                                            )
+                                            .await?;
+                                            return Ok(BootstrapOutcome::Unlocked(bundle));
+                                        }
+                                    }
+                                }
+                            }
 
                             if let Some(PendingAuthVaultBootstrap::SplitKeyV2 {
                                 split_kek, ..
@@ -6523,6 +6853,8 @@ impl AppShell {
                                             None,
                                             false,
                                             true,
+                                            Some(&local_browser_sync_ctx),
+                                            Some(envelope.kdf_alg.clone()),
                                         )
                                         .await?;
                                         return Ok(BootstrapOutcome::Unlocked(bundle));
@@ -6746,6 +7078,7 @@ impl AppShell {
         let lang = self.active_lang_id();
         self.bot_browser.local_bootstrap_in_progress = false;
         self.bot_browser.unlocked_vault_key = Some(Arc::clone(&bundle.unlocked_key));
+        self.bot_browser.vault_kdf_alg = bundle.kdf_alg;
         self.bot_browser.vault_sync_revision = self
             .bot_browser
             .vault_sync_revision
@@ -6754,10 +7087,15 @@ impl AppShell {
         self.bot_browser.vault_custody_status = VaultCustodyStatus::UnlockedAndSynced;
         self.bot_browser.vault_keychain_saved = bundle.keychain_saved;
         self.bot_browser.vault_last_sync_at_ms = Some(current_epoch_ms());
+        let pulled_browser_items = bundle.pull_report.passwords_applied
+            + bundle.pull_report.cookies_applied
+            + bundle.pull_report.browser_sync.session_cookies_applied
+            + bundle.pull_report.browser_sync.history_applied
+            + bundle.pull_report.browser_sync.bookmarks_applied;
         self.bot_browser.vault_last_sync_count = bundle
             .credential_metas
             .len()
-            .max(bundle.pull_report.passwords_applied + bundle.pull_report.cookies_applied);
+            .max(pulled_browser_items);
         self.bot_browser.pending_device_sync = None;
         self.bot_browser.device_sync_poll_generation =
             self.bot_browser.device_sync_poll_generation.wrapping_add(1);
@@ -6808,6 +7146,14 @@ impl AppShell {
                     Some(discovered_subscriptions_fingerprint(&merged_subs));
             }
             self.attach_local_fabushi_host_with_cx(host, cx);
+        }
+        self.apply_browser_sync_pull_data_to_ui(bundle.pull_report.browser_sync, cx);
+        self.spawn_periodic_browser_sync_loop(cx);
+        if !bundle.is_first_creation {
+            self.schedule_debounced_browser_sync(
+                crate::views::browser::BrowserDataMutationKind::SessionAndHistory,
+                cx,
+            );
         }
         self.sync_vault_custody_to_settings(cx);
         self.sync_active_bot_execution_hud_to_stage(cx);
@@ -6870,6 +7216,7 @@ impl AppShell {
         let base_url = self.client.http_client.base_url.clone();
         let cached_subs = self.magpie_local.discovered_items.clone();
         let shared_cef_host = self.ensure_cef_host();
+        let local_browser_sync_ctx = self.build_browser_sync_local_context(user_id, cx);
         let poll_interval = if use_headless_file_keystore_directly() {
             Duration::from_millis(120)
         } else {
@@ -6959,6 +7306,7 @@ impl AppShell {
                                 let cef_host = Arc::clone(&shared_cef_host);
                                 let base_url = base_url.clone();
                                 let cached_subs = cached_subs.clone();
+                                let local_browser_sync_ctx = local_browser_sync_ctx.clone();
                                 async move {
                                     let unlocked_key = tokio::task::spawn_blocking(move || {
                                         keypair
@@ -6986,6 +7334,8 @@ impl AppShell {
                                         None,
                                         false,
                                         true,
+                                        Some(&local_browser_sync_ctx),
+                                        None,
                                     )
                                     .await
                                 }
@@ -7460,6 +7810,7 @@ impl AppShell {
                                 shell.bot_browser.vault_sync_revision.max(rev);
                         }
                         shell.sync_vault_custody_to_settings(cx);
+                        shell.sync_browser_settings_view(cx);
                     }
                     Err(err) => {
                         shell.show_non_chat_toast(err, 3200, cx);
@@ -7544,6 +7895,7 @@ impl AppShell {
                                 shell.bot_browser.vault_sync_revision.max(rev);
                         }
                         shell.sync_vault_custody_to_settings(cx);
+                        shell.sync_browser_settings_view(cx);
                         shell.show_non_chat_toast(
                             tr_str(
                                 lang,
@@ -7920,6 +8272,7 @@ impl AppShell {
         };
         let runtime = self.client.runtime().clone();
         let shared_cef_host = self.ensure_cef_host();
+        let local_browser_sync_ctx = self.build_browser_sync_local_context(user_id, cx);
 
         self.emit_local_vault_toast(
             active_chat_opt,
@@ -7989,6 +8342,7 @@ impl AppShell {
             };
 
             let envelope = user_vault_envelope_from_proto(&envelope_dto);
+            let envelope_kdf_alg = Some(envelope.kdf_alg.clone());
             let unlock_res = runtime
                 .spawn_blocking(move || -> Result<_, String> {
                 let unlocked = if let Some(pw) = passphrase {
@@ -8066,16 +8420,17 @@ impl AppShell {
                     let fence = fence.clone();
                     let unlocked_key = Arc::clone(&unlocked_key);
                     let vault = Arc::clone(&vault);
+                    let local_browser_sync_ctx = local_browser_sync_ctx.clone();
                     async move {
-                        let report = pull_and_apply_user_vault_items_pinned(
+                        let report = pull_and_apply_user_vault_items_with_context(
                             &fence.client,
-                            &fence.token,
-                            fence.client_epoch,
+                            Some((&fence.token, fence.client_epoch)),
                             &unlocked_key,
                             user_id,
                             &vault,
                             &profiles_root,
                             0,
+                            Some(&local_browser_sync_ctx),
                         )
                         .await?;
                         let pending = fetch_pending_device_sync_rows(&fence).await;
@@ -8113,15 +8468,21 @@ impl AppShell {
                                 Some(discovered_subscriptions_fingerprint(&local_subs));
                         }
                         shell.bot_browser.unlocked_vault_key = Some(unlocked_key);
+                        shell.bot_browser.vault_kdf_alg = envelope_kdf_alg;
                         shell.bot_browser.vault_sync_revision = report.latest_revision;
                         shell.bot_browser.vault_locked_needs_passphrase = false;
                         shell.bot_browser.vault_custody_status =
                             VaultCustodyStatus::UnlockedAndSynced;
                         shell.bot_browser.vault_keychain_saved = keychain_saved;
                         shell.bot_browser.vault_last_sync_at_ms = Some(current_epoch_ms());
+                        let pulled_browser_items = report.passwords_applied
+                            + report.cookies_applied
+                            + report.browser_sync.session_cookies_applied
+                            + report.browser_sync.history_applied
+                            + report.browser_sync.bookmarks_applied;
                         shell.bot_browser.vault_last_sync_count = credential_metas
                             .len()
-                            .max(report.passwords_applied + report.cookies_applied);
+                            .max(pulled_browser_items);
                         shell.bot_browser.vault_custody_status_note = None;
                         shell.bot_browser.pending_device_sync = None;
                         shell.bot_browser.device_sync_poll_generation =
@@ -8130,17 +8491,29 @@ impl AppShell {
                         shell.bot_browser.cached_credential_metas = credential_metas;
                         shell.attach_bot_browser_orchestrator(orch, cx);
                         shell.attach_local_fabushi_host_with_cx(host, cx);
+                        let history_cnt = report.browser_sync.history_applied;
+                        let bookmarks_cnt = report.browser_sync.bookmarks_applied;
+                        shell.apply_browser_sync_pull_data_to_ui(report.browser_sync, cx);
+                        shell.spawn_periodic_browser_sync_loop(cx);
                         shell.sync_vault_custody_to_settings(cx);
 
                         let msg = if lang.starts_with("zh") {
                             format!(
-                                "加密保险库已解锁并同步：导入 {} 条密码、{} 个浏览器 Cookie 会话（本机 {} 个 AI 凭据）",
-                                report.passwords_applied, report.cookies_applied, oauth_hydrated
+                                "加密保险库已解锁并同步：导入 {} 条密码、{} 个登录会话、{} 条历史、{} 个书签（本机 {} 个 AI 凭据）",
+                                report.passwords_applied,
+                                report.cookies_applied,
+                                history_cnt,
+                                bookmarks_cnt,
+                                oauth_hydrated
                             )
                         } else {
                             format!(
-                                "Encrypted vault unlocked & synced: {} password(s), {} cookie profile(s) ({} local AI account(s))",
-                                report.passwords_applied, report.cookies_applied, oauth_hydrated
+                                "Encrypted vault unlocked & synced: {} password(s), {} session(s), {} history, {} bookmark(s) ({} local AI account(s))",
+                                report.passwords_applied,
+                                report.cookies_applied,
+                                history_cnt,
+                                bookmarks_cnt,
+                                oauth_hydrated
                             )
                         };
                         shell.emit_local_vault_toast(active_chat_opt, msg.clone(), 3500, cx);
@@ -8194,10 +8567,8 @@ impl AppShell {
         };
         let boot_gen = self.bot_browser.vault_bootstrap_generation;
         let since_rev = self.bot_browser.vault_sync_revision;
-        let profiles_root = self
-            .ensure_fabushi_harness()
-            .bot_browser_dir(Some(user_id))
-            .join("profiles");
+        let local_browser_sync_ctx = self.build_browser_sync_local_context(user_id, cx);
+        let profiles_root = local_browser_sync_ctx.user_browser_dir.join("profiles");
         let runtime = self.client.runtime().clone();
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -8210,29 +8581,30 @@ impl AppShell {
                     let unlocked_key = Arc::clone(&unlocked_key);
                     let orch = Arc::clone(&orch);
                     async move {
-                        let pull_report = pull_and_apply_user_vault_items_pinned(
+                        let pull_report = pull_and_apply_user_vault_items_with_context(
                             &fence.client,
-                            &fence.token,
-                            fence.client_epoch,
+                            Some((&fence.token, fence.client_epoch)),
                             &unlocked_key,
                             user_id,
                             orch.vault(),
                             &profiles_root,
                             since_rev,
+                            Some(&local_browser_sync_ctx),
                         )
                         .await?;
-                        // Cloud AI credential sync is disabled: sync passwords & browser cookies only.
+                        // Cloud AI credential sync is disabled: sync passwords & all browser data.
                         let mut rev = pull_report.latest_revision;
-                        let push_report = push_all_local_vault_items_pinned(
+                        let push_report = push_all_local_vault_items_with_context(
                             &fence.client,
-                            &fence.token,
-                            fence.client_epoch,
+                            Some((&fence.token, fence.client_epoch)),
                             &unlocked_key,
                             user_id,
                             orch.vault(),
                             &profiles_root,
                             None,
                             &mut rev,
+                            Some(&local_browser_sync_ctx),
+                            None,
                         )
                         .await?;
                         let pending = fetch_pending_device_sync_rows(&fence).await;
@@ -8265,6 +8637,7 @@ impl AppShell {
                             .max(pull_r.passwords_applied + push_r.passwords_pushed);
                         shell.bot_browser.cached_credential_metas = metas;
                         shell.bot_browser.pending_device_approvals = pending;
+                        shell.apply_browser_sync_pull_data_to_ui(pull_r.browser_sync, cx);
                         shell.sync_vault_custody_to_settings(cx);
                         let msg = if lang.starts_with("zh") {
                             format!(
@@ -17364,6 +17737,7 @@ impl AppShell {
             busy_label: self.bot_browser.browser_settings_busy.clone(),
             available_models,
             extension: self.build_desktop_extension_snapshot(),
+            sync_status: self.build_browser_sync_status_snapshot(cx),
         };
         self.settings_router.update(cx, |router, rcx| {
             router.sync_browser_snapshot(snap, rcx);
@@ -17494,6 +17868,7 @@ impl AppShell {
         match ev {
             SettingsBrowserEvent::UpdatePrefs(prefs) => {
                 let prev_use_wk = self.effective_prefers_native_wkwebview();
+                let prev_sync = self.preferences.browser.sync.clone();
                 let next = prefs.clone();
                 self.update_preferences(cx, |p| {
                     p.browser = next.clone();
@@ -17525,6 +17900,29 @@ impl AppShell {
                 self.sync_browser_subagent_preferences_to_active_host();
                 self.sync_desktop_origin_policy_to_extension();
                 self.sync_browser_settings_view(cx);
+                if next.sync.sync_enabled && prev_sync != next.sync {
+                    self.trigger_browser_sync_now(true, false, cx);
+                } else {
+                    self.schedule_debounced_browser_sync(
+                        crate::views::browser::BrowserDataMutationKind::Settings,
+                        cx,
+                    );
+                }
+            }
+            SettingsBrowserEvent::SyncBrowserNow => {
+                self.trigger_browser_sync_now(true, true, cx);
+            }
+            SettingsBrowserEvent::EnableAccountAutoSync => {
+                self.enable_account_auto_sync_from_settings(cx);
+            }
+            SettingsBrowserEvent::OpenLoginForSync => {
+                self.open_login_modal(None, None, cx);
+            }
+            SettingsBrowserEvent::OpenPrivacyVaultSettings => {
+                self.navigate_settings_to(
+                    crate::views::settings::SettingsSectionType::PrivacySecurity,
+                    cx,
+                );
             }
             SettingsBrowserEvent::DownloadOrStartEngine => {
                 let host = self.ensure_cef_host();
@@ -17665,6 +18063,7 @@ impl AppShell {
                         let _ = weak.update(app, |shell, cx| {
                             shell.bot_browser.browser_settings_busy = None;
                             let is_zh = shell.active_lang_id().starts_with("zh");
+                            let imported_count = result.as_ref().map(|(c, _)| *c).unwrap_or(0);
                             shell.bot_browser.browser_settings_notice = Some(match result {
                                 Ok((count, bname)) => (
                                     false,
@@ -17683,6 +18082,17 @@ impl AppShell {
                                     },
                                 ),
                             });
+                            if imported_count > 0 {
+                                if let Some(ref bw) = shell.browser_workspace {
+                                    bw.update(cx, |w, wcx| {
+                                        w.hydrate_history_from_store(wcx);
+                                    });
+                                }
+                                shell.schedule_debounced_browser_sync(
+                                    crate::views::browser::BrowserDataMutationKind::ImportedData,
+                                    cx,
+                                );
+                            }
                             shell.sync_browser_settings_view(cx);
                         });
                     }
@@ -17697,6 +18107,9 @@ impl AppShell {
                     prompt: None,
                 });
                 let host = self.ensure_cef_host();
+                let user_browser_dir = self
+                    .ensure_fabushi_harness()
+                    .bot_browser_dir(self.session_sync.user_id);
                 let prefers_wk = self.effective_prefers_native_wkwebview();
                 #[cfg(target_os = "macos")]
                 let wk_backend_opt: Option<Arc<dyn bot_browser::BrowserSessionBackend>> =
@@ -17743,13 +18156,55 @@ impl AppShell {
                                 Err("no valid cookies found in file".to_string())
                             }
                             Ok(cookies) => {
+                                let converted_all: Vec<bot_browser::BrowserCookie> = cookies
+                                    .iter()
+                                    .map(BrowserWorkspace::wire_cookie_to_browser_cookie)
+                                    .collect();
+                                // Also persist imported cookies into the user-scoped default profile
+                                // store so cloud sync and cold WKWebView starts preserve them.
+                                {
+                                    let dir_persist = user_browser_dir.clone();
+                                    let cookies_persist = converted_all.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let store = bot_browser::BrowserProfileStore::new(&dir_persist);
+                                        let mut merged = store
+                                            .load_cookies("default", None)
+                                            .unwrap_or_default();
+                                        let now_secs = chrono::Utc::now().timestamp();
+                                        let now_ms = current_epoch_ms();
+                                        let imported_payload =
+                                            bot_browser::browser_sync::BrowserSessionSyncPayload {
+                                                schema_version: bot_browser::browser_sync::BROWSER_SYNC_SCHEMA_VERSION,
+                                                cookies: cookies_persist,
+                                                local_storage: std::collections::BTreeMap::new(),
+                                                cleared_before_ms: 0,
+                                                updated_at_ms: now_ms,
+                                            };
+                                        let existing_payload =
+                                            bot_browser::browser_sync::BrowserSessionSyncPayload {
+                                                schema_version: bot_browser::browser_sync::BROWSER_SYNC_SCHEMA_VERSION,
+                                                cookies: std::mem::take(&mut merged),
+                                                local_storage: std::collections::BTreeMap::new(),
+                                                cleared_before_ms: 0,
+                                                updated_at_ms: now_ms.saturating_sub(1),
+                                            };
+                                        let combined =
+                                            bot_browser::browser_sync::merge_session_payloads(
+                                                &existing_payload,
+                                                &imported_payload,
+                                                now_secs,
+                                            );
+                                        let _ = store.save_cookies(
+                                            "default",
+                                            None,
+                                            &combined.cookies,
+                                        );
+                                    })
+                                    .await;
+                                }
                                 let mut wk_imported: Option<usize> = None;
                                 if let Some(ref wk_backend) = wk_backend_opt {
-                                    let converted: Vec<bot_browser::BrowserCookie> = cookies
-                                        .iter()
-                                        .map(BrowserWorkspace::wire_cookie_to_browser_cookie)
-                                        .collect();
-                                    if let Ok(n) = wk_backend.import_cookies(&converted).await {
+                                    if let Ok(n) = wk_backend.import_cookies(&converted_all).await {
                                         wk_imported = Some(n);
                                     }
                                 }
@@ -17770,8 +18225,7 @@ impl AppShell {
                                 } else if let Some(n) = wk_imported {
                                     Ok(n as u32)
                                 } else {
-                                    Err("browser engine is not installed or running yet"
-                                        .to_string())
+                                    Ok(converted_all.len() as u32)
                                 }
                             }
                             Err(err) => Err(err),
@@ -17782,6 +18236,7 @@ impl AppShell {
                         let _ = weak.update(app, |shell, cx| {
                             shell.bot_browser.browser_settings_busy = None;
                             let is_zh = shell.active_lang_id().starts_with("zh");
+                            let imported_ok = res.as_ref().map(|n| *n > 0).unwrap_or(false);
                             shell.bot_browser.browser_settings_notice = Some(match res {
                                 Ok(n) => (
                                     false,
@@ -17800,6 +18255,12 @@ impl AppShell {
                                     },
                                 ),
                             });
+                            if imported_ok {
+                                shell.schedule_debounced_browser_sync(
+                                    crate::views::browser::BrowserDataMutationKind::ImportedData,
+                                    cx,
+                                );
+                            }
                             shell.refresh_browser_settings_async(cx);
                         });
                     }
@@ -17814,11 +18275,19 @@ impl AppShell {
                 let host = self.ensure_cef_host();
                 host.set_site_permission(origin, *permission, *setting);
                 self.sync_browser_settings_view(cx);
+                self.schedule_debounced_browser_sync(
+                    crate::views::browser::BrowserDataMutationKind::Settings,
+                    cx,
+                );
             }
             SettingsBrowserEvent::RemoveSitePermission { origin, permission } => {
                 let host = self.ensure_cef_host();
                 host.remove_site_permission(origin, *permission);
                 self.sync_browser_settings_view(cx);
+                self.schedule_debounced_browser_sync(
+                    crate::views::browser::BrowserDataMutationKind::Settings,
+                    cx,
+                );
             }
             SettingsBrowserEvent::ClearHistoryOnly => {
                 let host = self.ensure_cef_host();
@@ -17838,9 +18307,13 @@ impl AppShell {
                     },
                 ));
                 self.sync_browser_settings_view(cx);
+                self.trigger_browser_sync_now(true, false, cx);
             }
             SettingsBrowserEvent::ClearAllBrowsingData => {
                 let host = self.ensure_cef_host();
+                let user_browser_dir = self
+                    .ensure_fabushi_harness()
+                    .bot_browser_dir(self.session_sync.user_id);
                 let tokio_handle = self.client.runtime().handle().clone();
                 self.bot_browser.browser_settings_busy = Some(if is_zh {
                     "正在清除所有浏览数据…".to_string()
@@ -17853,18 +18326,30 @@ impl AppShell {
                     let (tx, rx) = futures::channel::oneshot::channel();
                     tokio_handle.spawn(async move {
                         let res = host.clear_browsing_data_async().await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let store = bot_browser::BrowserProfileStore::new(&user_browser_dir);
+                            let _ = store.save_cookies("default", None, &[]);
+                            let empty_ls = std::collections::BTreeMap::new();
+                            let _ = store.save_local_storage("default", None, &empty_ls);
+                        })
+                        .await;
                         let _ = tx.send(res);
                     });
                     if let Ok(res) = rx.await {
                         let _ = weak.update(app, |shell, cx| {
                             shell.bot_browser.browser_settings_busy = None;
+                            shell.bot_browser.browser_session_cleared_before_ms =
+                                current_epoch_ms();
+                            shell.bot_browser.browser_synced_cookies_count = 0;
                             if let Some(ref bw) = shell.browser_workspace {
                                 bw.update(cx, |w, wcx| {
                                     w.session.history.clear();
+                                    w.clear_synced_local_storage_cache();
                                     wcx.notify();
                                 });
                             }
                             let is_zh = shell.active_lang_id().starts_with("zh");
+                            let cleared_ok = res.is_ok();
                             shell.bot_browser.browser_settings_notice = Some(match res {
                                 Ok(_) => (
                                     false,
@@ -17885,6 +18370,9 @@ impl AppShell {
                                     },
                                 ),
                             });
+                            if cleared_ok {
+                                shell.trigger_browser_sync_now(true, false, cx);
+                            }
                             shell.refresh_browser_settings_async(cx);
                         });
                     }

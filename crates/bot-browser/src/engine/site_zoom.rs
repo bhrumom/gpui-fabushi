@@ -83,6 +83,40 @@ impl SiteZoomStore {
         }
     }
 
+    pub fn export_all(&self) -> std::collections::BTreeMap<String, f64> {
+        self.levels
+            .iter()
+            .filter_map(|(k, &v)| {
+                let z = clamp_zoom(v);
+                ((z - 1.0).abs() >= 0.001 && !k.trim().is_empty())
+                    .then(|| (k.trim().to_ascii_lowercase(), z))
+            })
+            .collect()
+    }
+
+    pub fn merge_from_sync(&mut self, remote: &std::collections::BTreeMap<String, f64>) -> usize {
+        let mut changed = 0usize;
+        for (site, &zoom) in remote {
+            let clean = site.trim().to_ascii_lowercase();
+            if clean.is_empty() || clean.len() > 255 {
+                continue;
+            }
+            let z = clamp_zoom(zoom);
+            if (z - 1.0).abs() < 0.001 {
+                if self.levels.remove(&clean).is_some() {
+                    changed += 1;
+                }
+            } else if self.levels.get(&clean).copied().is_none_or(|cur| (cur - z).abs() >= 0.001) {
+                self.levels.insert(clean, z);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.flush();
+        }
+        changed
+    }
+
     fn flush(&self) {
         let Some(ref path) = self.storage_path else {
             return;

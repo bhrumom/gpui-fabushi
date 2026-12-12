@@ -62,6 +62,9 @@ pub enum OpenBotBrowserIcon {
     Trash2,
     SelectElement,
     EyeOff,
+    Star,
+    StarFilled,
+    KeyRound,
 }
 
 fn stroke_poly(
@@ -898,6 +901,71 @@ fn paint_browser_icon(
                 ],
                 c,
             );
+        }
+        OpenBotBrowserIcon::Star => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (14.8, 8.8),
+                    (21.0, 9.7),
+                    (16.5, 14.0),
+                    (17.6, 20.2),
+                    (12.0, 17.2),
+                    (6.4, 20.2),
+                    (7.5, 14.0),
+                    (3.0, 9.7),
+                    (9.2, 8.8),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::StarFilled => {
+            fill_poly(
+                window,
+                o,
+                s,
+                &[
+                    (12.0, 3.0),
+                    (14.8, 8.8),
+                    (21.0, 9.7),
+                    (16.5, 14.0),
+                    (17.6, 20.2),
+                    (12.0, 17.2),
+                    (6.4, 20.2),
+                    (7.5, 14.0),
+                    (3.0, 9.7),
+                    (9.2, 8.8),
+                ],
+                c,
+            );
+        }
+        OpenBotBrowserIcon::KeyRound => {
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (8.0, 11.0),
+                    (10.5, 11.8),
+                    (11.5, 14.5),
+                    (10.5, 17.2),
+                    (8.0, 18.2),
+                    (5.5, 17.2),
+                    (4.5, 14.5),
+                    (5.5, 11.8),
+                    (8.0, 11.0),
+                ],
+                c,
+            );
+            stroke_poly(window, o, s, w, &[(10.8, 12.2), (19.5, 4.5)], c);
+            stroke_poly(window, o, s, w, &[(16.0, 7.5), (18.5, 10.0)], c);
+            stroke_poly(window, o, s, w, &[(18.5, 5.5), (20.5, 7.5)], c);
         }
     }
 }

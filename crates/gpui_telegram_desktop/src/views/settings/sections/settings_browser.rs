@@ -97,6 +97,27 @@ pub struct DesktopExtensionSnapshot {
     pub last_error: Option<String>,
 }
 
+/// Live Chrome-style account browser sync status displayed in `Settings > Browser`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserSyncStatusSnapshot {
+    pub authenticated: bool,
+    pub account_label: Option<String>,
+    pub vault_unlocked: bool,
+    pub vault_locked_needs_action: bool,
+    pub encryption_mode: Option<String>,
+    pub can_upgrade_to_account_auto_sync: bool,
+    pub syncing: bool,
+    pub last_sync_label: Option<String>,
+    pub last_sync_summary: Option<String>,
+    pub last_error: Option<String>,
+    pub cookies_count: usize,
+    pub passwords_count: usize,
+    pub history_count: usize,
+    pub bookmarks_count: usize,
+    pub open_tabs_count: usize,
+    pub permissions_count: usize,
+}
+
 /// Live browser snapshot pushed from `AppShell` into `SettingsBrowserSections`.
 #[derive(Clone, Debug, Default)]
 pub struct BrowserSettingsSnapshot {
@@ -110,12 +131,18 @@ pub struct BrowserSettingsSnapshot {
     pub available_models: Vec<String>,
     /// Live Fabushi Chrome Extension loopback bridge, approvals, and sign-in requests.
     pub extension: DesktopExtensionSnapshot,
+    /// Live Chrome-style account browser data synchronization status & counters.
+    pub sync_status: BrowserSyncStatusSnapshot,
 }
 
 /// Typed user actions emitted by `SettingsBrowserSections` up through `SettingsRouter` to `AppShell`.
 #[derive(Debug, Clone)]
 pub enum SettingsBrowserEvent {
     UpdatePrefs(BrowserPreferences),
+    SyncBrowserNow,
+    EnableAccountAutoSync,
+    OpenLoginForSync,
+    OpenPrivacyVaultSettings,
     DownloadOrStartEngine,
     RestartEngine,
     ReinstallEngine,
@@ -2853,8 +2880,386 @@ impl Render for SettingsBrowserSections {
             ),
         );
 
+        let sync_st = &self.snapshot.sync_status;
+        let sync_enabled = self.prefs.sync.sync_enabled;
+        let (sync_badge_text, sync_badge_color) = if !sync_st.authenticated {
+            (
+                tr_str(&lang, "未登录账号", "Not signed in").to_string(),
+                ob.text_muted(),
+            )
+        } else if sync_st.syncing {
+            (
+                tr_str(&lang, "正在同步…", "Syncing…").to_string(),
+                ob.accent(),
+            )
+        } else if sync_st.vault_locked_needs_action {
+            (
+                tr_str(&lang, "等待解锁或设备批准", "Unlock required").to_string(),
+                ob.warning(),
+            )
+        } else if !sync_enabled {
+            (
+                tr_str(&lang, "同步已暂停", "Sync paused").to_string(),
+                ob.text_muted(),
+            )
+        } else if sync_st.vault_unlocked {
+            (
+                tr_str(&lang, "已开启自动云同步", "Auto-sync active").to_string(),
+                ob.success(),
+            )
+        } else {
+            (
+                tr_str(&lang, "正在初始化同步…", "Initializing…").to_string(),
+                ob.accent(),
+            )
+        };
+
+        let sync_mode_desc = if !sync_st.authenticated {
+            tr_str(
+                &lang,
+                "登录 Fabushi 账号后，登录态、已保存密码、历史记录、书签、标签页与站点设置将像 Chrome 一样自动加密同步到所有设备。",
+                "Sign in to your Fabushi account to automatically sync website logins, passwords, history, bookmarks, open tabs, and settings across devices like Chrome.",
+            )
+            .to_string()
+        } else {
+            let acct = sync_st
+                .account_label
+                .as_deref()
+                .unwrap_or("Fabushi");
+            let mode = match sync_st.encryption_mode.as_deref() {
+                Some("account_key_v1") => {
+                    tr_str(&lang, "跨设备登录即自动恢复", "Auto-restore on sign-in")
+                }
+                Some("split_key_v2") => {
+                    tr_str(&lang, "零知识加密 · 密码登录自动恢复", "Zero-Knowledge · Auto-restore")
+                }
+                Some("device_keychain_v2") => {
+                    tr_str(&lang, "设备钥匙串保护", "Device keychain protected")
+                }
+                _ => tr_str(&lang, "加密账号云同步", "Encrypted account sync"),
+            };
+            let last_part = sync_st
+                .last_sync_label
+                .as_deref()
+                .map(|t| {
+                    if is_zh {
+                        format!(" · 上次同步 {t}")
+                    } else {
+                        format!(" · Last synced {t}")
+                    }
+                })
+                .unwrap_or_default();
+            format!("{acct} · {mode}{last_part}")
+        };
+
+        let sync_counts_line = if is_zh {
+            format!(
+                "登录态 {} 条 · 密码 {} 条 · 历史 {} 条 · 书签 {} 条 · 标签页 {} 个 · 权限 {} 条",
+                sync_st.cookies_count,
+                sync_st.passwords_count,
+                sync_st.history_count,
+                sync_st.bookmarks_count,
+                sync_st.open_tabs_count,
+                sync_st.permissions_count
+            )
+        } else {
+            format!(
+                "{} cookies · {} logins · {} history · {} bookmarks · {} tabs · {} site permissions",
+                sync_st.cookies_count,
+                sync_st.passwords_count,
+                sync_st.history_count,
+                sync_st.bookmarks_count,
+                sync_st.open_tabs_count,
+                sync_st.permissions_count
+            )
+        };
+
+        let mut sync_actions_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0));
+
+        if !sync_st.authenticated {
+            sync_actions_row = sync_actions_row.child(pill_button(
+                "settings-browser-sync-login-btn",
+                tr_str(&lang, "登录账号开启同步", "Sign In to Sync"),
+                true,
+                false,
+                false,
+                pal,
+                |this: &mut Self, _| {
+                    this.emit_event(SettingsBrowserEvent::OpenLoginForSync);
+                },
+                cx,
+            ));
+        } else if sync_st.vault_locked_needs_action {
+            sync_actions_row = sync_actions_row.child(pill_button(
+                "settings-browser-sync-unlock-btn",
+                tr_str(&lang, "前往隐私与安全解锁", "Unlock in Privacy & Security"),
+                true,
+                false,
+                false,
+                pal,
+                |this: &mut Self, _| {
+                    this.emit_event(SettingsBrowserEvent::OpenPrivacyVaultSettings);
+                },
+                cx,
+            ));
+        } else {
+            sync_actions_row = sync_actions_row.child(pill_button(
+                "settings-browser-sync-now-btn",
+                if sync_st.syncing {
+                    tr_str(&lang, "正在同步…", "Syncing…")
+                } else {
+                    tr_str(&lang, "立即同步", "Sync Now")
+                },
+                true,
+                false,
+                sync_st.syncing || !sync_enabled || !sync_st.vault_unlocked,
+                pal,
+                |this: &mut Self, _| {
+                    this.emit_event(SettingsBrowserEvent::SyncBrowserNow);
+                },
+                cx,
+            ));
+            if sync_st.can_upgrade_to_account_auto_sync {
+                sync_actions_row = sync_actions_row.child(pill_button(
+                    "settings-browser-sync-upgrade-btn",
+                    tr_str(
+                        &lang,
+                        "升级为新设备登录即自动恢复",
+                        "Enable Auto-Restore on New Devices",
+                    ),
+                    false,
+                    false,
+                    sync_st.syncing,
+                    pal,
+                    |this: &mut Self, _| {
+                        this.emit_event(SettingsBrowserEvent::EnableAccountAutoSync);
+                    },
+                    cx,
+                ));
+            }
+            sync_actions_row = sync_actions_row.child(pill_button(
+                "settings-browser-sync-vault-btn",
+                tr_str(&lang, "管理保管库与密码", "Manage Vault & Passwords"),
+                false,
+                false,
+                false,
+                pal,
+                |this: &mut Self, _| {
+                    this.emit_event(SettingsBrowserEvent::OpenPrivacyVaultSettings);
+                },
+                cx,
+            ));
+        }
+
+        let sync_header_row = div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(tg_icon_rgba(IconName::Lock, 15.0, ob.accent()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(
+                                        &lang,
+                                        "Fabushi 账号浏览器同步",
+                                        "Fabushi Account Browser Sync",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(rgba(((sync_badge_color.r * 255.0) as u32) << 24
+                                | ((sync_badge_color.g * 255.0) as u32) << 16
+                                | ((sync_badge_color.b * 255.0) as u32) << 8
+                                | 0x26))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(sync_badge_color)
+                            .child(sync_badge_text),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(pal.text_secondary))
+                    .child(sync_mode_desc),
+            )
+            .when(sync_st.authenticated, |col| {
+                col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(pal.text_secondary))
+                        .child(sync_counts_line),
+                )
+            })
+            .when_some(sync_st.last_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(ob.danger())
+                        .child(err),
+                )
+            })
+            .child(sync_actions_row)
+            .into_any_element();
+
+        let mut sync_card_rows: Vec<AnyElement> = vec![
+            sync_header_row,
+            settings_toggle_row(
+                IconName::Lock,
+                tr_str(&lang, "自动同步浏览器数据", "Auto-sync browser data"),
+                Some(tr_str(
+                    &lang,
+                    "开启后，登录同一 Fabushi 账号时自动恢复并持续同步已勾选的浏览器数据。",
+                    "Automatically restore and continuously sync selected browser data when signed into your Fabushi account.",
+                )),
+                self.prefs.sync.sync_enabled,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_enabled = !this.prefs.sync.sync_enabled;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ),
+        ];
+
+        if self.prefs.sync.sync_enabled {
+            sync_card_rows.push(settings_toggle_row(
+                IconName::CommunityGlobe,
+                tr_str(&lang, "网站登录状态（Cookie 与本地存储）", "Website Sign-ins (Cookies & LocalStorage)"),
+                Some(tr_str(
+                    &lang,
+                    "跨设备保持已登录的网站会话，切换设备后免重新登录。",
+                    "Keep active website login sessions synced across macOS, Windows, and Linux.",
+                )),
+                self.prefs.sync.sync_sessions_and_cookies,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_sessions_and_cookies =
+                        !this.prefs.sync.sync_sessions_and_cookies;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+            sync_card_rows.push(settings_toggle_row(
+                IconName::Lock,
+                tr_str(&lang, "已保存的账号密码与两步验证", "Saved Passwords & TOTP"),
+                Some(tr_str(
+                    &lang,
+                    "加密同步网站账号密码并在地址栏提供一键自动填充。",
+                    "Encrypt and sync website credentials with one-click address bar autofill.",
+                )),
+                self.prefs.sync.sync_passwords,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_passwords = !this.prefs.sync.sync_passwords;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+            sync_card_rows.push(settings_toggle_row(
+                IconName::ClockSending,
+                tr_str(&lang, "浏览历史记录", "Browsing History"),
+                Some(tr_str(
+                    &lang,
+                    "同步访问过的网页记录、地址栏自动补全与清除操作。",
+                    "Sync visited pages, omnibox suggestions, and clear-history actions.",
+                )),
+                self.prefs.sync.sync_history,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_history = !this.prefs.sync.sync_history;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+            sync_card_rows.push(settings_toggle_row(
+                IconName::FileDoc,
+                tr_str(&lang, "书签", "Bookmarks"),
+                Some(tr_str(
+                    &lang,
+                    "同步收藏的网页书签，在新标签页与书签菜单中实时可用。",
+                    "Sync bookmarked pages across the New Tab page and Bookmarks menu.",
+                )),
+                self.prefs.sync.sync_bookmarks,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_bookmarks = !this.prefs.sync.sync_bookmarks;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+            sync_card_rows.push(settings_toggle_row(
+                IconName::CommunityGlobe,
+                tr_str(&lang, "已打开与最近关闭的标签页", "Open & Recently Closed Tabs"),
+                Some(tr_str(
+                    &lang,
+                    "在新设备登录时自动恢复之前正在浏览的标签页。",
+                    "Restore your open browsing tabs automatically when signing in on a fresh device.",
+                )),
+                self.prefs.sync.sync_open_tabs,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_open_tabs = !this.prefs.sync.sync_open_tabs;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+            sync_card_rows.push(settings_toggle_row(
+                IconName::BotRobot,
+                tr_str(&lang, "站点权限、缩放比例与浏览器偏好", "Site Permissions, Zoom & Preferences"),
+                Some(tr_str(
+                    &lang,
+                    "同步网站权限、单站点缩放比例、默认搜索引擎与 AI 域名白名单。",
+                    "Sync per-site permissions, zoom levels, default search engine, and AI origin rules.",
+                )),
+                self.prefs.sync.sync_settings,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_settings = !this.prefs.sync.sync_settings;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+        }
+
         settings_container(pal)
             .when_some(notice_banner, |col, banner| col.child(banner))
+            .child(settings_section_block(
+                tr_str(&lang, "账号浏览器同步", "Account Browser Sync"),
+                Some(tr_str(
+                    &lang,
+                    "像 Chrome 一样，登录 Fabushi 账号即可在各设备自动同步并恢复登录态、密码、历史记录、书签与标签页。",
+                    "Automatically sync and restore website sessions, passwords, history, bookmarks, and tabs across devices when signed in.",
+                )),
+                pal,
+                settings_group_card(pal, sync_card_rows),
+            ))
             .child(settings_section_block(
                 tr_str(&lang, "内置浏览器引擎", "Built-in Browser Engine"),
                 Some(tr_str(

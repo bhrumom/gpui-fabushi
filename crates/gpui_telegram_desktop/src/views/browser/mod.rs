@@ -26,7 +26,8 @@ pub use agent_overlay::{
 pub use cdp_surface::{decode_png_to_render_image, map_point_contain, CdpViewportSurface};
 pub use design_mode::{
     contain_draw_rect, project_css_rect_to_overlay_px, project_norm_bp_to_overlay_px,
-    BrowserWorkspaceEvent, DesignHandoffTarget, DesignModePanelState, OverlayBoxPx,
+    BrowserDataMutationKind, BrowserWorkspaceEvent, DesignHandoffTarget, DesignModePanelState,
+    OverlayBoxPx,
 };
 pub use engine_surface::{
     bgra_frame_to_render_image, compute_surface_draw_rect, map_point_cef_surface,

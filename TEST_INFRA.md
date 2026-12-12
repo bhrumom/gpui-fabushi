@@ -5651,3 +5651,31 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` and `crates/browser-policy/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+### v2.58.0 — Chrome-Grade Automatic Cloud Browser Data Synchronization (2026-12-12, Append-Only)
+- **Scope**: Rebased cleanly atop `v2.57.6` (`ebc14106`) across protocol, server, client, `bot-browser`, and desktop (`gpui_telegram_desktop`):
+  - **Protocol / Server / Client (`gpui_telegram_proto/src/user_vault.rs`, `gpui_telegram_server/src/{routes/user_vault.rs,server.rs}`, `gpui_telegram_client/src/{net/api_user_vault.rs,client.rs}`)**:
+    - Added 4 encrypted browser sync categories (`browser_history`, `browser_bookmarks`, `browser_tabs`, `browser_settings`) alongside existing `password` and `browser_cookie` (`browser_profile_session_v1`).
+    - Added `USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1` (`account_key_v1`) and authenticated HKDF-SHA256 per-user wrap-key endpoint `GET /api/v1/fabushi/user-vault/account-wrap-key` (plus `/api/v1/user-vault/account-wrap-key` compat) returning `Cache-Control: no-store, private` and redacted `AccountWrapKeyResponse`.
+  - **Core Browser Sync Engine & Persistent Stores (`crates/bot-browser/src/{e2ee_sync.rs,browser_sync.rs,engine/bookmarks.rs,engine/history.rs,engine/site_zoom.rs,engine/prompts.rs,engine/host.rs}`)**:
+    - Implemented `AccountSyncWrapKey`, `UserVaultCrypto::{initialize_with_account_key, unlock_with_account_key, rewrap_root_key_with_account_key}`, emergency recovery key unlock for `account_key_v1`, and `split_key_v2` passphrase unlock.
+    - Added atomic `BookmarkStore` (`browser-bookmarks.json`) with LWW tombstone merge; upgraded `HistoryStore` (`browser-history.sqlite`) with `history_tombstones`, `history_meta` (`cleared_before_ms` watermark), `export_for_sync`, and `merge_from_sync`; added `export_all`/`merge_from_sync` to `SiteZoomStore` and `SitePermissions`.
+    - Added `browser_sync.rs` with zeroizing/redacted `BrowserSessionSyncPayload` (cookies + per-origin `localStorage`), loopback/probe cookie exclusion, `merge_session_payloads` honoring `cleared_before_ms` wipes, `sanitize_tabs_payload`, bounded gzip encode/decode (bomb-protected), and SHA-256 fingerprint dedup.
+  - **Cross-Engine Support, Bookmarks/Saved Logins UI & Automatic Bidirectional Sync (`crates/gpui_telegram_desktop/src/{app/preferences.rs,components/bots/macos_wkwebview.rs,views/browser/*,views/app_shell/{shell_browser_sync.rs,shell_bot_browser.rs,shell_orca.rs,shell_settings_sync.rs},views/shell.rs,views/settings/sections/{settings_browser.rs,settings_privacy_security.rs}}`)**:
+    - Implemented origin-checked bounded `import_local_storage` & `export_local_storage` on macOS native `WkWebViewBackend`, forwarded both on `SingleFlightNavBackend`, persisted visits from all engines (including macOS `WKWebView` & `RustCDP`) into `browser-history.sqlite`, eliminated the macOS first-load cookie preload race, and added Bookmark Star & Saved Logins Key popovers in the browser address bar.
+    - Added single-flight debounced sync on mutations, 120s periodic background sync, bounded 4s pre-logout push strictly prior to `revoke_session`, automatic `account_key_v1` login bootstrap, one-click legacy vault upgrade, and the Chrome-style `Account Browser Sync` panel in `Settings → Browser` (master + 6 category toggles, live counters, `Sync Now`).
+- **Automated Verification (`v2.58.0`, 114 / 114 tests PASS, 0 failures)**:
+  - `cargo test --offline -p gpui_telegram_proto --lib`: **54 / 54 PASS**.
+  - `cargo test --offline -p bot-browser --lib`: **43 / 43 PASS**.
+  - `cargo test --offline -p bot-browser --test browser_sync_tests --test e2ee_sync_tests`: **14 / 14 PASS** (`browser_sync_tests` 4/4, `e2ee_sync_tests` 10/10).
+  - `cargo test --offline -p gpui_telegram_server --test browser_sync_e2e -- --test-threads=2`: **1 / 1 PASS** (real Axum + SQLite 6-category sync + `account-wrap-key` + cross-account isolation).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_cloud_sync_e2e -- --test-threads=2`: **2 / 2 PASS** (legacy `BrowserPreferences` serde compat + Device A -> real HTTP vault -> Fresh Device B 6-domain restore, fingerprint dedup, clear-history & clear-all browsing data watermark propagation).
+  - `cargo check --locked --offline -p gpui_telegram_server --bin gpui_telegram_server -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` errors).
+- **Mandatory Delivery Guardrails (`v2.58.0`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

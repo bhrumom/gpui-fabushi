@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use bot_browser::{
     ActionOutcome, BrowserBackendKind, BrowserCookie, BrowserHealthReport, BrowserHealthState,
     BrowserPerformanceMetrics, BrowserSessionBackend, BrowserSnapshot, BrowserTransientEvent,
-    DomNodeSnapshot, ElementRect, FABUSHI_OBSERVER_BOOT_JS, KeyInputEvent,
+    DomNodeSnapshot, ElementRect, FABUSHI_OBSERVER_BOOT_JS, KeyInputEvent, LocalStorageMap,
     NavigationResult, NormalizedOrigin, PointerButton, PointerEventKind, PointerInputEvent,
     SameSitePolicy, SemanticLocator, SnapshotCaptureOptions, SnapshotScope, StepTimingMetric,
     ViewportMetrics, build_capture_snapshot_js_with_options, resolve_key_chord,
@@ -9068,6 +9068,149 @@ impl BrowserSessionBackend for WkWebViewBackend {
             res.as_ref().err().map(ToString::to_string),
         );
         res
+        })
+    }
+
+    fn import_local_storage<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        storage: &'life1 LocalStorageMap,
+    ) -> WkBoxFuture<'async_trait, Result<usize, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            const MAX_IMPORT_KEYS: usize = 512;
+            const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let cur_url = self.current_url().await?;
+            let cur_origin = NormalizedOrigin::parse(&cur_url).map_err(|e| {
+                BotBrowserError::InvalidOrigin(format!(
+                    "cannot import localStorage on non-HTTP(S) page '{cur_url}': {e}"
+                ))
+            })?;
+
+            let mut matching_entries: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            let mut total_bytes = 0usize;
+            for (raw_origin, entries) in storage {
+                let Ok(norm) = NormalizedOrigin::parse(raw_origin) else {
+                    continue;
+                };
+                if norm != cur_origin {
+                    continue;
+                }
+                for (k, v) in entries {
+                    if matching_entries.len() >= MAX_IMPORT_KEYS {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(k.len()).saturating_add(v.len());
+                    if total_bytes > MAX_IMPORT_BYTES {
+                        break;
+                    }
+                    matching_entries.insert(k.clone(), v.clone());
+                }
+            }
+
+            if matching_entries.is_empty() {
+                self.record_op(
+                    "import_local_storage",
+                    cur_origin.as_str(),
+                    started,
+                    true,
+                    None,
+                );
+                return Ok(0);
+            }
+
+            let entries_json = serde_json::to_string(&matching_entries)
+                .map_err(|e| BotBrowserError::Cdp(format!("failed serializing localStorage: {e}")))?
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            let script = format!(
+                r#"(() => {{
+  const entries = {entries_json};
+  let count = 0;
+  for (const [k, v] of Object.entries(entries)) {{
+    window.localStorage.setItem(k, String(v));
+    count++;
+  }}
+  return count;
+}})()"#
+            );
+            let val = self.eval_js(&script).await?;
+            let count = val
+                .as_u64()
+                .map(|n| n as usize)
+                .unwrap_or(matching_entries.len());
+            self.record_op(
+                "import_local_storage",
+                cur_origin.as_str(),
+                started,
+                true,
+                Some(format!("keys={count}")),
+            );
+            Ok(count)
+        })
+    }
+
+    fn export_local_storage<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> WkBoxFuture<'async_trait, Result<LocalStorageMap, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let cur_url = self.current_url().await?;
+            let cur_origin = NormalizedOrigin::parse(&cur_url).map_err(|e| {
+                BotBrowserError::InvalidOrigin(format!(
+                    "cannot export localStorage on non-HTTP(S) page '{cur_url}': {e}"
+                ))
+            })?;
+
+            let script = r#"(() => {
+  const out = {};
+  let totalBytes = 0;
+  const maxKeys = 512;
+  const maxBytes = 2 * 1024 * 1024;
+  const len = Math.min(window.localStorage.length || 0, maxKeys);
+  for (let i = 0; i < len; i++) {
+    const k = window.localStorage.key(i);
+    if (k === null) continue;
+    const v = window.localStorage.getItem(k);
+    if (v === null) continue;
+    totalBytes += k.length + v.length;
+    if (totalBytes > maxBytes) break;
+    out[k] = v;
+  }
+  return out;
+})()"#;
+            let val = self.eval_js(script).await?;
+            let mut entries = std::collections::BTreeMap::new();
+            if let Some(obj) = val.as_object() {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        entries.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let mut out = LocalStorageMap::new();
+            if !entries.is_empty() {
+                out.insert(cur_origin.as_str().to_string(), entries);
+            }
+            self.record_op(
+                "export_local_storage",
+                cur_origin.as_str(),
+                started,
+                true,
+                None,
+            );
+            Ok(out)
         })
     }
 

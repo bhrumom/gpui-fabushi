@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.58.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.58.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "new",
+          "items": [
+            "新增 Chrome 级账号云端浏览器自动同步：登录 Fabushi 账号后，在任意设备或重装后自动加密同步并还原内置浏览器的全部 6 大类核心数据——活跃网站登录态（Cookie 与同源 `localStorage`，兼容 macOS 原生 WKWebView、跨平台 CEF 156 与 RustCDP）、已保存站点密码与 TOTP、浏览历史（含单条删除墓碑与清除全部水位线）、持久化书签（支持地址栏星标收藏/取消与新标签页快捷入口）、打开的标签页与最近关闭标签页、以及站点权限/缩放比例与可移植浏览器偏好设置。",
+            "新增零门槛跨设备自动加密同步模式（`account_key_v1`）：首次登录自动初始化账号云同步并保留应急恢复密钥，新设备登录即可静默拉取并自动恢复全部浏览器登录状态与历史记录；存量设备密钥/口令保管库用户亦可在设置中一键无损升级。",
+            "浏览器地址栏新增「书签收藏（星标）」与「已保存登录信息（钥匙）」弹窗，支持一键添加/管理书签、按当前站点源安全保存登录凭据及表单自动填充，变更自动实时同步至云端账号。",
+            "「设置 → 浏览器」顶部新增 Chrome 风格「账号浏览器同步」控制面板，实时展示同步账号、模式、各类同步计数（Cookie/密码/历史/书签/标签页/权限）、支持总开关与 6 项独立分类开关及「立即同步」操作；退出登录前自动执行有界云端兜底推送。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 macOS 原生 WKWebView 浏览历史未落盘至 `browser-history.sqlite` 及首次加载网页前的 Cookie 预注入竞态问题，确保切换设备或重新登录后首次访问站点即可保持已登录状态。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "new",
+          "items": [
+            "Added Chrome-grade automatic account cloud browser sync: signing into your Fabushi account on any device (or after reinstalling) automatically restores all 6 encrypted browser data domains—active website login sessions (cookies + per-origin `localStorage` across macOS native WKWebView, cross-platform CEF 156, and RustCDP), saved website logins & TOTP secrets, browsing history (with per-URL tombstones and clear-all watermarks), persistent bookmarks, open & recently closed tabs, and site permissions, per-site zoom levels, and portable browser preferences.",
+            "Added zero-friction cross-device automatic encrypted sync (`account_key_v1`): automatically initializes and unlocks on sign-in while preserving an emergency recovery key, with one-click non-destructive upgrade for existing legacy vaults.",
+            "Added Bookmark Star and Saved Logins Key popovers directly in the browser address bar for one-click bookmarking, origin-scoped credential saving, and form autofill—automatically synced across devices.",
+            "Added a Chrome-style Account Browser Sync panel in `Settings → Browser` displaying live sync status, per-category counts, a master toggle plus 6 granular category toggles, a `Sync Now` trigger, and a bounded pre-logout flush before session revocation."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed macOS native WKWebView browsing visits not persisting to `browser-history.sqlite` and eliminated the first-load cookie preload race so restored site sessions are authenticated on the very first page load."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.57.6",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.6",

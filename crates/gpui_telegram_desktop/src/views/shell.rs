@@ -2206,6 +2206,7 @@ impl AppShell {
     /// Clears session credentials, tears down calls/overlays/Mini Apps, resets views into
     /// clean Guest Mode (without trapping on a login wall), and revokes the remote session token.
     pub fn logout(&mut self, cx: &mut Context<Self>) {
+        let pre_logout_browser_sync = self.prepare_pre_logout_browser_sync_job(cx);
         let token = self.session_sync.session_token.clone();
         let session_id = self.session_sync.session_id.clone();
         let active_scope = self.active_account_scope.clone().or_else(|| {
@@ -2262,7 +2263,14 @@ impl AppShell {
         if let (Some(token), Some(session_id)) = (token, session_id) {
             let http = client.http_client.clone();
             client.runtime().spawn(async move {
+                if let Some(sync_job) = pre_logout_browser_sync {
+                    sync_job.run_bounded().await;
+                }
                 let _ = http.revoke_session(&token, &session_id).await;
+            });
+        } else if let Some(sync_job) = pre_logout_browser_sync {
+            client.runtime().spawn(async move {
+                sync_job.run_bounded().await;
             });
         }
         cx.notify();

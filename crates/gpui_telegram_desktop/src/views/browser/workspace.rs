@@ -13,6 +13,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
+use bot_browser::browser_sync::{
+    BrowserTabsSyncPayload, SyncedBrowserTab, SyncedClosedBrowserTab,
+    browser_cookies_to_wire_cookies,
+};
 use bot_browser::e2ee_sync::UnlockedUserVaultKey;
 use bot_browser::engine::{CefEngineHost, CefHostUiEvent, EngineStatus};
 use bot_browser::orchestrator::BotBrowserOrchestrator;
@@ -20,10 +24,11 @@ use bot_browser::{
     import_cookies_from_chrome_sqlite, import_cookies_from_text, probe_local_chrome_cookies,
     ActionOutcome, AutomationScriptApp, BotBrowserError, BrowserBackendKind, BrowserControlMode,
     BrowserCookie, BrowserPerformanceMetrics, BrowserProfileStore, BrowserSessionBackend,
-    BrowserSnapshot, ChromeImportOptions, ChromeImportProbe, CredentialVault,
-    CredentialVaultSecretResolver, KeyInputEvent, NavigationResult, OffscreenFrameBuffer,
-    PointerInputEvent, ScriptAppMetadata, ScriptReplayReport, SemanticLocator,
-    SnapshotCaptureOptions, SystemChromeKeyProvider, VaultSecretResolver,
+    BrowserSnapshot, ChromeImportOptions, ChromeImportProbe, CredentialMeta, CredentialVault,
+    CredentialVaultSecretResolver, KeyInputEvent, LocalStorageMap, NavigationResult,
+    NormalizedOrigin, OffscreenFrameBuffer, PointerInputEvent, ScriptAppMetadata,
+    ScriptReplayReport, SemanticLocator, SnapshotCaptureOptions, SystemChromeKeyProvider,
+    VaultSecretResolver,
 };
 use chrono::Utc;
 use futures::channel::{mpsc, oneshot};
@@ -55,15 +60,15 @@ use crate::components::ui::{pop_last_char, sanitize_paste_text};
 use crate::theme::TdesktopThemePalette;
 use crate::views::browser::agent_overlay::AgentOverlayState;
 use crate::views::browser::design_mode::{
-    render_design_mode_overlay, render_design_mode_tab, BrowserWorkspaceEvent, DesignHandoffTarget,
-    DesignModePanelState,
+    render_design_mode_overlay, render_design_mode_tab, BrowserDataMutationKind,
+    BrowserWorkspaceEvent, DesignHandoffTarget, DesignModePanelState,
 };
 use crate::views::browser::login_import::LoginImportPopoverState;
 use crate::views::browser::openbot_session::{
     browser_address_url, browser_completion, browser_display_url, browser_suggestions,
-    format_teach_message_for_chat, BrowserDockUiState, BrowserSuggestion, BrowserTabEntry,
-    BrowserTabOwner, BrowserTeachUiState, BrowserViewCommand, OpenBotBrowserSession, TabPlacement,
-    BROWSER_NEW_TAB_URL,
+    format_teach_message_for_chat, BrowserDockUiState, BrowserHistoryEntry, BrowserSuggestion,
+    BrowserTabEntry, BrowserTabOwner, BrowserTeachUiState, BrowserViewCommand,
+    OpenBotBrowserSession, TabPlacement, BROWSER_HISTORY_LIMIT, BROWSER_NEW_TAB_URL,
 };
 use crate::views::browser::opencode_chrome::OpenCodeBrowserUiState;
 use crate::views::browser::recorder_panel::{
@@ -452,6 +457,28 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.import_cookies(cookies)
     }
 
+    fn import_local_storage<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        storage: &'life1 LocalStorageMap,
+    ) -> NavBoxFuture<'async_trait, Result<usize, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.import_local_storage(storage)
+    }
+
+    fn export_local_storage<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> NavBoxFuture<'async_trait, Result<LocalStorageMap, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.export_local_storage()
+    }
+
     fn dispatch_pointer_event<'life0, 'async_trait>(
         &'life0 self,
         event: PointerInputEvent,
@@ -672,6 +699,8 @@ pub enum ActiveBrowserInput {
     DialogPrompt,
     AuthUsername,
     AuthPassword,
+    SaveLoginUsername,
+    SaveLoginPassword,
     BrowserDockInput,
     ProfileName,
     CookieImport,
@@ -698,6 +727,8 @@ impl ActiveBrowserInput {
             | Self::DialogPrompt
             | Self::AuthUsername
             | Self::AuthPassword
+            | Self::SaveLoginUsername
+            | Self::SaveLoginPassword
             | Self::BrowserDockInput => None,
             Self::CopilotPrompt => Some(BrowserInspectorTab::Copilot),
             Self::DistillName
@@ -837,6 +868,17 @@ pub struct BrowserWorkspace {
     pub tab_text_snapshots: std::collections::HashMap<String, String>,
     pub drag_passthrough: bool,
     pub popover_passthrough: bool,
+    /// Pending synced `localStorage` entries by normalized origin, auto-injected on first visit.
+    synced_local_storage_cache: LocalStorageMap,
+    /// Normalized origins whose synced `localStorage` was already injected during this session.
+    hydrated_local_storage_origins: std::collections::HashSet<String>,
+    /// Deduplicates consecutive SQLite history writes for unchanged `(url, title)`.
+    last_persisted_history_entry: Option<(String, String)>,
+    /// Cached saved logins (`CredentialMeta`) for `saved_logins_cache_origin` (never holds secrets).
+    pub saved_logins_cache_origin: Option<String>,
+    pub saved_logins_cache: Vec<CredentialMeta>,
+    pub saved_login_status: Option<String>,
+    pub saved_login_error: Option<String>,
 }
 
 impl BrowserWorkspace {
@@ -904,7 +946,21 @@ impl BrowserWorkspace {
         })
         .detach();
 
-        let session = OpenBotBrowserSession::new_with_default_tab();
+        let mut session = OpenBotBrowserSession::new_with_default_tab();
+        let persisted_visits = cef_host.recent_history(BROWSER_HISTORY_LIMIT);
+        if !persisted_visits.is_empty() {
+            session.history = persisted_visits
+                .into_iter()
+                .map(|v| BrowserHistoryEntry {
+                    url: v.url,
+                    title: v.title,
+                    visits: v.visit_count.min(u32::MAX as u64).max(1) as u32,
+                })
+                .collect();
+        }
+        let synced_local_storage_cache = BrowserProfileStore::new(&config.data_dir)
+            .load_local_storage("default", None)
+            .unwrap_or_default();
         let initial_url = session
             .active_tab()
             .map(|t| t.url.clone())
@@ -1099,6 +1155,13 @@ impl BrowserWorkspace {
             tab_text_snapshots: std::collections::HashMap::new(),
             drag_passthrough: false,
             popover_passthrough: false,
+            synced_local_storage_cache,
+            hydrated_local_storage_origins: std::collections::HashSet::new(),
+            last_persisted_history_entry: None,
+            saved_logins_cache_origin: None,
+            saved_logins_cache: Vec::new(),
+            saved_login_status: None,
+            saved_login_error: None,
         }
     }
 
@@ -2318,6 +2381,12 @@ impl BrowserWorkspace {
             ActiveBrowserInput::AuthPassword => {
                 Some((&mut self.opencode_ui.auth_password_draft, false))
             }
+            ActiveBrowserInput::SaveLoginUsername => {
+                Some((&mut self.opencode_ui.save_login_username_draft, false))
+            }
+            ActiveBrowserInput::SaveLoginPassword => {
+                Some((&mut self.opencode_ui.save_login_password_draft, false))
+            }
             ActiveBrowserInput::BrowserDockInput => Some((&mut self.dock.draft, false)),
             ActiveBrowserInput::ProfileName => Some((&mut self.recorder.profile_draft, false)),
             ActiveBrowserInput::CookieImport => Some((&mut self.recorder.cookie_import_draft, true)),
@@ -2357,6 +2426,12 @@ impl BrowserWorkspace {
             ActiveBrowserInput::DialogPrompt => self.opencode_ui.dialog_prompt_draft.clone(),
             ActiveBrowserInput::AuthUsername => self.opencode_ui.auth_username_draft.clone(),
             ActiveBrowserInput::AuthPassword => self.opencode_ui.auth_password_draft.clone(),
+            ActiveBrowserInput::SaveLoginUsername => {
+                self.opencode_ui.save_login_username_draft.clone()
+            }
+            ActiveBrowserInput::SaveLoginPassword => {
+                self.opencode_ui.save_login_password_draft.clone()
+            }
             ActiveBrowserInput::BrowserDockInput => self.dock.draft.clone(),
             ActiveBrowserInput::ProfileName => self.recorder.profile_draft.clone(),
             ActiveBrowserInput::CookieImport => self.recorder.cookie_import_draft.clone(),
@@ -2613,6 +2688,13 @@ impl BrowserWorkspace {
                             }
                         }
                     }
+                    ActiveBrowserInput::SaveLoginUsername => {
+                        self.assign_active_input(ActiveBrowserInput::SaveLoginPassword);
+                        cx.notify();
+                    }
+                    ActiveBrowserInput::SaveLoginPassword => {
+                        self.save_current_origin_login(cx);
+                    }
                     ActiveBrowserInput::BrowserDockInput => {
                         self.submit_dock_message(cx);
                     }
@@ -2649,6 +2731,12 @@ impl BrowserWorkspace {
                     }
                     ActiveBrowserInput::AuthPassword => {
                         self.assign_active_input(ActiveBrowserInput::AuthUsername);
+                    }
+                    ActiveBrowserInput::SaveLoginUsername => {
+                        self.assign_active_input(ActiveBrowserInput::SaveLoginPassword);
+                    }
+                    ActiveBrowserInput::SaveLoginPassword => {
+                        self.assign_active_input(ActiveBrowserInput::SaveLoginUsername);
                     }
                     ActiveBrowserInput::DistillName => {
                         self.assign_active_input(ActiveBrowserInput::DistillVersion);
@@ -3807,6 +3895,7 @@ impl BrowserWorkspace {
         self.last_synced_cef_state_gen = state_gen;
 
         let mut fields_changed = !ui_events.is_empty();
+        let mut cef_finished_loading_url: Option<String> = None;
         if let Some(tab) = self.cef_host.tab(tid) {
             if !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case("about:blank") {
                 if self.current_url != tab.url {
@@ -3835,8 +3924,15 @@ impl BrowserWorkspace {
                 fields_changed = true;
             }
             if self.is_loading != tab.loading {
+                let was_loading = self.is_loading;
                 self.is_loading = tab.loading;
                 fields_changed = true;
+                if was_loading
+                    && !tab.loading
+                    && (tab.url.starts_with("http://") || tab.url.starts_with("https://"))
+                {
+                    cef_finished_loading_url = Some(tab.url.clone());
+                }
             }
             if let Some(ref err) = tab.load_error {
                 if self.last_error.as_deref() != Some(err.as_str()) {
@@ -3847,6 +3943,12 @@ impl BrowserWorkspace {
                 self.last_error = None;
                 fields_changed = true;
             }
+        }
+        if let Some(done_url) = cef_finished_loading_url {
+            self.maybe_inject_synced_local_storage_for_url(&done_url, cx);
+            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                kind: BrowserDataMutationKind::SessionAndHistory,
+            });
         }
         let mut bg_tabs_changed = false;
         let bg_pairs: Vec<(String, u64)> = self
@@ -5400,6 +5502,7 @@ impl BrowserWorkspace {
         if !url_snapshot.is_empty() {
             self.session.record_visit(&url_snapshot, &title_snapshot);
             self.session.record_title(&url_snapshot, &title_snapshot);
+            self.persist_visit_to_history_store(&url_snapshot, &title_snapshot);
         }
         self.reconcile_dock_auto_tuck();
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
@@ -5573,6 +5676,9 @@ impl BrowserWorkspace {
             self.last_error = None;
         }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+            kind: BrowserDataMutationKind::Tabs,
+        });
         cx.notify();
         Ok(tab_id)
     }
@@ -5830,6 +5936,9 @@ impl BrowserWorkspace {
             self.set_native_webview_hidden(true);
             self.sync_cdp_surface_interactivity(cx);
             cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                kind: BrowserDataMutationKind::Tabs,
+            });
             cx.emit(BrowserWorkspaceEvent::BackToChat {
                 open_browser_side_panel: true,
             });
@@ -5838,11 +5947,17 @@ impl BrowserWorkspace {
         }
         if self.session.active_tab_id != prev_active {
             if let Some(next_id) = self.session.active_tab_id.clone() {
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::Tabs,
+                });
                 let _ = self.activate_tab(&next_id, cx);
                 return closed;
             }
         }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+            kind: BrowserDataMutationKind::Tabs,
+        });
         cx.notify();
         closed
     }
@@ -6860,6 +6975,11 @@ impl BrowserWorkspace {
                             "Imported {imported} cookies ({total} total in profile '{}')",
                             this.active_profile_id
                         ));
+                        if imported > 0 {
+                            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                                kind: BrowserDataMutationKind::ImportedData,
+                            });
+                        }
                     }
                     Ok(Err(err)) | Err(err) => {
                         this.recorder.cookie_status_message = None;
@@ -6989,6 +7109,11 @@ impl BrowserWorkspace {
                         } else {
                             format!("Imported {count} sign-in cookies; reloading…")
                         });
+                        if count > 0 {
+                            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                                kind: BrowserDataMutationKind::ImportedData,
+                            });
+                        }
                         this.reload(cx);
                     }
                     Ok(Err(err)) | Err(err) => {
@@ -7048,6 +7173,11 @@ impl BrowserWorkspace {
                         this.recorder.cookie_status_message = Some(format!(
                             "Imported {imported} Chrome cookies ({total} total in profile)"
                         ));
+                        if imported > 0 {
+                            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                                kind: BrowserDataMutationKind::ImportedData,
+                            });
+                        }
                     }
                     Ok(Err(err)) | Err(err) => {
                         this.recorder.cookie_status_message = None;
@@ -7719,6 +7849,7 @@ impl BrowserWorkspace {
                     }
                     if url_valid {
                         self.session.record_visit(&url, "");
+                        self.persist_visit_to_history_store(&url, "");
                     }
                     notify_shell_tabs = true;
                     if is_active {
@@ -7745,8 +7876,14 @@ impl BrowserWorkspace {
                     let title_valid = !title.trim().is_empty()
                         && !title.trim().eq_ignore_ascii_case("about:blank");
                     if title_valid {
-                        if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
+                        let tab_url = if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
                             tab.title = title.clone();
+                            tab.url.clone()
+                        } else {
+                            String::new()
+                        };
+                        if !tab_url.is_empty() {
+                            self.persist_visit_to_history_store(&tab_url, &title);
                         }
                         notify_shell_tabs = true;
                         if is_active {
@@ -7845,6 +7982,17 @@ impl BrowserWorkspace {
             }
         }
         if tab_finished_loading || finished_loading {
+            if let Some(done_url) = self
+                .session
+                .tab_by_id(tab_id)
+                .map(|t| t.url.clone())
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                self.maybe_inject_synced_local_storage_for_url(&done_url, cx);
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::SessionAndHistory,
+                });
+            }
             if let Some(wv) = self.wkwebviews.get(tab_id) {
                 if wv.request_bgra_snapshot() {
                     self.wkwebview_last_warm_snap_attempt
@@ -8007,9 +8155,27 @@ impl BrowserWorkspace {
                 self.wkwebviews.insert(active_key.clone(), wv);
                 self.active_session_id = active_key.clone();
                 self.register_current_backend_with_registry(backend, cx);
-                if self.pending_profile_cookie_restore {
-                    self.pending_profile_cookie_restore = false;
-                    self.restore_active_profile_cookies(cx);
+                // Preload synced/profile cookies into `pending_wkwebview_cookies` so they are
+                // imported into WKHTTPCookieStore strictly BEFORE the first `wv.load_url(...)` call.
+                let should_preload_profile_cookies =
+                    self.pending_profile_cookie_restore || self.pending_wkwebview_cookies.is_none();
+                self.pending_profile_cookie_restore = false;
+                if should_preload_profile_cookies {
+                    let store = BrowserProfileStore::new(&self.data_dir);
+                    if let Ok(profile_cookies) = store.load_active_cookies(
+                        &self.active_profile_id,
+                        None,
+                        Utc::now().timestamp(),
+                    ) {
+                        if !profile_cookies.is_empty() {
+                            match self.pending_wkwebview_cookies.as_mut() {
+                                Some((existing, _)) => existing.extend(profile_cookies),
+                                None => {
+                                    self.pending_wkwebview_cookies = Some((profile_cookies, None));
+                                }
+                            }
+                        }
+                    }
                 }
                 self.spawn_wkwebview_listener_for_tab(active_key.clone(), wakeup_rx, cx);
 
@@ -8542,6 +8708,736 @@ impl BrowserWorkspace {
         cx.emit(BrowserWorkspaceEvent::SendDesignCaptureToChat { target, handoff });
         cx.notify();
         Ok(())
+    }
+
+    /// Persists a real `http://` or `https://` visit into `browser-history.sqlite` across ALL
+    /// engines (including macOS native WKWebView and RustCDP), deduplicating consecutive identical
+    /// `(url, title)` pairs and skipping loopback/internal URLs.
+    fn persist_visit_to_history_store(&mut self, url: &str, title: &str) {
+        let trimmed_url = url.trim();
+        if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
+            return;
+        }
+        if let Ok(origin) = NormalizedOrigin::parse(trimmed_url) {
+            if bot_browser::browser_sync::is_loopback_cookie_host(origin.host()) {
+                return;
+            }
+        }
+        let trimmed_title = title.trim();
+        if self
+            .last_persisted_history_entry
+            .as_ref()
+            .is_some_and(|(u, t)| u == trimmed_url && (trimmed_title.is_empty() || t == trimmed_title))
+        {
+            return;
+        }
+        self.last_persisted_history_entry =
+            Some((trimmed_url.to_string(), trimmed_title.to_string()));
+        self.cef_host
+            .record_history(trimmed_url, trimmed_title, None);
+    }
+
+    /// Rebuilds the in-memory omnibox/home-page history list from the persistent SQLite
+    /// `HistoryStore` (called at startup and after cloud sync merges history).
+    pub fn hydrate_history_from_store(&mut self, cx: &mut Context<Self>) {
+        let visits = self.cef_host.recent_history(BROWSER_HISTORY_LIMIT);
+        self.session.history = visits
+            .into_iter()
+            .map(|v| BrowserHistoryEntry {
+                url: v.url,
+                title: v.title,
+                visits: v.visit_count.min(u32::MAX as u64).max(1) as u32,
+            })
+            .collect();
+        cx.notify();
+    }
+
+    /// Returns whether the active tab's current HTTP(S) page is bookmarked.
+    pub fn is_current_page_bookmarked(&self) -> bool {
+        let cur = if !self.current_url.is_empty() {
+            self.current_url.as_str()
+        } else {
+            self.url_input.as_str()
+        };
+        let trimmed = cur.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return false;
+        }
+        self.cef_host.is_bookmarked(trimmed)
+    }
+
+    /// Toggles the bookmark state of the active tab's HTTP(S) page and emits a `Bookmarks` sync mutation.
+    pub fn toggle_current_page_bookmark(&mut self, cx: &mut Context<Self>) {
+        let cur = if !self.current_url.is_empty() {
+            self.current_url.clone()
+        } else {
+            self.url_input.clone()
+        };
+        let trimmed = cur.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return;
+        }
+        let title = self.page_title.trim().to_string();
+        let is_zh = self.language_id.starts_with("zh");
+        match self.cef_host.toggle_bookmark(trimmed, &title, None) {
+            Some((true, _)) => {
+                self.status_banner = Some(if is_zh {
+                    "已添加到书签并自动同步到账号".to_string()
+                } else {
+                    "Added to bookmarks (auto-synced to account)".to_string()
+                });
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::Bookmarks,
+                });
+            }
+            Some((false, _)) => {
+                self.status_banner = Some(if is_zh {
+                    "已从书签移除".to_string()
+                } else {
+                    "Removed from bookmarks".to_string()
+                });
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::Bookmarks,
+                });
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Removes a specific bookmarked URL and emits a `Bookmarks` sync mutation.
+    pub fn remove_bookmark_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.cef_host.remove_bookmark_by_url(url) {
+            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                kind: BrowserDataMutationKind::Bookmarks,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Exports user-owned open tabs and recently closed tabs into a portable cloud sync payload.
+    pub fn export_synced_tabs_payload(&self, device_name: &str) -> BrowserTabsSyncPayload {
+        let now_ms = Utc::now().timestamp_millis();
+        let persisted = self.capture_persisted_session_tabs();
+        let tabs = persisted
+            .tabs
+            .into_iter()
+            .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+            .map(|t| SyncedBrowserTab {
+                id: t.id,
+                url: t.url,
+                title: t.title,
+                nav_history: t.nav_history,
+                nav_index: t.nav_index,
+                profile_id: t.profile_id,
+                updated_at_ms: now_ms,
+            })
+            .collect();
+        let closed_tabs = persisted
+            .closed_tabs
+            .into_iter()
+            .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+            .map(|t| SyncedClosedBrowserTab {
+                url: t.url,
+                title: t.title,
+                closed_at_ms: now_ms,
+            })
+            .collect();
+        let payload = BrowserTabsSyncPayload {
+            schema_version: bot_browser::browser_sync::BROWSER_SYNC_SCHEMA_VERSION,
+            updated_at_ms: now_ms,
+            source_device: device_name.to_string(),
+            active_tab_id: persisted.active_tab_id,
+            tabs,
+            closed_tabs,
+        };
+        bot_browser::browser_sync::sanitize_tabs_payload(payload)
+    }
+
+    /// Restores cloud-synced open tabs and recently closed tabs ONLY when this device currently
+    /// has no active user web tabs (only the untouched default tab), so live browsing on the
+    /// current device is never unexpectedly overwritten.
+    pub fn apply_synced_tabs_if_empty(
+        &mut self,
+        payload: &BrowserTabsSyncPayload,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let has_real_local_tabs = self.session.tabs.iter().any(|t| {
+            let u = t.url.trim();
+            (u.starts_with("http://") || u.starts_with("https://")) && u != BROWSER_NEW_TAB_URL
+        });
+        if has_real_local_tabs && !self.has_only_untouched_default_tab() {
+            return 0;
+        }
+        let clean = bot_browser::browser_sync::sanitize_tabs_payload(payload.clone());
+        if clean.tabs.is_empty() && clean.closed_tabs.is_empty() {
+            return 0;
+        }
+        use crate::views::app_shell::tab_session_store::{
+            PersistedBrowserSession, PersistedBrowserTab, PersistedClosedBrowserTab,
+        };
+        let restored_count = clean.tabs.len();
+        if clean.tabs.is_empty() {
+            for (idx, ct) in clean.closed_tabs.iter().enumerate() {
+                if !self.session.closed_tabs.iter().any(|c| c.url == ct.url) {
+                    self.session.closed_tabs.push(
+                        crate::views::browser::openbot_session::ClosedBrowserTab {
+                            url: ct.url.clone(),
+                            title: ct.title.clone(),
+                            index: idx,
+                        },
+                    );
+                }
+            }
+            cx.notify();
+            return 0;
+        }
+        let tabs: Vec<PersistedBrowserTab> = clean
+            .tabs
+            .iter()
+            .map(|t| PersistedBrowserTab {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                url: t.url.clone(),
+                nav_history: if t.nav_history.is_empty() {
+                    vec![t.url.clone()]
+                } else {
+                    t.nav_history.clone()
+                },
+                nav_index: t.nav_index,
+                profile_id: if t.profile_id.trim().is_empty() {
+                    "default".to_string()
+                } else {
+                    t.profile_id.clone()
+                },
+                profile_hue: None,
+            })
+            .collect();
+        let user_ids: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
+        let closed_tabs: Vec<PersistedClosedBrowserTab> = clean
+            .closed_tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, ct)| PersistedClosedBrowserTab {
+                title: ct.title.clone(),
+                url: ct.url.clone(),
+                index: idx,
+                profile_id: None,
+                profile_hue: None,
+            })
+            .collect();
+        let persisted = PersistedBrowserSession {
+            tabs,
+            active_tab_id: clean.active_tab_id.clone(),
+            next_tab_seq: (restored_count as u64).saturating_add(1),
+            closed_tabs,
+            page_tabs_shown: restored_count > 1,
+            inspector_open: self.inspector_open,
+            inspector_tab: None,
+            user_task_space_tab_ids: user_ids,
+        };
+        self.restore_persisted_session_tabs(&persisted, cx);
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.notify();
+        restored_count
+    }
+
+    /// Returns all currently active live `BrowserSessionBackend` instances (for exporting live
+    /// cookies and `localStorage` during cloud sync).
+    pub fn live_sync_backends(&self) -> Vec<Arc<dyn BrowserSessionBackend>> {
+        let mut out: Vec<Arc<dyn BrowserSessionBackend>> = Vec::new();
+        if let Some(ref b) = self.active_backend {
+            out.push(Arc::clone(b));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for wv in self.wkwebviews.values() {
+                let b: Arc<dyn BrowserSessionBackend> = wv.backend();
+                if !out.iter().any(|existing| Arc::ptr_eq(existing, &b)) {
+                    out.push(b);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `(cef_tab_id, url)` pairs for currently open CEF HTTP(S) tabs so sync can export
+    /// live `localStorage` via `CefEngineHost::send_cdp_async`.
+    pub fn open_cef_http_tabs(&self) -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        for &cef_tid in self.tab_cef_ids.values() {
+            if let Some(tab) = self.cef_host.tab(cef_tid) {
+                let u = tab.url.trim();
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    out.push((cef_tid, u.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Applies cloud-synced cookies and `localStorage` into the active browser engines (CEF 156,
+    /// macOS native WKWebView, RustCDP) and schedules deferred injection for origins visited later.
+    pub fn apply_synced_cookies_and_storage(
+        &mut self,
+        cookies: Vec<BrowserCookie>,
+        local_storage: LocalStorageMap,
+        cx: &mut Context<Self>,
+    ) {
+        if !local_storage.is_empty() {
+            for (origin, entries) in local_storage {
+                if entries.is_empty() {
+                    continue;
+                }
+                let dst = self.synced_local_storage_cache.entry(origin.clone()).or_default();
+                let mut changed = false;
+                for (k, v) in entries {
+                    if dst.get(&k) != Some(&v) {
+                        dst.insert(k, v);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.hydrated_local_storage_origins.remove(&origin);
+                }
+            }
+        }
+
+        if !cookies.is_empty() {
+            let cef_host = Arc::clone(&self.cef_host);
+            let wire_cookies = browser_cookies_to_wire_cookies(&cookies);
+            let live_backends = self.live_sync_backends();
+            let cookies_for_backends = cookies.clone();
+            let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+
+            #[cfg(target_os = "macos")]
+            {
+                if self.wkwebviews.is_empty() {
+                    self.pending_profile_cookie_restore = true;
+                    match self.pending_wkwebview_cookies.as_mut() {
+                        Some((existing, _)) => existing.extend(cookies.clone()),
+                        None => self.pending_wkwebview_cookies = Some((cookies.clone(), None)),
+                    }
+                }
+            }
+
+            cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+                let _ = run_on_tokio(&handle, async move {
+                    if !wire_cookies.is_empty() && cef_host.is_connected() {
+                        let _ = cef_host.import_profile_cookies_async(wire_cookies).await;
+                    }
+                    for backend in live_backends {
+                        let _ = backend.import_cookies(&cookies_for_backends).await;
+                    }
+                })
+                .await;
+            })
+            .detach();
+        }
+
+        // If an HTTP(S) page is already open and matches synced localStorage, inject immediately.
+        let cur_url = if !self.current_url.is_empty() {
+            self.current_url.clone()
+        } else {
+            self.url_input.clone()
+        };
+        if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
+            self.maybe_inject_synced_local_storage_for_url(&cur_url, cx);
+        }
+    }
+
+    /// Clears cached cloud-synced `localStorage` and pending WKWebView restore cookies when the
+    /// user explicitly clears all browsing data.
+    pub fn clear_synced_local_storage_cache(&mut self) {
+        self.synced_local_storage_cache.clear();
+        self.hydrated_local_storage_origins.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_wkwebview_cookies = None;
+            self.pending_profile_cookie_restore = false;
+        }
+    }
+
+    /// Injects cached cloud-synced `localStorage` entries for `url`'s normalized origin once per
+    /// session when a page finishes loading (supports WKWebView, RustCDP, and CEF 156).
+    fn maybe_inject_synced_local_storage_for_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Ok(origin) = NormalizedOrigin::parse(url) else {
+            return;
+        };
+        let origin_str = origin.as_str().to_string();
+        if self.hydrated_local_storage_origins.contains(&origin_str) {
+            return;
+        }
+        let Some(entries) = self.synced_local_storage_cache.get(&origin_str).cloned() else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        self.hydrated_local_storage_origins
+            .insert(origin_str.clone());
+
+        let mut single_origin_map = LocalStorageMap::new();
+        single_origin_map.insert(origin_str.clone(), entries.clone());
+        let backend_opt = self.active_backend.clone();
+        let cef_target = (self.active_engine == BrowserEngineKind::CefEngine)
+            .then(|| self.active_cef_tab_id())
+            .flatten()
+            .map(|tid| (Arc::clone(&self.cef_host), tid));
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+
+        cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+            let _ = run_on_tokio(&handle, async move {
+                if let Some(backend) = backend_opt {
+                    if backend.import_local_storage(&single_origin_map).await.is_ok() {
+                        return;
+                    }
+                }
+                if let Some((cef_host, cef_tid)) = cef_target {
+                    if let Ok(entries_json) = serde_json::to_string(&entries) {
+                        let safe_json = entries_json
+                            .replace('\u{2028}', "\\u2028")
+                            .replace('\u{2029}', "\\u2029");
+                        let expected_origin =
+                            serde_json::to_string(&origin_str).unwrap_or_else(|_| "\"\"".into());
+                        let script = format!(
+                            r#"(() => {{
+  if (window.location.origin !== {expected_origin}) return 0;
+  const entries = {safe_json};
+  let n = 0;
+  for (const [k, v] of Object.entries(entries)) {{
+    if (window.localStorage.getItem(k) === null) {{
+      window.localStorage.setItem(k, String(v));
+      n++;
+    }}
+  }}
+  return n;
+}})()"#
+                        );
+                        let _ = cef_host
+                            .send_cdp_async(
+                                cef_tid,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": script,
+                                    "returnByValue": true
+                                }),
+                            )
+                            .await;
+                    }
+                }
+            })
+            .await;
+        })
+        .detach();
+    }
+
+    /// Loads saved logins (`CredentialMeta` only, no secrets) from `CredentialVault` for the
+    /// active tab's normalized origin to populate the Saved Logins popover.
+    pub fn refresh_saved_logins_for_current_origin(&mut self, cx: &mut Context<Self>) {
+        let cur = if !self.current_url.is_empty() {
+            self.current_url.clone()
+        } else {
+            self.url_input.clone()
+        };
+        let Ok(origin) = NormalizedOrigin::parse(&cur) else {
+            self.saved_logins_cache_origin = None;
+            self.saved_logins_cache.clear();
+            cx.notify();
+            return;
+        };
+        let origin_str = origin.as_str().to_string();
+        let orch = self.orchestrator.clone();
+        let unlocked_key = self.unlocked_vault_key.clone();
+        let data_dir = self.data_dir.clone();
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+        self.saved_login_error = None;
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let origin_for_task = origin_str.clone();
+            let res = run_on_tokio(&handle, async move {
+                tokio::task::spawn_blocking(move || -> Result<Vec<CredentialMeta>, String> {
+                    if let Some(orch) = orch {
+                        return orch
+                            .vault()
+                            .list_for_origin(&origin_for_task)
+                            .map_err(|e| e.to_string());
+                    }
+                    if let Some(key) = unlocked_key {
+                        let vault = CredentialVault::open(data_dir.join("vault.db"), key.as_ref())
+                            .map_err(|e| e.to_string())?;
+                        return vault
+                            .list_for_origin(&origin_for_task)
+                            .map_err(|e| e.to_string());
+                    }
+                    Ok(Vec::new())
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            })
+            .await;
+
+            let _ = weak.update(app, |this, cx| {
+                match res {
+                    Ok(Ok(metas)) => {
+                        this.saved_logins_cache_origin = Some(origin_str);
+                        this.saved_logins_cache = metas;
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        this.saved_login_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Saves the drafted username & password for the current page origin into `CredentialVault`,
+    /// clears the password draft immediately, and emits `BrowserDataMutated(Credentials)`.
+    pub fn save_current_origin_login(&mut self, cx: &mut Context<Self>) {
+        let is_zh = self.language_id.starts_with("zh");
+        let cur = if !self.current_url.is_empty() {
+            self.current_url.clone()
+        } else {
+            self.url_input.clone()
+        };
+        let Ok(origin) = NormalizedOrigin::parse(&cur) else {
+            self.saved_login_error = Some(if is_zh {
+                "仅支持为 HTTP/HTTPS 网站保存密码".to_string()
+            } else {
+                "Saved logins are only supported for HTTP/HTTPS sites".to_string()
+            });
+            cx.notify();
+            return;
+        };
+        let username = self.opencode_ui.save_login_username_draft.trim().to_string();
+        let password = zeroize::Zeroizing::new(std::mem::take(
+            &mut self.opencode_ui.save_login_password_draft,
+        ));
+        if username.is_empty() || password.is_empty() {
+            self.saved_login_error = Some(if is_zh {
+                "请输入用户名和密码".to_string()
+            } else {
+                "Enter both username and password".to_string()
+            });
+            cx.notify();
+            return;
+        }
+        let origin_str = origin.as_str().to_string();
+        let orch = self.orchestrator.clone();
+        let unlocked_key = self.unlocked_vault_key.clone();
+        let data_dir = self.data_dir.clone();
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+        self.saved_login_error = None;
+        self.saved_login_status = None;
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let origin_for_task = origin_str.clone();
+            let res = run_on_tokio(&handle, async move {
+                tokio::task::spawn_blocking(move || -> Result<Vec<CredentialMeta>, String> {
+                    if let Some(orch) = orch {
+                        orch.vault()
+                            .store_credential(
+                                &origin_for_task,
+                                &username,
+                                password.as_str(),
+                                None,
+                                None,
+                                None,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        return orch
+                            .vault()
+                            .list_for_origin(&origin_for_task)
+                            .map_err(|e| e.to_string());
+                    }
+                    if let Some(key) = unlocked_key {
+                        let vault = CredentialVault::open(data_dir.join("vault.db"), key.as_ref())
+                            .map_err(|e| e.to_string())?;
+                        vault
+                            .store_credential(
+                                &origin_for_task,
+                                &username,
+                                password.as_str(),
+                                None,
+                                None,
+                                None,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        return vault
+                            .list_for_origin(&origin_for_task)
+                            .map_err(|e| e.to_string());
+                    }
+                    Err("CredentialVault is locked or unavailable".to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            })
+            .await;
+
+            let _ = weak.update(app, |this, cx| {
+                let is_zh = this.language_id.starts_with("zh");
+                match res {
+                    Ok(Ok(metas)) => {
+                        this.saved_logins_cache_origin = Some(origin_str);
+                        this.saved_logins_cache = metas;
+                        this.opencode_ui.save_login_username_draft.clear();
+                        this.opencode_ui.save_login_password_draft.clear();
+                        this.saved_login_error = None;
+                        this.saved_login_status = Some(if is_zh {
+                            "已加密保存并自动同步到账号".to_string()
+                        } else {
+                            "Encrypted, saved, and queued for account sync".to_string()
+                        });
+                        cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                            kind: BrowserDataMutationKind::Credentials,
+                        });
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        this.saved_login_status = None;
+                        this.saved_login_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Decrypts a saved credential bound to the active tab's exact origin and autofills the
+    /// page's visible login form inputs (origin-checked inside the page as well).
+    pub fn autofill_saved_login(&mut self, credential_id: String, cx: &mut Context<Self>) {
+        let cur = if !self.current_url.is_empty() {
+            self.current_url.clone()
+        } else {
+            self.url_input.clone()
+        };
+        let Ok(origin) = NormalizedOrigin::parse(&cur) else {
+            return;
+        };
+        let origin_str = origin.as_str().to_string();
+        let orch = self.orchestrator.clone();
+        let unlocked_key = self.unlocked_vault_key.clone();
+        let data_dir = self.data_dir.clone();
+        let backend_opt = self.active_backend.clone();
+        let cef_target = (self.active_engine == BrowserEngineKind::CefEngine)
+            .then(|| self.active_cef_tab_id())
+            .flatten()
+            .map(|tid| (Arc::clone(&self.cef_host), tid));
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = run_on_tokio(&handle, async move {
+                let origin_for_decrypt = origin_str.clone();
+                let secret = tokio::task::spawn_blocking(move || {
+                    if let Some(orch) = orch {
+                        return orch
+                            .vault()
+                            .decrypt_for_origin(&credential_id, &origin_for_decrypt, None)
+                            .map_err(|e| e.to_string());
+                    }
+                    if let Some(key) = unlocked_key {
+                        let vault = CredentialVault::open(data_dir.join("vault.db"), key.as_ref())
+                            .map_err(|e| e.to_string())?;
+                        return vault
+                            .decrypt_for_origin(&credential_id, &origin_for_decrypt, None)
+                            .map_err(|e| e.to_string());
+                    }
+                    Err("CredentialVault is locked".to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+                let origin_json =
+                    serde_json::to_string(&origin_str).map_err(|e| e.to_string())?;
+                let user_json = zeroize::Zeroizing::new(
+                    serde_json::to_string(secret.username.as_str()).map_err(|e| e.to_string())?,
+                );
+                let pass_json = zeroize::Zeroizing::new(
+                    serde_json::to_string(secret.password.as_str()).map_err(|e| e.to_string())?,
+                );
+                let user_lit = user_json.as_str();
+                let pass_lit = pass_json.as_str();
+                let script = zeroize::Zeroizing::new(format!(
+                    r#"(() => {{
+  if (window.location.origin !== {origin_json}) return false;
+  const setNative = (el, val) => {{
+    if (!el) return false;
+    const proto = Object.getPrototypeOf(el);
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return true;
+  }};
+  const visible = (el) => el && !el.disabled && el.offsetParent !== null;
+  const passEl = Array.from(document.querySelectorAll('input[type="password"]')).find(visible)
+    || document.querySelector('input[type="password"]');
+  const userEl = Array.from(document.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="mail" i], input[name*="login" i], input[autocomplete="username"]')).find(visible);
+  let filled = false;
+  if (userEl) filled = setNative(userEl, {user_lit}) || filled;
+  if (passEl) filled = setNative(passEl, {pass_lit}) || filled;
+  return filled;
+}})()"#
+                ));
+                let mut ok = false;
+                if let Some(backend) = backend_opt {
+                    if let Ok(val) = backend.eval_js(&script).await {
+                        ok = val.as_bool().unwrap_or(true);
+                    }
+                }
+                if !ok {
+                    if let Some((cef_host, cef_tid)) = cef_target {
+                        if let Ok(val) = cef_host
+                            .send_cdp_async(
+                                cef_tid,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": script.as_str(),
+                                    "returnByValue": true
+                                }),
+                            )
+                            .await
+                        {
+                            ok = val
+                                .pointer("/result/value")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                        }
+                    }
+                }
+                Ok::<bool, String>(ok)
+            })
+            .await;
+
+            let _ = weak.update(app, |this, cx| {
+                let is_zh = this.language_id.starts_with("zh");
+                match res {
+                    Ok(Ok(true)) => {
+                        this.saved_login_error = None;
+                        this.saved_login_status = Some(if is_zh {
+                            "已自动填充登录表单".to_string()
+                        } else {
+                            "Autofilled login form".to_string()
+                        });
+                        this.opencode_ui.saved_logins_popover_open = false;
+                    }
+                    Ok(Ok(false)) => {
+                        this.saved_login_error = Some(if is_zh {
+                            "当前页面未检测到可填充的登录输入框".to_string()
+                        } else {
+                            "No visible login inputs found on this page".to_string()
+                        });
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        this.saved_login_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

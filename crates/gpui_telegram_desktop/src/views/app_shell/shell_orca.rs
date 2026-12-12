@@ -263,6 +263,16 @@ impl AppShell {
                     cx,
                 );
             }
+            BrowserWorkspaceEvent::BrowserDataMutated { kind } => {
+                self.schedule_debounced_browser_sync(*kind, cx);
+            }
+            BrowserWorkspaceEvent::OpenSyncSettings => {
+                self.navigate_settings_to(
+                    crate::views::settings::settings_type::SettingsSectionType::Browser,
+                    cx,
+                );
+                self.refresh_browser_settings_async(cx);
+            }
         }
     }
 }

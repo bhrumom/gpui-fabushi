@@ -2244,6 +2244,37 @@ impl TelegramClient {
         self.http_client.get_user_vault_envelope(token).await
     }
 
+    pub fn get_user_vault_account_wrap_key(
+        &self,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<
+            gpui_telegram_proto::user_vault::AccountWrapKeyResponse,
+            HttpClientError,
+        >,
+    > + Send
+    + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.get_user_vault_account_wrap_key_with_token(&token, expected_epoch)
+                .await
+        }
+    }
+
+    pub async fn get_user_vault_account_wrap_key_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+    ) -> std::result::Result<
+        gpui_telegram_proto::user_vault::AccountWrapKeyResponse,
+        HttpClientError,
+    > {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .get_user_vault_account_wrap_key(token)
+            .await
+    }
+
     pub fn put_user_vault_envelope<'a>(
         &'a self,
         envelope: &'a UserVaultKeyEnvelopeDto,

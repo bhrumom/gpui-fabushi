@@ -26,6 +26,17 @@ pub enum DesignHandoffTarget {
     BrowserCopilot,
 }
 
+/// Kind of browser data mutation emitted by [`BrowserWorkspace`] to schedule debounced account sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserDataMutationKind {
+    SessionAndHistory,
+    Bookmarks,
+    Tabs,
+    Settings,
+    Credentials,
+    ImportedData,
+}
+
 /// Typed event emitted by [`BrowserWorkspace`] for shell-level OpenBot Browser & Design Mode routing.
 #[derive(Debug, Clone)]
 pub enum BrowserWorkspaceEvent {
@@ -67,6 +78,13 @@ pub enum BrowserWorkspaceEvent {
         session_id: String,
         had_active_waiter: bool,
     },
+    /// Browser data changed (navigation/cookies/history, bookmarks, tabs, credentials, imports)
+    /// so `AppShell` can schedule automatic debounced cloud sync.
+    BrowserDataMutated {
+        kind: BrowserDataMutationKind,
+    },
+    /// User clicked the sync shortcut inside browser UI to view/manage account browser sync settings.
+    OpenSyncSettings,
 }
 
 /// Projected element rectangle in overlay-local pixels relative to `browser-cdp-viewport-host`.

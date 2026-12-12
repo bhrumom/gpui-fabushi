@@ -41,8 +41,8 @@ use gpui_telegram_agent::fabushi_bot::{
 };
 use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
 use gpui_telegram_agent::hermes::progress::{
-    HermesPlanStepStatus, extract_command_preview, extract_thought_title, human_step_label,
-    tool_review_label,
+    HermesPlanStepStatus, completed_step_label, enrich_completed_step_detail, extract_step_detail,
+    extract_thought_title, human_step_label, tool_review_label,
 };
 use gpui_telegram_agent::hermes::security::ApprovalMode;
 use gpui_telegram_agent::hermes::skills::{CreateSkillRequest, SkillOrigin};
@@ -1347,7 +1347,8 @@ pub(crate) fn build_local_desktop_host_context_section(
         "## Local Desktop Execution Surface (Pre-Bound)\n\
          - execution_surface: `local_desktop` (running directly in-process on the user's `{os_name}/{arch}` machine, NOT on a cloud server).\n\
          - default_computer_id: `{local_node_id}` (alias: `local`, already pre-bound to this desktop).\n\
-         - Both `terminal` and `computer_*` tools (`computer_windows`, `computer_window_state`, `computer_use`, `computer_exec`, `computer_screen`, `computer_verify_state`) run directly on THIS local computer.\n\
+         - **Websites & Web Logins -> Built-in Browser FIRST**: for opening, checking, or logging into websites/web portals (e.g. 微信公众号/微信公众平台 `mp.weixin.qq.com`, Gemini `gemini.google.com`, ChatGPT, Gmail, GitHub, etc.), ALWAYS use built-in `browser_*` tools (`browser_navigate`, `browser_tabs(action=\"create\", url=...)`, `browser_request_takeover`) directly — NEVER use `computer_launch_app` / `computer_window_state` / `terminal(osascript)` to control external Chrome/Safari unless the user explicitly asks to operate an external browser.\n\
+         - Both `terminal` and `computer_*` tools (`computer_windows`, `computer_window_state`, `computer_use`, `computer_exec`, `computer_screen`, `computer_verify_state`) run directly on THIS local computer for native desktop apps.\n\
          - Do NOT waste turns running `terminal(hostname; uname -a)` to check which machine you are on, and do NOT call `computer_status` or `computer_bind` before operating local apps/windows—call `computer_windows` / `computer_window_state` / `computer_use` directly."
     )
 }
@@ -9787,8 +9788,8 @@ impl AppShell {
                             } else {
                                 human_step_label(&tool_name, &arguments, is_zh)
                             };
-                        let cmd_preview = extract_command_preview(&tool_name, &arguments);
-                        let trace_label = cmd_preview
+                        let step_detail = extract_step_detail(&tool_name, &arguments);
+                        let trace_label = step_detail
                             .clone()
                             .unwrap_or_else(|| human_label.clone());
                         let trace_icon = tool_name_to_trace_icon(&tool_name);
@@ -9798,7 +9799,7 @@ impl AppShell {
                             id: tool_call_id.clone(),
                             kind: AgentStepKind::Progress,
                             label: human_label.clone(),
-                            detail: cmd_preview,
+                            detail: step_detail,
                             failed: false,
                             stderr: None,
                             memory_op: None,
@@ -9924,10 +9925,25 @@ impl AppShell {
                         let mut activity_step_detail: Option<String> = None;
                         if let Some((step_idx, sp_idx, start_ms)) = open_tools.remove(&tool_call_id)
                         {
+                            let mut finished_label_for_span: Option<String> = None;
                             if let Some(step) = live_steps.get_mut(step_idx) {
                                 step.duration_ms = Some(duration_ms);
                                 step.failed = !success;
                                 step.stderr = stderr_opt.clone();
+                                step.label = completed_step_label(
+                                    &step.label,
+                                    &tool_name,
+                                    &output,
+                                    success,
+                                    is_zh,
+                                );
+                                step.detail = enrich_completed_step_detail(
+                                    step.detail.as_deref(),
+                                    &tool_name,
+                                    &output,
+                                    success,
+                                );
+                                finished_label_for_span = Some(step.label.clone());
                                 activity_step_label = Some(step.label.clone());
                                 activity_step_detail = step.detail.clone();
                             }
@@ -9935,6 +9951,11 @@ impl AppShell {
                                 sp.end_ms = now_ms
                                     .max(start_ms.saturating_add(duration_ms.max(1)));
                                 sp.failed = !success;
+                                if let Some(lbl) = finished_label_for_span {
+                                    if sp.label.starts_with("正在") || sp.label.starts_with("Running ") {
+                                        sp.label = lbl;
+                                    }
+                                }
                                 if stderr_opt.is_some() {
                                     sp.detail = stderr_opt.clone();
                                 }
@@ -10187,6 +10208,13 @@ impl AppShell {
                             let dur = now_ms.saturating_sub(start_ms);
                             if let Some(step) = live_steps.get_mut(step_idx) {
                                 step.duration_ms.get_or_insert(dur);
+                                step.label = completed_step_label(
+                                    &step.label,
+                                    "",
+                                    "",
+                                    !step.failed,
+                                    is_zh,
+                                );
                             }
                             if let Some(sp) = trace_spans.get_mut(sp_idx) {
                                 sp.end_ms = now_ms.max(sp.start_ms.saturating_add(1));
@@ -17020,6 +17048,8 @@ mod local_routing_tests {
         assert!(section.contains("local_desktop"));
         assert!(section.contains("macos/aarch64"));
         assert!(section.contains("local:100500:dev-ts-90679b1f5f70b7bc"));
+        assert!(section.contains("browser_navigate"));
+        assert!(section.contains("browser_tabs"));
         assert!(section.contains("computer_windows"));
         assert!(LOCAL_BOOTSTRAP_PENDING_REASON_ZH.contains("初始化"));
     }

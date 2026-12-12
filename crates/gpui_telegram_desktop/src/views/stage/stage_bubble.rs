@@ -5254,9 +5254,10 @@ pub fn render_openbot_agent_step_list(
     scope_id: u64,
     steps: &[AgentStepEntry],
     palette: &TdesktopThemePalette,
-    _lang_id: &str,
+    lang_id: &str,
 ) -> AnyElement {
     let ob = palette.openbot_palette();
+    let is_zh = lang_id.starts_with("zh");
     let mut list = div()
         .id(SharedString::from(format!(
             "openbot-agent-steps-{}",
@@ -5276,9 +5277,20 @@ pub fn render_openbot_agent_step_list(
         .flex_col()
         .gap(px(5.0));
 
+    let last_idx = steps.len().saturating_sub(1);
     for (step_idx, step) in steps.iter().enumerate() {
+        let is_active_progress = step.kind == AgentStepKind::Progress
+            && !step.failed
+            && step.duration_ms.is_none()
+            && step_idx == last_idx;
+        let is_completed_progress =
+            step.kind == AgentStepKind::Progress && !step.failed && step.duration_ms.is_some();
         let (icon_kind, icon_color) = if step.failed {
             (OpenBotStageIcon::AlertCircle, ob.danger())
+        } else if is_active_progress {
+            (OpenBotStageIcon::Puzzle, ob.accent())
+        } else if is_completed_progress {
+            (OpenBotStageIcon::Check, ob.text_muted())
         } else {
             match step.kind {
                 AgentStepKind::Thinking => (OpenBotStageIcon::Sparkles, ob.text_muted()),
@@ -5290,6 +5302,25 @@ pub fn render_openbot_agent_step_list(
         };
         let is_thinking = step.kind == AgentStepKind::Thinking;
         let is_strike = step.is_strikethrough_memory();
+        let detail_opt = step
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != step.label.trim())
+            .map(ToString::to_string);
+        let duration_label = if let Some(ms) = step.duration_ms {
+            Some(if ms >= 1000 {
+                format!("{:.1}s", ms as f32 / 1000.0)
+            } else if ms > 0 {
+                format!("{ms}ms")
+            } else {
+                "<1ms".to_string()
+            })
+        } else if is_active_progress {
+            Some(if is_zh { "进行中…" } else { "Running…" }.to_string())
+        } else {
+            None
+        };
         list = list.child(
             div()
                 .w_full()
@@ -5313,28 +5344,44 @@ pub fn render_openbot_agent_step_list(
                                 .text_size(px(12.0))
                                 .when(is_thinking, |el| el.italic())
                                 .when(is_strike, |el| el.line_through())
+                                .when(is_active_progress, |el| el.font_weight(FontWeight::MEDIUM))
                                 .text_color(if step.failed {
                                     ob.danger()
+                                } else if is_active_progress {
+                                    ob.text_primary()
                                 } else {
                                     ob.text_secondary()
                                 })
                                 .child(step.label.clone()),
                         )
-                        .when_some(step.duration_ms.filter(|&ms| ms >= 100), |row, ms| {
-                            let d_lbl = if ms >= 1000 {
-                                format!("{:.1}s", ms as f32 / 1000.0)
-                            } else {
-                                format!("{ms}ms")
-                            };
+                        .when_some(duration_label, |row, d_lbl| {
                             row.child(
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(11.0))
-                                    .text_color(ob.text_dim())
+                                    .text_color(if is_active_progress {
+                                        ob.accent()
+                                    } else {
+                                        ob.text_dim()
+                                    })
                                     .child(d_lbl),
                             )
                         }),
                 )
+                .when_some(detail_opt, |col, detail| {
+                    col.child(
+                        div()
+                            .ml(px(18.0))
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.0))
+                            .text_color(ob.text_dim())
+                            .child(detail),
+                    )
+                })
                 .when_some(
                     step.stderr.as_ref().filter(|s| !s.trim().is_empty()),
                     |col, stderr| {

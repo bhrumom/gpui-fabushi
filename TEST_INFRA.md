@@ -5273,3 +5273,39 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+## Fabushi v2.52.2 Web-First Browser Routing, Bounded macOS AX/OCR & CUA Timeouts, and Clear Step Progress UI Verification (2026-12-12, Append-Only)
+
+- **Root-Cause Scope**: Rebased cleanly atop `v2.52.1` (`d7431081`), resolving the multi-site web login slowness, `computer_window_state` macOS hang, opaque `"正在执行 ..."` step cards, and stale floating CUA window title reported on macOS (`"登录微信公众号，还有登录 Gemini。"`).
+- **Core Engineering Fixes**:
+  1. **macOS Accessibility (AX) & Vision OCR Bounded Execution (`crates/fabushi_remote_engine/src/ax_platform/macos.rs`, `crates/fabushi_remote_engine/native/macos_screen_capture.m`)**:
+     - Added explicit per-element IPC timeout ceilings (`AX_LOOKUP_IPC_TIMEOUT_S = 0.5s`, `AX_ENABLE_IPC_TIMEOUT_S = 0.25s`, `AX_WALK_IPC_TIMEOUT_S = 0.25s`) and hard wall-clock deadlines (`AX_WALK_DEADLINE = 2.5s`, `WEB_AREA_FLUSH_DEADLINE = 250ms`) across `count_web_area_descendants`, `find_web_area_element`, `enable_chromium_electron_ax`, `flush_pending_web_updates`, `find_off_space_window_by_remote_token`, `focused_window`, `window_for_pid_and_id`, `perform_ax_path_action_for_window`, and recursive `walk_platform_node_list` / `capture_window_ax_tree*`.
+     - Added role-aware `copy_children_array_for_role` (`is_leaf_ax_role`, `is_row_container_role`) so leaf AX roles skip redundant `AXVisibleChildren`/`AXRows` IPC calls.
+     - Wrapped `fabushi_vision_ocr_rgba` (`VNImageRequestHandler performRequests`) in `dispatch_async` + `dispatch_semaphore_wait` with a hard **2.5s** ceiling and owned `NSData` pixel copying (`CGDataProviderCreateWithCFData`) so timed-out Vision tasks never access freed Rust buffers.
+  2. **Cancellable Async CUA Execution & Agent Tool-Loop Timeout Guards (`crates/gpui_telegram_client/src/net/api_computers.rs`, `crates/gpui_telegram_agent/src/hermes/mod.rs`)**:
+     - Added `run_blocking_cua_op_bounded` using `tokio::task::spawn_blocking` + `tokio::select!` against `CUA_READ_OP_TIMEOUT` (12s) / `CUA_WINDOW_STATE_TIMEOUT` (15s), `preemption.cancelled()`, and `LocalAi` cancellation across `ListApps`, `ListWindows`, `GetWindowState`, and `TargetedAction`.
+     - Added `resolve_tool_execution_timeout` and `execute_tool_call_with_timeout_guard` (30s fast CUA inspection, 60s CUA actions, 90s single-step browser tools, unbounded for interactive human takeover/sleep/shell/subagents; also unwraps `tool_call` meta-tool targets) across both parallel (`JoinSet`) and sequential dispatch paths.
+  3. **Web-First Built-In Browser Routing & Anti-False-WeChat Trigger (`crates/gpui_telegram_agent/src/hermes/{toolsets.rs,context.rs}`, `crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_browser.rs`)**:
+     - Expanded `active_progressive_scenes` `mentions_browser` triggers for web login/portal keywords (`登录`, `扫码`, `二维码`, `微信公众号`, `公众平台`, `gemini`, `chatgpt`, `gmail`, `mp.weixin.qq.com`, etc.) and stripped web-portal compounds (`微信公众号`/`微信公众平台`/`微信开放平台`/`微信支付商户`) before checking desktop `微信` in `mentions_computer`.
+     - Added Rule 0 (Web-First Routing & Fast Multi-Site Login) in `context.rs` + updated `computer_launch_app` tool schema and local desktop host context prompt to route web logins directly through `browser_navigate` + `browser_tabs(action="create", url=...)` + `browser_request_takeover` instead of automating external Chrome via `osascript`/CUA.
+  4. **Readable Step Timelines, Completion States & Live Floating CUA Title Sync (`crates/gpui_telegram_agent/src/hermes/progress.rs`, `crates/gpui_telegram_desktop/src/views/{app_shell/shell_bot_browser.rs,stage/stage_bubble.rs,app_shell/shell_floating_cua.rs}`)**:
+     - Added `extract_step_detail`, `completed_step_label`, and `enrich_completed_step_detail` with localized human-readable labels for all `computer_*` tools, `browser_tabs`, and `osascript` (including AppleScript target app extraction).
+     - Upgraded `render_openbot_agent_step_list` to show target detail subtitles, completed checkmark transitions (`OpenBotStageIcon::Check`), live active-step indicator (`进行中…` / `Running…`), sub-100ms durations, and dangling open-step cleanup on turn completion.
+     - Added `resolve_live_target_bounds_and_title` in `shell_floating_cua.rs` so the local floating CUA preview continuously syncs its displayed window/tab title as tabs change.
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=4`, `mold`, post-rebase atop `d7431081`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `fabushi_remote_engine --lib`: **16 / 16 PASS**.
+  - `gpui_telegram_client --lib api_computers::tests::bounded_blocking_cua_op_times_out_and_respects_local_ai_cancellation`: **1 / 1 PASS**.
+  - `gpui_telegram_agent --lib hermes::progress::tests`: **2 / 2 PASS**.
+  - `gpui_telegram_agent --lib hermes::toolsets::tests`: **8 / 8 PASS** (incl. `test_web_login_prompts_activate_browser_and_avoid_false_wechat_cua_match`).
+  - `gpui_telegram_agent --lib hermes::tests::test_resolve_tool_execution_timeout_guardrails`: **1 / 1 PASS**.
+  - `gpui_telegram_agent --test miniapp_famap_tests test_projected_tool_start_metadata_and_human_step_labels`: **1 / 1 PASS**.
+  - `gpui_telegram_desktop --lib local_host_node_id_and_execution_surface_prompt_are_prebound`: **1 / 1 PASS**.
+  - `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (verifying `whats_new_releases.json[0]["version"] == "2.52.2"` and zero legacy brand names).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **EXIT 0** (at `v2.52.2`, 28 workspace crates updated in `Cargo.lock`).
+- **Mandatory Delivery Guardrails (`v2.52.2`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

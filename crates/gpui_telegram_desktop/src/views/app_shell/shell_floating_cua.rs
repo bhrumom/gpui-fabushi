@@ -4036,8 +4036,8 @@ impl AppShell {
                                         })
                                     }
                                 });
-                                let refreshed_bounds = if should_refresh_bounds {
-                                    resolve_live_target_logical_bounds(&target_bg)
+                                let refreshed_meta = if should_refresh_bounds {
+                                    resolve_live_target_bounds_and_title(&target_bg)
                                 } else {
                                     None
                                 };
@@ -4056,7 +4056,7 @@ impl AppShell {
                                     res,
                                     decoded_frame,
                                     rx_wait,
-                                    refreshed_bounds,
+                                    refreshed_meta,
                                     cursors,
                                     cur_traj_rev,
                                     latest_traj,
@@ -4068,7 +4068,7 @@ impl AppShell {
                         wait_res,
                         decoded_opt,
                         next_rx,
-                        refreshed_bounds,
+                        refreshed_meta,
                         cursors,
                         cur_traj_rev,
                         latest_traj,
@@ -4081,10 +4081,16 @@ impl AppShell {
                     if let Some(ref df) = decoded_opt {
                         last_decoded_seq = df.seq;
                     }
+                    let mut live_window_meta: Option<(String, String)> = None;
                     if should_refresh_bounds {
                         last_bounds_refresh = Some(Instant::now());
-                        if refreshed_bounds.is_some() {
-                            cached_logical_bounds = refreshed_bounds;
+                        if let Some((bounds, app_name, title)) = refreshed_meta {
+                            if let Some(b) = bounds {
+                                cached_logical_bounds = Some(b);
+                            }
+                            if !app_name.is_empty() || !title.is_empty() {
+                                live_window_meta = Some((app_name, title));
+                            }
                         }
                     }
 
@@ -4112,6 +4118,32 @@ impl AppShell {
                                 st.target_idle = metrics.target_idle;
                                 if let Some(b) = live_logical_bounds {
                                     st.target_logical_bounds = Some(b);
+                                }
+                                if let Some((ref live_app, ref live_title)) = live_window_meta {
+                                    if let FloatingCuaSourceKind::LocalWindow {
+                                        app_name,
+                                        window_title,
+                                        ..
+                                    } = &mut st.source
+                                    {
+                                        if !live_app.is_empty() {
+                                            *app_name = live_app.clone();
+                                        }
+                                        if !live_title.is_empty() {
+                                            *window_title = live_title.clone();
+                                        }
+                                    }
+                                    if let StreamTargetKind::Window {
+                                        app_name, title, ..
+                                    } = &mut st.target
+                                    {
+                                        if !live_app.is_empty() {
+                                            *app_name = live_app.clone();
+                                        }
+                                        if !live_title.is_empty() {
+                                            *title = live_title.clone();
+                                        }
+                                    }
                                 }
                                 if !cursors.is_empty() {
                                     st.agent_cursors = cursors;
@@ -4569,6 +4601,12 @@ impl AppShell {
 /// Resolves live OS logical bounds (`[x, y, logical_w, logical_h]`) for a local `Window` or
 /// `Desktop` stream target so interactive Retina takeover clicks land at exact logical points.
 fn resolve_live_target_logical_bounds(target: &StreamTargetKind) -> Option<[i32; 4]> {
+    resolve_live_target_bounds_and_title(target).and_then(|(bounds, _, _)| bounds)
+}
+
+fn resolve_live_target_bounds_and_title(
+    target: &StreamTargetKind,
+) -> Option<(Option<[i32; 4]>, String, String)> {
     let engine = shared_remote_engine();
     match target {
         StreamTargetKind::Window { pid, window_id, .. } => engine
@@ -4577,8 +4615,14 @@ fn resolve_live_target_logical_bounds(target: &StreamTargetKind) -> Option<[i32;
             .ok()?
             .into_iter()
             .find(|w| w.window_id == *window_id)
-            .map(|w| w.bounds)
-            .filter(|b| b[2] > 0 && b[3] > 0),
+            .map(|w| {
+                let bounds = (w.bounds[2] > 0 && w.bounds[3] > 0).then_some(w.bounds);
+                (
+                    bounds,
+                    w.app_name.trim().to_string(),
+                    w.title.trim().to_string(),
+                )
+            }),
         StreamTargetKind::Desktop { display_id } => {
             let displays = engine.capture.list_displays().ok()?;
             let chosen = display_id
@@ -4587,7 +4631,11 @@ fn resolve_live_target_logical_bounds(target: &StreamTargetKind) -> Option<[i32;
                 .or_else(|| displays.first())?;
             let (lw, lh) = fabushi_remote_engine::input::effective_logical_dimensions(chosen);
             if lw > 0 && lh > 0 {
-                Some([chosen.origin_x, chosen.origin_y, lw as i32, lh as i32])
+                Some((
+                    Some([chosen.origin_x, chosen.origin_y, lw as i32, lh as i32]),
+                    String::new(),
+                    String::new(),
+                ))
             } else {
                 None
             }

@@ -47,9 +47,9 @@ pub use miniapp_studio_tools::{
     is_miniapp_studio_tool, miniapp_studio_tool_specs, review_consent_session_id,
 };
 pub use progress::{
-    HermesPlanStep, HermesPlanStepStatus, extract_command_preview, extract_thought_title,
-    human_step_label, is_meaningful_narration, parse_plan_steps_from_tool_result,
-    tool_review_label,
+    HermesPlanStep, HermesPlanStepStatus, completed_step_label, enrich_completed_step_detail,
+    extract_command_preview, extract_step_detail, extract_thought_title, human_step_label,
+    is_meaningful_narration, parse_plan_steps_from_tool_result, tool_review_label,
 };
 pub use watch_runtime::{
     BackgroundWatchTask, FileWatchCondition, RegisterBackgroundProcessRequest,
@@ -9183,7 +9183,8 @@ impl HermesEngine {
                                         arguments: args_val,
                                     };
                                     let res =
-                                        HermesToolExecutor::execute_call(&call, &ctx_clone).await;
+                                        execute_tool_call_with_timeout_guard(&call, &ctx_clone)
+                                            .await;
                                     (res, canonical)
                                 }
                                 Ok(non_obj) => {
@@ -9266,7 +9267,8 @@ impl HermesEngine {
                                 name: tc.name.clone(),
                                 arguments: args_val,
                             };
-                            let res = HermesToolExecutor::execute_call(&call, &tool_ctx).await;
+                            let res =
+                                execute_tool_call_with_timeout_guard(&call, &tool_ctx).await;
                             (res, canonical)
                         }
                         Ok(non_obj) => {
@@ -12244,6 +12246,94 @@ pub fn enrich_tool_start_args_for_event(
     }
 }
 
+/// Resolves the hard outer wall-clock timeout for a Hermes tool call so a hung OS AX/CUA or
+/// single-step browser RPC can never freeze a turn forever.
+///
+/// Returns `None` for interactive human-takeover tools, sleep/watch, shell/script execution
+/// (which enforce their own timeouts), and delegated subagents.
+pub(crate) fn resolve_tool_execution_timeout(tool_name: &str) -> Option<Duration> {
+    let norm = tool_name.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        // Human-blocking takeover / clarification / reactive sleep / self-timed tools.
+        "browser_request_takeover"
+        | "miniapp_request_takeover"
+        | "human_assist_qr"
+        | "vault_request_card"
+        | "clarify"
+        | "sleep_and_watch"
+        | "terminal"
+        | "execute_code"
+        | "process_exec"
+        | "computer_exec"
+        | "browser_subagent"
+        | "delegate_task"
+        | "workflow_manage"
+        | "distill_automation_workflow"
+        | "miniapp_request_official_review" => None,
+        // Fast desktop CUA inspection tools.
+        "computer_window_state"
+        | "computer_windows"
+        | "computer_list"
+        | "computer_status"
+        | "computer_capabilities"
+        | "computer_screen"
+        | "computer_clipboard" => Some(Duration::from_secs(30)),
+        // Desktop CUA action / verification tools.
+        "computer_use"
+        | "computer_run_steps"
+        | "computer_launch_app"
+        | "computer_window_manage"
+        | "computer_invoke_menu"
+        | "computer_verify_state" => Some(Duration::from_secs(60)),
+        // Single-step built-in browser tools (excluding takeover/subagent above).
+        _ if norm.starts_with("browser_") => Some(Duration::from_secs(90)),
+        _ => None,
+    }
+}
+
+async fn execute_tool_call_with_timeout_guard(
+    call: &HermesToolCall,
+    ctx: &HermesToolContext,
+) -> HermesToolResult {
+    let effective_name = if call.name == fabushi_harness::tools::catalog::META_TOOL_CALL {
+        call.arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(call.name.as_str())
+    } else {
+        call.name.as_str()
+    };
+
+    let Some(limit) = resolve_tool_execution_timeout(effective_name) else {
+        return HermesToolExecutor::execute_call(call, ctx).await;
+    };
+
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(limit, HermesToolExecutor::execute_call(call, ctx)).await {
+        Ok(res) => res,
+        Err(_) => {
+            let hint = if effective_name.eq_ignore_ascii_case("computer_window_state") {
+                " Hint: the target window may be busy or slow to answer Accessibility IPC; retry with capture_mode='vision' or include_accessibility_tree=false, or use built-in browser_* tools (`browser_navigate`, `browser_tabs`, `browser_request_takeover`) for web pages."
+            } else if effective_name.starts_with("computer_") {
+                " Hint: avoid repeatedly polling external desktop windows; use built-in browser_* tools for websites or inspect window status before retrying."
+            } else {
+                ""
+            };
+            HermesToolResult::err(
+                &call.name,
+                format!(
+                    "[timeout] Tool '{effective_name}' exceeded the {}s execution limit and was aborted to keep the turn responsive.{hint}",
+                    limit.as_secs()
+                ),
+            )
+            .with_call_id(call.id.clone())
+            .with_duration(started.elapsed().as_millis() as u64)
+        }
+    }
+}
+
 fn hash_json_value(value: &Value, hasher: &mut DefaultHasher) {
     match value {
         Value::Null => 0u8.hash(hasher),
@@ -12775,5 +12865,48 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         assert!(ctx.computer_use_coordinator.is_some());
+    }
+
+    #[test]
+    fn test_resolve_tool_execution_timeout_guardrails() {
+        assert_eq!(
+            resolve_tool_execution_timeout("computer_window_state"),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resolve_tool_execution_timeout("computer_windows"),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resolve_tool_execution_timeout("computer_launch_app"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            resolve_tool_execution_timeout("computer_use"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            resolve_tool_execution_timeout("browser_navigate"),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            resolve_tool_execution_timeout("browser_tabs"),
+            Some(Duration::from_secs(90))
+        );
+        // Interactive takeover / reactive sleep / shell tools manage their own waits/timeouts.
+        for untimed in [
+            "browser_request_takeover",
+            "miniapp_request_takeover",
+            "human_assist_qr",
+            "sleep_and_watch",
+            "terminal",
+            "browser_subagent",
+        ] {
+            assert_eq!(
+                resolve_tool_execution_timeout(untimed),
+                None,
+                "expected no outer override timeout for '{untimed}'"
+            );
+        }
     }
 }

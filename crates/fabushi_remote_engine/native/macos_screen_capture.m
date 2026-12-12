@@ -3048,6 +3048,16 @@ void fabushi_cursor_overlay_hide(void) {
 // CUA 2.0 macOS Vision Framework OS-Native OCR (MIT-Clean Visual Grounding)
 // ============================================================================
 
+@interface FabushiVisionOcrBox : NSObject
+@property (nonatomic, assign) BOOL timedOut;
+@property (nonatomic, assign) BOOL ok;
+@property (nonatomic, strong) NSError *visionErr;
+@property (nonatomic, copy) NSArray *results;
+@end
+
+@implementation FabushiVisionOcrBox
+@end
+
 int32_t fabushi_vision_ocr_rgba(
     const uint8_t *rgba_bytes,
     size_t rgba_len,
@@ -3087,8 +3097,18 @@ int32_t fabushi_vision_ocr_rgba(
                 return FABUSHI_SCK_UNAVAILABLE;
             }
 
+            // Copy RGBA bytes into an owned NSData so a timed-out background Vision task can
+            // never read freed Rust slice memory.
+            NSData *ownedData = [NSData dataWithBytes:rgba_bytes length:rgba_len];
+            if (!ownedData) {
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Out of memory copying RGBA buffer for Vision OCR", err_buf_len);
+                }
+                return FABUSHI_SCK_ERROR;
+            }
+
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-            CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgba_bytes, rgba_len, NULL);
+            CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)ownedData);
             CGImageRef cgImg = CGImageCreate(
                 (size_t)width,
                 (size_t)height,
@@ -3102,29 +3122,66 @@ int32_t fabushi_vision_ocr_rgba(
                 false,
                 kCGRenderingIntentDefault
             );
+            if (provider) CGDataProviderRelease(provider);
+            if (cs) CGColorSpaceRelease(cs);
             if (!cgImg) {
-                if (provider) CGDataProviderRelease(provider);
-                if (cs) CGColorSpaceRelease(cs);
                 if (err_buf && err_buf_len > 0) {
                     strlcpy(err_buf, "CGImageCreate failed for Vision OCR input", err_buf_len);
                 }
                 return FABUSHI_SCK_ERROR;
             }
 
-            VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-            request.usesLanguageCorrection = YES;
-            if (@available(macOS 13.0, *)) {
-                request.automaticallyDetectsLanguage = YES;
+            dispatch_semaphore_t ocrSem = dispatch_semaphore_create(0);
+            FabushiVisionOcrBox *ocrBox = [[FabushiVisionOcrBox alloc] init];
+
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+                    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+                    request.usesLanguageCorrection = YES;
+                    if (@available(macOS 13.0, *)) {
+                        request.automaticallyDetectsLanguage = YES;
+                    }
+
+                    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
+                    NSError *visionErr = nil;
+                    BOOL ok = [handler performRequests:@[request] error:&visionErr];
+                    CGImageRelease(cgImg);
+
+                    @synchronized(ocrBox) {
+                        if (!ocrBox.timedOut) {
+                            ocrBox.ok = ok;
+                            ocrBox.visionErr = visionErr;
+                            ocrBox.results = ok ? [request.results copy] : nil;
+                        }
+                    }
+                    dispatch_semaphore_signal(ocrSem);
+                }
+            });
+
+            // Hard 2.5s ceiling so a slow or hung Vision/mediaanalysisd call never stalls CUA.
+            long wait_rc = dispatch_semaphore_wait(
+                ocrSem,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC))
+            );
+            if (wait_rc != 0) {
+                @synchronized(ocrBox) {
+                    ocrBox.timedOut = YES;
+                }
+                if (err_buf && err_buf_len > 0) {
+                    strlcpy(err_buf, "Vision OCR timed out after 2500ms", err_buf_len);
+                }
+                return FABUSHI_SCK_ERROR;
             }
 
-            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
+            BOOL ok = NO;
             NSError *visionErr = nil;
-            BOOL ok = [handler performRequests:@[request] error:&visionErr];
-
-            CGImageRelease(cgImg);
-            if (provider) CGDataProviderRelease(provider);
-            if (cs) CGColorSpaceRelease(cs);
+            NSArray<VNRecognizedTextObservation *> *results = nil;
+            @synchronized(ocrBox) {
+                ok = ocrBox.ok;
+                visionErr = ocrBox.visionErr;
+                results = ocrBox.results;
+            }
 
             if (!ok || visionErr) {
                 if (err_buf && err_buf_len > 0) {
@@ -3138,7 +3195,7 @@ int32_t fabushi_vision_ocr_rgba(
 
             NSMutableArray<NSDictionary *> *spans = [NSMutableArray array];
             const NSUInteger kMaxSpans = 512;
-            for (VNRecognizedTextObservation *obs in request.results) {
+            for (VNRecognizedTextObservation *obs in results) {
                 if (spans.count >= kMaxSpans) {
                     break;
                 }

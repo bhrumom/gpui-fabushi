@@ -207,6 +207,199 @@ pub fn extract_command_preview(tool_name: &str, arguments: &Value) -> Option<Str
     ))
 }
 
+/// Extracts a concise, redacted single-line detail subtitle for step lists across shell,
+/// desktop CUA, and browser tools so users can always see what target/parameters a step touched.
+pub fn extract_step_detail(tool_name: &str, arguments: &Value) -> Option<String> {
+    if let Some(cmd) = extract_command_preview(tool_name, arguments) {
+        return Some(cmd);
+    }
+    let lower = tool_name.to_ascii_lowercase();
+    match lower.as_str() {
+        "computer_launch_app" => {
+            let target = arguments
+                .get("target")
+                .or_else(|| arguments.get("bundle_id"))
+                .or_else(|| arguments.get("app"))
+                .or_else(|| arguments.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let first_url = arguments
+                .get("urls")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (target, first_url) {
+                (Some(t), Some(u)) => Some(truncate_chars(
+                    &redact_inline_secrets(&format!("{t} · {u}")),
+                    COMMAND_PREVIEW_LIMIT,
+                )),
+                (Some(t), None) => Some(truncate_chars(t, COMMAND_PREVIEW_LIMIT)),
+                (None, Some(u)) => Some(truncate_chars(
+                    &redact_inline_secrets(u),
+                    COMMAND_PREVIEW_LIMIT,
+                )),
+                (None, None) => None,
+            }
+        }
+        "computer_windows" => arguments
+            .get("pid")
+            .and_then(Value::as_u64)
+            .map(|pid| format!("PID {pid}")),
+        "computer_window_state" => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(pid) = arguments.get("pid").and_then(Value::as_u64) {
+                parts.push(format!("PID {pid}"));
+            }
+            if let Some(wid) = arguments
+                .get("window_id")
+                .and_then(Value::as_u64)
+                .filter(|&w| w > 0)
+            {
+                parts.push(format!("#{wid}"));
+            }
+            if let Some(mode) = arguments
+                .get("capture_mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(mode.to_string());
+            } else if arguments
+                .get("include_accessibility_tree")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                parts.push("vision".to_string());
+            }
+            if let Some(q) = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("query={}", quote_token(q)));
+            }
+            (!parts.is_empty()).then(|| truncate_chars(&parts.join(" · "), COMMAND_PREVIEW_LIMIT))
+        }
+        "computer_use" => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(act) = arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(act.to_string());
+            }
+            if let Some(som) = arguments.get("som_id").and_then(Value::as_u64) {
+                parts.push(format!("[#{som}]"));
+            } else if let (Some(x), Some(y)) = (
+                arguments.get("x").and_then(Value::as_i64),
+                arguments.get("y").and_then(Value::as_i64),
+            ) {
+                parts.push(format!("({x}, {y})"));
+            }
+            if let Some(key) = arguments
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(key.to_string());
+            }
+            (!parts.is_empty()).then(|| truncate_chars(&parts.join(" · "), COMMAND_PREVIEW_LIMIT))
+        }
+        "computer_run_steps" => {
+            let steps = arguments.get("steps").and_then(Value::as_array)?;
+            let summary = steps
+                .iter()
+                .take(4)
+                .filter_map(|s| s.get("action").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" → ");
+            if summary.is_empty() {
+                None
+            } else if steps.len() > 4 {
+                Some(truncate_chars(
+                    &format!("{summary} … ({} steps)", steps.len()),
+                    COMMAND_PREVIEW_LIMIT,
+                ))
+            } else {
+                Some(truncate_chars(&summary, COMMAND_PREVIEW_LIMIT))
+            }
+        }
+        "computer_window_manage" => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(op) = arguments
+                .get("op")
+                .or_else(|| arguments.get("action"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(op.to_string());
+            }
+            if let Some(wid) = arguments
+                .get("window_id")
+                .and_then(Value::as_u64)
+                .filter(|&w| w > 0)
+            {
+                parts.push(format!("#{wid}"));
+            }
+            (!parts.is_empty()).then(|| truncate_chars(&parts.join(" · "), COMMAND_PREVIEW_LIMIT))
+        }
+        "computer_invoke_menu" => arguments
+            .get("path")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" › ")
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(&s, COMMAND_PREVIEW_LIMIT)),
+        "browser_navigate" | "browser_tabs" => arguments
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| truncate_chars(&redact_inline_secrets(u), COMMAND_PREVIEW_LIMIT))
+            .or_else(|| {
+                arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            }),
+        "browser_click" | "browser_hover" | "browser_type" | "browser_select_option" => {
+            let target = arguments
+                .get("text_anchor")
+                .or_else(|| arguments.get("aria_label"))
+                .or_else(|| arguments.get("selector"))
+                .or_else(|| arguments.get("ref_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some(truncate_chars(target, COMMAND_PREVIEW_LIMIT))
+        }
+        "browser_request_takeover" | "human_assist_qr" => arguments
+            .get("reason")
+            .or_else(|| arguments.get("message"))
+            .or_else(|| arguments.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(&redact_inline_secrets(s), COMMAND_PREVIEW_LIMIT)),
+        _ => None,
+    }
+}
+
 /// Converts a tool invocation into a human-friendly OpenBot-style live activity label and
 /// avatar activity tag (`"searching" | "reading" | "editing" | "browsing" | "running" | "delegating" | "thinking"`).
 pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (String, &'static str) {
@@ -397,6 +590,54 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
                     "Waiting for page update".to_string()
                 }
             }
+            "browser_tabs" => {
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                match action.as_str() {
+                    "create" => {
+                        if let Some(host) = arguments
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .and_then(extract_url_host)
+                        {
+                            if is_zh {
+                                format!("正在新建标签页打开 {host}")
+                            } else {
+                                format!("Opening {host} in new tab")
+                            }
+                        } else if is_zh {
+                            "正在新建浏览器标签页".to_string()
+                        } else {
+                            "Opening new browser tab".to_string()
+                        }
+                    }
+                    "switch" => {
+                        if is_zh {
+                            "正在切换浏览器标签页".to_string()
+                        } else {
+                            "Switching browser tab".to_string()
+                        }
+                    }
+                    "close" => {
+                        if is_zh {
+                            "正在关闭浏览器标签页".to_string()
+                        } else {
+                            "Closing browser tab".to_string()
+                        }
+                    }
+                    _ => {
+                        if is_zh {
+                            "正在查看浏览器标签页".to_string()
+                        } else {
+                            "Listing browser tabs".to_string()
+                        }
+                    }
+                }
+            }
             "browser_request_takeover" => {
                 if is_zh {
                     "等待你在浏览器中确认".to_string()
@@ -511,17 +752,175 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
     }
 
     // 6. Computer screen / GUI control
-    if lower == "computer_screen" || lower == "computer_use" {
+    if lower == "computer_launch_app" {
+        let is_kill = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("kill"));
+        let target = arguments
+            .get("target")
+            .or_else(|| arguments.get("bundle_id"))
+            .or_else(|| arguments.get("app"))
+            .or_else(|| arguments.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match (is_kill, target) {
+            (true, Some(t)) if is_zh => format!("正在关闭应用 {}", quote_token(t)),
+            (true, Some(t)) => format!("Closing {}", quote_token(t)),
+            (true, None) if is_zh => "正在关闭桌面应用".to_string(),
+            (true, None) => "Closing desktop app".to_string(),
+            (false, Some(t)) if is_zh => format!("正在打开应用 {}", quote_token(t)),
+            (false, Some(t)) => format!("Launching {}", quote_token(t)),
+            (false, None) if is_zh => "正在打开桌面应用".to_string(),
+            (false, None) => "Launching desktop app".to_string(),
+        };
+        return (label, "running");
+    }
+    if lower == "computer_windows" {
+        let label = if let Some(pid) = arguments.get("pid").and_then(Value::as_u64) {
+            if is_zh {
+                format!("正在查看桌面窗口列表 (PID {pid})")
+            } else {
+                format!("Listing desktop windows (PID {pid})")
+            }
+        } else if is_zh {
+            "正在查看桌面窗口列表".to_string()
+        } else {
+            "Listing desktop windows".to_string()
+        };
+        return (label, "reading");
+    }
+    if lower == "computer_window_state" {
+        let label = if let Some(q) = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let shown = quote_token(q);
+            if is_zh {
+                format!("正在查找窗口元素“{shown}”")
+            } else {
+                format!("Inspecting window for \"{shown}\"")
+            }
+        } else if arguments
+            .get("capture_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("vision"))
+            || arguments
+                .get("include_accessibility_tree")
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            if is_zh {
+                "正在截取窗口画面".to_string()
+            } else {
+                "Capturing window view".to_string()
+            }
+        } else if is_zh {
+            "正在读取窗口界面状态".to_string()
+        } else {
+            "Inspecting window UI".to_string()
+        };
+        return (label, "reading");
+    }
+    if lower == "computer_run_steps" {
+        let count = arguments
+            .get("steps")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let label = if count > 0 {
+            if is_zh {
+                format!("正在批量执行桌面操作 ({count} 步)")
+            } else {
+                format!("Running desktop sequence ({count} steps)")
+            }
+        } else if is_zh {
+            "正在批量执行桌面操作".to_string()
+        } else {
+            "Running desktop sequence".to_string()
+        };
+        return (label, "running");
+    }
+    if lower == "computer_window_manage" {
+        let op = arguments
+            .get("op")
+            .or_else(|| arguments.get("action"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match op {
+            Some(o) if is_zh => format!("正在调整桌面窗口 ({o})"),
+            Some(o) => format!("Managing window ({o})"),
+            None if is_zh => "正在调整桌面窗口".to_string(),
+            None => "Managing desktop window".to_string(),
+        };
+        return (label, "running");
+    }
+    if lower == "computer_invoke_menu" {
+        let path_str = arguments
+            .get("path")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" › ")
+            })
+            .filter(|s| !s.is_empty());
+        let label = match path_str {
+            Some(p) if is_zh => format!("正在点击应用菜单 {}", quote_token(&p)),
+            Some(p) => format!("Invoking menu {}", quote_token(&p)),
+            None if is_zh => "正在点击应用菜单".to_string(),
+            None => "Invoking app menu".to_string(),
+        };
+        return (label, "running");
+    }
+    if lower == "computer_clipboard" {
+        let is_write = arguments
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|o| o.eq_ignore_ascii_case("write"));
+        let label = match (is_write, is_zh) {
+            (true, true) => "正在写入剪贴板".to_string(),
+            (true, false) => "Writing clipboard".to_string(),
+            (false, true) => "正在读取剪贴板".to_string(),
+            (false, false) => "Reading clipboard".to_string(),
+        };
+        return (label, if is_write { "editing" } else { "reading" });
+    }
+    if lower == "computer_verify_state" {
         return (
             if is_zh {
-                "正在查看并操作电脑屏幕".to_string()
+                "正在验证窗口状态".to_string()
             } else {
-                "Working on desktop screen".to_string()
+                "Verifying window state".to_string()
             },
-            "running",
+            "reading",
         );
     }
-    if lower == "computer_list" || lower == "computer_status" {
+    if lower == "computer_screen" || lower == "computer_use" {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match action {
+            Some(a) if is_zh => format!("正在操作桌面界面 ({a})"),
+            Some(a) => format!("Operating desktop UI ({a})"),
+            None if is_zh => "正在查看并操作电脑屏幕".to_string(),
+            None => "Working on desktop screen".to_string(),
+        };
+        return (label, "running");
+    }
+    if matches!(
+        lower.as_str(),
+        "computer_list" | "computer_status" | "computer_capabilities"
+    ) {
         return (
             if is_zh {
                 "正在检查电脑连接状态".to_string()
@@ -529,6 +928,16 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
                 "Checking computer status".to_string()
             },
             "reading",
+        );
+    }
+    if lower.starts_with("computer_") {
+        return (
+            if is_zh {
+                "正在操作本机桌面".to_string()
+            } else {
+                "Operating local desktop".to_string()
+            },
+            "running",
         );
     }
 
@@ -753,6 +1162,173 @@ pub fn tool_review_label(tool_name: &str, is_zh: bool) -> String {
     }
 }
 
+/// Converts a live in-progress step label into a truthful completed/failed label once
+/// `HermesEvent::ToolResult` arrives, enriching desktop window observations with the real
+/// window title / app name or window count returned by the tool.
+pub fn completed_step_label(
+    in_progress_label: &str,
+    tool_name: &str,
+    output: &str,
+    success: bool,
+    is_zh: bool,
+) -> String {
+    let lower = tool_name.to_ascii_lowercase();
+    if !success {
+        let base = strip_in_progress_prefix(in_progress_label, is_zh);
+        return if is_zh {
+            format!("执行失败 · {base}")
+        } else {
+            format!("Failed · {base}")
+        };
+    }
+
+    if lower == "computer_window_state" {
+        if let Some(title) = extract_window_state_label_from_output(output) {
+            return if is_zh {
+                format!("已读取窗口 · {}", quote_token(&title))
+            } else {
+                format!("Inspected window · {}", quote_token(&title))
+            };
+        }
+    } else if lower == "computer_windows" {
+        if let Some(count) = extract_windows_count_from_output(output) {
+            return if is_zh {
+                format!("已查看桌面窗口列表 ({count} 个窗口)")
+            } else {
+                format!("Listed {count} desktop windows")
+            };
+        }
+    }
+
+    if is_zh {
+        if let Some(rest) = in_progress_label.strip_prefix("正在") {
+            return format!("已{rest}");
+        }
+        if let Some(rest) = in_progress_label.strip_prefix("等待") {
+            return format!("已完成{rest}");
+        }
+        return in_progress_label.to_string();
+    }
+
+    const EN_REPLACEMENTS: &[(&str, &str)] = &[
+        ("Running ", "Ran "),
+        ("Opening ", "Opened "),
+        ("Launching ", "Launched "),
+        ("Closing ", "Closed "),
+        ("Inspecting ", "Inspected "),
+        ("Listing ", "Listed "),
+        ("Checking ", "Checked "),
+        ("Searching ", "Searched "),
+        ("Looking ", "Looked "),
+        ("Reading ", "Read "),
+        ("Editing ", "Edited "),
+        ("Writing ", "Wrote "),
+        ("Capturing ", "Captured "),
+        ("Controlling ", "Controlled "),
+        ("Clicking ", "Clicked "),
+        ("Hovering ", "Hovered "),
+        ("Typing ", "Typed "),
+        ("Selecting ", "Selected "),
+        ("Fetching ", "Fetched "),
+        ("Downloading ", "Downloaded "),
+        ("Managing ", "Managed "),
+        ("Invoking ", "Invoked "),
+        ("Verifying ", "Verified "),
+        ("Operating ", "Operated "),
+        ("Working ", "Worked "),
+        ("Updating ", "Updated "),
+        ("Loading ", "Loaded "),
+        ("Cleaning ", "Cleaned "),
+        ("Measuring ", "Measured "),
+        ("Using ", "Used "),
+        ("Calling ", "Called "),
+        ("Switching ", "Switched "),
+        ("Coordinating ", "Coordinated "),
+        ("Waiting ", "Completed waiting "),
+    ];
+    for (prefix, replacement) in EN_REPLACEMENTS {
+        if let Some(rest) = in_progress_label.strip_prefix(prefix) {
+            return format!("{replacement}{rest}");
+        }
+    }
+    in_progress_label.to_string()
+}
+
+/// Optionally refines a completed step's detail subtitle with verified metadata from `output`
+/// (e.g., actual window title/app name or failure snippet) when no richer detail was present.
+pub fn enrich_completed_step_detail(
+    existing_detail: Option<&str>,
+    tool_name: &str,
+    output: &str,
+    success: bool,
+) -> Option<String> {
+    let existing_clean = existing_detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if !success {
+        return existing_clean;
+    }
+    let lower = tool_name.to_ascii_lowercase();
+    if lower == "computer_window_state" {
+        if let Some(title) = extract_window_state_label_from_output(output) {
+            return match existing_clean {
+                Some(prev) if !prev.contains(&title) => Some(truncate_chars(
+                    &format!("{title} · {prev}"),
+                    COMMAND_PREVIEW_LIMIT,
+                )),
+                Some(prev) => Some(prev),
+                None => Some(truncate_chars(&title, COMMAND_PREVIEW_LIMIT)),
+            };
+        }
+    }
+    existing_clean
+}
+
+fn strip_in_progress_prefix<'a>(label: &'a str, is_zh: bool) -> &'a str {
+    if is_zh {
+        label
+            .strip_prefix("正在执行 ")
+            .or_else(|| label.strip_prefix("正在运行 "))
+            .or_else(|| label.strip_prefix("正在"))
+            .unwrap_or(label)
+    } else {
+        label
+            .strip_prefix("Running ")
+            .unwrap_or(label)
+    }
+}
+
+fn extract_window_state_label_from_output(output: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(output.trim()).ok()?;
+    let snap = val.get("snapshot").unwrap_or(&val);
+    let app = snap
+        .get("app_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = snap
+        .get("title")
+        .or_else(|| snap.get("window_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (app, title) {
+        (Some(a), Some(t)) if !t.eq_ignore_ascii_case(a) => Some(format!("{a} — {t}")),
+        (_, Some(t)) => Some(t.to_string()),
+        (Some(a), None) => Some(a.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn extract_windows_count_from_output(output: &str) -> Option<usize> {
+    let val: Value = serde_json::from_str(output.trim()).ok()?;
+    val.get("windows")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .or_else(|| val.as_array().map(|a| a.len()))
+}
+
 fn extract_raw_command(arguments: &Value) -> Option<String> {
     arguments
         .get("command")
@@ -960,6 +1536,55 @@ fn program_label(
                 )
             }
         }
+        "osascript" => {
+            let joined = args.join(" ");
+            let target_app = extract_applescript_app_target(&joined);
+            let label = match target_app {
+                Some(app) if is_zh => format!("正在通过 AppleScript 操作 {}", quote_token(&app)),
+                Some(app) => format!("Controlling {} via AppleScript", quote_token(&app)),
+                None if is_zh => "正在运行 AppleScript 脚本".to_string(),
+                None => "Running AppleScript".to_string(),
+            };
+            (label, "running")
+        }
+        "open" => {
+            let target = args
+                .iter()
+                .rev()
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.trim_matches(|c| c == '\'' || c == '"'))
+                .filter(|s| !s.is_empty());
+            if let Some(t) = target {
+                if let Some(host) = extract_url_host(t) {
+                    (
+                        if is_zh {
+                            format!("正在打开 {host}")
+                        } else {
+                            format!("Opening {host}")
+                        },
+                        "browsing",
+                    )
+                } else {
+                    (
+                        if is_zh {
+                            format!("正在打开 {}", quote_token(t))
+                        } else {
+                            format!("Opening {}", quote_token(t))
+                        },
+                        "running",
+                    )
+                }
+            } else {
+                (
+                    if is_zh {
+                        "正在打开系统项目".to_string()
+                    } else {
+                        "Opening system item".to_string()
+                    },
+                    "running",
+                )
+            }
+        }
         _ => {
             let q = quote_token(prog);
             (
@@ -972,6 +1597,25 @@ fn program_label(
             )
         }
     }
+}
+
+fn extract_applescript_app_target(script: &str) -> Option<String> {
+    let lower = script.to_ascii_lowercase();
+    for marker in ["application \"", "application '", "process \"", "process '"] {
+        if let Some(idx) = lower.find(marker) {
+            let start = idx + marker.len();
+            let quote = marker.as_bytes()[marker.len() - 1] as char;
+            if let Some(rest) = script.get(start..) {
+                if let Some(end) = rest.find(quote) {
+                    let candidate = rest[..end].trim();
+                    if !candidate.is_empty() {
+                        return Some(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn strip_shell_wrapper(cmd: &str) -> &str {
@@ -1122,5 +1766,122 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cua_and_osascript_steps_produce_human_labels_and_details() {
+        let (launch_zh, _) = human_step_label(
+            "computer_launch_app",
+            &json!({"target": "Google Chrome"}),
+            true,
+        );
+        assert_eq!(launch_zh, "正在打开应用 Google Chrome");
+        assert_eq!(
+            extract_step_detail(
+                "computer_launch_app",
+                &json!({"target": "Google Chrome", "urls": ["https://mp.weixin.qq.com/"]})
+            )
+            .as_deref(),
+            Some("Google Chrome · https://mp.weixin.qq.com/")
+        );
+
+        let (ws_zh, _) = human_step_label(
+            "computer_window_state",
+            &json!({"pid": 1234, "window_id": 567, "capture_mode": "som"}),
+            true,
+        );
+        assert_eq!(ws_zh, "正在读取窗口界面状态");
+        assert_eq!(
+            extract_step_detail(
+                "computer_window_state",
+                &json!({"pid": 1234, "window_id": 567, "capture_mode": "som"})
+            )
+            .as_deref(),
+            Some("PID 1234 · #567 · som")
+        );
+
+        let (osa_zh, _) = human_step_label(
+            "terminal",
+            &json!({"command": "osascript -e 'tell application \"Google Chrome\" to get URL of active tab of front window'"}),
+            true,
+        );
+        assert_eq!(osa_zh, "正在通过 AppleScript 操作 Google Chrome");
+
+        let (tabs_zh, _) = human_step_label(
+            "browser_tabs",
+            &json!({"action": "create", "url": "https://gemini.google.com/app"}),
+            true,
+        );
+        assert_eq!(tabs_zh, "正在新建标签页打开 gemini.google.com");
+        assert_eq!(
+            extract_step_detail(
+                "browser_tabs",
+                &json!({"action": "create", "url": "https://gemini.google.com/app"})
+            )
+            .as_deref(),
+            Some("https://gemini.google.com/app")
+        );
+    }
+
+    #[test]
+    fn completed_step_labels_transition_and_enrich_window_titles() {
+        let done_ws = completed_step_label(
+            "正在读取窗口界面状态",
+            "computer_window_state",
+            r#"{"snapshot":{"app_name":"Google Chrome","title":"微信公众平台"}}"#,
+            true,
+            true,
+        );
+        assert_eq!(done_ws, "已读取窗口 · Google Chrome — 微信公众平台");
+        assert_eq!(
+            enrich_completed_step_detail(
+                Some("PID 1234 · #567"),
+                "computer_window_state",
+                r#"{"snapshot":{"app_name":"Google Chrome","title":"微信公众平台"}}"#,
+                true,
+            )
+            .as_deref(),
+            Some("Google Chrome — 微信公众平台 · PID 1234 · #567")
+        );
+
+        let done_wins = completed_step_label(
+            "正在查看桌面窗口列表",
+            "computer_windows",
+            r#"{"windows":[{"window_id":1},{"window_id":2},{"window_id":3}]}"#,
+            true,
+            true,
+        );
+        assert_eq!(done_wins, "已查看桌面窗口列表 (3 个窗口)");
+
+        assert_eq!(
+            completed_step_label(
+                "正在通过 AppleScript 操作 Google Chrome",
+                "terminal",
+                "",
+                true,
+                true,
+            ),
+            "已通过 AppleScript 操作 Google Chrome"
+        );
+        assert_eq!(
+            completed_step_label("Opening gemini.google.com", "browser_navigate", "", true, false),
+            "Opened gemini.google.com"
+        );
+        assert_eq!(
+            completed_step_label(
+                "正在读取窗口界面状态",
+                "computer_window_state",
+                "timeout",
+                false,
+                true,
+            ),
+            "执行失败 · 读取窗口界面状态"
+        );
     }
 }

@@ -6,7 +6,7 @@ use fabushi_remote_engine::audio::{AudioPipeline, RemoteSpeakerMuteGuard};
 use fabushi_remote_engine::capture::{AdaptiveCaptureRequest, CaptureFormat, ScreenCaptureEngine};
 use fabushi_remote_engine::clipboard::ClipboardSyncEngine;
 use fabushi_remote_engine::control_lease::{
-    ControlHubEvent, RemoteControlHub, is_local_in_process_session,
+    ControlHubEvent, PreemptionToken, RemoteControlHub, is_local_in_process_session,
 };
 use fabushi_remote_engine::cua_runtime::{
     FabushiCuaRuntime, HumanTakeoverInputRequest, HumanTakeoverInputResult,
@@ -55,6 +55,8 @@ use tokio::sync::{broadcast, watch};
 const MAX_LOCAL_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 20_000;
 const MAX_SHELL_TIMEOUT_MS: u64 = 300_000;
+const CUA_READ_OP_TIMEOUT: Duration = Duration::from_secs(12);
+const CUA_WINDOW_STATE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LIST_DIR_ENTRIES: usize = 5_000;
 const MAX_FILE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILE_OFFSET_BYTES: u64 = MAX_TRANSFER_BYTES;
@@ -930,6 +932,55 @@ async fn wait_local_ai_cancelled(rx: &mut watch::Receiver<u64>, initial_epoch: u
         if rx.changed().await.is_err() || *rx.borrow() != initial_epoch {
             return;
         }
+    }
+}
+
+enum BoundedBlockingOutcome<T> {
+    Completed(T),
+    TimedOut,
+    Preempted,
+    JoinFailed(String),
+}
+
+async fn run_blocking_cua_op_bounded<T, F>(
+    origin: LocalOpOrigin,
+    timeout: Duration,
+    preemption: &mut PreemptionToken,
+    local_ai_cancel_rx: &mut watch::Receiver<u64>,
+    local_ai_cancel_epoch: u64,
+    op: F,
+) -> BoundedBlockingOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let mut handle = tokio::task::spawn_blocking(op);
+    match origin {
+        LocalOpOrigin::RemoteInbound => tokio::select! {
+            res = &mut handle => match res {
+                Ok(val) => BoundedBlockingOutcome::Completed(val),
+                Err(err) => BoundedBlockingOutcome::JoinFailed(err.to_string()),
+            },
+            _ = tokio::time::sleep(timeout) => BoundedBlockingOutcome::TimedOut,
+            _ = preemption.cancelled() => BoundedBlockingOutcome::Preempted,
+        },
+        LocalOpOrigin::LocalAi => tokio::select! {
+            res = &mut handle => match res {
+                Ok(val) => BoundedBlockingOutcome::Completed(val),
+                Err(err) => BoundedBlockingOutcome::JoinFailed(err.to_string()),
+            },
+            _ = tokio::time::sleep(timeout) => BoundedBlockingOutcome::TimedOut,
+            _ = wait_local_ai_cancelled(local_ai_cancel_rx, local_ai_cancel_epoch) => {
+                BoundedBlockingOutcome::Preempted
+            }
+        },
+        LocalOpOrigin::LocalCli => tokio::select! {
+            res = &mut handle => match res {
+                Ok(val) => BoundedBlockingOutcome::Completed(val),
+                Err(err) => BoundedBlockingOutcome::JoinFailed(err.to_string()),
+            },
+            _ = tokio::time::sleep(timeout) => BoundedBlockingOutcome::TimedOut,
+        },
     }
 }
 
@@ -3317,22 +3368,77 @@ async fn execute_local_computer_op_with_origin(
             result.exit_code = 0;
             result.stdout = serde_json::to_string(&caps).unwrap_or_default();
         }
-        RemoteComputerOp::ListApps => match engine.cua_runtime.list_apps() {
-            Ok(apps) => {
-                result.ok = true;
-                result.exit_code = 0;
-                result.stdout = serde_json::to_string(&apps).unwrap_or_default();
+        RemoteComputerOp::ListApps => {
+            match run_blocking_cua_op_bounded(
+                origin,
+                CUA_READ_OP_TIMEOUT,
+                &mut preemption,
+                &mut local_ai_cancel_rx,
+                local_ai_cancel_epoch,
+                move || engine.cua_runtime.list_apps(),
+            )
+            .await
+            {
+                BoundedBlockingOutcome::Completed(Ok(apps)) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&apps).unwrap_or_default();
+                }
+                BoundedBlockingOutcome::Completed(Err(err)) => {
+                    apply_cua_engine_error(&mut result, err)
+                }
+                BoundedBlockingOutcome::TimedOut => {
+                    result.exit_code = 124;
+                    result.stderr = format!(
+                        "[timeout] list_apps timed out after {}s while querying desktop apps",
+                        CUA_READ_OP_TIMEOUT.as_secs()
+                    );
+                }
+                BoundedBlockingOutcome::Preempted => {
+                    result.exit_code = 499;
+                    result.stderr = "preempted: list_apps cancelled by user".to_string();
+                }
+                BoundedBlockingOutcome::JoinFailed(err) => {
+                    result.stderr = format!("list_apps worker failed: {err}");
+                }
             }
-            Err(err) => apply_cua_engine_error(&mut result, err),
-        },
-        RemoteComputerOp::ListWindows { pid } => match engine.cua_runtime.list_windows(*pid) {
-            Ok(windows) => {
-                result.ok = true;
-                result.exit_code = 0;
-                result.stdout = serde_json::to_string(&windows).unwrap_or_default();
+        }
+        RemoteComputerOp::ListWindows { pid } => {
+            let pid_copy = *pid;
+            match run_blocking_cua_op_bounded(
+                origin,
+                CUA_READ_OP_TIMEOUT,
+                &mut preemption,
+                &mut local_ai_cancel_rx,
+                local_ai_cancel_epoch,
+                move || engine.cua_runtime.list_windows(pid_copy),
+            )
+            .await
+            {
+                BoundedBlockingOutcome::Completed(Ok(windows)) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&windows).unwrap_or_default();
+                }
+                BoundedBlockingOutcome::Completed(Err(err)) => {
+                    apply_cua_engine_error(&mut result, err)
+                }
+                BoundedBlockingOutcome::TimedOut => {
+                    result.exit_code = 124;
+                    result.stderr = format!(
+                        "[timeout] list_windows timed out after {}s while enumerating desktop windows",
+                        CUA_READ_OP_TIMEOUT.as_secs()
+                    );
+                }
+                BoundedBlockingOutcome::Preempted => {
+                    result.exit_code = 499;
+                    result.stderr = "preempted: list_windows cancelled by user".to_string();
+                }
+                BoundedBlockingOutcome::JoinFailed(err) => {
+                    result.stderr = format!("list_windows worker failed: {err}");
+                }
             }
-            Err(err) => apply_cua_engine_error(&mut result, err),
-        },
+        }
         RemoteComputerOp::GetWindowState {
             session_id,
             pid,
@@ -3372,14 +3478,42 @@ async fn execute_local_computer_op_with_origin(
                 include_accessibility_tree: *include_accessibility_tree,
                 max_image_dimension: *max_image_dimension,
             };
-            match engine.cua_runtime.get_window_state(&req) {
-                Ok(snapshot) => {
+            match run_blocking_cua_op_bounded(
+                origin,
+                CUA_WINDOW_STATE_TIMEOUT,
+                &mut preemption,
+                &mut local_ai_cancel_rx,
+                local_ai_cancel_epoch,
+                move || engine.cua_runtime.get_window_state(&req),
+            )
+            .await
+            {
+                BoundedBlockingOutcome::Completed(Ok(snapshot)) => {
                     result.frame_data_url = snapshot.frame_data_url.clone();
                     result.ok = true;
                     result.exit_code = 0;
                     result.stdout = serde_json::to_string(&snapshot).unwrap_or_default();
                 }
-                Err(err) => apply_cua_engine_error(&mut result, err),
+                BoundedBlockingOutcome::Completed(Err(err)) => {
+                    apply_cua_engine_error(&mut result, err)
+                }
+                BoundedBlockingOutcome::TimedOut => {
+                    result.exit_code = 124;
+                    result.stderr = format!(
+                        "[timeout] computer_window_state timed out after {}s (target window pid={} window_id={:?} may be busy or unresponsive; retry with capture_mode='vision' or include_accessibility_tree=false, or use built-in browser_* tools for websites)",
+                        CUA_WINDOW_STATE_TIMEOUT.as_secs(),
+                        pid,
+                        window_id
+                    );
+                }
+                BoundedBlockingOutcome::Preempted => {
+                    result.exit_code = 499;
+                    result.stderr =
+                        "preempted: computer_window_state cancelled by user".to_string();
+                }
+                BoundedBlockingOutcome::JoinFailed(err) => {
+                    result.stderr = format!("computer_window_state worker failed: {err}");
+                }
             }
         }
         RemoteComputerOp::TargetedAction {
@@ -3427,9 +3561,15 @@ async fn execute_local_computer_op_with_origin(
                 include_post_screenshot: *include_post_screenshot,
                 rich_action: rich_action.clone(),
             };
-            let outcome = tokio::select! {
-                res = engine.cua_runtime.execute_targeted_action(&req) => Some(res),
-                _ = preemption.cancelled() => None,
+            let outcome = match origin {
+                LocalOpOrigin::LocalAi => tokio::select! {
+                    res = engine.cua_runtime.execute_targeted_action(&req) => Some(res),
+                    _ = wait_local_ai_cancelled(&mut local_ai_cancel_rx, local_ai_cancel_epoch) => None,
+                },
+                _ => tokio::select! {
+                    res = engine.cua_runtime.execute_targeted_action(&req) => Some(res),
+                    _ = preemption.cancelled() => None,
+                },
             };
             match outcome {
                 Some(Ok(action_res)) => {
@@ -6309,5 +6449,51 @@ mod tests {
         engine.hub.disconnect_session(&human_sid);
         engine.set_local_ai_control_enabled(true);
         engine.reset_kill_switch();
+    }
+
+    #[tokio::test]
+    async fn bounded_blocking_cua_op_times_out_and_respects_local_ai_cancellation() {
+        let engine = shared_remote_engine();
+        let mut preemption = engine.hub.preemption_token();
+        let (tx, mut rx) = watch::channel(0u64);
+
+        let timed = run_blocking_cua_op_bounded(
+            LocalOpOrigin::LocalAi,
+            Duration::from_millis(40),
+            &mut preemption,
+            &mut rx,
+            0,
+            || {
+                std::thread::sleep(Duration::from_millis(250));
+                42u32
+            },
+        )
+        .await;
+        assert!(
+            matches!(timed, BoundedBlockingOutcome::TimedOut),
+            "slow blocking CUA call must time out promptly"
+        );
+
+        let tx_cancel = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx_cancel.send(1);
+        });
+        let cancelled = run_blocking_cua_op_bounded(
+            LocalOpOrigin::LocalAi,
+            Duration::from_secs(2),
+            &mut preemption,
+            &mut rx,
+            0,
+            || {
+                std::thread::sleep(Duration::from_millis(250));
+                99u32
+            },
+        )
+        .await;
+        assert!(
+            matches!(cancelled, BoundedBlockingOutcome::Preempted),
+            "blocking CUA call must yield immediately on LocalAi cancellation"
+        );
     }
 }

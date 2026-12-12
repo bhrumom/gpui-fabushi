@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.52.2",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "确立「网页优先（Web-First）」智能路由：登录微信公众号、Gemini、Gmail 等网页站点时优先直接调起 Fabushi 内置浏览器并通过多标签页并行打开与人工接管（`browser_navigate` / `browser_tabs` / `browser_request_takeover`），修正「微信公众号」误触发桌面微信客户端控制以及工具说明诱导反复操控外部 Chrome 与 AppleScript 的问题。",
+            "根治 macOS 桌面控制调用 `computer_window_state` 长时间卡死的底层缺陷：为 macOS Accessibility（AX）查找与树遍历全面施加分级 IPC 超时与硬截止时间并跳过叶节点冗余查询，为 macOS Vision OCR 增加 2.5 秒异步超时边界与安全内存拷贝，将桌面状态查询迁移至带超时与取消感知的 `spawn_blocking` 异步执行通道，并为智能体工具循环增加分级执行超时保护。",
+            "全面升级对话过程步骤卡片与悬浮预览体验：为桌面控制、内置浏览器多标签页及 `osascript` 等工具提供可读的中文/英文动作标签与目标副标题（如窗口标题、目标应用、脚本对象、网址与耗时），步骤完成后清晰切换为完成/失败状态而非一直停留在「正在执行」，并让本机桌面控制悬浮预览实时同步当前窗口与标签页标题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Established Web-First built-in browser routing for web login and multi-site tasks (e.g., WeChat Official Account, Gemini, Gmail): directs agents to open tabs directly in Fabushi's built-in browser (`browser_navigate` / `browser_tabs` / `browser_request_takeover`), preventing false desktop-WeChat triggers on web portal prompts and eliminating slow external Chrome + AppleScript automation loops.",
+            "Eliminated `computer_window_state` hangs on macOS: enforced strict per-element IPC timeouts and hard wall-clock deadlines across macOS Accessibility lookups and tree traversal with leaf-role fast paths, added a 2.5s async timeout with owned pixel buffering around macOS Vision OCR, moved desktop state queries onto cancellable `spawn_blocking` workers with timeouts, and added per-tool execution timeout guards in the agent tool loop.",
+            "Upgraded execution step timelines and floating window previews: added human-readable localized labels and target detail subtitles for desktop control, browser tabs, and AppleScript commands, transitioned finished steps cleanly from 'Running' to completed/failed states with exact durations, and kept the local floating CUA preview title synchronized live with active window and tab changes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.52.1",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.1",

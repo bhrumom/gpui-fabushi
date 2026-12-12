@@ -3164,16 +3164,16 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_launch_app",
             ToolsetId::ComputerUse,
-            "Launch a desktop application by name or bundle ID (with optional CLI args or URLs) or terminate an app (`action='kill'`) on the local desktop or bound computer.",
+            "Launch a native desktop application by name or bundle ID (with optional CLI args or files) or terminate an app (`action='kill'`) on the local desktop or bound computer. For opening or logging into websites/web portals, ALWAYS use built-in `browser_navigate` / `browser_tabs` instead of launching external Chrome/Safari unless the user explicitly asked to control an external browser.",
             json!({
                 "type": "object",
                 "properties": {
                     "node_id": {"type": "string"},
                     "computer_id": {"type": "string"},
                     "action": {"type": "string", "enum": ["launch", "kill"], "description": "Defaults to 'launch'."},
-                    "target": {"type": "string", "description": "Application display name, executable path, or macOS bundle ID (e.g. 'WeChat', 'com.tencent.xinWeChat', 'Google Chrome')."},
+                    "target": {"type": "string", "description": "Native desktop application display name, executable path, or macOS bundle ID (e.g. 'WeChat', 'com.tencent.xinWeChat', 'Finder', 'Notes')."},
                     "args": {"type": "array", "items": {"type": "string"}, "description": "Optional launch arguments."},
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Optional URLs/files to open with the application."},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Optional local files or deep links to open with the native application (use `browser_navigate` for http/https web pages)."},
                     "pid": {"type": "integer", "description": "Target PID when action='kill'."},
                     "bundle_id": {"type": "string", "description": "Target bundle ID when action='kill'."}
                 }
@@ -5216,13 +5216,40 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         || (ctx.bot_browser.is_some() && !intent_match.should_activate_miniapp_scene);
     let mentions_browser = lower.contains("http://")
         || lower.contains("https://")
+        || lower.contains("www.")
         || lower.contains("browser")
         || lower.contains("webpage")
+        || lower.contains("web page")
         || lower.contains("website")
+        || lower.contains("web site")
         || lower.contains("screenshot")
+        || lower.contains("login")
+        || lower.contains("log in")
+        || lower.contains("sign in")
+        || lower.contains("signin")
+        || lower.contains("oauth")
+        || lower.contains("portal")
+        || lower.contains("gemini")
+        || lower.contains("chatgpt")
+        || lower.contains("claude.ai")
+        || lower.contains("gmail")
+        || lower.contains("github.com")
+        || lower.contains("mp.weixin.qq.com")
         || prompt.contains("浏览器")
         || prompt.contains("网页")
         || prompt.contains("打开网站")
+        || prompt.contains("网站")
+        || prompt.contains("网址")
+        || prompt.contains("链接")
+        || prompt.contains("页面")
+        || prompt.contains("登录")
+        || prompt.contains("登入")
+        || prompt.contains("登陆")
+        || prompt.contains("扫码")
+        || prompt.contains("二维码")
+        || prompt.contains("微信公众号")
+        || prompt.contains("公众号")
+        || prompt.contains("公众平台")
         || prompt.contains("截图");
     if has_active_browser || mentions_browser {
         scenes.push("browser");
@@ -5270,6 +5297,14 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
             h.iter()
                 .any(|t| PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS.contains(&t.as_str()))
         });
+        // Treat WeChat web portals (微信公众号 / 微信公众平台 / 微信开放平台 / 微信支付商户) as browser
+        // portals rather than the native WeChat desktop chat client.
+        let prompt_without_wechat_web_portals = prompt
+            .replace("微信公众号", "")
+            .replace("微信公众平台", "")
+            .replace("微信开放平台", "")
+            .replace("微信支付商户", "");
+        let mentions_wechat_desktop = prompt_without_wechat_web_portals.contains("微信");
         let mentions_computer = lower.contains("computer")
             || lower.contains("cloud")
             || lower.contains("server")
@@ -5315,7 +5350,7 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
             || prompt.contains("屏幕")
             || prompt.contains("桌面")
             || prompt.contains("窗口")
-            || prompt.contains("微信")
+            || mentions_wechat_desktop
             || prompt.contains("钉钉")
             || prompt.contains("飞书")
             || prompt.contains("访达")
@@ -9132,5 +9167,37 @@ mod tests {
         assert!(!policy.is_tool_permitted("vault_fill", Some(ToolsetId::Browser)));
         assert!(!policy.is_tool_permitted("human_assist_qr", Some(ToolsetId::Browser)));
         assert!(!policy.is_tool_permitted("sleep_and_watch", Some(ToolsetId::Core)));
+    }
+
+    #[test]
+    fn test_web_login_prompts_activate_browser_and_avoid_false_wechat_cua_match() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut ctx = HermesToolContext::new(tmp.path());
+        ctx.terminal_backend.local_desktop_mode = false;
+
+        for prompt in [
+            "登录微信公众号，还有登录 Gemini。",
+            "帮我扫码登录微信公众平台",
+            "sign in to Gemini and ChatGPT",
+        ] {
+            let scenes = active_progressive_scenes(prompt, &ctx);
+            assert!(
+                scenes.contains(&"browser"),
+                "expected 'browser' scene for web login prompt `{prompt}`, got {:?}",
+                scenes
+            );
+            assert!(
+                !scenes.contains(&"computer_use"),
+                "web portal prompt `{prompt}` should not falsely trigger computer_use without desktop keywords, got {:?}",
+                scenes
+            );
+        }
+
+        let launch_spec =
+            find_tool_spec_ref("computer_launch_app").expect("computer_launch_app spec");
+        assert!(
+            launch_spec.description.contains("browser_navigate"),
+            "computer_launch_app schema must steer web pages to built-in browser_navigate"
+        );
     }
 }

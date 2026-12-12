@@ -53,6 +53,11 @@ mod imp {
     const MAX_AX_RAW_DEPTH: u32 = 48;
     const WEB_AREA_PROBE_DEPTH: u32 = 10;
     const WEB_AREA_PROBE_BUDGET: u32 = 400;
+    const AX_LOOKUP_IPC_TIMEOUT_S: f32 = 0.5;
+    const AX_ENABLE_IPC_TIMEOUT_S: f32 = 0.25;
+    const AX_WALK_IPC_TIMEOUT_S: f32 = 0.25;
+    const AX_WALK_DEADLINE: Duration = Duration::from_millis(2_500);
+    const WEB_AREA_FLUSH_DEADLINE: Duration = Duration::from_millis(250);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -207,8 +212,14 @@ mod imp {
             .is_some_and(|e| e.stamp == stamp && e.kind == AxOptInKind::OptedIn)
     }
 
-    fn count_web_area_descendants(el: *const c_void, depth: u32, cap: &mut u32) -> u32 {
-        if depth == 0 || *cap == 0 {
+    fn count_web_area_descendants(
+        el: *const c_void,
+        depth: u32,
+        cap: &mut u32,
+        deadline: Instant,
+    ) -> u32 {
+        if depth == 0 || *cap == 0 || !cap_timeout_until(el, deadline, Some(AX_ENABLE_IPC_TIMEOUT_S))
+        {
             return 0;
         }
         let Some(arr_val) = copy_children_array(el) else {
@@ -218,7 +229,7 @@ mod imp {
         let count = unsafe { CFArrayGetCount(arr) }.max(0);
         let mut total = 0u32;
         for i in 0..count {
-            if *cap == 0 {
+            if *cap == 0 || Instant::now() >= deadline {
                 break;
             }
             let child = unsafe { CFArrayGetValueAtIndex(arr, i) };
@@ -227,7 +238,7 @@ mod imp {
             }
             *cap -= 1;
             total += 1;
-            total += count_web_area_descendants(child, depth - 1, cap);
+            total += count_web_area_descendants(child, depth - 1, cap, deadline);
         }
         unsafe { CFRelease(arr_val) };
         total
@@ -237,8 +248,12 @@ mod imp {
         el: *const c_void,
         depth: u32,
         budget: &mut u32,
+        deadline: Instant,
     ) -> Option<*const c_void> {
-        if depth == 0 || *budget == 0 {
+        if depth == 0
+            || *budget == 0
+            || !cap_timeout_until(el, deadline, Some(AX_ENABLE_IPC_TIMEOUT_S))
+        {
             return None;
         }
         let arr_val = copy_children_array(el)?;
@@ -246,12 +261,15 @@ mod imp {
         let count = unsafe { CFArrayGetCount(arr) }.max(0);
         let mut found: Option<*const c_void> = None;
         for i in 0..count {
-            if found.is_some() || *budget == 0 {
+            if found.is_some() || *budget == 0 || Instant::now() >= deadline {
                 break;
             }
             let child = unsafe { CFArrayGetValueAtIndex(arr, i) };
             if child.is_null() {
                 continue;
+            }
+            if !cap_timeout_until(child, deadline, Some(AX_ENABLE_IPC_TIMEOUT_S)) {
+                break;
             }
             *budget -= 1;
             match ax_string(child, "AXRole").as_deref() {
@@ -261,7 +279,7 @@ mod imp {
                     found = Some(child);
                 }
                 _ => {
-                    found = find_web_area_element(child, depth - 1, budget);
+                    found = find_web_area_element(child, depth - 1, budget, deadline);
                 }
             }
         }
@@ -286,6 +304,7 @@ mod imp {
             }
         }
 
+        unsafe { AXUIElementSetMessagingTimeout(app_el, AX_ENABLE_IPC_TIMEOUT_S) };
         let manual_attr = CFString::new("AXManualAccessibility");
         let manual_rc = unsafe {
             AXUIElementSetAttributeValue(
@@ -326,10 +345,11 @@ mod imp {
                 while Instant::now() < deadline {
                     let mut budget = WEB_AREA_PROBE_BUDGET;
                     if let Some(web_area) =
-                        find_web_area_element(app_el, WEB_AREA_PROBE_DEPTH, &mut budget)
+                        find_web_area_element(app_el, WEB_AREA_PROBE_DEPTH, &mut budget, deadline)
                     {
                         let mut sample_cap = 64u32;
-                        let nodes = count_web_area_descendants(web_area, 4, &mut sample_cap);
+                        let nodes =
+                            count_web_area_descendants(web_area, 4, &mut sample_cap, deadline);
                         unsafe { CFRelease(web_area as CFTypeRef) };
                         if nodes > 0 {
                             std::thread::sleep(Duration::from_millis(50));
@@ -349,6 +369,7 @@ mod imp {
                 );
             }
         }
+        unsafe { AXUIElementSetMessagingTimeout(app_el, AX_LOOKUP_IPC_TIMEOUT_S) };
     }
 
     /// Flushes pending DOM->AX updates in an occluded Chromium/Electron window by issuing a
@@ -357,11 +378,17 @@ mod imp {
         if !process_is_opted_in_web(pid) {
             return;
         }
+        let deadline = Instant::now() + WEB_AREA_FLUSH_DEADLINE;
         let mut budget = WEB_AREA_PROBE_BUDGET;
-        let Some(web_area) = find_web_area_element(win_el, WEB_AREA_PROBE_DEPTH, &mut budget)
+        let Some(web_area) =
+            find_web_area_element(win_el, WEB_AREA_PROBE_DEPTH, &mut budget, deadline)
         else {
             return;
         };
+        if !cap_timeout_until(web_area, deadline, Some(AX_WALK_IPC_TIMEOUT_S)) {
+            unsafe { CFRelease(web_area as CFTypeRef) };
+            return;
+        }
         let area_bounds = ax_bounds(web_area);
         unsafe { CFRelease(web_area as CFTypeRef) };
         let Some([ax, ay, aw, ah]) = area_bounds else {
@@ -370,6 +397,7 @@ mod imp {
         if aw <= 0 || ah <= 0 {
             return;
         }
+        let _ = cap_timeout_until(win_el, deadline, Some(AX_WALK_IPC_TIMEOUT_S));
         let (px, py) = if let Some([wx, wy, ww, wh]) = ax_bounds(win_el) {
             let left = ax.max(wx);
             let top = ay.max(wy);
@@ -878,7 +906,7 @@ mod imp {
     }
 
     /// Probes `_AXUIElementCreateWithRemoteToken` for windows omitted from `AXWindows` because
-    /// they live on another macOS Space. Always resets messaging timeout to `0.0` on match.
+    /// they live on another macOS Space. Always restores bounded messaging timeout on exit.
     fn find_off_space_window_by_remote_token(
         app: *const c_void,
         pid: i32,
@@ -889,12 +917,13 @@ mod imp {
         // Fast check: AXFocusedWindow / AXMainWindow / AXFocusedUIElement->AXWindow first.
         for attr in ["AXFocusedWindow", "AXMainWindow"] {
             if !cap_timeout_until(app, deadline, None) {
+                unsafe { AXUIElementSetMessagingTimeout(app, AX_LOOKUP_IPC_TIMEOUT_S) };
                 return None;
             }
             if let Some(cand) = ax_copy_element(app, attr) {
                 if is_window_element_with_id(cand, wanted_wid, deadline, None) {
-                    unsafe { AXUIElementSetMessagingTimeout(cand, 0.0) };
-                    unsafe { AXUIElementSetMessagingTimeout(app, 0.0) };
+                    unsafe { AXUIElementSetMessagingTimeout(cand, AX_LOOKUP_IPC_TIMEOUT_S) };
+                    unsafe { AXUIElementSetMessagingTimeout(app, AX_LOOKUP_IPC_TIMEOUT_S) };
                     return Some(cand);
                 }
                 unsafe { CFRelease(cand as CFTypeRef) };
@@ -910,15 +939,15 @@ mod imp {
                 unsafe { CFRelease(focused_el as CFTypeRef) };
                 if let Some(cand) = win {
                     if is_window_element_with_id(cand, wanted_wid, deadline, None) {
-                        unsafe { AXUIElementSetMessagingTimeout(cand, 0.0) };
-                        unsafe { AXUIElementSetMessagingTimeout(app, 0.0) };
+                        unsafe { AXUIElementSetMessagingTimeout(cand, AX_LOOKUP_IPC_TIMEOUT_S) };
+                        unsafe { AXUIElementSetMessagingTimeout(app, AX_LOOKUP_IPC_TIMEOUT_S) };
                         return Some(cand);
                     }
                     unsafe { CFRelease(cand as CFTypeRef) };
                 }
             }
         }
-        unsafe { AXUIElementSetMessagingTimeout(app, 0.0) };
+        unsafe { AXUIElementSetMessagingTimeout(app, AX_LOOKUP_IPC_TIMEOUT_S) };
 
         // Bounded remote-token scan (`elem_id in 0..2000`, 50ms per-candidate, 300ms total).
         let create_remote = ax_create_with_remote_token_fn()?;
@@ -938,7 +967,7 @@ mod imp {
                 deadline,
                 Some(REMOTE_TOKEN_CANDIDATE_TIMEOUT_S),
             ) {
-                unsafe { AXUIElementSetMessagingTimeout(cand, 0.0) };
+                unsafe { AXUIElementSetMessagingTimeout(cand, AX_LOOKUP_IPC_TIMEOUT_S) };
                 return Some(cand);
             }
             unsafe { CFRelease(cand as CFTypeRef) };
@@ -958,11 +987,13 @@ mod imp {
                 "AXUIElementCreateSystemWide failed".into(),
             ));
         }
+        unsafe { AXUIElementSetMessagingTimeout(sys, AX_LOOKUP_IPC_TIMEOUT_S) };
         let app = ax_copy_value(sys, "AXFocusedApplication");
         unsafe { CFRelease(sys as CFTypeRef) };
         let Some(app) = app else {
             return Err(RemoteEngineError::NotFound("no focused application".into()));
         };
+        unsafe { AXUIElementSetMessagingTimeout(app as *const c_void, AX_LOOKUP_IPC_TIMEOUT_S) };
         let mut pid: i32 = 0;
         let _ = unsafe { AXUIElementGetPid(app as *const c_void, &mut pid) };
         if pid > 0 {
@@ -973,6 +1004,7 @@ mod imp {
         let Some(win) = win else {
             return Err(RemoteEngineError::NotFound("no focused window".into()));
         };
+        unsafe { AXUIElementSetMessagingTimeout(win as *const c_void, AX_LOOKUP_IPC_TIMEOUT_S) };
         Ok((win as *const c_void, pid))
     }
 
@@ -997,6 +1029,7 @@ mod imp {
                 "failed to open AXUIElement for PID {pid}"
             )));
         }
+        unsafe { AXUIElementSetMessagingTimeout(app, AX_LOOKUP_IPC_TIMEOUT_S) };
         enable_chromium_electron_ax(pid, app);
 
         let wanted_wid = window_id.and_then(|w| u32::try_from(w).ok()).filter(|&w| w != 0);
@@ -1012,6 +1045,7 @@ mod imp {
                         if w.is_null() {
                             continue;
                         }
+                        unsafe { AXUIElementSetMessagingTimeout(w, AX_LOOKUP_IPC_TIMEOUT_S) };
                         if let Some(got_wid) = ax_get_window_id(w) {
                             saw_any_cg_wid = true;
                             if got_wid == wid {
@@ -1034,6 +1068,9 @@ mod imp {
                                     if ch.is_null() {
                                         continue;
                                     }
+                                    unsafe {
+                                        AXUIElementSetMessagingTimeout(ch, AX_LOOKUP_IPC_TIMEOUT_S)
+                                    };
                                     if ax_string(ch, "AXRole").as_deref() == Some("AXSheet")
                                         && ax_get_window_id(ch) == Some(wid)
                                     {
@@ -1085,6 +1122,7 @@ mod imp {
                         if w.is_null() {
                             continue;
                         }
+                        unsafe { AXUIElementSetMessagingTimeout(w, AX_LOOKUP_IPC_TIMEOUT_S) };
                         if ax_bounds(w) == Some(wanted) {
                             unsafe {
                                 CFRetain(w as CFTypeRef);
@@ -1121,7 +1159,10 @@ mod imp {
             });
         unsafe { CFRelease(app as CFTypeRef) };
         match win {
-            Some(w) => Ok(w as *const c_void),
+            Some(w) => {
+                unsafe { AXUIElementSetMessagingTimeout(w as *const c_void, AX_LOOKUP_IPC_TIMEOUT_S) };
+                Ok(w as *const c_void)
+            }
             None => Err(RemoteEngineError::NotFound(format!(
                 "application PID {pid} has no accessible focused/main window"
             ))),
@@ -1142,8 +1183,62 @@ mod imp {
         )
     }
 
+    fn is_leaf_ax_role(role: &str) -> bool {
+        matches!(
+            role,
+            "AXStaticText"
+                | "AXImage"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXTextField"
+                | "AXTextArea"
+                | "AXSecureTextField"
+                | "AXSearchField"
+                | "AXProgressIndicator"
+                | "AXSlider"
+                | "AXIncrementor"
+                | "AXColorWell"
+                | "AXValueIndicator"
+                | "AXSplitter"
+                | "AXGrowArea"
+        )
+    }
+
+    fn is_row_container_role(role: &str) -> bool {
+        matches!(
+            role,
+            "AXTable" | "AXOutline" | "AXList" | "AXBrowser" | "AXGrid"
+        )
+    }
+
     fn copy_children_array(el: *const c_void) -> Option<CFTypeRef> {
         for attr in ["AXChildren", "AXVisibleChildren", "AXRows"] {
+            if let Some(arr_val) = ax_copy_value(el, attr) {
+                if unsafe { CFGetTypeID(arr_val) } == unsafe { CFArrayGetTypeID() } {
+                    let count = unsafe { CFArrayGetCount(arr_val as CFArrayRef) };
+                    if count > 0 {
+                        return Some(arr_val);
+                    }
+                }
+                unsafe { CFRelease(arr_val) };
+            }
+        }
+        None
+    }
+
+    /// Role-aware child lookup avoiding wasted `AXVisibleChildren`/`AXRows` IPC round-trips
+    /// on leaf AX nodes during tree traversal.
+    fn copy_children_array_for_role(el: *const c_void, role: &str) -> Option<CFTypeRef> {
+        let attrs: &[&str] = if is_leaf_ax_role(role) {
+            return None;
+        } else if is_row_container_role(role) {
+            &["AXChildren", "AXVisibleChildren", "AXRows"]
+        } else if matches!(role, "AXButton" | "AXLink" | "AXMenuItem" | "AXHeading") {
+            &["AXChildren"]
+        } else {
+            &["AXChildren", "AXVisibleChildren"]
+        };
+        for attr in attrs {
             if let Some(arr_val) = ax_copy_value(el, attr) {
                 if unsafe { CFGetTypeID(arr_val) } == unsafe { CFArrayGetTypeID() } {
                     let count = unsafe { CFArrayGetCount(arr_val as CFArrayRef) };
@@ -1167,7 +1262,14 @@ mod imp {
         max_depth: u32,
         visited: &mut u32,
         is_root: bool,
+        deadline: Instant,
     ) -> Vec<PlatformAxNode> {
+        if !is_root && !cap_timeout_until(el, deadline, Some(AX_WALK_IPC_TIMEOUT_S)) {
+            return Vec::new();
+        }
+        if is_root {
+            let _ = cap_timeout_until(el, deadline, Some(AX_WALK_IPC_TIMEOUT_S));
+        }
         *visited += 1;
         let role = ax_string(el, "AXRole").unwrap_or_else(|| "unknown".into());
         let name = ax_string(el, "AXTitle")
@@ -1210,12 +1312,16 @@ mod imp {
         } else {
             depth + 1
         };
-        if depth < max_depth && raw_depth < MAX_AX_RAW_DEPTH && *visited < MAX_AX_WALK_NODES {
-            if let Some(arr_val) = copy_children_array(el) {
+        if depth < max_depth
+            && raw_depth < MAX_AX_RAW_DEPTH
+            && *visited < MAX_AX_WALK_NODES
+            && Instant::now() < deadline
+        {
+            if let Some(arr_val) = copy_children_array_for_role(el, &role) {
                 let arr = arr_val as CFArrayRef;
                 let count = unsafe { CFArrayGetCount(arr) }.max(0);
                 for i in 0..count {
-                    if *visited >= MAX_AX_WALK_NODES {
+                    if *visited >= MAX_AX_WALK_NODES || Instant::now() >= deadline {
                         break;
                     }
                     let child = unsafe { CFArrayGetValueAtIndex(arr, i) };
@@ -1236,6 +1342,7 @@ mod imp {
                         max_depth,
                         visited,
                         false,
+                        deadline,
                     ));
                 }
                 unsafe { CFRelease(arr_val) };
@@ -1269,24 +1376,27 @@ mod imp {
         depth: u32,
         max_depth: u32,
         visited: &mut u32,
+        deadline: Instant,
     ) -> PlatformAxNode {
-        walk_platform_node_list(el, path, pid, depth, 0, max_depth, visited, true)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| PlatformAxNode {
-                element_id: format!("macos-ax:{pid}:{path}"),
-                ax_path: path.to_string(),
-                role: "AXWindow".to_string(),
-                name: None,
-                value: None,
-                enabled: None,
-                selected: None,
-                focused: None,
-                bounds: None,
-                actions: Vec::new(),
-                custom_actions: Vec::new(),
-                children: Vec::new(),
-            })
+        walk_platform_node_list(
+            el, path, pid, depth, 0, max_depth, visited, true, deadline,
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PlatformAxNode {
+            element_id: format!("macos-ax:{pid}:{path}"),
+            ax_path: path.to_string(),
+            role: "AXWindow".to_string(),
+            name: None,
+            value: None,
+            enabled: None,
+            selected: None,
+            focused: None,
+            bounds: None,
+            actions: Vec::new(),
+            custom_actions: Vec::new(),
+            children: Vec::new(),
+        })
     }
 
     fn platform_node_to_unminted_dto(node: &PlatformAxNode) -> AccessibilityNodeDto {
@@ -1314,6 +1424,7 @@ mod imp {
         let (win, pid) = focused_window()?;
         flush_pending_web_updates(pid, win);
         let mut visited = 0;
+        let deadline = Instant::now() + AX_WALK_DEADLINE;
         let node = walk_platform_node(
             win,
             "root",
@@ -1321,6 +1432,7 @@ mod imp {
             0,
             max_depth.unwrap_or(10).clamp(1, 20),
             &mut visited,
+            deadline,
         );
         unsafe { CFRelease(win as CFTypeRef) };
         Ok(platform_node_to_unminted_dto(&node))
@@ -1334,6 +1446,7 @@ mod imp {
         let win = window_for_pid_and_id(pid as i32, None, target_bounds)?;
         flush_pending_web_updates(pid as i32, win);
         let mut visited = 0;
+        let deadline = Instant::now() + AX_WALK_DEADLINE;
         let node = walk_platform_node(
             win,
             "root",
@@ -1341,6 +1454,7 @@ mod imp {
             0,
             max_depth.clamp(1, 20),
             &mut visited,
+            deadline,
         );
         unsafe { CFRelease(win as CFTypeRef) };
         Ok(node)
@@ -1357,6 +1471,7 @@ mod imp {
         let win = window_for_pid_and_id(pid as i32, Some(window_id), target_bounds)?;
         flush_pending_web_updates(pid as i32, win);
         let mut visited = 0;
+        let deadline = Instant::now() + AX_WALK_DEADLINE;
         let node = walk_platform_node(
             win,
             "root",
@@ -1364,6 +1479,7 @@ mod imp {
             0,
             max_depth.clamp(1, 20),
             &mut visited,
+            deadline,
         );
         unsafe { CFRelease(win as CFTypeRef) };
         Ok(node)
@@ -1495,6 +1611,7 @@ mod imp {
                     unsafe { CFRelease(cur as CFTypeRef) };
                     RemoteEngineError::InvalidArgument("invalid AX index".into())
                 })?;
+                unsafe { AXUIElementSetMessagingTimeout(cur, AX_LOOKUP_IPC_TIMEOUT_S) };
                 let Some(arr_val) = copy_children_array(cur) else {
                     unsafe { CFRelease(cur as CFTypeRef) };
                     return Err(RemoteEngineError::NotFound("AX element disappeared".into()));
@@ -1519,6 +1636,7 @@ mod imp {
                 cur = child;
             }
         }
+        unsafe { AXUIElementSetMessagingTimeout(cur, AX_LOOKUP_IPC_TIMEOUT_S) };
         let res = perform_action_on_element(cur, action, value);
         unsafe { CFRelease(cur as CFTypeRef) };
         res

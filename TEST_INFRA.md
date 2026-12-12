@@ -5567,3 +5567,33 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+### v2.57.3 — Persistent GitHub OAuth Token Lifecycle, Single-Flight Refresh Rotation, Proactive Keep-Alive, Self-Healing & Plugin Detail UI Fixes (2026-12-12, Append-Only)
+- **Scope**: Built atop `v2.57.2` (`cdc0da2c`):
+  - **Layer 1 & Protocol Expiry Tracking (`crates/fabushi_harness`, `crates/gpui_telegram_proto`, `crates/gpui_telegram_server/src/db/marketplace_store.rs`)**:
+    - Extended `DeviceTokenResponse` (`fabushi_harness/src/gateway/oauth/drivers/part_2.rs`), `GitHubDeviceTokenSet`, `ConnectMarketplaceAppRequest` (`expires_in_secs`, `refresh_token_expires_in_secs`), and encrypted `StoredConnectorSecret` (`access_token_expires_at_ms`, `refresh_token_expires_at_ms`, `oauth_client_id`, `oauth_client_secret` — all `#[serde(default)]` backwards-compatible with existing SQLite rows).
+    - Added `ServerDatabase::update_marketplace_user_connection_status_and_metadata` so status/error/`refresh_token_revoked` updates preserve encrypted refresh tokens atomically.
+  - **Server Single-Flight Refresh, Proactive Keep-Alive, Transient Error Isolation & Self-Healing (`crates/gpui_telegram_server/src/{routes/marketplace.rs,routes/marketplace_support.rs,server.rs}`)**:
+    - Implemented per-`(db_ptr, user_id, app_id)` weak-referenced single-flight async mutex (`marketplace_refresh_lock`) with DB double-check under lock and immediate atomic SQLite persistence BEFORE live verification — eliminating the concurrent 401 refresh race against GitHub's single-use rotating `ghr_*` tokens (`bad_refresh_token`) across parallel tool calls, probes, and HTTP MCP OAuth refreshes.
+    - Built dedicated `build_github_oauth_http_client` for `token_url` (decoupled from the `api.github.com`-pinned SSRF client), supported Device Flow secretless refresh (`incorrect_client_credentials` fallback), and persisted custom `oauth_client_id`/`oauth_client_secret`.
+    - Fixed `verify_native_connector` and `parse_github_token_body` so HTTP 5xx/429/network errors return transient `Http` errors (preserving `status = "connected"` and registered tools) while only true permanent auth revocations (`bad_refresh_token`, `invalid_grant`, `unauthorized_client`, etc.) mark `needs_reauth` + `refresh_token_revoked = "true"` after verifying under lock that no peer rotated the token.
+    - Added `refresh_expiring_github_connections_sweep` (spawned in `AppState::new` on a 10-minute interval with 60-minute pre-expiry lead and graceful shutdown) to proactively rotate 8-hour `ghu_*` tokens and roll forward 6-month `ghr_*` refresh tokens before expiry.
+    - Added bounded transparent self-healing (`maybe_self_heal_user_github_connection_bounded`) across `/api/v1/marketplace/catalog`, `/api/v1/marketplace/connections`, and tool execution paths so pre-existing stuck `needs_reauth` rows with valid refresh tokens auto-recover without manual re-auth.
+  - **Desktop Auto-Sync, Local CLI Auth Sync & Marketplace UI Fixes (`crates/gpui_telegram_desktop`)**:
+    - Fixed `maybe_spawn_startup_connector_health_probes` (removed conflicting refresh race, included recoverable `connector:github` rows, synced `local_access_token`) and wired it plus a deduplicated wall-clock-aware 3-hour periodic keep-alive task (`ensure_github_periodic_keepalive_started`, reset on logout) into `refresh_marketplace_from_server` and connect/probe flows.
+    - Wired `gpui_telegram_core::shell_env::{sync_github_cli_auth_files, clear_github_cli_auth_files}` under `~/.fabushi/tools/github/` across OAuth callback, Device Flow, live connect, manual/startup/periodic probe, disconnect, and logout so local `gh` and `git` stay authenticated seamlessly.
+    - Fixed `render_discovered_tools_card` (`marketplace_view.rs`) removing `.truncate()` so all 16 GitHub tool names render in full instead of `...`, and added a direct `尝试刷新` / `Try refresh` button on the `needs_reauth`/`expired`/`error` warning banner.
+    - Lockstep bumped `v2.57.3` across `Cargo.toml`, `Cargo.lock` (17 workspace crates), macOS/Windows installers, and bilingual `whats_new_releases.json`.
+- **Automated Verification Executed (`v2.57.3`, `CARGO_BUILD_JOBS=1..2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p gpui_telegram_server --test marketplace_connectors_real_e2e test_github_ -- --test-threads=1`: **6 / 6 PASS** (including 4 new regression E2E tests: `test_github_concurrent_401_singleflight_rotates_refresh_token_once_without_needs_reauth`, `test_github_proactive_keepalive_sweep_rotates_tokens_before_expiry`, `test_github_transient_503_preserves_connected_status_and_tools`, `test_github_self_heals_stuck_needs_reauth_row_on_catalog_and_tool_call`, plus existing Web OAuth PKCE & unrecoverable 401 tests).
+  - `cargo test --offline -p fabushi_harness --lib oauth -- --test-threads=2`: **4 / 4 PASS**.
+  - `cargo test -p gpui_telegram_core --lib shell_env -- --test-threads=2`: **9 / 9 PASS**.
+  - `cargo check --offline -p gpui_telegram_desktop --lib`: **PASS** (`0` errors).
+  - `cargo check --offline -p gpui_telegram_server --bin gpui_telegram_server -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` errors).
+- **Mandatory Delivery Guardrails (`v2.57.3`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all harness files ≤ 800 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

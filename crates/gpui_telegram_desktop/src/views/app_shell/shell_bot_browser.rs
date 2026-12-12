@@ -975,6 +975,10 @@ pub struct ShellBotBrowserState {
     /// Tracks connector `app_id`s already silently probed during the current login session so
     /// startup/post-update token refresh runs once per session without spamming `/probe`.
     pub startup_probed_connectors: std::collections::HashSet<String>,
+    /// Generation guard for the periodic desktop GitHub OAuth / CLI auth keep-alive sync task.
+    pub github_keepalive_generation: u64,
+    /// Whether the periodic desktop GitHub keep-alive sync task is active for this login session.
+    pub github_keepalive_running: bool,
     /// Generation guard for the `WatchRuntime` broadcast event subscription loop.
     pub watch_listener_generation: u64,
     /// Active browser session IDs driven by the Fabushi browser subagent (used to converge
@@ -1095,6 +1099,8 @@ impl ShellBotBrowserState {
             selected_background_task_id: None,
             shared_marketplace_call_ctx: Arc::new(std::sync::RwLock::new(None)),
             startup_probed_connectors: std::collections::HashSet::new(),
+            github_keepalive_generation: 0,
+            github_keepalive_running: false,
             watch_listener_generation: 0,
             active_browser_subagent_sessions: std::collections::HashSet::new(),
             subagent_activity_cards: HashMap::new(),
@@ -1169,7 +1175,15 @@ impl ShellBotBrowserState {
             *ctx_guard = None;
         }
         self.startup_probed_connectors.clear();
-        gpui_telegram_core::shell_env::set_github_cli_auth(None);
+        self.github_keepalive_generation = self.github_keepalive_generation.wrapping_add(1);
+        self.github_keepalive_running = false;
+        if let Some(tool_dir) = fabushi_harness::brand::BrandConfigPaths::detect()
+            .map(|p| p.primary_file_for_write("tools"))
+        {
+            gpui_telegram_core::shell_env::clear_github_cli_auth_files(&tool_dir);
+        } else {
+            gpui_telegram_core::shell_env::set_github_cli_auth(None);
+        }
         self.unlocked_vault_key = None;
         self.vault_sync_revision = 0;
         self.vault_locked_needs_passphrase = false;

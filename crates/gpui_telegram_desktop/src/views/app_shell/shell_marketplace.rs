@@ -5,7 +5,7 @@
 //! errors, and full live tool execution bridging into `shared_mcp_registry`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -321,6 +321,59 @@ fn mark_active_wizard_connected(
 }
 
 impl AppShell {
+    fn desktop_github_tool_dir(&self) -> Option<PathBuf> {
+        fabushi_harness::brand::BrandConfigPaths::detect()
+            .map(|p| p.primary_file_for_write("tools"))
+            .or_else(|| {
+                crate::views::app_shell::local_subscription_bridge::openbot_runtime_data_dir_default()
+                    .map(|d| d.join("tools"))
+            })
+    }
+
+    fn sync_local_github_cli_auth_from_response(
+        &self,
+        conn: &MarketplaceConnectionDto,
+        local_access_token: Option<&str>,
+    ) {
+        if !conn.app_id.eq_ignore_ascii_case("connector:github") {
+            return;
+        }
+        if !conn.status.eq_ignore_ascii_case("connected") {
+            if conn.status.eq_ignore_ascii_case("disconnected") {
+                self.clear_local_github_cli_auth();
+            }
+            return;
+        }
+        let Some(tok) = local_access_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let login = conn
+            .metadata
+            .get("github_login")
+            .map(String::as_str)
+            .or(conn.account_label.as_deref());
+        if let Some(tool_dir) = self.desktop_github_tool_dir() {
+            if let Err(err) = gpui_telegram_core::shell_env::sync_github_cli_auth_files(
+                &tool_dir, tok, login,
+            ) {
+                eprintln!(
+                    "[fabushi][marketplace] failed to sync local GitHub CLI auth files: {err}"
+                );
+            }
+        }
+    }
+
+    fn clear_local_github_cli_auth(&self) {
+        if let Some(tool_dir) = self.desktop_github_tool_dir() {
+            gpui_telegram_core::shell_env::clear_github_cli_auth_files(&tool_dir);
+        } else {
+            gpui_telegram_core::shell_env::set_github_cli_auth(None);
+        }
+    }
+
     fn build_desktop_marketplace_call_ctx(&self) -> Option<DesktopMarketplaceCallContext> {
         let token = self
             .session_sync
@@ -736,7 +789,6 @@ impl AppShell {
     }
 
     pub fn maybe_spawn_startup_connector_health_probes(&mut self, cx: &mut Context<Self>) {
-        self.refresh_marketplace_from_server(cx);
         let Some(token) = self
             .session_sync
             .session_token
@@ -752,7 +804,14 @@ impl AppShell {
             .server_connections
             .values()
             .filter(|c| {
-                c.status.eq_ignore_ascii_case("connected")
+                let is_connected = c.status.eq_ignore_ascii_case("connected");
+                let is_recoverable_github = c.app_id.eq_ignore_ascii_case("connector:github")
+                    && matches!(
+                        c.status.to_ascii_lowercase().as_str(),
+                        "needs_reauth" | "expired" | "error"
+                    )
+                    && c.metadata.get("refresh_token_revoked").map(String::as_str) != Some("true");
+                (is_connected || is_recoverable_github)
                     && !c.transport.eq_ignore_ascii_case("stdio")
                     && !c.transport.eq_ignore_ascii_case("local_http")
                     && c.metadata.get("local_only").map(String::as_str) != Some("true")
@@ -781,7 +840,7 @@ impl AppShell {
                             .probe_marketplace_connection(&token, &app_id)
                             .await
                         {
-                            updates.push(resp.connection);
+                            updates.push((resp.connection, resp.local_access_token));
                         }
                     }
                     updates
@@ -790,8 +849,14 @@ impl AppShell {
                 .unwrap_or_default();
             if !probed.is_empty() {
                 let _ = weak.update(app, |shell, scx| {
+                    for (conn, local_access_token) in &probed {
+                        shell.sync_local_github_cli_auth_from_response(
+                            conn,
+                            local_access_token.as_deref(),
+                        );
+                    }
                     shell.content_hub.update(scx, |hub, hcx| {
-                        for conn in probed {
+                        for (conn, _) in probed {
                             hub.marketplace
                                 .server_connections
                                 .insert(conn.app_id.clone(), conn);
@@ -800,6 +865,155 @@ impl AppShell {
                     });
                     shell.sync_marketplace_connections_to_local_fabushi(scx);
                 });
+            }
+        })
+        .detach();
+    }
+
+    /// Starts a single deduplicated periodic background keep-alive sync loop for `connector:github`
+    /// while the user is signed in. Uses wall-clock timestamps checked every 15 minutes so laptop
+    /// sleep/wake cycles immediately resync rotated `ghu_*` tokens into both `server_connections`
+    /// and local `~/.fabushi/tools/github/{token,gh/hosts.yml}` before the 8-hour TTL expires.
+    pub fn ensure_github_periodic_keepalive_started(&mut self, cx: &mut Context<Self>) {
+        if self.bot_browser.github_keepalive_running {
+            return;
+        }
+        let has_session = self
+            .session_sync
+            .session_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_session {
+            return;
+        }
+        let has_github_conn = self
+            .content_hub
+            .read(cx)
+            .marketplace
+            .server_connections
+            .get("connector:github")
+            .is_some_and(|c| !c.status.eq_ignore_ascii_case("disconnected"));
+        if !has_github_conn {
+            return;
+        }
+
+        self.bot_browser.github_keepalive_running = true;
+        let my_gen = self.bot_browser.github_keepalive_generation;
+        let runtime = Arc::clone(self.client.runtime());
+        cx.spawn(async move |weak, app| {
+            const CHECK_TICK_SECS: u64 = 15 * 60;
+            const REFRESH_INTERVAL_MS: i64 = 3 * 3600 * 1000;
+            let mut last_probe_wall_ms = Utc::now().timestamp_millis();
+
+            loop {
+                let sleep_res = runtime
+                    .spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(CHECK_TICK_SECS)).await;
+                    })
+                    .await;
+                if sleep_res.is_err() {
+                    break;
+                }
+
+                let now_ms = Utc::now().timestamp_millis();
+                if now_ms.saturating_sub(last_probe_wall_ms) < REFRESH_INTERVAL_MS {
+                    let keep_going = weak
+                        .update(app, |shell, _scx| {
+                            shell.bot_browser.github_keepalive_generation == my_gen
+                                && shell.bot_browser.github_keepalive_running
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                    continue;
+                }
+
+                let next_req: Option<(Arc<TelegramClient>, String)> = weak
+                    .update(app, |shell, scx| {
+                        if shell.bot_browser.github_keepalive_generation != my_gen
+                            || !shell.bot_browser.github_keepalive_running
+                        {
+                            return Err(());
+                        }
+                        let token = shell
+                            .session_sync
+                            .session_token
+                            .clone()
+                            .filter(|s| !s.trim().is_empty());
+                        let should_probe = shell
+                            .content_hub
+                            .read(scx)
+                            .marketplace
+                            .server_connections
+                            .get("connector:github")
+                            .is_some_and(|c| {
+                                let connected = c.status.eq_ignore_ascii_case("connected");
+                                let recoverable = matches!(
+                                    c.status.to_ascii_lowercase().as_str(),
+                                    "needs_reauth" | "expired" | "error"
+                                ) && c
+                                    .metadata
+                                    .get("refresh_token_revoked")
+                                    .map(String::as_str)
+                                    != Some("true");
+                                connected || recoverable
+                            });
+                        if let (Some(tok), true) = (token, should_probe) {
+                            Ok(Some((Arc::clone(&shell.client), tok)))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .unwrap_or(Err(()))
+                    .ok()
+                    .flatten();
+
+                let still_alive = weak
+                    .update(app, |shell, _scx| {
+                        shell.bot_browser.github_keepalive_generation == my_gen
+                            && shell.bot_browser.github_keepalive_running
+                    })
+                    .unwrap_or(false);
+                if !still_alive {
+                    break;
+                }
+
+                last_probe_wall_ms = now_ms;
+                let Some((client, token)) = next_req else {
+                    continue;
+                };
+
+                let probe_res = runtime
+                    .spawn(async move {
+                        client
+                            .http_client
+                            .probe_marketplace_connection(&token, "connector:github")
+                            .await
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                if let Some(resp) = probe_res {
+                    let _ = weak.update(app, |shell, scx| {
+                        if shell.bot_browser.github_keepalive_generation != my_gen {
+                            return;
+                        }
+                        shell.sync_local_github_cli_auth_from_response(
+                            &resp.connection,
+                            resp.local_access_token.as_deref(),
+                        );
+                        shell.content_hub.update(scx, |hub, hcx| {
+                            hub.marketplace
+                                .server_connections
+                                .insert(resp.connection.app_id.clone(), resp.connection);
+                            hcx.notify();
+                        });
+                        shell.sync_marketplace_connections_to_local_fabushi(scx);
+                    });
+                }
             }
         })
         .detach();
@@ -906,6 +1120,8 @@ impl AppShell {
                     hcx.notify();
                 });
                 shell.sync_marketplace_connections_to_local_fabushi(scx);
+                shell.maybe_spawn_startup_connector_health_probes(scx);
+                shell.ensure_github_periodic_keepalive_started(scx);
             });
         })
         .detach();
@@ -1016,6 +1232,8 @@ impl AppShell {
                                 account_label: dto.account_label.clone(),
                                 credential: None,
                                 refresh_token: None,
+                                expires_in_secs: None,
+                                refresh_token_expires_in_secs: None,
                                 auth_values: BTreeMap::new(),
                                 override_url: None,
                                 transport: Some("stdio".to_string()),
@@ -1127,6 +1345,8 @@ impl AppShell {
                                 account_label: Some(target_url.clone()),
                                 credential: None,
                                 refresh_token: None,
+                                expires_in_secs: None,
+                                refresh_token_expires_in_secs: None,
                                 auth_values: BTreeMap::new(),
                                 override_url: Some(target_url),
                                 transport: Some("local_http".to_string()),
@@ -1175,6 +1395,8 @@ impl AppShell {
             account_label: None,
             credential,
             refresh_token: None,
+            expires_in_secs: None,
+            refresh_token_expires_in_secs: None,
             auth_values,
             override_url: endpoint,
             transport: Some("http".to_string()),
@@ -1224,6 +1446,8 @@ impl AppShell {
             account_label: None,
             credential,
             refresh_token: None,
+            expires_in_secs: None,
+            refresh_token_expires_in_secs: None,
             auth_values,
             override_url: endpoint,
             transport: listing.as_ref().map(|l| l.transport.clone()),
@@ -1402,6 +1626,8 @@ impl AppShell {
                         account_label: None,
                         credential: Some(outcome.access_token),
                         refresh_token: outcome.refresh_token,
+                        expires_in_secs: None,
+                        refresh_token_expires_in_secs: None,
                         auth_values,
                         override_url: Some(mcp_url),
                         transport: Some("http".to_string()),
@@ -1424,6 +1650,8 @@ impl AppShell {
                         account_label: None,
                         credential: None,
                         refresh_token: None,
+                        expires_in_secs: None,
+                        refresh_token_expires_in_secs: None,
                         auth_values: BTreeMap::new(),
                         override_url: Some(mcp_url),
                         transport: Some("http".to_string()),
@@ -1539,6 +1767,8 @@ impl AppShell {
                                 account_label: label,
                                 credential: None,
                                 refresh_token: None,
+                                expires_in_secs: None,
+                                refresh_token_expires_in_secs: None,
                                 auth_values: BTreeMap::new(),
                                 override_url: None,
                                 transport: Some("stdio".to_string()),
@@ -1610,6 +1840,8 @@ impl AppShell {
             account_label,
             credential,
             refresh_token: None,
+            expires_in_secs: None,
+            refresh_token_expires_in_secs: None,
             auth_values: BTreeMap::new(),
             override_url: None,
             transport: Some("http".to_string()),
@@ -1877,6 +2109,10 @@ impl AppShell {
                 match res {
                     Ok(resp) => {
                         let ok = resp.connection.status.eq_ignore_ascii_case("connected");
+                        shell.sync_local_github_cli_auth_from_response(
+                            &resp.connection,
+                            resp.local_access_token.as_deref(),
+                        );
                         let msg = if ok {
                             format!(
                                 "{} · {} tools verified",
@@ -1894,16 +2130,20 @@ impl AppShell {
                                     )
                                 })
                         };
+                        let probed_app_id = resp.connection.app_id.clone();
                         shell.content_hub.update(scx, |hub, hcx| {
                             hub.marketplace
                                 .server_connections
-                                .insert(resp.connection.app_id.clone(), resp.connection.clone());
+                                .insert(probed_app_id.clone(), resp.connection.clone());
                             hcx.notify();
                         });
                         shell.sync_marketplace_connections_to_local_fabushi(scx);
                         if ok {
+                            if probed_app_id.eq_ignore_ascii_case("connector:github") {
+                                shell.ensure_github_periodic_keepalive_started(scx);
+                            }
                             shell.mark_connector_cards_resolved(
-                                &resp.connection.app_id,
+                                &probed_app_id,
                                 Some(msg.clone()),
                                 scx,
                             );
@@ -1921,6 +2161,9 @@ impl AppShell {
     }
 
     pub fn handle_marketplace_disconnect_app(&mut self, app_id: String, cx: &mut Context<Self>) {
+        if app_id.eq_ignore_ascii_case("connector:github") {
+            self.clear_local_github_cli_auth();
+        }
         if let Some(rt) = self.ensure_native_openbot_runtime() {
             let _ = rt.remove_local_connection(&app_id);
             let _ = rt.remove_local_connector_secret(&local_secret_key_for_app(&app_id));
@@ -2784,7 +3027,13 @@ impl AppShell {
                                 poll_secs = poll_secs.saturating_add(extra_secs.max(5));
                             }
                             Ok(DeviceTokenPollOutcome::Authorized(tok)) => {
-                                return Ok((tok.access_token, tok.refresh_token));
+                                return Ok((
+                                    tok.access_token,
+                                    tok.refresh_token,
+                                    tok.expires_in,
+                                    tok.refresh_token_expires_in,
+                                    client_id,
+                                ));
                             }
                             Ok(DeviceTokenPollOutcome::AccessDenied) => {
                                 return Err("GitHub authorization was denied by user.".to_string());
@@ -2807,10 +3056,19 @@ impl AppShell {
                 .and_then(|r| r);
 
             let _ = weak.update(app, |shell, scx| match flow_res {
-                Ok((access_token, refresh_token)) => {
+                Ok((
+                    access_token,
+                    refresh_token,
+                    expires_in,
+                    refresh_token_expires_in,
+                    used_client_id,
+                )) => {
                     let mut meta = BTreeMap::new();
                     meta.insert("connector_id".to_string(), "github".to_string());
                     meta.insert("auth_method".to_string(), "device_flow".to_string());
+                    if !used_client_id.trim().is_empty() {
+                        meta.insert("oauth_client_id".to_string(), used_client_id);
+                    }
                     let req = ConnectMarketplaceAppRequest {
                         app_id: "connector:github".to_string(),
                         slug: Some("github".to_string()),
@@ -2819,6 +3077,9 @@ impl AppShell {
                         account_label: None,
                         credential: Some(access_token),
                         refresh_token,
+                        expires_in_secs: expires_in.and_then(|v| u64::try_from(v).ok()),
+                        refresh_token_expires_in_secs: refresh_token_expires_in
+                            .and_then(|v| u64::try_from(v).ok()),
                         auth_values: BTreeMap::new(),
                         override_url: None,
                         transport: Some("http".to_string()),
@@ -2964,7 +3225,11 @@ impl AppShell {
                                 "pending" => {}
                                 "connected" => {
                                     if let Some(conn) = st.connection {
-                                        return Ok((conn, st.install_count.unwrap_or(0)));
+                                        return Ok((
+                                            conn,
+                                            st.install_count.unwrap_or(0),
+                                            st.local_access_token,
+                                        ));
                                     }
                                     return Err("Server reported connected without connection payload.".to_string());
                                 }
@@ -2986,7 +3251,11 @@ impl AppShell {
                 .and_then(|r| r);
 
             let _ = weak.update(app, |shell, scx| match poll_res {
-                Ok((dto, install_count)) => {
+                Ok((dto, install_count, local_access_token)) => {
+                    shell.sync_local_github_cli_auth_from_response(
+                        &dto,
+                        local_access_token.as_deref(),
+                    );
                     shell.finish_marketplace_connect_ok(dto, install_count, scx);
                 }
                 Err(err) => {
@@ -3165,6 +3434,10 @@ impl AppShell {
                         return;
                     }
                     if resp.connection.status.eq_ignore_ascii_case("connected") {
+                        shell.sync_local_github_cli_auth_from_response(
+                            &resp.connection,
+                            resp.local_access_token.as_deref(),
+                        );
                         shell.finish_marketplace_connect_ok(
                             resp.connection,
                             resp.install_count,
@@ -3219,6 +3492,9 @@ impl AppShell {
             hcx.notify();
         });
         self.sync_marketplace_connections_to_local_fabushi(cx);
+        if app_id.eq_ignore_ascii_case("connector:github") {
+            self.ensure_github_periodic_keepalive_started(cx);
+        }
         let note = format!("{name} connected ({tool_count} tools)");
         self.mark_connector_cards_resolved(&app_id, Some(note.clone()), cx);
         self.show_non_chat_toast(note, 2400, cx);

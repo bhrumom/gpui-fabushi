@@ -140,6 +140,18 @@ pub struct StoredConnectorSecret {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
+    /// Epoch milliseconds when `credential` (access token) expires, if known (e.g. GitHub App `ghu_*` 8h TTL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_expires_at_ms: Option<i64>,
+    /// Epoch milliseconds when `refresh_token` expires, if known (e.g. GitHub App `ghr_*` 6-month TTL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token_expires_at_ms: Option<i64>,
+    /// Optional OAuth `client_id` that originally minted this token pair (used during token rotation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// Optional custom OAuth `client_secret` supplied by the user during custom OAuth connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1059,18 +1071,69 @@ impl ServerDatabase {
         status: &str,
         last_error: Option<&str>,
     ) -> Result<Option<MarketplaceConnectionDto>> {
+        self.update_marketplace_user_connection_status_and_metadata(
+            user_id,
+            app_id,
+            status,
+            last_error,
+            &[],
+            &[],
+        )
+    }
+
+    /// Atomically updates `status`, `last_error`, `updated_at_ms`, and optional metadata key
+    /// additions/removals while preserving encrypted credentials (`access_token`, `refresh_token`).
+    pub fn update_marketplace_user_connection_status_and_metadata(
+        &self,
+        user_id: UserId,
+        app_id: &str,
+        status: &str,
+        last_error: Option<&str>,
+        set_meta: &[(&str, &str)],
+        remove_meta: &[&str],
+    ) -> Result<Option<MarketplaceConnectionDto>> {
         let now_ms = Utc::now().timestamp_millis();
         self.pool.with_writer(|conn| {
-            let changed = conn.execute(
-                    "UPDATE marketplace_user_connections SET status = ?1, last_error = ?2, updated_at_ms = ?3 WHERE user_id = ?4 AND app_id = ?5",
-                    params![status, last_error, now_ms, user_id.0 as i64, app_id],
-                ).map_db()?;
-            if changed == 0 { return Ok(None); }
+            let existing_meta_json: Option<String> = conn
+                .query_row(
+                    "SELECT metadata_json FROM marketplace_user_connections WHERE user_id = ?1 AND app_id = ?2 LIMIT 1",
+                    params![user_id.0 as i64, app_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_db()?;
+            let Some(meta_raw) = existing_meta_json else {
+                return Ok(None);
+            };
+            let next_meta_json = if set_meta.is_empty() && remove_meta.is_empty() {
+                meta_raw
+            } else {
+                let mut meta: BTreeMap<String, String> =
+                    serde_json::from_str(&meta_raw).unwrap_or_default();
+                for k in remove_meta {
+                    meta.remove(*k);
+                }
+                for (k, v) in set_meta {
+                    meta.insert((*k).to_string(), (*v).to_string());
+                }
+                serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into())
+            };
+            let changed = conn
+                .execute(
+                    "UPDATE marketplace_user_connections SET status = ?1, last_error = ?2, metadata_json = ?3, updated_at_ms = ?4 WHERE user_id = ?5 AND app_id = ?6",
+                    params![status, last_error, next_meta_json, now_ms, user_id.0 as i64, app_id],
+                )
+                .map_db()?;
+            if changed == 0 {
+                return Ok(None);
+            }
             conn.query_row(
                 "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms FROM marketplace_user_connections WHERE user_id = ?1 AND app_id = ?2 LIMIT 1",
                 params![user_id.0 as i64, app_id],
                 row_to_connection_dto,
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 

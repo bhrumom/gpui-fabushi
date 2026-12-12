@@ -218,84 +218,546 @@ fn tool_risk_for_name(name: &str) -> ToolRiskLevel {
     }
 }
 
-/// Attempts to refresh an expiring GitHub App user token (`ghu_*`) in place using its stored
-/// `refresh_token` (`ghr_*`). Works both with confidential OAuth web apps (`client_secret` set)
-/// and public GitHub App Device Flow clients (no `client_secret`).
-async fn try_refresh_github_token_in_place(
-    client: &reqwest::Client,
-    hydrated: &mut HydratedMarketplaceConnection,
+const GITHUB_DEFAULT_ACCESS_TTL_MS: i64 = 8 * 60 * 60 * 1_000; // 8 hours (28,800s)
+const GITHUB_DEFAULT_REFRESH_TTL_MS: i64 = 184 * 24 * 60 * 60 * 1_000; // ~6 months (15,897,600s)
+const GITHUB_PRE_CALL_REFRESH_LEAD_MS: i64 = 15 * 60 * 1_000; // refresh 15m before expiry on active calls
+pub const GITHUB_KEEPALIVE_REFRESH_LEAD_MS: i64 = 60 * 60 * 1_000; // refresh 60m before expiry in background (~7h cadence)
+const GITHUB_LEGACY_REFRESH_FALLBACK_MS: i64 = 6 * 60 * 60 * 1_000; // fallback cadence for pre-upgrade rows lacking expires_at_ms
+
+const META_REFRESH_TOKEN_REVOKED: &str = "refresh_token_revoked";
+const META_TOKEN_REFRESHED_AT_MS: &str = "token_refreshed_at_ms";
+const META_OAUTH_CLIENT_ID: &str = "oauth_client_id";
+
+/// Returns a per-`(db_instance, user_id, app_id)` async mutex guaranteeing strict single-flight
+/// refresh rotation so concurrent workers NEVER replay a single-use GitHub `ghr_*` refresh token.
+/// Weak references auto-evict idle locks, and keying by `Arc::as_ptr(db)` isolates parallel tests.
+fn marketplace_refresh_lock(
+    db: &Arc<ServerDatabase>,
+    user_id: u64,
+    app_id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<
+            HashMap<(usize, u64, String), std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = (
+        Arc::as_ptr(db) as usize,
+        user_id,
+        app_id.trim().to_ascii_lowercase(),
+    );
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key).and_then(|w| w.upgrade()) {
+        return existing;
+    }
+    if guard.len() > 64 {
+        guard.retain(|_, w| w.strong_count() > 0);
+    }
+    let fresh = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&fresh));
+    fresh
+}
+
+fn compute_github_access_expires_at_ms(
+    now_ms: i64,
+    access_token: &str,
+    expires_in_secs: Option<u64>,
+) -> Option<i64> {
+    if let Some(secs) = expires_in_secs.filter(|&s| s > 0) {
+        return Some(now_ms.saturating_add((secs as i64).saturating_mul(1_000)));
+    }
+    if access_token.trim().starts_with("ghu_") {
+        return Some(now_ms.saturating_add(GITHUB_DEFAULT_ACCESS_TTL_MS));
+    }
+    None
+}
+
+fn compute_github_refresh_expires_at_ms(
+    now_ms: i64,
+    refresh_token: Option<&str>,
+    refresh_expires_in_secs: Option<u64>,
+) -> Option<i64> {
+    if let Some(secs) = refresh_expires_in_secs.filter(|&s| s > 0) {
+        return Some(now_ms.saturating_add((secs as i64).saturating_mul(1_000)));
+    }
+    if refresh_token
+        .map(str::trim)
+        .is_some_and(|rt| rt.starts_with("ghr_"))
+    {
+        return Some(now_ms.saturating_add(GITHUB_DEFAULT_REFRESH_TTL_MS));
+    }
+    None
+}
+
+fn is_github_refresh_permanently_revoked(conn: &HydratedMarketplaceConnection) -> bool {
+    conn.dto
+        .metadata
+        .get(META_REFRESH_TOKEN_REVOKED)
+        .map(String::as_str)
+        == Some("true")
+}
+
+/// Returns `true` when a persisted GitHub connection should be proactively refreshed (approaching
+/// 8-hour `ghu_*` expiration, legacy `ghu_*` row older than 6 hours, or recoverable `needs_reauth`
+/// row with an unrevoked `refresh_token`).
+pub fn github_token_needs_proactive_refresh(
+    conn: &HydratedMarketplaceConnection,
+    now_ms: i64,
+    lead_ms: i64,
 ) -> bool {
-    let Some(refresh_tok) = hydrated
+    if connector_id_for_connection(&conn.dto) != "github" {
+        return false;
+    }
+    if conn.dto.status.eq_ignore_ascii_case("disconnected") {
+        return false;
+    }
+    let has_rt = conn
+        .secret
+        .refresh_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_rt || is_github_refresh_permanently_revoked(conn) {
+        return false;
+    }
+    if let Some(rt_exp) = conn.secret.refresh_token_expires_at_ms {
+        if now_ms >= rt_exp {
+            // Even if locally recorded refresh TTL passed, let reactive 401 confirm rather than
+            // hot-looping every tick if already needs_reauth; if still connected, try rotating once.
+            return conn.dto.status.eq_ignore_ascii_case("connected");
+        }
+    }
+    // Self-heal connections that were previously marked `needs_reauth` (e.g. from pre-fix concurrent
+    // race or transient outage) as long as their refresh token has not been permanently rejected.
+    if !conn.dto.status.eq_ignore_ascii_case("connected") {
+        return true;
+    }
+    if let Some(exp_ms) = conn.secret.access_token_expires_at_ms {
+        return now_ms.saturating_add(lead_ms) >= exp_ms;
+    }
+    // Legacy rows created before `access_token_expires_at_ms` existed: rotate `ghu_*` tokens once
+    // they are older than `max(GITHUB_LEGACY_REFRESH_FALLBACK_MS, 8h - lead_ms)` (6h default).
+    if conn.secret.credential.trim().starts_with("ghu_") {
+        let last_fresh_ms = conn
+            .dto
+            .metadata
+            .get(META_TOKEN_REFRESHED_AT_MS)
+            .and_then(|s| s.parse::<i64>().ok())
+            .or(conn.dto.verified_at_ms)
+            .unwrap_or(conn.dto.connected_at_ms);
+        let max_age = (GITHUB_DEFAULT_ACCESS_TTL_MS - lead_ms)
+            .min(GITHUB_LEGACY_REFRESH_FALLBACK_MS)
+            .max(60_000);
+        return now_ms.saturating_sub(last_fresh_ms) >= max_age;
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitHubRefreshOutcome {
+    /// Successfully rotated the token with GitHub and durably persisted the new pair to SQLite.
+    Refreshed,
+    /// Another concurrent worker already rotated the token while we waited for the lock.
+    AlreadyRefreshedByPeer,
+    /// Connection does not have a stored refresh token (e.g. PAT or non-expiring token).
+    NoRefreshToken,
+    /// GitHub permanently rejected the refresh token (`bad_refresh_token`, `invalid_grant`, etc.).
+    PermanentRevoked(String),
+    /// Transient network, timeout, DNS, HTTP 429, or HTTP 5xx error; connection remains valid.
+    TransientFailure(String),
+    /// Connection row was deleted concurrently.
+    NotFound,
+}
+
+impl GitHubRefreshOutcome {
+    fn has_fresh_token(&self) -> bool {
+        matches!(self, Self::Refreshed | Self::AlreadyRefreshedByPeer)
+    }
+}
+
+async fn build_github_oauth_http_client(
+    token_url: &str,
+    allow_private_nets: bool,
+) -> std::result::Result<reqwest::Client, String> {
+    if token_url == GITHUB_ACCESS_TOKEN_URL {
+        return Ok(build_http_client());
+    }
+    ssrf_client_for_url(token_url, allow_private_nets).await
+}
+
+/// Executes a single-flight, double-checked GitHub App token refresh under a per-`(db, user_id, app_id)`
+/// lock, IMMEDIATELY committing rotated `(access_token, refresh_token, expires_at_ms)` to SQLite
+/// before releasing the lock or making any subsequent API calls.
+async fn refresh_github_connection_singleflight(
+    db: &Arc<ServerDatabase>,
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    user_id: gpui_telegram_core::types::UserId,
+    hydrated: &mut HydratedMarketplaceConnection,
+    failed_credential: Option<&str>,
+    proactive_lead_ms: i64,
+    allow_private_nets: bool,
+) -> GitHubRefreshOutcome {
+    let app_id = hydrated.dto.app_id.clone();
+    let lock = marketplace_refresh_lock(db, user_id.0, &app_id);
+    let _guard = lock.lock().await;
+
+    // 1. Always re-read the authoritative latest row from SQLite while holding the lock.
+    let mut latest = match db.get_marketplace_user_connection_with_secret(user_id, &app_id) {
+        Ok(Some(row)) => row,
+        Ok(None) => return GitHubRefreshOutcome::NotFound,
+        Err(e) => {
+            return GitHubRefreshOutcome::TransientFailure(redact_secrets(&format!(
+                "Failed loading GitHub connection state: {e}"
+            )));
+        }
+    };
+
+    let now_ms = Utc::now().timestamp_millis();
+
+    // 2. Double-check whether a peer worker already rotated the credential while we waited!
+    if let Some(bad_cred) = failed_credential {
+        if !latest.secret.credential.trim().is_empty()
+            && latest.secret.credential != bad_cred
+            && latest.dto.status.eq_ignore_ascii_case("connected")
+        {
+            *hydrated = latest;
+            return GitHubRefreshOutcome::AlreadyRefreshedByPeer;
+        }
+    } else if latest.dto.status.eq_ignore_ascii_case("connected")
+        && !github_token_needs_proactive_refresh(&latest, now_ms, proactive_lead_ms)
+    {
+        *hydrated = latest;
+        return GitHubRefreshOutcome::AlreadyRefreshedByPeer;
+    }
+
+    let Some(refresh_tok) = latest
         .secret
         .refresh_token
         .clone()
         .filter(|s| !s.trim().is_empty())
     else {
-        return false;
+        *hydrated = latest;
+        return GitHubRefreshOutcome::NoRefreshToken;
     };
-    let (client_id, _) = resolve_github_app_config();
-    let client_secret = resolve_github_client_secret().unwrap_or_default();
+
+    let (default_client_id, _) = resolve_github_app_config();
+    let client_id = latest
+        .secret
+        .oauth_client_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            latest
+                .dto
+                .metadata
+                .get(META_OAUTH_CLIENT_ID)
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(default_client_id);
+    let configured_secret = latest
+        .secret
+        .oauth_client_secret
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(resolve_github_client_secret)
+        .unwrap_or_default();
+    let is_device_flow = latest
+        .dto
+        .metadata
+        .get("auth_method")
+        .is_some_and(|m| m.eq_ignore_ascii_case("device_flow"));
     let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL")
         .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
-    match refresh_github_user_token_at(client, &token_url, &client_id, &client_secret, &refresh_tok)
-        .await
-    {
-        Ok(refreshed) => {
-            hydrated.secret.credential = refreshed.access_token;
-            if let Some(new_rt) = refreshed.refresh_token.filter(|s| !s.trim().is_empty()) {
-                hydrated.secret.refresh_token = Some(new_rt);
+    let oauth_client = match build_github_oauth_http_client(&token_url, allow_private_nets).await {
+        Ok(c) => c,
+        Err(reason) => return GitHubRefreshOutcome::TransientFailure(reason),
+    };
+
+    // GitHub App Device Flow tokens do not require `client_secret`, whereas Web Application Flow
+    // tokens require `client_secret`. If `incorrect_client_credentials` occurs for a device-flow
+    // connection, GitHub does not consume the refresh token, so toggling `client_secret` once is safe.
+    let primary_secret = if is_device_flow && configured_secret.is_empty() {
+        ""
+    } else if is_device_flow {
+        // Prefer secretless refresh for device flow first, falling back to configured_secret if needed.
+        ""
+    } else {
+        configured_secret.as_str()
+    };
+
+    let mut refresh_res = refresh_github_user_token_at(
+        &oauth_client,
+        &token_url,
+        &client_id,
+        primary_secret,
+        &refresh_tok,
+    )
+    .await;
+
+    if is_device_flow && !configured_secret.is_empty() {
+        if let Err(MarketplaceDriverError::Unauthorized(ref msg)) = refresh_res {
+            if msg.to_ascii_lowercase().contains("incorrect_client_credentials") {
+                refresh_res = refresh_github_user_token_at(
+                    &oauth_client,
+                    &token_url,
+                    &client_id,
+                    &configured_secret,
+                    &refresh_tok,
+                )
+                .await;
             }
-            true
         }
-        Err(_) => false,
+    }
+
+    match refresh_res {
+        Ok(refreshed) => {
+            let persist_now_ms = Utc::now().timestamp_millis();
+            latest.secret.credential = refreshed.access_token;
+            if let Some(new_rt) = refreshed.refresh_token.filter(|s| !s.trim().is_empty()) {
+                latest.secret.refresh_token = Some(new_rt);
+            }
+            latest.secret.access_token_expires_at_ms = compute_github_access_expires_at_ms(
+                persist_now_ms,
+                &latest.secret.credential,
+                refreshed.expires_in,
+            );
+            latest.secret.refresh_token_expires_at_ms = compute_github_refresh_expires_at_ms(
+                persist_now_ms,
+                latest.secret.refresh_token.as_deref(),
+                refreshed.refresh_token_expires_in,
+            );
+            latest.dto.metadata.remove(META_REFRESH_TOKEN_REVOKED);
+            latest
+                .dto
+                .metadata
+                .insert(META_TOKEN_REFRESHED_AT_MS.to_string(), persist_now_ms.to_string());
+
+            let server_id = latest
+                .dto
+                .mcp_server_id
+                .clone()
+                .unwrap_or_else(|| mcp_server_id_for_user_app(user_id.0, &latest.dto.app_id));
+            match db.upsert_marketplace_user_connection(
+                user_id,
+                &latest.dto.app_id,
+                &latest.dto.kind,
+                &latest.dto.name,
+                "connected",
+                latest.dto.account_label.as_deref(),
+                latest.dto.endpoint.as_deref(),
+                &latest.dto.transport,
+                Some(&server_id),
+                &latest.secret,
+                &latest.dto.metadata,
+                &latest.dto.discovered_tools,
+                None,
+                Some(persist_now_ms),
+            ) {
+                Ok(dto) => {
+                    latest.dto = dto;
+                    sync_mcp_servers_db_row(db, user_id.0, &latest.dto, &server_id);
+                    register_live_connection_in_mcp_registry_with_policy(
+                        mcp_registry,
+                        Some(Arc::clone(db)),
+                        &latest,
+                        allow_private_nets,
+                    );
+                    *hydrated = latest;
+                    tracing::info!(
+                        user_id = user_id.0,
+                        app_id = %app_id,
+                        expires_at_ms = ?hydrated.secret.access_token_expires_at_ms,
+                        "Rotated GitHub App user token cleanly"
+                    );
+                    GitHubRefreshOutcome::Refreshed
+                }
+                Err(db_err) => {
+                    tracing::error!(
+                        user_id = user_id.0,
+                        app_id = %app_id,
+                        error = %redact_secrets(&db_err.to_string()),
+                        "GitHub token rotated upstream but failed persisting to SQLite"
+                    );
+                    *hydrated = latest;
+                    GitHubRefreshOutcome::TransientFailure(redact_secrets(&format!(
+                        "Failed persisting rotated GitHub token: {db_err}"
+                    )))
+                }
+            }
+        }
+        Err(MarketplaceDriverError::Unauthorized(detail)) => {
+            let clean = redact_secrets(&detail);
+            tracing::warn!(
+                user_id = user_id.0,
+                app_id = %app_id,
+                detail = %clean,
+                "GitHub refresh token permanently rejected by GitHub OAuth"
+            );
+            *hydrated = latest;
+            GitHubRefreshOutcome::PermanentRevoked(clean)
+        }
+        Err(other) => {
+            let clean = redact_secrets(&other.to_string());
+            tracing::warn!(
+                user_id = user_id.0,
+                app_id = %app_id,
+                error = %clean,
+                "Transient error refreshing GitHub token; preserving connection health"
+            );
+            *hydrated = latest;
+            GitHubRefreshOutcome::TransientFailure(clean)
+        }
     }
 }
 
-/// Refreshes a user's GitHub App token, persists the rotated access/refresh tokens to SQLite,
-/// and updates live `McpRegistry` metadata without requiring manual user intervention.
-async fn try_refresh_github_connection_and_persist(
-    client: &reqwest::Client,
+/// Proactively refreshes a GitHub connection before its 8-hour `ghu_*` token expires (or
+/// self-heals a previously stuck `needs_reauth` row with an unrevoked `refresh_token`).
+async fn maybe_proactively_refresh_github_connection(
     db: &Arc<ServerDatabase>,
     mcp_registry: &Arc<RwLock<McpRegistry>>,
     user_id: gpui_telegram_core::types::UserId,
     hydrated: &mut HydratedMarketplaceConnection,
+    lead_ms: i64,
     allow_private_nets: bool,
-) -> bool {
-    if !try_refresh_github_token_in_place(client, hydrated).await {
-        return false;
-    }
+) -> Option<GitHubRefreshOutcome> {
     let now_ms = Utc::now().timestamp_millis();
-    let server_id = hydrated
-        .dto
-        .mcp_server_id
-        .clone()
-        .unwrap_or_else(|| mcp_server_id_for_user_app(user_id.0, &hydrated.dto.app_id));
-    if let Ok(dto) = db.upsert_marketplace_user_connection(
-        user_id,
-        &hydrated.dto.app_id,
-        &hydrated.dto.kind,
-        &hydrated.dto.name,
-        "connected",
-        hydrated.dto.account_label.as_deref(),
-        hydrated.dto.endpoint.as_deref(),
-        &hydrated.dto.transport,
-        Some(&server_id),
-        &hydrated.secret,
-        &hydrated.dto.metadata,
-        &hydrated.dto.discovered_tools,
-        None,
-        Some(now_ms),
-    ) {
-        hydrated.dto = dto;
-        sync_mcp_servers_db_row(db, user_id.0, &hydrated.dto, &server_id);
-        register_live_connection_in_mcp_registry_with_policy(
-            mcp_registry,
-            Some(Arc::clone(db)),
-            hydrated,
-            allow_private_nets,
-        );
+    if !github_token_needs_proactive_refresh(hydrated, now_ms, lead_ms) {
+        return None;
     }
-    true
+    Some(
+        refresh_github_connection_singleflight(
+            db,
+            mcp_registry,
+            user_id,
+            hydrated,
+            None,
+            lead_ms,
+            allow_private_nets,
+        )
+        .await,
+    )
+}
+
+/// Bounded proactive refresh / self-heal hook invoked on `/catalog` and `/connections` reads so
+/// users opening Fabushi never see a stale expired GitHub status when their `refresh_token` is valid.
+async fn maybe_self_heal_user_github_connection_bounded(
+    state: &Arc<AppState>,
+    user_id: gpui_telegram_core::types::UserId,
+) {
+    let Ok(Some(mut hydrated)) = state
+        .db
+        .get_marketplace_user_connection_with_secret(user_id, "connector:github")
+    else {
+        return;
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    if !github_token_needs_proactive_refresh(&hydrated, now_ms, GITHUB_PRE_CALL_REFRESH_LEAD_MS) {
+        return;
+    }
+    let was_unhealthy = !hydrated.dto.status.eq_ignore_ascii_case("connected");
+    let fut = refresh_github_connection_singleflight(
+        &state.db,
+        &state.mcp_registry,
+        user_id,
+        &mut hydrated,
+        None,
+        GITHUB_PRE_CALL_REFRESH_LEAD_MS,
+        state.config.ssrf_allow_private_nets,
+    );
+    match tokio::time::timeout(Duration::from_secs(6), fut).await {
+        Ok(GitHubRefreshOutcome::Refreshed) => {
+            if was_unhealthy {
+                state
+                    .mcp_sessions
+                    .notify_tools_list_changed_for_user(user_id.0);
+            }
+        }
+        Ok(GitHubRefreshOutcome::PermanentRevoked(detail)) => {
+            let msg = format!(
+                "GitHub API HTTP 401: Bad credentials ({detail}). Reconnect GitHub in Marketplace > Apps > GitHub."
+            );
+            mark_github_connection_unhealthy_if_unchanged(
+                &state.db,
+                &state.mcp_registry,
+                user_id,
+                "connector:github",
+                Some(hydrated.secret.credential.as_str()),
+                true,
+                &msg,
+            )
+            .await;
+            state
+                .mcp_sessions
+                .notify_tools_list_changed_for_user(user_id.0);
+        }
+        _ => {}
+    }
+}
+
+/// Background keep-alive sweep across all persisted GitHub App connections: proactively rotates
+/// expiring `ghu_*` tokens (~1 hour before their 8-hour TTL) and rolls forward their 6-month
+/// `ghr_*` refresh tokens so GitHub stays connected continuously without manual re-authorization.
+pub async fn refresh_expiring_github_connections_sweep(
+    db: &Arc<ServerDatabase>,
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    mcp_sessions: &Arc<crate::routes::official_mcp::McpSessionRegistry>,
+    allow_private_nets: bool,
+    lead_ms: i64,
+) -> usize {
+    let Ok(rows) = db.list_all_marketplace_connections_with_secrets() else {
+        return 0;
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    let mut refreshed_count = 0usize;
+    for mut conn in rows {
+        if !github_token_needs_proactive_refresh(&conn, now_ms, lead_ms) {
+            continue;
+        }
+        let user_id = gpui_telegram_core::types::UserId(conn.user_id);
+        let app_id = conn.dto.app_id.clone();
+        let was_unhealthy = !conn.dto.status.eq_ignore_ascii_case("connected");
+        let prev_cred = conn.secret.credential.clone();
+        match refresh_github_connection_singleflight(
+            db,
+            mcp_registry,
+            user_id,
+            &mut conn,
+            None,
+            lead_ms,
+            allow_private_nets,
+        )
+        .await
+        {
+            GitHubRefreshOutcome::Refreshed => {
+                refreshed_count += 1;
+                if was_unhealthy {
+                    mcp_sessions.notify_tools_list_changed_for_user(conn.user_id);
+                }
+            }
+            GitHubRefreshOutcome::PermanentRevoked(detail) => {
+                let msg = format!(
+                    "GitHub API HTTP 401: Bad credentials ({detail}). Reconnect GitHub in Marketplace > Apps > GitHub."
+                );
+                mark_github_connection_unhealthy_if_unchanged(
+                    db,
+                    mcp_registry,
+                    user_id,
+                    &app_id,
+                    Some(prev_cred.as_str()),
+                    true,
+                    &msg,
+                )
+                .await;
+                mcp_sessions.notify_tools_list_changed_for_user(conn.user_id);
+            }
+            GitHubRefreshOutcome::AlreadyRefreshedByPeer
+            | GitHubRefreshOutcome::TransientFailure(_)
+            | GitHubRefreshOutcome::NoRefreshToken
+            | GitHubRefreshOutcome::NotFound => {}
+        }
+    }
+    refreshed_count
 }
 
 const INTERNAL_OAUTH_CLIENT_SECRET_ENV_KEY: &str = "__FABUSHI_OAUTH_CLIENT_SECRET";
@@ -382,8 +844,8 @@ async fn try_refresh_http_mcp_token_in_place(
     true
 }
 
-/// Refreshes a connected HTTP MCP plugin's OAuth 2.1 access token, persists rotated secrets to
-/// SQLite, and updates live `McpRegistry` metadata.
+/// Refreshes a connected HTTP MCP plugin's OAuth 2.1 access token under single-flight locking,
+/// persists rotated secrets to SQLite, and updates live `McpRegistry` metadata.
 async fn try_refresh_http_mcp_connection_and_persist(
     db: &Arc<ServerDatabase>,
     mcp_registry: &Arc<RwLock<McpRegistry>>,
@@ -391,6 +853,22 @@ async fn try_refresh_http_mcp_connection_and_persist(
     hydrated: &mut HydratedMarketplaceConnection,
     allow_private_nets: bool,
 ) -> bool {
+    let failed_cred = hydrated.secret.credential.clone();
+    let app_id = hydrated.dto.app_id.clone();
+    let lock = marketplace_refresh_lock(db, user_id.0, &app_id);
+    let _guard = lock.lock().await;
+
+    if let Ok(Some(latest)) = db.get_marketplace_user_connection_with_secret(user_id, &app_id) {
+        if !latest.secret.credential.trim().is_empty()
+            && latest.secret.credential != failed_cred
+            && latest.dto.status.eq_ignore_ascii_case("connected")
+        {
+            *hydrated = latest;
+            return true;
+        }
+        *hydrated = latest;
+    }
+
     if !try_refresh_http_mcp_token_in_place(hydrated, allow_private_nets).await {
         return false;
     }
@@ -466,6 +944,60 @@ fn mark_connection_unhealthy_in_db_and_registry(
             next_status,
             &health_state,
             error_code.map(str::to_string),
+            Some(sanitized),
+            requires_reauth,
+            recovery_hint,
+        );
+    }
+}
+
+/// Marks a GitHub connection as `needs_reauth` ONLY if no concurrent worker has already rotated
+/// the stored credential to a newer token while this request was in flight.
+async fn mark_github_connection_unhealthy_if_unchanged(
+    db: &Arc<ServerDatabase>,
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    user_id: gpui_telegram_core::types::UserId,
+    app_id: &str,
+    expected_failed_credential: Option<&str>,
+    mark_refresh_token_revoked: bool,
+    err_msg: &str,
+) {
+    let lock = marketplace_refresh_lock(db, user_id.0, app_id);
+    let _guard = lock.lock().await;
+    if let Some(failed_cred) = expected_failed_credential {
+        if let Ok(Some(latest)) = db.get_marketplace_user_connection_with_secret(user_id, app_id) {
+            if !latest.secret.credential.trim().is_empty()
+                && latest.secret.credential != failed_cred
+                && latest.dto.status.eq_ignore_ascii_case("connected")
+            {
+                return;
+            }
+        }
+    }
+    let sanitized = redact_secrets(err_msg);
+    let set_meta: &[(&str, &str)] = if mark_refresh_token_revoked {
+        &[(META_REFRESH_TOKEN_REVOKED, "true")]
+    } else {
+        &[]
+    };
+    let _ = db.update_marketplace_user_connection_status_and_metadata(
+        user_id,
+        app_id,
+        "needs_reauth",
+        Some(&sanitized),
+        set_meta,
+        &[],
+    );
+    let (health_state, requires_reauth) =
+        ConnectedIntegrationSummary::derive_health("needs_reauth", Some(&sanitized));
+    let recovery_hint =
+        Some("Open Marketplace > Apps > GitHub to refresh or re-authorize.".to_string());
+    if let Ok(mut reg) = mcp_registry.write() {
+        let _ = reg.record_integration_issue(
+            app_id,
+            "needs_reauth",
+            &health_state,
+            Some("http_401_bad_credentials".to_string()),
             Some(sanitized),
             requires_reauth,
             recovery_hint,
@@ -668,6 +1200,19 @@ pub fn register_live_connection_in_mcp_registry_with_policy(
                             .ok()
                             .flatten()
                     });
+                    if cid == "github" {
+                        if let (Some(db), Some(h)) = (&db_for_call, &mut live_hydrated) {
+                            let _ = maybe_proactively_refresh_github_connection(
+                                db,
+                                &reg_for_call,
+                                owner_uid,
+                                h,
+                                GITHUB_PRE_CALL_REFRESH_LEAD_MS,
+                                allow_private_nets,
+                            )
+                            .await;
+                        }
+                    }
                     let (cred, meta) = match &live_hydrated {
                         Some(h) => (h.secret.credential.clone(), h.dto.metadata.clone()),
                         None => (fallback_cred, fallback_meta),
@@ -692,26 +1237,83 @@ pub fn register_live_connection_in_mcp_registry_with_policy(
                         Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
                             if cid == "github" {
                                 if let (Some(db), Some(h)) = (&db_for_call, &mut live_hydrated) {
-                                    if try_refresh_github_connection_and_persist(
-                                        &client,
+                                    let outcome = refresh_github_connection_singleflight(
                                         db,
                                         &reg_for_call,
                                         owner_uid,
                                         h,
+                                        Some(cred.as_str()),
+                                        GITHUB_PRE_CALL_REFRESH_LEAD_MS,
                                         allow_private_nets,
                                     )
-                                    .await
-                                    {
-                                        return execute_native_connector_tool(
-                                            &client,
-                                            &cid,
-                                            &h.secret.credential,
-                                            &h.dto.metadata,
-                                            &tname,
-                                            &args,
-                                        )
-                                        .await
-                                        .map_err(|e| redact_secrets(&e.to_string()));
+                                    .await;
+                                    match outcome {
+                                        GitHubRefreshOutcome::Refreshed
+                                        | GitHubRefreshOutcome::AlreadyRefreshedByPeer => {
+                                            match execute_native_connector_tool(
+                                                &client,
+                                                &cid,
+                                                &h.secret.credential,
+                                                &h.dto.metadata,
+                                                &tname,
+                                                &args,
+                                            )
+                                            .await
+                                            {
+                                                Ok(val) => return Ok(val),
+                                                Err(MarketplaceDriverError::Unauthorized(_)) => {
+                                                    let msg = "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub.".to_string();
+                                                    mark_github_connection_unhealthy_if_unchanged(
+                                                        db,
+                                                        &reg_for_call,
+                                                        owner_uid,
+                                                        &app_id,
+                                                        Some(h.secret.credential.as_str()),
+                                                        false,
+                                                        &msg,
+                                                    )
+                                                    .await;
+                                                    return Err(msg);
+                                                }
+                                                Err(e) => return Err(redact_secrets(&e.to_string())),
+                                            }
+                                        }
+                                        GitHubRefreshOutcome::TransientFailure(detail) => {
+                                            return Err(format!(
+                                                "Temporary GitHub OAuth refresh error (connection remains active, please retry): {detail}"
+                                            ));
+                                        }
+                                        GitHubRefreshOutcome::PermanentRevoked(detail) => {
+                                            let msg = format!(
+                                                "GitHub API HTTP 401: Bad credentials ({detail}). Reconnect GitHub in Marketplace > Apps > GitHub."
+                                            );
+                                            mark_github_connection_unhealthy_if_unchanged(
+                                                db,
+                                                &reg_for_call,
+                                                owner_uid,
+                                                &app_id,
+                                                Some(cred.as_str()),
+                                                true,
+                                                &msg,
+                                            )
+                                            .await;
+                                            return Err(msg);
+                                        }
+                                        GitHubRefreshOutcome::NoRefreshToken
+                                        | GitHubRefreshOutcome::NotFound => {
+                                            let msg = "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub.".to_string();
+                                            mark_github_connection_unhealthy_if_unchanged(
+                                                db,
+                                                &reg_for_call,
+                                                owner_uid,
+                                                &app_id,
+                                                Some(cred.as_str()),
+                                                false,
+                                                &msg,
+                                            )
+                                            .await;
+                                            return Err(msg);
+                                        }
                                     }
                                 }
                             }
@@ -976,6 +1578,7 @@ pub async fn marketplace_catalog_get(
         Ok(list) => list,
         Err(err) => return map_telegram_err(err),
     };
+    maybe_self_heal_user_github_connection_bounded(&state, auth.user_id).await;
     let connections = match state.db.list_marketplace_user_connections(auth.user_id) {
         Ok(list) => list,
         Err(err) => return map_telegram_err(err),
@@ -1152,6 +1755,7 @@ pub async fn marketplace_connections_list(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
+    maybe_self_heal_user_github_connection_bounded(&state, auth.user_id).await;
     match state.db.list_marketplace_user_connections(auth.user_id) {
         Ok(connections) => (
             StatusCode::OK,
@@ -1241,7 +1845,7 @@ pub async fn marketplace_connections_connect(
             "onepassword" | "bitwarden" | "protonpass"
         );
 
-        let (verified_account, status, endpoint, tools_proto, out_meta, verified_at_ms) =
+        let (verified_account, status, endpoint, tools_proto, mut out_meta, verified_at_ms) =
             if is_local_vault_cli && !req.verify_live && !req.local_discovered_tools.is_empty() {
                 let mut m = req.metadata.clone();
                 m.insert("connector_id".into(), connector_id.clone());
@@ -1302,26 +1906,74 @@ pub async fn marketplace_connections_connect(
                 }
             };
 
-        let existing_refresh_token = state
+        let incoming_cred = req.credential.clone().unwrap_or_default();
+        let is_github_pat = connector_id == "github"
+            && (incoming_cred.trim().starts_with("ghp_")
+                || incoming_cred.trim().starts_with("github_pat_"));
+        let prev_secret = state
             .db
             .get_marketplace_user_connection_with_secret(auth.user_id, app_id)
             .ok()
             .flatten()
-            .and_then(|prev| prev.secret.refresh_token)
-            .filter(|s| !s.trim().is_empty());
+            .map(|prev| prev.secret);
+        let existing_refresh_token = if is_github_pat {
+            None
+        } else {
+            prev_secret
+                .as_ref()
+                .and_then(|s| s.refresh_token.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
         let effective_refresh_token = req
             .refresh_token
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or(existing_refresh_token);
 
+        let (access_token_expires_at_ms, refresh_token_expires_at_ms, oauth_client_id) =
+            if connector_id == "github" {
+                out_meta.remove(META_REFRESH_TOKEN_REVOKED);
+                out_meta.insert(META_TOKEN_REFRESHED_AT_MS.to_string(), now_ms.to_string());
+                let access_exp = if is_github_pat {
+                    None
+                } else {
+                    compute_github_access_expires_at_ms(now_ms, &incoming_cred, req.expires_in_secs)
+                };
+                let refresh_exp = if is_github_pat {
+                    None
+                } else {
+                    compute_github_refresh_expires_at_ms(
+                        now_ms,
+                        effective_refresh_token.as_deref(),
+                        req.refresh_token_expires_in_secs,
+                    )
+                };
+                let cid_meta = out_meta
+                    .get(META_OAUTH_CLIENT_ID)
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        prev_secret
+                            .as_ref()
+                            .and_then(|s| s.oauth_client_id.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                (access_exp, refresh_exp, cid_meta)
+            } else {
+                (None, None, None)
+            };
+
         let secret = StoredConnectorSecret {
-            credential: req.credential.clone().unwrap_or_default(),
+            credential: incoming_cred.clone(),
             headers: Vec::new(),
             env: Vec::new(),
             command: None,
             args: Vec::new(),
             refresh_token: effective_refresh_token,
+            access_token_expires_at_ms,
+            refresh_token_expires_at_ms,
+            oauth_client_id,
+            oauth_client_secret: None,
         };
         let transport = if is_local_vault_cli { "stdio" } else { "http" };
         let dto = match state.db.upsert_marketplace_user_connection(
@@ -1343,6 +1995,8 @@ pub async fn marketplace_connections_connect(
             Ok(d) => d,
             Err(err) => return map_telegram_err(err),
         };
+        let synced_local_token = (connector_id == "github" && !incoming_cred.trim().is_empty())
+            .then_some(incoming_cred);
         let install_count = state
             .db
             .increment_marketplace_app_installs(app_id)
@@ -1368,7 +2022,7 @@ pub async fn marketplace_connections_connect(
                 install_count,
                 requires_oauth: false,
                 www_authenticate: None,
-                local_access_token: None,
+                local_access_token: synced_local_token,
             }),
         )
             .into_response();
@@ -1604,6 +2258,15 @@ pub async fn marketplace_connections_connect(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or(existing_mcp_refresh),
+        access_token_expires_at_ms: req
+            .expires_in_secs
+            .filter(|&s| s > 0)
+            .map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000))),
+        refresh_token_expires_at_ms: req
+            .refresh_token_expires_in_secs
+            .filter(|&s| s > 0)
+            .map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000))),
+        ..Default::default()
     };
 
     let account_label = req
@@ -1703,6 +2366,17 @@ pub async fn marketplace_connection_probe(
                     .unwrap_or(&app_id)
                     .to_string()
             });
+        if connector_id == "github" {
+            let _ = maybe_proactively_refresh_github_connection(
+                &state.db,
+                &state.mcp_registry,
+                auth.user_id,
+                &mut hydrated,
+                GITHUB_PRE_CALL_REFRESH_LEAD_MS,
+                state.config.ssrf_allow_private_nets,
+            )
+            .await;
+        }
         let cred_opt =
             (!hydrated.secret.credential.is_empty()).then_some(hydrated.secret.credential.as_str());
         let client = if should_skip_native_connector_http_ssrf(
@@ -1721,29 +2395,107 @@ pub async fn marketplace_connection_probe(
         } else {
             build_http_client()
         };
+        let initial_cred = hydrated.secret.credential.clone();
         let mut verify_res = verify_native_connector(
             &client,
             &connector_id,
             hydrated.dto.account_label.as_deref().unwrap_or(""),
-            cred_opt,
+            (!initial_cred.is_empty()).then_some(initial_cred.as_str()),
             &hydrated.dto.metadata,
         )
         .await;
-        if verify_res.is_err() && connector_id == "github" {
-            if try_refresh_github_token_in_place(&client, &mut hydrated).await {
-                verify_res = verify_native_connector(
-                    &client,
-                    &connector_id,
-                    hydrated.dto.account_label.as_deref().unwrap_or(""),
-                    Some(hydrated.secret.credential.as_str()),
-                    &hydrated.dto.metadata,
+        if let Err(MarketplaceDriverError::Unauthorized(_)) = &verify_res {
+            if connector_id == "github" {
+                let refresh_outcome = refresh_github_connection_singleflight(
+                    &state.db,
+                    &state.mcp_registry,
+                    auth.user_id,
+                    &mut hydrated,
+                    Some(initial_cred.as_str()),
+                    GITHUB_PRE_CALL_REFRESH_LEAD_MS,
+                    state.config.ssrf_allow_private_nets,
                 )
                 .await;
+                match refresh_outcome {
+                    GitHubRefreshOutcome::Refreshed
+                    | GitHubRefreshOutcome::AlreadyRefreshedByPeer => {
+                        verify_res = verify_native_connector(
+                            &client,
+                            &connector_id,
+                            hydrated.dto.account_label.as_deref().unwrap_or(""),
+                            Some(hydrated.secret.credential.as_str()),
+                            &hydrated.dto.metadata,
+                        )
+                        .await;
+                    }
+                    GitHubRefreshOutcome::TransientFailure(detail) => {
+                        return err_resp(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "probe_transient_error",
+                            &format!(
+                                "Temporary error refreshing GitHub token (connection remains active, please retry): {detail}"
+                            ),
+                        );
+                    }
+                    GitHubRefreshOutcome::PermanentRevoked(detail) => {
+                        let sanitized = format!(
+                            "GitHub verification failed (HTTP 401): Bad credentials ({detail})"
+                        );
+                        mark_github_connection_unhealthy_if_unchanged(
+                            &state.db,
+                            &state.mcp_registry,
+                            auth.user_id,
+                            &app_id,
+                            Some(initial_cred.as_str()),
+                            true,
+                            &sanitized,
+                        )
+                        .await;
+                        state
+                            .mcp_sessions
+                            .notify_tools_list_changed_for_user(auth.user_id.0);
+                        return err_resp(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "probe_failed",
+                            &sanitized,
+                        );
+                    }
+                    GitHubRefreshOutcome::NoRefreshToken | GitHubRefreshOutcome::NotFound => {}
+                }
             }
         }
         match verify_res {
-            Ok(v) => {
+            Ok(mut v) => {
                 let tools_proto = to_proto_tools(&v.tools);
+                let persist_now_ms = Utc::now().timestamp_millis();
+                // Serialize final metadata upsert with any concurrent token rotation so we NEVER
+                // overwrite a newer rotated `(ghu, ghr)` secret with an older snapshot.
+                let lock = marketplace_refresh_lock(&state.db, auth.user_id.0, &app_id);
+                let _guard = lock.lock().await;
+                let latest_secret = state
+                    .db
+                    .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
+                    .ok()
+                    .flatten()
+                    .map(|row| {
+                        if connector_id == "github" {
+                            if let Some(ts) = row.dto.metadata.get(META_TOKEN_REFRESHED_AT_MS) {
+                                v.metadata
+                                    .entry(META_TOKEN_REFRESHED_AT_MS.to_string())
+                                    .or_insert_with(|| ts.clone());
+                            }
+                            if !row.secret.credential.trim().is_empty()
+                                && row.secret.credential != hydrated.secret.credential
+                            {
+                                return row.secret;
+                            }
+                        }
+                        hydrated.secret.clone()
+                    })
+                    .unwrap_or_else(|| hydrated.secret.clone());
+                if connector_id == "github" {
+                    v.metadata.remove(META_REFRESH_TOKEN_REVOKED);
+                }
                 let dto = match state.db.upsert_marketplace_user_connection(
                     auth.user_id,
                     &app_id,
@@ -1754,18 +2506,18 @@ pub async fn marketplace_connection_probe(
                     Some(&v.endpoint),
                     &hydrated.dto.transport,
                     Some(&server_id),
-                    &hydrated.secret,
+                    &latest_secret,
                     &v.metadata,
                     &tools_proto,
                     None,
-                    Some(now_ms),
+                    Some(persist_now_ms),
                 ) {
                     Ok(d) => d,
                     Err(err) => return map_telegram_err(err),
                 };
                 let synced_local_token = (connector_id == "github"
-                    && !hydrated.secret.credential.trim().is_empty())
-                .then(|| hydrated.secret.credential.clone());
+                    && !latest_secret.credential.trim().is_empty())
+                .then(|| latest_secret.credential.clone());
                 sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
                 register_live_connection_in_mcp_registry_with_policy(
                     &state.mcp_registry,
@@ -1773,10 +2525,11 @@ pub async fn marketplace_connection_probe(
                     &HydratedMarketplaceConnection {
                         user_id: auth.user_id.0,
                         dto: dto.clone(),
-                        secret: hydrated.secret,
+                        secret: latest_secret,
                     },
                     state.config.ssrf_allow_private_nets,
                 );
+                drop(_guard);
                 state
                     .mcp_sessions
                     .notify_tools_list_changed_for_user(auth.user_id.0);
@@ -1800,13 +2553,42 @@ pub async fn marketplace_connection_probe(
             }
             Err(err) => {
                 let is_unauth = matches!(err, MarketplaceDriverError::Unauthorized(_));
+                let sanitized = redact_secrets(&err.to_string());
+                if connector_id == "github" {
+                    if is_unauth {
+                        mark_github_connection_unhealthy_if_unchanged(
+                            &state.db,
+                            &state.mcp_registry,
+                            auth.user_id,
+                            &app_id,
+                            Some(hydrated.secret.credential.as_str()),
+                            false,
+                            &sanitized,
+                        )
+                        .await;
+                        state
+                            .mcp_sessions
+                            .notify_tools_list_changed_for_user(auth.user_id.0);
+                        return err_resp(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "probe_failed",
+                            &sanitized,
+                        );
+                    }
+                    // Transient upstream HTTP / network error for GitHub: do NOT downgrade a
+                    // connected GitHub integration into `needs_reauth` / `error`.
+                    return err_resp(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "probe_transient_error",
+                        &sanitized,
+                    );
+                }
                 let next_status = if is_unauth { "needs_reauth" } else { "error" };
                 let err_code = if is_unauth {
                     Some("http_401_bad_credentials")
                 } else {
                     Some("probe_failed")
                 };
-                let sanitized = redact_secrets(&err.to_string());
                 mark_connection_unhealthy_in_db_and_registry(
                     &state.db,
                     &state.mcp_registry,
@@ -1861,8 +2643,14 @@ pub async fn marketplace_connection_probe(
     )
     .await;
     if matches!(probe.status.as_str(), "needs_sign_in" | "needs_key")
-        && try_refresh_http_mcp_token_in_place(&mut hydrated, state.config.ssrf_allow_private_nets)
-            .await
+        && try_refresh_http_mcp_connection_and_persist(
+            &state.db,
+            &state.mcp_registry,
+            auth.user_id,
+            &mut hydrated,
+            state.config.ssrf_allow_private_nets,
+        )
+        .await
     {
         let refreshed_headers: Vec<McpKeyValue> = hydrated
             .secret
@@ -1959,6 +2747,44 @@ pub async fn execute_user_marketplace_connection_tool(
         .map_err(|e| redact_secrets(&e.to_string()))?
         .ok_or_else(|| format!("Connection `{app_id}` not found for this account."))?;
 
+    if hydrated.dto.kind == "connector" && connector_id_for_connection(&hydrated.dto) == "github" {
+        let was_unhealthy = !hydrated.dto.status.eq_ignore_ascii_case("connected");
+        if let Some(outcome) = maybe_proactively_refresh_github_connection(
+            &state.db,
+            &state.mcp_registry,
+            user_id,
+            &mut hydrated,
+            GITHUB_PRE_CALL_REFRESH_LEAD_MS,
+            state.config.ssrf_allow_private_nets,
+        )
+        .await
+        {
+            if outcome.has_fresh_token() && was_unhealthy {
+                state
+                    .mcp_sessions
+                    .notify_tools_list_changed_for_user(user_id.0);
+            } else if let GitHubRefreshOutcome::PermanentRevoked(detail) = outcome {
+                let msg = format!(
+                    "GitHub API HTTP 401: Bad credentials ({detail}). Reconnect GitHub in Marketplace > Apps > GitHub."
+                );
+                mark_github_connection_unhealthy_if_unchanged(
+                    &state.db,
+                    &state.mcp_registry,
+                    user_id,
+                    app_id,
+                    Some(hydrated.secret.credential.as_str()),
+                    true,
+                    &msg,
+                )
+                .await;
+                state
+                    .mcp_sessions
+                    .notify_tools_list_changed_for_user(user_id.0);
+                return Err(msg);
+            }
+        }
+    }
+
     if enforce_remote_ssrf && !hydrated.dto.status.eq_ignore_ascii_case("connected") {
         let hint = hydrated
             .dto
@@ -1998,10 +2824,11 @@ pub async fn execute_user_marketplace_connection_tool(
             build_http_client()
         };
 
+        let initial_cred = hydrated.secret.credential.clone();
         match execute_native_connector_tool(
             &client,
             &connector_id,
-            &hydrated.secret.credential,
+            &initial_cred,
             &hydrated.dto.metadata,
             tool_name,
             arguments,
@@ -2010,48 +2837,108 @@ pub async fn execute_user_marketplace_connection_tool(
         {
             Ok(val) => Ok(val),
             Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
-                if connector_id == "github"
-                    && try_refresh_github_connection_and_persist(
-                        &client,
+                if connector_id == "github" {
+                    let outcome = refresh_github_connection_singleflight(
                         &state.db,
                         &state.mcp_registry,
                         user_id,
                         &mut hydrated,
+                        Some(initial_cred.as_str()),
+                        GITHUB_PRE_CALL_REFRESH_LEAD_MS,
                         state.config.ssrf_allow_private_nets,
                     )
-                    .await
-                {
-                    execute_native_connector_tool(
-                        &client,
-                        &connector_id,
-                        &hydrated.secret.credential,
-                        &hydrated.dto.metadata,
-                        tool_name,
-                        arguments,
-                    )
-                    .await
-                    .map_err(|e| redact_secrets(&e.to_string()))
-                } else {
-                    let msg = if connector_id == "github" {
-                        "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
-                            .to_string()
-                    } else {
-                        redact_secrets(&err_detail)
-                    };
-                    mark_connection_unhealthy_in_db_and_registry(
-                        &state.db,
-                        &state.mcp_registry,
-                        user_id,
-                        app_id,
-                        "needs_reauth",
-                        Some("http_401_bad_credentials"),
-                        &msg,
-                    );
-                    state
-                        .mcp_sessions
-                        .notify_tools_list_changed_for_user(user_id.0);
-                    Err(msg)
+                    .await;
+                    match outcome {
+                        GitHubRefreshOutcome::Refreshed
+                        | GitHubRefreshOutcome::AlreadyRefreshedByPeer => {
+                            match execute_native_connector_tool(
+                                &client,
+                                &connector_id,
+                                &hydrated.secret.credential,
+                                &hydrated.dto.metadata,
+                                tool_name,
+                                arguments,
+                            )
+                            .await
+                            {
+                                Ok(val) => return Ok(val),
+                                Err(MarketplaceDriverError::Unauthorized(_)) => {
+                                    let msg = "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub.".to_string();
+                                    mark_github_connection_unhealthy_if_unchanged(
+                                        &state.db,
+                                        &state.mcp_registry,
+                                        user_id,
+                                        app_id,
+                                        Some(hydrated.secret.credential.as_str()),
+                                        false,
+                                        &msg,
+                                    )
+                                    .await;
+                                    state
+                                        .mcp_sessions
+                                        .notify_tools_list_changed_for_user(user_id.0);
+                                    return Err(msg);
+                                }
+                                Err(e) => return Err(redact_secrets(&e.to_string())),
+                            }
+                        }
+                        GitHubRefreshOutcome::TransientFailure(detail) => {
+                            return Err(format!(
+                                "Temporary GitHub OAuth refresh error (connection remains active, please retry): {detail}"
+                            ));
+                        }
+                        GitHubRefreshOutcome::PermanentRevoked(detail) => {
+                            let msg = format!(
+                                "GitHub API HTTP 401: Bad credentials ({detail}). Reconnect GitHub in Marketplace > Apps > GitHub."
+                            );
+                            mark_github_connection_unhealthy_if_unchanged(
+                                &state.db,
+                                &state.mcp_registry,
+                                user_id,
+                                app_id,
+                                Some(initial_cred.as_str()),
+                                true,
+                                &msg,
+                            )
+                            .await;
+                            state
+                                .mcp_sessions
+                                .notify_tools_list_changed_for_user(user_id.0);
+                            return Err(msg);
+                        }
+                        GitHubRefreshOutcome::NoRefreshToken | GitHubRefreshOutcome::NotFound => {
+                            let msg = "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub.".to_string();
+                            mark_github_connection_unhealthy_if_unchanged(
+                                &state.db,
+                                &state.mcp_registry,
+                                user_id,
+                                app_id,
+                                Some(initial_cred.as_str()),
+                                false,
+                                &msg,
+                            )
+                            .await;
+                            state
+                                .mcp_sessions
+                                .notify_tools_list_changed_for_user(user_id.0);
+                            return Err(msg);
+                        }
+                    }
                 }
+                let msg = redact_secrets(&err_detail);
+                mark_connection_unhealthy_in_db_and_registry(
+                    &state.db,
+                    &state.mcp_registry,
+                    user_id,
+                    app_id,
+                    "needs_reauth",
+                    Some("http_401_bad_credentials"),
+                    &msg,
+                );
+                state
+                    .mcp_sessions
+                    .notify_tools_list_changed_for_user(user_id.0);
+                Err(msg)
             }
             Err(e) => Err(redact_secrets(&e.to_string())),
         }
@@ -2953,11 +3840,7 @@ pub async fn marketplace_connector_oauth_start(
                                     );
                                     let secret = StoredConnectorSecret {
                                         credential: bot_token.clone(),
-                                        headers: Vec::new(),
-                                        env: Vec::new(),
-                                        command: None,
-                                        args: Vec::new(),
-                                        refresh_token: None,
+                                        ..Default::default()
                                     };
                                     let now_ms = Utc::now().timestamp_millis();
                                     if let Ok(dto) = bg_state.db.upsert_marketplace_user_connection(
@@ -3172,6 +4055,18 @@ pub async fn marketplace_github_oauth_callback(
             }
         };
 
+    let mut verified_meta = verified.metadata.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    verified_meta.remove(META_REFRESH_TOKEN_REVOKED);
+    verified_meta.insert(META_TOKEN_REFRESHED_AT_MS.to_string(), now_ms.to_string());
+    if !attempt.client_id.trim().is_empty() {
+        verified_meta.insert(META_OAUTH_CLIENT_ID.to_string(), attempt.client_id.clone());
+    }
+    let default_secret = resolve_github_client_secret().unwrap_or_default();
+    let custom_secret = (!attempt.client_secret.trim().is_empty()
+        && attempt.client_secret != default_secret)
+        .then(|| attempt.client_secret.clone());
+
     let tools_proto = to_proto_tools(&verified.tools);
     let app_id = "connector:github";
     let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
@@ -3182,8 +4077,19 @@ pub async fn marketplace_github_oauth_callback(
         command: None,
         args: Vec::new(),
         refresh_token: token_set.refresh_token.clone(),
+        access_token_expires_at_ms: compute_github_access_expires_at_ms(
+            now_ms,
+            &token_set.access_token,
+            token_set.expires_in,
+        ),
+        refresh_token_expires_at_ms: compute_github_refresh_expires_at_ms(
+            now_ms,
+            token_set.refresh_token.as_deref(),
+            token_set.refresh_token_expires_in,
+        ),
+        oauth_client_id: (!attempt.client_id.trim().is_empty()).then(|| attempt.client_id.clone()),
+        oauth_client_secret: custom_secret,
     };
-    let now_ms = Utc::now().timestamp_millis();
     let dto = match state.db.upsert_marketplace_user_connection(
         attempt.user_id,
         app_id,
@@ -3195,7 +4101,7 @@ pub async fn marketplace_github_oauth_callback(
         "http",
         Some(&server_id),
         &secret,
-        &verified.metadata,
+        &verified_meta,
         &tools_proto,
         None,
         Some(now_ms),
@@ -3452,11 +4358,7 @@ pub async fn marketplace_slack_oauth_callback(
     let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
     let secret = StoredConnectorSecret {
         credential: access_token,
-        headers: Vec::new(),
-        env: Vec::new(),
-        command: None,
-        args: Vec::new(),
-        refresh_token: None,
+        ..Default::default()
     };
     let now_ms = Utc::now().timestamp_millis();
     let dto = match state.db.upsert_marketplace_user_connection(
@@ -3718,11 +4620,7 @@ pub async fn marketplace_discord_oauth_callback(
         } else {
             String::new()
         },
-        headers: Vec::new(),
-        env: Vec::new(),
-        command: None,
-        args: Vec::new(),
-        refresh_token: None,
+        ..Default::default()
     };
     let dto = match state.db.upsert_marketplace_user_connection(
         attempt.user_id,

@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.57.3",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 GitHub 连接使用一段时间后反复掉线并提示「需要重新授权（401 Bad credentials）」的问题：为每用户 GitHub 刷新令牌引入服务端单飞并发锁（Single-Flight Mutex）与原子落盘机制，消除 8 小时访问令牌过期后并发工具调用同时消费一次性 `ghr_*` 刷新令牌导致的 `bad_refresh_token` 互毁竞态；同时修复非 2xx / 临时网络波动与 5xx/429 误判为 `needs_reauth` 的问题。",
+            "修复升级前已卡在「需要重新授权」状态但刷新令牌仍有效的 GitHub 连接无法自动恢复的问题：打开插件目录、加载连接列表、发起工具调用或客户端启动巡检时均会自动静默自愈并恢复全部 16 个 GitHub 工具，无需手动重连。",
+            "修复 GitHub 插件详情页「已发现的实时工具」列表中所有工具名称被折叠显示为 `...` 的布局问题，并在连接异常提示横幅中新增「尝试刷新」快捷按钮。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "新增服务端与桌面端双层 GitHub OAuth 主动保活机制：完整记录 `ghu_*` 访问令牌与 `ghr_*` 刷新令牌到期时间，服务端后台每 10 分钟扫描并在到期前约 60 分钟主动轮换滚动延期（保持 6 个月刷新令牌持续活跃）；桌面端启动与每 3 小时（含休眠唤醒墙钟检测）自动同步最新令牌至本地 `~/.fabushi/tools/github/`（`gh` 与 `git` CLI 持续免重新登录）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Completely fixed GitHub connections repeatedly dropping into `Needs re-auth` (`401 Bad credentials`) after ~8 hours: added per-user single-flight locking and immediate atomic SQLite persistence before verification so concurrent tool calls or probes never race to replay GitHub's single-use rotating `ghr_*` refresh tokens (`bad_refresh_token`), and ensured transient 5xx/429/network errors no longer falsely mark healthy connections as `needs_reauth`.",
+            "Fixed pre-existing stuck `needs_reauth` GitHub connections with still-valid refresh tokens failing to recover automatically: loading the Plugins catalog, listing connections, invoking GitHub tools, or launching the desktop client now transparently self-heals the connection and restores all 16 live GitHub tools without manual re-authorization.",
+            "Fixed discovered tool names collapsing to `...` on the GitHub plugin detail page and added a direct `Try refresh` action button inside the connection warning banner."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Added dual server + desktop proactive GitHub OAuth keep-alive: persists both `ghu_*` access-token and `ghr_*` refresh-token expiry timestamps, runs a 10-minute server background sweep that rotates tokens ~60 minutes before expiry (continuously rolling the 6-month refresh window forward), and automatically syncs fresh tokens on desktop startup and every 3 hours (wall-clock aware across sleep/wake) into local `~/.fabushi/tools/github/` for seamless `gh` and `git` CLI authentication."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.57.2",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.2",

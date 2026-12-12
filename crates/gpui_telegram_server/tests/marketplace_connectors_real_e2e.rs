@@ -1467,4 +1467,817 @@ async fn test_connector_honesty_local_http_figma_rejects_unverified_and_refreshe
     let _ = state;
 }
 
+#[tokio::test]
+async fn test_github_concurrent_401_singleflight_rotates_refresh_token_once_without_needs_reauth() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let _guard = GITHUB_ENV_MUTEX.lock().await;
+
+    #[derive(Clone)]
+    struct StrictSingleUseGitHubState {
+        v1_expired: Arc<AtomicBool>,
+        refresh_calls: Arc<AtomicUsize>,
+        current_ghr: Arc<Mutex<String>>,
+        active_ghu: Arc<Mutex<String>>,
+    }
+
+    let gh_state = StrictSingleUseGitHubState {
+        v1_expired: Arc::new(AtomicBool::new(false)),
+        refresh_calls: Arc::new(AtomicUsize::new(0)),
+        current_ghr: Arc::new(Mutex::new("ghr_single_use_1".to_string())),
+        active_ghu: Arc::new(Mutex::new("ghu_v1".to_string())),
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/login/oauth/access_token",
+            post(|State(st): State<StrictSingleUseGitHubState>, body: String| async move {
+                if body.contains("code=sf-init-code") {
+                    return Json(json!({
+                        "access_token": "ghu_v1",
+                        "refresh_token": "ghr_single_use_1",
+                        "expires_in": 28800,
+                        "refresh_token_expires_in": 15897600,
+                        "token_type": "bearer"
+                    }))
+                    .into_response();
+                }
+                if body.contains("grant_type=refresh_token") {
+                    // Artificial delay maximizes concurrent contention on the refresh endpoint
+                    // if single-flight locking were missing or broken.
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                    let mut ghr = st.current_ghr.lock().unwrap();
+                    let expected_param = format!("refresh_token={}", *ghr);
+                    if body.contains(&expected_param) && *ghr == "ghr_single_use_1" {
+                        *ghr = "ghr_single_use_2".to_string();
+                        *st.active_ghu.lock().unwrap() = "ghu_v2".to_string();
+                        st.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                        return Json(json!({
+                            "access_token": "ghu_v2",
+                            "refresh_token": "ghr_single_use_2",
+                            "expires_in": 28800,
+                            "refresh_token_expires_in": 15897600,
+                            "token_type": "bearer"
+                        }))
+                        .into_response();
+                    }
+                    return Json(json!({
+                        "error": "bad_refresh_token",
+                        "error_description": "The refresh token passed is incorrect or expired."
+                    }))
+                    .into_response();
+                }
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request" }))).into_response()
+            }),
+        )
+        .route(
+            "/user",
+            get(|State(st): State<StrictSingleUseGitHubState>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let active = st.active_ghu.lock().unwrap().clone();
+                let ok = if st.v1_expired.load(Ordering::SeqCst) {
+                    auth == format!("Bearer {active}") && active == "ghu_v2"
+                } else {
+                    auth == "Bearer ghu_v1" || auth == format!("Bearer {active}")
+                };
+                if !ok {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+                        .into_response();
+                }
+                Json(json!({
+                    "login": "bhrum",
+                    "avatar_url": "https://avatars.githubusercontent.com/u/1"
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/user/installations",
+            get(|State(st): State<StrictSingleUseGitHubState>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let active = st.active_ghu.lock().unwrap().clone();
+                if st.v1_expired.load(Ordering::SeqCst) && auth != format!("Bearer {active}") {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+                        .into_response();
+                }
+                Json(json!({ "total_count": 0, "installations": [] })).into_response()
+            }),
+        )
+        .route(
+            "/user/repos",
+            get(|State(st): State<StrictSingleUseGitHubState>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let active = st.active_ghu.lock().unwrap().clone();
+                let ok = if st.v1_expired.load(Ordering::SeqCst) {
+                    auth == format!("Bearer {active}") && active == "ghu_v2"
+                } else {
+                    auth == "Bearer ghu_v1" || auth == format!("Bearer {active}")
+                };
+                if !ok {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+                        .into_response();
+                }
+                Json(json!([
+                    { "full_name": "bhrumom/gpui-fabushi", "private": false, "default_branch": "main" }
+                ]))
+                .into_response()
+            }),
+        )
+        .with_state(gh_state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock github");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let _env_guard = EnvGuard::set(&[
+        ("FABUSHI_GITHUB_CLIENT_SECRET", "gh_sf_secret".to_string()),
+        (
+            "GITHUB_OAUTH_TOKEN_URL",
+            format!("http://{addr}/login/oauth/access_token"),
+        ),
+        ("GITHUB_API_BASE", format!("http://{addr}")),
+    ]);
+
+    let (_tmp, _db_path, _media_dir, state, router) = boot_temp_server();
+    let (uid, tok) = register_user(&router, "gh_sf_alice", "Alice").await;
+
+    // 1. Connect via Web OAuth and verify expiry timestamps were persisted.
+    let (st_start, start_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/github/start",
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK, "start oauth: {start_val}");
+    let attempt_id = start_val["attemptId"].as_str().unwrap();
+    let cb_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/v1/marketplace/oauth/github/callback?code=sf-init-code&state={attempt_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let cb_resp = router.clone().oneshot(cb_req).await.unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::OK);
+
+    let initial_row = state
+        .db
+        .get_marketplace_user_connection_with_secret(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+        )
+        .unwrap()
+        .expect("initial github row");
+    assert_eq!(initial_row.dto.status, "connected");
+    assert!(initial_row.secret.access_token_expires_at_ms.is_some());
+    assert!(initial_row.secret.refresh_token_expires_at_ms.is_some());
+
+    // 2. Expire ghu_v1 on GitHub (simulating 8 hours elapsed) and fire 5 concurrent tool calls
+    //    plus a concurrent `/probe`. Under single-flight locking, ghr_single_use_1 is posted
+    //    EXACTLY ONCE and zero callers degrade the connection to `needs_reauth`.
+    gh_state.v1_expired.store(true, Ordering::SeqCst);
+
+    let call_futs = (0..5).map(|_| {
+        let r = router.clone();
+        let t = tok.clone();
+        async move {
+            http_json(
+                &r,
+                "POST",
+                "/api/v1/marketplace/connections/connector:github/call",
+                Some(&t),
+                Some(json!({ "toolName": "github_list_repos", "arguments": {} })),
+            )
+            .await
+        }
+    });
+    let probe_fut = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/probe",
+        Some(&tok),
+        None,
+    );
+
+    let (call_results, (st_probe, probe_val)) =
+        tokio::join!(futures::future::join_all(call_futs), probe_fut);
+
+    assert_eq!(
+        gh_state.refresh_calls.load(Ordering::SeqCst),
+        1,
+        "strict single-use refresh token MUST be rotated exactly once across concurrent callers"
+    );
+    for (idx, (st_call, val)) in call_results.into_iter().enumerate() {
+        assert_eq!(st_call, StatusCode::OK, "concurrent call #{idx} failed: {val}");
+        assert_eq!(val["isError"], false, "concurrent call #{idx} returned tool error: {val}");
+    }
+    assert_eq!(st_probe, StatusCode::OK, "concurrent probe failed: {probe_val}");
+    assert_eq!(probe_val["connection"]["status"], "connected");
+    assert_eq!(probe_val["localAccessToken"], "ghu_v2");
+
+    let rotated_row = state
+        .db
+        .get_marketplace_user_connection_with_secret(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+        )
+        .unwrap()
+        .expect("rotated github row");
+    assert_eq!(rotated_row.dto.status, "connected");
+    assert_eq!(rotated_row.dto.last_error, None);
+    assert_eq!(rotated_row.secret.credential, "ghu_v2");
+    assert_eq!(rotated_row.secret.refresh_token.as_deref(), Some("ghr_single_use_2"));
+}
+
+#[tokio::test]
+async fn test_github_proactive_keepalive_sweep_rotates_tokens_before_expiry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = GITHUB_ENV_MUTEX.lock().await;
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_calls_srv = Arc::clone(&refresh_calls);
+    let repo_calls_with_v2 = Arc::new(AtomicUsize::new(0));
+    let repo_calls_srv = Arc::clone(&repo_calls_with_v2);
+
+    let mock_app = Router::new()
+        .route(
+            "/login/oauth/access_token",
+            post(move |body: String| {
+                let rc = Arc::clone(&refresh_calls_srv);
+                async move {
+                    if body.contains("code=ka-init-code") {
+                        return Json(json!({
+                            "access_token": "ghu_ka_1",
+                            "refresh_token": "ghr_ka_1",
+                            "expires_in": 28800,
+                            "refresh_token_expires_in": 15897600,
+                            "token_type": "bearer"
+                        }))
+                        .into_response();
+                    }
+                    if body.contains("grant_type=refresh_token")
+                        && body.contains("refresh_token=ghr_ka_1")
+                    {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        return Json(json!({
+                            "access_token": "ghu_ka_2",
+                            "refresh_token": "ghr_ka_2",
+                            "expires_in": 28800,
+                            "refresh_token_expires_in": 15897600,
+                            "token_type": "bearer"
+                        }))
+                        .into_response();
+                    }
+                    Json(json!({ "error": "bad_refresh_token" })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/user",
+            get(|| async {
+                Json(json!({
+                    "login": "bhrum",
+                    "avatar_url": "https://avatars.githubusercontent.com/u/1"
+                }))
+            }),
+        )
+        .route(
+            "/user/installations",
+            get(|| async { Json(json!({ "total_count": 0, "installations": [] })) }),
+        )
+        .route(
+            "/user/repos",
+            get(move |headers: HeaderMap| {
+                let repo_v2 = Arc::clone(&repo_calls_srv);
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer ghu_ka_2" {
+                        repo_v2.fetch_add(1, Ordering::SeqCst);
+                        return Json(json!([{ "full_name": "bhrumom/gpui-fabushi" }]))
+                            .into_response();
+                    }
+                    (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+                        .into_response()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let _env_guard = EnvGuard::set(&[
+        ("FABUSHI_GITHUB_CLIENT_SECRET", "gh_ka_secret".to_string()),
+        (
+            "GITHUB_OAUTH_TOKEN_URL",
+            format!("http://{addr}/login/oauth/access_token"),
+        ),
+        ("GITHUB_API_BASE", format!("http://{addr}")),
+    ]);
+
+    let (_tmp, _db_path, _media_dir, state, router) = boot_temp_server();
+    let (uid, tok) = register_user(&router, "gh_ka_alice", "Alice").await;
+
+    let (st_start, start_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/github/start",
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK);
+    let attempt_id = start_val["attemptId"].as_str().unwrap();
+    let cb_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/v1/marketplace/oauth/github/callback?code=ka-init-code&state={attempt_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(router.clone().oneshot(cb_req).await.unwrap().status(), StatusCode::OK);
+
+    // Move access_token_expires_at_ms to 20 minutes from now (inside 60m keep-alive lead window).
+    let mut row = state
+        .db
+        .get_marketplace_user_connection_with_secret(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+        )
+        .unwrap()
+        .expect("github row");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    row.secret.access_token_expires_at_ms = Some(now_ms + 20 * 60 * 1000);
+    state
+        .db
+        .upsert_marketplace_user_connection(
+            gpui_telegram_core::types::UserId(uid),
+            &row.dto.app_id,
+            &row.dto.kind,
+            &row.dto.name,
+            &row.dto.status,
+            row.dto.account_label.as_deref(),
+            row.dto.endpoint.as_deref(),
+            &row.dto.transport,
+            row.dto.mcp_server_id.as_deref(),
+            &row.secret,
+            &row.dto.metadata,
+            &row.dto.discovered_tools,
+            row.dto.last_error.as_deref(),
+            row.dto.verified_at_ms,
+        )
+        .unwrap();
+
+    // Run proactive background keep-alive sweep.
+    let rotated = gpui_telegram_server::routes::marketplace::refresh_expiring_github_connections_sweep(
+        &state.db,
+        &state.mcp_registry,
+        &state.mcp_sessions,
+        state.config.ssrf_allow_private_nets,
+        gpui_telegram_server::routes::marketplace::GITHUB_KEEPALIVE_REFRESH_LEAD_MS,
+    )
+    .await;
+    assert_eq!(rotated, 1, "keep-alive sweep should proactively rotate expiring token");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    let after = state
+        .db
+        .get_marketplace_user_connection_with_secret(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+        )
+        .unwrap()
+        .expect("rotated row");
+    assert_eq!(after.dto.status, "connected");
+    assert_eq!(after.secret.credential, "ghu_ka_2");
+    assert_eq!(after.secret.refresh_token.as_deref(), Some("ghr_ka_2"));
+    assert!(
+        after.secret.access_token_expires_at_ms.unwrap_or(0) > now_ms + 7 * 3600 * 1000,
+        "expiry should advance ~8 hours"
+    );
+
+    // Subsequent tool call succeeds immediately with ghu_ka_2 without hitting any 401.
+    let (st_call, call_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/call",
+        Some(&tok),
+        Some(json!({ "toolName": "github_list_repos", "arguments": {} })),
+    )
+    .await;
+    assert_eq!(st_call, StatusCode::OK, "call after keep-alive: {call_val}");
+    assert_eq!(call_val["isError"], false);
+    assert_eq!(repo_calls_with_v2.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_github_transient_503_preserves_connected_status_and_tools() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = GITHUB_ENV_MUTEX.lock().await;
+    let outage = Arc::new(AtomicBool::new(false));
+    let outage_tok = Arc::clone(&outage);
+    let outage_user = Arc::clone(&outage);
+    let outage_repos = Arc::clone(&outage);
+
+    let mock_app = Router::new()
+        .route(
+            "/login/oauth/access_token",
+            post(move |body: String| {
+                let out = Arc::clone(&outage_tok);
+                async move {
+                    if out.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "message": "GitHub temporarily unavailable" })),
+                        )
+                            .into_response();
+                    }
+                    if body.contains("code=tr-init-code") {
+                        return Json(json!({
+                            "access_token": "ghu_tr_1",
+                            "refresh_token": "ghr_tr_1",
+                            "expires_in": 28800,
+                            "refresh_token_expires_in": 15897600,
+                            "token_type": "bearer"
+                        }))
+                        .into_response();
+                    }
+                    (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request" }))).into_response()
+                }
+            }),
+        )
+        .route(
+            "/user",
+            get(move || {
+                let out = Arc::clone(&outage_user);
+                async move {
+                    if out.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "message": "Upstream 503" })),
+                        )
+                            .into_response();
+                    }
+                    Json(json!({ "login": "bhrum" })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/user/installations",
+            get(|| async { Json(json!({ "total_count": 0, "installations": [] })) }),
+        )
+        .route(
+            "/user/repos",
+            get(move || {
+                let out = Arc::clone(&outage_repos);
+                async move {
+                    if out.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "message": "Upstream 503" })),
+                        )
+                            .into_response();
+                    }
+                    Json(json!([{ "full_name": "bhrumom/gpui-fabushi" }])).into_response()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let _env_guard = EnvGuard::set(&[
+        ("FABUSHI_GITHUB_CLIENT_SECRET", "gh_tr_secret".to_string()),
+        (
+            "GITHUB_OAUTH_TOKEN_URL",
+            format!("http://{addr}/login/oauth/access_token"),
+        ),
+        ("GITHUB_API_BASE", format!("http://{addr}")),
+    ]);
+
+    let (_tmp, _db_path, _media_dir, state, router) = boot_temp_server();
+    let (uid, tok) = register_user(&router, "gh_tr_alice", "Alice").await;
+
+    let (st_start, start_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/github/start",
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK);
+    let attempt_id = start_val["attemptId"].as_str().unwrap();
+    let cb_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/v1/marketplace/oauth/github/callback?code=tr-init-code&state={attempt_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(router.clone().oneshot(cb_req).await.unwrap().status(), StatusCode::OK);
+
+    // Simulate transient GitHub 503 outage during probe and tool call.
+    outage.store(true, Ordering::SeqCst);
+    let (st_probe, _probe_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/probe",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_probe, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (st_call_err, call_err_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/call",
+        Some(&tok),
+        Some(json!({ "toolName": "github_list_repos", "arguments": {} })),
+    )
+    .await;
+    assert_eq!(st_call_err, StatusCode::OK);
+    assert_eq!(call_err_val["isError"], true);
+
+    // Connection MUST remain `"connected"` (NOT degraded to `needs_reauth`) and tools stay registered!
+    let during_outage = state
+        .db
+        .get_marketplace_user_connection_with_secret(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+        )
+        .unwrap()
+        .expect("github row");
+    assert_eq!(during_outage.dto.status, "connected");
+    assert_eq!(during_outage.secret.refresh_token.as_deref(), Some("ghr_tr_1"));
+    assert_ne!(
+        during_outage
+            .dto
+            .metadata
+            .get("refresh_token_revoked")
+            .map(String::as_str),
+        Some("true")
+    );
+    {
+        let reg = state.mcp_registry.read().unwrap();
+        let integ = reg.get_integration("connector:github").expect("integration retained");
+        assert!(!integ.requires_reauth);
+        assert!(reg.get("github_list_repos").is_some(), "tools must remain registered during transient 503");
+    }
+
+    // Once GitHub recovers, calls succeed immediately with zero user re-auth.
+    outage.store(false, Ordering::SeqCst);
+    let (st_call_ok, call_ok_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/call",
+        Some(&tok),
+        Some(json!({ "toolName": "github_list_repos", "arguments": {} })),
+    )
+    .await;
+    assert_eq!(st_call_ok, StatusCode::OK);
+    assert_eq!(call_ok_val["isError"], false);
+}
+
+#[tokio::test]
+async fn test_github_self_heals_stuck_needs_reauth_row_on_catalog_and_tool_call() {
+    let _guard = GITHUB_ENV_MUTEX.lock().await;
+
+    #[derive(Clone)]
+    struct SelfHealGitHubState {
+        generation: Arc<Mutex<u32>>,
+    }
+
+    let gh_state = SelfHealGitHubState {
+        generation: Arc::new(Mutex::new(1)),
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/login/oauth/access_token",
+            post(|State(st): State<SelfHealGitHubState>, body: String| async move {
+                if body.contains("code=sh-init-code") {
+                    return Json(json!({
+                        "access_token": "ghu_sh_1",
+                        "refresh_token": "ghr_sh_1",
+                        "expires_in": 28800,
+                        "refresh_token_expires_in": 15897600,
+                        "token_type": "bearer"
+                    }))
+                    .into_response();
+                }
+                if body.contains("grant_type=refresh_token") {
+                    let mut epoch = st.generation.lock().unwrap();
+                    if *epoch == 2 && body.contains("refresh_token=ghr_sh_1") {
+                        return Json(json!({
+                            "access_token": "ghu_sh_2",
+                            "refresh_token": "ghr_sh_2",
+                            "expires_in": 28800,
+                            "refresh_token_expires_in": 15897600,
+                            "token_type": "bearer"
+                        }))
+                        .into_response();
+                    }
+                    if *epoch == 3 && body.contains("refresh_token=ghr_sh_2") {
+                        *epoch = 3;
+                        return Json(json!({
+                            "access_token": "ghu_sh_3",
+                            "refresh_token": "ghr_sh_3",
+                            "expires_in": 28800,
+                            "refresh_token_expires_in": 15897600,
+                            "token_type": "bearer"
+                        }))
+                        .into_response();
+                    }
+                }
+                Json(json!({ "error": "bad_refresh_token" })).into_response()
+            }),
+        )
+        .route(
+            "/user",
+            get(|State(st): State<SelfHealGitHubState>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let epoch = *st.generation.lock().unwrap();
+                let expected = format!("Bearer ghu_sh_{epoch}");
+                if auth != expected {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+                        .into_response();
+                }
+                Json(json!({ "login": "bhrum" })).into_response()
+            }),
+        )
+        .route(
+            "/user/installations",
+            get(|| async { Json(json!({ "total_count": 0, "installations": [] })) }),
+        )
+        .route(
+            "/user/repos",
+            get(|State(st): State<SelfHealGitHubState>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let epoch = *st.generation.lock().unwrap();
+                let expected = format!("Bearer ghu_sh_{epoch}");
+                if auth != expected {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+                        .into_response();
+                }
+                Json(json!([{ "full_name": "bhrumom/gpui-fabushi" }])).into_response()
+            }),
+        )
+        .with_state(gh_state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let _env_guard = EnvGuard::set(&[
+        ("FABUSHI_GITHUB_CLIENT_SECRET", "gh_sh_secret".to_string()),
+        (
+            "GITHUB_OAUTH_TOKEN_URL",
+            format!("http://{addr}/login/oauth/access_token"),
+        ),
+        ("GITHUB_API_BASE", format!("http://{addr}")),
+    ]);
+
+    let (_tmp, _db_path, _media_dir, state, router) = boot_temp_server();
+    let (uid, tok) = register_user(&router, "gh_sh_alice", "Alice").await;
+
+    let (st_start, start_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/oauth/github/start",
+        Some(&tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK);
+    let attempt_id = start_val["attemptId"].as_str().unwrap();
+    let cb_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/v1/marketplace/oauth/github/callback?code=sh-init-code&state={attempt_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(router.clone().oneshot(cb_req).await.unwrap().status(), StatusCode::OK);
+
+    // 1. Simulate a pre-fix stuck `needs_reauth` DB row whose `ghr_sh_1` is still valid, while
+    //    `ghu_sh_1` is expired on GitHub.
+    *gh_state.generation.lock().unwrap() = 2;
+    state
+        .db
+        .update_marketplace_user_connection_status(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+            "needs_reauth",
+            Some("GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."),
+        )
+        .unwrap();
+    {
+        let mut reg = state.mcp_registry.write().unwrap();
+        reg.remove_by_server_id("mkt_connector_github");
+    }
+
+    // Loading `/api/v1/marketplace/catalog` MUST transparently self-heal the stuck row!
+    let (st_cat, cat_val) = http_json(
+        &router,
+        "GET",
+        "/api/v1/marketplace/catalog",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_cat, StatusCode::OK, "catalog: {cat_val}");
+    let gh_conn = cat_val["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["appId"] == "connector:github")
+        .expect("github connection in catalog");
+    assert_eq!(gh_conn["status"], "connected", "catalog should self-heal stuck github row: {gh_conn}");
+    assert!(gh_conn["lastError"].is_null());
+
+    let healed1 = state
+        .db
+        .get_marketplace_user_connection_with_secret(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+        )
+        .unwrap()
+        .expect("healed row");
+    assert_eq!(healed1.dto.status, "connected");
+    assert_eq!(healed1.secret.credential, "ghu_sh_2");
+    assert_eq!(healed1.secret.refresh_token.as_deref(), Some("ghr_sh_2"));
+    assert!(
+        state.mcp_registry.read().unwrap().get("github_list_repos").is_some(),
+        "self-heal must restore github tools in McpRegistry"
+    );
+
+    // 2. Now simulate another stuck `needs_reauth` row hit directly by a tool call before catalog
+    //    sync — direct tool execution MUST also self-heal cleanly!
+    *gh_state.generation.lock().unwrap() = 3;
+    state
+        .db
+        .update_marketplace_user_connection_status(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+            "needs_reauth",
+            Some("GitHub API HTTP 401: Bad credentials."),
+        )
+        .unwrap();
+
+    let (st_call, call_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connector:github/call",
+        Some(&tok),
+        Some(json!({ "toolName": "github_list_repos", "arguments": {} })),
+    )
+    .await;
+    assert_eq!(st_call, StatusCode::OK, "direct tool call self-heal: {call_val}");
+    assert_eq!(call_val["isError"], false, "self-healed tool call must succeed: {call_val}");
+
+    let healed2 = state
+        .db
+        .get_marketplace_user_connection_with_secret(
+            gpui_telegram_core::types::UserId(uid),
+            "connector:github",
+        )
+        .unwrap()
+        .expect("healed row 2");
+    assert_eq!(healed2.dto.status, "connected");
+    assert_eq!(healed2.secret.credential, "ghu_sh_3");
+    assert_eq!(healed2.secret.refresh_token.as_deref(), Some("ghr_sh_3"));
+}
+
 

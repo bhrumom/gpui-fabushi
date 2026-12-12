@@ -971,6 +971,11 @@ pub(super) fn render_app_detail_page(
     if !connected {
         if let Some(ref err_msg) = last_error {
             if !err_msg.trim().is_empty() {
+                let can_try_refresh = matches!(
+                    conn_status.as_deref(),
+                    Some("needs_reauth" | "expired" | "error")
+                );
+                let app_id_for_retry = app_id.to_string();
                 page = page.child(
                     div()
                         .w_full()
@@ -983,19 +988,50 @@ pub(super) fn render_app_detail_page(
                         .border_color(rgba(0xF59E0B55))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .w_full()
                                 .min_w(px(0.0))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ob.warning())
-                                .child(tr_str(
-                                    lang,
-                                    "连接状态异常 / 需要重新授权",
-                                    "Connection error / Re-authorization required",
-                                )),
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.warning())
+                                        .child(tr_str(
+                                            lang,
+                                            "连接状态异常 / 需要重新授权",
+                                            "Connection error / Re-authorization required",
+                                        )),
+                                )
+                                .when(can_try_refresh, |el| {
+                                    el.child(
+                                        openbot_secondary_btn(
+                                            "mkt-app-banner-retry-refresh-btn",
+                                            if is_probing {
+                                                tr_str(lang, "刷新中…", "Refreshing…")
+                                            } else {
+                                                tr_str(lang, "尝试刷新", "Try refresh")
+                                            },
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_this, _, _, cx| {
+                                                cx.emit(ContentHubEvent::MarketplaceProbeApp {
+                                                    app_id: app_id_for_retry.clone(),
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -1549,7 +1585,6 @@ fn render_discovered_tools_card(
                         div()
                             .w_full()
                             .min_w(px(0.0))
-                            .truncate()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ob.text_primary())

@@ -261,6 +261,12 @@ pub struct ConnectMarketplaceAppRequest {
     /// on the server so expiring `ghu_*` tokens refresh automatically on 401.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
+    /// Optional access token lifetime in seconds (e.g. GitHub App `expires_in = 28800`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
+    /// Optional refresh token lifetime in seconds (e.g. GitHub App `refresh_token_expires_in = 15897600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token_expires_in_secs: Option<u64>,
     #[serde(default)]
     pub auth_values: BTreeMap<String, String>,
     #[serde(default)]

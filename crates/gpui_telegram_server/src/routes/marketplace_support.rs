@@ -84,6 +84,8 @@ pub struct GitHubDeviceTokenSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token_expires_in: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
@@ -1101,18 +1103,37 @@ pub async fn verify_native_connector(
                     )))
                 })?;
             let status = resp.status();
-            let val: JsonValue = resp.json().await.map_err(|e| {
-                MarketplaceDriverError::Http(format!("Invalid GitHub /user JSON: {e}"))
+            let raw_body = resp.text().await.map_err(|e| {
+                MarketplaceDriverError::Http(redact_secrets(&format!(
+                    "Failed reading GitHub /user response (HTTP {}): {e}",
+                    status.as_u16()
+                )))
             })?;
+            let val: JsonValue = serde_json::from_str(&raw_body).unwrap_or_else(|_| {
+                json!({ "message": redact_secrets(raw_body.trim()) })
+            });
             if !status.is_success() {
                 let msg = val
                     .get("message")
                     .and_then(JsonValue::as_str)
-                    .unwrap_or("Bad credentials");
-                return Err(MarketplaceDriverError::Unauthorized(format!(
-                    "GitHub verification failed (HTTP {}): {msg}",
-                    status.as_u16()
-                )));
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(if status == reqwest::StatusCode::UNAUTHORIZED {
+                        "Bad credentials"
+                    } else {
+                        "GitHub API request failed"
+                    });
+                let detail = format!(
+                    "GitHub verification failed (HTTP {}): {}",
+                    status.as_u16(),
+                    redact_secrets(msg)
+                );
+                return Err(match status {
+                    reqwest::StatusCode::UNAUTHORIZED => {
+                        MarketplaceDriverError::Unauthorized(detail)
+                    }
+                    reqwest::StatusCode::FORBIDDEN => MarketplaceDriverError::Forbidden(detail),
+                    _ => MarketplaceDriverError::Http(detail),
+                });
             }
             let raw_login = val
                 .get("login")
@@ -1125,12 +1146,23 @@ pub async fn verify_native_connector(
                     out_meta.insert("avatar_url".into(), avatar.to_string());
                 }
             }
-            let repos = fetch_github_repositories_from_base(http, &base, token)
-                .await
-                .unwrap_or_default();
-            if let Ok(encoded) = serde_json::to_string(&repos) {
-                out_meta.insert("github_repos_json".into(), encoded);
-                out_meta.insert("github_repo_count".into(), repos.len().to_string());
+            match fetch_github_repositories_from_base(http, &base, token).await {
+                Ok(repos) => {
+                    if let Ok(encoded) = serde_json::to_string(&repos) {
+                        out_meta.insert("github_repos_json".into(), encoded);
+                        out_meta.insert("github_repo_count".into(), repos.len().to_string());
+                    }
+                }
+                Err(MarketplaceDriverError::Unauthorized(msg)) => {
+                    return Err(MarketplaceDriverError::Unauthorized(msg));
+                }
+                Err(_) => {
+                    // Keep previously cached repo metadata on transient non-401 list failure.
+                    if !out_meta.contains_key("github_repos_json") {
+                        out_meta.insert("github_repos_json".into(), "[]".into());
+                        out_meta.insert("github_repo_count".into(), "0".into());
+                    }
+                }
             }
             Ok(NativeConnectorVerified {
                 connector_id: cid,
@@ -3536,15 +3568,71 @@ pub fn build_github_oauth_authorize_url_at(
     url.to_string()
 }
 
+/// Returns `true` when a GitHub OAuth `error` code represents a permanent credential or grant
+/// failure (revoked/expired refresh token, invalid client credentials, suspended app) rather than
+/// a transient rate-limit or upstream availability hiccup.
+pub fn is_permanent_github_oauth_error(err_code: &str) -> bool {
+    matches!(
+        err_code.trim().to_ascii_lowercase().as_str(),
+        "bad_refresh_token"
+            | "invalid_grant"
+            | "incorrect_client_credentials"
+            | "unauthorized_client"
+            | "access_denied"
+            | "unsupported_grant_type"
+            | "application_suspended"
+            | "bad_verification_code"
+    )
+}
+
+fn parse_github_token_body(status: reqwest::StatusCode, raw_body: &str) -> DriverResult<JsonValue> {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Err(MarketplaceDriverError::Http(format!(
+            "GitHub OAuth endpoint returned transient HTTP {}",
+            status.as_u16()
+        )));
+    }
+    if let Ok(val) = serde_json::from_str::<JsonValue>(raw_body) {
+        return Ok(val);
+    }
+    // Defensive fallback if an intermediary strips `Accept: application/json` and GitHub returns
+    // `application/x-www-form-urlencoded` (`access_token=...&refresh_token=...&expires_in=...`).
+    let trimmed = raw_body.trim();
+    if trimmed.contains('=') && !trimmed.starts_with('<') {
+        let mut map = serde_json::Map::new();
+        for (k, v) in url::form_urlencoded::parse(trimmed.as_bytes()) {
+            let key = k.into_owned();
+            let val_str = v.into_owned();
+            if matches!(key.as_str(), "expires_in" | "refresh_token_expires_in") {
+                if let Ok(num) = val_str.parse::<u64>() {
+                    map.insert(key, JsonValue::from(num));
+                    continue;
+                }
+            }
+            map.insert(key, JsonValue::String(val_str));
+        }
+        if map.contains_key("access_token") || map.contains_key("error") {
+            return Ok(JsonValue::Object(map));
+        }
+    }
+    Err(MarketplaceDriverError::Http(format!(
+        "Invalid JSON from GitHub OAuth endpoint (HTTP {})",
+        status.as_u16()
+    )))
+}
+
 fn parse_github_token_response(val: &JsonValue) -> DriverResult<GitHubDeviceTokenSet> {
     if let Some(err_code) = val.get("error").and_then(JsonValue::as_str) {
         let desc = val
             .get("error_description")
             .and_then(JsonValue::as_str)
             .unwrap_or(err_code);
-        return Err(MarketplaceDriverError::Unauthorized(format!(
-            "GitHub OAuth error ({err_code}): {desc}"
-        )));
+        let msg = redact_secrets(&format!("GitHub OAuth error ({err_code}): {desc}"));
+        return if is_permanent_github_oauth_error(err_code) {
+            Err(MarketplaceDriverError::Unauthorized(msg))
+        } else {
+            Err(MarketplaceDriverError::Http(msg))
+        };
     }
     let access_token = val
         .get("access_token")
@@ -3552,7 +3640,7 @@ fn parse_github_token_response(val: &JsonValue) -> DriverResult<GitHubDeviceToke
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            MarketplaceDriverError::Unauthorized(
+            MarketplaceDriverError::Http(
                 "GitHub OAuth response missing access_token.".to_string(),
             )
         })?
@@ -3566,6 +3654,9 @@ fn parse_github_token_response(val: &JsonValue) -> DriverResult<GitHubDeviceToke
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         expires_in: val.get("expires_in").and_then(JsonValue::as_u64),
+        refresh_token_expires_in: val
+            .get("refresh_token_expires_in")
+            .and_then(JsonValue::as_u64),
         token_type: val
             .get("token_type")
             .and_then(JsonValue::as_str)
@@ -3619,12 +3710,13 @@ pub async fn exchange_github_oauth_code_at(
             )))
         })?;
     let status = resp.status();
-    let val: JsonValue = resp.json().await.map_err(|e| {
-        MarketplaceDriverError::Http(format!(
-            "Invalid JSON from GitHub OAuth token endpoint (HTTP {}): {e}",
+    let raw_body = resp.text().await.map_err(|e| {
+        MarketplaceDriverError::Http(redact_secrets(&format!(
+            "Failed reading GitHub OAuth token response (HTTP {}): {e}",
             status.as_u16()
-        ))
+        )))
     })?;
+    let val = parse_github_token_body(status, &raw_body)?;
     parse_github_token_response(&val)
 }
 
@@ -3666,12 +3758,13 @@ pub async fn refresh_github_user_token_at(
             )))
         })?;
     let status = resp.status();
-    let val: JsonValue = resp.json().await.map_err(|e| {
-        MarketplaceDriverError::Http(format!(
-            "Invalid JSON from GitHub OAuth refresh endpoint (HTTP {}): {e}",
+    let raw_body = resp.text().await.map_err(|e| {
+        MarketplaceDriverError::Http(redact_secrets(&format!(
+            "Failed reading GitHub OAuth refresh response (HTTP {}): {e}",
             status.as_u16()
-        ))
+        )))
     })?;
+    let val = parse_github_token_body(status, &raw_body)?;
     parse_github_token_response(&val)
 }
 

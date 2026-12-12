@@ -1211,6 +1211,55 @@ impl AppState {
                     }
                 }
             });
+
+            // Background OAuth keep-alive worker: proactively rotates expiring 8-hour GitHub App
+            // `ghu_*` tokens (~60m before expiry) and rolls forward their 6-month `ghr_*` refresh
+            // tokens so connected accounts remain authorized continuously without manual re-auth.
+            let gh_weak_holder = Arc::clone(&self_weak);
+            let mut gh_shutdown = gateway_hub.subscribe_shutdown();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = gh_shutdown.changed() => {
+                        if *gh_shutdown.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
+                }
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = gh_shutdown.changed() => {
+                            if *gh_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = interval.tick() => {
+                            let Some(weak_state) = gh_weak_holder.get() else {
+                                continue;
+                            };
+                            let Some(app_state) = weak_state.upgrade() else {
+                                break;
+                            };
+                            let rotated = crate::routes::marketplace::refresh_expiring_github_connections_sweep(
+                                &app_state.db,
+                                &app_state.mcp_registry,
+                                &app_state.mcp_sessions,
+                                app_state.config.ssrf_allow_private_nets,
+                                crate::routes::marketplace::GITHUB_KEEPALIVE_REFRESH_LEAD_MS,
+                            )
+                            .await;
+                            if rotated > 0 {
+                                tracing::info!(
+                                    rotated_connections = rotated,
+                                    "Background GitHub OAuth keep-alive rotated expiring user tokens"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
         }
 
         let started_at = std::time::Instant::now();

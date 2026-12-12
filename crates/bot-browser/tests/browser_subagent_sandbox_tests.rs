@@ -1034,6 +1034,7 @@ async fn cef_engine_sandbox_isolates_downloads_blocks_executables_and_routes_upl
                             tab_hibernation: false,
                             host_clipboard: false,
                             x11_clipboard: false,
+                            fingerprint_profiles: true,
                         });
                     }
                     HostMsg::OpenTab {
@@ -2130,6 +2131,7 @@ async fn m2_m3_cef_late_bind_user_save_stale_doc_race_and_atomic_staging_rollbac
                             tab_hibernation: false,
                             host_clipboard: false,
                             x11_clipboard: false,
+                            fingerprint_profiles: true,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {

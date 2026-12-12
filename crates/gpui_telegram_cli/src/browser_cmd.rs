@@ -23,7 +23,7 @@ use crate::error::CliError;
 use crate::ipc_client::{BackendSource, FabushiBackendClient};
 use crate::unified_parser::{UnifiedCommand, UnifiedParseOutcome};
 
-pub const FABUSHI_BROWSER_GUIDE_VERSION: &str = "2.41.0";
+pub const FABUSHI_BROWSER_GUIDE_VERSION: &str = "2.60.0";
 pub const SKILL_GUIDE_END_MARKER: &str = "[fabushi-browser:skill] end of guide";
 const MANAGED_MANIFEST_FILE: &str = ".fabushi-managed.json";
 
@@ -156,34 +156,53 @@ pub const PUBLIC_BROWSER_API_SCHEMA: &[BrowserApiTopic] = &[
         topic: "spaces",
         tool_name: "browser_tabs",
         summary: "Manage parallel Agent TaskSpaces backed by immutable versioned PageLedgerStore without disrupting the user's personal space.",
-        cli_usage: "fabushi browser spaces [list|create|claim|hand-off|take-over|finish] [--space-id <ID>] [--name <NAME>] [--keep]",
+        cli_usage: "fabushi browser spaces [list|create|claim|hand-off|take-over|finish] [--space-id <ID>] [--name <NAME>] [--profile-id <ID>] [--keep]",
         endpoint: "IPC browser.spaces | POST /api/v1/fabushi/rpc (method=browser.spaces) | MCP fabushi_browser_spaces",
         params: &[
             BrowserApiParam { name: "action", value_type: "list|create|claim|hand_off|take_over|finish", required: false, description: "TaskSpace lifecycle operation (default: list)." },
             BrowserApiParam { name: "space_id", value_type: "string", required: false, description: "Target TaskSpace identifier (numeric or sp_<N>)." },
             BrowserApiParam { name: "name", value_type: "string", required: false, description: "Display title when creating a new TaskSpace." },
+            BrowserApiParam { name: "profile_id", value_type: "string", required: false, description: "Optional persistent Fingerprint Profile ID (fp_...) bound to this TaskSpace." },
             BrowserApiParam { name: "keep", value_type: "boolean", required: false, description: "Retain result tabs on finish while never closing user-opened Unknown-origin tabs." },
         ],
         returns: "{ spaces: TaskSpaceSummary[], active_space_id, round_status_line }",
         security_notes: "PageLedger tracks permanent labels (p1, p2, ...) and PageOrigin (Agent vs Unknown); finish never closes tabs the user opened.",
-        example: "fabushi browser spaces create --name \"Checkout QA\" --json",
+        example: "fabushi browser spaces create --name \"Checkout QA\" --profile-id fp_abc123 --json",
     },
     BrowserApiTopic {
         topic: "tabs",
         tool_name: "browser_tabs",
         summary: "List, open, switch, adopt, release, or close tabs across Fabushi built-in CEF and shared Chrome MV3 extension sessions.",
-        cli_usage: "fabushi browser tabs [--space-id <ID>] [--session-id <ID>] [--open <URL> | --close <TAB_ID> | --switch <TAB_ID>] [--source all|extension|cef]",
+        cli_usage: "fabushi browser tabs [--space-id <ID>] [--session-id <ID>] [--profile-id <ID>] [--open <URL> | --close <TAB_ID> | --switch <TAB_ID>] [--source all|extension|cef]",
         endpoint: "IPC browser.tabs | POST /api/v1/fabushi/rpc (method=browser.tabs) | MCP fabushi_browser_tabs",
         params: &[
             BrowserApiParam { name: "open", value_type: "https-url", required: false, description: "Public HTTP(S) URL to open in a new tab." },
             BrowserApiParam { name: "close", value_type: "string|u64", required: false, description: "Tab ID, page label, or namespaced chrome:<m8>:<d6>:<tid> to close." },
             BrowserApiParam { name: "switch", value_type: "string|u64", required: false, description: "Activate/focus an existing tab in the target TaskSpace." },
             BrowserApiParam { name: "space_id", value_type: "string", required: false, description: "Filter or target tabs belonging to a TaskSpace." },
+            BrowserApiParam { name: "profile_id", value_type: "string", required: false, description: "Optional persistent Fingerprint Profile ID (fp_...) to launch this tab in an isolated CEF host and proxy." },
             BrowserApiParam { name: "source", value_type: "all|extension|cef", required: false, description: "Filter tab backend kind." },
         ],
         returns: "{ tabs: TabSummary[], sessions, active_tab_id, round_status_line }",
-        security_notes: "Multi-requester group chats enforce ExtensionHub::only_requester so personal Chrome tabs are never exposed. All URLs are query/fragment stripped in presence.",
-        example: "fabushi browser tabs --json",
+        security_notes: "Multi-requester group chats enforce ExtensionHub::only_requester so personal Chrome tabs are never exposed. Fingerprint profiles run exclusively in isolated built-in CEF hosts.",
+        example: "fabushi browser tabs --open https://example.com --profile-id fp_abc123 --json",
+    },
+    BrowserApiTopic {
+        topic: "profiles",
+        tool_name: "browser_profile_manage",
+        summary: "Manage persistent isolated Fingerprint Browser profiles (curated real-device templates, deterministic 256-bit Canvas/WebGL/Audio seeds, vault-sealed HTTP/HTTPS/SOCKS5 proxies with remote DNS & fail-closed bridges, 0-100 consistency audits, and TaskSpace/Bot bindings).",
+        cli_usage: "fabushi browser profiles <list|templates|create|get|update|delete|clone|regenerate-seed|set-proxy|test-proxy|audit|bind-space|unbind-space|bind-bot|unbind-bot> [OPTIONS]",
+        endpoint: "IPC browser.profiles | POST /api/v1/fabushi/rpc (method=browser.profiles) | REST /api/v1/fabushi/browser/profiles | MCP fabushi_browser_profiles",
+        params: &[
+            BrowserApiParam { name: "action", value_type: "string", required: false, description: "Operation: list (default), templates, create, get, update, delete, clone, regenerate_seed, set_proxy, test_proxy, audit, bind_space, unbind_space, bind_bot, unbind_bot." },
+            BrowserApiParam { name: "profile_id", value_type: "string", required: false, description: "Target persistent profile identifier (e.g. fp_...)." },
+            BrowserApiParam { name: "template_id", value_type: "string", required: false, description: "Curated real-device template ID (e.g. macos_15_m3_pro, win11_desktop_rtx4060)." },
+            BrowserApiParam { name: "proxy", value_type: "object", required: false, description: "Upstream proxy config (protocol, host, port, write-only username/password, remote_dns, fail_closed)." },
+            BrowserApiParam { name: "auto_align_geo", value_type: "boolean", required: false, description: "Auto-align timezone, locale, and geolocation from exit IP when testing proxy." },
+        ],
+        returns: "{ ok, action, profile?, profiles?, templates?, audit?: { score, grade, findings } }",
+        security_notes: "Proxy credentials are write-only, sealed immediately in OS Keyring / 0600 CredentialVault, and NEVER returned in CLI/RPC/MCP/HTTP outputs. Private/loopback/IMDS proxy endpoints and privilege-escalation keys are blocked fail-closed.",
+        example: "fabushi browser profiles create --name \"US Store A\" --template macos_15_m3_pro --proxy-protocol socks5 --proxy-host proxy.example.com --proxy-port 1080 --json",
     },
     BrowserApiTopic {
         topic: "upload",
@@ -408,15 +427,27 @@ EOF\n\
 - If tool output truncates this guide, save & read in chunks:\n\
   `{temp_redirect}`\n\
 \n\
-## 5. Quick Command & API Reference\n\
+## 5. Fingerprint Profiles & Multi-Account Isolation\n\
+- Isolate distinct accounts/identities into persistent Fingerprint Profiles with dedicated cookie jars, deterministic 256-bit Canvas/WebGL/Audio seeds, and optional vault-sealed proxies:\n\
+  ```bash\n\
+  fabushi browser profiles templates --os macos --json\n\
+  fabushi browser profiles create --name \"US Store A\" --template macos_15_m3_pro --proxy-protocol socks5 --proxy-host proxy.example.com --proxy-port 1080 --json\n\
+  fabushi browser profiles audit fp_<id> --json\n\
+  fabushi browser spaces create --name \"Store A Ops\" --profile-id fp_<id> --json\n\
+  fabushi browser tabs --open https://example.com --profile-id fp_<id> --json\n\
+  ```\n\
+- Bots use `browser_profile_list` / `browser_profile_create` / `browser_profile_manage` / `browser_profile_audit` and pass `profile_id` to `browser_tabs` or `browser_subagent`. Proxy passwords are write-only and never echoed back.\n\
+\n\
+## 6. Quick Command & API Reference\n\
 - `fabushi browser js (<<'EOF' ... EOF | -e CODE | --file PATH) [--space-id ID] [--tab ID] [--distill] [--json]` — 1-round Code-Mode JS execution (alias: `exec`)\n\
-- `fabushi browser status [--json]` — Inspect IPC/server browser, TaskSpaces & Chrome extension bridge status\n\
-- `fabushi browser spaces [list|create|claim|hand-off|take-over|finish] [--space-id ID] [--keep]` — Manage TaskSpaces\n\
-- `fabushi browser tabs [--open URL | --close TAB_ID | --switch TAB_ID]` — List or manage CEF & shared Chrome tabs\n\
+- `fabushi browser status [--json]` — Inspect IPC/server browser, TaskSpaces, Fingerprint Profiles & Chrome extension bridge status\n\
+- `fabushi browser profiles <list|templates|create|get|update|delete|clone|regenerate-seed|set-proxy|test-proxy|audit|bind-space|unbind-space|bind-bot|unbind-bot>` — Manage persistent Fingerprint Browser profiles & vault-sealed proxies\n\
+- `fabushi browser spaces [list|create|claim|hand-off|take-over|finish] [--space-id ID] [--profile-id ID] [--keep]` — Manage TaskSpaces\n\
+- `fabushi browser tabs [--profile-id ID] [--open URL | --close TAB_ID | --switch TAB_ID]` — List or manage CEF & shared Chrome tabs\n\
 - `fabushi browser snapshot [--tab ID] [--scope viewport|full_page|subtree] [--root-ref REF]` — Capture Hierarchical Snapshot v3\n\
 - `fabushi browser run (--steps JSON | --file PATH | --json JSON) [--distill]` — Declarative multi-step fallback run\n\
 - `fabushi browser emergency-stop [--reason TEXT]` — Abort all active browser & extension automation immediately\n\
-- `fabushi browser help [js|code|snapshot|run|spaces|tabs|upload|download|round-status|dialog|drag|paste-rich|takeover|distill|replay]` — Full API schema\n\
+- `fabushi browser help [js|code|snapshot|run|spaces|tabs|profiles|upload|download|round-status|dialog|drag|paste-rich|takeover|distill|replay]` — Full API schema\n\
 - `fabushi browser install-skill [--dir PATH] [--force]` — Install/update thin Layer-1 Skill\n\
 \n\
 {SKILL_GUIDE_END_MARKER}\n"
@@ -464,7 +495,7 @@ pub fn format_browser_api_help(topic: Option<&str>) -> Option<String> {
 pub fn format_browser_cli_overview(program_name: &str) -> String {
     format!(
         "Usage: {program_name} browser <SUBCOMMAND> [OPTIONS]\n\
-Control Fabushi Browser v{FABUSHI_BROWSER_GUIDE_VERSION} (built-in CEF TaskSpaces, Code-Mode JS & Chrome MV3 Extension bridge) via local IPC or /api/v1/fabushi/*.\n\
+Control Fabushi Browser v{FABUSHI_BROWSER_GUIDE_VERSION} (built-in CEF TaskSpaces, Fingerprint Profiles, Code-Mode JS & Chrome MV3 Extension bridge) via local IPC or /api/v1/fabushi/*.\n\
 \n\
 SUBCOMMANDS:\n\
   js (alias: exec) (<<'EOF' ... EOF | -e <CODE> | --file <PATH.mjs>) [--space-id <ID>] [--tab <ID>] [--timeout-ms <MS>] [--distill] [--json]\n\
@@ -472,14 +503,16 @@ SUBCOMMANDS:\n\
   skill [--platform macos|windows|linux] [--json]\n\
       Print the embedded version-locked Layer-2 Fabushi Browser usage guide.\n\
   help [topic] [--json]\n\
-      Show self-documenting API reference for: js, code, snapshot, run, spaces, tabs, upload, download, round-status, dialog, drag, paste-rich, takeover, distill, replay.\n\
+      Show self-documenting API reference for: js, code, snapshot, run, spaces, tabs, profiles, upload, download, round-status, dialog, drag, paste-rich, takeover, distill, replay.\n\
   install-skill [--dir <PATH>] [--force] [--json]\n\
       Safely install the thin Layer-1 Agent Skill into ~/.agents/skills/fabushi-browser/ (refuses overwriting customized files unless --force).\n\
   status [--tab <ID>] [--json]\n\
-      Inspect local IPC / /api/v1/fabushi/rpc browser status, TaskSpaces, and Chrome extension bridge health.\n\
-  spaces [list|create|claim|hand-off|take-over|finish] [--space-id <ID>] [--name <NAME>] [--keep] [--json]\n\
+      Inspect local IPC / /api/v1/fabushi/rpc browser status, TaskSpaces, Fingerprint Profiles, and Chrome extension bridge health.\n\
+  profiles <list|templates|create|get|update|delete|clone|regenerate-seed|set-proxy|test-proxy|audit|bind-space|unbind-space|bind-bot|unbind-bot> [OPTIONS]\n\
+      Manage persistent isolated Fingerprint Browser profiles, real-device templates, vault-sealed proxies, and consistency audits.\n\
+  spaces [list|create|claim|hand-off|take-over|finish] [--space-id <ID>] [--name <NAME>] [--profile-id <ID>] [--keep] [--json]\n\
       Manage parallel Agent TaskSpaces backed by PageLedgerStore.\n\
-  tabs [--space-id <ID>] [--session-id <ID>] [--open <URL> | --close <TAB_ID> | --switch <TAB_ID>] [--source all|extension|cef] [--json]\n\
+  tabs [--space-id <ID>] [--session-id <ID>] [--profile-id <ID>] [--open <URL> | --close <TAB_ID> | --switch <TAB_ID>] [--source all|extension|cef] [--json]\n\
       List, open, switch, or close tabs across built-in CEF and shared Chrome extension sessions.\n\
   snapshot [--tab <ID>] [--space-id <ID>] [--scope viewport|full_page|subtree] [--root-ref <REF>] [--json]\n\
       Capture a redacted Hierarchical Snapshot v3 (multi-OOPIF AXTree + DOM fusion) with snapshot_rev and fold hints.\n\
@@ -515,8 +548,9 @@ pub enum BrowserCliOp {
     Help { topic: Option<String> },
     InstallSkill { dir: Option<PathBuf>, force: bool },
     Status { tab_id: Option<String> },
-    Spaces { action: String, space_id: Option<String>, name: Option<String>, keep: bool },
-    Tabs { space_id: Option<String>, session_id: Option<String>, open_url: Option<String>, close_tab: Option<String>, switch_tab: Option<String>, source: Option<String> },
+    Spaces { action: String, space_id: Option<String>, name: Option<String>, keep: bool, profile_id: Option<String> },
+    Tabs { space_id: Option<String>, session_id: Option<String>, open_url: Option<String>, close_tab: Option<String>, switch_tab: Option<String>, source: Option<String>, profile_id: Option<String> },
+    Profiles { action: String, params: Value },
     Snapshot { tab_id: Option<String>, space_id: Option<String>, session_id: Option<String>, scope: String, root_ref: Option<String>, include_stable_locators: bool, timeout_ms: Option<u64> },
     Run { input: BrowserRunInput, space_id: Option<String>, tab_id: Option<String>, timeout_ms: Option<u64>, distill: bool },
     Js { input: BrowserJsInput, space_id: Option<String>, tab_id: Option<String>, timeout_ms: Option<u64>, distill: bool },
@@ -697,7 +731,7 @@ pub fn parse_browser_command(
             BrowserCliOp::Status { tab_id }
         }
         "spaces" => {
-            let s = scan_subcommand_args("browser spaces", args, idx, opts, false, &["--action", "--space-id", "--id", "--name"], &["--keep"])?;
+            let s = scan_subcommand_args("browser spaces", args, idx, opts, false, &["--action", "--space-id", "--id", "--name", "--profile-id"], &["--keep"])?;
             if s.version_requested { return Ok(UnifiedParseOutcome::Version); }
             if s.help_requested { return Ok(topic_help_outcome("spaces")); }
             if s.positionals.len() > 2 {
@@ -705,12 +739,13 @@ pub fn parse_browser_command(
             }
             let mut action = s.positionals.first().cloned();
             let mut space_id = s.positionals.get(1).cloned();
-            let mut name = None;
+            let (mut name, mut profile_id) = (None, None);
             for (k, v) in s.flags {
                 match k.as_str() {
                     "--action" => action = Some(v),
                     "--space-id" | "--id" => space_id = Some(v),
                     "--name" => name = Some(v),
+                    "--profile-id" => profile_id = Some(v),
                     _ => {}
                 }
             }
@@ -724,20 +759,21 @@ pub fn parse_browser_command(
                 other => return Err(CliError::Validation(format!("Unknown spaces action '{other}' (expected list|create|claim|hand-off|take-over|finish)."))),
             }
             .to_string();
-            BrowserCliOp::Spaces { action: canonical_action, space_id, name, keep: !s.bool_flags.is_empty() }
+            BrowserCliOp::Spaces { action: canonical_action, space_id, name, keep: !s.bool_flags.is_empty(), profile_id }
         }
         "tabs" => {
-            let s = scan_subcommand_args("browser tabs", args, idx, opts, false, &["--space-id", "--session-id", "--open", "--close", "--switch", "--source"], &[])?;
+            let s = scan_subcommand_args("browser tabs", args, idx, opts, false, &["--space-id", "--session-id", "--profile-id", "--open", "--close", "--switch", "--source"], &[])?;
             if s.version_requested { return Ok(UnifiedParseOutcome::Version); }
             if s.help_requested { return Ok(topic_help_outcome("tabs")); }
             if let Some(extra) = s.positionals.first() {
                 return Err(CliError::Usage(format!("Unexpected argument '{extra}' for 'browser tabs'.")));
             }
-            let (mut space_id, mut session_id, mut open_url, mut close_tab, mut switch_tab, mut source) = (None, None, None, None, None, None);
+            let (mut space_id, mut session_id, mut open_url, mut close_tab, mut switch_tab, mut source, mut profile_id) = (None, None, None, None, None, None, None);
             for (k, v) in s.flags {
                 match k.as_str() {
                     "--space-id" => space_id = Some(v),
                     "--session-id" => session_id = Some(v),
+                    "--profile-id" => profile_id = Some(v),
                     "--open" => open_url = Some(v),
                     "--close" => close_tab = Some(v),
                     "--switch" => switch_tab = Some(v),
@@ -755,7 +791,10 @@ pub fn parse_browser_command(
             if op_count > 1 {
                 return Err(CliError::Usage("Cannot combine '--open', '--close', and '--switch' in a single 'browser tabs' call.".into()));
             }
-            BrowserCliOp::Tabs { space_id, session_id, open_url, close_tab, switch_tab, source }
+            BrowserCliOp::Tabs { space_id, session_id, open_url, close_tab, switch_tab, source, profile_id }
+        }
+        "profiles" | "profile" => {
+            return parse_browser_profiles_subcommand(args, idx, opts);
         }
         "snapshot" => {
             let s = scan_subcommand_args("browser snapshot", args, idx, opts, false, &["--tab", "--tab-id", "--space-id", "--session-id", "--scope", "--root-ref", "--timeout-ms"], &["--no-stable-locators"])?;
@@ -896,12 +935,341 @@ pub fn parse_browser_command(
         }
         other => {
             return Err(CliError::UnknownCommand(format!(
-                "Unknown browser subcommand '{other}' (expected: js|exec|skill|help|install-skill|status|spaces|tabs|snapshot|run|emergency-stop). Run 'fabushi browser --help' for usage."
+                "Unknown browser subcommand '{other}' (expected: js|exec|skill|help|install-skill|status|profiles|spaces|tabs|snapshot|run|emergency-stop). Run 'fabushi browser --help' for usage."
             )));
         }
     };
 
     Ok(UnifiedParseOutcome::Command(UnifiedCommand::Browser(BrowserCliCommand { op })))
+}
+
+fn parse_bool_flag_val(flag: &str, raw: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(CliError::Validation(format!(
+            "Invalid boolean '{other}' for '{flag}' (expected true|false)."
+        ))),
+    }
+}
+
+fn parse_browser_profiles_subcommand(
+    args: &[String],
+    idx: usize,
+    opts: &mut GlobalOptions,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let value_flags = &[
+        "--action",
+        "--profile-id",
+        "--id",
+        "--name",
+        "--template",
+        "--template-id",
+        "--os",
+        "--os-family",
+        "--protocol",
+        "--proxy-protocol",
+        "--host",
+        "--proxy-host",
+        "--port",
+        "--proxy-port",
+        "--username",
+        "--proxy-user",
+        "--proxy-username",
+        "--password",
+        "--proxy-pass",
+        "--proxy-password",
+        "--remote-dns",
+        "--fail-closed",
+        "--bypass",
+        "--timezone",
+        "--locale",
+        "--webrtc",
+        "--webrtc-mode",
+        "--canvas-mode",
+        "--audio-mode",
+        "--client-rects-mode",
+        "--font-measure-noise",
+        "--notes",
+        "--tags",
+        "--color-hue",
+        "--bot-accessible",
+        "--space-id",
+        "--bot-id",
+        "--timeout-ms",
+    ];
+    let bool_flags = &[
+        "--include-templates",
+        "--bot-only",
+        "--auto-align-geo",
+        "--probe-exit-ip",
+        "--remove-storage",
+        "--copy-proxy-credentials",
+        "--start-bridge",
+    ];
+    let s = scan_subcommand_args("browser profiles", args, idx, opts, false, value_flags, bool_flags)?;
+    if s.version_requested {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if s.help_requested {
+        return Ok(topic_help_outcome("profiles"));
+    }
+
+    let mut pos = s.positionals.into_iter();
+    let mut raw_action = pos.next();
+    let mut pos_id = pos.next();
+    let mut pos_target = pos.next();
+    if let Some(extra) = pos.next() {
+        return Err(CliError::Usage(format!(
+            "Unexpected positional argument '{extra}' for 'browser profiles'."
+        )));
+    }
+
+    let mut map = serde_json::Map::new();
+    let mut proxy_map = serde_json::Map::new();
+    for (k, v) in s.flags {
+        match k.as_str() {
+            "--action" => raw_action = Some(v),
+            "--profile-id" | "--id" => {
+                map.insert("profile_id".to_string(), json!(v));
+            }
+            "--name" => {
+                map.insert("name".to_string(), json!(v));
+            }
+            "--template" | "--template-id" => {
+                map.insert("template_id".to_string(), json!(v));
+            }
+            "--os" | "--os-family" => {
+                map.insert("os_family".to_string(), json!(v));
+            }
+            "--protocol" | "--proxy-protocol" => {
+                proxy_map.insert("protocol".to_string(), json!(v));
+            }
+            "--host" | "--proxy-host" => {
+                proxy_map.insert("host".to_string(), json!(v));
+            }
+            "--port" | "--proxy-port" => {
+                let p = parse_u64_flag(&k, &v)?;
+                if p == 0 || p > 65535 {
+                    return Err(CliError::Validation(format!("Invalid port '{v}' for '{k}' (expected 1..=65535).")));
+                }
+                proxy_map.insert("port".to_string(), json!(p));
+            }
+            "--username" | "--proxy-user" | "--proxy-username" => {
+                proxy_map.insert("username".to_string(), json!(v));
+            }
+            "--password" | "--proxy-pass" | "--proxy-password" => {
+                proxy_map.insert("password".to_string(), json!(v));
+            }
+            "--remote-dns" => {
+                proxy_map.insert("remote_dns".to_string(), json!(parse_bool_flag_val(&k, &v)?));
+            }
+            "--fail-closed" => {
+                proxy_map.insert("fail_closed".to_string(), json!(parse_bool_flag_val(&k, &v)?));
+            }
+            "--bypass" => {
+                let list: Vec<String> = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                proxy_map.insert("bypass_list".to_string(), json!(list));
+            }
+            "--timezone" => {
+                map.insert("timezone".to_string(), json!(v));
+            }
+            "--locale" => {
+                map.insert("locale".to_string(), json!(v));
+            }
+            "--webrtc" | "--webrtc-mode" => {
+                map.insert("webrtc_mode".to_string(), json!(v));
+            }
+            "--canvas-mode" => {
+                map.insert("canvas_mode".to_string(), json!(v));
+            }
+            "--audio-mode" => {
+                map.insert("audio_mode".to_string(), json!(v));
+            }
+            "--client-rects-mode" => {
+                map.insert("client_rects_mode".to_string(), json!(v));
+            }
+            "--font-measure-noise" => {
+                map.insert("font_measure_noise".to_string(), json!(v));
+            }
+            "--notes" => {
+                map.insert("notes".to_string(), json!(v));
+            }
+            "--tags" => {
+                let list: Vec<String> = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                map.insert("tags".to_string(), json!(list));
+            }
+            "--color-hue" => {
+                let hue = parse_u64_flag(&k, &v)?;
+                map.insert("color_hue".to_string(), json!(hue % 360));
+            }
+            "--bot-accessible" => {
+                map.insert("bot_accessible".to_string(), json!(parse_bool_flag_val(&k, &v)?));
+            }
+            "--space-id" => {
+                map.insert("space_id".to_string(), json!(v));
+            }
+            "--bot-id" => {
+                map.insert("bot_id".to_string(), json!(v));
+            }
+            "--timeout-ms" => {
+                map.insert("timeout_ms".to_string(), json!(parse_u64_flag(&k, &v)?));
+            }
+            _ => {}
+        }
+    }
+
+    for bf in &s.bool_flags {
+        match bf.as_str() {
+            "--include-templates" => {
+                map.insert("include_templates".to_string(), json!(true));
+            }
+            "--bot-only" => {
+                map.insert("only_bot_accessible".to_string(), json!(true));
+            }
+            "--auto-align-geo" => {
+                map.insert("auto_align_geo".to_string(), json!(true));
+            }
+            "--probe-exit-ip" => {
+                map.insert("probe_exit_ip".to_string(), json!(true));
+            }
+            "--remove-storage" => {
+                map.insert("remove_storage".to_string(), json!(true));
+            }
+            "--copy-proxy-credentials" => {
+                map.insert("copy_proxy_credentials".to_string(), json!(true));
+            }
+            "--start-bridge" => {
+                map.insert("start_bridge".to_string(), json!(true));
+            }
+            _ => {}
+        }
+    }
+
+    let action = match raw_action
+        .as_deref()
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .as_str()
+    {
+        "list" => "list",
+        "templates" => "templates",
+        "create" => "create",
+        "get" | "show" => "get",
+        "update" | "patch" => "update",
+        "delete" | "rm" | "remove" => "delete",
+        "clone" => "clone",
+        "regenerate_seed" | "rotate_seed" => "regenerate_seed",
+        "set_proxy" | "proxy" => "set_proxy",
+        "test_proxy" => "test_proxy",
+        "audit" => "audit",
+        "bind_space" => "bind_space",
+        "unbind_space" => "unbind_space",
+        "bind_bot" => "bind_bot",
+        "unbind_bot" => "unbind_bot",
+        other => {
+            return Err(CliError::Validation(format!(
+                "Unknown browser profiles action '{other}' (expected list|templates|create|get|update|delete|clone|regenerate-seed|set-proxy|test-proxy|audit|bind-space|unbind-space|bind-bot|unbind-bot)."
+            )));
+        }
+    }
+    .to_string();
+
+    if action == "create" {
+        if let Some(name_pos) = pos_id.take() {
+            map.entry("name".to_string()).or_insert_with(|| json!(name_pos));
+        }
+    } else if let Some(pid) = pos_id.take() {
+        if action == "clone" {
+            map.entry("source_profile_id".to_string())
+                .or_insert_with(|| json!(pid));
+        } else {
+            map.entry("profile_id".to_string()).or_insert_with(|| json!(pid));
+        }
+    }
+    if let Some(target) = pos_target.take() {
+        match action.as_str() {
+            "bind_space" | "unbind_space" => {
+                map.entry("space_id".to_string()).or_insert_with(|| json!(target));
+            }
+            "bind_bot" | "unbind_bot" => {
+                map.entry("bot_id".to_string()).or_insert_with(|| json!(target));
+            }
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "Unexpected positional argument '{target}' for 'browser profiles {action}'."
+                )));
+            }
+        }
+    }
+
+    if !proxy_map.is_empty() {
+        map.insert("proxy".to_string(), Value::Object(proxy_map));
+    }
+
+    if matches!(
+        action.as_str(),
+        "get"
+            | "update"
+            | "delete"
+            | "regenerate_seed"
+            | "set_proxy"
+            | "test_proxy"
+            | "audit"
+            | "bind_space"
+            | "unbind_space"
+            | "bind_bot"
+            | "unbind_bot"
+    ) && !map.contains_key("profile_id")
+    {
+        return Err(CliError::Usage(format!(
+            "'fabushi browser profiles {action}' requires <PROFILE_ID> or '--profile-id <ID>'."
+        )));
+    }
+    if action == "clone" && !map.contains_key("source_profile_id") && !map.contains_key("profile_id") {
+        return Err(CliError::Usage(
+            "'fabushi browser profiles clone' requires <SOURCE_PROFILE_ID> or '--profile-id <ID>'."
+                .into(),
+        ));
+    }
+    if matches!(action.as_str(), "bind_space" | "unbind_space") && !map.contains_key("space_id") {
+        return Err(CliError::Usage(format!(
+            "'fabushi browser profiles {action}' requires '--space-id <SPACE_ID>' (or 2nd positional)."
+        )));
+    }
+    if matches!(action.as_str(), "bind_bot" | "unbind_bot") && !map.contains_key("bot_id") {
+        return Err(CliError::Usage(format!(
+            "'fabushi browser profiles {action}' requires '--bot-id <BOT_ID>' (or 2nd positional)."
+        )));
+    }
+    if action == "set_proxy" && !map.contains_key("proxy") {
+        return Err(CliError::Usage(
+            "'fabushi browser profiles set-proxy' requires '--protocol direct|http|https|socks5|loopback_tunnel'."
+                .into(),
+        ));
+    }
+
+    map.insert("action".to_string(), json!(&action));
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::Browser(
+        BrowserCliCommand {
+            op: BrowserCliOp::Profiles {
+                action,
+                params: Value::Object(map),
+            },
+        },
+    )))
 }
 
 fn render_envelope_or_text(
@@ -1239,7 +1607,7 @@ pub fn format_browser_js_output(resp: &Value) -> String {
     }
 }
 
-const VALID_HELP_TOPICS_HINT: &str = "js, code, snapshot, run, spaces, tabs, upload, download, round-status, dialog, drag, paste-rich, takeover, distill, replay";
+const VALID_HELP_TOPICS_HINT: &str = "js, code, snapshot, run, spaces, tabs, profiles, upload, download, round-status, dialog, drag, paste-rich, takeover, distill, replay";
 
 pub async fn execute_browser_command(
     opts: &GlobalOptions,
@@ -1322,13 +1690,15 @@ pub async fn execute_browser_command(
                 let connected = v["bridge"]["connected"].as_bool().unwrap_or(false);
                 let tab_count = v["bridge"]["shared_tabs"].as_array().map(|a| a.len()).unwrap_or(0);
                 let space_count = v["bridge"]["spaces"].as_array().map(|a| a.len()).unwrap_or(0);
+                let profiles_count = v["bridge"]["profiles_count"].as_u64().unwrap_or(0);
                 let mut line = format!(
-                    "Fabushi Browser v{} | source={} | connected={} | shared_tabs={} | spaces={}",
+                    "Fabushi Browser v{} | source={} | connected={} | shared_tabs={} | spaces={} | profiles={}",
                     FABUSHI_BROWSER_GUIDE_VERSION,
                     v["source"].as_str().unwrap_or("-"),
                     connected,
                     tab_count,
-                    space_count
+                    space_count,
+                    profiles_count
                 );
                 if let Some(rs) = v["bridge"]["round_status_line"].as_str().filter(|s| !s.is_empty()) {
                     line.push('\n');
@@ -1337,8 +1707,14 @@ pub async fn execute_browser_command(
                 line
             })
         }
-        BrowserCliOp::Spaces { action, space_id, name, keep } => {
-            let params = json!({ "action": &action, "space_id": &space_id, "name": &name, "keep": keep });
+        BrowserCliOp::Spaces { action, space_id, name, keep, profile_id } => {
+            let params = json!({
+                "action": &action,
+                "space_id": &space_id,
+                "name": &name,
+                "keep": keep,
+                "profile_id": &profile_id,
+            });
             let rpc_body = json!({ "method": "browser.spaces", "params": &params, "protocol_version": 3, "caller_scope": "cli" });
             let (source, resp) = backend
                 .call_ipc_or_http_auth("browser spaces", "browser.spaces", params, |http, token| async move {
@@ -1348,7 +1724,7 @@ pub async fn execute_browser_command(
             let data = json!({ "source": source_label(source), "action": &action, "result": resp });
             render_envelope_or_text(opts, data, |v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
         }
-        BrowserCliOp::Tabs { space_id, session_id, open_url, close_tab, switch_tab, source: tab_source } => {
+        BrowserCliOp::Tabs { space_id, session_id, open_url, close_tab, switch_tab, source: tab_source, profile_id } => {
             let ipc_params = json!({
                 "space_id": &space_id,
                 "session_id": &session_id,
@@ -1356,11 +1732,12 @@ pub async fn execute_browser_command(
                 "close_tab": &close_tab,
                 "switch_tab": &switch_tab,
                 "source": &tab_source,
+                "profile_id": &profile_id,
             });
             let rpc_params = ipc_params.clone();
             let (source, resp) = backend
                 .call_ipc_or_http_auth("browser tabs", "browser.tabs", ipc_params, |http, token| async move {
-                    if space_id.is_none() && tab_source.as_deref() != Some("cef") {
+                    if space_id.is_none() && profile_id.is_none() && tab_source.as_deref() != Some("cef") {
                         if let Some(ref close_raw) = close_tab {
                             if let Some((tid, Some(ntid))) = parse_chrome_tab_selector(close_raw) {
                                 let body = json!({
@@ -1377,6 +1754,26 @@ pub async fn execute_browser_command(
                 })
                 .await?;
             let data = json!({ "source": source_label(source), "result": resp });
+            render_envelope_or_text(opts, data, |v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
+        }
+        BrowserCliOp::Profiles { action, params } => {
+            let rpc_body = json!({
+                "method": "browser.profiles",
+                "params": &params,
+                "protocol_version": 3,
+                "caller_scope": "cli",
+            });
+            let (source, resp) = backend
+                .call_ipc_or_http_auth("browser profiles", "browser.profiles", params, |http, token| async move {
+                    http.post_json("/api/v1/fabushi/rpc", Some(&token), &rpc_body).await
+                })
+                .await?;
+            let unwrapped = unwrap_rpc_payload(&resp).clone();
+            let data = json!({
+                "source": source_label(source),
+                "action": &action,
+                "result": unwrapped,
+            });
             render_envelope_or_text(opts, data, |v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
         }
         BrowserCliOp::Snapshot { tab_id, space_id, session_id, scope, root_ref, include_stable_locators, timeout_ms } => {

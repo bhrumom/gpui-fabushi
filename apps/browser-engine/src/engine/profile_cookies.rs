@@ -156,7 +156,8 @@ impl EngineManager {
                     crate::wire::ContextKind::RemoteServer { server_id, .. } => remote_dirty.push(server_id.clone()),
                     crate::wire::ContextKind::Preview { .. }
                     | crate::wire::ContextKind::Artifact { .. }
-                    | crate::wire::ContextKind::Private => {}
+                    | crate::wire::ContextKind::Private
+                    | crate::wire::ContextKind::FingerprintProfile { .. } => {}
                 }
             }
             tab.last_loading = loading;

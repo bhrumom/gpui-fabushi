@@ -65,6 +65,10 @@ pub struct BrowserSubagentRequest {
     /// Optional target tab ID (`chrome:<member_hash8>:<device_hash6>:<tab_id>` or built-in CEF tab).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_tab_id: Option<String>,
+    /// Optional persistent Fingerprint Profile ID (`fp_...`) binding this subagent's CEF tab
+    /// to an isolated hardware/OS fingerprint, cookie jar, and vault-sealed proxy bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     /// Participating requester member IDs for `only_requester` isolation in group chats.
     /// Empty defaults to `[parent_ctx.user_id]` when available.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -614,10 +618,48 @@ impl BrowserSubagentManager {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let requested_profile_id = req
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if requested_profile_id.is_some()
+            && requested_target_tab.is_some_and(|t| t.starts_with("chrome:"))
+        {
+            return Err(
+                "Fingerprint profiles run exclusively inside isolated built-in CEF hosts and cannot be combined with a personal Chrome extension tab."
+                    .to_string(),
+            );
+        }
+
+        if let Some(pid) = requested_profile_id {
+            if let Some(reg) = registry {
+                let mgr = reg
+                    .fingerprint_profile_manager()
+                    .or_else(|| reg.orchestrator().and_then(|o| o.fingerprint_profile_manager()));
+                if let Some(mgr) = mgr {
+                    let rec = mgr
+                        .get_profile(pid)
+                        .map_err(|e| format!("Fingerprint profile '{pid}' not found: {e}"))?;
+                    if !rec.spec.bot_accessible {
+                        return Err(format!(
+                            "Fingerprint profile '{pid}' has bot_accessible=false and cannot be bound by browser_subagent."
+                        ));
+                    }
+                }
+            }
+        }
 
         if let Some(existing_id) = cleaned_sub_id {
             if let Some(existing) = self.get_session(existing_id) {
                 if existing.browser_session_id.starts_with("chrome:") {
+                    if requested_profile_id.is_some() {
+                        return Err(
+                            "Cannot bind a fingerprint profile to a Chrome extension subagent session."
+                                .to_string(),
+                        );
+                    }
                     let reg = registry.ok_or_else(|| {
                         "BrowserSessionRegistry required to resume Chrome extension subagent session"
                             .to_string()
@@ -635,6 +677,10 @@ impl BrowserSubagentManager {
                             existing.browser_session_id
                         ));
                     }
+                    if let (Some(pid), Some(orch)) = (requested_profile_id, reg.orchestrator()) {
+                        orch.bind_session_profile(&existing.browser_session_id, pid)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
                 existing.touch();
                 return Ok(existing);
@@ -642,7 +688,15 @@ impl BrowserSubagentManager {
         }
 
         let Some(target_tab) = requested_target_tab else {
-            return self.get_or_create_session_for_chat(cleaned_sub_id, caller_chat_id, registry);
+            let managed =
+                self.get_or_create_session_for_chat(cleaned_sub_id, caller_chat_id, registry)?;
+            if let (Some(pid), Some(reg)) = (requested_profile_id, registry) {
+                if let Some(orch) = reg.orchestrator() {
+                    orch.bind_session_profile(&managed.browser_session_id, pid)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            return Ok(managed);
         };
 
         if !target_tab.starts_with("chrome:") {
@@ -665,6 +719,10 @@ impl BrowserSubagentManager {
             if let Some(reg) = registry {
                 if let Some(orch) = reg.orchestrator() {
                     orch.bind_session_sandbox(target_tab, Arc::clone(&sandbox));
+                    if let Some(pid) = requested_profile_id {
+                        orch.bind_session_profile(target_tab, pid)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
             let managed = Arc::new(ManagedBrowserSubagentSession {
@@ -1777,6 +1835,7 @@ mod isolation_tests {
             subagent_session_id: None,
             start_url: None,
             target_tab_id: Some("tab_sidebar_docs".to_string()),
+            profile_id: None,
             requesters: Vec::new(),
             staged_uploads: Vec::new(),
             reference_files: Vec::new(),
@@ -1837,6 +1896,7 @@ mod isolation_tests {
             subagent_session_id: Some(bound_a.subagent_session_id.clone()),
             start_url: None,
             target_tab_id: None,
+            profile_id: None,
             requesters: Vec::new(),
             staged_uploads: Vec::new(),
             reference_files: Vec::new(),

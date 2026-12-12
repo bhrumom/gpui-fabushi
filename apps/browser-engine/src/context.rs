@@ -40,6 +40,7 @@
 //!     closes affected live tabs and tears down the context.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -57,7 +58,8 @@ use cef::{
 
 use crate::wire::{ContextKind, RemoteProxyConfig};
 
-const DEFAULT_PROXY_REALM: &str = "OpenCode Browser Proxy";
+const FABUSHI_PROXY_REALM: &str = "Fabushi Browser Proxy";
+const LEGACY_PROXY_REALM: &str = "OpenCode Browser Proxy";
 
 // CEF 156.0.26 dereferences a null `CefCompletionCallback*` (`0xC0000005` at `libcef.dll+0x2e7810`)
 // when `NetworkContext::CloseAllConnections` completes on a live `CefBrowserContext`.
@@ -80,6 +82,50 @@ pub enum ContextKey {
     Artifact(String),
     Private(u64),
     RemoteServer(String),
+    FingerprintProfile(String),
+}
+
+/// Validates a fingerprint `profile_id` as a safe single-segment filesystem slug (`[A-Za-z0-9_-]`,
+/// 1..=128 bytes, no path separators, no `..`, and no Windows reserved device names).
+pub fn validate_profile_id(raw: &str) -> Result<String, &'static str> {
+    let slug = raw.trim();
+    if slug.is_empty()
+        || slug.len() > 128
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("browser.context.invalid");
+    }
+    let upper = slug.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        return Err("browser.context.invalid");
+    }
+    Ok(slug.to_owned())
+}
+
+/// Normalizes an HTTP `Accept-Language` value (e.g. `"en-US,en;q=0.9"`) into CEF's
+/// `accept_language_list` format (comma-separated BCP-47 tags without whitespace or `;q=` weights).
+pub(crate) fn format_cef_accept_language_list(raw: &str) -> Option<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let tag = part.split(';').next().unwrap_or("").trim();
+        if !tag.is_empty()
+            && tag.len() <= 35
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            tags.push(tag.to_owned());
+        }
+    }
+    (!tags.is_empty()).then(|| tags.join(","))
 }
 
 /// Optional context-wide `CefResourceRequestHandler` callback (used by PREVIEWS `#281` to confine
@@ -143,13 +189,16 @@ pub fn proxy_matches_challenge(
     port: i32,
     realm: &str,
 ) -> bool {
-    let want_realm = cfg.realm.as_deref().unwrap_or(DEFAULT_PROXY_REALM);
+    let realm_ok = match cfg.realm.as_deref() {
+        Some(want) => realm == want,
+        None => realm == FABUSHI_PROXY_REALM || realm == LEGACY_PROXY_REALM,
+    };
     let cfg_host = cfg.host.trim().trim_start_matches('[').trim_end_matches(']');
     let chal_host = host.trim().trim_start_matches('[').trim_end_matches(']');
     scheme.eq_ignore_ascii_case("basic")
         && chal_host.eq_ignore_ascii_case(cfg_host)
         && port == i32::from(cfg.port)
-        && realm == want_realm
+        && realm_ok
 }
 
 /// Applies full privacy/network lockdown (and mandatory `fixed_servers` + `<-loopback>` proxy for
@@ -433,12 +482,15 @@ pub struct ProxyFatal {
 struct ContextEntry {
     ctx: RequestContext,
     tabs: HashSet<u64>,
-    require_proxy: bool,
+    require_proxy: Arc<AtomicBool>,
+    /// True for disk-backed `FingerprintProfile` contexts whose cookies survive tab/context teardown.
+    persistent: bool,
     initialized: Arc<AtomicBool>,
     prefs_ok: Arc<AtomicBool>,
     suspended: Arc<AtomicBool>,
     /// True ONLY when `initialized && prefs_ok && !suspended` (and `on_initialized` has run).
-    /// For `RemoteServer`, `require_proxy` guarantees a verified live proxy is active whenever `ready`.
+    /// For `RemoteServer` and proxied `FingerprintProfile` contexts, `require_proxy` guarantees a
+    /// verified live proxy is active whenever `ready`.
     ready: Arc<AtomicBool>,
     proxy: Arc<Mutex<Option<RemoteProxyConfig>>>,
     /// `(tab_id, generation, url)` loads waiting for `on_request_context_initialized`.
@@ -452,7 +504,9 @@ impl ContextEntry {
         self.deferred_loads.lock().unwrap().clear();
         self.ctx.clear_scheme_handler_factories();
         close_connections(&self.ctx);
-        if let Some(mgr) = self.ctx.cookie_manager(None) {
+        if !self.persistent
+            && let Some(mgr) = self.ctx.cookie_manager(None)
+        {
             let _ = mgr.delete_cookies(None, None, None);
         }
     }
@@ -509,7 +563,7 @@ wrap_resource_request_handler! {
 
 wrap_request_context_handler! {
     struct IsolatedContextHandler {
-        require_proxy: bool,
+        require_proxy: Arc<AtomicBool>,
         initialized: Arc<AtomicBool>,
         prefs_ok: Arc<AtomicBool>,
         suspended: Arc<AtomicBool>,
@@ -525,10 +579,11 @@ wrap_request_context_handler! {
     impl RequestContextHandler {
         fn on_request_context_initialized(&self, request_context: Option<&mut RequestContext>) {
             let proxy = self.proxy.lock().unwrap().clone();
+            let req_proxy = self.require_proxy.load(Ordering::Acquire);
             // Preview and artifact contexts (the ones with a resource filter) never print: nobody
             // need be watching them, and a native print dialog stops the whole engine (#662).
             let applied = request_context.as_deref().is_some_and(|ctx| {
-                apply_context_prefs(ctx, proxy.as_ref(), self.require_proxy)
+                apply_context_prefs(ctx, proxy.as_ref(), req_proxy)
                     && (self.resource_filter.is_none() || set_and_verify_bool_pref(ctx, "printing.enabled", false))
             });
             if applied
@@ -552,7 +607,7 @@ wrap_request_context_handler! {
                             out.push(DeferredOutcome::Load { tab_id, generation, url });
                         }
                     } else {
-                        let reason = if self.require_proxy {
+                        let reason = if req_proxy {
                             "browser.proxy.invalid"
                         } else {
                             "browser.context.unavailable"
@@ -903,6 +958,10 @@ pub struct ContextPool {
     default_tabs: HashSet<u64>,
     /// Pre-configured remote server proxies kept across tab close/reopen until cleared/dropped.
     remote_proxies: HashMap<String, RemoteProxyConfig>,
+    /// Pre-configured fingerprint profile proxies kept across tab close/reopen until cleared/dropped.
+    profile_proxies: HashMap<String, RemoteProxyConfig>,
+    /// Engine's `root_cache_path` (parent for persistent `<root_cache_path>/profiles/<slug>` dirs).
+    profile_root: PathBuf,
     /// Outcomes promoted by `on_request_context_initialized` ready for `EngineManager::poll_picks`.
     ready_loads: Arc<Mutex<Vec<DeferredOutcome>>>,
     next_generation: u64,
@@ -923,20 +982,23 @@ pub struct ResolvedContext {
     pub generation: u64,
     /// When `true`, open on `about:blank` and defer `initial_url` until context preferences verify.
     pub defer_initial_load: bool,
-    /// Present when `resolve_with_hooks` rotated/unsuspended an existing `RemoteServer` context's
-    /// proxy: `(server_id, new_config, activate_ready)`. Caller MUST sync `t.context` and
-    /// `t.prompts.proxy` on all matching live tabs BEFORE flipping `activate_ready` to `true`.
-    pub proxy_updated: Option<(String, RemoteProxyConfig, Option<Arc<AtomicBool>>)>,
+    /// Present when `resolve_with_hooks` rotated/unsuspended an existing proxied context
+    /// (`RemoteServer` or `FingerprintProfile`): `(key, new_config, activate_ready)`. Caller MUST
+    /// sync `t.context` and `t.prompts.proxy` on all matching live tabs BEFORE flipping
+    /// `activate_ready` to `true`.
+    pub proxy_updated: Option<(ContextKey, RemoteProxyConfig, Option<Arc<AtomicBool>>)>,
 }
 
 impl ContextPool {
-    pub fn new(pump: Sender<crate::Event>) -> Self {
+    pub fn new(pump: Sender<crate::Event>, profile_root: PathBuf) -> Self {
         Self {
             entries: HashMap::new(),
             tab_keys: HashMap::new(),
             tab_gens: HashMap::new(),
             default_tabs: HashSet::new(),
             remote_proxies: HashMap::new(),
+            profile_proxies: HashMap::new(),
+            profile_root,
             ready_loads: Arc::new(Mutex::new(Vec::new())),
             next_generation: 1,
             pump,
@@ -973,16 +1035,17 @@ impl ContextPool {
         let Some(entry) = self.entries.get(key) else {
             return "browser.context.unavailable";
         };
+        let req_proxy = entry.require_proxy.load(Ordering::Acquire);
         if entry.suspended.load(Ordering::Acquire) {
             "browser.proxy.required"
         } else if !entry.initialized.load(Ordering::Acquire) {
-            if entry.require_proxy {
+            if req_proxy {
                 "browser.proxy.required"
             } else {
                 "browser.context.initializing"
             }
         } else if !entry.prefs_ok.load(Ordering::Acquire) {
-            if entry.require_proxy {
+            if req_proxy {
                 "browser.proxy.invalid"
             } else {
                 "browser.context.unavailable"
@@ -992,7 +1055,7 @@ impl ContextPool {
         }
     }
 
-    /// Whether `tab_id` belongs to a remote context currently suspended by transient proxy loss.
+    /// Whether `tab_id` belongs to a proxied context currently suspended by transient proxy loss.
     pub fn is_tab_suspended(&self, tab_id: u64) -> bool {
         self.tab_keys
             .get(&tab_id)
@@ -1040,7 +1103,7 @@ impl ContextPool {
             close_tabs: Vec::new(),
         };
         let generation = self.alloc_generation();
-        let (key, explicit_proxy, require_proxy) = match kind {
+        let (key, explicit_proxy, require_proxy, persistent_cache, accept_language) = match kind {
             ContextKind::Default => {
                 self.release_tab(tab_id);
                 self.default_tabs.insert(tab_id);
@@ -1067,6 +1130,8 @@ impl ContextPool {
                     },
                     None,
                     false,
+                    None,
+                    None,
                 )
             }
             ContextKind::Artifact { artifact_id } => {
@@ -1074,9 +1139,9 @@ impl ContextPool {
                 if aid.is_empty() {
                     return Err(fatal("browser.context.invalid"));
                 }
-                (ContextKey::Artifact(aid.to_owned()), None, false)
+                (ContextKey::Artifact(aid.to_owned()), None, false, None, None)
             }
-            ContextKind::Private => (ContextKey::Private(tab_id), None, false),
+            ContextKind::Private => (ContextKey::Private(tab_id), None, false, None, None),
             ContextKind::RemoteServer { server_id, proxy } => {
                 let sid = server_id.trim();
                 if sid.is_empty() {
@@ -1098,15 +1163,67 @@ impl ContextPool {
                         None => return Err(fatal("browser.proxy.required")),
                     },
                 };
-                (ContextKey::RemoteServer(sid.to_owned()), Some(effective), true)
+                (
+                    ContextKey::RemoteServer(sid.to_owned()),
+                    Some(effective),
+                    true,
+                    None,
+                    None,
+                )
+            }
+            ContextKind::FingerprintProfile {
+                profile_id,
+                proxy,
+                accept_language,
+            } => {
+                let slug = validate_profile_id(profile_id).map_err(fatal)?;
+                if let Some(cfg) = proxy {
+                    validate_proxy(cfg).map_err(fatal)?;
+                }
+                let (effective, req_proxy) = match proxy {
+                    Some(cfg) => {
+                        self.profile_proxies.insert(slug.clone(), cfg.clone());
+                        (Some(cfg.clone()), true)
+                    }
+                    None => match self.profile_proxies.get(&slug).cloned() {
+                        Some(cfg) => {
+                            validate_proxy(&cfg).map_err(fatal)?;
+                            (Some(cfg), true)
+                        }
+                        None => (None, false),
+                    },
+                };
+                // CEF requires every non-empty `RequestContextSettings.cache_path` to be a child
+                // of `CefSettings.root_cache_path` (`self.profile_root`).
+                let cache_dir = self.profile_root.join("profiles").join(&slug);
+                if std::fs::create_dir_all(&cache_dir).is_err() {
+                    return Err(fatal("browser.context.unavailable"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
+                }
+                let norm_lang = accept_language
+                    .as_deref()
+                    .and_then(format_cef_accept_language_list);
+                (
+                    ContextKey::FingerprintProfile(slug),
+                    effective,
+                    req_proxy,
+                    Some(cache_dir),
+                    norm_lang,
+                )
             }
         };
 
-        let mut proxy_updated: Option<(String, RemoteProxyConfig, Option<Arc<AtomicBool>>)> = None;
+        let mut proxy_updated: Option<(ContextKey, RemoteProxyConfig, Option<Arc<AtomicBool>>)> = None;
         if !self.entries.contains_key(&key) {
             let entry = create_isolated_context(
                 explicit_proxy.clone(),
                 require_proxy,
+                persistent_cache,
+                accept_language,
                 self.ready_loads.clone(),
                 self.pump.clone(),
                 hooks,
@@ -1114,12 +1231,9 @@ impl ContextPool {
             .map_err(fatal)?;
             self.entries.insert(key.clone(), entry);
         } else if let Some(cfg) = explicit_proxy {
-            let sid = match &key {
-                ContextKey::RemoteServer(s) => s.clone(),
-                _ => String::new(),
-            };
             let (needs_teardown, updated) = {
                 let existing = self.entries.get_mut(&key).unwrap();
+                existing.require_proxy.store(true, Ordering::Release);
                 let changed = existing.proxy.lock().unwrap().as_ref() != Some(&cfg)
                     || existing.suspended.load(Ordering::Acquire);
                 if changed {
@@ -1132,10 +1246,10 @@ impl ContextPool {
                         existing.prefs_ok.store(ok, Ordering::Release);
                         existing.suspended.store(!ok, Ordering::Release);
                         close_connections(&existing.ctx);
-                        (!ok, ok.then(|| (sid, cfg, Some(existing.ready.clone()))))
+                        (!ok, ok.then(|| (key.clone(), cfg, Some(existing.ready.clone()))))
                     } else {
                         existing.suspended.store(false, Ordering::Release);
-                        (false, Some((sid, cfg, None)))
+                        (false, Some((key.clone(), cfg, None)))
                     }
                 } else {
                     (false, None)
@@ -1149,14 +1263,18 @@ impl ContextPool {
                 });
             }
             proxy_updated = updated;
+        } else if self.entries.get(&key).is_some_and(|e| e.suspended.load(Ordering::Acquire)) {
+            // Fail closed: never admit a direct tab into a context suspended by proxy bridge loss.
+            return Err(fatal("browser.proxy.required"));
         }
 
         let is_init = self.entries.get(&key).unwrap().initialized.load(Ordering::Acquire);
         let prefs_ok = self.entries.get(&key).unwrap().prefs_ok.load(Ordering::Acquire);
         if is_init && !prefs_ok {
+            let req = self.entries.get(&key).unwrap().require_proxy.load(Ordering::Acquire);
             let close_tabs = self.teardown_key(&key);
             return Err(ProxyFatal {
-                reason: if require_proxy {
+                reason: if req {
                     "browser.proxy.invalid"
                 } else {
                     "browser.context.unavailable"
@@ -1201,7 +1319,7 @@ impl ContextPool {
     /// Gates `HostMsg::Navigate` for `tab_id` using the unified fail-closed readiness state:
     /// - `Default` tabs: returns `Ok(true)` immediately.
     /// - Unknown / torn-down tabs: fails closed with `Err("browser.context.unavailable")`.
-    /// - Proxy-suspended remote tabs: fails closed with `Err("browser.proxy.required")`.
+    /// - Proxy-suspended remote/profile tabs: fails closed with `Err("browser.proxy.required")`.
     /// - Uninitialized isolated tabs: queues the latest URL with the tab's generation (`Ok(false)`).
     /// - Ready isolated tabs: prunes any stale `ready_loads` and returns `Ok(true)`.
     pub fn gate_navigation(&mut self, tab_id: u64, url: &str) -> Result<bool, &'static str> {
@@ -1226,7 +1344,7 @@ impl ContextPool {
             return Ok(false);
         }
         if !entry.ready.load(Ordering::Acquire) {
-            return Err(if entry.require_proxy {
+            return Err(if entry.require_proxy.load(Ordering::Acquire) {
                 "browser.proxy.invalid"
             } else {
                 "browser.context.unavailable"
@@ -1237,7 +1355,8 @@ impl ContextPool {
 
     /// Releases `tab_id` from its pooled context and prunes any queued `ready_loads` for `tab_id`.
     /// When the context's last tab closes, removes the entry immediately, clears scheme factories,
-    /// closes connections, wipes in-memory cookies, and drops the `CefRequestContext` handle.
+    /// closes connections, wipes in-memory cookies for ephemeral contexts (preserving disk cookies
+    /// for persistent `FingerprintProfile` contexts), and drops the `CefRequestContext` handle.
     /// Returns the torn-down `ContextKey` if the last tab closed (for the remote cookie mirror).
     pub fn release_tab(&mut self, tab_id: u64) -> Option<ContextKey> {
         self.default_tabs.remove(&tab_id);
@@ -1264,6 +1383,7 @@ impl ContextPool {
         self.tab_keys.clear();
         self.tab_gens.clear();
         self.remote_proxies.clear();
+        self.profile_proxies.clear();
         self.ready_loads.lock().unwrap().clear();
         for (_, entry) in self.entries.drain() {
             entry.teardown();
@@ -1288,8 +1408,41 @@ impl ContextPool {
             });
         }
         let key = ContextKey::RemoteServer(sid.to_owned());
+        self.apply_proxy_update(key, sid, proxy, false)
+    }
+
+    /// Updates or suspends the local loopback proxy bridge on a persistent `FingerprintProfile`
+    /// context (mirroring `set_partition_proxy`):
+    /// - `proxy: None`: fail-closed suspends any live profile context (`ready = false`, closes
+    ///   connections) so zero bytes leak direct when a profile's proxy bridge stops or drops.
+    /// - `proxy: Some(cfg)`: validates strictly, enforces `require_proxy = true`, rotates & verifies
+    ///   read-back, and closes old connections before returning `activate_ready`.
+    pub fn set_profile_proxy(
+        &mut self,
+        profile_id: &str,
+        proxy: Option<RemoteProxyConfig>,
+    ) -> Result<ProxyUpdate, ProxyFatal> {
+        let slug = validate_profile_id(profile_id).map_err(|reason| ProxyFatal {
+            reason,
+            close_tabs: Vec::new(),
+        })?;
+        let key = ContextKey::FingerprintProfile(slug.clone());
+        self.apply_proxy_update(key, &slug, proxy, true)
+    }
+
+    fn apply_proxy_update(
+        &mut self,
+        key: ContextKey,
+        id: &str,
+        proxy: Option<RemoteProxyConfig>,
+        is_profile: bool,
+    ) -> Result<ProxyUpdate, ProxyFatal> {
         let Some(cfg) = proxy else {
-            self.remote_proxies.remove(sid);
+            if is_profile {
+                self.profile_proxies.remove(id);
+            } else {
+                self.remote_proxies.remove(id);
+            }
             let mut suspended_tabs = Vec::new();
             if let Some(entry) = self.entries.get_mut(&key) {
                 entry.suspended.store(true, Ordering::Release);
@@ -1308,8 +1461,13 @@ impl ContextPool {
             reason,
             close_tabs: Vec::new(),
         })?;
-        self.remote_proxies.insert(sid.to_owned(), cfg.clone());
+        if is_profile {
+            self.profile_proxies.insert(id.to_owned(), cfg.clone());
+        } else {
+            self.remote_proxies.insert(id.to_owned(), cfg.clone());
+        }
         let (failed, activate_ready) = if let Some(entry) = self.entries.get_mut(&key) {
+            entry.require_proxy.store(true, Ordering::Release);
             *entry.proxy.lock().unwrap() = Some(cfg.clone());
             if entry.initialized.load(Ordering::Acquire) {
                 // Gate off BEFORE applying new proxy & closing old sockets; caller flips
@@ -1364,6 +1522,9 @@ impl ContextPool {
             ContextKind::RemoteServer { server_id, .. } => {
                 Some(ContextKey::RemoteServer(server_id.trim().to_owned()))
             }
+            ContextKind::FingerprintProfile { profile_id, .. } => {
+                Some(ContextKey::FingerprintProfile(profile_id.trim().to_owned()))
+            }
         }
     }
 
@@ -1394,6 +1555,16 @@ impl ContextPool {
             .map(|e| e.ctx.clone())
     }
 
+    /// Returns the live `RequestContext` for a persistent `FingerprintProfile` identity
+    /// (accepts bare `profile_id` or `"profile:<profile_id>"` for cookie list/import/delete).
+    pub fn profile_context(&self, profile_id: &str) -> Option<RequestContext> {
+        let trimmed = profile_id.trim();
+        let id = trimmed.strip_prefix("profile:").unwrap_or(trimmed);
+        self.entries
+            .get(&ContextKey::FingerprintProfile(id.to_owned()))
+            .map(|e| e.ctx.clone())
+    }
+
     /// Returns all active remote server partitions and their `RequestContext`s.
     pub fn remote_partitions(&self) -> Vec<(String, RequestContext)> {
         self.entries
@@ -1408,8 +1579,14 @@ impl ContextPool {
     /// Explicitly drops a pooled context (for revocation / sign-out / server removal).
     /// Callers MUST close `tabs_for_context(kind)` first so Chromium drops the `BrowserContext`.
     pub fn drop_context(&mut self, kind: &ContextKind) {
-        if let ContextKind::RemoteServer { server_id, .. } = kind {
-            self.remote_proxies.remove(server_id.trim());
+        match kind {
+            ContextKind::RemoteServer { server_id, .. } => {
+                self.remote_proxies.remove(server_id.trim());
+            }
+            ContextKind::FingerprintProfile { profile_id, .. } => {
+                self.profile_proxies.remove(profile_id.trim());
+            }
+            _ => {}
         }
         if let Some(k) = Self::key_for_drop(kind) {
             let _ = self.teardown_key(&k);
@@ -1425,10 +1602,14 @@ impl ContextPool {
 fn create_isolated_context(
     proxy: Option<RemoteProxyConfig>,
     require_proxy: bool,
+    cache_path: Option<PathBuf>,
+    accept_language: Option<String>,
     ready_loads: Arc<Mutex<Vec<DeferredOutcome>>>,
     pump: Sender<crate::Event>,
     hooks: ContextHooks,
 ) -> Result<ContextEntry, &'static str> {
+    let persistent = cache_path.is_some();
+    let require_proxy_arc = Arc::new(AtomicBool::new(require_proxy));
     let initialized = Arc::new(AtomicBool::new(false));
     let prefs_ok = Arc::new(AtomicBool::new(false));
     let suspended = Arc::new(AtomicBool::new(false));
@@ -1436,7 +1617,7 @@ fn create_isolated_context(
     let proxy_arc = Arc::new(Mutex::new(proxy));
     let deferred_loads = Arc::new(Mutex::new(Vec::new()));
     let mut handler = IsolatedContextHandler::new(
-        require_proxy,
+        require_proxy_arc.clone(),
         initialized.clone(),
         prefs_ok.clone(),
         suspended.clone(),
@@ -1449,12 +1630,19 @@ fn create_isolated_context(
         pump,
     );
     // Empty `cache_path` + `persist_session_cookies: 0` creates a strictly ephemeral in-memory
-    // storage/cookie/cache/SW partition isolated from `OPENCODE_BROWSER_PROFILE` and extensions.
+    // storage/cookie/cache/SW partition; persistent `FingerprintProfile` contexts pass a validated
+    // child directory of `root_cache_path` with `persist_session_cookies: 1` and `accept_language_list`.
     let settings = RequestContextSettings {
         size: std::mem::size_of::<sys::_cef_request_context_settings_t>(),
-        cache_path: CefString::default(),
-        persist_session_cookies: 0,
-        accept_language_list: CefString::default(),
+        cache_path: cache_path
+            .as_deref()
+            .map(|p| CefString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default(),
+        persist_session_cookies: i32::from(persistent),
+        accept_language_list: accept_language
+            .as_deref()
+            .map(CefString::from)
+            .unwrap_or_default(),
         cookieable_schemes_list: CefString::default(),
         cookieable_schemes_exclude_defaults: i32::from(hooks.exclude_default_cookie_schemes),
     };
@@ -1464,7 +1652,8 @@ fn create_isolated_context(
     Ok(ContextEntry {
         ctx,
         tabs: HashSet::new(),
-        require_proxy,
+        require_proxy: require_proxy_arc,
+        persistent,
         initialized,
         prefs_ok,
         suspended,

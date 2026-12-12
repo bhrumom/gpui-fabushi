@@ -234,6 +234,7 @@ pub fn parse_spaces_params(params: &Value) -> Result<ParsedSpacesParams, Browser
         .map(|s| s.chars().take(MAX_LABEL_CHARS).collect::<String>());
     let keep = opt_bool(params, &["keep", "keep_tabs"])?.unwrap_or(false);
     let url = opt_trimmed_str(params, &["url", "initial_url"]).map(str::to_string);
+    let profile_id = opt_trimmed_str(params, &["profile_id", "profileId"]).map(str::to_string);
 
     if matches!(
         action,
@@ -255,6 +256,7 @@ pub fn parse_spaces_params(params: &Value) -> Result<ParsedSpacesParams, Browser
         name,
         keep,
         url,
+        profile_id,
     })
 }
 
@@ -300,6 +302,7 @@ pub fn parse_tabs_params(params: &Value) -> Result<ParsedTabsParams, BrowserRpcE
         .or_else(|| extract_optional_tab_id(params));
     let space_id = extract_optional_space_id(params)?;
     let session_id = opt_trimmed_str(params, &["session_id", "sessionId"]).map(str::to_string);
+    let profile_id = opt_trimmed_str(params, &["profile_id", "profileId"]).map(str::to_string);
     let source = match opt_trimmed_str(params, &["source"]) {
         None => None,
         Some(raw) => {
@@ -334,6 +337,7 @@ pub fn parse_tabs_params(params: &Value) -> Result<ParsedTabsParams, BrowserRpcE
         tab_id,
         source,
         timeout_ms,
+        profile_id,
     })
 }
 

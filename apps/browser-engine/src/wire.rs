@@ -160,6 +160,10 @@ pub enum HostMsg {
         /// When answering `EngineMsg::ExtensionOpenTab`, correlates this newly opened pane tab.
         #[serde(default)]
         ext_open_request_id: Option<u64>,
+        /// Optional fingerprint profile specification applied via early V8 stealth injection,
+        /// OSR `ScreenInfo`/`root_screen_rect` geometry, and internal CDP overrides.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<browser_policy::FingerprintProfileSpec>,
     },
     ClickExtension { ext_id: String },
     ListExtensions { request_id: u64 },
@@ -231,6 +235,19 @@ pub enum HostMsg {
         #[serde(alias = "partition")]
         server_id: String,
         proxy: Option<RemoteProxyConfig>,
+    },
+    /// Updates or suspends (fail-closed on `None`) the local loopback proxy bridge on a persistent
+    /// `FingerprintProfile` context.
+    SetProfileProxy {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<RemoteProxyConfig>,
+    },
+    /// Live-updates a tab's fingerprint profile (OSR screen geometry, internal CDP overrides, and
+    /// renderer early-injection stealth script).
+    UpdateTabFingerprint {
+        tab_id: u64,
+        fingerprint: browser_policy::FingerprintProfileSpec,
     },
     /// Closes all connections and drops a non-default preview or remote server context.
     DropContext { context: ContextKind },
@@ -460,6 +477,10 @@ pub enum EngineMsg {
         /// The engine supports opt-in daily-driver mode on non-agent human tabs (`Hello.daily_driver` / `--daily-driver`).
         #[serde(default)]
         daily_driver: bool,
+        /// The engine supports persistent partitioned fingerprint browser profiles (`ContextKind::FingerprintProfile`,
+        /// `OpenTab.fingerprint`, `SetProfileProxy`, and `UpdateTabFingerprint`).
+        #[serde(default)]
+        fingerprint_profiles: bool,
     },
     /// Copy image's result: the image under the menu, as PNG (base64), for the app's clipboard.
     CopiedImage { tab_id: u64, png_b64: String },
@@ -899,6 +920,14 @@ pub enum ContextKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proxy: Option<RemoteProxyConfig>,
     },
+    /// Persistent partitioned fingerprint browser profile keyed by canonical `profile_id`.
+    FingerprintProfile {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<RemoteProxyConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accept_language: Option<String>,
+    },
 }
 
 impl ContextKind {
@@ -916,6 +945,15 @@ impl ContextKind {
             Self::RemoteServer { server_id, .. } => Self::RemoteServer {
                 server_id: server_id.trim().to_owned(),
                 proxy: None,
+            },
+            Self::FingerprintProfile { profile_id, accept_language, .. } => Self::FingerprintProfile {
+                profile_id: profile_id.trim().to_owned(),
+                proxy: None,
+                accept_language: accept_language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
             },
             Self::Preview { workspace, grant } => Self::Preview {
                 workspace: workspace.trim().to_owned(),

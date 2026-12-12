@@ -5,6 +5,8 @@ pub mod agent_overlay;
 pub mod cdp_surface;
 pub mod design_mode;
 pub mod engine_surface;
+pub mod fingerprint_panel;
+pub mod fingerprint_state;
 pub mod login_import;
 pub mod openbot_browser_chrome;
 pub mod openbot_full_view;
@@ -32,6 +34,11 @@ pub use design_mode::{
 pub use engine_surface::{
     bgra_frame_to_render_image, compute_surface_draw_rect, map_point_cef_surface,
     map_point_cef_surface_with_frame, CefEngineSurface, CefEngineSurfaceEvent,
+};
+pub use fingerprint_panel::render_fingerprint_or_session_tab;
+pub use fingerprint_state::{
+    FingerprintProfileUiItem, FingerprintStudioSection, FingerprintStudioState, ProxyHealthUi,
+    SessionInspectorSubTab,
 };
 pub use login_import::{
     collect_importable_profiles, format_login_import_feedback, format_tcc_keychain_guidance,

@@ -589,6 +589,7 @@ fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
                             tab_hibernation: true,
                             host_clipboard: true,
                             x11_clipboard: false,
+                            fingerprint_profiles: true,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {

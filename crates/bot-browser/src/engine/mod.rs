@@ -12,6 +12,7 @@ pub mod find;
 pub mod frame;
 pub mod history;
 pub mod host;
+pub mod host_pool;
 pub mod import_sources;
 pub mod installer;
 pub mod prompts;
@@ -36,10 +37,11 @@ pub use find::{FindEvent, FindState};
 pub use frame::{BgraFrame, FrameWaker, SurfaceMap, TabSurfaceFrame};
 pub use history::{HighlightSpan, HistoryStore, HistoryVisit, highlight_matches};
 pub use host::{
-    CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot, OpenTabOptions,
-    PasskeyRefusedInfo, PendingDownloadSave, RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT,
-    UnsupportedVideoInfo, compute_responsive_narrow_zoom,
+    CefEngineHost, CefHostUiEvent, CefTabState, DEFAULT_IDLE_SIDECAR_SHUTDOWN_TTL,
+    EngineDiagnosticsSnapshot, OpenTabOptions, PasskeyRefusedInfo, PendingDownloadSave,
+    RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT, UnsupportedVideoInfo, compute_responsive_narrow_zoom,
 };
+pub use host_pool::{CefEngineHostPool, DEFAULT_MAX_CONCURRENT_PROFILE_HOSTS};
 pub use import_sources::{
     DetectedBrowserProfile, DetectedBrowserSource, ExternalBrowserEngine,
     discover_external_browsers, import_history_from_profile, import_login_from_detected_profile,
@@ -66,7 +68,7 @@ pub use protocol::{
     AuthChallenge, ContextKind, ContextMenuCommand, CookieSameSite, CursorKind, DialogKind,
     DownloadFile, DownloadState, EngineCapabilities, EngineMsg, HostMsg, MOD_ALT, MOD_CMD,
     MOD_CTRL, MOD_SHIFT, PageContextMenu, PageDialog, PermissionKind, PermissionPrompt,
-    PickedElement, PointerBtn, SitePermissionEntry, TabSnapshot, WireCookie,
+    PickedElement, PointerBtn, RemoteProxyConfig, SitePermissionEntry, TabSnapshot, WireCookie,
 };
 pub use residency::{ResidencyEffects, ResidencyEvent, TabResidency, step_residency};
 pub use site::{SiteConnectionKind, SiteInfoEffect, SiteInfoEvent, SiteInfoState, SiteInfoStatus};

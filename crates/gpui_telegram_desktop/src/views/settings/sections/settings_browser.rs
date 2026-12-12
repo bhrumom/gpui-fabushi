@@ -133,6 +133,10 @@ pub struct BrowserSettingsSnapshot {
     pub extension: DesktopExtensionSnapshot,
     /// Live Chrome-style account browser data synchronization status & counters.
     pub sync_status: BrowserSyncStatusSnapshot,
+    /// Persistent Fabushi Fingerprint Browser profiles (strictly redacted — never raw passwords).
+    pub fingerprint_profiles: Vec<crate::views::browser::FingerprintProfileUiItem>,
+    /// Optional default fingerprint profile ID selected for new browser tabs/sessions.
+    pub default_fingerprint_profile_id: Option<String>,
 }
 
 /// Typed user actions emitted by `SettingsBrowserSections` up through `SettingsRouter` to `AppShell`.
@@ -184,6 +188,17 @@ pub enum SettingsBrowserEvent {
     },
     ClearExtensionSignInSnooze,
     CopyExtensionNativeManifest,
+    CreateFingerprintProfile {
+        template_id: String,
+        name: Option<String>,
+    },
+    SelectDefaultFingerprintProfile(Option<String>),
+    AuditFingerprintProfile(String),
+    DeleteFingerprintProfile(String),
+    OpenFingerprintStudio {
+        profile_id: Option<String>,
+    },
+    TestFingerprintProxy(String),
 }
 
 pub struct SettingsBrowserSections {
@@ -259,7 +274,7 @@ impl SettingsBrowserSections {
         self.pending_event.take()
     }
 
-    fn emit_event(&mut self, ev: SettingsBrowserEvent) {
+    pub(crate) fn emit_event(&mut self, ev: SettingsBrowserEvent) {
         self.pending_event = Some(ev);
     }
 
@@ -3359,6 +3374,7 @@ impl Render for SettingsBrowserSections {
                     ],
                 ),
             ))
+            .child(self.render_fingerprint_profiles_section(cx))
             .child(subagent_policy_section)
             .child(self.render_chrome_extension_section(cx))
             .child(settings_section_block(

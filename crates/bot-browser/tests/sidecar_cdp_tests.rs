@@ -421,6 +421,7 @@ async fn test_mock_cef_engine_socket_e2e_frames_prompts_and_cdp_bridge() {
                             tab_hibernation: true,
                             host_clipboard: true,
                             x11_clipboard: false,
+                            fingerprint_profiles: true,
                         },
                     );
                 }
@@ -1058,6 +1059,7 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
                             tab_hibernation: true,
                             host_clipboard: true,
                             x11_clipboard: false,
+                            fingerprint_profiles: true,
                         },
                     );
                 }
@@ -1384,6 +1386,7 @@ async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_rel
                             tab_hibernation: true,
                             host_clipboard: true,
                             x11_clipboard: false,
+                            fingerprint_profiles: true,
                         },
                     );
                 }

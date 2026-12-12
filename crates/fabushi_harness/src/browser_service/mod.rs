@@ -7,11 +7,23 @@
 
 pub mod live;
 mod live_actions;
+pub mod profile_tools;
+pub mod profiles;
+mod profiles_ops;
 pub mod rpc;
 pub mod spaces;
 pub mod types;
 
+#[cfg(test)]
+mod tests_profiles;
+
 pub use live::LiveBrowserRpcService;
+pub use profile_tools::{
+    BROWSER_PROFILE_BM25_TAGS, BROWSER_PROFILE_MUTATING_TOOLS, BROWSER_PROFILE_READONLY_TOOLS,
+    BROWSER_PROFILE_TOOL_NAMES, BrowserProfileToolSpec, browser_profile_tool_specs,
+    is_browser_profile_tool, register_browser_profile_tools_into_catalog,
+};
+pub use profiles::{BrowserProfilesRuntime, audit_report_json, redacted_profile_json};
 pub use rpc::{
     FabushiBrowserRpcHandler, parse_chrome_tab_selector, parse_emergency_stop_params,
     parse_js_params, parse_run_params, parse_snapshot_params, parse_space_id_str,

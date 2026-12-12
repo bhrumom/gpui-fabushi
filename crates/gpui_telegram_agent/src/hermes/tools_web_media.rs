@@ -108,6 +108,12 @@ pub async fn execute_web_media_tool(
         "browser_extract_text" => tool_browser_extract_text(args, ctx).await,
         "browser_request_takeover" => tool_browser_request_takeover(args, ctx).await,
         "browser_health" => tool_browser_health(args, ctx).await,
+        "browser_profile_list"
+        | "browser_profile_create"
+        | "browser_profile_manage"
+        | "browser_profile_audit" => {
+            super::browser_profile_tools::execute_browser_profile_tool(name, args, ctx).await
+        }
         "distill_browser_script_app" => tool_distill_browser_script_app(args, ctx).await,
         "replay_browser_script_app" => {
             super::workflow_tools::tool_replay_browser_script_app(args, ctx).await
@@ -8755,6 +8761,12 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let profile_id_opt = args
+        .get("profile_id")
+        .or_else(|| args.get("profileId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let raw_tab_id = args
         .get("tab_id")
         .or_else(|| args.get("session_id"))
@@ -8848,6 +8860,16 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             let new_tab_id = raw_tab_id
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("atab_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
+            let effective_profile_id = profile_id_opt
+                .map(ToString::to_string)
+                .or_else(|| space_id_opt.and_then(|sid| registry.task_space_profile_id(sid)));
+            if let Some(ref pid) = effective_profile_id {
+                if let Err(err) =
+                    super::browser_profile_tools::bind_bot_session_profile(ctx, &new_tab_id, pid)
+                {
+                    return HermesToolResult::err("browser_tabs", err);
+                }
+            }
             let initial_url = args
                 .get("url")
                 .and_then(Value::as_str)
@@ -8939,6 +8961,7 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     "action": "create",
                     "tab_id": new_tab_id,
                     "origin": "agent",
+                    "profile_id": effective_profile_id,
                     "ledger_label": ledger_page.as_ref().map(|p| p.label.clone()),
                     "space_id": space_id_opt,
                 })),
@@ -9076,6 +9099,49 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+
+            // Fail-closed pre-validation BEFORE opening any tab or allocating any TaskSpace.
+            let validated_profile_mgr = if let Some(pid) = profile_id_opt {
+                let (runtime, _) = match super::browser_profile_tools::resolve_profiles_runtime(ctx)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return HermesToolResult::err(
+                            "browser_tabs",
+                            format!("Cannot bind fingerprint profile '{pid}': {err}"),
+                        );
+                    }
+                };
+                let mgr = match runtime.manager() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return HermesToolResult::err(
+                            "browser_tabs",
+                            format!("Cannot open fingerprint profile store for '{pid}': {err}"),
+                        );
+                    }
+                };
+                match mgr.get_profile(pid) {
+                    Ok(p) if !p.spec.bot_accessible => {
+                        return HermesToolResult::err(
+                            "browser_tabs",
+                            format!(
+                                "Fingerprint profile '{pid}' has bot_accessible=false and cannot be bound by bots"
+                            ),
+                        );
+                    }
+                    Ok(_) => Some((mgr, pid.to_string())),
+                    Err(err) => {
+                        return HermesToolResult::err(
+                            "browser_tabs",
+                            format!("Fingerprint profile '{pid}' not found: {err}"),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+
             let mut initial_tab = raw_tab_id.map(ToString::to_string);
             if let Some(u) = initial_url {
                 let origin_hint = match validate_browser_navigation_url(u, ctx).await {
@@ -9087,6 +9153,13 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 });
                 let prev_active_sid = registry.active_session_id();
                 let existed_before = registry.get_session(&tab_id).is_some();
+                if let Some((_, ref pid)) = validated_profile_mgr {
+                    if let Err(err) =
+                        super::browser_profile_tools::bind_bot_session_profile(ctx, &tab_id, pid)
+                    {
+                        return HermesToolResult::err("browser_tabs", err);
+                    }
+                }
                 let cdp_url = resolve_browser_cdp_endpoint(&args, ctx);
                 let sess = match registry
                     .resolve_session_for_chat(
@@ -9114,6 +9187,7 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                         let _ = registry.unregister_backend(&tab_id);
                         if let Some(orch) = registry.orchestrator() {
                             let _ = orch.close_session(&tab_id).await;
+                            let _ = orch.unbind_session_profile(&tab_id);
                         }
                         registry.set_active_session_id(prev_active_sid);
                     }
@@ -9145,14 +9219,29 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 initial_tab.as_deref(),
                 ctx.chat_id,
             ) {
-                Ok(rec) => HermesToolResult::ok(
-                    "browser_tabs",
-                    format!(
-                        "Created TaskSpace '{}' (id={})",
-                        rec.name, rec.space_id
-                    ),
-                    Some(json!({ "ok": true, "action": "create_space", "space": rec })),
-                ),
+                Ok(mut rec) => {
+                    if let Some((mgr, pid)) = validated_profile_mgr {
+                        let _ = mgr.bind_space(&pid, &rec.space_id);
+                        if let Some(updated) =
+                            registry.set_task_space_profile(&rec.space_id, Some(&pid))
+                        {
+                            rec = updated;
+                        }
+                    }
+                    HermesToolResult::ok(
+                        "browser_tabs",
+                        format!(
+                            "Created TaskSpace '{}' (id={}{})",
+                            rec.name,
+                            rec.space_id,
+                            rec.profile_id
+                                .as_deref()
+                                .map(|p| format!(", profile_id={p}"))
+                                .unwrap_or_default()
+                        ),
+                        Some(json!({ "ok": true, "action": "create_space", "space": rec })),
+                    )
+                }
                 Err(e) => HermesToolResult::err("browser_tabs", e.to_string()),
             }
         }

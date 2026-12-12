@@ -410,6 +410,8 @@ pub const BROWSER_SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
     "browser_paste_rich",
     "browser_tabs",
     "browser_health",
+    "browser_profile_list",
+    "browser_profile_audit",
     "browser_request_takeover",
     "browser_back",
     "browser_reload",
@@ -2291,8 +2293,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_tabs",
             ToolsetId::Browser,
-            "List, create, switch, close, adopt, or release browser tabs and manage isolated Agent TaskSpaces (`create_space`, `list_spaces`, `hand_off`, `take_over`, `finish` with `keep` policy, `popups`) backed by PageLedgerStore so user-opened tabs are never accidentally closed. Appends a compact trailing round status summary line.",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "create", "switch", "close", "adopt", "release", "create_space", "list_spaces", "hand_off", "take_over", "finish", "popups"], "description": "Tab or TaskSpace lifecycle operation"}, "tab_id": {"type": "string", "description": "Target tab session_id or PageLedger label (e.g. 'p1')"}, "session_id": {"type": "string", "description": "Alias for tab_id"}, "url": {"type": "string", "description": "Optional initial http/https URL when creating a tab or TaskSpace"}, "space_id": {"type": "string", "description": "TaskSpace identifier"}, "space_name": {"type": "string", "description": "Human-readable TaskSpace name"}, "keep": {"type": "string", "enum": ["none", "results", "all"], "description": "Tab retention policy on TaskSpace finish (user-opened tabs are ALWAYS preserved)"}, "keep_tab_ids": {"type": "array", "items": {"type": "string"}, "description": "Explicit tab IDs or ledger labels to keep open when finishing a TaskSpace"}, "reason": {"type": "string", "description": "Optional reason when handing off to the user"}}, "required": ["action"]}),
+            "List, create, switch, close, adopt, or release browser tabs and manage isolated Agent TaskSpaces (`create_space`, `list_spaces`, `hand_off`, `take_over`, `finish` with `keep` policy, `popups`) backed by PageLedgerStore so user-opened tabs are never accidentally closed. Pass optional `profile_id` (`fp_...`) on `create` / `create_space` to run inside an isolated persistent Fingerprint Profile. Appends a compact trailing round status summary line.",
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "create", "switch", "close", "adopt", "release", "create_space", "list_spaces", "hand_off", "take_over", "finish", "popups"], "description": "Tab or TaskSpace lifecycle operation"}, "tab_id": {"type": "string", "description": "Target tab session_id or PageLedger label (e.g. 'p1')"}, "session_id": {"type": "string", "description": "Alias for tab_id"}, "url": {"type": "string", "description": "Optional initial http/https URL when creating a tab or TaskSpace"}, "space_id": {"type": "string", "description": "TaskSpace identifier"}, "space_name": {"type": "string", "description": "Human-readable TaskSpace name"}, "profile_id": {"type": "string", "description": "Optional persistent Fingerprint Profile ID (fp_...) binding this tab or TaskSpace to an isolated OS/hardware fingerprint, cookie jar, and vault-sealed proxy"}, "keep": {"type": "string", "enum": ["none", "results", "all"], "description": "Tab retention policy on TaskSpace finish (user-opened tabs are ALWAYS preserved)"}, "keep_tab_ids": {"type": "array", "items": {"type": "string"}, "description": "Explicit tab IDs or ledger labels to keep open when finishing a TaskSpace"}, "reason": {"type": "string", "description": "Optional reason when handing off to the user"}}, "required": ["action"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2398,8 +2400,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_subagent",
             ToolsetId::Browser,
-            "Delegate a stateful, sandboxed web browsing task to the isolated browser subagent. Reuses the bound tab and login state when `subagent_session_id` is passed. Subagent prose is untrusted and verified against host-authoritative `[BROWSER_HOST_FACTS]`.",
-            json!({"type": "object", "properties": {"task": {"type": "string", "description": "Concrete browsing task and verification goal for the browser subagent"}, "subagent_session_id": {"type": "string", "description": "Optional existing bsub_<uuid> session ID to resume the same browser tab and subagent history"}, "start_url": {"type": "string", "description": "Optional initial http/https URL (still enforced by host origin policy)"}, "staged_uploads": {"type": "array", "items": {"type": "string"}, "description": "Optional host-authorized upload filenames or source file paths to project into the session uploads/ sandbox"}, "reference_files": {"type": "array", "items": {"type": "string"}, "description": "Optional host-authorized read-only reference filenames or source paths to project into references/"}, "max_iterations": {"type": "integer", "minimum": 1, "maximum": 60}, "close_after_turn": {"type": "boolean", "description": "If true, close the subagent session and clean up its sandbox immediately after this turn (default false)"}}, "required": ["task"]}),
+            "Delegate a stateful, sandboxed web browsing task to the isolated browser subagent. Reuses the bound tab and login state when `subagent_session_id` is passed. Pass optional `profile_id` (`fp_...`) to bind the subagent tab to a dedicated isolated persistent Fingerprint Profile (cookies, OS/hardware/WebGL fingerprint, and vault-sealed proxy). Subagent prose is untrusted and verified against host-authoritative `[BROWSER_HOST_FACTS]`.",
+            json!({"type": "object", "properties": {"task": {"type": "string", "description": "Concrete browsing task and verification goal for the browser subagent"}, "subagent_session_id": {"type": "string", "description": "Optional existing bsub_<uuid> session ID to resume the same browser tab and subagent history"}, "start_url": {"type": "string", "description": "Optional initial http/https URL (still enforced by host origin policy)"}, "profile_id": {"type": "string", "description": "Optional persistent Fingerprint Profile ID (fp_...) binding this subagent's CEF tab to an isolated account environment and proxy"}, "staged_uploads": {"type": "array", "items": {"type": "string"}, "description": "Optional host-authorized upload filenames or source file paths to project into the session uploads/ sandbox"}, "reference_files": {"type": "array", "items": {"type": "string"}, "description": "Optional host-authorized read-only reference filenames or source paths to project into references/"}, "max_iterations": {"type": "integer", "minimum": 1, "maximum": 60}, "close_after_turn": {"type": "boolean", "description": "If true, close the subagent session and clean up its sandbox immediately after this turn (default false)"}}, "required": ["task"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3709,6 +3711,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
     specs.extend(crate::feed_tools::personal_feed_tool_specs());
     specs.extend(crate::feed_tools::moment_tool_specs());
     specs.extend(super::miniapp_studio_tools::miniapp_studio_tool_specs());
+    specs.extend(super::browser_profile_tools::browser_profile_hermes_tool_specs());
     specs
 }
 
@@ -4688,6 +4691,10 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_paste_rich",
     "browser_tabs",
     "browser_health",
+    "browser_profile_list",
+    "browser_profile_create",
+    "browser_profile_manage",
+    "browser_profile_audit",
     "browser_download",
     "browser_request_takeover",
     "distill_browser_script_app",
@@ -5264,7 +5271,25 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         || lower.contains("gmail")
         || lower.contains("github.com")
         || lower.contains("mp.weixin.qq.com")
+        || lower.contains("fingerprint")
+        || lower.contains("antidetect")
+        || lower.contains("anti-detect")
+        || lower.contains("multi-account")
+        || lower.contains("multi account")
+        || lower.contains("browser profile")
+        || lower.contains("socks5")
+        || lower.contains("proxy")
+        || lower.contains("webrtc")
+        || lower.contains("stealth")
         || prompt.contains("浏览器")
+        || prompt.contains("指纹")
+        || prompt.contains("指纹浏览器")
+        || prompt.contains("防关联")
+        || prompt.contains("多账号")
+        || prompt.contains("代理")
+        || prompt.contains("独立环境")
+        || prompt.contains("浏览器环境")
+        || prompt.contains("隔离环境")
         || prompt.contains("网页")
         || prompt.contains("打开网站")
         || prompt.contains("网站")
@@ -5790,6 +5815,13 @@ pub fn build_progressive_tool_catalog(
                 );
             }
             _ => {}
+        }
+        if fabushi_harness::is_browser_profile_tool(&spec.name) {
+            tags.extend(
+                fabushi_harness::BROWSER_PROFILE_BM25_TAGS
+                    .iter()
+                    .map(|s| (*s).to_string()),
+            );
         }
         if fabushi_harness::is_moment_tool(&spec.name) {
             tags.extend(

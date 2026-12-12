@@ -269,6 +269,9 @@ pub fn context_scope_id(kind: &ContextKind, tab_id: u64) -> Option<String> {
         ContextKind::RemoteServer { server_id, .. } => {
             Some(format!("remote:{}", server_id.trim()))
         }
+        ContextKind::FingerprintProfile { profile_id, .. } => {
+            Some(format!("profile:{}", profile_id.trim()))
+        }
     }
 }
 

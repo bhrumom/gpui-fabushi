@@ -173,7 +173,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
-        "  browser skill|help|install-skill|status|spaces|tabs|snapshot|run|emergency-stop  Fabushi Browser v2 & Chrome MV3 bridge"
+        "  browser skill|help|install-skill|status|spaces|tabs|snapshot|run|profiles|emergency-stop  Fabushi Browser v3, Fingerprint Profiles & Chrome MV3 bridge"
     );
     let _ = writeln!(
         out,

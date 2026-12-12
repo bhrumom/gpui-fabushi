@@ -10,10 +10,12 @@ pub mod extension_backend;
 pub mod extension_hub;
 pub mod extension_loopback;
 pub mod extension_protocol;
+pub mod fingerprint_profiles;
 pub mod host_facts;
 pub mod observer;
 pub mod orchestrator;
 pub mod page_ledger;
+pub mod proxy_bridge;
 pub mod readonly_eval;
 pub mod ref_registry;
 pub mod round_status;
@@ -50,7 +52,8 @@ pub use browser_run::{
 };
 pub use cdp::{
     NetworkInflightTracker, ScreenshotViewportMetrics, build_capture_snapshot_js_with_options,
-    compute_css_pixel_screenshot_clip, is_excluded_inflight_resource_type, validate_cdp_command,
+    build_cdp_fingerprint_bundle, compute_css_pixel_screenshot_clip,
+    is_excluded_inflight_resource_type, validate_cdp_command,
 };
 pub use code_runner::{
     BrowserCodeHost, BrowserCodeRequest, BrowserCodeResult, BrowserCodeRunner,
@@ -59,6 +62,19 @@ pub use code_runner::{
     MAX_CODE_RUNNER_SCRIPT_BYTES, MAX_CODE_RUNNER_TIMEOUT_MS, SingleBackendCodeHost,
 };
 pub use engine::*;
+pub use fingerprint_profiles::{
+    CreateFingerprintProfileInput, DEFAULT_CHROMIUM_MAJOR,
+    FINGERPRINT_PROFILE_E2EE_SCHEMA_VERSION, FINGERPRINT_PROFILES_DB_FILENAME,
+    FINGERPRINT_PROFILES_DIR_NAME, FingerprintProfileE2eePayload, FingerprintProfileManager,
+    FingerprintProfileRecord, PROXY_CREDENTIAL_REF_PREFIX, ProxyCredentials,
+    UpdateFingerprintProfilePatch, generate_noise_seed_hex, proxy_credential_ref_for_profile,
+    sanitize_profile_slug,
+};
+pub use proxy_bridge::{
+    ExitGeoProbeResult, LocalProxyBridge, PROXY_BRIDGE_REALM, ProxyBridgeManager,
+    http_proxy_connect_handshake, parse_exit_geo_json, probe_exit_geo, socks5_handshake_connect,
+    validate_resolved_proxy_addrs,
+};
 pub use host_facts::{
     BlockedOriginEvent, BrowserHostFacts, HostFactsCollector, OriginObservation,
     UserDeniedOriginEvent, generate_untrusted_fence_nonce, redact_sensitive_url,

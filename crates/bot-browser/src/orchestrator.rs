@@ -26,9 +26,11 @@ use crate::code_runner::{
     BrowserCodeHost, BrowserCodeRequest, BrowserCodeResult, BrowserCodeRunner,
     CodeRunnerProcessTracker, CodeRunnerTabSummary, CodeRunnerTaskSpaceInfo,
 };
-use crate::engine::CefEngineSessionFactory;
+use crate::engine::{CefEngineHostPool, CefEngineSessionFactory};
+use crate::fingerprint_profiles::FingerprintProfileManager;
 use crate::host_facts::{HostFactsCollector, redact_sensitive_url};
 use crate::page_ledger::PageOrigin;
+use crate::proxy_bridge::ProxyBridgeManager;
 use crate::round_status::{RoundSpaceState, RoundStatusPage};
 use crate::sandbox::SessionSandbox;
 use crate::script_app::{
@@ -117,6 +119,8 @@ pub struct PreferredBrowserSessionFactory {
     command_timeout: Duration,
     startup_timeout: Duration,
     chrome_children: parking_lot::Mutex<HashMap<String, Child>>,
+    profile_manager: parking_lot::Mutex<Option<Arc<FingerprintProfileManager>>>,
+    session_profiles: parking_lot::Mutex<HashMap<String, String>>,
 }
 
 impl Default for PreferredBrowserSessionFactory {
@@ -132,6 +136,8 @@ impl PreferredBrowserSessionFactory {
             command_timeout: Duration::from_secs(15),
             startup_timeout: Duration::from_secs(15),
             chrome_children: parking_lot::Mutex::new(HashMap::new()),
+            profile_manager: parking_lot::Mutex::new(None),
+            session_profiles: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -141,7 +147,41 @@ impl PreferredBrowserSessionFactory {
             command_timeout: Duration::from_secs(15),
             startup_timeout: Duration::from_secs(15),
             chrome_children: parking_lot::Mutex::new(HashMap::new()),
+            profile_manager: parking_lot::Mutex::new(None),
+            session_profiles: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn set_profile_runtime(
+        &self,
+        host_pool: Arc<CefEngineHostPool>,
+        profile_manager: Arc<FingerprintProfileManager>,
+        proxy_bridge_manager: Arc<ProxyBridgeManager>,
+    ) {
+        *self.profile_manager.lock() = Some(Arc::clone(&profile_manager));
+        self.cef
+            .set_profile_runtime(host_pool, profile_manager, proxy_bridge_manager);
+    }
+
+    pub fn configure_session_profile(&self, session_id: &str, profile_id: impl Into<String>) {
+        let pid = profile_id.into().trim().to_owned();
+        if pid.is_empty() {
+            self.unbind_session_profile(session_id);
+            return;
+        }
+        self.session_profiles
+            .lock()
+            .insert(session_id.to_owned(), pid.clone());
+        self.cef.configure_session_profile(session_id, pid);
+    }
+
+    pub fn unbind_session_profile(&self, session_id: &str) -> Option<String> {
+        self.cef.unbind_session_profile(session_id);
+        self.session_profiles.lock().remove(session_id)
+    }
+
+    pub fn active_session_profile(&self, session_id: &str) -> Option<String> {
+        self.session_profiles.lock().get(session_id).cloned()
     }
 }
 
@@ -183,9 +223,32 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
 
         // 2. Fallback to system Chromium/Chrome/Edge/Brave CDP when CEF engine is not yet installed.
         if let Some(chrome_bin) = discover_chrome_binary() {
-            let user_data_dir =
-                ProfileNamespace::storage_dir_for(data_dir, session_id, origin_hint)
-                    .join("chrome_profile");
+            let bound_profile = {
+                let pid = self.session_profiles.lock().get(session_id).cloned();
+                let mgr = self.profile_manager.lock().clone();
+                match (pid, mgr) {
+                    (Some(profile_id), Some(profile_mgr)) => {
+                        Some(profile_mgr.get_profile(&profile_id)?)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(ref rec) = bound_profile {
+                if rec.spec.proxy.is_proxied() {
+                    return Err(BotBrowserError::Unavailable(format!(
+                        "proxied fingerprint profile `{}` requires the built-in CEF 156 engine for fail-closed authenticated proxy isolation",
+                        rec.spec.profile_id
+                    )));
+                }
+            }
+
+            let user_data_dir = bound_profile
+                .as_ref()
+                .map(|rec| rec.storage_dir.join("chrome_profile"))
+                .unwrap_or_else(|| {
+                    ProfileNamespace::storage_dir_for(data_dir, session_id, origin_hint)
+                        .join("chrome_profile")
+                });
             let mut cfg = ChromeLaunchConfig::new(user_data_dir);
             cfg.binary_path = Some(chrome_bin);
             cfg.headless = true;
@@ -198,9 +261,17 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
                 self.command_timeout,
             ));
             let init_bridge = CdpBridge::new(Arc::clone(&transport));
-            init_bridge
-                .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
-                .await;
+            if let Some(ref rec) = bound_profile {
+                let (w, h) = rec.spec.screen.default_viewport();
+                init_bridge
+                    .configure_desktop_viewport_and_locale(w, h, &rec.spec.locale_geo.locale)
+                    .await;
+                let _ = init_bridge.apply_fingerprint_profile(&rec.spec).await;
+            } else {
+                init_bridge
+                    .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
+                    .await;
+            }
             let prior = self
                 .chrome_children
                 .lock()
@@ -382,6 +453,11 @@ pub struct BotBrowserOrchestrator {
     config: OrchestratorConfig,
     vault: Arc<CredentialVault>,
     transport_factory: Arc<dyn SessionTransportFactory>,
+    preferred_factory: Option<Arc<PreferredBrowserSessionFactory>>,
+    profile_manager: Arc<RwLock<Option<Arc<FingerprintProfileManager>>>>,
+    proxy_bridge_manager: Arc<RwLock<Option<Arc<ProxyBridgeManager>>>>,
+    host_pool: Arc<RwLock<Option<Arc<CefEngineHostPool>>>>,
+    session_profiles: Arc<RwLock<HashMap<String, String>>>,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
     /// Per-session async mutex serializing transport creation only for identical `session_id`s
     /// so spawning one browser session (up to 15s) never blocks unrelated sessions.
@@ -408,11 +484,8 @@ impl BotBrowserOrchestrator {
     /// Creates an orchestrator backed by `PreferredBrowserSessionFactory` (OpenCode CEF 156
     /// sidecar engine with graceful system Chromium CDP fallback).
     pub fn new(config: OrchestratorConfig, vault: Arc<CredentialVault>) -> Self {
-        Self::with_transport_factory(
-            config,
-            vault,
-            Arc::new(PreferredBrowserSessionFactory::new()),
-        )
+        let factory = Arc::new(PreferredBrowserSessionFactory::new());
+        Self::with_preferred_factory(config, vault, factory)
     }
 
     /// Creates an orchestrator sharing an existing [`crate::engine::CefEngineHost`] so bot
@@ -422,11 +495,19 @@ impl BotBrowserOrchestrator {
         vault: Arc<CredentialVault>,
         cef_host: Arc<crate::engine::CefEngineHost>,
     ) -> Self {
-        Self::with_transport_factory(
-            config,
-            vault,
-            Arc::new(PreferredBrowserSessionFactory::with_cef_host(cef_host)),
-        )
+        let factory = Arc::new(PreferredBrowserSessionFactory::with_cef_host(cef_host));
+        Self::with_preferred_factory(config, vault, factory)
+    }
+
+    fn with_preferred_factory(
+        config: OrchestratorConfig,
+        vault: Arc<CredentialVault>,
+        factory: Arc<PreferredBrowserSessionFactory>,
+    ) -> Self {
+        let transport_factory: Arc<dyn SessionTransportFactory> = Arc::clone(&factory) as _;
+        let mut orch = Self::with_transport_factory(config, vault, transport_factory);
+        orch.preferred_factory = Some(factory);
+        orch
     }
 
     /// Creates an orchestrator with a custom `SessionTransportFactory` (e.g. mock CDP in tests).
@@ -441,6 +522,11 @@ impl BotBrowserOrchestrator {
             config,
             vault,
             transport_factory,
+            preferred_factory: None,
+            profile_manager: Arc::new(RwLock::new(None)),
+            proxy_bridge_manager: Arc::new(RwLock::new(None)),
+            host_pool: Arc::new(RwLock::new(None)),
+            session_profiles: Arc::new(RwLock::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_init_locks: Arc::new(RwLock::new(HashMap::new())),
             session_backends: Arc::new(RwLock::new(HashMap::new())),
@@ -456,6 +542,78 @@ impl BotBrowserOrchestrator {
             event_tx,
             wakeup_tx,
         }
+    }
+
+    /// Attaches the persistent [`FingerprintProfileManager`], [`ProxyBridgeManager`], and
+    /// [`CefEngineHostPool`] to this orchestrator and its default transport factory.
+    pub fn attach_fingerprint_runtime(
+        &self,
+        profile_manager: Arc<FingerprintProfileManager>,
+        proxy_bridge_manager: Arc<ProxyBridgeManager>,
+        host_pool: Arc<CefEngineHostPool>,
+    ) {
+        *self.profile_manager.write() = Some(Arc::clone(&profile_manager));
+        *self.proxy_bridge_manager.write() = Some(Arc::clone(&proxy_bridge_manager));
+        *self.host_pool.write() = Some(Arc::clone(&host_pool));
+        if let Some(ref factory) = self.preferred_factory {
+            factory.set_profile_runtime(host_pool, profile_manager, proxy_bridge_manager);
+        }
+    }
+
+    pub fn fingerprint_profile_manager(&self) -> Option<Arc<FingerprintProfileManager>> {
+        self.profile_manager.read().clone()
+    }
+
+    pub fn proxy_bridge_manager(&self) -> Option<Arc<ProxyBridgeManager>> {
+        self.proxy_bridge_manager.read().clone()
+    }
+
+    pub fn cef_host_pool(&self) -> Option<Arc<CefEngineHostPool>> {
+        self.host_pool.read().clone()
+    }
+
+    /// Binds a persistent fingerprint `profile_id` to `session_id` (validating that `profile_id`
+    /// exists whenever a [`FingerprintProfileManager`] is attached).
+    pub fn bind_session_profile(
+        &self,
+        session_id: &str,
+        profile_id: impl Into<String>,
+    ) -> Result<(), BotBrowserError> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(BotBrowserError::Storage(
+                "session_id cannot be empty".to_owned(),
+            ));
+        }
+        let pid = profile_id.into().trim().to_owned();
+        if pid.is_empty() {
+            return Err(BotBrowserError::Storage(
+                "profile_id cannot be empty".to_owned(),
+            ));
+        }
+        if let Some(mgr) = self.profile_manager.read().clone() {
+            let _ = mgr.get_profile(&pid)?;
+        }
+        self.session_profiles
+            .write()
+            .insert(sid.to_owned(), pid.clone());
+        if let Some(ref factory) = self.preferred_factory {
+            factory.configure_session_profile(sid, pid);
+        }
+        Ok(())
+    }
+
+    /// Unbinds any fingerprint profile associated with `session_id`.
+    pub fn unbind_session_profile(&self, session_id: &str) -> Option<String> {
+        if let Some(ref factory) = self.preferred_factory {
+            factory.unbind_session_profile(session_id);
+        }
+        self.session_profiles.write().remove(session_id)
+    }
+
+    /// Returns the fingerprint `profile_id` currently bound to `session_id`, if any.
+    pub fn active_session_profile(&self, session_id: &str) -> Option<String> {
+        self.session_profiles.read().get(session_id).cloned()
     }
 
     /// Returns the shared process tracker monitoring active [`BrowserCodeRunner`] subprocesses.
@@ -1418,6 +1576,7 @@ impl BotBrowserOrchestrator {
             let _ = sandbox.cleanup_all();
         }
         self.session_allowed_origins.write().remove(session_id);
+        self.unbind_session_profile(session_id);
 
         if let Some(state) = removed {
             self.reaper_notify.notify_one();

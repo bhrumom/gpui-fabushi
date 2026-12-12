@@ -234,6 +234,7 @@ impl EngineManager {
                             true,
                             false,
                             None,
+                            None,
                         );
                         if let Some((sid, req_id, ext_id)) = reply_to
                             && let Some(ext) = &mut self.extensions
@@ -495,6 +496,7 @@ impl EngineManager {
         let render = TabRenderHandler::new(
             u64::MAX,
             view_state,
+            Arc::new(Mutex::new(None)),
             self.mach_port.clone(),
             null_out.clone(),
             Arc::new(AtomicU64::new(0)),
@@ -1027,6 +1029,7 @@ impl EngineManager {
             | M::SetFrameRate { .. }
             | M::SetVisibleTabs { .. }
             | M::SetPartitionProxy { .. }
+            | M::SetProfileProxy { .. }
             | M::DropContext { .. }
             | M::DmabufFailed { .. }
             | M::ResetPermission { .. }
@@ -1065,6 +1068,7 @@ impl EngineManager {
             | M::SetZoom { .. }
             | M::Resize { .. }
             | M::Emulate { .. }
+            | M::UpdateTabFingerprint { .. }
             | M::MouseMove { .. }
             | M::MouseButton { .. }
             | M::Wheel { .. }

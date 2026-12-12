@@ -18,15 +18,16 @@ use bot_browser::browser_sync::{
     browser_cookies_to_wire_cookies,
 };
 use bot_browser::e2ee_sync::UnlockedUserVaultKey;
-use bot_browser::engine::{CefEngineHost, CefHostUiEvent, EngineStatus};
+use bot_browser::engine::{CefEngineHost, CefEngineHostPool, CefHostUiEvent, EngineStatus};
 use bot_browser::orchestrator::BotBrowserOrchestrator;
 use bot_browser::{
     import_cookies_from_chrome_sqlite, import_cookies_from_text, probe_local_chrome_cookies,
     ActionOutcome, AutomationScriptApp, BotBrowserError, BrowserBackendKind, BrowserControlMode,
     BrowserCookie, BrowserPerformanceMetrics, BrowserProfileStore, BrowserSessionBackend,
     BrowserSnapshot, ChromeImportOptions, ChromeImportProbe, CredentialMeta, CredentialVault,
-    CredentialVaultSecretResolver, KeyInputEvent, LocalStorageMap, NavigationResult,
-    NormalizedOrigin, OffscreenFrameBuffer, PointerInputEvent, ScriptAppMetadata,
+    CredentialVaultSecretResolver, FingerprintProfileManager, KeyInputEvent, LocalStorageMap,
+    NavigationResult, NormalizedOrigin, OffscreenFrameBuffer, PointerInputEvent,
+    ProxyBridgeManager, ScriptAppMetadata,
     ScriptReplayReport, SemanticLocator, SnapshotCaptureOptions, SystemChromeKeyProvider,
     VaultSecretResolver,
 };
@@ -63,6 +64,8 @@ use crate::views::browser::design_mode::{
     render_design_mode_overlay, render_design_mode_tab, BrowserDataMutationKind,
     BrowserWorkspaceEvent, DesignHandoffTarget, DesignModePanelState,
 };
+use crate::views::browser::fingerprint_panel::render_fingerprint_or_session_tab;
+use crate::views::browser::fingerprint_state::FingerprintStudioState;
 use crate::views::browser::login_import::LoginImportPopoverState;
 use crate::views::browser::openbot_session::{
     browser_address_url, browser_completion, browser_display_url, browser_suggestions,
@@ -72,8 +75,8 @@ use crate::views::browser::openbot_session::{
 };
 use crate::views::browser::opencode_chrome::OpenCodeBrowserUiState;
 use crate::views::browser::recorder_panel::{
-    format_locator_summary, render_copilot_tab, render_recorder_tab, render_session_tab,
-    BrowserLogLevel, ChromeProbeUiState, RecorderPanelState,
+    format_locator_summary, render_copilot_tab, render_recorder_tab, BrowserLogLevel,
+    ChromeProbeUiState, RecorderPanelState,
 };
 use crate::views::browser::store_panel::{render_store_tab, StorePanelState};
 use crate::views::browser::task_spaces::{TaskSpaceStatus, TaskSpacesState};
@@ -704,6 +707,14 @@ pub enum ActiveBrowserInput {
     BrowserDockInput,
     ProfileName,
     CookieImport,
+    FpProfileName,
+    FpProxyHost,
+    FpProxyPort,
+    FpProxyUser,
+    FpProxyPass,
+    FpTimezone,
+    FpLocale,
+    FpNotes,
     CopilotPrompt,
     DistillName,
     DistillVersion,
@@ -736,7 +747,16 @@ impl ActiveBrowserInput {
             | Self::DistillCategory
             | Self::DistillDescription
             | Self::ScriptParam(_) => Some(BrowserInspectorTab::Recorder),
-            Self::ProfileName | Self::CookieImport => Some(BrowserInspectorTab::Session),
+            Self::ProfileName
+            | Self::CookieImport
+            | Self::FpProfileName
+            | Self::FpProxyHost
+            | Self::FpProxyPort
+            | Self::FpProxyUser
+            | Self::FpProxyPass
+            | Self::FpTimezone
+            | Self::FpLocale
+            | Self::FpNotes => Some(BrowserInspectorTab::Session),
             Self::StoreSearch | Self::StoreChangelog => Some(BrowserInspectorTab::Store),
             Self::DesignNote | Self::DesignSelectorQuery => Some(BrowserInspectorTab::Design),
         }
@@ -768,6 +788,9 @@ pub struct BrowserWorkspace {
     pub session_registry: Arc<BrowserSessionRegistry>,
     pub orchestrator: Option<Arc<BotBrowserOrchestrator>>,
     pub cef_host: Arc<CefEngineHost>,
+    pub fingerprint_manager: Option<Arc<FingerprintProfileManager>>,
+    pub proxy_bridges: Arc<ProxyBridgeManager>,
+    pub cef_host_pool: Option<Arc<CefEngineHostPool>>,
     pub(crate) cef_surface: Option<Entity<CefEngineSurface>>,
     pub(crate) tab_cef_ids: BTreeMap<String, u64>,
     _cef_surface_subscription: Option<gpui::Subscription>,
@@ -836,6 +859,7 @@ pub struct BrowserWorkspace {
     pub task_spaces: TaskSpacesState,
     pub agent_overlay: AgentOverlayState,
     pub login_import: LoginImportPopoverState,
+    pub fingerprint: FingerprintStudioState,
     pub session: OpenBotBrowserSession,
     pub dock: BrowserDockUiState,
     pub dock_scroll_handle: ScrollHandle,
@@ -923,6 +947,10 @@ impl BrowserWorkspace {
         );
 
         cx.on_release(|this: &mut Self, cx: &mut gpui::App| {
+            this.proxy_bridges.stop_all();
+            if let Some(ref pool) = this.cef_host_pool {
+                pool.shutdown_all();
+            }
             let mut to_drop = Vec::new();
             if let Some(prev) = this.design_mode.preview_image.take() {
                 to_drop.push(prev);
@@ -946,6 +974,30 @@ impl BrowserWorkspace {
             this.session_registry.unregister_backend(&this.active_session_id);
         })
         .detach();
+
+        let fingerprint_manager = FingerprintProfileManager::open_default(&config.data_dir)
+            .ok()
+            .map(Arc::new);
+        let proxy_bridges = Arc::new(ProxyBridgeManager::new());
+        let cef_host_pool = Some(Arc::new(CefEngineHostPool::new(
+            &config.data_dir,
+            cef_host.engine_root(),
+        )));
+        let mut fingerprint_state = FingerprintStudioState::new();
+        if let Some(ref mgr) = fingerprint_manager {
+            let major = cef_host.engine_diagnostics().chromium_major;
+            if (90..=300).contains(&major) {
+                mgr.set_runtime_chromium_major(major);
+            }
+            let _ = fingerprint_state.sync_from_manager(mgr, "default");
+            if let (Some(orch), Some(pool)) = (&config.orchestrator, &cef_host_pool) {
+                orch.attach_fingerprint_runtime(
+                    Arc::clone(mgr),
+                    Arc::clone(&proxy_bridges),
+                    Arc::clone(pool),
+                );
+            }
+        }
 
         let mut session = OpenBotBrowserSession::new_with_default_tab();
         let persisted_visits = cef_host.recent_history(BROWSER_HISTORY_LIMIT);
@@ -1060,6 +1112,9 @@ impl BrowserWorkspace {
             session_registry: config.session_registry,
             orchestrator: config.orchestrator,
             cef_host,
+            fingerprint_manager,
+            proxy_bridges,
+            cef_host_pool,
             cef_surface: Some(cef_surface),
             tab_cef_ids,
             _cef_surface_subscription: Some(cef_sub),
@@ -1124,6 +1179,7 @@ impl BrowserWorkspace {
             task_spaces: TaskSpacesState::new(Some(initial_tab_key)),
             agent_overlay: AgentOverlayState::new(),
             login_import: LoginImportPopoverState::default(),
+            fingerprint: fingerprint_state,
             session,
             dock: BrowserDockUiState::new(),
             dock_scroll_handle: ScrollHandle::new(),
@@ -1585,6 +1641,13 @@ impl BrowserWorkspace {
     }
 
     pub fn set_orchestrator(&mut self, orchestrator: Arc<BotBrowserOrchestrator>) {
+        if let (Some(mgr), Some(pool)) = (&self.fingerprint_manager, &self.cef_host_pool) {
+            orchestrator.attach_fingerprint_runtime(
+                Arc::clone(mgr),
+                Arc::clone(&self.proxy_bridges),
+                Arc::clone(pool),
+            );
+        }
         self.session_registry
             .set_orchestrator(Arc::clone(&orchestrator));
         self.orchestrator = Some(orchestrator);
@@ -2380,7 +2443,9 @@ impl BrowserWorkspace {
     pub fn is_active_input_masked(&self) -> bool {
         matches!(
             self.active_input,
-            ActiveBrowserInput::AuthPassword | ActiveBrowserInput::SaveLoginPassword
+            ActiveBrowserInput::AuthPassword
+                | ActiveBrowserInput::SaveLoginPassword
+                | ActiveBrowserInput::FpProxyPass
         )
     }
 
@@ -2423,6 +2488,22 @@ impl BrowserWorkspace {
             ActiveBrowserInput::BrowserDockInput => Some((&mut self.dock.draft, true)),
             ActiveBrowserInput::ProfileName => Some((&mut self.recorder.profile_draft, false)),
             ActiveBrowserInput::CookieImport => Some((&mut self.recorder.cookie_import_draft, true)),
+            ActiveBrowserInput::FpProfileName => Some((&mut self.fingerprint.name_draft, false)),
+            ActiveBrowserInput::FpProxyHost => {
+                Some((&mut self.fingerprint.proxy_host_draft, false))
+            }
+            ActiveBrowserInput::FpProxyPort => {
+                Some((&mut self.fingerprint.proxy_port_draft, false))
+            }
+            ActiveBrowserInput::FpProxyUser => {
+                Some((&mut self.fingerprint.proxy_user_draft, false))
+            }
+            ActiveBrowserInput::FpProxyPass => {
+                Some((&mut self.fingerprint.proxy_pass_draft, false))
+            }
+            ActiveBrowserInput::FpTimezone => Some((&mut self.fingerprint.timezone_draft, false)),
+            ActiveBrowserInput::FpLocale => Some((&mut self.fingerprint.locale_draft, false)),
+            ActiveBrowserInput::FpNotes => Some((&mut self.fingerprint.notes_draft, false)),
             ActiveBrowserInput::CopilotPrompt => {
                 Some((&mut self.recorder.copilot_prompt_draft, true))
             }
@@ -2497,6 +2578,14 @@ impl BrowserWorkspace {
             ActiveBrowserInput::BrowserDockInput => self.dock.draft.clone(),
             ActiveBrowserInput::ProfileName => self.recorder.profile_draft.clone(),
             ActiveBrowserInput::CookieImport => self.recorder.cookie_import_draft.clone(),
+            ActiveBrowserInput::FpProfileName => self.fingerprint.name_draft.clone(),
+            ActiveBrowserInput::FpProxyHost => self.fingerprint.proxy_host_draft.clone(),
+            ActiveBrowserInput::FpProxyPort => self.fingerprint.proxy_port_draft.clone(),
+            ActiveBrowserInput::FpProxyUser => self.fingerprint.proxy_user_draft.clone(),
+            ActiveBrowserInput::FpProxyPass => self.fingerprint.proxy_pass_draft.clone(),
+            ActiveBrowserInput::FpTimezone => self.fingerprint.timezone_draft.clone(),
+            ActiveBrowserInput::FpLocale => self.fingerprint.locale_draft.clone(),
+            ActiveBrowserInput::FpNotes => self.fingerprint.notes_draft.clone(),
             ActiveBrowserInput::CopilotPrompt => self.recorder.copilot_prompt_draft.clone(),
             ActiveBrowserInput::DistillName => self.recorder.distill_name_draft.clone(),
             ActiveBrowserInput::DistillVersion => self.recorder.distill_version_draft.clone(),
@@ -2637,6 +2726,8 @@ impl BrowserWorkspace {
         if key == "escape" {
             if self.page_menu_open
                 || self.tab_context_menu_tab_id.is_some()
+                || self.login_import.open
+                || self.fingerprint.switcher_popover_open
                 || self.opencode_ui.has_open_popover()
             {
                 self.close_all_browser_popovers();
@@ -2825,6 +2916,23 @@ impl BrowserWorkspace {
                             self.switch_profile(name, cx);
                         }
                     }
+                    ActiveBrowserInput::FpProfileName => {
+                        self.save_fingerprint_identity(cx);
+                        self.assign_active_input(ActiveBrowserInput::None);
+                    }
+                    ActiveBrowserInput::FpProxyHost
+                    | ActiveBrowserInput::FpProxyPort
+                    | ActiveBrowserInput::FpProxyUser
+                    | ActiveBrowserInput::FpProxyPass => {
+                        self.save_fingerprint_proxy(cx);
+                        self.assign_active_input(ActiveBrowserInput::None);
+                    }
+                    ActiveBrowserInput::FpTimezone
+                    | ActiveBrowserInput::FpLocale
+                    | ActiveBrowserInput::FpNotes => {
+                        self.save_fingerprint_surface(cx);
+                        self.assign_active_input(ActiveBrowserInput::None);
+                    }
                     ActiveBrowserInput::StoreSearch => {
                         self.search_store_apps(cx);
                     }
@@ -2858,6 +2966,27 @@ impl BrowserWorkspace {
                     }
                     ActiveBrowserInput::SaveLoginPassword => {
                         self.assign_active_input(ActiveBrowserInput::SaveLoginUsername);
+                    }
+                    ActiveBrowserInput::FpProxyHost => {
+                        self.set_active_input(ActiveBrowserInput::FpProxyPort, None, cx);
+                    }
+                    ActiveBrowserInput::FpProxyPort => {
+                        self.set_active_input(ActiveBrowserInput::FpProxyUser, None, cx);
+                    }
+                    ActiveBrowserInput::FpProxyUser => {
+                        self.set_active_input(ActiveBrowserInput::FpProxyPass, None, cx);
+                    }
+                    ActiveBrowserInput::FpProxyPass => {
+                        self.set_active_input(ActiveBrowserInput::FpProxyHost, None, cx);
+                    }
+                    ActiveBrowserInput::FpTimezone => {
+                        self.set_active_input(ActiveBrowserInput::FpLocale, None, cx);
+                    }
+                    ActiveBrowserInput::FpLocale => {
+                        self.set_active_input(ActiveBrowserInput::FpNotes, None, cx);
+                    }
+                    ActiveBrowserInput::FpNotes => {
+                        self.set_active_input(ActiveBrowserInput::FpTimezone, None, cx);
                     }
                     ActiveBrowserInput::DistillName => {
                         self.set_active_input(ActiveBrowserInput::DistillVersion, None, cx);
@@ -5548,6 +5677,7 @@ impl BrowserWorkspace {
         self.page_menu_open
             || self.tab_context_menu_tab_id.is_some()
             || self.login_import.open
+            || self.fingerprint.switcher_popover_open
             || self.opencode_ui.has_open_popover()
             || (self.address_suggestions_open && !self.current_address_suggestions().is_empty())
     }
@@ -5556,11 +5686,13 @@ impl BrowserWorkspace {
         let had = self.page_menu_open
             || self.tab_context_menu_tab_id.is_some()
             || self.login_import.open
+            || self.fingerprint.switcher_popover_open
             || self.address_suggestions_open
             || self.opencode_ui.close_popovers();
         self.page_menu_open = false;
         self.tab_context_menu_tab_id = None;
         self.login_import.open = false;
+        self.fingerprint.switcher_popover_open = false;
         self.address_suggestions_open = false;
         self.address_suggestion_active_idx = None;
         had
@@ -9638,7 +9770,7 @@ impl Render for BrowserWorkspace {
         let inspector_body: AnyElement = match self.inspector_tab {
             BrowserInspectorTab::Copilot => render_copilot_tab(self, pal, &lang, cx),
             BrowserInspectorTab::Recorder => render_recorder_tab(self, pal, &lang, cx),
-            BrowserInspectorTab::Session => render_session_tab(self, pal, &lang, cx),
+            BrowserInspectorTab::Session => render_fingerprint_or_session_tab(self, pal, &lang, cx),
             BrowserInspectorTab::Store => render_store_tab(self, pal, &lang, cx),
             BrowserInspectorTab::Design => render_design_mode_tab(self, pal, &lang, cx),
         };

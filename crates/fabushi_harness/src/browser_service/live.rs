@@ -13,11 +13,12 @@ use bot_browser::host_facts::HostFactsCollector;
 use bot_browser::orchestrator::BotBrowserOrchestrator;
 use bot_browser::page_ledger::PageLedgerStore;
 use bot_browser::{
-    BotBrowserError, NormalizedOrigin, validate_and_canonicalize_navigation_url,
-    validate_navigation_dns_ips,
+    BotBrowserError, CefEngineHostPool, FingerprintProfileManager, NormalizedOrigin,
+    ProxyBridgeManager, validate_and_canonicalize_navigation_url, validate_navigation_dns_ips,
 };
 use serde_json::{Value, json};
 
+use super::profiles::BrowserProfilesRuntime;
 use super::rpc::{
     FabushiBrowserRpcHandler, parse_chrome_tab_selector, parse_spaces_params,
     sanitize_browser_rpc_params,
@@ -35,6 +36,7 @@ pub(super) const NO_BROWSER_REMEDIATION: &str = "Start Fabushi Desktop (with bui
 pub struct LiveBrowserRpcService {
     pub(super) config: LiveBrowserRpcConfig,
     pub(super) spaces: Arc<SpaceRegistry>,
+    pub(super) profiles: Arc<BrowserProfilesRuntime>,
     pub(super) extension_hub: Option<Arc<ExtensionHub>>,
     pub(super) orchestrator: Option<Arc<BotBrowserOrchestrator>>,
     pub(super) code_runner: Arc<BrowserCodeRunner>,
@@ -42,6 +44,7 @@ pub struct LiveBrowserRpcService {
 
 impl LiveBrowserRpcService {
     pub fn new(config: LiveBrowserRpcConfig) -> Self {
+        let profiles = Arc::new(BrowserProfilesRuntime::new(config.data_dir.clone()));
         let spaces = Arc::new(SpaceRegistry::open(
             config.data_dir.clone(),
             config.browser_instance_id.clone(),
@@ -49,6 +52,7 @@ impl LiveBrowserRpcService {
         Self {
             config,
             spaces,
+            profiles,
             extension_hub: None,
             orchestrator: None,
             code_runner: Arc::new(BrowserCodeRunner::new()),
@@ -61,7 +65,34 @@ impl LiveBrowserRpcService {
     }
 
     pub fn with_orchestrator(mut self, orchestrator: Arc<BotBrowserOrchestrator>) -> Self {
+        if let Some(mgr) = orchestrator.fingerprint_profile_manager() {
+            self.profiles.set_manager(mgr);
+        }
+        if let Some(bridges) = orchestrator.proxy_bridge_manager() {
+            self.profiles.set_proxy_bridges(bridges);
+        }
+        if let Some(pool) = orchestrator.cef_host_pool() {
+            self.profiles.set_host_pool(pool);
+        }
         self.orchestrator = Some(orchestrator);
+        self
+    }
+
+    pub fn with_fingerprint_profile_manager(
+        self,
+        manager: Arc<FingerprintProfileManager>,
+    ) -> Self {
+        self.profiles.set_manager(manager);
+        self
+    }
+
+    pub fn with_proxy_bridge_manager(self, bridges: Arc<ProxyBridgeManager>) -> Self {
+        self.profiles.set_proxy_bridges(bridges);
+        self
+    }
+
+    pub fn with_cef_host_pool(self, pool: Arc<CefEngineHostPool>) -> Self {
+        self.profiles.set_host_pool(pool);
         self
     }
 
@@ -81,6 +112,10 @@ impl LiveBrowserRpcService {
 
     pub fn ledger_store(&self) -> &Arc<PageLedgerStore> {
         self.spaces.ledger_store()
+    }
+
+    pub fn profiles_runtime(&self) -> &Arc<BrowserProfilesRuntime> {
+        &self.profiles
     }
 
     pub fn extension_hub(&self) -> Option<&Arc<ExtensionHub>> {
@@ -276,6 +311,8 @@ impl LiveBrowserRpcService {
         };
         let cef_available = self.orchestrator.is_some();
         let (spaces, active_space_id) = self.spaces.list_spaces();
+        let active_profile_id = self.spaces.active_space_profile_id();
+        let profiles_count = self.profiles.profiles_count();
         let round_status_line = self.spaces.format_round_status_line(None);
 
         let backend_mode = match (cef_available, ext_connected) {
@@ -302,6 +339,8 @@ impl LiveBrowserRpcService {
             "extension": ext_status,
             "spaces": spaces,
             "active_space_id": active_space_id,
+            "active_profile_id": active_profile_id,
+            "profiles_count": profiles_count,
             "requested_tab_id": requested_tab,
             "round_status_line": round_status_line,
             "remediation": remediation,
@@ -330,7 +369,31 @@ impl LiveBrowserRpcService {
                 }))
             }
             BrowserSpaceAction::Create => {
-                let created = self.spaces.create_space(parsed.name, None)?;
+                if let Some(ref pid) = parsed.profile_id {
+                    let mgr = self.profiles.manager()?;
+                    let rec = mgr
+                        .get_profile(pid)
+                        .map_err(super::profiles_ops::map_profile_err)?;
+                    if matches!(
+                        ctx.caller_scope.trim().to_ascii_lowercase().as_str(),
+                        "bot" | "agent" | "subagent" | "hermes"
+                    ) && !rec.spec.bot_accessible
+                    {
+                        return Err(BrowserRpcError::PermissionDenied(format!(
+                            "fingerprint profile '{pid}' has bot_accessible=false and cannot be bound by bots"
+                        )));
+                    }
+                }
+                let created = self.spaces.create_space_with_profile(
+                    parsed.name,
+                    None,
+                    parsed.profile_id.clone(),
+                )?;
+                if let Some(ref pid) = parsed.profile_id {
+                    if let Ok(mgr) = self.profiles.manager() {
+                        let _ = mgr.bind_space(pid, &created.space_id);
+                    }
+                }
                 let mut navigation_note: Option<String> = None;
                 if let Some(raw_url) = parsed.url.as_deref() {
                     let canonical = self.validate_public_url(raw_url, member_id).await?;
@@ -338,6 +401,11 @@ impl LiveBrowserRpcService {
                         let session_id = self
                             .spaces
                             .resolve_orchestrator_session_id(Some(created.numeric_id), Some("p1"));
+                        if let Some(ref pid) = parsed.profile_id {
+                            self.profiles
+                                .prepare_profile_session(ctx, pid, Some(orch), &session_id)
+                                .await?;
+                        }
                         orch.browser_navigate(&session_id, &canonical)
                             .await
                             .map_err(Self::map_bot_error)?;
@@ -438,6 +506,11 @@ impl FabushiBrowserRpcHandler for LiveBrowserRpcService {
             "browser.snapshot" => self.handle_snapshot(ctx, &safe_params).await,
             "browser.run" => self.handle_run(ctx, &safe_params).await,
             "browser.js" | "browser.code" => self.handle_js(ctx, &safe_params).await,
+            "browser.profiles" => {
+                self.profiles
+                    .handle_rpc(ctx, &safe_params, &self.spaces)
+                    .await
+            }
             "browser.emergency_stop" => self.handle_emergency_stop(ctx, &safe_params).await,
             other => Err(BrowserRpcError::NotFound(format!(
                 "unknown browser RPC method '{other}'"

@@ -336,8 +336,17 @@ pub fn run_browser(
     let adapter_luid = arg("--adapter-luid")
         .and_then(|v| v.split_once(','))
         .and_then(|(high, low)| Some((high.parse::<i32>().ok()?, low.parse::<u32>().ok()?)));
-    // The app's language as Chromium names it (`de`, `zh-CN`): page strings and Accept-Language.
-    let locale = arg("--lang").cloned();
+    // The app's or fingerprint profile's language as Chromium names it (`de`, `zh-CN`, `en-US`):
+    // accepts `--lang`, `--locale`, or `FABUSHI_BROWSER_LOCALE` for per-profile sidecars.
+    let locale = arg("--lang")
+        .or_else(|| arg("--locale"))
+        .cloned()
+        .or_else(|| {
+            std::env::var("FABUSHI_BROWSER_LOCALE")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
     let _cpu_frames = args.iter().any(|a| a == "--cpu-frames");
     // Windows: the D3D11 device frames are copied on (tens of ms) is made beside CEF's start.
     #[cfg(windows)]

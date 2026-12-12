@@ -961,6 +961,7 @@ fn required_scope_for_tool(tool_name: &str) -> Option<&'static str> {
         "fabushi_browser_snapshot" => Some("screen:view"),
         "fabushi_browser_spaces"
         | "fabushi_browser_tabs"
+        | "fabushi_browser_profiles"
         | "fabushi_browser_run"
         | "fabushi_browser_js" => Some("input:control"),
         "fabushi_browser_emergency_stop" => Some("devices:connect"),
@@ -980,6 +981,9 @@ fn redact_sensitive_json_fields(val: &mut Value) {
                         | "content"
                         | "data"
                         | "password"
+                        | "proxy_password"
+                        | "proxy_username"
+                        | "username"
                         | "token"
                         | "secret"
                         | "api_key"
@@ -2531,6 +2535,7 @@ async fn execute_mcp_tool(
         "fabushi_browser_status"
         | "fabushi_browser_spaces"
         | "fabushi_browser_tabs"
+        | "fabushi_browser_profiles"
         | "fabushi_browser_snapshot"
         | "fabushi_browser_run"
         | "fabushi_browser_js"
@@ -2539,6 +2544,7 @@ async fn execute_mcp_tool(
                 "fabushi_browser_status" => "browser.status",
                 "fabushi_browser_spaces" => "browser.spaces",
                 "fabushi_browser_tabs" => "browser.tabs",
+                "fabushi_browser_profiles" => "browser.profiles",
                 "fabushi_browser_snapshot" => "browser.snapshot",
                 "fabushi_browser_run" => "browser.run",
                 "fabushi_browser_js" => "browser.js",
@@ -2621,6 +2627,7 @@ const BUILTIN_MCP_TOOL_NAMES: &[&str] = &[
     "fabushi_browser_status",
     "fabushi_browser_spaces",
     "fabushi_browser_tabs",
+    "fabushi_browser_profiles",
     "fabushi_browser_snapshot",
     "fabushi_browser_run",
     "fabushi_browser_js",
@@ -3027,13 +3034,17 @@ fn fabushi_browser_mcp_tool_definitions() -> Value {
                     "url": {
                         "type": "string",
                         "description": "Optional initial public HTTP(S) URL when creating a TaskSpace."
+                    },
+                    "profile_id": {
+                        "type": "string",
+                        "description": "Optional persistent Fingerprint Profile ID (fp_...) bound to this TaskSpace."
                     }
                 }
             }
         },
         {
             "name": "fabushi_browser_tabs",
-            "description": "List, open, switch, or close tabs across Fabushi built-in CEF TaskSpaces and shared Chrome MV3 extension sessions.",
+            "description": "List, open, switch, or close tabs across Fabushi built-in CEF TaskSpaces and shared Chrome MV3 extension sessions. Pass optional profile_id to launch isolated tabs in a persistent Fingerprint Profile.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3044,12 +3055,91 @@ fn fabushi_browser_mcp_tool_definitions() -> Value {
                     },
                     "space_id": { "type": "string" },
                     "session_id": { "type": "string" },
+                    "profile_id": {
+                        "type": "string",
+                        "description": "Optional persistent Fingerprint Profile ID (fp_...) for isolated CEF execution."
+                    },
                     "tab_id": { "type": "string" },
                     "url": { "type": "string" },
                     "source": {
                         "type": "string",
                         "enum": ["all", "extension", "cef"]
                     },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "fabushi_browser_profiles",
+            "description": "Manage persistent Fabushi Fingerprint Browser profiles (list, templates, get, create, update, delete, clone, regenerate_seed, set_proxy, test_proxy, audit, bind_space, unbind_space, bind_bot, unbind_bot). Proxy credentials are write-only, sealed in Vault, and never returned in responses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "templates",
+                            "get",
+                            "create",
+                            "update",
+                            "delete",
+                            "clone",
+                            "regenerate_seed",
+                            "set_proxy",
+                            "test_proxy",
+                            "audit",
+                            "bind_space",
+                            "unbind_space",
+                            "bind_bot",
+                            "unbind_bot",
+                            "export_e2ee",
+                            "import_e2ee"
+                        ],
+                        "description": "Fingerprint profile operation (default: list)."
+                    },
+                    "profile_id": { "type": "string" },
+                    "source_profile_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "template_id": { "type": "string" },
+                    "os_family": {
+                        "type": "string",
+                        "enum": ["macos", "windows", "linux", "android", "ios"]
+                    },
+                    "include_templates": { "type": "boolean" },
+                    "only_bot_accessible": { "type": "boolean" },
+                    "proxy": {
+                        "type": "object",
+                        "properties": {
+                            "protocol": {
+                                "type": "string",
+                                "enum": ["direct", "http", "https", "socks5", "loopback_tunnel"]
+                            },
+                            "host": { "type": "string" },
+                            "port": { "type": "integer" },
+                            "username": { "type": "string" },
+                            "password": { "type": "string" },
+                            "remote_dns": { "type": "boolean" },
+                            "fail_closed": { "type": "boolean" },
+                            "bypass_list": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "timezone": { "type": "string" },
+                    "locale": { "type": "string" },
+                    "webrtc_mode": {
+                        "type": "string",
+                        "enum": ["disable_non_proxied_udp", "replace_public_ip", "disabled"]
+                    },
+                    "auto_align_geo": { "type": "boolean" },
+                    "probe_exit_ip": { "type": "boolean" },
+                    "notes": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "color_hue": { "type": "integer" },
+                    "bot_accessible": { "type": "boolean" },
+                    "space_id": { "type": "string" },
+                    "bot_id": { "type": "string" },
+                    "remove_storage": { "type": "boolean" },
+                    "copy_proxy_credentials": { "type": "boolean" },
                     "timeout_ms": { "type": "integer" }
                 }
             }
@@ -3132,3 +3222,56 @@ fn fabushi_browser_mcp_tool_definitions() -> Value {
         }
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_mcp_registers_fabushi_browser_profiles_and_redacts_proxy_secrets() {
+        assert_eq!(
+            required_scope_for_tool("fabushi_browser_profiles"),
+            Some("input:control")
+        );
+        assert!(BUILTIN_MCP_TOOL_NAMES.contains(&"fabushi_browser_profiles"));
+
+        let defs = fabushi_browser_mcp_tool_definitions();
+        let arr = defs.as_array().expect("browser MCP defs array");
+        let profiles_def = arr
+            .iter()
+            .find(|t| t["name"] == "fabushi_browser_profiles")
+            .expect("fabushi_browser_profiles schema present");
+        assert!(profiles_def["inputSchema"]["properties"]["action"].is_object());
+        assert!(profiles_def["inputSchema"]["properties"]["proxy"].is_object());
+
+        let spaces_def = arr
+            .iter()
+            .find(|t| t["name"] == "fabushi_browser_spaces")
+            .expect("fabushi_browser_spaces");
+        assert!(spaces_def["inputSchema"]["properties"]["profile_id"].is_object());
+        let tabs_def = arr
+            .iter()
+            .find(|t| t["name"] == "fabushi_browser_tabs")
+            .expect("fabushi_browser_tabs");
+        assert!(tabs_def["inputSchema"]["properties"]["profile_id"].is_object());
+
+        let mut sample = json!({
+            "action": "set_proxy",
+            "profile_id": "fp_123",
+            "proxy": {
+                "protocol": "socks5",
+                "host": "proxy.example.com",
+                "port": 1080,
+                "username": "alice",
+                "password": "super-secret-password"
+            },
+            "proxy_password": "another-secret-password"
+        });
+        redact_sensitive_json_fields(&mut sample);
+        let serialized = serde_json::to_string(&sample).unwrap();
+        assert!(!serialized.contains("super-secret-password"));
+        assert!(!serialized.contains("another-secret-password"));
+        assert!(!serialized.contains("alice"));
+    }
+}
+

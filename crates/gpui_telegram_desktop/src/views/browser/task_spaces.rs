@@ -13,7 +13,9 @@ use gpui::*;
 
 use crate::theme::openbot_palette::OpenBotPalette;
 use crate::theme::TdesktopThemePalette;
-use crate::views::browser::openbot_browser_chrome::{openbot_browser_icon, OpenBotBrowserIcon};
+use crate::views::browser::openbot_browser_chrome::{
+    browser_profile_hue_color, openbot_browser_icon, OpenBotBrowserIcon,
+};
 use crate::views::browser::workspace::BrowserWorkspace;
 
 /// Canonical identifier for the user's personal browsing space (`我的空间`).
@@ -172,6 +174,9 @@ pub struct TaskSpaceEntry {
     pub tab_origins: BTreeMap<String, TaskTabOrigin>,
     pub active_tab_id: Option<String>,
     pub updated_at_ms: u64,
+    pub profile_id: Option<String>,
+    pub profile_label: Option<String>,
+    pub profile_hue: Option<u16>,
 }
 
 impl TaskSpaceEntry {
@@ -237,6 +242,9 @@ impl TaskSpacesState {
             tab_origins,
             active_tab_id: initial_user_tab_id,
             updated_at_ms: 0,
+            profile_id: None,
+            profile_label: None,
+            profile_hue: None,
         };
         Self {
             spaces: vec![user_space],
@@ -260,8 +268,35 @@ impl TaskSpacesState {
                     tab_origins: BTreeMap::new(),
                     active_tab_id: None,
                     updated_at_ms: 0,
+                    profile_id: None,
+                    profile_label: None,
+                    profile_hue: None,
                 },
             );
+        }
+    }
+
+    /// Associates or clears a fingerprint profile badge on `space_id`.
+    pub fn set_space_profile(
+        &mut self,
+        space_id: &str,
+        profile_id: Option<String>,
+        profile_label: Option<String>,
+        profile_hue: Option<u16>,
+    ) {
+        if let Some(space) = self.spaces.iter_mut().find(|s| s.id == space_id) {
+            space.profile_id = profile_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "default");
+            if space.profile_id.is_some() {
+                space.profile_label = profile_label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                space.profile_hue = profile_hue.map(|h| h % 360);
+            } else {
+                space.profile_label = None;
+                space.profile_hue = None;
+            }
         }
     }
 
@@ -489,6 +524,9 @@ impl TaskSpacesState {
                 tab_origins: origins,
                 active_tab_id,
                 updated_at_ms: now_ms,
+                profile_id: None,
+                profile_label: None,
+                profile_hue: None,
             });
         }
     }
@@ -1119,6 +1157,46 @@ impl BrowserWorkspace {
                     .text_color(ob.text_muted())
                     .child(user_space.tab_count().to_string()),
             )
+            .when_some(
+                user_space.profile_id.as_deref().filter(|id| *id != "default"),
+                |pill, pid| {
+                    let hue_col = user_space
+                        .profile_hue
+                        .map(|h| browser_profile_hue_color(h, ob))
+                        .unwrap_or_else(|| ob.accent());
+                    let label = user_space
+                        .profile_label
+                        .clone()
+                        .unwrap_or_else(|| pid.to_string());
+                    pill.child(
+                        div()
+                            .px(px(5.5))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(ob.bg_surface_raised())
+                            .border_1()
+                            .border_color(Rgba {
+                                r: hue_col.r,
+                                g: hue_col.g,
+                                b: hue_col.b,
+                                a: 0.42,
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(hue_col))
+                            .child(
+                                div()
+                                    .max_w(px(72.0))
+                                    .truncate()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_secondary())
+                                    .child(label),
+                            ),
+                    )
+                },
+            )
             .when(user_active && running_agents > 0, |pill| {
                 pill.child(
                     div()
@@ -1229,6 +1307,47 @@ impl BrowserWorkspace {
                             .text_size(px(10.0))
                             .text_color(ob.text_muted())
                             .child(space.tab_count().to_string()),
+                    )
+                    // Optional bound fingerprint profile micro-pill
+                    .when_some(
+                        space.profile_id.as_deref().filter(|id| *id != "default"),
+                        |el, pid| {
+                            let hue_col = space
+                                .profile_hue
+                                .map(|h| browser_profile_hue_color(h, ob))
+                                .unwrap_or_else(|| ob.accent());
+                            let label = space
+                                .profile_label
+                                .clone()
+                                .unwrap_or_else(|| pid.to_string());
+                            el.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(0.5))
+                                    .rounded_full()
+                                    .bg(ob.bg_surface_raised())
+                                    .border_1()
+                                    .border_color(Rgba {
+                                        r: hue_col.r,
+                                        g: hue_col.g,
+                                        b: hue_col.b,
+                                        a: 0.42,
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.5))
+                                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(hue_col))
+                                    .child(
+                                        div()
+                                            .max_w(px(64.0))
+                                            .truncate()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ob.text_secondary())
+                                            .child(label),
+                                    ),
+                            )
+                        },
                     )
                     // Live 3-6 word action pill
                     .child(

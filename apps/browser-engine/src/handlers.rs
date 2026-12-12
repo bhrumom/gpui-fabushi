@@ -218,6 +218,7 @@ wrap_render_handler! {
     pub struct TabRenderHandler {
         tab_id: u64,
         view_state: Arc<Mutex<ViewRectState>>,
+        fingerprint_screen: Arc<Mutex<Option<browser_policy::ScreenGeometrySpec>>>,
         mach_port: Arc<AtomicU32>,
         out_tx: Output,
         frame_seq: Arc<AtomicU64>,
@@ -229,6 +230,26 @@ wrap_render_handler! {
     }
 
     impl RenderHandler {
+        fn root_screen_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) -> i32 {
+            let Some(rect) = rect else { return 0 };
+            let Some(s) = self.fingerprint_screen.lock().unwrap().clone() else {
+                return 0;
+            };
+            let (view_w, view_h) = {
+                let v = self.view_state.lock().unwrap();
+                (
+                    v.width_pt.round().max(1.0) as u32,
+                    v.height_pt.round().max(1.0) as u32,
+                )
+            };
+            let (outer_w, outer_h) = s.outer_dimensions_for_inner(view_w, view_h);
+            rect.x = s.window_x;
+            rect.y = s.window_y;
+            rect.width = outer_w.max(1) as i32;
+            rect.height = outer_h.max(1) as i32;
+            1
+        }
+
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             let Some(rect) = rect else { return };
             let v = self.view_state.lock().unwrap();
@@ -240,6 +261,31 @@ wrap_render_handler! {
 
         fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> i32 {
             let Some(info) = info else { return 0 };
+            if let Some(s) = self.fingerprint_screen.lock().unwrap().clone() {
+                let dpr = if s.device_scale_factor.is_finite() && s.device_scale_factor > 0.0 {
+                    s.device_scale_factor.clamp(0.5, 4.0) as f32
+                } else {
+                    1.0
+                };
+                let depth = if s.color_depth > 0 { i32::from(s.color_depth) } else { 24 };
+                info.device_scale_factor = dpr;
+                info.depth = depth;
+                info.depth_per_component = 8;
+                info.is_monochrome = 0;
+                info.rect = Rect {
+                    x: 0,
+                    y: 0,
+                    width: s.width.max(1) as i32,
+                    height: s.height.max(1) as i32,
+                };
+                info.available_rect = Rect {
+                    x: s.avail_x,
+                    y: s.avail_y,
+                    width: s.avail_width.max(1) as i32,
+                    height: s.avail_height.max(1) as i32,
+                };
+                return 1;
+            }
             let v = self.view_state.lock().unwrap();
             let r = Rect {
                 x: 0,

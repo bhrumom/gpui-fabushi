@@ -130,6 +130,7 @@ impl EngineManager {
                         allow_ext,
                         tab.is_popup,
                         None,
+                        tab.fingerprint,
                     );
                     if !self.tabs.contains_key(&tab_id) {
                         self.release_tab_context(tab_id);

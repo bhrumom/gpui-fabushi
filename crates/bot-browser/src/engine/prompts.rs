@@ -156,6 +156,14 @@ impl PermissionScope {
                     Self::Session(sid.to_owned())
                 }
             }
+            ContextKind::FingerprintProfile { profile_id, .. } => {
+                let pid = profile_id.trim();
+                if pid.is_empty() {
+                    Self::VisitOnly
+                } else {
+                    Self::Session(format!("profile:{pid}"))
+                }
+            }
             ContextKind::Preview { .. } | ContextKind::Artifact { .. } | ContextKind::Private => {
                 Self::VisitOnly
             }

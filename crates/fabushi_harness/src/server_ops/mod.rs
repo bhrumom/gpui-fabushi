@@ -143,7 +143,7 @@ impl FabushiServerOps {
         params: Value,
         browser_ctx: Option<&BrowserRpcContext>,
     ) -> Result<Value, ServerOpsError> {
-        const SUPPORTED_METHODS: &str = "harness.summary, status.get, bots.list, bots.create, bots.delete, groups.list, worktrees.list, artifacts.list, orchestration.runs.list, hosts.list, profile.get, profile.set, browser.status, browser.spaces, browser.tabs, browser.snapshot, browser.run, browser.js, browser.code, browser.emergency_stop";
+        const SUPPORTED_METHODS: &str = "harness.summary, status.get, bots.list, bots.create, bots.delete, groups.list, worktrees.list, artifacts.list, orchestration.runs.list, hosts.list, profile.get, profile.set, browser.status, browser.spaces, browser.tabs, browser.snapshot, browser.run, browser.js, browser.code, browser.profiles, browser.emergency_stop";
         let started = std::time::Instant::now();
         let method_clean = method.trim();
         if method_clean.is_empty() {

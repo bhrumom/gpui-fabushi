@@ -78,13 +78,41 @@ wrap_frame_handler! {
     }
 }
 
-/// `extra_info` for a new browser: born print-gated, every frame's context locks `window.print`
-/// in the renderer before any page script (`opencode_browser_engine_helper::lock_print`), which
-/// no CDP-attached script can race (#662-B1).
-pub fn print_gate_info(gated: bool) -> Option<DictionaryValue> {
-    let dict = cef::dictionary_value_create().filter(|_| gated)?;
-    dict.set_bool(Some(&CefString::from("opencode.print_gated")), 1);
+/// `extra_info` for a new browser passed to `cef::browser_host_create_browser_sync`:
+/// - `"opencode.print_gated"`: locks `window.print` before any page script (#662-B1).
+/// - `"fabushi.fingerprint_json"`: serialized `browser_policy::FingerprintProfileSpec` for early
+///   V8 stealth injection inside `HelperRenderProcessHandler::on_context_created`.
+pub fn browser_extra_info(
+    print_gated: bool,
+    fingerprint_json: Option<&str>,
+) -> Option<DictionaryValue> {
+    let fp = fingerprint_json.filter(|s| !s.is_empty());
+    if !print_gated && fp.is_none() {
+        return None;
+    }
+    let dict = cef::dictionary_value_create()?;
+    if print_gated {
+        dict.set_bool(Some(&CefString::from("opencode.print_gated")), 1);
+    }
+    if let Some(json) = fp {
+        dict.set_string(
+            Some(&CefString::from("fabushi.fingerprint_json")),
+            Some(&CefString::from(json)),
+        );
+    }
     Some(dict)
+}
+
+/// Pushes an updated serialized `FingerprintProfileSpec` to the tab's renderer process so
+/// newly created V8 contexts pick up live `HostMsg::UpdateTabFingerprint` changes.
+pub(crate) fn send_update_fingerprint(frame: &Frame, fingerprint_json: &str) {
+    if let Some(mut msg) =
+        cef::process_message_create(Some(&CefString::from("fabushi.update_fingerprint")))
+        && let Some(args) = msg.argument_list()
+    {
+        args.set_string(0, Some(&CefString::from(fingerprint_json)));
+        frame.send_process_message(sys::cef_process_id_t::PID_RENDERER.into(), Some(&mut msg));
+    }
 }
 
 /// Chrome's own browser commands that remain refused even in opt-in daily-driver mode because

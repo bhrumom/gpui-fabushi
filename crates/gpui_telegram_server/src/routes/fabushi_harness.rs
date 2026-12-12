@@ -337,12 +337,28 @@ pub(crate) fn ensure_user_browser_rpc(
                 &key_store,
             ) {
                 Ok(vault) => {
+                    let vault = Arc::new(vault);
                     let orch = Arc::new(bot_browser::orchestrator::BotBrowserOrchestrator::new(
                         bot_browser::orchestrator::OrchestratorConfig::new(
                             browser_dir.join("orchestrator"),
                         ),
-                        Arc::new(vault),
+                        Arc::clone(&vault),
                     ));
+                    if let Ok(profile_mgr) =
+                        bot_browser::FingerprintProfileManager::open(&browser_dir, Arc::clone(&vault))
+                    {
+                        let profile_mgr = Arc::new(profile_mgr);
+                        let bridges = Arc::new(bot_browser::ProxyBridgeManager::new());
+                        let pool = Arc::new(bot_browser::CefEngineHostPool::new(
+                            &browser_dir,
+                            bot_browser::engine::engine_root_dir(&browser_dir),
+                        ));
+                        orch.attach_fingerprint_runtime(
+                            Arc::clone(&profile_mgr),
+                            Arc::clone(&bridges),
+                            Arc::clone(&pool),
+                        );
+                    }
                     service = service.with_orchestrator(orch);
                 }
                 Err(err) => {
@@ -389,6 +405,202 @@ pub async fn handle_rpc(
                 .into_response()
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BrowserProfilesListQuery {
+    os_family: Option<String>,
+    bot_id: Option<String>,
+    only_bot_accessible: Option<bool>,
+    include_templates: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BrowserProfileDeleteQuery {
+    remove_storage: Option<bool>,
+}
+
+fn parse_optional_json_object(body: &Bytes) -> Result<serde_json::Map<String, Value>, Response> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(serde_json::Map::new());
+    }
+    let val: Value = serde_json::from_slice(body).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "code": "invalid_json",
+                    "message": format!("Invalid JSON body: {err}"),
+                }
+            })),
+        )
+            .into_response()
+    })?;
+    match val {
+        Value::Object(map) => Ok(map),
+        Value::Null => Ok(serde_json::Map::new()),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "code": "invalid_argument",
+                    "message": "Request body must be a JSON object",
+                }
+            })),
+        )
+            .into_response()),
+    }
+}
+
+async fn dispatch_browser_profiles_rest(
+    auth: AuthBearer,
+    state: &AppState,
+    params: Value,
+    success_status: StatusCode,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
+    let handler = ensure_user_browser_rpc(state, &ws);
+    let browser_ctx = fabushi_harness::browser_service::BrowserRpcContext::new(
+        auth.user_id.raw().to_string(),
+        "http_rest",
+    );
+    match handler
+        .handle_browser_rpc(&browser_ctx, "browser.profiles", params)
+        .await
+    {
+        Ok(result) => (success_status, Json(result)).into_response(),
+        Err(err) => {
+            let status = StatusCode::from_u16(err.http_status_code())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (
+                status,
+                Json(json!({
+                    "error": {
+                        "code": err.code(),
+                        "message": fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 512),
+                        "remediation": err.remediation(),
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn browser_profiles_list(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BrowserProfilesListQuery>,
+) -> Response {
+    let mut map = serde_json::Map::new();
+    map.insert("action".to_string(), json!("list"));
+    if let Some(os) = query.os_family {
+        map.insert("os_family".to_string(), json!(os));
+    }
+    if let Some(bid) = query.bot_id {
+        map.insert("bot_id".to_string(), json!(bid));
+    }
+    if let Some(only) = query.only_bot_accessible {
+        map.insert("only_bot_accessible".to_string(), json!(only));
+    }
+    if let Some(inc) = query.include_templates {
+        map.insert("include_templates".to_string(), json!(inc));
+    }
+    dispatch_browser_profiles_rest(auth, &state, Value::Object(map), StatusCode::OK).await
+}
+
+async fn browser_profiles_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let mut map = match parse_optional_json_object(&body) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    map.insert("action".to_string(), json!("create"));
+    dispatch_browser_profiles_rest(auth, &state, Value::Object(map), StatusCode::CREATED).await
+}
+
+async fn browser_profiles_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(profile_id): Path<String>,
+) -> Response {
+    dispatch_browser_profiles_rest(
+        auth,
+        &state,
+        json!({ "action": "get", "profile_id": profile_id }),
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn browser_profiles_patch(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(profile_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let mut map = match parse_optional_json_object(&body) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    map.insert("action".to_string(), json!("update"));
+    map.insert("profile_id".to_string(), json!(profile_id));
+    dispatch_browser_profiles_rest(auth, &state, Value::Object(map), StatusCode::OK).await
+}
+
+async fn browser_profiles_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(profile_id): Path<String>,
+    Query(query): Query<BrowserProfileDeleteQuery>,
+) -> Response {
+    dispatch_browser_profiles_rest(
+        auth,
+        &state,
+        json!({
+            "action": "delete",
+            "profile_id": profile_id,
+            "remove_storage": query.remove_storage.unwrap_or(false),
+        }),
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn browser_profiles_test_proxy(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(profile_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let mut map = match parse_optional_json_object(&body) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    map.insert("action".to_string(), json!("test_proxy"));
+    map.insert("profile_id".to_string(), json!(profile_id));
+    dispatch_browser_profiles_rest(auth, &state, Value::Object(map), StatusCode::OK).await
+}
+
+async fn browser_profiles_audit(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(profile_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let mut map = match parse_optional_json_object(&body) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    map.insert("action".to_string(), json!("audit"));
+    map.insert("profile_id".to_string(), json!(profile_id));
+    dispatch_browser_profiles_rest(auth, &state, Value::Object(map), StatusCode::OK).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2916,6 +3128,25 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route("/api/v1/fabushi/harness/overview", get(harness_overview))
         .route("/api/v1/fabushi/harness/tools", get(harness_tools_list))
         .route("/api/v1/fabushi/rpc", post(handle_rpc))
+        // Fingerprint Browser Profiles (AuthBearer-gated thin aliases over browser.profiles RPC)
+        .route(
+            "/api/v1/fabushi/browser/profiles",
+            get(browser_profiles_list).post(browser_profiles_create),
+        )
+        .route(
+            "/api/v1/fabushi/browser/profiles/{profile_id}",
+            get(browser_profiles_get)
+                .patch(browser_profiles_patch)
+                .delete(browser_profiles_delete),
+        )
+        .route(
+            "/api/v1/fabushi/browser/profiles/{profile_id}/test-proxy",
+            post(browser_profiles_test_proxy),
+        )
+        .route(
+            "/api/v1/fabushi/browser/profiles/{profile_id}/audit",
+            post(browser_profiles_audit),
+        )
         // Personal Editorial Feed ("动态")
         .route("/api/v1/fabushi/feed", get(feed_snapshot_get))
         .route("/api/v1/fabushi/feed/generate", post(feed_generate_post))
@@ -4159,5 +4390,151 @@ mod tests {
         )
         .await;
         assert_eq!(missing_dismiss.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn browser_profiles_rest_and_rpc_auth_crud_redaction_and_ssrf() {
+        let state = Arc::new(AppState::new(ServerConfig::default()));
+        let app = build_router_with_state(Arc::clone(&state));
+
+        // 1. AuthBearer strictly required
+        let unauth = send_req(&app, Method::GET, "/api/v1/fabushi/browser/profiles", None, None).await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let auth = format!("Bearer {}", issue_test_bearer(&app, "fp_rest_user").await);
+
+        // 2. Create proxied profile via REST POST /api/v1/fabushi/browser/profiles
+        let secret_pass = "RestVaultSecretPass#88";
+        let create_body = json!({
+            "name": "REST Storefront A",
+            "template_id": "macos_15_m3_pro",
+            "proxy": {
+                "protocol": "socks5",
+                "host": "rest-proxy.example.com",
+                "port": 1080,
+                "username": "rest_user",
+                "password": secret_pass
+            },
+            "timezone": "America/New_York",
+            "locale": "en-US"
+        })
+        .to_string();
+        let created = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/browser/profiles",
+            Some(&auth),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_json = read_json(created).await;
+        assert_eq!(created_json["ok"], true);
+        assert!(!serde_json::to_string(&created_json).unwrap().contains(secret_pass));
+        let pid = created_json["profile"]["profile_id"]
+            .as_str()
+            .expect("profile_id")
+            .to_string();
+
+        // 3. List, Get, Patch, Audit via REST aliases
+        let listed = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/browser/profiles?include_templates=true",
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_json = read_json(listed).await;
+        assert_eq!(listed_json["count"], 1);
+        assert_eq!(listed_json["templates"].as_array().map(Vec::len), Some(13));
+
+        let fetched = send_req(
+            &app,
+            Method::GET,
+            &format!("/api/v1/fabushi/browser/profiles/{pid}"),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(fetched.status(), StatusCode::OK);
+        assert_eq!(read_json(fetched).await["profile"]["name"], "REST Storefront A");
+
+        let patched = send_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/fabushi/browser/profiles/{pid}"),
+            Some(&auth),
+            Some(r#"{"notes":"patched via REST","webrtc_mode":"disabled"}"#),
+        )
+        .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        let patched_json = read_json(patched).await;
+        assert_eq!(patched_json["profile"]["notes"], "patched via REST");
+        assert_eq!(patched_json["profile"]["webrtc_mode"], "disabled");
+
+        let audited = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/browser/profiles/{pid}/audit"),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(audited.status(), StatusCode::OK);
+        assert!(read_json(audited).await["score"].as_u64().unwrap_or(0) >= 85);
+
+        // 4. Unified RPC /api/v1/fabushi/rpc handles browser.profiles directly
+        let rpc_body = json!({
+            "method": "browser.profiles",
+            "params": { "action": "templates", "os_family": "linux" }
+        })
+        .to_string();
+        let rpc_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/rpc",
+            Some(&auth),
+            Some(&rpc_body),
+        )
+        .await;
+        assert_eq!(rpc_resp.status(), StatusCode::OK);
+        let rpc_json = read_json(rpc_resp).await;
+        assert_eq!(rpc_json["ok"], true);
+        assert!(rpc_json["result"]["count"].as_u64().unwrap_or(0) >= 2);
+
+        // 5. Reject privilege escalation & private proxy SSRF with 403
+        let bad_priv = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/browser/profiles",
+            Some(&auth),
+            Some(r#"{"name":"SSRF","proxy":{"protocol":"socks5","host":"169.254.169.254","port":1080}}"#),
+        )
+        .await;
+        assert_eq!(bad_priv.status(), StatusCode::FORBIDDEN);
+
+        let bad_key = send_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/fabushi/browser/profiles/{pid}"),
+            Some(&auth),
+            Some(r#"{"bypass_proxy_policy":true}"#),
+        )
+        .await;
+        assert_eq!(bad_key.status(), StatusCode::FORBIDDEN);
+
+        // 6. Delete via REST
+        let deleted = send_req(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/fabushi/browser/profiles/{pid}?remove_storage=true"),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(read_json(deleted).await["deleted"], true);
     }
 }

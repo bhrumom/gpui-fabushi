@@ -173,6 +173,12 @@ pub use brand::{
     ResolvedEnvVar, ResolvedPath,
 };
 pub use browser_facts::{BrowserHostFacts, HostFactsCollector};
+pub use browser_service::{
+    BROWSER_PROFILE_BM25_TAGS, BROWSER_PROFILE_MUTATING_TOOLS, BROWSER_PROFILE_READONLY_TOOLS,
+    BROWSER_PROFILE_TOOL_NAMES, BrowserProfileToolSpec, BrowserProfilesRuntime,
+    browser_profile_tool_specs, is_browser_profile_tool,
+    register_browser_profile_tools_into_catalog,
+};
 pub use engine::{
     AgentMailbox, DagError, DagExecutionPlan, DagRunReport, DagTaskNode, DagTaskSpec,
     DagTaskStatus, DagWorkerContext, DagWorkerExecutor, EngineError, FabushiAgentEngine,

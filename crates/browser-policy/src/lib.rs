@@ -19,6 +19,16 @@
 mod app_links;
 pub mod design_mode;
 mod download;
+pub mod fingerprint;
+pub mod fingerprint_audit;
+mod fingerprint_audit_env;
+mod fingerprint_audit_identity;
+mod fingerprint_proxy;
+pub mod fingerprint_runtime;
+mod fingerprint_seed;
+mod fingerprint_stealth_js;
+pub mod fingerprint_templates;
+mod fingerprint_templates_data;
 mod local_fs;
 mod local_path;
 mod origin_policy;
@@ -39,6 +49,26 @@ pub use download::{
     MAX_DOWNLOAD_NAME_CHARS, download_url_allowed, is_bidi_control, is_dangerous_download,
     is_dangerous_download_extension, is_dangerous_download_mime, sanitize_download_mime,
     sanitize_download_name,
+};
+pub use fingerprint::{
+    FingerprintProfileSpec, FontPolicySpec, HardwareSpec, LocaleGeoSpec, MediaDevicesSpec,
+    NoiseMode, OsFamily, ProxyProfileSpec, ProxyProtocol, ScreenGeometrySpec, UserAgentBrandSpec,
+    UserAgentMetadataSpec, WebGlSpec, WebRtcPolicyMode, build_chromium_ua_brands,
+    derive_domain_seed, derive_seed_hex_from_bytes, derive_stable_media_device_id,
+    derive_sub_seed_hex, deterministic_signed_noise, deterministic_unit_f64,
+    is_valid_noise_seed_hex, rewrite_ua_chromium_major,
+};
+pub use fingerprint_audit::{
+    AuditGrade, AuditSeverity, ExitGeoHint, FingerprintAuditFinding, FingerprintAuditReport,
+    ProxyValidationError, audit_fingerprint_profile, validate_account_proxy_spec,
+};
+pub use fingerprint_runtime::{
+    CdpOverrideCommand, build_fingerprint_cdp_commands, build_fingerprint_stealth_js,
+};
+pub use fingerprint_templates::{
+    CURATED_FINGERPRINT_TEMPLATES, FingerprintTemplateDescriptor, FingerprintTemplateError,
+    FingerprintTemplateSummary, find_template, instantiate_template, list_template_summaries,
+    select_template_for_os, standard_font_families_for_os,
 };
 pub use local_fs::{
     LocalPathError, VerifiedLocalPath, is_local_fixed_drive, is_macos_bundle, resolve_local_root,

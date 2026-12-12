@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.60.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面演进为 Fabushi Bot-First 指纹浏览器架构（内置 CEF 156 引擎 Revision 12）：内置 13 套真实硬件设备模板（macOS Apple Silicon、Windows 11 RTX / Intel Iris、Linux 桌面端与移动端），采用 256-bit 确定性种子驱动的 V8 隐身脚本注入（Canvas / WebGL / Audio / ClientRects / 字体 / Navigator / Client Hints）与离屏渲染（OSR）屏幕几何同步，并为每个环境提供磁盘级独立持久化配置文件与 Cookie/权限隔离。",
+            "新增本地认证代理桥接引擎：支持 Direct、HTTP、HTTPS（原生 `tokio-rustls` TLS 封装防凭据明文泄露）与 SOCKS5（强制 `ATYP=0x03` 远端 DNS 解析）上游代理，代理凭据由 OS Keyring / `CredentialVault` 加密托管，内置防 DNS 重绑定公网 IP 校验、失败即阻断（Fail-Closed）防真实 IP 泄漏机制，以及出口 IP 地理位置探针与时区/语言/地理坐标一键对齐。",
+            "新增 0–100 分指纹一致性审计器（Consistency Auditor）与全链路 Bot/AI 编程控制面：实时检测 UA / Client Hints / WebGL / 屏幕 / 时区 / WebRTC / 出口 IP 矛盾并给出可执行修复建议；新增 4 个原生 AI 工具（`browser_profile_list`、`browser_profile_create`、`browser_profile_manage`、`browser_profile_audit`）及首轮意图触发，并在 `browser_tabs`、`browser_subagent`、Agent Space、CLI（`fabushi browser profiles`）、Official MCP（`fabushi_browser_profiles`）与 `/api/v1/fabushi/browser/profiles/*` REST 接口全线贯通。",
+            "全新推出桌面端指纹工作台（Fingerprint Studio）与「设置 → 浏览器 → 指纹浏览器环境」管理专区：顶栏环境胶囊实时呈现环境色标、硬件/出口国家徽章、代理连通状态点与审计评分，支持悬浮快切弹窗、右侧抽屉「指纹配置 / Cookie 与保险箱」双子视图（预设 / 代理 / 指纹表面 / 审计）、Agent Space 环境绑定微标，以及基于端到端加密（E2EE）保险箱的跨设备指纹环境同步。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "新增按环境隔离的 CEF 156 宿主进程池（LRU 并发上限与空闲自动回收），并在退出移动设备模拟时自动恢复当前指纹环境的 UA、Client Hints 与触控参数，避免回退泄露宿主机默认特征。",
+            "全面加固代理凭据与工具权限边界：代理密码采用保险箱只写存储、界面掩码输入、内存自动清零与日志/RPC/MCP/AI 输出全链路脱敏；子代理严格禁止调用修改类指纹工具并强制遵守 `bot_accessible` 访问隔离。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Evolved the built-in browser into the Fabushi Bot-First Fingerprint Browser (CEF 156 Engine Revision 12): ships 13 curated real-world device templates (macOS Apple Silicon, Windows 11 RTX / Intel Iris, Linux desktop, and mobile) with deterministic 256-bit seeded V8 stealth injection (Canvas, WebGL, Audio, ClientRects, Fonts, Navigator, and Client Hints), OSR screen geometry alignment, and persistent per-profile isolated disk storage, cookies, and permission scopes.",
+            "Added the authenticated local proxy bridge: supports Direct, HTTP, HTTPS (native `tokio-rustls` TLS wrapping preventing plaintext proxy auth), and SOCKS5 (strict `ATYP=0x03` remote DNS) upstreams with OS Keyring / `CredentialVault`-sealed credentials, DNS-rebinding public-IP validation, fail-closed leak protection, and live exit-IP geolocation probing with one-click timezone, locale, and geolocation alignment.",
+            "Added a 0–100 Fingerprint Consistency Auditor and full Bot/AI automation surface: inspects UA, Client Hints, WebGL, screen, timezone, WebRTC, and proxy exit-geo coherence with actionable auto-fix hints; exposes 4 native AI tools (`browser_profile_list`, `browser_profile_create`, `browser_profile_manage`, `browser_profile_audit`) with Turn-1 discovery, `profile_id` routing across `browser_tabs`, `browser_subagent`, and Agent Spaces, plus `fabushi browser profiles` CLI commands, `fabushi_browser_profiles` Official MCP tool, and `/api/v1/fabushi/browser/profiles/*` REST endpoints.",
+            "Introduced Desktop Fingerprint Studio and the Settings -> Browser -> Fingerprint Profiles manager: upgraded the top-bar profile pill with live proxy health dot and audit score, added a floating quick-switcher popover, segmented right-drawer `Profiles` inspector (Fingerprint Studio `Presets | Proxy | Surface | Audit` alongside `Cookies & Vault`), Agent Space profile badges, and end-to-end encrypted (`E2EE`) cross-device fingerprint profile sync."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Added per-profile CEF 156 engine host pooling with LRU concurrency limits and idle teardown, and updated emulation toggles so returning to desktop mode restores the active profile's UA, Client Hints, and touch properties instead of falling back to host defaults.",
+            "Hardened credential and agent trust boundaries end to end: proxy passwords are write-only in `CredentialVault`, masked in UI, zeroized in memory, and redacted across SQLite, RPC, CLI, MCP, and AI tool output; mutating profile tools remain blocked for subagents while strictly enforcing `bot_accessible` isolation."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.59.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.59.0",

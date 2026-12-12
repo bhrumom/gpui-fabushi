@@ -31,8 +31,7 @@ use crate::views::browser::engine_surface::{
     format_download_bytes, format_download_dir_display, format_download_error_text,
 };
 use crate::views::browser::openbot_browser_chrome::{
-    browser_profile_hue_color, openbot_browser_icon, render_browser_owner_avatar,
-    OpenBotBrowserIcon,
+    openbot_browser_icon, render_browser_owner_avatar, OpenBotBrowserIcon,
 };
 use crate::views::browser::openbot_session::{
     browser_completion, browser_display_url, browser_shortcut_glyph, BrowserShortcutName,
@@ -704,17 +703,7 @@ impl BrowserWorkspace {
             .when_some(saved_logins_btn, |row, btn| row.child(btn))
             .when_some(bookmark_btn, |row, btn| row.child(btn));
 
-        let show_profile_pill = self.active_profile_id != "default"
-            || active_tab.is_some_and(|t| t.proxy_name.is_some());
-        let profile_label = if let Some(proxy) = active_tab.and_then(|t| t.proxy_name.as_deref()) {
-            format!("{} · {proxy}", self.active_profile_id)
-        } else {
-            self.active_profile_id.clone()
-        };
-        let profile_dot_color = active_tab
-            .and_then(|t| t.profile_hue)
-            .map(|h| browser_profile_hue_color(h, ob))
-            .unwrap_or_else(|| ob.accent());
+        let profile_pill = self.render_fingerprint_profile_pill(ob, is_zh, cx);
 
         // OpenCode right-side controls: Inspect / Select Element + circular `...` Options trigger (`panel.luau:371-395`).
         let inspect_btn = nav_btn(
@@ -859,38 +848,7 @@ impl BrowserWorkspace {
                     .justify_center()
                     .child(capsule),
             )
-            .when(show_profile_pill, |row| {
-                row.child(
-                    div()
-                        .id("browser-profile-pill")
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .rounded_full()
-                        .bg(ob.bg_control())
-                        .border_1()
-                        .border_color(ob.border_hairline())
-                        .hover(|s| s.bg(ob.bg_control_hover()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.inspector_open = true;
-                                this.set_inspector_tab(BrowserInspectorTab::Session, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(profile_dot_color))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(ob.text_secondary())
-                                .child(profile_label),
-                        ),
-                )
-            })
+            .child(profile_pill)
             .when(is_recording, |row| {
                 row.child(
                     div()

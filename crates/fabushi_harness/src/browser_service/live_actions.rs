@@ -41,6 +41,7 @@ impl LiveBrowserRpcService {
                         for t in sp.tabs {
                             tabs.push(json!({
                                 "space_id": sp.space_id,
+                                "profile_id": sp.profile_id,
                                 "label": t.label,
                                 "tab_id": t.target_id,
                                 "opened_by": t.opened_by,
@@ -83,12 +84,25 @@ impl LiveBrowserRpcService {
             BrowserTabsAction::Open => {
                 let raw_url = parsed.url.as_deref().expect("validated by parse_tabs_params");
                 let canonical = self.validate_public_url(raw_url, member_id).await?;
-                let prefer_ext = parsed.source.as_deref() == Some("extension")
-                    || (self.orchestrator.is_none()
-                        && self
-                            .extension_hub
-                            .as_ref()
-                            .is_some_and(|h| h.member_status(member_id).connected));
+                let effective_profile_id = parsed.profile_id.clone().or_else(|| {
+                    parsed
+                        .space_id
+                        .or_else(|| self.spaces.active_space_id())
+                        .and_then(|sid| self.spaces.space_profile_id(sid))
+                });
+                if effective_profile_id.is_some() && parsed.source.as_deref() == Some("extension") {
+                    return Err(BrowserRpcError::InvalidArgument(
+                        "fingerprint profiles run exclusively in isolated built-in CEF hosts and cannot be opened in Chrome extension tabs"
+                            .to_string(),
+                    ));
+                }
+                let prefer_ext = effective_profile_id.is_none()
+                    && (parsed.source.as_deref() == Some("extension")
+                        || (self.orchestrator.is_none()
+                            && self
+                                .extension_hub
+                                .as_ref()
+                                .is_some_and(|h| h.member_status(member_id).connected)));
 
                 if prefer_ext {
                     let hub = self.extension_hub.as_ref().ok_or_else(|| {
@@ -126,9 +140,18 @@ impl LiveBrowserRpcService {
                 };
                 let space_id = match parsed.space_id.or_else(|| self.spaces.active_space_id()) {
                     Some(id) => id,
-                    None => self.spaces.create_space(None, None)?.numeric_id,
+                    None => {
+                        self.spaces
+                            .create_space_with_profile(None, None, effective_profile_id.clone())?
+                            .numeric_id
+                    }
                 };
                 let target_id = format!("space-{space_id}-tab-{}", uuid::Uuid::new_v4().simple());
+                if let Some(ref pid) = effective_profile_id {
+                    self.profiles
+                        .prepare_profile_session(ctx, pid, Some(orch), &target_id)
+                        .await?;
+                }
                 let nav = orch
                     .browser_navigate(&target_id, &canonical)
                     .await
@@ -141,6 +164,7 @@ impl LiveBrowserRpcService {
                     "action": "open",
                     "source": "cef",
                     "space_id": format!("sp_{space_id}"),
+                    "profile_id": effective_profile_id,
                     "tab": tab,
                     "navigation": nav,
                     "round_status_line": self.spaces.format_round_status_line(Some(space_id)),
@@ -475,6 +499,9 @@ impl LiveBrowserRpcService {
             Some(orch) => orch.close_all_sessions().await,
             None => 0,
         };
+        if parsed.space_id.is_none() {
+            self.profiles.stop_all_bridges();
+        }
         let affected_spaces = self.spaces.emergency_stop_spaces(parsed.space_id);
         let round_status_line = self.spaces.format_round_status_line(parsed.space_id);
 

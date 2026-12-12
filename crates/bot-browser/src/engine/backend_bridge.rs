@@ -20,10 +20,13 @@ use crate::backend::{
 };
 use crate::cdp::{CdpBridge, CdpTransport, validate_cdp_command};
 use crate::engine::host::{CefEngineHost, OpenTabOptions};
+use crate::engine::host_pool::CefEngineHostPool;
 use crate::engine::installer::locate_installed_engine;
 use crate::engine::protocol::{ContextKind, CookieSameSite, WireCookie};
+use crate::fingerprint_profiles::FingerprintProfileManager;
 use crate::host_facts::HostFactsCollector;
 use crate::orchestrator::SessionTransportFactory;
+use crate::proxy_bridge::ProxyBridgeManager;
 use crate::readonly_eval::ReadOnlyEvalResult;
 use crate::sandbox::{SandboxDownloadRecord, SessionSandbox};
 use crate::session_import::LocalStorageMap;
@@ -571,6 +574,17 @@ impl CdpTransport for CefEngineCdpTransport {
                 }),
             )
             .await;
+        Ok(())
+    }
+
+    async fn host_apply_fingerprint_profile(
+        &self,
+        spec: &browser_policy::FingerprintProfileSpec,
+    ) -> Result<(), BotBrowserError> {
+        if !spec.locale_geo.locale.trim().is_empty() {
+            self.host.set_locale(&spec.locale_geo.locale);
+        }
+        self.host.update_tab_fingerprint(self.tab_id, spec.clone());
         Ok(())
     }
 
@@ -2128,8 +2142,13 @@ pub(crate) async fn cef_tab_recover(
 /// Production [`SessionTransportFactory`] backed by the Fabushi CEF 156 sidecar engine.
 pub struct CefEngineSessionFactory {
     host: Mutex<Option<Arc<CefEngineHost>>>,
+    host_pool: Mutex<Option<Arc<CefEngineHostPool>>>,
+    profile_manager: Mutex<Option<Arc<FingerprintProfileManager>>>,
+    proxy_bridge_manager: Mutex<Option<Arc<ProxyBridgeManager>>>,
     session_tabs: Mutex<HashMap<String, u64>>,
+    session_hosts: Mutex<HashMap<String, (Arc<CefEngineHost>, u64, Option<String>)>>,
     session_options: Mutex<HashMap<String, OpenTabOptions>>,
+    session_profiles: Mutex<HashMap<String, String>>,
     default_isolated: bool,
 }
 
@@ -2143,8 +2162,13 @@ impl CefEngineSessionFactory {
     pub fn new() -> Self {
         Self {
             host: Mutex::new(None),
+            host_pool: Mutex::new(None),
+            profile_manager: Mutex::new(None),
+            proxy_bridge_manager: Mutex::new(None),
             session_tabs: Mutex::new(HashMap::new()),
+            session_hosts: Mutex::new(HashMap::new()),
             session_options: Mutex::new(HashMap::new()),
+            session_profiles: Mutex::new(HashMap::new()),
             default_isolated: false,
         }
     }
@@ -2152,10 +2176,40 @@ impl CefEngineSessionFactory {
     pub fn with_shared_host(host: Arc<CefEngineHost>) -> Self {
         Self {
             host: Mutex::new(Some(host)),
+            host_pool: Mutex::new(None),
+            profile_manager: Mutex::new(None),
+            proxy_bridge_manager: Mutex::new(None),
             session_tabs: Mutex::new(HashMap::new()),
+            session_hosts: Mutex::new(HashMap::new()),
             session_options: Mutex::new(HashMap::new()),
+            session_profiles: Mutex::new(HashMap::new()),
             default_isolated: false,
         }
+    }
+
+    /// Attaches the per-profile CEF host pool, fingerprint profile manager, and authenticated
+    /// loopback proxy bridge manager (builder style).
+    pub fn with_profile_runtime(
+        self,
+        host_pool: Arc<CefEngineHostPool>,
+        profile_manager: Arc<FingerprintProfileManager>,
+        proxy_bridge_manager: Arc<ProxyBridgeManager>,
+    ) -> Self {
+        self.set_profile_runtime(host_pool, profile_manager, proxy_bridge_manager);
+        self
+    }
+
+    /// Attaches or replaces the per-profile CEF host pool, fingerprint profile manager, and
+    /// proxy bridge manager on an existing factory.
+    pub fn set_profile_runtime(
+        &self,
+        host_pool: Arc<CefEngineHostPool>,
+        profile_manager: Arc<FingerprintProfileManager>,
+        proxy_bridge_manager: Arc<ProxyBridgeManager>,
+    ) {
+        *self.host_pool.lock() = Some(host_pool);
+        *self.profile_manager.lock() = Some(profile_manager);
+        *self.proxy_bridge_manager.lock() = Some(proxy_bridge_manager);
     }
 
     /// Configures whether newly created agent sessions default to isolated `ContextKind::Private`
@@ -2168,9 +2222,44 @@ impl CefEngineSessionFactory {
     /// Registers explicit [`OpenTabOptions`] (isolation/context/space/profile) for `session_id`
     /// prior to [`SessionTransportFactory::create_transport`].
     pub fn configure_session_context(&self, session_id: &str, options: OpenTabOptions) {
+        if let Some(ref pid) = options.profile_id {
+            self.session_profiles
+                .lock()
+                .insert(session_id.to_owned(), pid.clone());
+        }
         self.session_options
             .lock()
             .insert(session_id.to_owned(), options);
+    }
+
+    /// Binds a persistent fingerprint `profile_id` to `session_id`.
+    pub fn configure_session_profile(&self, session_id: &str, profile_id: impl Into<String>) {
+        let pid = profile_id.into().trim().to_owned();
+        if pid.is_empty() {
+            self.unbind_session_profile(session_id);
+            return;
+        }
+        self.session_profiles
+            .lock()
+            .insert(session_id.to_owned(), pid.clone());
+        let mut opts_guard = self.session_options.lock();
+        let entry = opts_guard
+            .entry(session_id.to_owned())
+            .or_insert_with(|| OpenTabOptions::default().with_agent_driven(true));
+        entry.profile_id = Some(pid);
+    }
+
+    /// Removes any profile binding for `session_id`.
+    pub fn unbind_session_profile(&self, session_id: &str) -> Option<String> {
+        if let Some(opts) = self.session_options.lock().get_mut(session_id) {
+            opts.profile_id = None;
+        }
+        self.session_profiles.lock().remove(session_id)
+    }
+
+    /// Returns the active fingerprint `profile_id` bound to `session_id`, if any.
+    pub fn active_session_profile(&self, session_id: &str) -> Option<String> {
+        self.session_profiles.lock().get(session_id).cloned()
     }
 
     /// Registers TaskSpace isolation/profile options for `session_id`.
@@ -2192,8 +2281,12 @@ impl CefEngineSessionFactory {
     }
 
     fn resolve_open_options_for_session(&self, session_id: &str) -> OpenTabOptions {
+        let bound_profile = self.session_profiles.lock().get(session_id).cloned();
         if let Some(mut opts) = self.session_options.lock().remove(session_id) {
             opts.agent_driven = true;
+            if opts.profile_id.is_none() {
+                opts.profile_id = bound_profile;
+            }
             if opts.isolated && opts.context.is_default() {
                 opts.context = ContextKind::Private;
             }
@@ -2204,9 +2297,13 @@ impl CefEngineSessionFactory {
             || lower.starts_with("isolated:")
             || lower.starts_with("private:")
             || lower.contains(":isolated:");
-        OpenTabOptions::default()
+        let mut opts = OpenTabOptions::default()
             .with_agent_driven(true)
-            .with_isolated(inferred_isolated)
+            .with_isolated(inferred_isolated);
+        if let Some(pid) = bound_profile {
+            opts = opts.with_profile_id(pid);
+        }
+        opts
     }
 
     fn resolve_or_create_host(&self, data_dir: &Path) -> Arc<CefEngineHost> {
@@ -2227,12 +2324,22 @@ impl CefEngineSessionFactory {
     }
 
     /// Checks availability using the shared `CefEngineHost` (including global shared engine root)
-    /// when configured, falling back to `data_dir` inspection.
+    /// or `CefEngineHostPool` when configured, falling back to `data_dir` inspection.
     pub fn is_available_for(&self, data_dir: &Path) -> bool {
         {
             let guard = self.host.lock();
             if let Some(ref existing) = *guard {
                 if existing.is_installed() {
+                    return true;
+                }
+            }
+        }
+        {
+            let pool_guard = self.host_pool.lock();
+            if let Some(ref pool) = *pool_guard {
+                if crate::engine::installer::locate_installed_engine_in_root(pool.engine_root())
+                    .is_some()
+                {
                     return true;
                 }
             }
@@ -2250,24 +2357,101 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         _origin_hint: Option<&NormalizedOrigin>,
         _event_tx: &broadcast::Sender<BotBrowserEvent>,
     ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
-        let host = self.resolve_or_create_host(data_dir);
-        let mut state_rx = host.subscribe_state();
-        let host_for_connect = Arc::clone(&host);
-        tokio::task::spawn_blocking(move || host_for_connect.ensure_connected())
-            .await
-            .map_err(|e| BotBrowserError::SidecarStartFailed(format!("connect task join: {e}")))?
-            .map_err(|f| BotBrowserError::SidecarStartFailed(f.describe(false)))?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let _ = state_rx.borrow_and_update();
-            if host.status().is_ready() {
-                break;
-            }
-            if !wait_watch_until(&mut state_rx, deadline).await {
-                break;
-            }
-        }
-        let open_opts = self.resolve_open_options_for_session(session_id);
+        let mut open_opts = self.resolve_open_options_for_session(session_id);
+        let pool_opt = self.host_pool.lock().clone();
+        let manager_opt = self.profile_manager.lock().clone();
+        let proxy_mgr_opt = self.proxy_bridge_manager.lock().clone();
+
+        let (host, resolved_profile_id): (Arc<CefEngineHost>, Option<String>) =
+            if let Some(profile_id) = open_opts.profile_id.clone() {
+                let Some(pool) = pool_opt else {
+                    return Err(BotBrowserError::Unavailable(format!(
+                        "fingerprint profile `{profile_id}` requires an active CefEngineHostPool (refusing fail-open fallback to default browser host)"
+                    )));
+                };
+                let Some(profile_mgr) = manager_opt else {
+                    return Err(BotBrowserError::Unavailable(format!(
+                        "fingerprint profile `{profile_id}` requires an active FingerprintProfileManager (refusing fail-open fallback to default browser host)"
+                    )));
+                };
+                let record = profile_mgr.get_profile(&profile_id)?;
+                let mut spec = record.spec;
+                let remote_proxy = if spec.proxy.is_proxied() {
+                    let Some(proxy_mgr) = proxy_mgr_opt else {
+                        return Err(BotBrowserError::Unavailable(format!(
+                            "proxied fingerprint profile `{profile_id}` requires an active ProxyBridgeManager"
+                        )));
+                    };
+                    let creds = profile_mgr.resolve_proxy_credentials(&profile_id)?;
+                    proxy_mgr
+                        .ensure_bridge(&profile_id, &spec.proxy, creds.as_deref())
+                        .await?
+                } else {
+                    None
+                };
+
+                let profile_host =
+                    pool.get_or_create_host(&profile_id, &spec.locale_geo.locale)?;
+                let mut state_rx = profile_host.subscribe_state();
+                let host_for_connect = Arc::clone(&profile_host);
+                tokio::task::spawn_blocking(move || host_for_connect.ensure_connected())
+                    .await
+                    .map_err(|e| {
+                        BotBrowserError::SidecarStartFailed(format!("connect task join: {e}"))
+                    })?
+                    .map_err(|f| BotBrowserError::SidecarStartFailed(f.describe(false)))?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let _ = state_rx.borrow_and_update();
+                    if profile_host.status().is_ready() {
+                        break;
+                    }
+                    if !wait_watch_until(&mut state_rx, deadline).await {
+                        break;
+                    }
+                }
+                let live_major = profile_host.capabilities().chromium_major;
+                if (90..=300).contains(&live_major) {
+                    profile_mgr.set_runtime_chromium_major(live_major);
+                    spec.sync_chromium_major(live_major);
+                }
+                let _ = profile_mgr.touch_profile_used(&profile_id);
+
+                open_opts.isolated = true;
+                open_opts.context = ContextKind::FingerprintProfile {
+                    profile_id: profile_id.clone(),
+                    proxy: remote_proxy,
+                    accept_language: Some(spec.locale_geo.accept_language.clone()),
+                };
+                open_opts.fingerprint = Some(spec);
+                (profile_host, Some(profile_id))
+            } else {
+                let default_host = self.resolve_or_create_host(data_dir);
+                let mut state_rx = default_host.subscribe_state();
+                let host_for_connect = Arc::clone(&default_host);
+                tokio::task::spawn_blocking(move || host_for_connect.ensure_connected())
+                    .await
+                    .map_err(|e| {
+                        BotBrowserError::SidecarStartFailed(format!("connect task join: {e}"))
+                    })?
+                    .map_err(|f| BotBrowserError::SidecarStartFailed(f.describe(false)))?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let _ = state_rx.borrow_and_update();
+                    if default_host.status().is_ready() {
+                        break;
+                    }
+                    if !wait_watch_until(&mut state_rx, deadline).await {
+                        break;
+                    }
+                }
+                (default_host, None)
+            };
+
+        let profile_viewport = open_opts
+            .fingerprint
+            .as_ref()
+            .map(|fp| (fp.screen.default_viewport(), fp.screen.device_scale_factor as f32));
         let tab_id = host.open_tab_with_options("about:blank", open_opts);
         // Ensure agent-driven tabs stay awake and render live frames under `LifecycleMode::Explicit`
         // even if the side panel is closed or showing another tab.
@@ -2277,7 +2461,9 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         // `open_tab` already sized the tab to `ui_viewport`, avoiding the "window -> adaptive"
         // flash and preventing `last_viewport` from being poisoned to `1280x800`.
         if host.ui_viewport().is_none() {
-            if let Some(tab) = host.tab(tab_id) {
+            if let Some(((pw, ph), dpr)) = profile_viewport {
+                host.resize(tab_id, pw as f32, ph as f32, dpr.max(1.0));
+            } else if let Some(tab) = host.tab(tab_id) {
                 if tab.viewport_pt.0 < 440.0 || tab.viewport_pt.1 < 300.0 {
                     host.resize(tab_id, 1280.0, 800.0, tab.scale.max(1.0));
                 }
@@ -2286,6 +2472,10 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         self.session_tabs
             .lock()
             .insert(session_id.to_owned(), tab_id);
+        self.session_hosts.lock().insert(
+            session_id.to_owned(),
+            (Arc::clone(&host), tab_id, resolved_profile_id),
+        );
         let transport = Arc::new(CefEngineCdpTransport::new(host, tab_id));
         transport.bump_unthrottled_lease(false);
         Ok(transport)
@@ -2298,7 +2488,20 @@ impl SessionTransportFactory for CefEngineSessionFactory {
     ) -> Result<(), BotBrowserError> {
         self.session_options.lock().remove(session_id);
         let removed_tab = self.session_tabs.lock().remove(session_id);
-        if let Some(tab_id) = removed_tab {
+        let removed_host = self.session_hosts.lock().remove(session_id);
+        if let Some((h, tab_id, profile_id)) = removed_host {
+            h.set_tab_unthrottled(tab_id, false);
+            h.close_tab(tab_id);
+            if let Some(pid) = profile_id {
+                if let Some(pool) = self.host_pool.lock().clone() {
+                    pool.schedule_idle_shutdown_if_empty(&pid);
+                } else {
+                    h.schedule_idle_shutdown_if_empty();
+                }
+            } else {
+                h.schedule_idle_shutdown_if_empty();
+            }
+        } else if let Some(tab_id) = removed_tab {
             let host = self.host.lock().clone();
             if let Some(h) = host {
                 h.set_tab_unthrottled(tab_id, false);

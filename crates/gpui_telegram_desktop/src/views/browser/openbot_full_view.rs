@@ -165,10 +165,11 @@ impl BrowserWorkspace {
         let is_zh = self.language_id.starts_with("zh");
         let lang = self.language_id.clone();
 
+        let profiles_tab_label = tr_str(&lang, "指纹配置", "Profiles");
         let inspector_tabs: &[(BrowserInspectorTab, &str)] = &[
             (BrowserInspectorTab::Copilot, "Copilot"),
             (BrowserInspectorTab::Recorder, "Script Apps"),
-            (BrowserInspectorTab::Session, "Session"),
+            (BrowserInspectorTab::Session, profiles_tab_label),
             (BrowserInspectorTab::Store, "Store"),
             (BrowserInspectorTab::Design, "Design"),
         ];
@@ -187,6 +188,7 @@ impl BrowserWorkspace {
         let bookmarks_overlay = self.render_opencode_bookmarks_popover(&ob, is_zh, cx);
         let saved_logins_overlay = self.render_opencode_saved_logins_popover(&ob, is_zh, cx);
         let login_import_overlay = self.render_login_import_popover(&ob, is_zh, cx);
+        let fingerprint_switcher_overlay = self.render_fingerprint_switcher_popover(&ob, is_zh, cx);
         let device_popover_overlay = self.render_opencode_device_popovers(&ob, is_zh, cx);
         let page_context_menu_overlay = self.render_opencode_page_context_menu(&ob, is_zh, cx);
         let suggestions_overlay = self.render_opencode_address_suggestions(&ob, is_zh, cx);
@@ -568,6 +570,7 @@ impl BrowserWorkspace {
             .when_some(bookmarks_overlay, |root, ov| root.child(ov))
             .when_some(saved_logins_overlay, |root, ov| root.child(ov))
             .when_some(login_import_overlay, |root, ov| root.child(ov))
+            .when_some(fingerprint_switcher_overlay, |root, ov| root.child(ov))
             .when_some(page_menu_overlay, |root, ov| root.child(ov))
             .when_some(device_popover_overlay, |root, ov| root.child(ov))
             .when_some(tab_menu_overlay, |root, ov| root.child(ov))

@@ -2414,6 +2414,8 @@ pub struct BrowserTaskSpaceRecord {
     pub action_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_chat_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2426,6 +2428,8 @@ pub struct BrowserTaskSpaceSummary {
     pub active_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub user_control_pending: bool,
     pub tabs: Vec<ManagedPage>,
     pub unmanaged_targets: BTreeMap<String, PageOrigin>,
@@ -2469,6 +2473,9 @@ pub struct BrowserSessionRegistry {
     task_spaces: SyncRwLock<BTreeMap<String, BrowserTaskSpaceRecord>>,
     next_ledger_space_id: AtomicU64,
     orchestrator: Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>,
+    fingerprint_profile_manager:
+        SyncRwLock<Option<Arc<bot_browser::FingerprintProfileManager>>>,
+    proxy_bridge_manager: Arc<bot_browser::ProxyBridgeManager>,
     native_backend_factory: SyncRwLock<Option<NativeBrowserBackendFactory>>,
     extension_hub: SyncRwLock<Option<Arc<ExtensionHub>>>,
     default_extension_member_id: SyncRwLock<Option<String>>,
@@ -2507,6 +2514,8 @@ impl BrowserSessionRegistry {
             task_spaces: SyncRwLock::new(BTreeMap::new()),
             next_ledger_space_id: AtomicU64::new(1),
             orchestrator: Arc::new(SyncRwLock::new(None)),
+            fingerprint_profile_manager: SyncRwLock::new(None),
+            proxy_bridge_manager: Arc::new(bot_browser::ProxyBridgeManager::new()),
             native_backend_factory: SyncRwLock::new(None),
             extension_hub: SyncRwLock::new(None),
             default_extension_member_id: SyncRwLock::new(None),
@@ -2533,6 +2542,42 @@ impl BrowserSessionRegistry {
 
     pub fn page_ledger_store(&self) -> PageLedgerStore {
         self.page_ledger_store.read().clone()
+    }
+
+    /// Attaches a shared [`bot_browser::FingerprintProfileManager`] for Bot/AI profile tools.
+    pub fn set_fingerprint_profile_manager(
+        &self,
+        manager: Arc<bot_browser::FingerprintProfileManager>,
+    ) {
+        *self.fingerprint_profile_manager.write() = Some(manager);
+    }
+
+    pub fn fingerprint_profile_manager(
+        &self,
+    ) -> Option<Arc<bot_browser::FingerprintProfileManager>> {
+        self.fingerprint_profile_manager.read().clone()
+    }
+
+    pub fn proxy_bridge_manager(&self) -> Arc<bot_browser::ProxyBridgeManager> {
+        Arc::clone(&self.proxy_bridge_manager)
+    }
+
+    /// Returns the attached [`bot_browser::FingerprintProfileManager`] or lazily opens the default
+    /// fail-closed store under `~/.fabushi/browser_profiles`.
+    pub fn ensure_fingerprint_profile_manager(
+        &self,
+    ) -> Result<Arc<bot_browser::FingerprintProfileManager>, BotBrowserError> {
+        if let Some(existing) = self.fingerprint_profile_manager.read().clone() {
+            return Ok(existing);
+        }
+        let mut guard = self.fingerprint_profile_manager.write();
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
+        }
+        let root = super::browser_profile_tools::default_fingerprint_profiles_root();
+        let opened = Arc::new(bot_browser::FingerprintProfileManager::open_default(root)?);
+        *guard = Some(Arc::clone(&opened));
+        Ok(opened)
     }
 
     /// Explicitly marks whether a tab session was opened by an agent (`PageOrigin::Agent`)
@@ -2703,10 +2748,33 @@ impl BrowserSessionRegistry {
             active_session_id,
             action_label: Some("TaskSpace active".to_string()),
             owner_chat_id: owner_chat_id.filter(|&cid| cid > 0),
+            profile_id: None,
         };
         self.task_spaces.write().insert(space_id, rec.clone());
         self.emit_task_space_updated(&rec, tab_ids);
         Ok(rec)
+    }
+
+    pub fn set_task_space_profile(
+        &self,
+        space_id: &str,
+        profile_id: Option<&str>,
+    ) -> Option<BrowserTaskSpaceRecord> {
+        let clean = profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut map = self.task_spaces.write();
+        let entry = map.get_mut(space_id.trim())?;
+        entry.profile_id = clean;
+        Some(entry.clone())
+    }
+
+    pub fn task_space_profile_id(&self, space_id: &str) -> Option<String> {
+        self.task_spaces
+            .read()
+            .get(space_id.trim())
+            .and_then(|r| r.profile_id.clone())
     }
 
     pub fn get_task_space(&self, space_id: &str) -> Option<BrowserTaskSpaceRecord> {
@@ -2878,6 +2946,7 @@ impl BrowserSessionRegistry {
                     status: rec.status,
                     active_session_id: rec.active_session_id,
                     action_label: rec.action_label,
+                    profile_id: rec.profile_id,
                     user_control_pending: ledger.user_control_pending,
                     tabs,
                     unmanaged_targets: ledger.unmanaged_targets,

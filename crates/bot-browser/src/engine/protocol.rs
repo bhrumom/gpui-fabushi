@@ -96,6 +96,13 @@ pub enum ContextKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proxy: Option<RemoteProxyConfig>,
     },
+    FingerprintProfile {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<RemoteProxyConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accept_language: Option<String>,
+    },
 }
 
 impl ContextKind {
@@ -105,6 +112,37 @@ impl ContextKind {
 
     pub fn is_isolated(&self) -> bool {
         !self.is_default()
+    }
+
+    /// Returns a wire/UI/log-safe copy with `RemoteProxyConfig` credentials stripped (`proxy: None`).
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::RemoteServer { server_id, .. } => Self::RemoteServer {
+                server_id: server_id.trim().to_owned(),
+                proxy: None,
+            },
+            Self::FingerprintProfile {
+                profile_id,
+                accept_language,
+                ..
+            } => Self::FingerprintProfile {
+                profile_id: profile_id.trim().to_owned(),
+                proxy: None,
+                accept_language: accept_language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            },
+            Self::Preview { workspace, grant } => Self::Preview {
+                workspace: workspace.trim().to_owned(),
+                grant: grant.trim().to_owned(),
+            },
+            Self::Artifact { artifact_id } => Self::Artifact {
+                artifact_id: artifact_id.trim().to_owned(),
+            },
+            other => other.clone(),
+        }
     }
 }
 
@@ -132,6 +170,15 @@ pub struct TabSnapshot {
     pub document: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audible: bool,
+}
+
+impl TabSnapshot {
+    /// Returns a snapshot copy with `context` redacted so no proxy credentials ever leak.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.context = self.context.redacted();
+        copy
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -432,6 +479,7 @@ pub struct EngineCapabilities {
     pub tab_hibernation: bool,
     pub host_clipboard: bool,
     pub x11_clipboard: bool,
+    pub fingerprint_profiles: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -480,6 +528,8 @@ pub enum HostMsg {
         is_popup: bool,
         #[serde(default)]
         ext_open_request_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<browser_policy::FingerprintProfileSpec>,
     },
     SetTabPolicy { tab_id: u64, file_roots: Vec<String> },
     CloseTab { tab_id: u64 },
@@ -615,6 +665,15 @@ pub enum HostMsg {
         error_message: Option<String>,
     },
     SetAgentDriven { tab_id: u64, agent_driven: bool },
+    SetProfileProxy {
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<RemoteProxyConfig>,
+    },
+    UpdateTabFingerprint {
+        tab_id: u64,
+        fingerprint: browser_policy::FingerprintProfileSpec,
+    },
     Ping { request_id: u64 },
     Shutdown,
 }
@@ -671,6 +730,8 @@ pub enum EngineMsg {
         host_clipboard: bool,
         #[serde(default)]
         x11_clipboard: bool,
+        #[serde(default)]
+        fingerprint_profiles: bool,
     },
     CopiedImage { tab_id: u64, png_b64: String },
     CopiedText { tab_id: u64, text: String },

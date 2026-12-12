@@ -126,6 +126,7 @@ impl SpaceRegistry {
             ownership: rec.ownership.clone(),
             user_control_pending: ledger.user_control_pending,
             active_tab_label: rec.active_tab_label.clone(),
+            profile_id: rec.profile_id.clone(),
             tab_count: tabs.len(),
             tabs,
             kept_tabs: rec.kept_tabs,
@@ -136,6 +137,63 @@ impl SpaceRegistry {
 
     pub fn active_space_id(&self) -> Option<u64> {
         self.state.read().active_space_id
+    }
+
+    pub fn space_profile_id(&self, space_id: u64) -> Option<String> {
+        self.state
+            .read()
+            .spaces
+            .get(&space_id)
+            .and_then(|r| r.profile_id.clone())
+    }
+
+    pub fn active_space_profile_id(&self) -> Option<String> {
+        let g = self.state.read();
+        let active = g.active_space_id?;
+        g.spaces.get(&active).and_then(|r| r.profile_id.clone())
+    }
+
+    pub fn set_space_profile(
+        &self,
+        space_id: u64,
+        profile_id: Option<String>,
+    ) -> Result<TaskSpaceSummary, BrowserRpcError> {
+        let clean = profile_id
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let now_ms = Utc::now().timestamp_millis();
+        let rec = {
+            let mut g = self.state.write();
+            let entry = g.spaces.get_mut(&space_id).ok_or_else(|| {
+                BrowserRpcError::NotFound(format!("TaskSpace 'sp_{space_id}' not found"))
+            })?;
+            entry.profile_id = clean;
+            entry.updated_at_ms = now_ms;
+            let cloned = entry.clone();
+            self.persist_locked(&g)?;
+            cloned
+        };
+        Ok(self.summarize_record(&rec))
+    }
+
+    pub fn clear_profile_bindings(&self, profile_id: &str) {
+        let trimmed = profile_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let mut g = self.state.write();
+        let mut changed = false;
+        for rec in g.spaces.values_mut() {
+            if rec.profile_id.as_deref() == Some(trimmed) {
+                rec.profile_id = None;
+                rec.updated_at_ms = now_ms;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.persist_locked(&g);
+        }
     }
 
     pub fn get_space(&self, space_id: u64) -> Option<TaskSpaceSummary> {
@@ -163,6 +221,18 @@ impl SpaceRegistry {
         name: Option<String>,
         initial_target_id: Option<&str>,
     ) -> Result<TaskSpaceSummary, BrowserRpcError> {
+        self.create_space_with_profile(name, initial_target_id, None)
+    }
+
+    pub fn create_space_with_profile(
+        &self,
+        name: Option<String>,
+        initial_target_id: Option<&str>,
+        profile_id: Option<String>,
+    ) -> Result<TaskSpaceSummary, BrowserRpcError> {
+        let clean_profile = profile_id
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
         let now_ms = Utc::now().timestamp_millis();
         let (space_id, rec) = {
             let mut g = self.state.write();
@@ -177,6 +247,7 @@ impl SpaceRegistry {
                 status: TaskSpaceStatus::Ready,
                 ownership: "agent".to_string(),
                 active_tab_label: initial_target_id.map(|_| "p1".to_string()),
+                profile_id: clean_profile,
                 kept_tabs: false,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,

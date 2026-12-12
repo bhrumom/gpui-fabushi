@@ -53,6 +53,7 @@ pub enum UserVaultCategory {
     BrowserBookmarks,
     BrowserTabs,
     BrowserSettings,
+    FingerprintProfile,
 }
 
 impl UserVaultCategory {
@@ -65,6 +66,7 @@ impl UserVaultCategory {
             Self::BrowserBookmarks => "browser_bookmarks",
             Self::BrowserTabs => "browser_tabs",
             Self::BrowserSettings => "browser_settings",
+            Self::FingerprintProfile => "fingerprint_profile",
         }
     }
 
@@ -78,6 +80,7 @@ impl UserVaultCategory {
             "browser_bookmarks" => Ok(Self::BrowserBookmarks),
             "browser_tabs" => Ok(Self::BrowserTabs),
             "browser_settings" => Ok(Self::BrowserSettings),
+            "fingerprint_profile" => Ok(Self::FingerprintProfile),
             other => Err(BotBrowserError::Storage(format!(
                 "unknown user vault category `{other}`"
             ))),

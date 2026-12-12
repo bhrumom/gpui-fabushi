@@ -152,6 +152,59 @@ fn lock_print(browser: Option<&Browser>, context: Option<&V8Context>) {
     let _ = ctx.exit();
 }
 
+/// Per-browser V8 early-injection stealth scripts keyed by `browser.identifier()`, populated from
+/// `extra_info["fabushi.fingerprint_json"]` on browser creation and updated via
+/// `"fabushi.update_fingerprint"` process messages.
+static FINGERPRINT_STEALTH_JS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<i32, String>>,
+> = std::sync::OnceLock::new();
+
+fn fingerprint_scripts() -> &'static std::sync::Mutex<std::collections::HashMap<i32, String>> {
+    FINGERPRINT_STEALTH_JS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn store_fingerprint_script(browser_id: i32, raw_json: &str) {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        fingerprint_scripts().lock().unwrap().remove(&browser_id);
+        return;
+    }
+    if let Ok(spec) = serde_json::from_str::<browser_policy::FingerprintProfileSpec>(trimmed) {
+        let script = browser_policy::build_fingerprint_stealth_js(&spec);
+        fingerprint_scripts().lock().unwrap().insert(browser_id, script);
+    }
+}
+
+fn inject_fingerprint_stealth(
+    browser: Option<&Browser>,
+    frame: Option<&Frame>,
+    context: Option<&V8Context>,
+) {
+    let (Some(browser), Some(frame), Some(ctx)) = (browser, frame, context) else {
+        return;
+    };
+    if is_extension_tree(Some(browser), frame) {
+        return;
+    }
+    let script = {
+        let map = fingerprint_scripts().lock().unwrap();
+        map.get(&browser.identifier()).cloned()
+    };
+    let Some(script) = script else { return };
+    if ctx.enter() == 0 {
+        return;
+    }
+    let (mut retval, mut exception) = (None, None);
+    let _ = ctx.eval(
+        Some(&CefString::from(script.as_str())),
+        Some(&CefString::from("fabushi-fingerprint-stealth.js")),
+        1,
+        Some(&mut retval),
+        Some(&mut exception),
+    );
+    let _ = ctx.exit();
+}
+
 fn send_renderer_pid(frame: Option<Frame>) {
     let Some(frame) = frame else { return };
     if frame.is_main() == 0 {
@@ -171,9 +224,18 @@ wrap_render_process_handler! {
 
     impl RenderProcessHandler {
         fn on_browser_created(&self, browser: Option<&mut Browser>, extra_info: Option<&mut DictionaryValue>) {
-            let gated = extra_info.is_some_and(|d| d.bool(Some(&CefString::from("opencode.print_gated"))) != 0);
-            if let Some(b) = browser.as_deref().filter(|_| gated) {
-                PRINT_GATED.lock().unwrap().push(b.identifier());
+            if let Some(d) = extra_info.as_deref() {
+                let gated = d.bool(Some(&CefString::from("opencode.print_gated"))) != 0;
+                if let Some(b) = browser.as_deref().filter(|_| gated) {
+                    PRINT_GATED.lock().unwrap().push(b.identifier());
+                }
+                let fp_key = CefString::from("fabushi.fingerprint_json");
+                if d.has_key(Some(&fp_key)) != 0
+                    && let Some(b) = browser.as_deref()
+                {
+                    let raw = CefString::from(&d.string(Some(&fp_key))).to_string();
+                    store_fingerprint_script(b.identifier(), &raw);
+                }
             }
             send_renderer_pid(browser.and_then(|b| b.main_frame()));
         }
@@ -182,6 +244,7 @@ wrap_render_process_handler! {
             if let Some(b) = browser {
                 let id = b.identifier();
                 PRINT_GATED.lock().unwrap().retain(|g| *g != id);
+                fingerprint_scripts().lock().unwrap().remove(&id);
             }
         }
 
@@ -193,6 +256,7 @@ wrap_render_process_handler! {
         ) {
             send_renderer_pid(frame.as_deref().cloned());
             lock_print(browser.as_deref(), context.as_deref());
+            inject_fingerprint_stealth(browser.as_deref(), frame.as_deref(), context.as_deref());
             lockdown_extension_child_frame(browser.as_deref(), frame.as_deref(), context.as_deref());
         }
 
@@ -207,11 +271,22 @@ wrap_render_process_handler! {
                 return 0;
             }
             let Some(msg) = message else { return 0 };
-            if CefString::from(&msg.name()).to_string() != "opencode.renderer_pid_ping" {
-                return 0;
+            let name = CefString::from(&msg.name()).to_string();
+            if name == "opencode.renderer_pid_ping" {
+                send_renderer_pid(frame.cloned().or_else(|| browser.and_then(|b| b.main_frame())));
+                return 1;
             }
-            send_renderer_pid(frame.cloned().or_else(|| browser.and_then(|b| b.main_frame())));
-            1
+            if name == "fabushi.update_fingerprint" {
+                if let Some(b) = browser.as_deref()
+                    && let Some(args) = msg.argument_list()
+                    && args.size() > 0
+                {
+                    let raw = CefString::from(&args.string(0)).to_string();
+                    store_fingerprint_script(b.identifier(), &raw);
+                }
+                return 1;
+            }
+            0
         }
     }
 }

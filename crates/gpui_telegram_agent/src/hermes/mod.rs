@@ -7,6 +7,7 @@
 //! `/moa`, all 61 slash commands, trajectory export/redaction, cron/heartbeat, and ACP.
 
 pub mod approval_gate;
+pub mod browser_profile_tools;
 pub mod browser_session;
 pub mod browser_subagent;
 pub mod commands;

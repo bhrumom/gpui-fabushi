@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_pds"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "argon2",
  "atproto_core",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_relay"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "bot-browser"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1061,6 +1061,9 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -1069,11 +1072,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.24.0",
  "tracing",
  "uds_windows",
  "url",
  "uuid",
+ "webpki-roots 1.0.11",
  "x25519-dalek",
  "zeroize",
  "zip",
@@ -1092,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_appview"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1116,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_feedgen"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1136,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_ozone"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -2267,7 +2272,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e_suite"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2596,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_app"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "gpui_telegram_cli",
  "gpui_telegram_desktop",
@@ -2608,11 +2613,11 @@ dependencies = [
 
 [[package]]
 name = "fabushi_cli_shim"
-version = "2.59.0"
+version = "2.60.0"
 
 [[package]]
 name = "fabushi_harness"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2681,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_daemon"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2710,7 +2715,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_engine"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -3573,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_agent"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3607,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_cli"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3702,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_core"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "aes",
  "cbc",
@@ -3720,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_desktop"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "async-trait",
  "atproto_core",
@@ -3793,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_server"
-version = "2.59.0"
+version = "2.60.0"
 dependencies = [
  "argon2",
  "async-trait",

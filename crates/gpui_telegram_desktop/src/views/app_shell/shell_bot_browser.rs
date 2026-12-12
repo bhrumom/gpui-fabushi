@@ -941,6 +941,8 @@ pub struct ShellBotBrowserState {
     pub browser_settings_notice: Option<(bool, String)>,
     pub browser_settings_busy: Option<String>,
     pub browser_poll_generation: u64,
+    pub fingerprint_profile_manager: Option<Arc<bot_browser::FingerprintProfileManager>>,
+    pub default_fingerprint_profile_id: Option<String>,
     pub group_orchestrator: super::shell_group_orchestrator::ShellGroupOrchestratorState,
     /// Active 1:1 local Fabushi bot turn handles keyed by `(chat_id, thread_id)` for immediate
     /// cancellation and wake-up coalescing without Side Chats colliding with Main Chat.
@@ -1110,6 +1112,8 @@ impl ShellBotBrowserState {
             browser_settings_notice: None,
             browser_settings_busy: None,
             browser_poll_generation: 0,
+            fingerprint_profile_manager: None,
+            default_fingerprint_profile_id: None,
             group_orchestrator:
                 super::shell_group_orchestrator::ShellGroupOrchestratorState::default(),
             active_local_turns: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -1644,6 +1648,7 @@ pub struct VaultPullReport {
     pub latest_revision: i64,
     pub passwords_applied: usize,
     pub cookies_applied: usize,
+    pub fingerprint_profiles_applied: usize,
     pub ai_oauth_bundle: Option<AiOauthVaultBundle>,
     pub browser_sync: super::shell_browser_sync::BrowserSyncPullApplyData,
 }
@@ -1654,6 +1659,7 @@ pub struct VaultPushReport {
     pub latest_revision: i64,
     pub passwords_pushed: usize,
     pub cookies_pushed: usize,
+    pub fingerprint_profiles_pushed: usize,
     pub ai_oauth_pushed: bool,
     pub browser_sync: super::shell_browser_sync::BrowserSyncPushCounts,
 }
@@ -2261,6 +2267,15 @@ pub async fn pull_and_apply_user_vault_items_with_context(
                 | UserVaultCategory::BrowserBookmarks
                 | UserVaultCategory::BrowserTabs
                 | UserVaultCategory::BrowserSettings => {}
+                UserVaultCategory::FingerprintProfile => {
+                    if let Some(browser_dir) = profiles_root.parent() {
+                        if let Ok(mgr) =
+                            bot_browser::FingerprintProfileManager::open_default(browser_dir)
+                        {
+                            let _ = mgr.delete_profile(&item.item_key, false);
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -2348,6 +2363,36 @@ pub async fn pull_and_apply_user_vault_items_with_context(
                 let bundle = AiOauthVaultBundle::from_json_bytes(&plaintext)
                     .map_err(|e| format!("Corrupt ai_oauth bundle '{}': {e}", item.item_key))?;
                 report.ai_oauth_bundle = Some(bundle);
+            }
+            UserVaultCategory::FingerprintProfile => {
+                let payload: bot_browser::FingerprintProfileE2eePayload =
+                    serde_json::from_slice(&plaintext).map_err(|e| {
+                        format!(
+                            "Corrupt fingerprint_profile payload '{}': {e}",
+                            item.item_key
+                        )
+                    })?;
+                if let Some(browser_dir) = profiles_root.parent() {
+                    let mgr = bot_browser::FingerprintProfileManager::open_default(browser_dir)
+                        .map_err(|e| {
+                            format!(
+                                "Failed opening fingerprint profile store for '{}': {e}",
+                                item.item_key
+                            )
+                        })?;
+                    if mgr
+                        .import_e2ee_payload(&payload)
+                        .map_err(|e| {
+                            format!(
+                                "Failed importing fingerprint_profile '{}': {e}",
+                                item.item_key
+                            )
+                        })?
+                        .is_some()
+                    {
+                        report.fingerprint_profiles_applied += 1;
+                    }
+                }
             }
         }
     }
@@ -2534,6 +2579,44 @@ pub async fn push_all_local_vault_items_with_context(
         )
         .await?;
         report.ai_oauth_pushed = true;
+    }
+
+    if let Some(browser_dir) = profiles_root.parent() {
+        if browser_dir
+            .join(bot_browser::FINGERPRINT_PROFILES_DB_FILENAME)
+            .exists()
+        {
+            if let Ok(mgr) = bot_browser::FingerprintProfileManager::open_default(browser_dir) {
+                if let Ok(records) = mgr.list_profiles() {
+                    for rec in records {
+                        if let Ok(payload) = mgr.export_e2ee_payload(&rec.spec.profile_id) {
+                            if let Ok(raw_bytes) = serde_json::to_vec(&payload) {
+                                let bytes = Zeroizing::new(raw_bytes);
+                                seal_and_put_vault_item_with_session(
+                                    client,
+                                    pinned,
+                                    key,
+                                    user_id,
+                                    UserVaultCategory::FingerprintProfile,
+                                    &rec.spec.profile_id,
+                                    &bytes,
+                                    known_latest_rev,
+                                )
+                                .await?;
+                                let _ = mgr.update_profile(
+                                    &rec.spec.profile_id,
+                                    bot_browser::UpdateFingerprintProfilePatch {
+                                        e2ee_synced: Some(true),
+                                        ..Default::default()
+                                    },
+                                );
+                                report.fingerprint_profiles_pushed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     report.latest_revision = *known_latest_rev;
@@ -17905,6 +17988,22 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Returns (or lazily opens) the persistent per-account `FingerprintProfileManager`.
+    pub fn ensure_fingerprint_profile_manager(
+        &mut self,
+    ) -> Option<Arc<bot_browser::FingerprintProfileManager>> {
+        if let Some(ref mgr) = self.bot_browser.fingerprint_profile_manager {
+            return Some(Arc::clone(mgr));
+        }
+        let harness = self.ensure_fabushi_harness();
+        let data_dir = harness.bot_browser_dir(self.session_sync.user_id);
+        let mgr = bot_browser::FingerprintProfileManager::open_default(&data_dir)
+            .ok()
+            .map(Arc::new)?;
+        self.bot_browser.fingerprint_profile_manager = Some(Arc::clone(&mgr));
+        Some(mgr)
+    }
+
     /// Projects current CEF diagnostics, detected browsers, site permissions, and notices into `SettingsRouter`.
     pub fn sync_browser_settings_view(&mut self, cx: &mut Context<Self>) {
         let host = self.ensure_cef_host();
@@ -17913,6 +18012,18 @@ impl AppShell {
         if !host.is_connected() {
             self.bot_browser.browser_cookie_count = None;
         }
+        let fingerprint_profiles: Vec<crate::views::browser::FingerprintProfileUiItem> = self
+            .ensure_fingerprint_profile_manager()
+            .and_then(|mgr| {
+                if (90..=300).contains(&diagnostics.chromium_major) {
+                    mgr.set_runtime_chromium_major(diagnostics.chromium_major);
+                }
+                mgr.list_profiles().ok()
+            })
+            .unwrap_or_default()
+            .iter()
+            .map(|rec| crate::views::browser::FingerprintProfileUiItem::from_record(rec, None, 0))
+            .collect();
         let mut available_models: Vec<String> = Vec::new();
         for item in &self.magpie_local.discovered_items {
             if let Some(ref def_m) = item.account.default_model {
@@ -17938,6 +18049,8 @@ impl AppShell {
             available_models,
             extension: self.build_desktop_extension_snapshot(),
             sync_status: self.build_browser_sync_status_snapshot(cx),
+            fingerprint_profiles,
+            default_fingerprint_profile_id: self.bot_browser.default_fingerprint_profile_id.clone(),
         };
         self.settings_router.update(cx, |router, rcx| {
             router.sync_browser_snapshot(snap, rcx);
@@ -18654,6 +18767,168 @@ impl AppShell {
             | SettingsBrowserEvent::ClearExtensionSignInSnooze
             | SettingsBrowserEvent::CopyExtensionNativeManifest => {
                 let _ = self.handle_extension_settings_event(ev, cx);
+            }
+            SettingsBrowserEvent::CreateFingerprintProfile { template_id, name } => {
+                if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                    let existing_len = mgr.list_profiles().map(|v| v.len()).unwrap_or(0);
+                    let hue = crate::views::browser::fingerprint_state::FINGERPRINT_HUE_SWATCHES
+                        [existing_len
+                            % crate::views::browser::fingerprint_state::FINGERPRINT_HUE_SWATCHES
+                                .len()];
+                    let badge = browser_policy::find_template(template_id)
+                        .map(|t| {
+                            crate::views::browser::fingerprint_state::os_badge_for_template(
+                                t.id,
+                                t.os_family,
+                            )
+                        })
+                        .unwrap_or_else(|| template_id.clone());
+                    let resolved_name = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("{badge} #{}", existing_len + 1));
+                    match mgr.create_profile(bot_browser::CreateFingerprintProfileInput {
+                        name: Some(resolved_name.clone()),
+                        template_id: Some(template_id.clone()),
+                        color_hue: Some(hue),
+                        bot_accessible: Some(true),
+                        auto_from_proxy: Some(true),
+                        ..Default::default()
+                    }) {
+                        Ok(_) => {
+                            if let Some(ref bw) = self.browser_workspace {
+                                bw.update(cx, |w, wcx| w.refresh_fingerprint_profiles(wcx));
+                            }
+                            self.bot_browser.browser_settings_notice = Some((
+                                false,
+                                if is_zh {
+                                    format!("已创建指纹环境「{resolved_name}」。")
+                                } else {
+                                    format!("Created fingerprint profile \"{resolved_name}\".")
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.bot_browser.browser_settings_notice = Some((
+                                true,
+                                if is_zh {
+                                    format!("创建指纹环境失败：{err}")
+                                } else {
+                                    format!("Failed creating fingerprint profile: {err}")
+                                },
+                            ));
+                        }
+                    }
+                }
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::SelectDefaultFingerprintProfile(pid_opt) => {
+                self.bot_browser.default_fingerprint_profile_id = pid_opt.clone();
+                self.bot_browser.browser_settings_notice = Some((
+                    false,
+                    match pid_opt {
+                        Some(_) => if is_zh {
+                            "已设为默认指纹环境。".to_string()
+                        } else {
+                            "Updated default fingerprint profile.".to_string()
+                        },
+                        None => if is_zh {
+                            "已恢复为标准默认浏览环境。".to_string()
+                        } else {
+                            "Restored standard default browser profile.".to_string()
+                        },
+                    },
+                ));
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::AuditFingerprintProfile(pid) => {
+                if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                    match mgr.audit_profile(pid, None, None) {
+                        Ok(report) => {
+                            if let Some(ref bw) = self.browser_workspace {
+                                let pid_cl = pid.clone();
+                                let rep_cl = report.clone();
+                                bw.update(cx, |w, wcx| {
+                                    w.fingerprint.set_profile_audit(&pid_cl, rep_cl);
+                                    wcx.notify();
+                                });
+                            }
+                            self.bot_browser.browser_settings_notice = Some((
+                                report.score < 70,
+                                if is_zh {
+                                    format!(
+                                        "一致性自检得分：{}/100（{} 项检查提示）。",
+                                        report.score,
+                                        report.findings.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Consistency audit score: {}/100 ({} findings).",
+                                        report.score,
+                                        report.findings.len()
+                                    )
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.bot_browser.browser_settings_notice = Some((true, err.to_string()));
+                        }
+                    }
+                }
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::DeleteFingerprintProfile(pid) => {
+                if let Some(ref bw) = self.browser_workspace {
+                    let pid_cl = pid.clone();
+                    bw.update(cx, |w, wcx| w.delete_fingerprint_profile(&pid_cl, wcx));
+                } else if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                    let _ = mgr.delete_profile(pid, true);
+                }
+                if self
+                    .bot_browser
+                    .default_fingerprint_profile_id
+                    .as_deref()
+                    == Some(pid.as_str())
+                {
+                    self.bot_browser.default_fingerprint_profile_id = None;
+                }
+                self.bot_browser.browser_settings_notice = Some((
+                    false,
+                    if is_zh {
+                        "已删除该指纹环境及其加密代理凭据。".to_string()
+                    } else {
+                        "Deleted fingerprint profile and its sealed proxy credentials.".to_string()
+                    },
+                ));
+                self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::OpenFingerprintStudio { profile_id } => {
+                self.cleanup_settings_panel_if_active(cx);
+                let bw = self.open_browser_full_view_for_tab(None, cx);
+                let pid_opt = profile_id.clone();
+                bw.update(cx, |w, wcx| {
+                    w.open_fingerprint_studio(
+                        pid_opt.as_deref(),
+                        crate::views::browser::FingerprintStudioSection::Presets,
+                        wcx,
+                    );
+                });
+            }
+            SettingsBrowserEvent::TestFingerprintProxy(pid) => {
+                self.cleanup_settings_panel_if_active(cx);
+                let bw = self.open_browser_full_view_for_tab(None, cx);
+                let pid_cl = pid.clone();
+                bw.update(cx, |w, wcx| {
+                    w.open_fingerprint_studio(
+                        Some(&pid_cl),
+                        crate::views::browser::FingerprintStudioSection::Proxy,
+                        wcx,
+                    );
+                    let align = w.fingerprint.auto_align_geo;
+                    w.test_fingerprint_proxy(align, wcx);
+                });
             }
         }
     }

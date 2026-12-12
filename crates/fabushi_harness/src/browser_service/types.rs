@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-/// Canonical Fabushi Browser RPC & guide version aligned with v2.41.0.
-pub const BROWSER_RPC_VERSION: &str = "2.41.0";
+/// Canonical Fabushi Browser RPC & guide version aligned with v2.60.0.
+pub const BROWSER_RPC_VERSION: &str = "2.60.0";
 
 /// Default timeout in milliseconds for RPC browser actions & scripts.
 pub const DEFAULT_BROWSER_RPC_TIMEOUT_MS: u64 = 30_000;
@@ -32,6 +32,7 @@ pub const BROWSER_RPC_METHODS: &[&str] = &[
     "browser.run",
     "browser.js",
     "browser.code",
+    "browser.profiles",
     "browser.emergency_stop",
 ];
 
@@ -74,6 +75,22 @@ pub const UNTRUSTED_BROWSER_RPC_FIELDS: &[&str] = &[
     "approval_decision",
     "bypassPolicy",
     "bypass_policy",
+    "bypassProxyPolicy",
+    "bypass_proxy_policy",
+    "allowPrivateProxy",
+    "allow_private_proxy",
+    "rawProxyPasswordRead",
+    "raw_proxy_password_read",
+    "proxyPasswordRead",
+    "proxy_password_read",
+    "allowDirectFallback",
+    "allow_direct_fallback",
+    "disableFailClosed",
+    "disable_fail_closed",
+    "bypassSsrf",
+    "bypass_ssrf",
+    "vaultMasterKey",
+    "vault_master_key",
     "skipGuard",
     "skip_guard",
     "allowlistOverride",
@@ -271,6 +288,8 @@ pub struct TaskSpaceRecord {
     pub ownership: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tab_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     #[serde(default)]
     pub kept_tabs: bool,
     pub created_at_ms: i64,
@@ -302,6 +321,8 @@ pub struct TaskSpaceSummary {
     pub user_control_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tab_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub tab_count: usize,
     pub tabs: Vec<SpaceTabSummary>,
     pub kept_tabs: bool,
@@ -360,6 +381,7 @@ pub struct ParsedSpacesParams {
     pub name: Option<String>,
     pub keep: bool,
     pub url: Option<String>,
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +393,7 @@ pub struct ParsedTabsParams {
     pub tab_id: Option<String>,
     pub source: Option<String>,
     pub timeout_ms: Option<u64>,
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]

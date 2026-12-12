@@ -7,6 +7,7 @@ pub mod settings_ai_providers;
 pub mod settings_billing;
 pub mod settings_blocked_peers;
 pub mod settings_browser;
+pub mod settings_browser_profiles;
 pub mod settings_business;
 pub mod settings_calls;
 pub mod settings_chat;

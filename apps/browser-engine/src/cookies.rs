@@ -616,7 +616,10 @@ impl CookieController {
     fn resolve_manager(contexts: &ContextPool, partition: Option<&str>) -> Option<CookieManager> {
         match partition {
             None => cef::cookie_manager_get_global_manager(None),
-            Some(p) => contexts.remote_context(p).and_then(|ctx| ctx.cookie_manager(None)),
+            Some(p) => contexts
+                .remote_context(p)
+                .or_else(|| contexts.profile_context(p))
+                .and_then(|ctx| ctx.cookie_manager(None)),
         }
     }
 

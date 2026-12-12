@@ -115,9 +115,12 @@ impl CefRuntime {
             log_file: CefString::from(profile.root.join("debug.log").to_string_lossy().as_ref()),
             // Without one, Chromium follows the system's language. Pages hear the same language
             // first (Accept-Language, navigator.languages), then English.
-            locale: locale.map(CefString::from).unwrap_or_default(),
-            accept_language_list: locale
-                .map(|l| if l.starts_with("en") { format!("{l},en") } else { format!("{l},en-US,en") })
+            locale: locale
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CefString::from)
+                .unwrap_or_default(),
+            accept_language_list: build_default_accept_language_list(locale)
                 .map(|list| CefString::from(list.as_str()))
                 .unwrap_or_default(),
             // Dedicated macOS Keychain item name (CEF PR #4247) so OSCrypt creates and owns
@@ -183,6 +186,37 @@ impl Drop for CefRuntime {
             let _ = std::fs::remove_dir_all(&self.profile.root);
         }
     }
+}
+
+/// Builds Chromium's `accept_language_list` for the sidecar's global `CefSettings`:
+/// 1. Honors `FABUSHI_BROWSER_ACCEPT_LANGUAGE` when explicitly configured for a profile sidecar.
+/// 2. Otherwise derives a deduplicated BCP-47 list from `locale` (e.g. `"ja-JP"` -> `"ja-JP,ja,en-US,en"`,
+///    `"en-US"` -> `"en-US,en"`, `"en"` -> `"en"`).
+fn build_default_accept_language_list(locale: Option<&str>) -> Option<String> {
+    if let Ok(raw) = std::env::var("FABUSHI_BROWSER_ACCEPT_LANGUAGE")
+        && let Some(normalized) = crate::context::format_cef_accept_language_list(&raw)
+    {
+        return Some(normalized);
+    }
+    let primary = locale.and_then(crate::context::format_cef_accept_language_list)?;
+    let mut tags: Vec<String> = primary.split(',').map(str::to_owned).collect();
+    if let Some(first) = tags.first().cloned()
+        && let Some((base, _)) = first.split_once(['-', '_'])
+        && !base.is_empty()
+        && !tags.iter().any(|t| t.eq_ignore_ascii_case(base))
+    {
+        tags.push(base.to_owned());
+    }
+    let starts_en = tags
+        .first()
+        .is_some_and(|t| t.len() >= 2 && t.as_bytes()[..2].eq_ignore_ascii_case(b"en"));
+    if !starts_en && !tags.iter().any(|t| t.eq_ignore_ascii_case("en-US")) {
+        tags.push("en-US".to_owned());
+    }
+    if !tags.iter().any(|t| t.eq_ignore_ascii_case("en")) {
+        tags.push("en".to_owned());
+    }
+    Some(tags.join(","))
 }
 
 /// Chromium features disabled in hardened mode (default) vs opt-in daily-driver mode.

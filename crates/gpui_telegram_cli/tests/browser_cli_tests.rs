@@ -87,6 +87,7 @@ fn browser_parser_covers_all_subcommands_and_validation() {
                 space_id: Some("sp_42".to_string()),
                 name: None,
                 keep: true,
+                profile_id: None,
             }
     ));
 
@@ -105,6 +106,7 @@ fn browser_parser_covers_all_subcommands_and_validation() {
                 space_id: Some("sp_42".to_string()),
                 name: None,
                 keep: false,
+                profile_id: None,
             }
     ));
 
@@ -251,7 +253,7 @@ fn browser_parser_covers_all_subcommands_and_validation() {
 
 #[tokio::test]
 async fn browser_skill_renders_version_locked_platform_guides_with_real_ipc_paths() {
-    assert_eq!(FABUSHI_BROWSER_GUIDE_VERSION, "2.41.0");
+    assert_eq!(FABUSHI_BROWSER_GUIDE_VERSION, "2.60.0");
     for (platform, expected_nm_hint, expected_ipc_hint) in [
         (
             "macos",
@@ -287,6 +289,10 @@ async fn browser_skill_renders_version_locked_platform_guides_with_real_ipc_path
             "skill guide must teach 1-round Code-Mode JS workflow first"
         );
         assert!(
+            out.contains("fabushi browser profiles"),
+            "skill guide must include Fingerprint Profiles usage"
+        );
+        assert!(
             out.trim_end().ends_with(SKILL_GUIDE_END_MARKER),
             "missing end marker for {platform}"
         );
@@ -308,7 +314,7 @@ async fn browser_skill_renders_version_locked_platform_guides_with_real_ipc_path
 }
 
 #[tokio::test]
-async fn browser_help_exposes_all_fifteen_schema_topics() {
+async fn browser_help_exposes_all_sixteen_schema_topics() {
     let required_topics = [
         "js",
         "code",
@@ -316,6 +322,7 @@ async fn browser_help_exposes_all_fifteen_schema_topics() {
         "run",
         "spaces",
         "tabs",
+        "profiles",
         "upload",
         "download",
         "round-status",
@@ -333,7 +340,7 @@ async fn browser_help_exposes_all_fifteen_schema_topics() {
         .expect("help index json");
     let index_val: Value = serde_json::from_str(&index_json).expect("valid index json");
     assert_eq!(index_val["success"], true);
-    assert_eq!(index_val["data"]["topics"].as_array().map(|a| a.len()), Some(15));
+    assert_eq!(index_val["data"]["topics"].as_array().map(|a| a.len()), Some(16));
 
     for topic in required_topics {
         let text = run_cli_with_args(&args(&["browser", "help", topic]))
@@ -375,7 +382,7 @@ async fn browser_install_skill_protects_customized_files_unless_forced() {
     let v1: Value = serde_json::from_str(&first).expect("json");
     assert_eq!(v1["success"], true);
     assert_eq!(v1["data"]["status"], "installed");
-    assert_eq!(v1["data"]["version"], "2.41.0");
+    assert_eq!(v1["data"]["version"], "2.60.0");
     assert!(skill_dir.join("SKILL.md").is_file());
     assert!(skill_dir.join("references/install.md").is_file());
     assert!(skill_dir.join("references/security.md").is_file());
@@ -726,3 +733,119 @@ async fn browser_snapshot_run_and_js_dispatch_through_real_server_ops_handler_ho
 
     srv.abort();
 }
+
+#[test]
+fn browser_profiles_cli_parsing_and_profile_id_forwarding() {
+    let registry = build_default_registry();
+    let schema = default_cli_schema(&registry);
+
+    // 1. profiles create with proxy & geo flags
+    let p_create = parse_args(
+        &args(&[
+            "browser",
+            "profiles",
+            "create",
+            "--name",
+            "US Store A",
+            "--template",
+            "macos_15_m3_pro",
+            "--proxy-protocol",
+            "socks5",
+            "--proxy-host",
+            "proxy.example.com",
+            "--proxy-port",
+            "1080",
+            "--proxy-user",
+            "alice",
+            "--proxy-pass",
+            "secret123",
+            "--timezone",
+            "America/New_York",
+            "--locale",
+            "en-US",
+            "--auto-align-geo",
+            "--tags",
+            "us,store",
+        ]),
+        &registry,
+        &schema,
+        None,
+    )
+    .expect("parse profiles create");
+    match p_create.command {
+        CliCommand::Unified(UnifiedCommand::Browser(b)) => match b.op {
+            BrowserCliOp::Profiles { action, params } => {
+                assert_eq!(action, "create");
+                assert_eq!(params["name"], "US Store A");
+                assert_eq!(params["template_id"], "macos_15_m3_pro");
+                assert_eq!(params["proxy"]["protocol"], "socks5");
+                assert_eq!(params["proxy"]["host"], "proxy.example.com");
+                assert_eq!(params["proxy"]["port"], 1080);
+                assert_eq!(params["auto_align_geo"], true);
+                assert_eq!(params["tags"], json!(["us", "store"]));
+            }
+            other => panic!("unexpected op: {other:?}"),
+        },
+        other => panic!("unexpected cmd: {other:?}"),
+    }
+
+    // 2. profiles templates, list, get, update, delete, clone, regenerate-seed, set-proxy, test-proxy, audit, bind-space, unbind-space, bind-bot
+    for (argv, expected_action) in [
+        (vec!["browser", "profiles", "list", "--os", "macos", "--include-templates", "--bot-only"], "list"),
+        (vec!["browser", "profiles", "templates", "--os", "windows"], "templates"),
+        (vec!["browser", "profiles", "get", "fp_1"], "get"),
+        (vec!["browser", "profiles", "update", "fp_1", "--notes", "ok", "--webrtc", "disabled"], "update"),
+        (vec!["browser", "profiles", "delete", "fp_1", "--remove-storage"], "delete"),
+        (vec!["browser", "profiles", "clone", "fp_1", "--name", "Copy 1"], "clone"),
+        (vec!["browser", "profiles", "regenerate-seed", "fp_1"], "regenerate_seed"),
+        (vec!["browser", "profiles", "set-proxy", "fp_1", "--protocol", "direct"], "set_proxy"),
+        (vec!["browser", "profiles", "test-proxy", "fp_1", "--auto-align-geo"], "test_proxy"),
+        (vec!["browser", "profiles", "audit", "fp_1", "--probe-exit-ip"], "audit"),
+        (vec!["browser", "profiles", "bind-space", "fp_1", "sp_7"], "bind_space"),
+        (vec!["browser", "profiles", "unbind-space", "fp_1", "--space-id", "sp_7"], "unbind_space"),
+        (vec!["browser", "profiles", "bind-bot", "fp_1", "bot_42"], "bind_bot"),
+    ] {
+        let parsed = parse_args(&args(&argv), &registry, &schema, None)
+            .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+        assert!(matches!(
+            parsed.command,
+            CliCommand::Unified(UnifiedCommand::Browser(ref b))
+                if matches!(b.op, BrowserCliOp::Profiles { ref action, .. } if action == expected_action)
+        ));
+    }
+
+    // 3. spaces create --profile-id and tabs --open --profile-id
+    let sp = parse_args(
+        &args(&["browser", "spaces", "create", "--name", "Ops", "--profile-id", "fp_99"]),
+        &registry,
+        &schema,
+        None,
+    )
+    .expect("parse spaces create --profile-id");
+    assert!(matches!(
+        sp.command,
+        CliCommand::Unified(UnifiedCommand::Browser(ref b))
+            if matches!(b.op, BrowserCliOp::Spaces { ref action, ref profile_id, .. }
+                if action == "create" && profile_id.as_deref() == Some("fp_99"))
+    ));
+
+    let tb = parse_args(
+        &args(&["browser", "tabs", "--open", "https://example.com", "--profile-id", "fp_99"]),
+        &registry,
+        &schema,
+        None,
+    )
+    .expect("parse tabs --open --profile-id");
+    assert!(matches!(
+        tb.command,
+        CliCommand::Unified(UnifiedCommand::Browser(ref b))
+            if matches!(b.op, BrowserCliOp::Tabs { ref open_url, ref profile_id, .. }
+                if open_url.as_deref() == Some("https://example.com") && profile_id.as_deref() == Some("fp_99"))
+    ));
+
+    // 4. Missing required profile_id fails validation cleanly
+    let bad = parse_args(&args(&["browser", "profiles", "audit"]), &registry, &schema, None)
+        .expect_err("audit without profile_id must fail");
+    assert_eq!(bad.exit_code(), 2);
+}
+

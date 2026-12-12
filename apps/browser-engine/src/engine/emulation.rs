@@ -2,7 +2,12 @@
 use crate::wire::device::{Device, Profile};
 use serde_json::{Value, json};
 
-pub(super) fn apply(device: Option<&Device>, scale: f32, mut send: impl FnMut(&str, Value)) {
+pub(super) fn apply(
+    device: Option<&Device>,
+    scale: f32,
+    baseline_fp: Option<&browser_policy::FingerprintProfileSpec>,
+    mut send: impl FnMut(&str, Value),
+) {
     let profile = device.map_or(Profile::Desktop, |d| d.profile);
     let mobile = profile != Profile::Desktop;
     let agent = if mobile {
@@ -18,18 +23,25 @@ pub(super) fn apply(device: Option<&Device>, scale: f32, mut send: impl FnMut(&s
         json!({"userAgent": format!("Mozilla/5.0 ({os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0{suffix} Safari/537.36"),
             "platform": if windows { "Win32" } else { "Linux armv8l" },
             "userAgentMetadata": {"platform": if windows { "Windows" } else { "Android" }, "platformVersion":"", "architecture":if windows { "x86" } else { "" }, "bitness":if windows { "64" } else { "" }, "model":"", "mobile":phone, "wow64":false, "formFactors":[if phone { "Mobile" } else { "Tablet" }]}})
+    } else if let Some(fp) = baseline_fp {
+        json!({
+            "userAgent": fp.user_agent,
+            "acceptLanguage": fp.locale_geo.accept_language,
+            "platform": fp.platform,
+            "userAgentMetadata": fp.client_hints.to_cdp_json(),
+        })
     } else {
         json!({"userAgent":""})
     };
     send("Emulation.setUserAgentOverride", agent);
-    send(
-        "Emulation.setTouchEmulationEnabled",
-        if mobile {
-            json!({"enabled":true,"maxTouchPoints":5})
-        } else {
-            json!({"enabled":false})
-        },
-    );
+    let touch_params = if mobile {
+        json!({"enabled":true,"maxTouchPoints":5})
+    } else if let Some(fp) = baseline_fp.filter(|fp| fp.hardware.max_touch_points > 0 || fp.client_hints.mobile) {
+        json!({"enabled":true,"maxTouchPoints":fp.hardware.max_touch_points.max(1)})
+    } else {
+        json!({"enabled":false})
+    };
+    send("Emulation.setTouchEmulationEnabled", touch_params);
     send(
         "Emulation.setEmitTouchEventsForMouse",
         json!({"enabled":mobile,"configuration":"mobile"}),

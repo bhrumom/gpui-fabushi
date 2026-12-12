@@ -46,8 +46,9 @@ use crate::engine::prompts::{
 use crate::engine::protocol::{
     ContextKind, ContextMenuCommand, CursorKind, DialogKind, DownloadFile, DownloadState,
     EngineCapabilities, EngineMsg, HostMsg, PageContextMenu, PageDialog, PermissionKind,
-    PickedElement, PointerBtn, SitePermissionEntry, TabSnapshot, WireCookie,
+    PickedElement, PointerBtn, RemoteProxyConfig, SitePermissionEntry, TabSnapshot, WireCookie,
 };
+use sha2::{Digest, Sha256};
 use crate::engine::residency::{ResidencyEvent, TabResidency, step_residency};
 use crate::engine::site::{SiteInfoEffect, SiteInfoEvent, SiteInfoState};
 use crate::engine::site_zoom::{SiteZoomStore, clamp_zoom, zoom_step_in, zoom_step_out};
@@ -206,6 +207,8 @@ pub struct CefTabState {
     pub space_id: Option<String>,
     /// Optional named profile identifier associated with this tab.
     pub profile_id: Option<String>,
+    /// Optional active fingerprint identity applied to this tab.
+    pub fingerprint: Option<browser_policy::FingerprintProfileSpec>,
     /// Whether extension pages are permitted in this tab.
     pub allow_extension_pages: bool,
     /// Most recent blocked permission/device-chooser prompt reported by CEF (`PermissionPromptBlocked`).
@@ -214,7 +217,7 @@ pub struct CefTabState {
 }
 
 /// Options for opening a CEF tab with optional per-TaskSpace isolation and profile binding.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpenTabOptions {
     pub from_address: bool,
     pub agent_driven: bool,
@@ -222,6 +225,7 @@ pub struct OpenTabOptions {
     pub isolated: bool,
     pub space_id: Option<String>,
     pub profile_id: Option<String>,
+    pub fingerprint: Option<browser_policy::FingerprintProfileSpec>,
     pub allow_extension_pages: bool,
 }
 
@@ -261,6 +265,17 @@ impl OpenTabOptions {
     pub fn with_profile_id(mut self, profile_id: impl Into<String>) -> Self {
         let trimmed = profile_id.into().trim().to_owned();
         self.profile_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_fingerprint(
+        mut self,
+        fingerprint: browser_policy::FingerprintProfileSpec,
+    ) -> Self {
+        if self.profile_id.is_none() && !fingerprint.profile_id.trim().is_empty() {
+            self.profile_id = Some(fingerprint.profile_id.trim().to_owned());
+        }
+        self.fingerprint = Some(fingerprint);
         self
     }
 
@@ -335,8 +350,14 @@ struct InnerState {
     data_dir: PathBuf,
     engine_root: PathBuf,
     profile_dir: PathBuf,
+    /// Optional per-profile socket filename disambiguator so concurrent per-profile CEF sidecars
+    /// in the same process never collide on `data_dir/run/browser-engine-<pid>.sock`.
+    socket_tag: Option<String>,
     downloads_dir: PathBuf,
     tab_sandboxes: HashMap<u64, Arc<crate::sandbox::SessionSandbox>>,
+    /// Unredacted wire contexts (carrying ephemeral loopback `RemoteProxyConfig` credentials)
+    /// kept strictly internal for `HostMsg::OpenTab` / respawn, while `CefTabState.context` stays redacted.
+    tab_wire_contexts: HashMap<u64, ContextKind>,
     recent_downloads: Vec<DownloadFile>,
     locale: String,
     search_engine: SearchEngine,
@@ -985,14 +1006,60 @@ impl CefEngineHost {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("browser-profile"));
+        Self::build_host_instance(data_dir, engine_root, profile_dir, "zh-CN", None, false)
+    }
 
+    /// Creates a dedicated `CefEngineHost` bound exclusively to one fingerprint profile directory
+    /// and locale, ignoring global `FABUSHI_BROWSER_PROFILE` / `OPENCODE_BROWSER_PROFILE` overrides
+    /// so each profile spawns its own isolated CEF sidecar process, cookie jar, NetworkService,
+    /// history, zoom, permissions, and Unix domain socket.
+    pub fn new_for_profile(
+        data_dir: impl AsRef<Path>,
+        engine_root: impl AsRef<Path>,
+        profile_dir: impl AsRef<Path>,
+        locale: &str,
+    ) -> Arc<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let engine_root = engine_root.as_ref().to_path_buf();
+        let profile_dir = profile_dir.as_ref().to_path_buf();
+        let resolved_locale = {
+            let trimmed = locale.trim();
+            if trimmed.is_empty() {
+                "en-US"
+            } else {
+                trimmed
+            }
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(profile_dir.as_os_str().as_encoded_bytes());
+        let digest = hasher.finalize();
+        let socket_tag: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+        Self::build_host_instance(
+            data_dir,
+            engine_root,
+            profile_dir,
+            resolved_locale,
+            Some(socket_tag),
+            true,
+        )
+    }
+
+    fn build_host_instance(
+        data_dir: PathBuf,
+        engine_root: PathBuf,
+        profile_dir: PathBuf,
+        locale: &str,
+        socket_tag: Option<String>,
+        isolated_profile_meta: bool,
+    ) -> Arc<Self> {
         let has_installed = locate_installed_engine_in_root(&engine_root).is_some()
             || (engine_root != engine_root_dir(&data_dir)
                 && locate_installed_engine(&data_dir).is_some());
-        let has_sock_env = std::env::var_os(ENV_ENGINE_SOCKET)
-            .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
-            .filter(|v| !v.is_empty())
-            .is_some();
+        let has_sock_env = !isolated_profile_meta
+            && std::env::var_os(ENV_ENGINE_SOCKET)
+                .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
+                .filter(|v| !v.is_empty())
+                .is_some();
 
         let initial_status = if current_target_key().is_none() && !has_sock_env {
             EngineStatus::Unsupported
@@ -1002,13 +1069,19 @@ impl CefEngineHost {
             EngineStatus::NotInstalled
         };
 
+        let meta_root = if isolated_profile_meta {
+            let _ = std::fs::create_dir_all(&profile_dir);
+            profile_dir.clone()
+        } else {
+            data_dir.clone()
+        };
         let downloads_dir = resolve_browser_downloads_dir(&data_dir, &profile_dir);
-        let history = HistoryStore::open(data_dir.join("browser-history.sqlite"))
+        let history = HistoryStore::open(meta_root.join("browser-history.sqlite"))
             .ok()
             .or_else(|| HistoryStore::open_in_memory().ok());
-        let bookmarks = BookmarkStore::open(data_dir.join("browser-bookmarks.json"));
-        let site_zoom = SiteZoomStore::open(data_dir.join("browser-site-zoom.json"));
-        let site_permissions = SitePermissions::open(data_dir.join("browser-site-permissions.json"));
+        let bookmarks = BookmarkStore::open(meta_root.join("browser-bookmarks.json"));
+        let site_zoom = SiteZoomStore::open(meta_root.join("browser-site-zoom.json"));
+        let site_permissions = SitePermissions::open(meta_root.join("browser-site-permissions.json"));
         let (state_watch, _) = watch::channel(1u64);
         let extensions_enabled = env_flag_enabled("FABUSHI_CEF_EXTENSIONS");
         let daily_driver = env_flag_enabled("FABUSHI_CEF_DAILY_DRIVER");
@@ -1019,10 +1092,12 @@ impl CefEngineHost {
                 data_dir,
                 engine_root,
                 profile_dir,
+                socket_tag,
                 downloads_dir,
                 tab_sandboxes: HashMap::new(),
+                tab_wire_contexts: HashMap::new(),
                 recent_downloads: Vec::new(),
-                locale: "zh-CN".to_owned(),
+                locale: locale.to_owned(),
                 search_engine: SearchEngine::Google,
                 status: initial_status,
                 caps: EngineCapabilities::default(),
@@ -1862,7 +1937,16 @@ impl CefEngineHost {
 
     pub fn ensure_connected(self: &Arc<Self>) -> Result<(), Fault> {
         self.cancel_idle_shutdown();
-        let (generation, data_dir, engine_root, profile_dir, dark_mode, locale, installed_opt) = {
+        let (
+            generation,
+            data_dir,
+            engine_root,
+            profile_dir,
+            socket_tag,
+            dark_mode,
+            locale,
+            installed_opt,
+        ) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -1887,6 +1971,7 @@ impl CefEngineHost {
                 guard.data_dir.clone(),
                 guard.engine_root.clone(),
                 guard.profile_dir.clone(),
+                guard.socket_tag.clone(),
                 guard.dark_mode,
                 guard.locale.clone(),
                 installed,
@@ -1894,16 +1979,26 @@ impl CefEngineHost {
         };
         self.wake();
 
-        if let Some(ext_sock) = std::env::var_os(ENV_ENGINE_SOCKET)
-            .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
-            .filter(|v| !v.is_empty())
-        {
-            let sock_path = PathBuf::from(ext_sock);
-            engine_log::log(
-                Some(&profile_dir),
-                &format!("gen={generation} attach-env-socket sock={}", sock_path.display()),
-            );
-            return self.attach_socket(generation, sock_path, None, None, None, &profile_dir, dark_mode);
+        if socket_tag.is_none() {
+            if let Some(ext_sock) = std::env::var_os(ENV_ENGINE_SOCKET)
+                .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
+                .filter(|v| !v.is_empty())
+            {
+                let sock_path = PathBuf::from(ext_sock);
+                engine_log::log(
+                    Some(&profile_dir),
+                    &format!("gen={generation} attach-env-socket sock={}", sock_path.display()),
+                );
+                return self.attach_socket(
+                    generation,
+                    sock_path,
+                    None,
+                    None,
+                    None,
+                    &profile_dir,
+                    dark_mode,
+                );
+            }
         }
 
         let Some(installed) = installed_opt else {
@@ -1923,9 +2018,11 @@ impl CefEngineHost {
         }
 
         // Compute an OS sun_path-safe socket path (`<= 103` bytes on macOS, `<= 107` on Linux/Windows).
-        let preferred_sock = data_dir
-            .join("run")
-            .join(format!("browser-engine-{}.sock", std::process::id()));
+        let sock_name = match socket_tag.as_deref() {
+            Some(tag) => format!("browser-engine-{}-p{tag}.sock", std::process::id()),
+            None => format!("browser-engine-{}.sock", std::process::id()),
+        };
+        let preferred_sock = data_dir.join("run").join(sock_name);
         let unique_seed = format!("{}|{}|{generation}", profile_dir.display(), std::process::id());
         let base_sock = match fit_socket_path(preferred_sock, &unique_seed) {
             Ok(p) => p,
@@ -2485,6 +2582,7 @@ impl CefEngineHost {
             let ui_vp = guard.ui_viewport;
             let ui_visible = guard.ui_visible;
             for (tab_id, url) in opens {
+                let wire_ctx = guard.tab_wire_contexts.get(&tab_id).cloned();
                 if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if tab.device.is_none() {
                         if let Some(((uw, uh), usc)) = ui_vp {
@@ -2497,6 +2595,7 @@ impl CefEngineHost {
                     tab.sent_viewport_pt = Some((tab.viewport_pt.0, tab.viewport_pt.1, tab.scale));
                     let is_agent = tab.prompts.agent_driven;
                     let eff_zoom = tab.effective_zoom();
+                    let open_ctx = wire_ctx.unwrap_or_else(|| tab.context.clone());
                     msgs.push(HostMsg::OpenTab {
                         tab_id,
                         url,
@@ -2505,13 +2604,14 @@ impl CefEngineHost {
                         scale: tab.scale,
                         focused: ui_visible && focused == Some(tab_id),
                         file_roots: Vec::new(),
-                        context: tab.context.clone(),
+                        context: open_ctx,
                         preview: None,
                         agent_driven: is_agent,
                         isolated: tab.isolated || tab.context.is_isolated(),
                         allow_extension_pages: tab.allow_extension_pages,
                         is_popup: false,
                         ext_open_request_id: None,
+                        fingerprint: tab.fingerprint.clone(),
                     });
                     if is_agent {
                         opened_agent_tabs.push(tab_id);
@@ -2656,6 +2756,7 @@ impl CefEngineHost {
                     tab_hibernation,
                     host_clipboard,
                     x11_clipboard,
+                    fingerprint_profiles,
                     ..
                 } => {
                     guard.status = EngineStatus::Ready;
@@ -2683,6 +2784,7 @@ impl CefEngineHost {
                         tab_hibernation,
                         host_clipboard,
                         x11_clipboard,
+                        fingerprint_profiles,
                     };
                     if permission_sync {
                         let entries: Vec<SitePermissionEntry> = guard
@@ -2800,6 +2902,7 @@ impl CefEngineHost {
                         guard.ui_attached_tabs.remove(&tab_id);
                         guard.unthrottled_tabs.remove(&tab_id);
                         guard.tab_sandboxes.remove(&tab_id);
+                        guard.tab_wire_contexts.remove(&tab_id);
                         let restored = opener_tab_id
                             .filter(|oid| guard.tabs.iter().any(|t| t.id == *oid))
                             .or_else(|| guard.tabs.last().map(|t| t.id));
@@ -3035,6 +3138,20 @@ impl CefEngineHost {
                         let initial_zoom = guard.site_zoom.get(&url);
                         let responsive_zoom = compute_responsive_narrow_zoom(w);
                         let initial_loading = !url.is_empty() && !url.eq_ignore_ascii_case("about:blank");
+                        let opener_meta = guard.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+                            (
+                                t.context.redacted(),
+                                t.isolated,
+                                t.space_id.clone(),
+                                t.profile_id.clone(),
+                                t.fingerprint.clone(),
+                            )
+                        });
+                        if let Some(opener_wire_ctx) = guard.tab_wire_contexts.get(&tab_id).cloned() {
+                            guard.tab_wire_contexts.insert(popup_tid, opener_wire_ctx);
+                        }
+                        let (opener_ctx, opener_isolated, opener_space, opener_profile, opener_fp) =
+                            opener_meta.unwrap_or((ContextKind::Default, false, None, None, None));
                         let mut popup_tab = CefTabState {
                             id: popup_tid,
                             url: url.clone(),
@@ -3047,7 +3164,7 @@ impl CefEngineHost {
                             cursor: CursorKind::Default,
                             load_error: None,
                             favicon: None,
-                            context: ContextKind::Default,
+                            context: opener_ctx,
                             inspecting: false,
                             picked_element: None,
                             device: None,
@@ -3074,17 +3191,10 @@ impl CefEngineHost {
                             last_reload_attempt: None,
                             document: 0,
                             agent_dialog: None,
-                            isolated: false,
-                            space_id: guard
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == tab_id)
-                                .and_then(|t| t.space_id.clone()),
-                            profile_id: guard
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == tab_id)
-                                .and_then(|t| t.profile_id.clone()),
+                            isolated: opener_isolated,
+                            space_id: opener_space,
+                            profile_id: opener_profile,
+                            fingerprint: opener_fp,
                             allow_extension_pages: false,
                             last_permission_prompt_blocked: None,
                         };
@@ -3845,6 +3955,8 @@ impl CefEngineHost {
         let allow_extension_pages = options.allow_extension_pages;
         let space_id = options.space_id;
         let profile_id = options.profile_id;
+        let fingerprint = options.fingerprint;
+        let redacted_context = context.redacted();
 
         let search_engine = self.search_engine();
         let candidate = if from_address {
@@ -3902,6 +4014,7 @@ impl CefEngineHost {
             let initial_loading = refusal.is_none()
                 && !target_url.eq_ignore_ascii_case("about:blank")
                 && !engine_unavailable;
+            guard.tab_wire_contexts.insert(tab_id, context.clone());
             let mut new_tab = CefTabState {
                 id: tab_id,
                 url: target_url.clone(),
@@ -3914,7 +4027,7 @@ impl CefEngineHost {
                 cursor: CursorKind::Default,
                 load_error: None,
                 favicon: None,
-                context: context.clone(),
+                context: redacted_context,
                 inspecting: false,
                 picked_element: None,
                 device: None,
@@ -3944,6 +4057,7 @@ impl CefEngineHost {
                 isolated,
                 space_id,
                 profile_id,
+                fingerprint: fingerprint.clone(),
                 allow_extension_pages,
                 last_permission_prompt_blocked: None,
             };
@@ -4003,6 +4117,7 @@ impl CefEngineHost {
                 allow_extension_pages,
                 is_popup: false,
                 ext_open_request_id: None,
+                fingerprint,
             });
             if agent_driven {
                 self.send(HostMsg::SetAgentDriven {
@@ -4050,6 +4165,7 @@ impl CefEngineHost {
                 guard.pending_opens.retain(|(id, _)| *id != tab_id);
                 guard.ui_attached_tabs.remove(&tab_id);
                 guard.tab_sandboxes.remove(&tab_id);
+                guard.tab_wire_contexts.remove(&tab_id);
                 let was_unthrottled = guard.unthrottled_tabs.remove(&tab_id);
                 if guard.focused_tab == Some(tab_id) {
                     guard.focused_tab = guard.tabs.last().map(|t| t.id);
@@ -4195,6 +4311,7 @@ impl CefEngineHost {
             tab_context,
             tab_isolated,
             tab_allow_ext,
+            tab_fingerprint,
         ) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return false;
@@ -4245,10 +4362,13 @@ impl CefEngineHost {
                 .map(|t| t.prompts.agent_driven)
                 .or_else(|| remembered.as_ref().map(|(_, a)| *a))
                 .unwrap_or(false);
-            let tab_context = existing
-                .as_ref()
-                .map(|t| t.context.clone())
+            let tab_wire_context = guard
+                .tab_wire_contexts
+                .get(&tab_id)
+                .cloned()
+                .or_else(|| existing.as_ref().map(|t| t.context.clone()))
                 .unwrap_or_default();
+            let tab_redacted_context = tab_wire_context.redacted();
             let tab_isolated = existing
                 .as_ref()
                 .map(|t| t.isolated || t.context.is_isolated())
@@ -4257,6 +4377,7 @@ impl CefEngineHost {
                 .as_ref()
                 .map(|t| t.allow_extension_pages)
                 .unwrap_or(false);
+            let tab_fingerprint = existing.as_ref().and_then(|t| t.fingerprint.clone());
             let ((w, h), sc) = guard
                 .ui_viewport
                 .or_else(|| existing.as_ref().map(|t| (t.viewport_pt, t.scale)))
@@ -4281,6 +4402,7 @@ impl CefEngineHost {
             if was_unthrottled {
                 guard.unthrottled_tabs.insert(tab_id);
             }
+            guard.tab_wire_contexts.insert(tab_id, tab_wire_context.clone());
             let mut new_tab = CefTabState {
                 id: tab_id,
                 url: target_url.clone(),
@@ -4296,7 +4418,7 @@ impl CefEngineHost {
                 cursor: CursorKind::Default,
                 load_error: None,
                 favicon: existing.as_ref().and_then(|t| t.favicon.clone()),
-                context: tab_context.clone(),
+                context: tab_redacted_context,
                 inspecting: false,
                 picked_element: None,
                 device: existing.as_ref().and_then(|t| t.device.clone()),
@@ -4329,6 +4451,7 @@ impl CefEngineHost {
                 isolated: tab_isolated,
                 space_id: existing.as_ref().and_then(|t| t.space_id.clone()),
                 profile_id: existing.as_ref().and_then(|t| t.profile_id.clone()),
+                fingerprint: tab_fingerprint.clone(),
                 allow_extension_pages: tab_allow_ext,
                 last_permission_prompt_blocked: None,
             };
@@ -4367,9 +4490,10 @@ impl CefEngineHost {
                 was_unthrottled,
                 should_focus,
                 visible_ids,
-                tab_context,
+                tab_wire_context,
                 tab_isolated,
                 tab_allow_ext,
+                tab_fingerprint,
             )
         };
 
@@ -4396,6 +4520,7 @@ impl CefEngineHost {
                 allow_extension_pages: tab_allow_ext,
                 is_popup: false,
                 ext_open_request_id: None,
+                fingerprint: tab_fingerprint,
             });
             if agent_driven {
                 self.send(HostMsg::SetAgentDriven {
@@ -4750,6 +4875,94 @@ impl CefEngineHost {
             .lock()
             .ok()
             .and_then(|g| g.tabs.iter().find(|t| t.id == tab_id).cloned())
+    }
+
+    /// Returns the number of live tabs currently registered on this host.
+    pub fn tab_count(&self) -> usize {
+        self.inner.lock().map(|g| g.tabs.len()).unwrap_or(0)
+    }
+
+    /// Returns the configured Chromium `--lang` locale for this host.
+    pub fn locale(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.locale.clone())
+            .unwrap_or_else(|_| "en-US".to_owned())
+    }
+
+    /// Rotates or suspends (`None`, fail-closed) the loopback proxy endpoint bound to
+    /// `profile_id` on the running CEF engine sidecar and updates cached respawn contexts.
+    pub fn set_profile_proxy(&self, profile_id: &str, proxy: Option<RemoteProxyConfig>) {
+        let pid = profile_id.trim();
+        if pid.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            for ctx in guard.tab_wire_contexts.values_mut() {
+                if let ContextKind::FingerprintProfile {
+                    profile_id: ctx_pid,
+                    proxy: ctx_proxy,
+                    ..
+                } = ctx
+                {
+                    if ctx_pid == pid {
+                        *ctx_proxy = proxy.clone();
+                    }
+                }
+            }
+        }
+        self.send(HostMsg::SetProfileProxy {
+            profile_id: pid.to_owned(),
+            proxy,
+        });
+        self.wake();
+    }
+
+    /// Pushes a live [`browser_policy::FingerprintProfileSpec`] update (timezone/locale/geo/UA)
+    /// to an already-open tab on the running CEF engine sidecar.
+    pub fn update_tab_fingerprint(
+        &self,
+        tab_id: u64,
+        fingerprint: browser_policy::FingerprintProfileSpec,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.fingerprint = Some(fingerprint.clone());
+                if tab.profile_id.is_none() && !fingerprint.profile_id.trim().is_empty() {
+                    tab.profile_id = Some(fingerprint.profile_id.trim().to_owned());
+                }
+            }
+        }
+        self.send(HostMsg::UpdateTabFingerprint {
+            tab_id,
+            fingerprint,
+        });
+        self.wake();
+    }
+
+    /// Returns all live tab IDs on this host bound to `profile_id` (or all tabs if this host is
+    /// dedicated to a profile and the tab carries a matching `ContextKind::FingerprintProfile`).
+    pub fn tab_ids_for_profile(&self, profile_id: &str) -> Vec<u64> {
+        let pid = profile_id.trim();
+        if pid.is_empty() {
+            return Vec::new();
+        }
+        self.inner
+            .lock()
+            .map(|g| {
+                g.tabs
+                    .iter()
+                    .filter(|t| {
+                        t.profile_id.as_deref() == Some(pid)
+                            || matches!(
+                                &t.context,
+                                ContextKind::FingerprintProfile { profile_id: p, .. } if p == pid
+                            )
+                    })
+                    .map(|t| t.id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn tab_surface(&self, tab_id: u64) -> Option<Arc<TabSurfaceFrame>> {

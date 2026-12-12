@@ -38,6 +38,8 @@ pub(crate) struct ManagedTab {
     #[cfg(target_os = "linux")]
     preview_spec: Option<PreviewSpec>,
     view_state: Arc<Mutex<ViewRectState>>,
+    pub(crate) fingerprint: Option<browser_policy::FingerprintProfileSpec>,
+    pub(crate) fingerprint_screen: Arc<Mutex<Option<browser_policy::ScreenGeometrySpec>>>,
     pub(crate) snap: Arc<Mutex<TabSnapshot>>,
     pub(crate) cdp_id_map: Arc<Mutex<HashMap<i32, CdpPending>>>,
     pub(crate) cdp_ledger: Arc<Mutex<crate::cdp_ledger::EngineCdpLedger>>,
@@ -222,7 +224,7 @@ impl EngineManager {
             prompt_shared,
             permissions,
             previews,
-            contexts: crate::context::ContextPool::new(events.clone()),
+            contexts: crate::context::ContextPool::new(events.clone(), downloads.profile.clone()),
             cookies: crate::cookies::CookieController::new(events),
             profile_cache: downloads.profile.join("Default").to_string_lossy().into_owned(),
             #[cfg(windows)]
@@ -315,6 +317,7 @@ impl EngineManager {
                     #[cfg(not(target_os = "linux"))]
                     x11_clipboard: false,
                     daily_driver: true,
+                    fingerprint_profiles: true,
                 });
                 for (&tab_id, t) in &self.tabs {
                     t.menu.cancel_all();
@@ -370,6 +373,7 @@ impl EngineManager {
                 allow_extension_pages,
                 is_popup,
                 ext_open_request_id,
+                fingerprint,
             } => {
                 // Raw `file://` is banned unconditionally engine-wide; local workspace previews use
                 // isolated `oc-preview://` grants instead of `file_roots`.
@@ -388,6 +392,7 @@ impl EngineManager {
                     allow_extension_pages,
                     is_popup,
                     ext_open_request_id,
+                    fingerprint,
                 );
             }
             HostMsg::ClickExtension { ext_id } => self.cmd_click_extension(&ext_id),
@@ -591,7 +596,12 @@ impl EngineManager {
                 {
                     let applied = if device.is_some() && scale.is_finite() { scale.clamp(0.25, 4.0) } else { 1.0 };
                     t.emulation_scale.store(applied.to_bits(), Ordering::Release);
-                    emulation::apply(device.as_ref(), scale, |method, params| self.send_internal_cdp(&t.host, method, params));
+                    emulation::apply(
+                        device.as_ref(),
+                        scale,
+                        t.fingerprint.as_ref(),
+                        |method, params| self.send_internal_cdp(&t.host, method, params),
+                    );
                 }
             }
             HostMsg::Resize { tab_id, width_pt, height_pt, scale } => {
@@ -1034,6 +1044,67 @@ impl EngineManager {
                     }
                 }
             }
+            HostMsg::SetProfileProxy { profile_id, proxy } => {
+                let pid = profile_id.trim();
+                match self.contexts.set_profile_proxy(pid, proxy) {
+                    Ok(crate::context::ProxyUpdate::Applied { config, activate_ready }) => {
+                        for t in self.tabs.values_mut() {
+                            if let crate::wire::ContextKind::FingerprintProfile { profile_id: id, proxy: cur, .. } = &mut t.context
+                                && id.trim() == pid
+                            {
+                                *cur = Some(config.clone());
+                                *t.prompts.proxy.lock().unwrap() = Some(config.clone());
+                            }
+                        }
+                        if let Some(ready) = activate_ready {
+                            ready.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(crate::context::ProxyUpdate::Suspended(tabs)) => {
+                        // Fail-closed proxy bridge loss: keep live profile tabs intact while blocking
+                        // every request/CDP/menu/navigation until a fresh proxy bridge attaches.
+                        for tid in tabs {
+                            self.downloads.cancel_pending_saves_for_tab(tid);
+                            if let Some(t) = self.tabs.get_mut(&tid) {
+                                if let crate::wire::ContextKind::FingerprintProfile { proxy: cur, .. } = &mut t.context {
+                                    *cur = None;
+                                }
+                                *t.prompts.proxy.lock().unwrap() = None;
+                                t.deferred_initial.store(false, Ordering::Release);
+                                let mut s = t.snap.lock().unwrap();
+                                if s.loading {
+                                    s.loading = false;
+                                    let _ = self.out_tx.send(EngineMsg::TabUpdate { tab: s.clone() });
+                                }
+                            }
+                            let _ = self.out_tx.send(EngineMsg::Refused {
+                                tab_id: tid,
+                                reason: "browser.proxy.required".to_owned(),
+                            });
+                        }
+                    }
+                    Err(fatal) => {
+                        for tid in fatal.close_tabs {
+                            self.close_and_refuse_tab(tid, fatal.reason);
+                        }
+                    }
+                }
+            }
+            HostMsg::UpdateTabFingerprint { tab_id, mut fingerprint } => {
+                fingerprint.sync_chromium_major(sys::CHROME_VERSION_MAJOR as u32);
+                if let Some(t) = self.tabs.get_mut(&tab_id) {
+                    t.fingerprint = Some(fingerprint.clone());
+                    *t.fingerprint_screen.lock().unwrap() = Some(fingerprint.screen.clone());
+                    t.host.notify_screen_info_changed();
+                    t.host.was_resized();
+                    Self::apply_tab_fingerprint_cdp(&self.next_cdp_id, &t.host, &fingerprint);
+                    if let Some(frame) = t.browser.main_frame()
+                        && let Ok(fp_json) = serde_json::to_string(&fingerprint)
+                    {
+                        crate::tab_client::send_update_fingerprint(&frame, &fp_json);
+                    }
+                }
+            }
             HostMsg::DropContext { context } => {
                 let live_tabs = self.contexts.tabs_for_context(&context);
                 for tid in live_tabs {
@@ -1167,7 +1238,11 @@ impl EngineManager {
         allow_extension_pages: bool,
         is_popup: bool,
         ext_open_request_id: Option<u64>,
+        mut fingerprint: Option<browser_policy::FingerprintProfileSpec>,
     ) {
+        if let Some(fp) = fingerprint.as_mut() {
+            fp.sync_chromium_major(sys::CHROME_VERSION_MAJOR as u32);
+        }
         // Cleanly release any prior browser/grant/context on duplicate `tab_id` before opening.
         if let Some(prev) = self.tabs.remove(&tab_id) {
             prev.awake.store(false, Ordering::Release);
@@ -1302,13 +1377,24 @@ impl EngineManager {
                     return;
                 }
             };
-            if let Some((sid, applied, activate_ready)) = resolved_ctx.proxy_updated {
+            if let Some((updated_key, applied, activate_ready)) = resolved_ctx.proxy_updated {
                 for t in self.tabs.values_mut() {
-                    if let crate::wire::ContextKind::RemoteServer { server_id: id, proxy: cur } = &mut t.context
-                        && id.trim() == sid
-                    {
-                        *cur = Some(applied.clone());
-                        *t.prompts.proxy.lock().unwrap() = Some(applied.clone());
+                    match (&updated_key, &mut t.context) {
+                        (
+                            crate::context::ContextKey::RemoteServer(sid),
+                            crate::wire::ContextKind::RemoteServer { server_id: id, proxy: cur },
+                        ) if id.trim() == sid => {
+                            *cur = Some(applied.clone());
+                            *t.prompts.proxy.lock().unwrap() = Some(applied.clone());
+                        }
+                        (
+                            crate::context::ContextKey::FingerprintProfile(pid),
+                            crate::wire::ContextKind::FingerprintProfile { profile_id: id, proxy: cur, .. },
+                        ) if id.trim() == pid => {
+                            *cur = Some(applied.clone());
+                            *t.prompts.proxy.lock().unwrap() = Some(applied.clone());
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(ready) = activate_ready {
@@ -1333,6 +1419,7 @@ impl EngineManager {
             (init, display, isolated, allow_ext, is_popup_valid)
         };
         let is_preview = preview_grant.is_some();
+        let effective_fp = (!is_preview && !is_popup).then_some(fingerprint).flatten();
         let file_roots = Arc::new(Mutex::new(if is_preview { Vec::new() } else { file_roots }));
         let allowed_ext_ids = Arc::new(Mutex::new(allowed_ext_list));
         let view_state = Arc::new(Mutex::new(ViewRectState {
@@ -1340,6 +1427,9 @@ impl EngineManager {
             height_pt: height_pt.max(1.0),
             scale: scale.max(1.0),
         }));
+        let fingerprint_screen = Arc::new(Mutex::new(
+            effective_fp.as_ref().map(|fp| fp.screen.clone()),
+        ));
         let snap = Arc::new(Mutex::new(TabSnapshot {
             tab_id,
             url: display_url,
@@ -1376,6 +1466,7 @@ impl EngineManager {
         let render = TabRenderHandler::new(
             tab_id,
             view_state.clone(),
+            fingerprint_screen.clone(),
             self.mach_port.clone(),
             self.out_tx.clone(),
             Arc::new(AtomicU64::new(0)),
@@ -1564,12 +1655,19 @@ impl EngineManager {
         // Tell ExtensionHost what kind of OSR target CEF is about to create synchronously.
         self.expect_ext_tab_target(isolated, is_preview, is_popup, is_allowed_ext_url.as_deref());
 
+        let fingerprint_json = effective_fp
+            .as_ref()
+            .and_then(|fp| serde_json::to_string(fp).ok());
         let Some(browser) = cef::browser_host_create_browser_sync(
             Some(&win_info),
             Some(&mut client),
             Some(&CefString::from(initial_url.as_str())),
             Some(&browser_settings),
-            crate::tab_client::print_gate_info(agent_driven || is_preview).as_mut(),
+            crate::tab_client::browser_extra_info(
+                agent_driven || is_preview,
+                fingerprint_json.as_deref(),
+            )
+            .as_mut(),
             req_ctx.as_mut(),
         ) else {
             self.release_preview(tab_id, preview_grant.as_ref());
@@ -1643,6 +1741,9 @@ impl EngineManager {
                 }
             }
         }
+        if let Some(fp) = effective_fp.as_ref() {
+            Self::apply_tab_fingerprint_cdp(&self.next_cdp_id, &host, fp);
+        }
         if let Some(dark) = self.dark {
             self.send_color_scheme(&host, dark);
         }
@@ -1662,6 +1763,8 @@ impl EngineManager {
                 #[cfg(target_os = "linux")]
                 preview_spec,
                 view_state,
+                fingerprint: effective_fp,
+                fingerprint_screen,
                 snap,
                 cdp_id_map,
                 cdp_ledger,
@@ -1778,6 +1881,23 @@ impl EngineManager {
     fn send_color_scheme(&self, host: &BrowserHost, dark: bool) {
         let value = if dark { "dark" } else { "light" };
         self.send_internal_cdp(host, "Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": value }] }));
+    }
+
+    fn apply_tab_fingerprint_cdp(
+        next_cdp_id: &AtomicI32,
+        host: &BrowserHost,
+        spec: &browser_policy::FingerprintProfileSpec,
+    ) {
+        for cmd in browser_policy::build_fingerprint_cdp_commands(spec) {
+            Self::send_internal_cdp_with(next_cdp_id, host, cmd.method, cmd.params);
+        }
+        let stealth_js = browser_policy::build_fingerprint_stealth_js(spec);
+        Self::send_internal_cdp_with(
+            next_cdp_id,
+            host,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": stealth_js }),
+        );
     }
 
     pub(super) fn send_internal_cdp_with(next_cdp_id: &AtomicI32, host: &BrowserHost, method: &str, params: Value) {

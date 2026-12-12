@@ -187,6 +187,7 @@ impl PopupFactory {
         let render = TabRenderHandler::new(
             popup_tab_id,
             view_state.clone(),
+            Arc::new(Mutex::new(None)),
             self.mach_port.clone(),
             self.out_tx.clone(),
             Arc::new(AtomicU64::new(0)),
@@ -478,6 +479,8 @@ impl EngineManager {
                     #[cfg(target_os = "linux")]
                     preview_spec: None,
                     view_state: pending.view_state,
+                    fingerprint: None,
+                    fingerprint_screen: Arc::new(Mutex::new(None)),
                     snap: pending.snap,
                     cdp_id_map: pending.cdp_id_map,
                     cdp_ledger,

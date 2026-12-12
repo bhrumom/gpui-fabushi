@@ -247,6 +247,17 @@ pub fn validate_cdp_command(method: &str, params: &Value) -> Result<(), BotBrows
         .map_err(BotBrowserError::PermissionDenied)
 }
 
+/// Builds the host-only CDP override sequence and early-document V8 stealth bootstrap script
+/// for `spec` via Layer 0 `browser-policy` so Chrome CDP fallback sessions match CEF tabs.
+pub fn build_cdp_fingerprint_bundle(
+    spec: &browser_policy::FingerprintProfileSpec,
+) -> (Vec<browser_policy::CdpOverrideCommand>, String) {
+    (
+        browser_policy::build_fingerprint_cdp_commands(spec),
+        browser_policy::build_fingerprint_stealth_js(spec),
+    )
+}
+
 pub(crate) fn verify_sandboxed_upload_paths(
     sandbox: &SessionSandbox,
     verified_paths: &[PathBuf],
@@ -370,6 +381,27 @@ pub trait CdpTransport: Send + Sync {
                     "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS,
                     "worldName": crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME
                 }),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Host-controlled fingerprint profile application (internal CDP overrides + early-document
+    /// V8 stealth bootstrap from `browser_policy::build_fingerprint_cdp_commands` /
+    /// `build_fingerprint_stealth_js`). Never exposed through `send_cdp_raw`.
+    async fn host_apply_fingerprint_profile(
+        &self,
+        spec: &browser_policy::FingerprintProfileSpec,
+    ) -> Result<(), BotBrowserError> {
+        let (commands, stealth_js) = build_cdp_fingerprint_bundle(spec);
+        let _ = self.send_command("Page.enable", json!({})).await;
+        for cmd in commands {
+            let _ = self.send_command(cmd.method, cmd.params).await;
+        }
+        let _ = self
+            .send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": stealth_js }),
             )
             .await;
         Ok(())
@@ -1268,6 +1300,7 @@ pub struct WsCdpTransport {
     observer_events: Arc<parking_lot::Mutex<HostCdpObserverBuffer>>,
     isolated_world_contexts: Arc<parking_lot::Mutex<HashMap<(String, String), i64>>>,
     saved_desktop_setup: parking_lot::Mutex<Option<SavedDesktopSetup>>,
+    saved_fingerprint_profile: parking_lot::Mutex<Option<browser_policy::FingerprintProfileSpec>>,
     saved_download_dir: parking_lot::Mutex<Option<String>>,
 }
 
@@ -1298,6 +1331,7 @@ impl WsCdpTransport {
             observer_events: Arc::new(parking_lot::Mutex::new(HostCdpObserverBuffer::new())),
             isolated_world_contexts: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             saved_desktop_setup: parking_lot::Mutex::new(None),
+            saved_fingerprint_profile: parking_lot::Mutex::new(None),
             saved_download_dir: parking_lot::Mutex::new(None),
         }
     }
@@ -1698,6 +1732,11 @@ impl WsCdpTransport {
                 .apply_desktop_setup_on_handle(handle, &setup, init_timeout)
                 .await;
         }
+        let saved_fp = self.saved_fingerprint_profile.lock().clone();
+        if let Some(spec) = saved_fp {
+            self.apply_fingerprint_profile_on_handle(handle, &spec, init_timeout)
+                .await;
+        }
         let saved_dl = self.saved_download_dir.lock().clone();
         if let Some(dl_path) = saved_dl {
             let _ = self
@@ -1714,6 +1753,32 @@ impl WsCdpTransport {
                 )
                 .await;
         }
+    }
+
+    async fn apply_fingerprint_profile_on_handle(
+        &self,
+        handle: &WsConnHandle,
+        spec: &browser_policy::FingerprintProfileSpec,
+        timeout: Duration,
+    ) {
+        let (commands, stealth_js) = build_cdp_fingerprint_bundle(spec);
+        let _ = self
+            .send_on_handle(handle, "Page.enable", json!({}), None, timeout)
+            .await;
+        for cmd in commands {
+            let _ = self
+                .send_on_handle(handle, cmd.method, cmd.params, None, timeout)
+                .await;
+        }
+        let _ = self
+            .send_on_handle(
+                handle,
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": stealth_js }),
+                None,
+                timeout,
+            )
+            .await;
     }
 
     async fn apply_desktop_setup_on_handle(
@@ -2174,6 +2239,18 @@ impl CdpTransport for WsCdpTransport {
         let handle = self.get_or_connect_handle().await?;
         let timeout = self.command_timeout;
         self.apply_desktop_setup_on_handle(&handle, &setup, timeout)
+            .await;
+        Ok(())
+    }
+
+    async fn host_apply_fingerprint_profile(
+        &self,
+        spec: &browser_policy::FingerprintProfileSpec,
+    ) -> Result<(), BotBrowserError> {
+        *self.saved_fingerprint_profile.lock() = Some(spec.clone());
+        let handle = self.get_or_connect_handle().await?;
+        let timeout = self.command_timeout;
+        self.apply_fingerprint_profile_on_handle(&handle, spec, timeout)
             .await;
         Ok(())
     }
@@ -3482,6 +3559,17 @@ impl CdpBridge {
             .transport
             .host_configure_desktop_locale(width, height, locale)
             .await;
+    }
+
+    /// Applies a canonical [`browser_policy::FingerprintProfileSpec`] over the host-only CDP
+    /// channel (internal CDP overrides + early-document V8 stealth JS on Chrome CDP fallback, or
+    /// native `HostMsg::UpdateTabFingerprint` on CEF 156 tabs).
+    pub async fn apply_fingerprint_profile(
+        &self,
+        spec: &browser_policy::FingerprintProfileSpec,
+    ) -> Result<(), BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport.host_apply_fingerprint_profile(spec).await
     }
 
     /// Briefly waits for the current document to reach interactive/complete state and paint pending images.

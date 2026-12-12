@@ -327,8 +327,10 @@ pub fn validate_manifest(manifest: &FabushiAppManifestV1) -> Result<(), Manifest
     if let Some(listing) = &manifest.listing {
         validate_store_listing(manifest.distribution_kind, listing)?;
     }
+    if let Some(interactive) = &manifest.interactive {
+        super::interactive_spec::validate_interactive_spec(interactive)?;
+    }
     super::source_policy::validate_source_policy_and_monetization(manifest)?;
-
     Ok(())
 }
 

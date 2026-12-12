@@ -12,15 +12,18 @@ use std::sync::Arc;
 use fabushi_harness::apps::manifest::FabushiAppManifestV1;
 use fabushi_harness::apps::{
     AUTOMATIONS_MANIFEST_PATH, AppAuthorSpec, AppCapabilitiesSpec, AppContributions,
-    AppDistributionKind, AppEntrypointsSpec, AppNetworkPolicy, AppPlatform, AppStorageStore,
-    AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION, FabushiAppInstaller,
-    FappPackageBuilder, FappVerificationPolicy, HeadlessWasmOutcome, HostBridgeDispatcher,
-    INTEGRITY_PATH, InstallOptions, InstalledAppRecord, InstalledAppStatus, InstallerError,
+    AppDistributionKind, AppEntrypointsSpec, AppNetworkPolicy, AppPlatform, AppSourceTrack,
+    AppStorageStore, AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION,
+    FabushiAppInstaller, FappPackageBuilder, FappVerificationPolicy, HeadlessWasmOutcome,
+    HostBridgeDispatcher, INTEGRITY_PATH, InstallOptions, InstalledAppRecord, InstalledAppStatus,
+    InstallerError, InteractiveAssetKind, InteractivePackageInput, InteractiveSigningConfig,
     MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES, MAX_FAPP_SINGLE_FILE_BYTES,
     MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, PluginAutomationSyncOptions,
     PluginAutomationSyncReport, SIGNATURE_PATH, SlashCommandContribution,
-    extract_standard_archive, generate_ed25519_keypair, init_miniapp_git_repo,
-    inspect_and_verify_fapp, is_bundled_script_path, normalize_plugin_archive_for_local_install,
+    build_interactive_fapp_package, detect_interactive_spec_from_html, extract_standard_archive,
+    generate_ed25519_keypair, init_miniapp_git_repo, inspect_and_verify_fapp,
+    is_bundled_script_path, is_excluded_package_entry, normalize_miniapp_category,
+    normalize_plugin_archive_for_local_install, normalize_threejs_vendor_urls_for_fapp,
     sha256_hex, signing_key_from_hex, sync_installed_plugin_automations, validate_manifest,
     validate_safe_archive_rel_path, verify_bytes_sha256_ct, verifying_key_from_hex,
 };
@@ -370,6 +373,136 @@ pub(crate) fn read_and_check_archive_for_signing(
     Ok((manifest, files))
 }
 
+fn collect_interactive_dir_entries(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), CliError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| CliError::Validation(format!("read dir '{}': {e}", dir.display())))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CliError::Validation(format!("read dir entry: {e}")))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| CliError::Validation(format!("stat '{}': {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(CliError::Validation(format!(
+                "symlinks are forbidden in interactive .fapp inputs: '{}'",
+                path.display()
+            )));
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_excluded_package_entry)
+        {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_interactive_dir_entries(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| CliError::Validation(e.to_string()))?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if matches!(
+                rel_str.as_str(),
+                MANIFEST_PATH | INTEGRITY_PATH | SIGNATURE_PATH
+            ) {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fapp"))
+            {
+                continue;
+            }
+            let clean = validate_safe_archive_rel_path(&rel_str)
+                .map_err(|r| CliError::Validation(format!("unsafe path '{rel_str}': {r}")))?;
+            if meta.len() as usize > MAX_FAPP_SINGLE_FILE_BYTES {
+                return Err(CliError::Validation(format!(
+                    "file '{clean}' exceeds single-file limit ({MAX_FAPP_SINGLE_FILE_BYTES} bytes)"
+                )));
+            }
+            let bytes = fs::read(&path)
+                .map_err(|e| CliError::Validation(format!("read '{}': {e}", path.display())))?;
+            out.insert(clean, bytes);
+        }
+    }
+    Ok(())
+}
+
+fn collect_interactive_input_files(
+    input_path: &Path,
+) -> Result<(String, BTreeMap<String, Vec<u8>>), CliError> {
+    if input_path.is_file() {
+        let html = fs::read_to_string(input_path).map_err(|e| {
+            CliError::Validation(format!(
+                "read HTML input '{}': {e}",
+                input_path.display()
+            ))
+        })?;
+        return Ok((html, BTreeMap::new()));
+    }
+    if !input_path.is_dir() {
+        return Err(CliError::Validation(format!(
+            "Input '{}' must be an HTML file or directory",
+            input_path.display()
+        )));
+    }
+
+    let mut raw_files = BTreeMap::new();
+    collect_interactive_dir_entries(input_path, input_path, &mut raw_files)?;
+
+    let entry_key = if raw_files.contains_key("ui/web/index.html") {
+        "ui/web/index.html".to_string()
+    } else if raw_files.contains_key("index.html") {
+        "index.html".to_string()
+    } else {
+        raw_files
+            .keys()
+            .find(|k| k.ends_with(".html") || k.ends_with(".htm"))
+            .cloned()
+            .ok_or_else(|| {
+                CliError::Validation(format!(
+                    "No HTML entrypoint found in directory '{}' (expected ui/web/index.html or index.html)",
+                    input_path.display()
+                ))
+            })?
+    };
+
+    let entry_bytes = raw_files.remove(&entry_key).ok_or_else(|| {
+        CliError::Validation(format!("Missing HTML entrypoint '{entry_key}'"))
+    })?;
+    let html_content = String::from_utf8(entry_bytes).map_err(|_| {
+        CliError::Validation(format!("HTML entrypoint '{entry_key}' must be valid UTF-8"))
+    })?;
+
+    let already_has_web_dir = entry_key.starts_with("ui/web/");
+    let mut extra_files = BTreeMap::new();
+    for (rel, bytes) in raw_files {
+        let target_rel = if already_has_web_dir
+            || rel.starts_with("ui/")
+            || rel.starts_with("assets/")
+            || rel.starts_with("skills/")
+            || rel.starts_with("workflows/")
+        {
+            rel
+        } else {
+            format!("ui/web/{rel}")
+        };
+        if target_rel == "ui/web/index.html" {
+            continue;
+        }
+        extra_files.insert(target_rel, bytes);
+    }
+
+    Ok((html_content, extra_files))
+}
+
 fn render(opts: &GlobalOptions, data: Value) -> Result<CliOutcome, CliError> {
     if opts.output_format == Some(OutputFormat::Text) {
         Ok(CliOutcome::ok(
@@ -478,6 +611,7 @@ pub async fn execute_fapp_op(
                 listing: None,
                 source_policy: None,
                 monetization: None,
+                interactive: None,
             };
             validate_manifest(&manifest).map_err(|e| CliError::Validation(e.to_string()))?;
 
@@ -569,6 +703,221 @@ pub async fn execute_fapp_op(
                     "signed": signed_key_id.is_some(),
                     "keyId": signed_key_id,
                     "publicKey": pub_hex
+                }),
+            )
+        }
+        FappCliOp::PackInteractive {
+            input,
+            app_id,
+            name,
+            slug,
+            version,
+            description,
+            kind,
+            category,
+            author,
+            controls_hint,
+            attribution,
+            cover,
+            trust_tier,
+            out,
+            key,
+            key_id,
+        } => {
+            let input_path = PathBuf::from(&input);
+            if !input_path.exists() {
+                return Err(CliError::Validation(format!(
+                    "Input path '{}' does not exist",
+                    input_path.display()
+                )));
+            }
+
+            let asset_kind_override = match kind {
+                Some(raw) => Some(InteractiveAssetKind::parse(&raw).ok_or_else(|| {
+                    CliError::Validation(format!(
+                        "Unsupported interactive asset kind '{raw}'. Expected one of: scene3d, game3d, game2d, animation2d, ui_plugin, web_game"
+                    ))
+                })?),
+                None => None,
+            };
+
+            let derived_slug = slug.unwrap_or_else(|| {
+                let tail = app_id.rsplit('.').next().unwrap_or(&app_id);
+                let clean: String = tail
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                let mut collapsed = String::new();
+                for ch in clean.chars() {
+                    if ch == '-' && collapsed.ends_with('-') {
+                        continue;
+                    }
+                    collapsed.push(ch);
+                }
+                let trimmed = collapsed.trim_matches('-').to_string();
+                if trimmed.is_empty() {
+                    "interactive-app".to_string()
+                } else {
+                    trimmed
+                }
+            });
+
+            let (html_content, extra_files) = collect_interactive_input_files(&input_path)?;
+
+            let normalized_html = normalize_threejs_vendor_urls_for_fapp(&html_content);
+            let cat_hint = category.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let mut interactive_spec = detect_interactive_spec_from_html(&normalized_html, cat_hint);
+            if let Some(k) = asset_kind_override {
+                interactive_spec.asset_kind = k;
+            }
+            if let Some(hint) = controls_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                interactive_spec.controls_hint = Some(hint.to_string());
+            }
+            if let Some(attr) = attribution
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                interactive_spec.source_attribution = Some(attr.to_string());
+            }
+
+            let cover_bytes = if let Some(ref cover_path_str) = cover {
+                let cover_path = PathBuf::from(cover_path_str);
+                let bytes = fs::read(&cover_path).map_err(|e| {
+                    CliError::Validation(format!(
+                        "read cover asset '{}': {e}",
+                        cover_path.display()
+                    ))
+                })?;
+                let ext = cover_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg"))
+                    .unwrap_or_else(|| "png".to_string());
+                interactive_spec.cover_asset = Some(format!("assets/cover.{ext}"));
+                Some(bytes)
+            } else {
+                None
+            };
+
+            let signing = if let Some(raw_key) = key {
+                let hex_key = load_signing_key_hex(&raw_key)?;
+                Some(InteractiveSigningConfig {
+                    signing_key_hex: Some(hex_key),
+                    key_id: key_id.unwrap_or_else(|| "publisher-v1".to_string()),
+                })
+            } else {
+                None
+            };
+
+            let parsed_trust_tier = match trust_tier.as_deref() {
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "official" => AppTrustTier::Official,
+                    "verified" => AppTrustTier::Verified,
+                    "community" => AppTrustTier::Community,
+                    "localdev" | "local_dev" | "local-dev" => AppTrustTier::LocalDev,
+                    other => {
+                        return Err(CliError::Validation(format!(
+                            "Unsupported trust tier '{other}' (expected: localDev, community, verified, official)"
+                        )));
+                    }
+                },
+                None => {
+                    if signing.is_some() {
+                        AppTrustTier::Community
+                    } else {
+                        AppTrustTier::LocalDev
+                    }
+                }
+            };
+
+            let resolved_category = category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_miniapp_category)
+                .unwrap_or_else(|| {
+                    if interactive_spec.asset_kind.is_game() {
+                        "game".to_string()
+                    } else if interactive_spec.asset_kind.is_3d()
+                        || interactive_spec.asset_kind == InteractiveAssetKind::Animation2d
+                    {
+                        "entertainment".to_string()
+                    } else {
+                        "productivity".to_string()
+                    }
+                });
+
+            let resolved_desc = description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{name} — interactive {} packaged for Fabushi Plugin Market & Swipe Feed",
+                        interactive_spec.asset_kind.as_str()
+                    )
+                });
+
+            let pkg_input = InteractivePackageInput {
+                app_id: app_id.clone(),
+                slug: derived_slug.clone(),
+                name: name.clone(),
+                version: version.clone(),
+                description: resolved_desc,
+                category: resolved_category,
+                author_name: author.unwrap_or_else(|| "Fabushi Creator".to_string()),
+                trust_tier: parsed_trust_tier,
+                source_track: AppSourceTrack::SdkUploaded,
+                html_content: normalized_html,
+                cover_png: cover_bytes,
+                extra_files,
+                asset_kind_override,
+                interactive_override: Some(interactive_spec),
+                source_attribution: attribution,
+                normalize_threejs_vendor: true,
+                signing,
+                ..InteractivePackageInput::default()
+            };
+
+            let built = build_interactive_fapp_package(&pkg_input)
+                .map_err(CliError::Validation)?;
+
+            let out_path = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("{derived_slug}-{version}.fapp")));
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| CliError::Execution(e.to_string()))?;
+            }
+            fs::write(&out_path, &built.fapp_bytes)
+                .map_err(|e| CliError::Execution(e.to_string()))?;
+
+            render(
+                opts,
+                json!({
+                    "packed": true,
+                    "interactivePackage": true,
+                    "path": out_path.display().to_string(),
+                    "appId": built.manifest.id,
+                    "slug": built.manifest.slug,
+                    "name": built.manifest.name,
+                    "version": built.manifest.version,
+                    "category": built.manifest.category,
+                    "trustTier": built.manifest.trust_tier.as_str(),
+                    "sizeBytes": built.fapp_bytes.len(),
+                    "sha256": built.package_sha256,
+                    "signed": built.key_id.is_some(),
+                    "keyId": built.key_id,
+                    "publicKey": built.public_key_hex,
+                    "interactive": built.interactive,
                 }),
             )
         }

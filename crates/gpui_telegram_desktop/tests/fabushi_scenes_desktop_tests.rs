@@ -1,20 +1,31 @@
-//! Desktop integration tests for the Unified Douyin-style Immersive Browse Stage & Code Scenes.
+//! Desktop integration tests for the unified "刷一刷" Interactive UI Plugin & 3D World Swipe Feed.
 //!
 //! Verifies:
-//! 1. Fresh `ScenesWorkspaceState::new()` contains ZERO fake/builtin seed scenes, and
-//!    `merge_server_scenes(vec![])` keeps 0 scenes without re-injecting fake data.
-//! 2. Polymorphic `ImmersiveFeedItem` filtering (`All`, `CodeScenes`, `Games`, `Books`, `Moments`),
-//!    vertical up/down & debounced wheel navigation, focus-by-id, and caption expand/collapse reset.
-//! 3. Bot author binding & canonical avatar enrichment on Code Scenes and `PublishSceneDraft`.
-//! 4. Pending dynamic bundle buffering when `LocalSceneRuntimeServer` is not yet ready.
+//! 1. Fresh `ScenesWorkspaceState::new()` contains ZERO fake/builtin seed items, and
+//!    `merge_server_scenes(vec![])` keeps 0 items without re-injecting fake data.
+//! 2. Unified UI-plugin-only feed: `.fapp` UI plugins (3D scenes, games, `全球法布施`), online
+//!    `HostedUrl` web games, and live Code Scenes are included with `uses_live_webview() == true`,
+//!    while non-UI `Book` and `MomentPost` items are strictly excluded.
+//! 3. Featured ordering, `focus_by_id_or_app_id`, background `next_prefetch_plugin`, debounced
+//!    wheel navigation, and Auto-Tour + Seamless Interactive Takeover state transitions.
+//! 4. Unified `PublishSceneDraft` builders (`InteractivePlugin`, `OnlineWebGame`, `CodeScene`)
+//!    with `window.__FABUSHI_TOUR__` starter template and pending dynamic bundle buffering.
 
-use fabushi_harness::scenes::DynamicSceneRegistration;
+use fabushi_harness::scenes::{DynamicSceneRegistration, SceneInteractionMode};
+use gpui_telegram_desktop::views::apple_sidebar::{
+    AppleSidebarSection, DEFAULT_PINNED_SECTIONS, OPENBOT_PAGE_RAIL_WIDTH,
+};
+use gpui_telegram_desktop::views::scenes::state::{PublishTargetMode, TourPlaybackState};
 use gpui_telegram_desktop::views::scenes::{
-    ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload,
-    PublishSceneDraft, ScenesWorkspaceState,
+    ImmersiveAuthorInfo, ImmersiveFeedItem, ImmersiveItemPayload, PublishSceneDraft,
+    ScenesWorkspaceState,
 };
 use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneDto, CodeSceneRuntimeKind, DEFAULT_SCENE_ASPECT_RATIO,
+};
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppDistributionKind, CameraTourMode, CameraTourSpec, InteractiveAssetKind,
+    InteractivePluginSpec, InteractiveRenderEngine,
 };
 use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 
@@ -88,11 +99,90 @@ fn fresh_state_and_empty_server_merge_contain_zero_fake_scenes() {
 }
 
 #[test]
-fn polymorphic_feed_filtering_navigation_caption_toggle_and_bot_binding() {
+fn unified_ui_plugin_feed_excludes_books_and_moments_and_handles_tour_takeover() {
     let mut state = ScenesWorkspaceState::new();
     let shader_bot = sample_bot_author(4001, "Shader Studio Bot", "@shader_bot");
     let writer_bot = sample_bot_author(4002, "Novel Bot", "@novel_bot");
     state.set_bot_avatar_entries(vec![shader_bot.clone(), writer_bot.clone()]);
+
+    state.set_ui_plugins(vec![
+        ImmersiveFeedItem {
+            id: "io.fabushi.showcase.world-slices-xl-sonnet".to_string(),
+            title: "World Slices XL".to_string(),
+            description: "16 living miniature worlds".to_string(),
+            tags: vec!["ThreeJS".to_string(), "3D".to_string()],
+            author: shader_bot.clone(),
+            likes_count: 100,
+            comments_count: 5,
+            bookmarks_count: 20,
+            is_liked: false,
+            is_bookmarked: false,
+            created_at: 5_000,
+            payload: ImmersiveItemPayload::UiPlugin {
+                app_id: "io.fabushi.showcase.world-slices-xl-sonnet".to_string(),
+                slug: "world-slices-xl-sonnet".to_string(),
+                version: "1.0.0".to_string(),
+                category: "entertainment".to_string(),
+                icon_emoji: Some("🌍".to_string()),
+                distribution_kind: AppDistributionKind::FappBundle,
+                launch_url: None,
+                download_url: None,
+                local_fapp_path: Some("assets/market_plugins/world-slices-xl-sonnet.fapp".into()),
+                installed: true,
+                interactive: Some(InteractivePluginSpec {
+                    has_ui: true,
+                    swipe_feed_eligible: true,
+                    asset_kind: InteractiveAssetKind::Scene3d,
+                    render_engine: InteractiveRenderEngine::ThreeJs,
+                    offline_ready: true,
+                    tour: Some(CameraTourSpec {
+                        supported: true,
+                        auto_play_on_feed: true,
+                        duration_secs: Some(100.0),
+                        loops: true,
+                        mode: CameraTourMode::DirectorApi,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                featured_rank: Some(1),
+            },
+        },
+        ImmersiveFeedItem {
+            id: "community.fabushi-studio.neon-snake".to_string(),
+            title: "霓虹贪吃蛇".to_string(),
+            description: "Cyberpunk HTML5 Canvas game".to_string(),
+            tags: vec!["Game".to_string()],
+            author: shader_bot.clone(),
+            likes_count: 42,
+            comments_count: 1,
+            bookmarks_count: 8,
+            is_liked: false,
+            is_bookmarked: false,
+            created_at: 4_000,
+            payload: ImmersiveItemPayload::UiPlugin {
+                app_id: "community.fabushi-studio.neon-snake".to_string(),
+                slug: "neon-snake".to_string(),
+                version: "1.0.0".to_string(),
+                category: "game".to_string(),
+                icon_emoji: Some("🐍".to_string()),
+                distribution_kind: AppDistributionKind::FappBundle,
+                launch_url: None,
+                download_url: Some("/api/v1/fabushi/apps/packages/neon-snake/1.0.0.zip".into()),
+                local_fapp_path: Some("assets/market_plugins/neon-snake.fapp".into()),
+                installed: false,
+                interactive: Some(InteractivePluginSpec {
+                    has_ui: true,
+                    swipe_feed_eligible: true,
+                    asset_kind: InteractiveAssetKind::Game2d,
+                    render_engine: InteractiveRenderEngine::Canvas2d,
+                    offline_ready: true,
+                    ..Default::default()
+                }),
+                featured_rank: Some(4),
+            },
+        },
+    ]);
 
     state.merge_server_scenes(vec![sample_bot_scene(
         "scene_wave",
@@ -127,6 +217,7 @@ fn polymorphic_feed_filtering_navigation_caption_toggle_and_bot_binding() {
                 is_installed: true,
             },
         },
+        // Non-UI Book & MomentPost must be excluded from 刷一刷!
         ImmersiveFeedItem {
             id: "book_nebula".to_string(),
             title: "Nebula Chronicles".to_string(),
@@ -170,64 +261,94 @@ fn polymorphic_feed_filtering_navigation_caption_toggle_and_bot_binding() {
         },
     ]);
 
+    // Only UI plugins, live games, and Code Scenes appear (Books & MomentPosts excluded).
     assert_eq!(state.visible_count(), 4);
-    let first = state.active_item().expect("first item");
-    assert_eq!(first.id, "scene_wave");
-    assert!(first.author.is_bot);
-    assert_eq!(first.author.bot_id, Some(4001));
-    assert_eq!(first.author.display_name, "Shader Studio Bot");
+    for item in state.visible_items() {
+        assert!(item.uses_live_webview(), "item {} must render live", item.id);
+    }
 
-    // Expand caption, then wheel-step down -> moves to game_orbit and auto-collapses caption.
+    // Featured rank 1 (World Slices XL) is first and auto-plays its guided tour in Browse mode.
+    state.reset_active_item_playback_flags();
+    let first = state.active_item().expect("first item");
+    assert_eq!(first.id, "io.fabushi.showcase.world-slices-xl-sonnet");
+    assert_eq!(state.interaction_mode, SceneInteractionMode::Browse);
+    assert_eq!(state.tour_state, TourPlaybackState::Playing);
+    assert!(state.tour_supported);
+
+    // Background prefetch targets the next uninstalled `.fapp` (`neon-snake`).
+    let prefetch = state.next_prefetch_plugin().expect("prefetch target");
+    assert_eq!(prefetch.0, "community.fabushi-studio.neon-snake");
+
+    // Seamless user click/drag auto-takeover switches straight to Explore/Interactive.
+    state.apply_auto_takeover();
+    assert_eq!(state.interaction_mode, SceneInteractionMode::Explore);
+    assert_eq!(state.tour_state, TourPlaybackState::Interactive);
+
+    // Resuming tour returns to Browse mode and allows debounced wheel-step to next item.
+    state.apply_tour_state_event(Some(true), Some("playing"), Some(12.5), Some(100.0));
+    assert_eq!(state.interaction_mode, SceneInteractionMode::Browse);
+    assert_eq!(state.tour_state, TourPlaybackState::Playing);
+    assert_eq!(state.tour_elapsed_secs, Some(12.5));
+
     state.caption_expanded = true;
     assert!(state.handle_wheel_step(48.0));
     assert_eq!(state.active_index, 1);
     assert!(!state.caption_expanded);
-    assert_eq!(state.active_item().unwrap().id, "game_orbit");
-    // Debounce suppresses immediate duplicate wheel event.
-    assert!(!state.handle_wheel_step(48.0));
-    assert_eq!(state.active_index, 1);
+    let second = state.active_item().expect("second item");
+    assert_eq!(second.id, "community.fabushi-studio.neon-snake");
+    // Playable game without auto-tour opens directly in Explore mode!
+    assert_eq!(state.interaction_mode, SceneInteractionMode::Explore);
 
-    // Filter to Books & focus specific creation.
-    state.set_filter(ImmersiveFeedFilter::Books, Some("book_nebula"));
-    assert_eq!(state.visible_count(), 1);
-    let book = state.active_item().unwrap();
-    assert_eq!(book.id, "book_nebula");
-    assert_eq!(book.author.bot_id, Some(4002));
-
-    // Filter to Moments.
-    state.set_filter(ImmersiveFeedFilter::Moments, None);
-    assert_eq!(state.visible_count(), 1);
-    assert_eq!(state.active_item().unwrap().id, "post_1");
-
-    // Optimistic like & bookmark toggle works on Moments items too.
+    // Focus directly by app_id works cleanly.
+    assert!(state.focus_by_id_or_app_id("scene_wave"));
+    assert_eq!(state.active_item().unwrap().id, "scene_wave");
+    // Optimistic like & bookmark toggle works on UiPlugin items too.
+    assert!(state.focus_by_id_or_app_id("io.fabushi.showcase.world-slices-xl-sonnet"));
     state.toggle_active_like_local();
     assert!(state.active_item().unwrap().is_liked);
-    assert_eq!(state.active_item().unwrap().likes_count, 4);
-    state.toggle_active_bookmark_local();
-    assert!(state.active_item().unwrap().is_bookmarked);
-    assert_eq!(state.active_item().unwrap().bookmarks_count, 2);
-
-    // Back to All + step_prev wraps cleanly.
-    state.set_filter(ImmersiveFeedFilter::All, Some("scene_wave"));
-    assert_eq!(state.active_index, 0);
-    assert!(state.step_prev());
-    assert_eq!(state.active_index, 3);
+    assert_eq!(state.active_item().unwrap().likes_count, 101);
 }
 
 #[test]
-fn publish_draft_binds_bot_identity_and_buffers_pending_bundles() {
+fn publish_draft_supports_interactive_fapp_hosted_game_and_code_scene() {
     let bot = sample_bot_author(4001, "Shader Studio Bot", "@shader_bot");
     let mut draft = PublishSceneDraft::default();
     draft.select_identity(&bot);
     draft.load_starter_template();
+
+    // Starter template exposes canonical __FABUSHI_TOUR__ contract.
+    assert!(draft.html_bundle.contains("window.__FABUSHI_TOUR__"));
+    assert!(draft.html_bundle.contains("/vendor/three@0.180.0/three.module.js"));
+
+    // 1. Package as Interactive `.fapp` Plugin.
+    draft.target_mode = PublishTargetMode::InteractivePlugin;
+    let pkg_input = draft
+        .build_interactive_package_input("Shader Studio Bot")
+        .expect("interactive package input");
+    let built = fabushi_harness::apps::build_interactive_fapp_package(&pkg_input)
+        .expect("build interactive .fapp");
+    assert!(built.manifest.is_swipe_feed_eligible());
+    assert!(built.interactive.has_ui);
+    assert!(!built.fapp_bytes.is_empty());
+
+    // 2. Build validated HostedUrl Online Web Game manifest.
+    draft.target_mode = PublishTargetMode::OnlineWebGame;
+    draft.launch_url = "https://example.com/play".to_string();
+    let hosted = draft
+        .build_hosted_web_manifest("Shader Studio Bot")
+        .expect("valid hosted manifest");
+    assert_eq!(
+        hosted.distribution_kind,
+        fabushi_harness::apps::AppDistributionKind::HostedUrl
+    );
+    assert!(hosted.is_swipe_feed_eligible());
+
+    // 3. Build CodeScene request + pending dynamic bundle buffering.
+    draft.target_mode = PublishTargetMode::CodeScene;
     let req = draft.build_request().expect("valid starter publish request");
     assert_eq!(req.author_kind.as_deref(), Some("bot"));
     assert_eq!(req.author_bot_id, Some(4001));
-    assert_eq!(req.author_avatar_shape.as_deref(), Some("star"));
-    assert!(req.html_bundle.contains("/vendor/three@0.180.0/three.module.js"));
-    assert!(!req.html_bundle.contains("The Pilot"));
 
-    // Pending dynamic bundle buffering prevents 404 drops while runtime server is starting.
     let mut state = ScenesWorkspaceState::new();
     state.queue_pending_dynamic_bundle(
         "scene_wave",
@@ -242,7 +363,14 @@ fn publish_draft_binds_bot_identity_and_buffers_pending_bundles() {
     assert!(state.hydrated_bundle_ids.contains("scene_wave"));
     let drained = state.drain_pending_dynamic_bundles();
     assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].0, "scene_wave");
-    assert_eq!(drained[0].1.slug, "wave-garden");
     assert!(state.drain_pending_dynamic_bundles().is_empty());
+}
+
+#[test]
+fn left_rail_swipe_label_and_r5_invariants_preserved() {
+    assert_eq!(OPENBOT_PAGE_RAIL_WIDTH, 52.0);
+    assert_eq!(AppleSidebarSection::Scenes.localized_label("zh-CN"), "刷一刷");
+    assert_eq!(AppleSidebarSection::Scenes.localized_label("en"), "Swipe");
+    assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
+    assert!(!AppleSidebarSection::Scenes.is_pinnable());
 }

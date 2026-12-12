@@ -3160,6 +3160,14 @@ impl PlatformImBridge for CompositeDesktopPlatformImBridge {
     ) -> BoxFuture<'a, Result<Value, String>> {
         self.primary_im.delete_shop_goods(args, caller)
     }
+
+    fn publish_code_scene<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        self.primary_im.publish_code_scene(args, caller)
+    }
 }
 
 #[cfg(test)]
@@ -4654,6 +4662,7 @@ mod tests {
                 listing: None,
                 source_policy: None,
                 monetization: None,
+                interactive: None,
             };
             let mut b = FappPackageBuilder::new(html_manifest).expect("builder");
             b.add_file("ui/web/index.html", b"<!doctype html><html><body>OK</body></html>".to_vec())

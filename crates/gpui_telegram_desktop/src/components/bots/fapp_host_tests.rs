@@ -93,6 +93,7 @@ fn make_demo_manifest(
         listing: None,
         source_policy: None,
         monetization: None,
+        interactive: None,
     }
 }
 

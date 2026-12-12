@@ -13,12 +13,63 @@ use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneRuntimeKind, CreateCodeSceneRequest, DEFAULT_SCENE_ASPECT_RATIO,
     SceneEngagementResponse,
 };
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppDistributionKind, CameraTourMode, CameraTourSpec, InteractiveAssetKind,
+    InteractivePluginSpec,
+};
 use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 
 /// Minimum cooldown between consecutive Douyin-style wheel/trackpad item switches.
 pub const DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS: u64 = 300;
 
-/// Category filter tabs inside the unified Douyin-style immersive vertical feed.
+/// Live guided-camera-tour playback state synchronized from `window.__FABUSHI_SCENE_HOST__`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TourPlaybackState {
+    #[default]
+    None,
+    Playing,
+    Paused,
+    Interactive,
+}
+
+impl TourPlaybackState {
+    pub fn parse_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "playing" | "tour" | "running" | "active" => Self::Playing,
+            "paused" | "pause" => Self::Paused,
+            "interactive" | "explore" | "takeover" | "user" => Self::Interactive,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Target artifact mode inside the unified `+ 发布` creator modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PublishTargetMode {
+    /// Package HTML/3D/Game/2D asset into a standard `.fapp` plugin, install locally, and
+    /// optionally publish to the Plugin Market (appears immediately in both Market & 刷一刷).
+    #[default]
+    InteractivePlugin,
+    /// Register an online Web App / Web Game (`HostedUrl`) into local apps & 刷一刷.
+    OnlineWebGame,
+    /// Publish a standalone live Code Scene to `/api/v1/fabushi/scenes`.
+    CodeScene,
+}
+
+impl PublishTargetMode {
+    pub const ALL: [Self; 3] = [Self::InteractivePlugin, Self::OnlineWebGame, Self::CodeScene];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InteractivePlugin => "interactive_plugin",
+            Self::OnlineWebGame => "online_web_game",
+            Self::CodeScene => "code_scene",
+        }
+    }
+}
+
+/// Legacy category filter enum retained for API/test compatibility; the unified 刷一刷 feed
+/// streams all UI plugins, 3D worlds, games, and interactive code scenes without a category bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ImmersiveFeedFilter {
     #[default]
@@ -104,9 +155,24 @@ pub struct ImmersiveAuthorInfo {
     pub avatar_url: Option<String>,
 }
 
-/// Polymorphic domain payload for a single full-screen item in the Douyin immersive feed.
+/// Polymorphic domain payload for a single full-screen item in the immersive swipe feed.
 #[derive(Clone, Debug)]
 pub enum ImmersiveItemPayload {
+    /// Installable `.fapp` UI plugin / 3D world / game / 2D animation OR online `HostedUrl` Web Game.
+    UiPlugin {
+        app_id: String,
+        slug: String,
+        version: String,
+        category: String,
+        icon_emoji: Option<String>,
+        distribution_kind: AppDistributionKind,
+        launch_url: Option<String>,
+        download_url: Option<String>,
+        local_fapp_path: Option<String>,
+        installed: bool,
+        interactive: Option<InteractivePluginSpec>,
+        featured_rank: Option<u32>,
+    },
     CodeScene(CodeSceneDto),
     Game {
         id: String,
@@ -136,7 +202,7 @@ pub enum ImmersiveItemPayload {
     },
 }
 
-/// Unified vertical feed item combining Code Scenes, Games, Books, and Moments posts.
+/// Unified vertical feed item for "刷一刷" (live UI plugins, 3D worlds, games, and Code Scenes).
 #[derive(Clone, Debug)]
 pub struct ImmersiveFeedItem {
     pub id: String,
@@ -156,6 +222,21 @@ pub struct ImmersiveFeedItem {
 impl ImmersiveFeedItem {
     pub fn filter_kind(&self) -> ImmersiveFeedFilter {
         match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                category,
+                interactive,
+                ..
+            } => {
+                if interactive
+                    .as_ref()
+                    .is_some_and(|s| s.asset_kind.is_game())
+                    || category.eq_ignore_ascii_case("game")
+                {
+                    ImmersiveFeedFilter::Games
+                } else {
+                    ImmersiveFeedFilter::CodeScenes
+                }
+            }
             ImmersiveItemPayload::CodeScene(_) => ImmersiveFeedFilter::CodeScenes,
             ImmersiveItemPayload::Game { .. } => ImmersiveFeedFilter::Games,
             ImmersiveItemPayload::Book { .. } => ImmersiveFeedFilter::Books,
@@ -163,36 +244,82 @@ impl ImmersiveFeedItem {
         }
     }
 
+    /// Returns `true` for interactive UI plugins, 3D worlds, games, 2D animations, and Code Scenes
+    /// eligible for the unified 刷一刷 feed (strictly excluding non-UI books & text/photo moments).
+    pub fn is_swipe_ui_item(&self) -> bool {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { interactive, .. } => interactive
+                .as_ref()
+                .map_or(true, |spec| spec.has_ui && spec.swipe_feed_eligible),
+            ImmersiveItemPayload::CodeScene(_) | ImmersiveItemPayload::Game { .. } => true,
+            ImmersiveItemPayload::Book { .. } | ImmersiveItemPayload::MomentPost { .. } => false,
+        }
+    }
+
     pub fn kind_badge(&self, lang: &str) -> &'static str {
         let zh = lang.starts_with("zh");
         match &self.payload {
-            ImmersiveItemPayload::CodeScene(_) => {
-                if zh {
-                    "代码场景"
-                } else {
-                    "Code Scene"
+            ImmersiveItemPayload::UiPlugin {
+                distribution_kind,
+                interactive,
+                category,
+                ..
+            } => {
+                if let Some(spec) = interactive {
+                    return match spec.asset_kind {
+                        InteractiveAssetKind::Scene3d => {
+                            if zh { "3D 场景" } else { "3D Scene" }
+                        }
+                        InteractiveAssetKind::Game3d => {
+                            if zh { "3D 游戏" } else { "3D Game" }
+                        }
+                        InteractiveAssetKind::Game2d => {
+                            if zh { "2D 游戏" } else { "2D Game" }
+                        }
+                        InteractiveAssetKind::Animation2d => {
+                            if zh { "2D 动画" } else { "2D Animation" }
+                        }
+                        InteractiveAssetKind::WebGame => {
+                            if zh { "在线 Web 游戏" } else { "Web Game" }
+                        }
+                        InteractiveAssetKind::UiPlugin => {
+                            if *distribution_kind == AppDistributionKind::HostedUrl {
+                                if zh { "在线 Web 应用" } else { "Web App" }
+                            } else if zh {
+                                "UI 插件"
+                            } else {
+                                "UI Plugin"
+                            }
+                        }
+                    };
                 }
+                if *distribution_kind == AppDistributionKind::HostedUrl {
+                    if category.eq_ignore_ascii_case("game") {
+                        if zh { "在线 Web 游戏" } else { "Web Game" }
+                    } else if zh {
+                        "在线 Web 应用"
+                    } else {
+                        "Web App"
+                    }
+                } else if category.eq_ignore_ascii_case("game") {
+                    if zh { "互动游戏" } else { "Game" }
+                } else if zh {
+                    "UI 插件"
+                } else {
+                    "UI Plugin"
+                }
+            }
+            ImmersiveItemPayload::CodeScene(_) => {
+                if zh { "3D 场景" } else { "Code Scene" }
             }
             ImmersiveItemPayload::Game { .. } => {
-                if zh {
-                    "互动游戏"
-                } else {
-                    "Game"
-                }
+                if zh { "互动游戏" } else { "Game" }
             }
             ImmersiveItemPayload::Book { .. } => {
-                if zh {
-                    "电子图书"
-                } else {
-                    "Book"
-                }
+                if zh { "电子图书" } else { "Book" }
             }
             ImmersiveItemPayload::MomentPost { .. } => {
-                if zh {
-                    "动态图文"
-                } else {
-                    "Moment"
-                }
+                if zh { "动态图文" } else { "Moment" }
             }
         }
     }
@@ -204,8 +331,163 @@ impl ImmersiveFeedItem {
         }
     }
 
+    pub fn ui_plugin_app_id(&self) -> Option<&str> {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { app_id, .. } => Some(app_id.as_str()),
+            ImmersiveItemPayload::Game { app_id, .. } => app_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn icon_emoji(&self) -> &str {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                icon_emoji,
+                interactive,
+                ..
+            } => {
+                if let Some(em) = icon_emoji.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    return em;
+                }
+                match interactive.as_ref().map(|s| s.asset_kind) {
+                    Some(InteractiveAssetKind::Scene3d) => "🌍",
+                    Some(InteractiveAssetKind::Game3d) => "🎮",
+                    Some(InteractiveAssetKind::Game2d) => "🕹️",
+                    Some(InteractiveAssetKind::Animation2d) => "🎬",
+                    Some(InteractiveAssetKind::WebGame) => "🌐",
+                    _ => "✨",
+                }
+            }
+            ImmersiveItemPayload::CodeScene(_) => "✨",
+            ImmersiveItemPayload::Game { .. } => "🎮",
+            ImmersiveItemPayload::Book { .. } => "📖",
+            ImmersiveItemPayload::MomentPost { .. } => "📝",
+        }
+    }
+
+    pub fn tour_spec(&self) -> Option<&CameraTourSpec> {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { interactive, .. } => {
+                interactive.as_ref().and_then(|s| s.tour.as_ref())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn supports_tour(&self) -> bool {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { interactive, .. } => interactive
+                .as_ref()
+                .and_then(|s| s.tour.as_ref())
+                .is_some_and(|t| t.supported && t.mode != CameraTourMode::None),
+            ImmersiveItemPayload::CodeScene(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn should_autoplay_tour(&self) -> bool {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                distribution_kind,
+                interactive,
+                ..
+            } => {
+                if *distribution_kind == AppDistributionKind::HostedUrl {
+                    return false;
+                }
+                if let Some(spec) = interactive {
+                    if let Some(ref tour) = spec.tour {
+                        return tour.supported
+                            && tour.auto_play_on_feed
+                            && tour.mode != CameraTourMode::None;
+                    }
+                    return matches!(
+                        spec.asset_kind,
+                        InteractiveAssetKind::Scene3d | InteractiveAssetKind::Animation2d
+                    );
+                }
+                false
+            }
+            ImmersiveItemPayload::CodeScene(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Determines the initial interaction posture when this item swipes into view:
+    /// - Guided-tour 3D scenes & animations start in `Browse` (tour auto-plays, wheel switches
+    ///   cards, direct click/drag on canvas seamlessly switches to `Explore`).
+    /// - Playable games, `HostedUrl` web games, and pure UI plugins (e.g. 全球法布施) start
+    ///   directly in `Explore` so users can interact immediately with zero click gate.
+    pub fn initial_interaction_mode(&self) -> SceneInteractionMode {
+        if self.should_autoplay_tour() {
+            SceneInteractionMode::Browse
+        } else {
+            SceneInteractionMode::Explore
+        }
+    }
+
+    pub fn controls_hint(&self) -> Option<&str> {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { interactive, .. } => interactive
+                .as_ref()
+                .and_then(|s| s.controls_hint.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            ImmersiveItemPayload::CodeScene(s) => {
+                let h = s.controls_hint.trim();
+                (!h.is_empty()).then_some(h)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_hosted_url_plugin(&self) -> bool {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                distribution_kind,
+                launch_url,
+                ..
+            } => {
+                *distribution_kind == AppDistributionKind::HostedUrl
+                    && launch_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            }
+            ImmersiveItemPayload::Game {
+                launch_url,
+                app_id,
+                is_installed,
+                ..
+            } => {
+                !*is_installed
+                    && app_id.is_none()
+                    && launch_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    pub fn hosted_launch_url(&self) -> Option<&str> {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                distribution_kind: AppDistributionKind::HostedUrl,
+                launch_url,
+                ..
+            } => launch_url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ImmersiveItemPayload::Game { launch_url, .. } => {
+                launch_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for EVERY UI plugin, 3D world, game, 2D animation, and Code Scene —
+    /// eliminating static "▶ Play" gate cards so all swipe items render live immediately.
     pub fn uses_live_webview(&self) -> bool {
-        matches!(self.payload, ImmersiveItemPayload::CodeScene(_))
+        matches!(
+            self.payload,
+            ImmersiveItemPayload::UiPlugin { .. }
+                | ImmersiveItemPayload::CodeScene(_)
+                | ImmersiveItemPayload::Game { .. }
+        )
     }
 
     pub fn moderation_domain_and_target(
@@ -216,6 +498,21 @@ impl ImmersiveFeedItem {
     ) {
         use gpui_telegram_proto::moderation_contracts::ModerationContentDomain;
         match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                app_id,
+                category,
+                interactive,
+                ..
+            } => {
+                let is_game = interactive.as_ref().is_some_and(|s| s.asset_kind.is_game())
+                    || category.eq_ignore_ascii_case("game");
+                let domain = if is_game {
+                    ModerationContentDomain::Game
+                } else {
+                    ModerationContentDomain::MiniApp
+                };
+                (domain, app_id.clone())
+            }
             ImmersiveItemPayload::CodeScene(s) => (ModerationContentDomain::CodeScene, s.id.clone()),
             ImmersiveItemPayload::Game { id, .. } => (ModerationContentDomain::Game, id.clone()),
             ImmersiveItemPayload::Book { creation_id, .. } => {
@@ -228,7 +525,7 @@ impl ImmersiveFeedItem {
     }
 }
 
-/// Active keyboard text input field inside the Comments drawer or Publish Code Scene modal.
+/// Active keyboard text input field inside the Comments drawer or Publish modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SceneInputField {
     #[default]
@@ -239,13 +536,18 @@ pub enum SceneInputField {
     PublishDescription,
     PublishTags,
     PublishHtml,
+    PublishLaunchUrl,
     PublishVideoUrl,
     PublishRepoUrl,
 }
 
-/// Creator draft for the Bot-bound `+ 发布代码场景` modal.
+/// Creator draft for the unified `+ 发布` modal (Interactive `.fapp` Plugin, Online Web Game,
+/// or live Code Scene).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishSceneDraft {
+    pub target_mode: PublishTargetMode,
+    pub asset_kind: InteractiveAssetKind,
+    pub also_publish_to_market: bool,
     pub selected_actor_id: Option<String>,
     pub author_kind: Option<String>,
     pub author_bot_id: Option<i64>,
@@ -259,6 +561,7 @@ pub struct PublishSceneDraft {
     pub tags_csv: String,
     pub controls_hint: String,
     pub html_bundle: String,
+    pub launch_url: String,
     pub video_url: String,
     pub source_repo_url: String,
     pub visibility: ContentVisibility,
@@ -269,6 +572,9 @@ pub struct PublishSceneDraft {
 impl Default for PublishSceneDraft {
     fn default() -> Self {
         Self {
+            target_mode: PublishTargetMode::InteractivePlugin,
+            asset_kind: InteractiveAssetKind::Scene3d,
+            also_publish_to_market: true,
             selected_actor_id: None,
             author_kind: None,
             author_bot_id: None,
@@ -282,6 +588,7 @@ impl Default for PublishSceneDraft {
             tags_csv: "ThreeJS, WebGL2".to_string(),
             controls_hint: String::new(),
             html_bundle: String::new(),
+            launch_url: String::new(),
             video_url: String::new(),
             source_repo_url: String::new(),
             visibility: ContentVisibility::Public,
@@ -375,6 +682,206 @@ impl PublishSceneDraft {
         })
     }
 
+    /// Builds a Layer-1 `InteractivePackageInput` from this draft for `.fapp` packaging, local
+    /// installation, and optional Plugin Market publication.
+    pub fn build_interactive_package_input(
+        &self,
+        default_author: &str,
+    ) -> Result<fabushi_harness::apps::InteractivePackageInput, String> {
+        let title = self.title.trim();
+        if title.is_empty() {
+            return Err("请输入作品标题 / Please enter a title".to_string());
+        }
+        let html = self.html_bundle.trim();
+        if html.is_empty() {
+            return Err(
+                "请输入单文件 HTML/JS 互动源码，或点击「填入 3D 模板」".to_string(),
+            );
+        }
+        let slug = fabushi_harness::scenes::sanitize_scene_slug(title);
+        let slug_clean = if slug.len() < 3 {
+            format!("app-{slug}")
+        } else {
+            slug
+        };
+        let app_id = format!("community.fabushi.{slug_clean}");
+        let tags: Vec<String> = self
+            .tags_csv
+            .split([',', '，', ' '])
+            .map(|s| s.trim().trim_start_matches('#').to_string())
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect();
+        let harness_kind = fabushi_harness::apps::InteractiveAssetKind::parse(
+            self.asset_kind.as_str(),
+        )
+        .unwrap_or(fabushi_harness::apps::InteractiveAssetKind::Scene3d);
+        let category = if harness_kind.is_game() {
+            "game".to_string()
+        } else if harness_kind.is_3d()
+            || harness_kind == fabushi_harness::apps::InteractiveAssetKind::Animation2d
+        {
+            "entertainment".to_string()
+        } else {
+            "tool".to_string()
+        };
+        let description = if !self.description.trim().is_empty() {
+            self.description.trim().to_string()
+        } else if !self.subtitle.trim().is_empty() {
+            self.subtitle.trim().to_string()
+        } else {
+            format!("{title} — Interactive Fabushi Plugin")
+        };
+        let author_name = if default_author.trim().is_empty() {
+            "Fabushi Creator".to_string()
+        } else {
+            default_author.trim().to_string()
+        };
+        Ok(fabushi_harness::apps::InteractivePackageInput {
+            app_id,
+            slug: slug_clean,
+            name: title.to_string(),
+            version: "1.0.0".to_string(),
+            description,
+            category,
+            author_name,
+            author_url: None,
+            creator_bot_user_id: self.author_bot_id,
+            icon_emoji: None,
+            license: Some("MIT".to_string()),
+            trust_tier: fabushi_harness::apps::AppTrustTier::Community,
+            source_track: fabushi_harness::apps::AppSourceTrack::BotCoCreated,
+            tags,
+            html_content: html.to_string(),
+            cover_png: None,
+            extra_files: std::collections::BTreeMap::new(),
+            asset_kind_override: Some(harness_kind),
+            interactive_override: None,
+            source_attribution: (!self.source_repo_url.trim().is_empty())
+                .then(|| self.source_repo_url.trim().to_string()),
+            allow_hosts: Vec::new(),
+            normalize_threejs_vendor: true,
+            signing: Some(fabushi_harness::apps::InteractiveSigningConfig {
+                signing_key_hex: None,
+                key_id: "creator-community-v1".to_string(),
+            }),
+        })
+    }
+
+    /// Builds a validated standalone `HostedUrl` web game manifest from this draft.
+    pub fn build_hosted_web_manifest(
+        &self,
+        default_author: &str,
+    ) -> Result<fabushi_harness::apps::FabushiAppManifestV1, String> {
+        let title = self.title.trim();
+        if title.is_empty() {
+            return Err("请输入在线 Web 游戏名称 / Please enter a game title".to_string());
+        }
+        let raw_url = self.launch_url.trim();
+        if !browser_policy::is_public_http_url(raw_url) {
+            return Err(
+                "请输入合法的公网 HTTPS 网页地址（禁止内网或本地链接） / Please enter a valid public HTTPS URL"
+                    .to_string(),
+            );
+        }
+        let origin = browser_policy::destination_origin(raw_url)
+            .ok_or_else(|| "无法解析网页 Origin / Unable to parse canonical origin".to_string())?;
+        let slug = fabushi_harness::scenes::sanitize_scene_slug(title);
+        let slug_clean = if slug.len() < 3 {
+            format!("web-{slug}")
+        } else {
+            slug
+        };
+        let app_id = format!("web.community.{slug_clean}");
+        let description = if !self.description.trim().is_empty() {
+            self.description.trim().to_string()
+        } else if !self.subtitle.trim().is_empty() {
+            self.subtitle.trim().to_string()
+        } else {
+            format!("{title} ({origin})")
+        };
+        let tags: Vec<String> = self
+            .tags_csv
+            .split([',', '，', ' '])
+            .map(|s| s.trim().trim_start_matches('#').to_string())
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect();
+        let author_name = if default_author.trim().is_empty() {
+            "Fabushi Creator".to_string()
+        } else {
+            default_author.trim().to_string()
+        };
+        let manifest = fabushi_harness::apps::FabushiAppManifestV1 {
+            schema: fabushi_harness::apps::FABUSHI_APP_SCHEMA_V1.to_string(),
+            id: app_id,
+            slug: slug_clean,
+            name: title.to_string(),
+            version: "1.0.0".to_string(),
+            description,
+            author: fabushi_harness::apps::AppAuthorSpec {
+                name: author_name,
+                url: None,
+                public_key_id: None,
+                creator_bot_user_id: self.author_bot_id,
+            },
+            license: Some("MIT".to_string()),
+            icon: None,
+            icon_emoji: Some("🌐".to_string()),
+            category: "game".to_string(),
+            trust_tier: fabushi_harness::apps::AppTrustTier::Community,
+            min_host_api: fabushi_harness::apps::FABUSHI_HOST_API_VERSION.to_string(),
+            target_host_api: fabushi_harness::apps::FABUSHI_HOST_API_VERSION.to_string(),
+            platforms: vec![fabushi_harness::apps::AppPlatform::Desktop],
+            i18n: std::collections::BTreeMap::new(),
+            entry: fabushi_harness::apps::AppEntrypointsSpec {
+                fallback_web_url: Some(raw_url.to_string()),
+                ..Default::default()
+            },
+            capabilities: fabushi_harness::apps::AppCapabilitiesSpec::default(),
+            network: fabushi_harness::apps::AppNetworkPolicy::default(),
+            contributions: fabushi_harness::apps::AppContributions::default(),
+            compat: None,
+            distribution_kind: fabushi_harness::apps::AppDistributionKind::HostedUrl,
+            hosted_web: Some(fabushi_harness::apps::HostedWebAppSpec {
+                launch_url: raw_url.to_string(),
+                canonical_origin: origin.clone(),
+                allowed_nav_origins: vec![origin],
+                ownership_mode: fabushi_harness::apps::HostedWebOwnershipMode::ThirdPartyDirectory,
+                bridge_injection: fabushi_harness::apps::HostedWebBridgeMode::None,
+                embeddability: fabushi_harness::apps::HostedWebEmbeddability::default(),
+                attribution_text: format!("Hosted Web Game · {title}"),
+                theme_color: Some("#05060B".to_string()),
+                ..Default::default()
+            }),
+            listing: Some(fabushi_harness::apps::AppStoreListingSpec {
+                tagline: Some(self.subtitle.trim().to_string()).filter(|s| !s.is_empty()),
+                tags,
+                source_track: fabushi_harness::apps::AppSourceTrack::ThirdPartyUrl,
+                ..Default::default()
+            }),
+            source_policy: None,
+            monetization: None,
+            interactive: Some(fabushi_harness::apps::InteractivePluginSpec {
+                has_ui: true,
+                swipe_feed_eligible: true,
+                asset_kind: fabushi_harness::apps::InteractiveAssetKind::WebGame,
+                render_engine: fabushi_harness::apps::InteractiveRenderEngine::Dom,
+                recommended_aspect: Some("16:9".to_string()),
+                offline_ready: false,
+                requires_pointer_lock: false,
+                has_audio: true,
+                cover_asset: None,
+                controls_hint: (!self.controls_hint.trim().is_empty())
+                    .then(|| self.controls_hint.trim().to_string()),
+                source_attribution: None,
+                tour: None,
+            }),
+        };
+        fabushi_harness::apps::validate_manifest(&manifest).map_err(|e| e.to_string())?;
+        Ok(manifest)
+    }
+
     pub fn reset_keeping_identity(&mut self) {
         let selected_actor_id = self.selected_actor_id.clone();
         let author_kind = self.author_kind.clone();
@@ -390,7 +897,8 @@ impl PublishSceneDraft {
     }
 }
 
-/// Minimal valid single-file Three.js r180 creator starter template.
+/// Minimal valid single-file Three.js r180 creator starter template implementing the canonical
+/// `window.__FABUSHI_TOUR__` guided camera trajectory & seamless user interactive takeover contract.
 pub const STARTER_THREE_SCENE_TEMPLATE: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -414,35 +922,65 @@ const geo = new THREE.IcosahedronGeometry(1.45, 3);
 const mat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x1e1b4b, wireframe: true, metalness: 0.4, roughness: 0.25 });
 const mesh = new THREE.Mesh(geo, mat);
 scene.add(mesh, new THREE.AmbientLight(0x94a3b8, 0.9), new THREE.PointLight(0xf43f5e, 18, 20));
-let paused = false, pulse = 1.0, rotY = 0;
+let tourPlaying = true, paused = false, pulse = 1.0, tourTime = 0, yaw = 0, pitch = 0.28, dist = 5.4;
+let dragging = false, lastX = 0, lastY = 0;
 function resize(){ renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth/Math.max(1,innerHeight); camera.updateProjectionMatrix(); }
 addEventListener('resize', resize); resize();
-addEventListener('pointerdown', () => { pulse = 1.38; });
+canvas.addEventListener('pointerdown', (e) => { tourPlaying = false; dragging = true; lastX = e.clientX; lastY = e.clientY; pulse = 1.38; });
+addEventListener('pointermove', (e) => { if (!dragging) return; yaw -= (e.clientX - lastX) * 0.008; pitch = Math.max(-1.1, Math.min(1.1, pitch + (e.clientY - lastY) * 0.006)); lastX = e.clientX; lastY = e.clientY; });
+addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('wheel', (e) => { dist = Math.max(2.6, Math.min(10.0, dist + e.deltaY * 0.003)); }, { passive: true });
+window.__FABUSHI_TOUR__ = {
+  duration: 30,
+  start() { tourPlaying = true; paused = false; tourTime = 0; },
+  pause() { tourPlaying = false; paused = true; },
+  resume() { tourPlaying = true; paused = false; },
+  stop() { tourPlaying = false; paused = false; },
+  isPlaying() { return tourPlaying && !paused; }
+};
 addEventListener('fabushi:scene-command', (ev) => {
   const cmd = ev.detail && ev.detail.command;
-  if (cmd === 'pause') paused = true;
-  else if (cmd === 'resume' || cmd === 'play') paused = false;
+  if (cmd === 'pause' || cmd === 'tour_pause') { tourPlaying = false; paused = true; }
+  else if (cmd === 'resume' || cmd === 'play' || cmd === 'tour_resume') { tourPlaying = true; paused = false; }
   else if (cmd === 'toggle_pause') paused = !paused;
-  else if (cmd === 'restart' || cmd === 'replay') { rotY = 0; pulse = 1.35; paused = false; }
+  else if (cmd === 'restart' || cmd === 'replay' || cmd === 'tour_restart') { tourTime = 0; yaw = 0; pitch = 0.28; dist = 5.4; pulse = 1.35; tourPlaying = true; paused = false; }
+  else if (cmd === 'interact' || cmd === 'explore') { tourPlaying = false; paused = false; }
   else if (cmd === 'gesture') pulse = 1.45;
 });
 addEventListener('keydown', (e) => { if (e.code === 'Space') paused = !paused; if (e.key.toLowerCase() === 'g') pulse = 1.45; });
-function loop(){
+let prevT = performance.now();
+function loop(now){
   requestAnimationFrame(loop);
-  if (!paused){ rotY += 0.011; mesh.rotation.y = rotY; mesh.rotation.x = Math.sin(rotY * 0.7) * 0.4; }
+  const dt = Math.min(0.05, Math.max(0, (now - prevT) / 1000)); prevT = now;
+  if (!paused) {
+    mesh.rotation.y += dt * 0.65;
+    mesh.rotation.x = Math.sin(mesh.rotation.y * 0.7) * 0.4;
+    if (tourPlaying) {
+      tourTime = (tourTime + dt) % 30;
+      yaw = (tourTime / 30) * Math.PI * 2;
+      pitch = 0.25 + Math.sin(yaw * 2) * 0.22;
+      dist = 5.0 + Math.cos(yaw) * 0.8;
+    }
+  }
+  camera.position.set(Math.sin(yaw) * Math.cos(pitch) * dist, Math.sin(pitch) * dist, Math.cos(yaw) * Math.cos(pitch) * dist);
+  camera.lookAt(0, 0, 0);
   pulse += (1.0 - pulse) * 0.08;
   mesh.scale.setScalar(pulse);
   renderer.render(scene, camera);
 }
-loop();
+window.ready = Promise.resolve();
+requestAnimationFrame(loop);
 </script>
 </body>
 </html>"#;
 
-/// Full pure state machine for the unified Douyin Immersive Browse Stage & Code Scenes view.
+/// Full pure state machine for the unified "刷一刷" Interactive UI Plugin & 3D World Swipe Feed.
 pub struct ScenesWorkspaceState {
     pub active_filter: ImmersiveFeedFilter,
     pub active_tab: CodeSceneFeedTab,
+    /// Authoritative unified UI plugins & interactive 3D/game/2D assets (installed `.fapp`,
+    /// Plugin Market catalog, and offline showcase fallback).
+    pub ui_plugins: Vec<ImmersiveFeedItem>,
     pub all_scenes: Vec<CodeSceneDto>,
     pub external_items: Vec<ImmersiveFeedItem>,
     pub available_publish_identities: Vec<ImmersiveAuthorInfo>,
@@ -453,6 +991,11 @@ pub struct ScenesWorkspaceState {
     pub playback_mode: CodeScenePlaybackMode,
     pub interaction_mode: SceneInteractionMode,
     pub is_paused: bool,
+    pub is_muted: bool,
+    pub tour_supported: bool,
+    pub tour_state: TourPlaybackState,
+    pub tour_elapsed_secs: Option<f32>,
+    pub tour_duration_secs: Option<f32>,
     pub caption_expanded: bool,
     pub scene_ready: bool,
     pub stage_loading: bool,
@@ -467,6 +1010,8 @@ pub struct ScenesWorkspaceState {
     pub active_input: SceneInputField,
     pub hydrated_bundle_ids: HashSet<String>,
     pub fetching_bundle_ids: HashSet<String>,
+    pub downloading_plugin_ids: HashSet<String>,
+    pub plugin_download_status: HashMap<String, String>,
     pub pending_dynamic_scenes: HashMap<String, (String, DynamicSceneRegistration)>,
     pub recorded_view_ids: HashSet<String>,
     pub last_wheel_switch: Option<Instant>,
@@ -485,6 +1030,7 @@ impl ScenesWorkspaceState {
         Self {
             active_filter: ImmersiveFeedFilter::All,
             active_tab: CodeSceneFeedTab::ForYou,
+            ui_plugins: Vec::new(),
             all_scenes: Vec::new(),
             external_items: Vec::new(),
             available_publish_identities: Vec::new(),
@@ -495,6 +1041,11 @@ impl ScenesWorkspaceState {
             playback_mode: CodeScenePlaybackMode::CodeScene,
             interaction_mode: SceneInteractionMode::Browse,
             is_paused: false,
+            is_muted: false,
+            tour_supported: false,
+            tour_state: TourPlaybackState::None,
+            tour_elapsed_secs: None,
+            tour_duration_secs: None,
             caption_expanded: false,
             scene_ready: false,
             stage_loading: false,
@@ -509,6 +1060,8 @@ impl ScenesWorkspaceState {
             active_input: SceneInputField::None,
             hydrated_bundle_ids: HashSet::new(),
             fetching_bundle_ids: HashSet::new(),
+            downloading_plugin_ids: HashSet::new(),
+            plugin_download_status: HashMap::new(),
             pending_dynamic_scenes: HashMap::new(),
             recorded_view_ids: HashSet::new(),
             last_wheel_switch: None,
@@ -600,63 +1153,124 @@ impl ScenesWorkspaceState {
         }
     }
 
-    /// Returns all real feed items across Code Scenes + Moments Games/Books/Posts filtered by
-    /// `active_filter`, sorted newest-first without any fake or hardcoded items.
-    pub fn visible_items(&self) -> Vec<ImmersiveFeedItem> {
-        let mut combined: Vec<ImmersiveFeedItem> = Vec::new();
-        let mut seen: HashSet<(ImmersiveFeedFilter, String)> = HashSet::new();
-
-        if matches!(
-            self.active_filter,
-            ImmersiveFeedFilter::All | ImmersiveFeedFilter::CodeScenes
-        ) {
-            for scene in &self.all_scenes {
-                let item = self.code_scene_to_feed_item(scene);
-                if seen.insert((ImmersiveFeedFilter::CodeScenes, item.id.clone())) {
-                    combined.push(item);
-                }
+    fn enrich_item_author(&self, item: &mut ImmersiveFeedItem) {
+        if let Some(resolved) = item
+            .author
+            .bot_id
+            .and_then(|bid| self.bot_avatar_by_id.get(&bid))
+            .or_else(|| self.bot_avatar_by_actor_id.get(&item.author.actor_id))
+        {
+            if item.author.avatar_shape.is_none() {
+                item.author.avatar_shape = resolved.avatar_shape.clone();
+            }
+            if item.author.avatar_url.is_none() {
+                item.author.avatar_url = resolved.avatar_url.clone();
+            }
+            if item.author.avatar_seed.trim().is_empty() {
+                item.author.avatar_seed = resolved.avatar_seed.clone();
+            }
+            if item.author.avatar_color.trim().is_empty() {
+                item.author.avatar_color = resolved.avatar_color.clone();
             }
         }
+    }
 
-        for ext in &self.external_items {
-            let kind = ext.filter_kind();
-            if self.active_filter != ImmersiveFeedFilter::All && self.active_filter != kind {
+    /// Returns all UI-capable interactive items for "刷一刷":
+    /// 1. Installed & Market UI plugins (`.fapp` 3D scenes, games, 2D animations, `全球法布施`,
+    ///    and online `HostedUrl` web games).
+    /// 2. Live Code Scenes from the server.
+    /// 3. Any non-duplicate Game items from `external_items`.
+    ///
+    /// Strictly excludes non-UI `Book` and text/photo `MomentPost` items!
+    pub fn visible_items(&self) -> Vec<ImmersiveFeedItem> {
+        let mut combined: Vec<ImmersiveFeedItem> = Vec::new();
+        let mut seen_app_ids: HashSet<String> = HashSet::new();
+        let mut seen_scene_ids: HashSet<String> = HashSet::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        // 1. Primary unified UI plugins (installed `.fapp` + Plugin Market + offline showcase).
+        for plugin in &self.ui_plugins {
+            if !plugin.is_swipe_ui_item() {
                 continue;
             }
-            if kind == ImmersiveFeedFilter::CodeScenes {
-                if seen.insert((kind, ext.id.clone())) {
-                    combined.push(ext.clone());
+            if let Some(aid) = plugin.ui_plugin_app_id() {
+                let key = aid.trim().to_ascii_lowercase();
+                if !key.is_empty() && !seen_app_ids.insert(key) {
+                    continue;
                 }
+            }
+            if !seen_ids.insert(plugin.id.clone()) {
                 continue;
             }
-            if seen.insert((kind, ext.id.clone())) {
-                let mut item = ext.clone();
-                if let Some(resolved) = item
-                    .author
-                    .bot_id
-                    .and_then(|bid| self.bot_avatar_by_id.get(&bid))
-                    .or_else(|| self.bot_avatar_by_actor_id.get(&item.author.actor_id))
-                {
-                    if item.author.avatar_shape.is_none() {
-                        item.author.avatar_shape = resolved.avatar_shape.clone();
-                    }
-                    if item.author.avatar_url.is_none() {
-                        item.author.avatar_url = resolved.avatar_url.clone();
-                    }
-                    if item.author.avatar_seed.trim().is_empty() {
-                        item.author.avatar_seed = resolved.avatar_seed.clone();
-                    }
-                    if item.author.avatar_color.trim().is_empty() {
-                        item.author.avatar_color = resolved.avatar_color.clone();
-                    }
-                }
+            let mut item = plugin.clone();
+            self.enrich_item_author(&mut item);
+            combined.push(item);
+        }
+
+        // 2. Server-fetched live Code Scenes.
+        for scene in &self.all_scenes {
+            if !seen_scene_ids.insert(scene.id.clone()) {
+                continue;
+            }
+            let item = self.code_scene_to_feed_item(scene);
+            if seen_ids.insert(item.id.clone()) {
                 combined.push(item);
             }
         }
 
+        // 3. Any additional live-playable UI / Game items in `external_items` (strictly
+        //    excluding non-UI Books & MomentPosts).
+        for ext in &self.external_items {
+            if !ext.is_swipe_ui_item() {
+                continue;
+            }
+            if let Some(aid) = ext.ui_plugin_app_id() {
+                let key = aid.trim().to_ascii_lowercase();
+                if !key.is_empty() && !seen_app_ids.insert(key) {
+                    continue;
+                }
+            }
+            if let Some(sc) = ext.code_scene() {
+                if !seen_scene_ids.insert(sc.id.clone()) {
+                    continue;
+                }
+            }
+            if !seen_ids.insert(ext.id.clone()) {
+                continue;
+            }
+            let mut item = ext.clone();
+            self.enrich_item_author(&mut item);
+            combined.push(item);
+        }
+
+        // Sort order:
+        // 1. Featured showcase plugins by `featured_rank` ascending (1, 2, 3, ... — World Slices XL,
+        //    World Slices XXL, Neon Snake, Global Dharma, etc.)
+        // 2. Installed local UI plugins before unranked remote items
+        // 3. Newest-first (`created_at` DESC), deterministic tie-break by `id`.
         combined.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            let rank_of = |it: &ImmersiveFeedItem| -> (u8, u32, u8) {
+                match &it.payload {
+                    ImmersiveItemPayload::UiPlugin {
+                        featured_rank: Some(r),
+                        ..
+                    } => (0, *r, 0),
+                    ImmersiveItemPayload::UiPlugin {
+                        installed: true, ..
+                    } => (1, u32::MAX, 0),
+                    ImmersiveItemPayload::CodeScene(_) => (2, u32::MAX, 0),
+                    ImmersiveItemPayload::UiPlugin {
+                        installed: false, ..
+                    } => (3, u32::MAX, 0),
+                    ImmersiveItemPayload::Game { is_installed, .. } => {
+                        (if *is_installed { 1 } else { 3 }, u32::MAX, 1)
+                    }
+                    _ => (4, u32::MAX, 2),
+                }
+            };
+            rank_of(a)
+                .cmp(&rank_of(b))
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
         combined
@@ -667,7 +1281,7 @@ impl ScenesWorkspaceState {
     }
 
     pub fn total_count(&self) -> usize {
-        self.all_scenes.len() + self.external_items.len()
+        self.visible_count()
     }
 
     pub fn active_item(&self) -> Option<ImmersiveFeedItem> {
@@ -686,23 +1300,72 @@ impl ScenesWorkspaceState {
         })
     }
 
-    pub fn set_filter(&mut self, filter: ImmersiveFeedFilter, focus_item_id: Option<&str>) {
-        self.active_filter = filter;
+    /// Returns the next uninstalled `FappBundle` plugin (`active_index + 1`) eligible for
+    /// background prefetching so swiping down feels instantaneous.
+    pub fn next_prefetch_plugin(&self) -> Option<(String, String, Option<String>, Option<String>)> {
+        let items = self.visible_items();
+        if items.len() <= 1 {
+            return None;
+        }
+        let next_idx = (self.active_index + 1) % items.len();
+        let next_item = items.get(next_idx)?;
+        if let ImmersiveItemPayload::UiPlugin {
+            app_id,
+            version,
+            distribution_kind: AppDistributionKind::FappBundle,
+            installed: false,
+            download_url,
+            local_fapp_path,
+            ..
+        } = &next_item.payload
+        {
+            if !self.downloading_plugin_ids.contains(app_id) {
+                return Some((
+                    app_id.clone(),
+                    version.clone(),
+                    download_url.clone(),
+                    local_fapp_path.clone(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Focuses an item by exact `item.id`, `app_id`, or `CodeScene.slug`.
+    pub fn focus_by_id_or_app_id(&mut self, target: &str) -> bool {
+        let needle = target.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let items = self.visible_items();
+        if let Some(pos) = items.iter().position(|it| {
+            it.id == needle
+                || it
+                    .ui_plugin_app_id()
+                    .is_some_and(|aid| aid.eq_ignore_ascii_case(needle))
+                || it
+                    .code_scene()
+                    .is_some_and(|s| s.id == needle || s.slug == needle)
+        }) {
+            self.active_index = pos;
+            self.reset_active_item_playback_flags();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_filter(&mut self, _filter: ImmersiveFeedFilter, focus_item_id: Option<&str>) {
+        self.active_filter = ImmersiveFeedFilter::All;
         self.caption_expanded = false;
         self.active_media_slide = 0;
         self.stage_error = None;
         let items = self.visible_items();
         if let Some(target) = focus_item_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(pos) = items.iter().position(|it| {
-                it.id == target
-                    || it
-                        .code_scene()
-                        .is_some_and(|s| s.id == target || s.slug == target)
-            }) {
-                self.active_index = pos;
-            } else {
+            if !self.focus_by_id_or_app_id(target) {
                 self.active_index = 0;
+                self.reset_active_item_playback_flags();
             }
+            return;
         } else if self.active_index >= items.len() {
             self.active_index = 0;
         }
@@ -753,6 +1416,39 @@ impl ScenesWorkspaceState {
         }
     }
 
+    /// Replaces the authoritative UI plugin feed while preserving the currently focused item.
+    pub fn set_ui_plugins(&mut self, items: Vec<ImmersiveFeedItem>) {
+        let prev_id = self.active_item().map(|i| i.id);
+        let prev_app_id = self
+            .active_item()
+            .and_then(|i| i.ui_plugin_app_id().map(ToString::to_string));
+        self.ui_plugins = items;
+        if let Some(aid) = prev_app_id.as_deref() {
+            if self.focus_by_id_or_app_id_preserving_playback(aid) {
+                return;
+            }
+        }
+        self.restore_focus_by_id(prev_id.as_deref());
+    }
+
+    /// Marks an on-demand downloaded plugin as installed locally so its loopback URL boots live.
+    pub fn mark_plugin_installed(&mut self, app_id: &str) {
+        self.downloading_plugin_ids.remove(app_id);
+        self.plugin_download_status.remove(app_id);
+        for item in &mut self.ui_plugins {
+            if let ImmersiveItemPayload::UiPlugin {
+                app_id: ref aid,
+                ref mut installed,
+                ..
+            } = item.payload
+            {
+                if aid.eq_ignore_ascii_case(app_id) {
+                    *installed = true;
+                }
+            }
+        }
+    }
+
     pub fn set_external_items(&mut self, items: Vec<ImmersiveFeedItem>) {
         let prev_id = self.active_item().map(|i| i.id);
         self.external_items = items;
@@ -765,6 +1461,20 @@ impl ScenesWorkspaceState {
         self.all_scenes = server_scenes;
         self.feed_loading = false;
         self.restore_focus_by_id(prev_id.as_deref());
+    }
+
+    fn focus_by_id_or_app_id_preserving_playback(&mut self, target: &str) -> bool {
+        let items = self.visible_items();
+        if let Some(pos) = items.iter().position(|it| {
+            it.id == target
+                || it
+                    .ui_plugin_app_id()
+                    .is_some_and(|aid| aid.eq_ignore_ascii_case(target))
+        }) {
+            self.active_index = pos;
+            return true;
+        }
+        false
     }
 
     fn restore_focus_by_id(&mut self, prev_id: Option<&str>) {
@@ -782,14 +1492,84 @@ impl ScenesWorkspaceState {
         self.active_index = self.active_index.min(items.len() - 1);
     }
 
-    fn reset_active_item_playback_flags(&mut self) {
+    pub fn reset_active_item_playback_flags(&mut self) {
+        let active = self.active_item();
+        let initial_mode = active
+            .as_ref()
+            .map(ImmersiveFeedItem::initial_interaction_mode)
+            .unwrap_or(SceneInteractionMode::Browse);
+        let tour_supported = active
+            .as_ref()
+            .is_some_and(ImmersiveFeedItem::supports_tour);
+        let autoplay_tour = active
+            .as_ref()
+            .is_some_and(ImmersiveFeedItem::should_autoplay_tour);
+        let duration_secs = active
+            .as_ref()
+            .and_then(|it| it.tour_spec().and_then(|t| t.duration_secs));
+
         self.is_paused = false;
         self.playback_mode = CodeScenePlaybackMode::CodeScene;
-        self.interaction_mode = SceneInteractionMode::Browse;
+        self.interaction_mode = initial_mode;
+        self.tour_supported = tour_supported;
+        self.tour_state = if autoplay_tour && tour_supported {
+            TourPlaybackState::Playing
+        } else if initial_mode == SceneInteractionMode::Explore {
+            TourPlaybackState::Interactive
+        } else {
+            TourPlaybackState::None
+        };
+        self.tour_elapsed_secs = None;
+        self.tour_duration_secs = duration_secs;
         self.scene_ready = false;
         self.stage_error = None;
         self.caption_expanded = false;
         self.active_media_slide = 0;
+    }
+
+    /// Updates live tour playback telemetry received from `SceneBridgeEventKind::TourStateChanged`.
+    pub fn apply_tour_state_event(
+        &mut self,
+        supported: Option<bool>,
+        state_str: Option<&str>,
+        elapsed_secs: Option<f32>,
+        duration_secs: Option<f32>,
+    ) {
+        if let Some(sup) = supported {
+            self.tour_supported = sup;
+        }
+        if let Some(st) = state_str {
+            let parsed = TourPlaybackState::parse_str(st);
+            self.tour_state = parsed;
+            match parsed {
+                TourPlaybackState::Playing => {
+                    self.is_paused = false;
+                    self.interaction_mode = SceneInteractionMode::Browse;
+                }
+                TourPlaybackState::Paused => {
+                    self.is_paused = true;
+                }
+                TourPlaybackState::Interactive => {
+                    self.is_paused = false;
+                    self.interaction_mode = SceneInteractionMode::Explore;
+                }
+                TourPlaybackState::None => {}
+            }
+        }
+        if let Some(el) = elapsed_secs.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.tour_elapsed_secs = Some(el);
+        }
+        if let Some(dur) = duration_secs.filter(|v| v.is_finite() && *v > 0.0) {
+            self.tour_duration_secs = Some(dur);
+        }
+    }
+
+    /// Applies seamless interactive user takeover (`SceneBridgeEventKind::InteractionAutoTakeover`)
+    /// when the user clicks or drags directly on a live 3D canvas during auto-tour.
+    pub fn apply_auto_takeover(&mut self) {
+        self.interaction_mode = SceneInteractionMode::Explore;
+        self.tour_state = TourPlaybackState::Interactive;
+        self.is_paused = false;
     }
 
     pub fn step_next(&mut self) -> bool {
@@ -895,19 +1675,23 @@ impl ScenesWorkspaceState {
         } else {
             self.all_scenes.insert(0, scene);
         }
-        if !matches!(
-            self.active_filter,
-            ImmersiveFeedFilter::All | ImmersiveFeedFilter::CodeScenes
-        ) {
-            self.active_filter = ImmersiveFeedFilter::CodeScenes;
-        }
-        self.set_filter(self.active_filter, Some(&target_id));
+        self.set_filter(ImmersiveFeedFilter::All, Some(&target_id));
     }
 
-    /// Optimistically toggles like on the currently focused item (CodeScene or Moments item).
+    /// Optimistically toggles like on the currently focused item.
     pub fn toggle_active_like_local(&mut self) -> Option<ImmersiveFeedItem> {
         let active = self.active_item()?;
         match &active.payload {
+            ImmersiveItemPayload::UiPlugin { .. } => {
+                if let Some(target) = self.ui_plugins.iter_mut().find(|it| it.id == active.id) {
+                    target.is_liked = !target.is_liked;
+                    if target.is_liked {
+                        target.likes_count = target.likes_count.saturating_add(1);
+                    } else {
+                        target.likes_count = target.likes_count.saturating_sub(1);
+                    }
+                }
+            }
             ImmersiveItemPayload::CodeScene(s) => {
                 if let Some(target) = self.all_scenes.iter_mut().find(|sc| sc.id == s.id) {
                     target.liked_by_me = !target.liked_by_me;
@@ -941,6 +1725,16 @@ impl ScenesWorkspaceState {
     pub fn toggle_active_bookmark_local(&mut self) -> Option<ImmersiveFeedItem> {
         let active = self.active_item()?;
         match &active.payload {
+            ImmersiveItemPayload::UiPlugin { .. } => {
+                if let Some(target) = self.ui_plugins.iter_mut().find(|it| it.id == active.id) {
+                    target.is_bookmarked = !target.is_bookmarked;
+                    if target.is_bookmarked {
+                        target.bookmarks_count = target.bookmarks_count.saturating_add(1);
+                    } else {
+                        target.bookmarks_count = target.bookmarks_count.saturating_sub(1);
+                    }
+                }
+            }
             ImmersiveItemPayload::CodeScene(s) => {
                 if let Some(target) = self.all_scenes.iter_mut().find(|sc| sc.id == s.id) {
                     target.bookmarked_by_me = !target.bookmarked_by_me;

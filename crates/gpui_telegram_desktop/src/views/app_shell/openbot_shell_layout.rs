@@ -482,6 +482,7 @@ pub fn compute_openbot_shell_frame_layout(
         input.active_panel,
         ActiveWorkspacePanel::Browser
             | ActiveWorkspacePanel::Community
+            | ActiveWorkspacePanel::Scenes
             | ActiveWorkspacePanel::OrcaBots
             | ActiveWorkspacePanel::OrcaIde
             | ActiveWorkspacePanel::OpenBot

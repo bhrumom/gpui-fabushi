@@ -28,20 +28,23 @@ use base64::Engine as _;
 use chrono::Utc;
 use fabushi_harness::apps::{
     AppDistributionKind, AppReviewAiCompletion, AppReviewAiDriver, AppReviewBadgeSpec,
-    AppSourceTrack, AppStoreListingSpec, ApprovedSubmissionPayload, DeveloperSigningKey,
-    DeveloperSigningKeyStore, DomainVerificationMethod, FabushiAppManifestV1,
-    FappVerificationPolicy, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES,
+    AppSourceTrack, AppStoreListingSpec, AppTrustTier, ApprovedSubmissionPayload,
+    DeveloperSigningKey, DeveloperSigningKeyStore, DomainVerificationMethod, FabushiAppManifestV1,
+    FappVerificationPolicy, InteractiveAssetKind, InteractivePackageInput, MANIFEST_PATH,
+    MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_SINGLE_FILE_BYTES,
     MiniAppFileChangeKind as HarnessMiniAppFileChangeKind,
     MiniAppFileDiff as HarnessMiniAppFileDiff, MiniAppRevisionTree, MiniAppScaffoldRequest,
     MiniAppTemplateKind, MiniAppUpgradeDiffReport, OFFICIAL_REVIEW_RUBRIC_VERSION,
     PermissionDiffReport, PreflightAnalysis, REVIEW_CONSENT_TOOL_NAME, ReviewDecision,
     ReviewProgressEvent, ReviewTokenUsage, ReviewerError, SubmissionDraft, SubmissionError,
     SubmissionService, SubmissionStatus, WebInspectError, WebsiteDraftOverrides,
-    WebsiteInspectionReport, canonicalize_verifiable_domain, compute_tree_diff,
-    default_miniapp_studio_root, format_review_error_message_friendly,
-    format_reviewer_error_friendly, inspect_website_url, normalize_public_https_url,
-    pack_miniapp_project_for_store, run_official_ai_review_with_diff, run_preflight_fapp,
-    run_preflight_hosted_url, scaffold_miniapp_project, sha256_hex, validate_manifest,
+    WebsiteInspectionReport, build_interactive_fapp_package, canonicalize_verifiable_domain,
+    compute_tree_diff, default_miniapp_studio_root, detect_interactive_spec_from_html,
+    format_review_error_message_friendly, format_reviewer_error_friendly, inspect_website_url,
+    is_excluded_package_entry, normalize_public_https_url,
+    normalize_threejs_vendor_urls_for_fapp, pack_miniapp_project_for_store,
+    run_official_ai_review_with_diff, run_preflight_fapp, run_preflight_hosted_url,
+    scaffold_miniapp_project, sha256_hex, validate_manifest, validate_safe_archive_rel_path,
 };
 use fabushi_harness::apps::category::normalize_miniapp_category;
 use fabushi_harness::brand::BrandConfigPaths;
@@ -79,8 +82,8 @@ use super::providers::{
 };
 use super::toolsets::{HermesToolContext, HermesToolResult, HermesToolSpec, ToolsetId};
 
-/// All 18 progressive Bot MiniApp Studio, Domain Ownership Verification, Official Store Publishing
-/// & Repo/Lifecycle tool names.
+/// All 19 progressive Bot MiniApp Studio, Interactive 3D/Game Packager, Domain Ownership
+/// Verification, Official Store Publishing & Repo/Lifecycle tool names.
 pub const MINIAPP_STUDIO_TOOL_NAMES: &[&str] = &[
     "miniapp_inspect_website",
     "miniapp_create_domain_challenge",
@@ -88,6 +91,7 @@ pub const MINIAPP_STUDIO_TOOL_NAMES: &[&str] = &[
     "miniapp_list_verified_domains",
     "miniapp_scaffold_project",
     "miniapp_preview_install",
+    "miniapp_package_interactive_asset",
     "miniapp_prepare_submission",
     "miniapp_request_official_review",
     "miniapp_publish_submission",
@@ -102,7 +106,7 @@ pub const MINIAPP_STUDIO_TOOL_NAMES: &[&str] = &[
     "miniapp_github_sync",
 ];
 
-/// Returns `true` if `name` is one of the 18 built-in MiniApp Studio, Store & Repo tools.
+/// Returns `true` if `name` is one of the 19 built-in MiniApp Studio, Store & Repo tools.
 pub fn is_miniapp_studio_tool(name: &str) -> bool {
     MINIAPP_STUDIO_TOOL_NAMES.contains(&name)
 }
@@ -497,10 +501,10 @@ impl AppReviewAiDriver for HermesAppReviewAiDriver {
 }
 
 // ---------------------------------------------------------------------------
-// Tool Specs (18 Progressive MiniApp Studio Tools — ZERO Trust/Verdict Fields)
+// Tool Specs (19 Progressive MiniApp Studio Tools — ZERO Trust/Verdict Fields)
 // ---------------------------------------------------------------------------
 
-/// Returns all 18 built-in `HermesToolSpec` definitions for Fabushi MiniApp Studio, Domain
+/// Returns all 19 built-in `HermesToolSpec` definitions for Fabushi MiniApp Studio, Domain
 /// Ownership Verification, Official Store Publishing, and Cloud/Local Repo Lifecycle management.
 ///
 /// Registered under `ToolsetId::Core` (so Desktop Bots are never blocked by server-only `PlatformIm`
@@ -581,25 +585,30 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_scaffold_project",
             ToolsetId::Core,
-            "Scaffold a new Bot co-created .fapp MiniApp or HTML5 Game project inside ~/.fabushi/miniapp-studio/<slug>/ with manifest.json, ui/web/index.html (fabushi.host.v1 SDK ready; auto-generates an interactive HTML5 Canvas game starter template when category is \"game\"), ui/schema.json, SVG icon, and README, returning exact file paths for immediate customization.",
+            "Scaffold a new Bot co-created .fapp MiniApp, Three.js 3D Scene, 3D/2D Game, or 2D Animation project inside ~/.fabushi/miniapp-studio/<slug>/ with manifest.json (including interactive & tour metadata), ui/web/index.html (auto-generates an offline Three.js r180 3D scene starter implementing window.__FABUSHI_TOUR__ when asset_kind is \"scene3d\" or \"game3d\", or an HTML5 Canvas game starter when category is \"game\"), ui/schema.json, SVG icon, and README.",
             json!({
                 "type": "object",
                 "properties": {
                     "slug": {
                         "type": "string",
-                        "description": "Lowercase URL-safe slug (e.g. 'pomodoro-timer' or 'snake-arena', matching ^[a-z0-9][a-z0-9-]{0,63}$)."
+                        "description": "Lowercase URL-safe slug (e.g. 'pomodoro-timer', 'world-slice', or 'snake-arena', matching ^[a-z0-9][a-z0-9-]{0,63}$)."
                     },
                     "name": {
                         "type": "string",
-                        "description": "Human-readable MiniApp or Game display name (at least 2 visible characters)."
+                        "description": "Human-readable MiniApp, 3D Scene, or Game display name (at least 2 visible characters)."
                     },
                     "description": {
                         "type": "string",
-                        "description": "Clear store description explaining what the MiniApp or Game does (>= 10 visible characters)."
+                        "description": "Clear store description explaining what the MiniApp, 3D Scene, or Game does (>= 10 visible characters)."
                     },
                     "category": {
                         "type": "string",
-                        "description": "Canonical App Store category: use \"game\" (游戏) for playable games/minigames (auto-scaffolds an HTML5 Canvas game starter and appears in both Apps and 动态 -> 游戏), or \"tool\" (工具), \"productivity\" (效率), \"ai\" (AI 助手), \"entertainment\" (娱乐), \"education\" (教育), \"reference\" (参考), \"social\" (社交), \"finance\" (金融), \"commerce\" (商业), \"lifestyle\" (生活), \"developer\" (开发). Aliases such as \"游戏\", \"小游戏\", \"games\", \"arcade\", \"puzzle\" normalize automatically to \"game\"."
+                        "description": "Canonical App Store category: use \"game\" (游戏) for playable games/minigames, \"entertainment\" (娱乐) for 3D worlds/scenes/animations, \"education\" (教育) for visualizations, or \"tool\" / \"productivity\" / \"ai\" / \"reference\" / \"social\" / \"finance\" / \"commerce\" / \"lifestyle\" / \"developer\"."
+                    },
+                    "asset_kind": {
+                        "type": "string",
+                        "enum": ["scene3d", "game3d", "game2d", "animation2d", "ui_plugin", "web_game"],
+                        "description": "Optional interactive asset kind: 'scene3d' or 'game3d' generates an offline Three.js r180 starter implementing window.__FABUSHI_TOUR__ guided camera tour + seamless interactive user takeover; 'game2d' generates an HTML5 Canvas game; 'animation2d' / 'ui_plugin' / 'web_game' records canonical interactive manifest metadata."
                     },
                     "template": {
                         "type": "string",
@@ -618,7 +627,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "icon_emoji": {
                         "type": "string",
-                        "description": "Optional fallback emoji icon (defaults to 🎮 when category is \"game\")."
+                        "description": "Optional fallback emoji icon (defaults to 🌍 for 3D scenes or 🎮 for games)."
                     }
                 },
                 "required": ["slug", "name", "description", "category"],
@@ -643,6 +652,78 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                 "additionalProperties": false
             }),
             ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "miniapp_package_interactive_asset",
+            ToolsetId::Core,
+            "Package any Bot-created interactive 3D Scene, 3D/2D Game, 2D Animation, UI Plugin (from raw html_content or a local project_dir), or online Web Game (hosted_url) into a standard fabushi.app/v1 package with auto-detected interactive & camera tour metadata and offline Three.js r180 vendor URLs, optionally preview-install it immediately into Desktop + 刷一刷, and optionally submit/publish it to the Fabushi Plugin Market.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "description": "Optional lowercase URL-safe slug (e.g. 'crystal-island'). Auto-derived from name or target when omitted."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Human-readable plugin, 3D scene, or game title (required when packaging raw html_content)."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Store & 刷一刷 description explaining what this interactive plugin/scene/game does."
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Canonical category (e.g. 'entertainment' for 3D worlds/animations, 'game' for playable games, 'education' for visualizations, 'tool' for utilities)."
+                    },
+                    "asset_kind": {
+                        "type": "string",
+                        "enum": ["scene3d", "game3d", "game2d", "animation2d", "ui_plugin", "web_game"],
+                        "description": "Optional explicit interactive asset kind override. Omit to auto-detect from HTML/JS."
+                    },
+                    "html_content": {
+                        "type": "string",
+                        "description": "Single-file HTML/CSS/JS/Three.js/Canvas bundle to package into a standard offline-ready .fapp plugin."
+                    },
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to an existing multi-file local project directory (e.g. ~/.fabushi/miniapp-studio/<slug>) to normalize and package as a standard interactive .fapp."
+                    },
+                    "hosted_url": {
+                        "type": "string",
+                        "description": "Public HTTPS URL of an online web game or web app (Track A hostedUrl) to prepare/submit for Plugin Market & 刷一刷."
+                    },
+                    "controls_hint": {
+                        "type": "string",
+                        "description": "Optional short interaction guide displayed in 刷一刷 (e.g. '拖动旋转视角 · 滚轮缩放 · 按 T 重播游览')."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional up to 8 discovery tags."
+                    },
+                    "icon_emoji": {
+                        "type": "string",
+                        "description": "Optional fallback emoji icon."
+                    },
+                    "preview_install": {
+                        "type": "boolean",
+                        "description": "When true (default), installs the packaged .fapp into local preview slot so it appears IMMEDIATELY in Desktop Apps and 刷一刷."
+                    },
+                    "publish": {
+                        "type": "boolean",
+                        "description": "When true, also prepares a Plugin Market submission draft and triggers the standard human-confirmed Official Review / publish workflow."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["public", "private"],
+                        "description": "Store visibility when publish=true (default: 'public'; 'private' publishes owner-only without AI review)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
@@ -1475,6 +1556,9 @@ pub async fn execute_miniapp_studio_tool(
         "miniapp_list_verified_domains" => tool_list_verified_domains(ctx).await,
         "miniapp_scaffold_project" => tool_scaffold_project(clean_args, ctx),
         "miniapp_preview_install" => tool_preview_install(clean_args, ctx).await,
+        "miniapp_package_interactive_asset" => {
+            tool_package_interactive_asset(clean_args, ctx).await
+        }
         "miniapp_prepare_submission" => tool_prepare_submission(clean_args, ctx).await,
         "miniapp_request_official_review" => tool_request_official_review(clean_args, ctx).await,
         "miniapp_publish_submission" => tool_publish_submission(clean_args, ctx).await,
@@ -1743,6 +1827,21 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
     };
     let category = normalize_miniapp_category(raw_category);
 
+    let asset_kind = match get_non_empty_str(&args, "asset_kind") {
+        Some(raw) => match InteractiveAssetKind::parse(raw) {
+            Some(kind) => Some(kind),
+            None => {
+                return HermesToolResult::err(
+                    "miniapp_scaffold_project",
+                    format!(
+                        "Unsupported asset_kind '{raw}'. Supported: scene3d, game3d, game2d, animation2d, ui_plugin, web_game"
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
+
     let template = match get_non_empty_str(&args, "template") {
         Some(raw) => match parse_template_kind(raw) {
             Some(kind) => kind,
@@ -1760,7 +1859,18 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
 
     let capabilities = parse_string_array(args.get("capabilities"));
     let allow_hosts = parse_string_array(args.get("allow_hosts"));
-    let icon_emoji = get_non_empty_str(&args, "icon_emoji").map(ToOwned::to_owned);
+    let icon_emoji = get_non_empty_str(&args, "icon_emoji")
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            asset_kind.map(|k| match k {
+                InteractiveAssetKind::Scene3d => "🌍".to_string(),
+                InteractiveAssetKind::Game3d => "🎮".to_string(),
+                InteractiveAssetKind::Game2d => "🕹️".to_string(),
+                InteractiveAssetKind::Animation2d => "🎬".to_string(),
+                InteractiveAssetKind::WebGame => "🌐".to_string(),
+                InteractiveAssetKind::UiPlugin => "✨".to_string(),
+            })
+        });
     let author_name = ctx
         .miniapp_studio_bridge
         .as_ref()
@@ -1787,7 +1897,40 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
     };
 
     match scaffold_miniapp_project(&studio_root, &req) {
-        Ok(scaffolded) => {
+        Ok(mut scaffolded) => {
+            let web_index_file = scaffolded.project_dir.join("ui/web/index.html");
+            if let Some(kind) = asset_kind {
+                if matches!(
+                    kind,
+                    InteractiveAssetKind::Scene3d | InteractiveAssetKind::Game3d
+                ) {
+                    let starter_3d = render_3d_scene_starter_html(
+                        &scaffolded.manifest.name,
+                        &scaffolded.manifest.description,
+                        kind == InteractiveAssetKind::Game3d,
+                    );
+                    if let Err(err) = fs::write(&web_index_file, &starter_3d) {
+                        return HermesToolResult::err(
+                            "miniapp_scaffold_project",
+                            format!("Failed writing 3D starter template: {err}"),
+                        );
+                    }
+                }
+                let current_html = fs::read_to_string(&web_index_file).unwrap_or_default();
+                let mut interactive = detect_interactive_spec_from_html(
+                    &current_html,
+                    Some(&scaffolded.manifest.category),
+                );
+                interactive.asset_kind = kind;
+                scaffolded.manifest.interactive = Some(interactive);
+                if let Ok(pretty) = serde_json::to_string_pretty(&scaffolded.manifest) {
+                    let _ = fs::write(
+                        scaffolded.project_dir.join(MANIFEST_PATH),
+                        format!("{pretty}\n"),
+                    );
+                }
+            }
+
             let project_dir_str = scaffolded.project_dir.to_string_lossy().to_string();
             let absolute_files: Vec<String> = scaffolded
                 .created_files
@@ -1799,11 +1942,7 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                 .join(MANIFEST_PATH)
                 .to_string_lossy()
                 .to_string();
-            let web_index_path = scaffolded
-                .project_dir
-                .join("ui/web/index.html")
-                .to_string_lossy()
-                .to_string();
+            let web_index_path = web_index_file.to_string_lossy().to_string();
             let ui_schema_path = scaffolded
                 .project_dir
                 .join("ui/schema.json")
@@ -1820,6 +1959,8 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                 "appId": scaffolded.manifest.id,
                 "slug": scaffolded.manifest.slug,
                 "category": scaffolded.manifest.category,
+                "assetKind": asset_kind.map(InteractiveAssetKind::as_str),
+                "interactive": scaffolded.manifest.interactive,
                 "version": scaffolded.manifest.version,
                 "manifestPath": manifest_path,
                 "webIndexPath": web_index_path,
@@ -1830,10 +1971,11 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                 "manifest": scaffolded.manifest,
             });
             let summary = format!(
-                "Scaffolded MiniApp project '{}' ({}, category={}) at '{}'. Key files: {}, {}. Customize the HTML/JS/CSS and call miniapp_preview_install(project_dir) to preview live.",
+                "Scaffolded MiniApp project '{}' ({}, category={}, asset_kind={}) at '{}'. Key files: {}, {}. Customize the HTML/JS/CSS and call miniapp_package_interactive_asset(project_dir) or miniapp_preview_install(project_dir) to preview live in Apps & 刷一刷.",
                 scaffolded.manifest.name,
                 scaffolded.manifest.id,
                 scaffolded.manifest.category,
+                asset_kind.map(InteractiveAssetKind::as_str).unwrap_or("auto"),
                 project_dir_str,
                 web_index_path,
                 manifest_path
@@ -1842,6 +1984,230 @@ fn tool_scaffold_project(args: Value, ctx: &HermesToolContext) -> HermesToolResu
         }
         Err(err) => HermesToolResult::err("miniapp_scaffold_project", err.to_string()),
     }
+}
+
+fn escape_html_inline(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Renders a zero-CDN, offline-ready Three.js r180 interactive 3D starter implementing
+/// `window.__FABUSHI_TOUR__` guided camera flythrough + seamless pointer/wheel interactive takeover.
+fn render_3d_scene_starter_html(title: &str, description: &str, is_game: bool) -> String {
+    let safe_title = escape_html_inline(title);
+    let safe_desc = escape_html_inline(description);
+    let hud_hint = if is_game {
+        "拖动旋转视角 · 滚轮缩放 · 点击发光晶核得分 · 按 T 恢复自动游览"
+    } else {
+        "拖动旋转视角 · 滚轮缩放 · 按 T 恢复自动游览"
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>{safe_title}</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{ width: 100%; height: 100%; overflow: hidden; background: #070b16; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  canvas {{ display: block; width: 100%; height: 100%; touch-action: none; }}
+  #hud {{ position: fixed; top: 14px; left: 14px; padding: 8px 12px; border-radius: 10px; background: rgba(10,16,32,0.62); backdrop-filter: blur(8px); font-size: 12px; line-height: 1.45; pointer-events: none; max-width: 72%; }}
+  #hud strong {{ display: block; font-size: 13px; color: #f8fafc; }}
+  #hud span {{ color: #94a3b8; }}
+</style>
+<script type="importmap">
+{{
+  "imports": {{
+    "three": "/vendor/three@0.180.0/three.module.js",
+    "three/addons/": "/vendor/three@0.180.0/examples/jsm/"
+  }}
+}}
+</script>
+</head>
+<body>
+<div id="hud"><strong>{safe_title}</strong><span>{hud_hint}</span></div>
+<canvas id="c" aria-label="{safe_desc}"></canvas>
+<script type="module">
+import * as THREE from 'three';
+
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({{ canvas, antialias: true, powerPreference: 'high-performance' }});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x070b16);
+scene.fog = new THREE.FogExp2(0x070b16, 0.032);
+
+const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 200);
+scene.add(new THREE.HemisphereLight(0x8ec5ff, 0x16203a, 1.15));
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.2);
+sun.position.set(12, 18, 10);
+scene.add(sun);
+
+// Procedural floating island disc + crystalline centerpiece
+const disc = new THREE.Mesh(
+  new THREE.CylinderGeometry(6.5, 5.2, 1.1, 48),
+  new THREE.MeshStandardMaterial({{ color: 0x1e293b, roughness: 0.72, metalness: 0.18 }})
+);
+disc.position.y = -0.6;
+scene.add(disc);
+
+const ring = new THREE.Mesh(
+  new THREE.TorusGeometry(7.2, 0.12, 16, 96),
+  new THREE.MeshStandardMaterial({{ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 0.9, roughness: 0.25 }})
+);
+ring.rotation.x = Math.PI / 2;
+scene.add(ring);
+
+const crystal = new THREE.Mesh(
+  new THREE.OctahedronGeometry(1.6, 0),
+  new THREE.MeshStandardMaterial({{ color: 0x818cf8, emissive: 0x4f46e5, emissiveIntensity: 0.55, roughness: 0.18, metalness: 0.65 }})
+);
+crystal.position.y = 2.1;
+scene.add(crystal);
+
+const satMat = new THREE.MeshStandardMaterial({{ color: 0xf472b6, emissive: 0xdb2777, emissiveIntensity: 0.65, roughness: 0.25 }});
+const satellites = [];
+for (let i = 0; i < 8; i++) {{
+  const m = new THREE.Mesh(new THREE.IcosahedronGeometry(0.38, 0), satMat);
+  scene.add(m);
+  satellites.push({{ mesh: m, phase: (i / 8) * Math.PI * 2, radius: 3.4 + (i % 3) * 0.95, y: 1.0 + (i % 4) * 0.45 }});
+}}
+
+const starsGeo = new THREE.BufferGeometry();
+const starPos = new Float32Array(900);
+for (let i = 0; i < 300; i++) {{
+  const th = Math.random() * Math.PI * 2;
+  const r = 18 + Math.random() * 42;
+  starPos[i * 3] = Math.cos(th) * r;
+  starPos[i * 3 + 1] = -6 + Math.random() * 28;
+  starPos[i * 3 + 2] = Math.sin(th) * r;
+}}
+starsGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+scene.add(new THREE.Points(starsGeo, new THREE.PointsMaterial({{ color: 0xbae6fd, size: 0.22 }})));
+
+const TOUR_DURATION = 30.0;
+let tourPlaying = true;
+let paused = false;
+let tourTime = 0;
+let yaw = 0.7;
+let pitch = 0.42;
+let dist = 13.5;
+let dragging = false;
+let lastX = 0;
+let lastY = 0;
+
+function emitTourState() {{
+  window.dispatchEvent(new CustomEvent('fabushi:tour-state', {{
+    detail: {{
+      state: paused ? 'paused' : (tourPlaying ? 'playing' : 'interactive'),
+      elapsed: Number(tourTime.toFixed(2)),
+      duration: TOUR_DURATION
+    }}
+  }}));
+}}
+
+function syncCamera() {{
+  const cp = Math.cos(pitch);
+  camera.position.set(Math.sin(yaw) * cp * dist, Math.sin(pitch) * dist + 1.2, Math.cos(yaw) * cp * dist);
+  camera.lookAt(0, 1.4, 0);
+}}
+
+function takeOver() {{
+  if (tourPlaying) {{
+    tourPlaying = false;
+    emitTourState();
+  }}
+}}
+
+window.__FABUSHI_TOUR__ = {{
+  duration: TOUR_DURATION,
+  start() {{ tourPlaying = true; paused = false; tourTime = 0; emitTourState(); }},
+  pause() {{ tourPlaying = false; emitTourState(); }},
+  resume() {{ tourPlaying = true; paused = false; emitTourState(); }},
+  stop() {{ tourPlaying = false; emitTourState(); }},
+  isPlaying() {{ return tourPlaying && !paused; }}
+}};
+
+canvas.addEventListener('pointerdown', (e) => {{
+  takeOver();
+  dragging = true;
+  lastX = e.clientX;
+  lastY = e.clientY;
+}});
+window.addEventListener('pointermove', (e) => {{
+  if (!dragging) return;
+  yaw -= (e.clientX - lastX) * 0.007;
+  pitch = Math.max(-0.25, Math.min(1.3, pitch + (e.clientY - lastY) * 0.006));
+  lastX = e.clientX;
+  lastY = e.clientY;
+}});
+window.addEventListener('pointerup', () => {{ dragging = false; }});
+canvas.addEventListener('wheel', (e) => {{
+  takeOver();
+  dist = Math.max(5.5, Math.min(28, dist + e.deltaY * 0.01));
+}}, {{ passive: true }});
+window.addEventListener('keydown', (e) => {{
+  if (e.code === 'KeyT' || e.key === 't' || e.key === 'T') window.__FABUSHI_TOUR__.start();
+}});
+window.addEventListener('fabushi:scene-command', (ev) => {{
+  const cmd = ev?.detail?.command;
+  if (cmd === 'tour_start' || cmd === 'tour_restart' || cmd === 'restart') window.__FABUSHI_TOUR__.start();
+  else if (cmd === 'tour_pause' || cmd === 'interact') window.__FABUSHI_TOUR__.pause();
+  else if (cmd === 'tour_resume' || cmd === 'browse') window.__FABUSHI_TOUR__.resume();
+  else if (cmd === 'pause' || cmd === 'suspend') {{ paused = true; emitTourState(); }}
+  else if (cmd === 'resume' || cmd === 'resume_view') {{ paused = false; emitTourState(); }}
+}});
+window.addEventListener('resize', () => {{
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}});
+
+let prev = performance.now();
+function tick(now) {{
+  requestAnimationFrame(tick);
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+  if (paused) return;
+  const t = now * 0.001;
+  crystal.rotation.y += dt * 0.7;
+  crystal.position.y = 2.1 + Math.sin(t * 1.6) * 0.25;
+  ring.rotation.z += dt * 0.22;
+  for (const s of satellites) {{
+    const a = s.phase + t * 0.65;
+    s.mesh.position.set(Math.cos(a) * s.radius, s.y + Math.sin(t * 2 + s.phase) * 0.25, Math.sin(a) * s.radius);
+    s.mesh.rotation.x += dt;
+    s.mesh.rotation.y += dt * 0.8;
+  }}
+  if (tourPlaying) {{
+    tourTime = (tourTime + dt) % TOUR_DURATION;
+    const u = (tourTime / TOUR_DURATION) * Math.PI * 2;
+    yaw = u;
+    pitch = 0.36 + Math.sin(u * 2) * 0.2;
+    dist = 12.5 + Math.cos(u * 3) * 2.4;
+  }}
+  syncCamera();
+  renderer.render(scene, camera);
+}}
+
+syncCamera();
+renderer.render(scene, camera);
+window.ready = Promise.resolve(true);
+emitTourState();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
+"#
+    )
 }
 
 async fn tool_preview_install(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -1887,6 +2253,567 @@ async fn tool_preview_install(args: Value, ctx: &HermesToolContext) -> HermesToo
         }
         Err(err) => HermesToolResult::err("miniapp_preview_install", err),
     }
+}
+
+fn sanitize_interactive_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("scene-{}", Utc::now().timestamp() % 100_000)
+    } else {
+        trimmed
+    }
+}
+
+fn collect_studio_project_extra_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("failed reading directory '{}': {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed reading directory entry: {e}"))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed inspecting '{}': {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlinks are forbidden inside interactive plugin project '{}'",
+                path.display()
+            ));
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_excluded_package_entry)
+        {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_studio_project_extra_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if matches!(
+                rel.as_str(),
+                MANIFEST_PATH | "integrity.sha256" | "signature.ed25519"
+            ) || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("fapp"))
+            {
+                continue;
+            }
+            let clean = validate_safe_archive_rel_path(&rel)
+                .map_err(|r| format!("unsafe project file path '{rel}': {r}"))?;
+            if meta.len() as usize > MAX_FAPP_SINGLE_FILE_BYTES {
+                return Err(format!(
+                    "project file '{clean}' exceeds single-file limit ({MAX_FAPP_SINGLE_FILE_BYTES} bytes)"
+                ));
+            }
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+            out.insert(clean, bytes);
+        }
+    }
+    Ok(())
+}
+
+async fn tool_package_interactive_asset(
+    args: Value,
+    ctx: &HermesToolContext,
+) -> HermesToolResult {
+    let tool_name = "miniapp_package_interactive_asset";
+    let html_arg = get_non_empty_str(&args, "html_content");
+    let project_dir_arg = get_non_empty_str(&args, "project_dir");
+    let hosted_url_arg = get_non_empty_str(&args, "hosted_url");
+
+    if html_arg.is_none() && project_dir_arg.is_none() && hosted_url_arg.is_none() {
+        return HermesToolResult::err(
+            tool_name,
+            "Provide one of 'html_content', 'project_dir', or 'hosted_url' to package an interactive plugin, 3D scene, or game.",
+        );
+    }
+
+    let preview_install = args
+        .get("preview_install")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let publish = args
+        .get("publish")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let visibility_raw = get_non_empty_str(&args, "visibility").unwrap_or("public");
+    let asset_kind_override = match get_non_empty_str(&args, "asset_kind") {
+        Some(raw) => match InteractiveAssetKind::parse(raw) {
+            Some(k) => Some(k),
+            None => {
+                return HermesToolResult::err(
+                    tool_name,
+                    format!(
+                        "Unsupported asset_kind '{raw}'. Expected: scene3d, game3d, game2d, animation2d, ui_plugin, web_game."
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
+
+    // Track A: Online Web Game / HostedUrl web app
+    if let Some(raw_url) = hosted_url_arg {
+        let normalized_url = match normalize_public_https_url(raw_url) {
+            Ok(n) => n.normalized_url,
+            Err(err) => {
+                return HermesToolResult::err(
+                    tool_name,
+                    format!("Invalid hosted_url '{raw_url}': {err}"),
+                );
+            }
+        };
+        let mut prep_args = json!({
+            "kind": "hostedUrl",
+            "target": normalized_url,
+            "category": get_non_empty_str(&args, "category").unwrap_or("game"),
+            "visibility": visibility_raw,
+            "source_track": "thirdPartyUrl",
+        });
+        if let Some(obj) = prep_args.as_object_mut() {
+            if let Some(n) = get_non_empty_str(&args, "name") {
+                obj.insert("name".to_string(), json!(n));
+            }
+            if let Some(d) = get_non_empty_str(&args, "description") {
+                obj.insert("description".to_string(), json!(d));
+            }
+            let tags = parse_string_array(args.get("tags"));
+            if !tags.is_empty() {
+                obj.insert("tags".to_string(), json!(tags));
+            }
+        }
+        let prep_res = tool_prepare_submission(prep_args, ctx).await;
+        if !prep_res.success {
+            return HermesToolResult::err(
+                tool_name,
+                prep_res
+                    .error
+                    .unwrap_or_else(|| "Failed preparing hostedUrl interactive web game".into()),
+            );
+        }
+        let draft_id = prep_res
+            .structured
+            .as_ref()
+            .and_then(|v| v.get("draftId"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let publish_result = if publish {
+            if let Some(ref did) = draft_id {
+                let rev_res = tool_request_official_review(
+                    json!({
+                        "draft_id": did,
+                        "auto_publish": true,
+                        "visibility": visibility_raw,
+                    }),
+                    ctx,
+                )
+                .await;
+                Some(json!({
+                    "success": rev_res.success,
+                    "summary": rev_res.output,
+                    "error": rev_res.error,
+                    "detail": rev_res.structured,
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let payload = json!({
+            "distributionKind": "hostedUrl",
+            "assetKind": asset_kind_override.unwrap_or(InteractiveAssetKind::WebGame).as_str(),
+            "hostedUrl": normalized_url,
+            "draft": prep_res.structured,
+            "publishResult": publish_result,
+        });
+        let summary = format!(
+            "Prepared online interactive web game/app '{}' (distributionKind=hostedUrl, draft_id={:?}, publish={}).",
+            normalized_url, draft_id, publish
+        );
+        return HermesToolResult::ok(tool_name, summary, Some(payload));
+    }
+
+    // Track B: Local interactive HTML / project directory -> standard offline-ready .fapp
+    let studio_root = match resolve_studio_root() {
+        Ok(root) => root,
+        Err(err) => return HermesToolResult::err(tool_name, err),
+    };
+
+    let mut existing_manifest: Option<FabushiAppManifestV1> = None;
+    let mut extra_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let (project_dir, raw_html) = if let Some(raw_dir) = project_dir_arg {
+        let verified_dir = match resolve_confined_studio_or_workspace_path(raw_dir, ctx) {
+            Ok(p) => p,
+            Err(err) => return HermesToolResult::err(tool_name, err),
+        };
+        if !verified_dir.is_dir() {
+            return HermesToolResult::err(
+                tool_name,
+                format!("project_dir '{}' is not an existing directory", verified_dir.display()),
+            );
+        }
+        if let Ok(m_raw) = fs::read_to_string(verified_dir.join(MANIFEST_PATH)) {
+            existing_manifest = serde_json::from_str::<FabushiAppManifestV1>(&m_raw).ok();
+        }
+        let mut collected = BTreeMap::new();
+        if let Err(err) = collect_studio_project_extra_files(&verified_dir, &verified_dir, &mut collected) {
+            return HermesToolResult::err(tool_name, err);
+        }
+        let html = if let Some(override_html) = html_arg {
+            collected.remove("ui/web/index.html");
+            override_html.to_string()
+        } else {
+            let entry_key = if collected.contains_key("ui/web/index.html") {
+                "ui/web/index.html".to_string()
+            } else if collected.contains_key("index.html") {
+                "index.html".to_string()
+            } else {
+                match collected.keys().find(|k| k.ends_with(".html") || k.ends_with(".htm")).cloned() {
+                    Some(k) => k,
+                    None => {
+                        return HermesToolResult::err(
+                            tool_name,
+                            format!("No HTML entrypoint found in '{}'", verified_dir.display()),
+                        );
+                    }
+                }
+            };
+            let entry_bytes = collected.remove(&entry_key).unwrap_or_default();
+            match String::from_utf8(entry_bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    return HermesToolResult::err(
+                        tool_name,
+                        format!("HTML entrypoint '{entry_key}' must be valid UTF-8"),
+                    );
+                }
+            }
+        };
+        let has_ui_prefix = collected.keys().any(|k| k.starts_with("ui/web/"));
+        for (rel, bytes) in collected {
+            let target = if has_ui_prefix
+                || rel.starts_with("ui/")
+                || rel.starts_with("assets/")
+                || rel.starts_with("skills/")
+                || rel.starts_with("workflows/")
+            {
+                rel
+            } else {
+                format!("ui/web/{rel}")
+            };
+            if target != "ui/web/index.html" {
+                extra_files.insert(target, bytes);
+            }
+        }
+        (verified_dir, html)
+    } else {
+        let html = html_arg.unwrap_or_default().to_string();
+        let slug_seed = get_non_empty_str(&args, "slug")
+            .or_else(|| get_non_empty_str(&args, "name"))
+            .unwrap_or("interactive-scene");
+        let slug = sanitize_interactive_slug(slug_seed);
+        let dir = studio_root.join(&slug);
+        if let Err(err) = fs::create_dir_all(dir.join("ui/web")) {
+            return HermesToolResult::err(
+                tool_name,
+                format!("Failed creating project dir '{}': {err}", dir.display()),
+            );
+        }
+        (dir, html)
+    };
+
+    let slug = get_non_empty_str(&args, "slug")
+        .map(sanitize_interactive_slug)
+        .or_else(|| existing_manifest.as_ref().map(|m| m.slug.clone()))
+        .or_else(|| {
+            project_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_interactive_slug)
+        })
+        .unwrap_or_else(|| sanitize_interactive_slug("interactive-scene"));
+
+    let name = get_non_empty_str(&args, "name")
+        .map(ToOwned::to_owned)
+        .or_else(|| existing_manifest.as_ref().map(|m| m.name.clone()))
+        .unwrap_or_else(|| slug.replace('-', " "));
+
+    let normalized_html = normalize_threejs_vendor_urls_for_fapp(&raw_html);
+    let cat_hint = get_non_empty_str(&args, "category")
+        .or_else(|| existing_manifest.as_ref().map(|m| m.category.as_str()));
+    let mut interactive = detect_interactive_spec_from_html(&normalized_html, cat_hint);
+    if let Some(k) = asset_kind_override {
+        interactive.asset_kind = k;
+    }
+    if let Some(hint) = get_non_empty_str(&args, "controls_hint") {
+        interactive.controls_hint = Some(hint.to_string());
+    }
+
+    let category = get_non_empty_str(&args, "category")
+        .map(normalize_miniapp_category)
+        .or_else(|| existing_manifest.as_ref().map(|m| normalize_miniapp_category(&m.category)))
+        .unwrap_or_else(|| {
+            if interactive.asset_kind.is_game() {
+                "game".to_string()
+            } else if interactive.asset_kind.is_3d()
+                || interactive.asset_kind == InteractiveAssetKind::Animation2d
+            {
+                "entertainment".to_string()
+            } else {
+                "productivity".to_string()
+            }
+        });
+
+    let description = get_non_empty_str(&args, "description")
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            existing_manifest
+                .as_ref()
+                .map(|m| m.description.clone())
+                .filter(|d| !d.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "{name} — Bot co-created {} interactive plugin for Fabushi Plugin Market & 刷一刷.",
+                interactive.asset_kind.display_label_zh()
+            )
+        });
+
+    let app_id = existing_manifest
+        .as_ref()
+        .map(|m| m.id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| format!("community.fabushi-studio.{slug}"));
+
+    let version = existing_manifest
+        .as_ref()
+        .map(|m| m.version.clone())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "1.0.0".to_string());
+
+    let author_name = ctx
+        .miniapp_studio_bridge
+        .as_ref()
+        .map(|b| format!("Fabushi Creator ({})", b.current_user_id()))
+        .or_else(|| existing_manifest.as_ref().map(|m| m.author.name.clone()))
+        .unwrap_or_else(|| "Fabushi Creator".to_string());
+
+    let tags = {
+        let parsed = parse_string_array(args.get("tags"));
+        if !parsed.is_empty() {
+            parsed
+        } else {
+            existing_manifest
+                .as_ref()
+                .and_then(|m| m.listing.as_ref())
+                .map(|l| l.tags.clone())
+                .unwrap_or_default()
+        }
+    };
+
+    let icon_emoji = get_non_empty_str(&args, "icon_emoji")
+        .map(ToOwned::to_owned)
+        .or_else(|| existing_manifest.as_ref().and_then(|m| m.icon_emoji.clone()));
+
+    let pkg_input = InteractivePackageInput {
+        app_id,
+        slug: slug.clone(),
+        name: name.clone(),
+        version,
+        description,
+        category,
+        author_name,
+        creator_bot_user_id: ctx.bot_id.filter(|&id| id > 0),
+        icon_emoji,
+        trust_tier: AppTrustTier::LocalDev,
+        source_track: AppSourceTrack::BotCoCreated,
+        tags,
+        html_content: normalized_html.clone(),
+        extra_files,
+        asset_kind_override,
+        interactive_override: Some(interactive),
+        normalize_threejs_vendor: true,
+        ..InteractivePackageInput::default()
+    };
+
+    let built = match build_interactive_fapp_package(&pkg_input) {
+        Ok(b) => b,
+        Err(err) => return HermesToolResult::err(tool_name, err),
+    };
+
+    // Persist normalized project files + .fapp artifact in studio project directory
+    if let Err(err) = fs::create_dir_all(project_dir.join("ui/web")) {
+        return HermesToolResult::err(
+            tool_name,
+            format!("Failed creating ui/web dir: {err}"),
+        );
+    }
+    if let Err(err) = fs::write(project_dir.join("ui/web/index.html"), &normalized_html) {
+        return HermesToolResult::err(
+            tool_name,
+            format!("Failed writing normalized ui/web/index.html: {err}"),
+        );
+    }
+    if let Ok(pretty_manifest) = serde_json::to_string_pretty(&built.manifest) {
+        if let Err(err) = fs::write(
+            project_dir.join(MANIFEST_PATH),
+            format!("{pretty_manifest}\n"),
+        ) {
+            return HermesToolResult::err(
+                tool_name,
+                format!("Failed writing manifest.json: {err}"),
+            );
+        }
+    }
+    let fapp_out_path = project_dir.join(format!("{slug}.fapp"));
+    if let Err(err) = fs::write(&fapp_out_path, &built.fapp_bytes) {
+        return HermesToolResult::err(
+            tool_name,
+            format!("Failed writing {}: {err}", fapp_out_path.display()),
+        );
+    }
+
+    let project_dir_str = project_dir.to_string_lossy().to_string();
+    let fapp_path_str = fapp_out_path.to_string_lossy().to_string();
+
+    let mut preview_val: Option<Value> = None;
+    let mut preview_error: Option<String> = None;
+    if preview_install {
+        if let Some(ref bridge) = ctx.miniapp_studio_bridge {
+            match bridge.preview_install_fapp_project(&project_dir_str).await {
+                Ok(outcome) => {
+                    preview_val = serde_json::to_value(&outcome).ok();
+                }
+                Err(err) => {
+                    preview_error = Some(err);
+                }
+            }
+        }
+    }
+
+    let mut publish_val: Option<Value> = None;
+    if publish {
+        let prep_res = tool_prepare_submission(
+            json!({
+                "kind": "fappBundle",
+                "target": project_dir_str,
+                "visibility": visibility_raw,
+                "source_track": "botCoCreated",
+            }),
+            ctx,
+        )
+        .await;
+        if prep_res.success {
+            let draft_id = prep_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("draftId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let preflight_passed = prep_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("preflightPassed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if preflight_passed {
+                if let Some(did) = draft_id {
+                    let rev_res = tool_request_official_review(
+                        json!({
+                            "draft_id": did,
+                            "auto_publish": true,
+                            "visibility": visibility_raw,
+                        }),
+                        ctx,
+                    )
+                    .await;
+                    publish_val = Some(json!({
+                        "success": rev_res.success,
+                        "draftId": did,
+                        "summary": rev_res.output,
+                        "error": rev_res.error,
+                        "detail": rev_res.structured,
+                    }));
+                }
+            } else {
+                publish_val = Some(json!({
+                    "success": false,
+                    "stage": "preflight",
+                    "summary": prep_res.output,
+                    "detail": prep_res.structured,
+                }));
+            }
+        } else {
+            publish_val = Some(json!({
+                "success": false,
+                "stage": "prepare_submission",
+                "error": prep_res.error,
+            }));
+        }
+    }
+
+    let payload = json!({
+        "appId": built.manifest.id,
+        "slug": built.manifest.slug,
+        "name": built.manifest.name,
+        "version": built.manifest.version,
+        "category": built.manifest.category,
+        "distributionKind": "fappBundle",
+        "projectDir": project_dir_str,
+        "fappPath": fapp_path_str,
+        "packageSha256": built.package_sha256,
+        "sizeBytes": built.fapp_bytes.len(),
+        "interactive": built.interactive,
+        "previewInstalled": preview_val.is_some(),
+        "preview": preview_val,
+        "previewError": preview_error,
+        "publishResult": publish_val,
+    });
+    let tour_note = built
+        .interactive
+        .tour
+        .as_ref()
+        .filter(|t| t.supported)
+        .map(|t| format!("tour={}", t.mode.as_str()))
+        .unwrap_or_else(|| "tour=none".to_string());
+    let summary = format!(
+        "Packaged interactive {} '{}' ({} v{}, {} bytes, {}, offline_ready={}) at '{}'. preview_installed={}, publish_requested={}.",
+        built.interactive.asset_kind.display_label_zh(),
+        built.manifest.name,
+        built.manifest.id,
+        built.manifest.version,
+        built.fapp_bytes.len(),
+        tour_note,
+        built.interactive.offline_ready,
+        fapp_path_str,
+        preview_val.is_some(),
+        publish
+    );
+    HermesToolResult::ok(tool_name, summary, Some(payload))
 }
 
 async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -6079,6 +7006,111 @@ mod tests {
                             .await;
                     })
                     .await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn miniapp_scaffold_3d_scene_and_package_interactive_asset_e2e() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
+        let approvals = Arc::new(ApprovalLedger::new());
+        let svc = Arc::new(SubmissionService::new(db, approvals));
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(MockReviewAiDriver {
+            verdict_fn: Arc::new(|_sys, user| {
+                let sha = extract_content_sha_from_prompt(user);
+                json!({
+                    "decision": "approve",
+                    "rubricVersion": OFFICIAL_REVIEW_RUBRIC_VERSION,
+                    "contentSha256": sha,
+                    "dimensions": {
+                        "securityMalware": 98,
+                        "privacyPermissions": 100,
+                        "contentLegalSafety": 98,
+                        "functionalityRenderability": 95,
+                        "metadataStoreQuality": 92,
+                        "urlWebSafety": 100
+                    },
+                    "overallScore": 97,
+                    "blockingIssues": [],
+                    "warnings": [],
+                    "summary": "Safe offline Three.js 3D scene.",
+                    "fixHints": []
+                })
+                .to_string()
+            }),
+            calls: Arc::clone(&driver_calls),
+        });
+
+        let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_session("sess-3d-pack", 1)
+            .with_miniapp_studio_bridge(bridge.clone());
+
+        let studio_root = tmp.path().join("miniapp-studio");
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root.clone(), async {
+                // 1. Scaffold a 3D scene project with asset_kind="scene3d"
+                let scaf = HermesToolExecutor::execute(
+                    "miniapp_scaffold_project",
+                    json!({
+                        "slug": "crystal-isle",
+                        "name": "Crystal Isle 3D",
+                        "description": "Floating crystalline 3D world with guided camera tour.",
+                        "category": "entertainment",
+                        "asset_kind": "scene3d"
+                    }),
+                    &ctx,
+                )
+                .await;
+                assert!(scaf.success, "scaffold failed: {}", scaf.output);
+                let scaf_data = scaf.structured.expect("scaf structured");
+                assert_eq!(scaf_data["assetKind"], "scene3d");
+                assert_eq!(scaf_data["interactive"]["assetKind"], "scene3d");
+                assert_eq!(scaf_data["interactive"]["tour"]["supported"], true);
+                let html_path = scaf_data["webIndexPath"].as_str().expect("webIndexPath");
+                let html_disk = fs::read_to_string(html_path).expect("read scaffolded html");
+                assert!(html_disk.contains("/vendor/three@0.180.0/three.module.js"));
+                assert!(html_disk.contains("window.__FABUSHI_TOUR__"));
+                assert!(!html_disk.contains("cdn.jsdelivr.net"));
+
+                // 2. Package raw HTML with CDN Three.js -> offline .fapp + local preview
+                let cdn_html = r#"<!DOCTYPE html><html><head>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js"}}</script>
+</head><body><canvas id="c"></canvas><script type="module">
+import * as THREE from 'three';
+window.director = { startTour() {}, mode: 'tour' };
+</script></body></html>"#;
+                let packed = HermesToolExecutor::execute(
+                    "miniapp_package_interactive_asset",
+                    json!({
+                        "slug": "world-slice-mini",
+                        "name": "World Slice Mini",
+                        "description": "Interactive Three.js miniature world slice with guided camera flight.",
+                        "asset_kind": "scene3d",
+                        "html_content": cdn_html,
+                        "preview_install": true,
+                        "publish": false
+                    }),
+                    &ctx,
+                )
+                .await;
+                assert!(packed.success, "package failed: {}", packed.output);
+                let pack_data = packed.structured.expect("pack structured");
+                assert_eq!(pack_data["slug"], "world-slice-mini");
+                assert_eq!(pack_data["interactive"]["assetKind"], "scene3d");
+                assert_eq!(pack_data["interactive"]["offlineReady"], true);
+                assert_eq!(pack_data["interactive"]["tour"]["supported"], true);
+                assert_eq!(pack_data["previewInstalled"], true);
+                let fapp_path = pack_data["fappPath"].as_str().expect("fappPath");
+                assert!(Path::new(fapp_path).is_file());
+                let saved_html = fs::read_to_string(
+                    Path::new(pack_data["projectDir"].as_str().unwrap()).join("ui/web/index.html"),
+                )
+                .expect("read saved html");
+                assert!(!saved_html.contains("cdn.jsdelivr.net"));
+                assert!(saved_html.contains("/vendor/three@0.180.0/three.module.js"));
             })
             .await;
     }

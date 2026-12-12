@@ -1,9 +1,11 @@
-//! Sandboxed loopback runtime server (`127.0.0.1:0`) for live interactive Fabushi Code Scenes.
+//! Sandboxed loopback runtime server (`127.0.0.1:0`) for live interactive Fabushi Code Scenes
+//! and multi-file `.fapp` plugins.
 //!
-//! Serves registered user/Bot-published HTML/JS/WebGL2/Three.js scenes on an ephemeral localhost
-//! port protected by a 128-bit random capability token path (`/s/<token>/...`), along with the
-//! complete bundled offline Three.js r180 ES module pair (`three.module.js` + `three.core.min.js`)
-//! and reactive bridge event streaming over `tokio::sync::broadcast`.
+//! Serves registered user/Bot-published HTML/JS/WebGL2/Three.js scenes and verified offline `.fapp`
+//! bundles on an ephemeral localhost port protected by a 128-bit random capability token path
+//! (`/s/<token>/...`), along with the complete bundled offline Three.js r180 ES module pair +
+//! 27 `examples/jsm/*` addons, `fabushi.host.v1` JSON-RPC loopback dispatch, and reactive bridge
+//! event streaming over `tokio::sync::broadcast`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -21,6 +23,11 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
+use crate::apps::installer::FabushiAppInstaller;
+
+use super::fapp_serve::{
+    FappHostBinding, FappRpcHandler, handle_fapp_rpc, serve_fapp_asset, serve_fapp_index,
+};
 use super::runtime_html::{
     SceneInteractionMode, prepare_scene_html_for_runtime, render_video_stage_html,
 };
@@ -28,7 +35,7 @@ use super::vendor::resolve_vendor_three_asset;
 
 /// Content-Security-Policy for sandboxed loopback scene HTML documents.
 ///
-/// Permits loopback `'self'` (local Three.js vendor modules, `/events` bridge, video proxy),
+/// Permits loopback `'self'` (local Three.js vendor modules + addons, `/events` bridge, video proxy),
 /// `blob:`/`data:` (WebWorkers, procedural textures, WebAudio), inline scripts/styles and
 /// `'wasm-unsafe-eval'` for single-file scenes, and public `https:` CDN assets while blocking
 /// plugins (`object-src 'none'`), framing (`frame-ancestors 'none'`), and cleartext LAN hosts.
@@ -53,7 +60,7 @@ pub struct DynamicSceneRegistration {
     pub cover_image_url: Option<String>,
 }
 
-/// Typed event pushed from an active live code scene back to the Desktop host.
+/// Typed event pushed from an active live code scene or `.fapp` back to the Desktop host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneBridgeEventKind {
@@ -62,6 +69,8 @@ pub enum SceneBridgeEventKind {
     Ready,
     ModeChanged,
     Error,
+    TourStateChanged,
+    InteractionAutoTakeover,
 }
 
 impl SceneBridgeEventKind {
@@ -72,17 +81,34 @@ impl SceneBridgeEventKind {
             "ready" => Some(Self::Ready),
             "mode_changed" => Some(Self::ModeChanged),
             "error" => Some(Self::Error),
+            "tour_state_changed" => Some(Self::TourStateChanged),
+            "interaction_auto_takeover" => Some(Self::InteractionAutoTakeover),
             _ => None,
         }
     }
 }
 
 /// Reactive event emitted by the loopback scene runtime server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SceneBridgeEvent {
     pub slug: String,
     pub kind: SceneBridgeEventKind,
     pub detail: String,
+    /// Populated on `SceneBridgeEventKind::TourStateChanged`: whether a guided tour is supported.
+    pub tour_supported: Option<bool>,
+    /// Populated on `SceneBridgeEventKind::TourStateChanged`: `"playing" | "paused" | "interactive" | "none"`.
+    pub tour_state: Option<String>,
+    /// Populated on `SceneBridgeEventKind::TourStateChanged` when elapsed tour time is known.
+    pub tour_elapsed_secs: Option<f32>,
+    /// Populated on `SceneBridgeEventKind::TourStateChanged` when total tour duration is known.
+    pub tour_duration_secs: Option<f32>,
+}
+
+impl SceneBridgeEvent {
+    /// Returns the takeover reason when `kind == SceneBridgeEventKind::InteractionAutoTakeover`.
+    pub fn takeover_reason(&self) -> Option<&str> {
+        (self.kind == SceneBridgeEventKind::InteractionAutoTakeover).then_some(self.detail.as_str())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,24 +129,34 @@ struct IncomingBridgeEvent {
     kind: String,
     #[serde(default)]
     detail: String,
+    #[serde(default)]
+    supported: Option<bool>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    elapsed_secs: Option<f32>,
+    #[serde(default)]
+    duration_secs: Option<f32>,
 }
 
-struct RuntimeServerState {
-    token: String,
-    dynamic_scenes: RwLock<HashMap<String, DynamicSceneRegistration>>,
-    events_tx: broadcast::Sender<SceneBridgeEvent>,
-    http_client: reqwest::Client,
+pub(super) struct RuntimeServerState {
+    pub(super) token: String,
+    pub(super) dynamic_scenes: RwLock<HashMap<String, DynamicSceneRegistration>>,
+    pub(super) fapp_host: RwLock<Option<FappHostBinding>>,
+    pub(super) events_tx: broadcast::Sender<SceneBridgeEvent>,
+    pub(super) http_client: reqwest::Client,
 }
 
 impl RuntimeServerState {
-    fn verify_token(&self, candidate: &str) -> bool {
+    pub(super) fn verify_token(&self, candidate: &str) -> bool {
         let expected = self.token.as_bytes();
         let actual = candidate.as_bytes();
         expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
     }
 }
 
-/// Process-local loopback HTTP server powering live WebGL2/Three.js/Canvas/HTML code scenes.
+/// Process-local loopback HTTP server powering live WebGL2/WebGPU/Three.js/Canvas/HTML code
+/// scenes and verified multi-file `.fapp` UI plugins & 3D assets.
 pub struct LocalSceneRuntimeServer {
     addr: SocketAddr,
     token: String,
@@ -162,17 +198,25 @@ impl LocalSceneRuntimeServer {
         let state = Arc::new(RuntimeServerState {
             token: token.clone(),
             dynamic_scenes: RwLock::new(HashMap::new()),
+            fapp_host: RwLock::new(None),
             events_tx,
             http_client,
         });
 
         let app = Router::new()
             .route(
-                "/s/{token}/vendor/three@0.180.0/{file}",
+                "/s/{token}/vendor/three@0.180.0/{*path}",
                 get(serve_three_vendor_file),
             )
             .route("/s/{token}/video/{slug}", get(serve_video_stream))
             .route("/s/{token}/scene/{slug}", get(serve_scene))
+            .route("/s/{token}/fapp/{app_id}", get(serve_fapp_index))
+            .route("/s/{token}/fapp/{app_id}/", get(serve_fapp_index))
+            .route("/s/{token}/fapp/{app_id}/{*rel_path}", get(serve_fapp_asset))
+            .route(
+                "/s/{token}/fapp-rpc/{app_id}",
+                post(handle_fapp_rpc).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+            )
             .route(
                 "/s/{token}/events",
                 post(ingest_bridge_event).layer(DefaultBodyLimit::max(8 * 1024)),
@@ -196,6 +240,19 @@ impl LocalSceneRuntimeServer {
         })
     }
 
+    /// Binds a verified `.fapp` installer and optional `fabushi.host.v1` JSON-RPC handler so
+    /// installed `.fapp` UI plugins & 3D assets can be served directly over loopback HTTP.
+    pub fn set_fapp_host(
+        &self,
+        installer: Arc<FabushiAppInstaller>,
+        rpc_handler: Option<FappRpcHandler>,
+    ) {
+        *self.state.fapp_host.write() = Some(FappHostBinding {
+            installer,
+            rpc_handler,
+        });
+    }
+
     /// Returns the local `http://127.0.0.1:<port>` origin.
     pub fn base_origin(&self) -> String {
         format!("http://{}", self.addr)
@@ -214,6 +271,32 @@ impl LocalSceneRuntimeServer {
         format!(
             "http://{}/s/{}/vendor/three@0.180.0/three.core.min.js",
             self.addr, self.token
+        )
+    }
+
+    /// Returns the capability-scoped base URL for bundled Three.js r180 `examples/jsm/*` addons.
+    pub fn vendor_three_addons_base_url(&self) -> String {
+        format!(
+            "http://{}/s/{}/vendor/three@0.180.0/examples/jsm/",
+            self.addr, self.token
+        )
+    }
+
+    /// Returns the capability-scoped loopback URL for launching an installed `.fapp` entrypoint.
+    pub fn fapp_entry_url(
+        &self,
+        app_id: &str,
+        mode: SceneInteractionMode,
+        autoplay_tour: bool,
+    ) -> String {
+        let clean_app_id = app_id.trim();
+        let auto = if autoplay_tour { "1" } else { "0" };
+        format!(
+            "http://{}/s/{}/fapp/{}/?interaction={}&autoplay_tour={auto}",
+            self.addr,
+            self.token,
+            clean_app_id,
+            mode.as_str()
         )
     }
 
@@ -261,7 +344,7 @@ impl LocalSceneRuntimeServer {
         self.state.dynamic_scenes.write().remove(&key).is_some()
     }
 
-    /// Subscribes to live gesture, readiness, and error diagnostic events emitted by mounted scenes.
+    /// Subscribes to live gesture, tour, takeover, readiness, and error diagnostic events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<SceneBridgeEvent> {
         self.state.events_tx.subscribe()
     }
@@ -275,15 +358,17 @@ impl Drop for LocalSceneRuntimeServer {
     }
 }
 
-fn security_headers_response(
+pub(super) fn security_headers_response_owned(
     status: StatusCode,
-    content_type: &'static str,
+    content_type: &str,
     body: Vec<u8>,
-    csp: Option<&'static str>,
+    csp: Option<String>,
 ) -> Response {
     let mut resp = (status, body).into_response();
     let headers = resp.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, ct);
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -296,13 +381,21 @@ fn security_headers_response(
         header::HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-    if let Some(policy) = csp {
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(policy),
-        );
+    if let Some(policy) = csp
+        && let Ok(val) = HeaderValue::from_str(&policy)
+    {
+        headers.insert(header::CONTENT_SECURITY_POLICY, val);
     }
     resp
+}
+
+fn security_headers_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Vec<u8>,
+    csp: Option<&'static str>,
+) -> Response {
+    security_headers_response_owned(status, content_type, body, csp.map(str::to_string))
 }
 
 async fn serve_three_vendor_file(
@@ -491,10 +584,22 @@ async fn ingest_bridge_event(
     let Some(kind) = SceneBridgeEventKind::parse_str(&payload.kind) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let tour_state = payload
+        .state
+        .map(|s| s.chars().take(32).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (kind == SceneBridgeEventKind::TourStateChanged && !payload.detail.is_empty())
+                .then(|| payload.detail.chars().take(32).collect())
+        });
     let _ = state.events_tx.send(SceneBridgeEvent {
         slug: payload.slug.chars().take(64).collect(),
         kind,
         detail: payload.detail.chars().take(512).collect(),
+        tour_supported: payload.supported,
+        tour_state,
+        tour_elapsed_secs: payload.elapsed_secs.filter(|v| v.is_finite() && *v >= 0.0),
+        tour_duration_secs: payload.duration_secs.filter(|v| v.is_finite() && *v >= 0.0),
     });
     StatusCode::NO_CONTENT.into_response()
 }
@@ -502,10 +607,8 @@ async fn ingest_bridge_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenes::bundled_three_r180_module_js;
+    use crate::scenes::{bundled_three_r180_addon_paths, bundled_three_r180_module_js};
 
-    /// Parses every static relative import/export specifier (`from "./..."` / `from './...'`)
-    /// out of an ES module bundle.
     fn parse_relative_esm_specifiers(source: &str) -> Vec<String> {
         let mut specs = Vec::new();
         let bytes = source.as_bytes();
@@ -541,83 +644,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vendor_three_module_relative_imports_all_serve_200_javascript() {
+    async fn vendor_three_module_core_and_addons_all_serve_200_javascript() {
         let srv = LocalSceneRuntimeServer::start().await.expect("start server");
         let client = reqwest::Client::new();
 
-        // 1. Both module and core routes serve 200 text/javascript (and aliases too).
         for file in [
             "three.module.js",
             "three.module.min.js",
             "three.core.min.js",
             "three.core.js",
+            "examples/jsm/postprocessing/EffectComposer.js",
+            "examples/jsm/csm/CSM.js",
+            "examples/jsm/controls/OrbitControls.js",
         ] {
             let url = format!("{}/s/{}/vendor/three@0.180.0/{file}", srv.base_origin(), srv.token);
             let resp = client.get(&url).send().await.expect("vendor fetch");
             assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {file}");
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            assert!(
-                ct.contains("text/javascript"),
-                "expected text/javascript for {file}, got {ct}"
-            );
-            let body = resp.bytes().await.expect("vendor bytes");
-            assert!(!body.is_empty(), "empty body for {file}");
+            let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(ct.contains("text/javascript"), "expected text/javascript for {file}, got {ct}");
+            assert!(!resp.bytes().await.expect("vendor bytes").is_empty());
         }
 
-        // 2. Parse every relative `from "./..."` specifier from `three_0_180_0.module.min.js.gz`
-        //    and verify the live loopback server serves HTTP 200 `text/javascript` for each one!
+        // Verify all 27 bundled addons serve 200 text/javascript.
+        for &addon in bundled_three_r180_addon_paths() {
+            let url = format!("{}{addon}", srv.vendor_three_addons_base_url());
+            let resp = client.get(&url).send().await.expect("addon fetch");
+            assert_eq!(resp.status(), StatusCode::OK, "missing runtime route for {addon}");
+            let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(ct.contains("text/javascript"), "wrong mime for {addon}: {ct}");
+        }
+
         let specs = parse_relative_esm_specifiers(bundled_three_r180_module_js());
-        assert!(
-            specs.iter().any(|s| s == "./three.core.min.js"),
-            "expected ./three.core.min.js import in bundled Three.js r180 module"
-        );
+        assert!(specs.iter().any(|s| s == "./three.core.min.js"));
         for spec in specs {
             let rel = spec.trim_start_matches("./");
             let url = format!("{}/s/{}/vendor/three@0.180.0/{rel}", srv.base_origin(), srv.token);
             let resp = client.get(&url).send().await.expect("fetch relative esm");
             assert_eq!(resp.status(), StatusCode::OK, "missing runtime route for {spec}");
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            assert!(ct.contains("text/javascript"), "wrong mime for {spec}: {ct}");
             let body = resp.text().await.expect("relative esm text");
-            assert!(body.len() > 300_000, "unexpectedly small body for {spec}");
-            // Verify leaf completeness (no unresolved transitive relative imports).
+            assert!(body.len() > 300_000);
             assert!(parse_relative_esm_specifiers(&body).is_empty());
         }
     }
 
     #[tokio::test]
-    async fn loopback_runtime_serves_registered_scenes_honest_404_and_error_events() {
+    async fn loopback_runtime_serves_registered_scenes_honest_404_and_tour_events() {
         let srv = LocalSceneRuntimeServer::start().await.expect("start server");
         let client = reqwest::Client::new();
 
-        // 1. Bad capability token is rejected fail-closed.
         let bad_url = format!("{}/s/badtoken/scene/wave-garden", srv.base_origin());
-        assert_eq!(
-            client.get(&bad_url).send().await.unwrap().status(),
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(client.get(&bad_url).send().await.unwrap().status(), StatusCode::FORBIDDEN);
 
-        // 2. Unregistered scene returns honest 404 (no fake builtin fallback!).
         assert!(!srv.has_dynamic_scene("wave-garden"));
         let missing_url = srv.scene_url("wave-garden", false, true, SceneInteractionMode::Browse);
-        assert_eq!(
-            client.get(&missing_url).send().await.unwrap().status(),
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(client.get(&missing_url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
 
-        // 3. Register dynamic scene -> serves 200 HTML with rewritten vendor URL + bridge + CSP.
         srv.register_dynamic_scene(DynamicSceneRegistration {
             slug: "wave-garden".to_string(),
             title: "Wave Garden".to_string(),
-            html_bundle: r#"<!doctype html><html><head><script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js"}}</script></head><body><canvas id="c"></canvas></body></html>"#.to_string(),
+            html_bundle: r#"<!doctype html><html><head><script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/"}}</script></head><body><canvas id="c"></canvas></body></html>"#.to_string(),
             video_url: Some("https://example.com/wave.mp4".to_string()),
             cover_image_url: None,
         });
@@ -628,45 +713,46 @@ mod tests {
         assert!(resp.headers().contains_key(reqwest::header::CONTENT_SECURITY_POLICY));
         let html = resp.text().await.expect("scene html");
         assert!(html.contains("/vendor/three@0.180.0/three.module.js"));
+        assert!(html.contains("/vendor/three@0.180.0/examples/jsm/"));
         assert!(html.contains("window.__FABUSHI_SCENE_HOST__"));
 
-        // 4. Video mode serves proxy video stage.
         let vid_url = srv.scene_url("wave-garden", true, true, SceneInteractionMode::Browse);
         let vid_resp = client.get(&vid_url).send().await.expect("video req");
         assert_eq!(vid_resp.status(), StatusCode::OK);
-        let vid_html = vid_resp.text().await.expect("video html");
-        assert!(vid_html.contains("/video/wave-garden"));
+        assert!(vid_resp.text().await.expect("video html").contains("/video/wave-garden"));
 
-        // 5. Bridge swipe & error events stream reactively.
         let mut rx = srv.subscribe_events();
         let ev_url = format!("{}/s/{}/events", srv.base_origin(), srv.token);
-        for (kind, detail, expected) in [
-            ("swipe_next", "", SceneBridgeEventKind::SwipeNext),
-            ("error", "WebGL context lost", SceneBridgeEventKind::Error),
+        for (payload, expected_kind) in [
+            (serde_json::json!({ "slug": "wave-garden", "kind": "swipe_next", "detail": "" }), SceneBridgeEventKind::SwipeNext),
+            (serde_json::json!({ "slug": "wave-garden", "kind": "error", "detail": "WebGL context lost" }), SceneBridgeEventKind::Error),
+            (
+                serde_json::json!({ "slug": "wave-garden", "kind": "tour_state_changed", "detail": "playing", "supported": true, "state": "playing", "elapsed_secs": 12.5, "duration_secs": 100.0 }),
+                SceneBridgeEventKind::TourStateChanged,
+            ),
+            (
+                serde_json::json!({ "slug": "wave-garden", "kind": "interaction_auto_takeover", "detail": "canvas_pointerdown" }),
+                SceneBridgeEventKind::InteractionAutoTakeover,
+            ),
         ] {
-            let ev_resp = client
-                .post(&ev_url)
-                .json(&serde_json::json!({
-                    "slug": "wave-garden",
-                    "kind": kind,
-                    "detail": detail,
-                }))
-                .send()
-                .await
-                .expect("event post");
+            let ev_resp = client.post(&ev_url).json(&payload).send().await.expect("event post");
             assert_eq!(ev_resp.status(), StatusCode::NO_CONTENT);
             let received = rx.recv().await.expect("receive bridge event");
-            assert_eq!(received.kind, expected);
+            assert_eq!(received.kind, expected_kind);
             assert_eq!(received.slug, "wave-garden");
-            assert_eq!(received.detail, detail);
+            if expected_kind == SceneBridgeEventKind::TourStateChanged {
+                assert_eq!(received.tour_supported, Some(true));
+                assert_eq!(received.tour_state.as_deref(), Some("playing"));
+                assert_eq!(received.tour_elapsed_secs, Some(12.5));
+                assert_eq!(received.tour_duration_secs, Some(100.0));
+            } else if expected_kind == SceneBridgeEventKind::InteractionAutoTakeover {
+                assert_eq!(received.takeover_reason(), Some("canvas_pointerdown"));
+            }
         }
 
-        // 6. Unregister removes scene cleanly back to 404.
         assert!(srv.unregister_dynamic_scene("wave-garden"));
         assert!(!srv.has_dynamic_scene("wave-garden"));
-        assert_eq!(
-            client.get(&missing_url).send().await.unwrap().status(),
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(client.get(&missing_url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 }
+

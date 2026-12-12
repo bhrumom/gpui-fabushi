@@ -1697,30 +1697,125 @@ fn render_store_dual_track_card(
                                                     .text_color(accent)
                                                     .child(label),
                                             )
+                                        })
+                                        .when_some(item.interactive.as_ref(), |row, spec| {
+                                            use gpui_telegram_proto::miniapp_package_contracts::{
+                                                CameraTourMode, InteractiveAssetKind,
+                                            };
+                                            let kind_lbl = match spec.asset_kind {
+                                                InteractiveAssetKind::Scene3d => {
+                                                    tr_str(lang, "3D 场景", "3D Scene")
+                                                }
+                                                InteractiveAssetKind::Game3d => {
+                                                    tr_str(lang, "3D 游戏", "3D Game")
+                                                }
+                                                InteractiveAssetKind::Game2d => {
+                                                    tr_str(lang, "2D 游戏", "2D Game")
+                                                }
+                                                InteractiveAssetKind::Animation2d => {
+                                                    tr_str(lang, "2D 动画", "2D Animation")
+                                                }
+                                                InteractiveAssetKind::WebGame => {
+                                                    tr_str(lang, "在线 Web 游戏", "Web Game")
+                                                }
+                                                InteractiveAssetKind::UiPlugin => {
+                                                    tr_str(lang, "UI 插件", "UI Plugin")
+                                                }
+                                            };
+                                            let has_tour = spec.tour.as_ref().is_some_and(|t| {
+                                                t.supported && t.mode != CameraTourMode::None
+                                            });
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgba(0xFE2C551E))
+                                                    .border_1()
+                                                    .border_color(rgba(0xFE2C554D))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFB7185))
+                                                    .child(kind_lbl),
+                                            )
+                                            .when(has_tour, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px(px(6.5))
+                                                        .py(px(1.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(rgba(0x10B9811E))
+                                                        .border_1()
+                                                        .border_color(rgba(0x10B9814D))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0x34D399))
+                                                        .child(tr_str(
+                                                            lang,
+                                                            "含自动游览",
+                                                            "Auto Tour",
+                                                        )),
+                                                )
+                                            })
                                         }),
                                 ),
                         ),
                 )
-                .child(
-                    openbot_primary_cta_btn(
-                        SharedString::from(format!(
-                            "appstore-launch-store-{}-{}",
-                            item.id, item.version
-                        )),
-                        primary_label,
-                        pal,
-                    )
-                    .flex_shrink_0()
-                    .px(px(11.0))
-                    .py(px(5.0))
-                    .text_size(px(11.5))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |_this, _, _, cx| {
-                            cx.emit(ContentHubEvent::LaunchStoreMiniAppItem(item_launch.clone()));
-                        }),
-                    ),
-                ),
+                .child({
+                    let swipe_eligible = item.is_swipe_feed_eligible();
+                    let swipe_app_id = item.id.clone();
+                    let swipe_btn_id =
+                        SharedString::from(format!("appstore-swipe-open-{}", item.id));
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(swipe_eligible, |btns| {
+                            btns.child(
+                                openbot_secondary_btn(
+                                    swipe_btn_id,
+                                    tr_str(lang, "刷一刷体验", "Swipe"),
+                                    pal,
+                                )
+                                .px(px(9.5))
+                                .py(px(5.0))
+                                .text_size(px(11.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(ContentHubEvent::OpenCreationDetail {
+                                            section: ContentHubSection::AppStore,
+                                            creation_id: swipe_app_id.clone(),
+                                            action: Some("open_in_swipe_feed".to_string()),
+                                        });
+                                    }),
+                                ),
+                            )
+                        })
+                        .child(
+                            openbot_primary_cta_btn(
+                                SharedString::from(format!(
+                                    "appstore-launch-store-{}-{}",
+                                    item.id, item.version
+                                )),
+                                primary_label,
+                                pal,
+                            )
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .text_size(px(11.5))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_this, _, _, cx| {
+                                    cx.emit(ContentHubEvent::LaunchStoreMiniAppItem(
+                                        item_launch.clone(),
+                                    ));
+                                }),
+                            ),
+                        )
+                }),
         )
         .when(!summary_text.trim().is_empty(), |card| {
             card.child(
@@ -2062,6 +2157,27 @@ fn render_installed_hosted_app_row(
                         }),
                     ),
                 )
+                .child({
+                    let app_id_swipe = rec.app_id.clone();
+                    openbot_secondary_btn(
+                        SharedString::from(format!("hosted-swipe-{}", rec.slug)),
+                        tr_str(lang, "刷一刷体验", "Swipe"),
+                        pal,
+                    )
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .text_size(px(11.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.emit(ContentHubEvent::OpenCreationDetail {
+                                section: ContentHubSection::AppStore,
+                                creation_id: app_id_swipe.clone(),
+                                action: Some("open_in_swipe_feed".to_string()),
+                            });
+                        }),
+                    )
+                })
                 .child(
                     openbot_secondary_btn(
                         SharedString::from(format!("hosted-new-tab-{}", rec.slug)),

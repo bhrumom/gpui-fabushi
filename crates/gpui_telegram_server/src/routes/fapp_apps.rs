@@ -35,11 +35,12 @@ use fabushi_harness::apps::{
     LocalAiReviewAttestation, MAX_FAPP_COMPRESSED_BYTES, OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS,
     PackageError, PreflightError, ReviewDecision, SemVer, SubmissionGateError, SubmissionGateInput,
     WebInspectError, WebsiteInspectionReport, canonicalize_verifiable_domain,
-    compute_hosted_url_content_sha256, evaluate_submission_gate, generate_ed25519_keypair,
-    inspect_and_verify_fapp, is_apex_www_counterpart, is_valid_app_id,
-    normalize_plugin_archive_for_store_publish, normalize_public_https_url, run_preflight_fapp,
-    run_preflight_hosted_url, sha256_hex, validate_manifest, verify_bytes_sha256_ct,
-    verify_review_attestation, verifying_key_from_hex,
+    compute_hosted_url_content_sha256, evaluate_submission_gate, extract_standard_archive,
+    generate_ed25519_keypair, infer_mime_type, inspect_and_verify_fapp, is_apex_www_counterpart,
+    is_valid_app_id, normalize_plugin_archive_for_store_publish, normalize_public_https_url,
+    run_preflight_fapp, run_preflight_hosted_url, sha256_hex, validate_manifest,
+    validate_safe_archive_rel_path, verify_bytes_sha256_ct, verify_review_attestation,
+    verifying_key_from_hex,
 };
 use fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
 use gpui_telegram_proto::miniapp_package_contracts::{
@@ -75,10 +76,12 @@ use crate::server::{AppState, AuthBearer};
 pub const HEADER_FABUSHI_PACKAGE_SHA256: &str = "x-fabushi-package-sha256";
 const MAX_SYNC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MANAGE_BODY_BYTES: usize = 64 * 1024;
+const MAX_COVER_ASSET_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_BASE64_FAPP_LEN: usize = (MAX_FAPP_COMPRESSED_BYTES / 3 + 1) * 4;
 const MAX_SUBMISSION_BODY_BYTES: usize = MAX_BASE64_FAPP_LEN + 2 * 1024 * 1024;
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const CATALOG_CACHE_CONTROL: &str = "public, max-age=60";
+const COVER_CACHE_CONTROL: &str = "public, max-age=3600";
 const PRIVATE_NO_STORE_CACHE_CONTROL: &str = "private, no-store";
 
 /// High-risk capabilities on community `.fapp` bundles that require manual administrator approval.
@@ -119,6 +122,10 @@ pub struct AppsCatalogQuery {
     #[serde(alias = "distributionKind", alias = "distribution_kind")]
     pub distribution_kind: Option<String>,
     pub channel: Option<String>,
+    #[serde(alias = "hasUi", alias = "has_ui")]
+    pub has_ui: Option<bool>,
+    #[serde(alias = "swipeFeed", alias = "swipe_feed")]
+    pub swipe_feed: Option<bool>,
 }
 
 /// Query parameters accepted by `GET /api/v1/fabushi/apps/catalog/{app_id}`.
@@ -165,6 +172,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/fabushi/apps/packages",
             post(apps_packages_publish).layer(DefaultBodyLimit::max(MAX_FAPP_COMPRESSED_BYTES)),
+        )
+        .route(
+            "/api/v1/fabushi/apps/packages/{app_id}/cover",
+            get(apps_packages_cover),
         )
         .route(
             "/api/v1/fabushi/apps/packages/{app_id}/{version_fapp}",
@@ -401,6 +412,8 @@ fn build_catalog_item(
         .and_then(|l| l.release_notes.clone());
     let source_policy = manifest.source_policy.clone();
     let monetization = manifest.monetization.clone();
+    let has_ui = manifest.has_ui();
+    let interactive = manifest.interactive.clone();
     let (publisher_username, publisher_display_name) = publisher_profiles
         .get(&latest.publisher_user_id)
         .cloned()
@@ -446,6 +459,8 @@ fn build_catalog_item(
         moderation_verdict: None,
         source_policy,
         monetization,
+        has_ui,
+        interactive,
     })
 }
 
@@ -669,9 +684,14 @@ pub async fn apps_catalog_list(
         .collect();
     let publisher_profiles = state.db.lookup_publisher_profiles(&publisher_ids);
 
-    let mut items: Vec<AppCatalogItemDto> = grouped
+    let mut ranked_items: Vec<(AppCatalogItemDto, i64)> = grouped
         .into_iter()
         .filter_map(|(app_id, versions)| {
+            let newest_pub_ms = versions
+                .iter()
+                .map(|v| v.published_at_ms)
+                .max()
+                .unwrap_or(0);
             build_catalog_item(
                 versions,
                 false,
@@ -679,8 +699,19 @@ pub async fn apps_catalog_list(
                 requested_channel,
                 &publisher_profiles,
             )
+            .map(|item| (item, newest_pub_ms))
         })
-        .filter(|item| {
+        .filter(|(item, _)| {
+            if let Some(want_ui) = query.has_ui {
+                if item.has_ui != want_ui {
+                    return false;
+                }
+            }
+            if let Some(want_swipe) = query.swipe_feed {
+                if item.is_swipe_feed_eligible() != want_swipe {
+                    return false;
+                }
+            }
             if let Some(cat) = cat_filter {
                 if !miniapp_category_matches_filter(&item.category, cat) {
                     return false;
@@ -731,13 +762,15 @@ pub async fn apps_catalog_list(
         })
         .collect();
 
-    items.sort_by(|a, b| {
+    ranked_items.sort_by(|(a, a_pub), (b, b_pub)| {
         b.trust_tier
             .trust_rank()
             .cmp(&a.trust_tier.trust_rank())
             .then_with(|| b.install_count.cmp(&a.install_count))
+            .then_with(|| b_pub.cmp(a_pub))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let items: Vec<AppCatalogItemDto> = ranked_items.into_iter().map(|(item, _)| item).collect();
 
     let mut fp = String::new();
     for item in &items {
@@ -766,6 +799,12 @@ pub async fn apps_catalog_list(
         fp.push_str(item.verified_domain.as_deref().unwrap_or(""));
         fp.push(':');
         fp.push_str(item.publisher_username.as_deref().unwrap_or(""));
+        fp.push(':');
+        fp.push_str(if item.has_ui { "1" } else { "0" });
+        if let Some(ref interactive) = item.interactive {
+            fp.push(':');
+            fp.push_str(interactive.asset_kind.as_str());
+        }
         if let Some(ref badge) = item.review_badge {
             fp.push(':');
             fp.push_str(&badge.overall_score.to_string());
@@ -907,6 +946,187 @@ pub async fn apps_catalog_get(
         &etag,
         cache_control,
     )
+}
+
+// ---------------------------------------------------------------------------
+// 2b. GET /api/v1/fabushi/apps/packages/{app_id}/cover
+// ---------------------------------------------------------------------------
+
+pub async fn apps_packages_cover(
+    OptionalAuth(auth): OptionalAuth,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_app_id",
+            &format!("Invalid reverse-DNS app_id `{app_id}`"),
+        );
+    }
+    if app_id == FLAGSHIP_APP_ID {
+        let _ = state.db.seed_flagship_fapp_if_absent();
+    }
+    let all_versions = match state.db.list_fapp_package_versions_meta(&app_id) {
+        Ok(v) => v,
+        Err(err) => return map_store_err(err),
+    };
+    let owner_uid = all_versions
+        .iter()
+        .min_by_key(|v| v.published_at_ms)
+        .map(|v| v.publisher_user_id)
+        .unwrap_or(0);
+    let can_view_non_published = auth.as_ref().is_some_and(|caller| {
+        (owner_uid > 0 && caller.user_id.0 as i64 == owner_uid)
+            || caller_is_admin(&state, caller.user_id)
+    });
+    let mut versions: Vec<FappPackageMeta> = if can_view_non_published {
+        all_versions
+    } else {
+        all_versions
+            .into_iter()
+            .filter(|v| {
+                v.status == APP_STATUS_PUBLISHED
+                    && v.visibility != gpui_telegram_proto::ContentVisibility::Private
+                    && v.moderation_status.as_deref() != Some("taken_down")
+            })
+            .collect()
+    };
+    if versions.is_empty() {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "app_not_found",
+            &format!("App `{app_id}` was not found"),
+        );
+    }
+    sort_versions_desc(&mut versions);
+    let repo_meta = state
+        .db
+        .get_app_repo_catalog_metadata(&app_id)
+        .unwrap_or_default();
+    let selected = repo_meta
+        .active_stable_version
+        .as_deref()
+        .and_then(|sv| versions.iter().find(|v| v.version == sv))
+        .unwrap_or(&versions[0]);
+    if selected.distribution_kind == AppDistributionKind::HostedUrl {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "cover_not_found",
+            &format!("App `{app_id}` is a hostedUrl app without an embedded cover asset"),
+        );
+    }
+
+    let blob = match state.db.get_fapp_package_blob(&app_id, &selected.version) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "package_not_found",
+                &format!("Package `{app_id}@{}` not found", selected.version),
+            );
+        }
+        Err(err) => return map_store_err(err),
+    };
+    if matches!(
+        blob.meta.status.as_str(),
+        APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
+    ) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "app_unavailable",
+            &format!("App `{app_id}` is unavailable"),
+        );
+    }
+
+    let manifest: FabushiAppManifestV1 = match serde_json::from_str(&blob.meta.manifest_json) {
+        Ok(m) => m,
+        Err(_) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_manifest",
+                "Failed to parse package manifest",
+            );
+        }
+    };
+    let Some(raw_cover_rel) = manifest
+        .interactive
+        .as_ref()
+        .and_then(|i| i.cover_asset.as_deref())
+        .or(manifest.icon.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "cover_not_found",
+            &format!("App `{app_id}` does not declare a bundled cover asset"),
+        );
+    };
+    let clean_rel = match validate_safe_archive_rel_path(raw_cover_rel) {
+        Ok(p) => p,
+        Err(_) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "cover_not_found",
+                "Declared cover asset path is invalid",
+            );
+        }
+    };
+
+    let extracted = match extract_standard_archive(&blob.package_bytes, Some("package.fapp")) {
+        Ok(a) => a,
+        Err(_) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "corrupt_package",
+                "Failed opening stored package archive",
+            );
+        }
+    };
+    let Some(cover_bytes) = extracted.files.get(&clean_rel).cloned() else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "cover_not_found",
+            &format!("Cover asset `{clean_rel}` not found inside package"),
+        );
+    };
+    if (cover_bytes.len() as u64) > MAX_COVER_ASSET_BYTES {
+        return err_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "cover_too_large",
+            "Cover asset exceeds maximum allowed size",
+        );
+    }
+
+    let cache_control = if blob.meta.status == APP_STATUS_PUBLISHED
+        && !blob.meta.visibility.is_private()
+    {
+        COVER_CACHE_CONTROL
+    } else {
+        PRIVATE_NO_STORE_CACHE_CONTROL
+    };
+    let etag = format!("\"fapp-cover-{}\"", &sha256_hex(&cover_bytes)[..24]);
+    if if_none_match_matches(&headers, &etag) {
+        return with_etag_and_cache(
+            StatusCode::NOT_MODIFIED.into_response(),
+            &etag,
+            cache_control,
+        );
+    }
+
+    let mime = infer_mime_type(&clean_rel);
+    let mut resp = (StatusCode::OK, cover_bytes).into_response();
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(mime) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    with_etag_and_cache(resp, &etag, cache_control)
 }
 
 // ---------------------------------------------------------------------------

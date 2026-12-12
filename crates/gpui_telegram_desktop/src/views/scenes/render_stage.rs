@@ -11,7 +11,7 @@ use crate::theme::IconName;
 use crate::views::stage::rich_meta::resolve_image_source;
 
 use super::render_overlays::{format_scene_count, render_immersive_author_avatar};
-use super::state::{ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload};
+use super::state::{ImmersiveFeedItem, ImmersiveItemPayload};
 use super::workspace::ScenesWorkspace;
 
 /// Resolves a local file path, `data:image/...` URI, authenticated `/api/v1/media/<fid>`
@@ -48,8 +48,6 @@ pub(super) fn render_empty_stage(
     cx: &mut Context<ScenesWorkspace>,
 ) -> AnyElement {
     let lang = &ws.language_id;
-    let is_filtered = ws.state.active_filter != ImmersiveFeedFilter::All;
-    let has_any_items = ws.state.total_count() > 0;
     let loading = ws.state.feed_loading;
 
     div()
@@ -86,11 +84,9 @@ pub(super) fn render_empty_stage(
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(0xF8FAFC))
                 .child(if loading {
-                    tr_str(lang, "正在加载沉浸内容...", "Loading immersive feed...")
-                } else if is_filtered {
-                    tr_str(lang, "该分类暂无内容", "No items in this category yet")
+                    tr_str(lang, "正在加载互动插件与 3D 世界...", "Loading interactive plugins & 3D worlds...")
                 } else {
-                    tr_str(lang, "暂无内容", "Nothing here yet")
+                    tr_str(lang, "暂无可体验的互动插件", "No interactive plugins ready yet")
                 }),
         )
         .child(
@@ -102,14 +98,14 @@ pub(super) fn render_empty_stage(
                 .child(if loading {
                     tr_str(
                         lang,
-                        "正在从服务器同步真实代码场景、游戏、图书与动态...",
-                        "Syncing published code scenes, games, books, and moments...",
+                        "正在从本地与插件市场同步 3D 世界、互动游戏与 UI 插件...",
+                        "Syncing 3D worlds, interactive games, and UI plugins from local & Plugin Market...",
                     )
                 } else {
                     tr_str(
                         lang,
-                        "通过你的 Bot 发布互动代码场景、游戏、图书或动态后，这里将以全屏上下刷的方式呈现。",
-                        "Publish interactive code scenes, games, books, or moments through your Bots to browse them here full-screen.",
+                        "安装插件市场中的 3D 场景 / 游戏 / UI 插件，或点击「+ 发布」创作并立即在这里上下刷体验。",
+                        "Install 3D scenes, games, or UI plugins from the Plugin Market, or click + Publish to create and browse them live here.",
                     )
                 }),
         )
@@ -119,29 +115,6 @@ pub(super) fn render_empty_stage(
                 .items_center()
                 .gap(px(10.0))
                 .pt(px(4.0))
-                .when(is_filtered && has_any_items, |el| {
-                    el.child(
-                        div()
-                            .id("scenes-empty-show-all-btn")
-                            .px(px(14.0))
-                            .h(px(34.0))
-                            .rounded(px(999.0))
-                            .bg(rgba(0xFFFFFF14))
-                            .hover(|s| s.bg(rgba(0xFFFFFF22)))
-                            .border_1()
-                            .border_color(rgba(0xFFFFFF20))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xF1F5F9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_filter_and_focus(ImmersiveFeedFilter::All, None, cx);
-                            }))
-                            .child(tr_str(lang, "查看全部内容", "View All Items")),
-                    )
-                })
                 .child(
                     div()
                         .id("scenes-empty-publish-btn")
@@ -159,25 +132,7 @@ pub(super) fn render_empty_stage(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_publish_modal(cx);
                         }))
-                        .child(tr_str(lang, "+ 发布代码场景", "+ Publish Code Scene")),
-                )
-                .child(
-                    div()
-                        .id("scenes-empty-back-moments-btn")
-                        .px(px(14.0))
-                        .h(px(34.0))
-                        .rounded(px(999.0))
-                        .bg(rgba(0xFFFFFF10))
-                        .hover(|s| s.bg(rgba(0xFFFFFF1C)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.5))
-                        .text_color(rgb(0xCBD5E1))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_to_moments(cx);
-                        }))
-                        .child(tr_str(lang, "返回动态", "Back to Moments")),
+                        .child(tr_str(lang, "+ 发布互动插件 / 3D 世界", "+ Publish Interactive Plugin")),
                 ),
         )
         .into_any_element()
@@ -616,14 +571,17 @@ pub(super) fn render_polymorphic_gpui_stage(
                     .into_any_element()
             }
         }
-        ImmersiveItemPayload::CodeScene(_) => div().size_full().into_any_element(),
+        ImmersiveItemPayload::CodeScene(_) | ImmersiveItemPayload::UiPlugin { .. } => {
+            div().size_full().into_any_element()
+        }
     }
 }
 
-/// Renders an honest loading or diagnostic error card inside the stage for a `CodeScene` item.
+/// Renders an honest loading, download/unpack progress, or diagnostic error card inside the stage.
 pub(super) fn render_code_scene_status_overlay(
     ws: &ScenesWorkspace,
     title: &str,
+    loading_hint: Option<&str>,
     error_msg: Option<&str>,
     cx: &mut Context<ScenesWorkspace>,
 ) -> AnyElement {
@@ -679,7 +637,7 @@ pub(super) fn render_code_scene_status_overlay(
         )
         .child(
             div()
-                .max_w(px(420.0))
+                .max_w(px(440.0))
                 .text_size(px(12.5))
                 .line_height(px(18.5))
                 .text_color(if is_error {
@@ -690,13 +648,15 @@ pub(super) fn render_code_scene_status_overlay(
                 .child(if let Some(err) = error_msg {
                     format!(
                         "{}: {err}",
-                        tr_str(lang, "代码场景加载失败", "Code scene failed to load")
+                        tr_str(lang, "互动插件加载失败", "Interactive plugin failed to load")
                     )
+                } else if let Some(hint) = loading_hint.filter(|s| !s.trim().is_empty()) {
+                    hint.to_string()
                 } else {
                     tr_str(
                         lang,
-                        "正在加载代码场景...",
-                        "Loading interactive code scene...",
+                        "正在启动实时渲染环境...",
+                        "Starting live interactive runtime...",
                     )
                     .to_string()
                 }),
@@ -717,21 +677,23 @@ pub(super) fn render_code_scene_status_overlay(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xFFFFFF))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload_active_code_scene(cx);
+                        this.reload_active_stage(cx);
                     }))
-                    .child(tr_str(lang, "重新加载", "Reload Scene")),
+                    .child(tr_str(lang, "重新加载", "Reload")),
             )
         })
         .into_any_element()
 }
 
-/// Renders the sleek Douyin-style bottom-left caption bar (`@BotName` + title + 1-line description
-/// + `展开 ▾`) positioned strictly outside the macOS `WKWebView` rect so it is never occluded.
+/// Renders the sleek bottom caption & Auto-Tour / Seamless Interactive Takeover control bar
+/// positioned strictly outside the macOS `WKWebView` rect so it is never occluded.
 pub(super) fn render_douyin_bottom_caption_bar(
     ws: &ScenesWorkspace,
     item: &ImmersiveFeedItem,
     cx: &mut Context<ScenesWorkspace>,
 ) -> AnyElement {
+    use super::state::TourPlaybackState;
+
     let lang = &ws.language_id;
     let author_label = if !item.author.handle.trim().is_empty() {
         if item.author.handle.starts_with('@') {
@@ -753,16 +715,22 @@ pub(super) fn render_douyin_bottom_caption_bar(
     let is_video = ws.state.playback_mode == CodeScenePlaybackMode::Video && has_video;
     let is_explore =
         ws.state.interaction_mode == fabushi_harness::scenes::SceneInteractionMode::Explore;
+    let is_hosted = item.is_hosted_url_plugin();
+    let tour_supported = !is_hosted && (ws.state.tour_supported || item.supports_tour());
+    let tour_state = ws.state.tour_state;
+    let is_muted = ws.state.is_muted;
 
     let preview_line = if !item.description.trim().is_empty() {
         format!("{} · {}", item.title, item.description.replace('\n', " "))
+    } else if let Some(hint) = item.controls_hint() {
+        format!("{} · {hint}", item.title)
     } else {
         item.title.clone()
     };
 
     div()
         .id("scenes-douyin-bottom-caption")
-        .h(px(70.0))
+        .h(px(72.0))
         .w_full()
         .flex_shrink_0()
         .px(px(18.0))
@@ -775,7 +743,7 @@ pub(super) fn render_douyin_bottom_caption_bar(
         .justify_between()
         .gap(px(14.0))
         .child(
-            // Left: @BotName + BOT badge + kind pill / Title + 1-line description + Expand
+            // Left: @Author + BOT badge + kind pill / Title + 1-line description + Expand
             div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -860,74 +828,200 @@ pub(super) fn render_douyin_bottom_caption_bar(
                         ),
                 ),
         )
-        .when(code_scene.is_some(), |el| {
-            el.child(
-                // Minimal inline controls strictly for active live Code Scenes
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when(has_video, |row| {
-                        row.child(
-                            div()
-                                .id("scenes-caption-video-toggle")
-                                .px(px(10.0))
-                                .h(px(28.0))
-                                .rounded(px(999.0))
-                                .bg(rgba(0xFFFFFF12))
-                                .hover(|s| s.bg(rgba(0xFFFFFF20)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.0))
-                                .text_color(rgb(0xE2E8F0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_playback_mode(cx);
-                                }))
-                                .child(if is_video {
-                                    tr_str(lang, "切代码", "Live Code")
-                                } else {
-                                    tr_str(lang, "切视频", "Video")
-                                }),
-                        )
-                    })
-                    .child(
+        .child(
+            // Right: Auto-Tour / Seamless Interactive Takeover & Runtime controls
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(has_video, |row| {
+                    row.child(
                         div()
-                            .id("scenes-caption-interaction-toggle")
+                            .id("scenes-caption-video-toggle")
                             .px(px(10.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
-                            .bg(if is_explore {
-                                rgba(0xA855F733)
-                            } else {
-                                rgba(0xFFFFFF10)
-                            })
-                            .border_1()
-                            .border_color(if is_explore {
-                                rgba(0xA855F788)
-                            } else {
-                                rgba(0xFFFFFF1A)
-                            })
+                            .bg(rgba(0xFFFFFF12))
                             .hover(|s| s.bg(rgba(0xFFFFFF20)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .text_size(px(11.0))
-                            .text_color(rgb(0xF1F5F9))
+                            .text_color(rgb(0xE2E8F0))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_interaction_mode(cx);
+                                this.toggle_playback_mode(cx);
                             }))
-                            .child(if is_explore {
-                                tr_str(lang, "交互中", "Explore")
+                            .child(if is_video {
+                                tr_str(lang, "切代码", "Live Code")
                             } else {
-                                tr_str(lang, "切屏", "Swipe")
+                                tr_str(lang, "切视频", "Video")
                             }),
+                    )
+                })
+                .when(tour_supported && !is_explore && tour_state != TourPlaybackState::Paused, |row| {
+                    row.child(
+                        div()
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x10B98122))
+                            .border_1()
+                            .border_color(rgba(0x10B98166))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x6EE7B7))
+                            .child(tr_str(
+                                lang,
+                                "自动游览中 · 拖动即可交互",
+                                "Auto Tour · Drag to Interact",
+                            )),
                     )
                     .child(
                         div()
-                            .id("scenes-caption-reload-btn")
+                            .id("scenes-tour-pause-interact-btn")
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xFFFFFF14))
+                            .hover(|s| s.bg(rgba(0xFFFFFF24)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF8FAFC))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pause_tour_and_interact(cx);
+                            }))
+                            .child(tr_str(lang, "暂停并交互", "Pause & Interact")),
+                    )
+                    .child(
+                        div()
+                            .id("scenes-tour-restart-btn")
                             .px(px(9.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xFFFFFF10))
+                            .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xCBD5E1))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.restart_tour(cx);
+                            }))
+                            .child(tr_str(lang, "重播", "Replay")),
+                    )
+                })
+                .when(tour_supported && (is_explore || tour_state == TourPlaybackState::Interactive), |row| {
+                    row.child(
+                        div()
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xA855F72E))
+                            .border_1()
+                            .border_color(rgba(0xA855F780))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xE9D5FF))
+                            .child(tr_str(lang, "自由交互中", "Interactive")),
+                    )
+                    .child(
+                        div()
+                            .id("scenes-tour-resume-btn")
+                            .px(px(11.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x10B9812A))
+                            .border_1()
+                            .border_color(rgba(0x10B98177))
+                            .hover(|s| s.bg(rgba(0x10B98140)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x6EE7B7))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.resume_tour(cx);
+                            }))
+                            .child(tr_str(lang, "▶ 恢复游览", "▶ Resume Tour")),
+                    )
+                })
+                .when(tour_supported && !is_explore && tour_state == TourPlaybackState::Paused, |row| {
+                    row.child(
+                        div()
+                            .id("scenes-tour-continue-btn")
+                            .px(px(11.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x10B9812A))
+                            .border_1()
+                            .border_color(rgba(0x10B98177))
+                            .hover(|s| s.bg(rgba(0x10B98140)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x6EE7B7))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.resume_tour(cx);
+                            }))
+                            .child(tr_str(lang, "▶ 恢复游览", "▶ Resume Tour")),
+                    )
+                    .child(
+                        div()
+                            .id("scenes-tour-enter-explore-btn")
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xFFFFFF12))
+                            .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xF8FAFC))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pause_tour_and_interact(cx);
+                            }))
+                            .child(tr_str(lang, "自由交互", "Interact")),
+                    )
+                })
+                .when(!tour_supported, |row| {
+                    row.child(
+                        div()
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x38BDF822))
+                            .border_1()
+                            .border_color(rgba(0x38BDF866))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xBAE6FD))
+                            .child(tr_str(
+                                lang,
+                                "实时交互中 · 右侧 ↑/↓ 切屏",
+                                "Live Interactive · ↑/↓ to Swipe",
+                            )),
+                    )
+                })
+                .when(!is_hosted, |row| {
+                    row.child(
+                        div()
+                            .id("scenes-caption-mute-btn")
+                            .px(px(8.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgba(0xFFFFFF10))
@@ -938,12 +1032,30 @@ pub(super) fn render_douyin_bottom_caption_bar(
                             .text_size(px(11.5))
                             .text_color(rgb(0xCBD5E1))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload_active_code_scene(cx);
+                                this.toggle_mute(cx);
                             }))
-                            .child("↻"),
-                    ),
-            )
-        })
+                            .child(if is_muted { "🔇" } else { "🔊" }),
+                    )
+                })
+                .child(
+                    div()
+                        .id("scenes-caption-reload-btn")
+                        .px(px(9.0))
+                        .h(px(28.0))
+                        .rounded(px(999.0))
+                        .bg(rgba(0xFFFFFF10))
+                        .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xCBD5E1))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload_active_stage(cx);
+                        }))
+                        .child("↻"),
+                ),
+        )
         .into_any_element()
 }
 

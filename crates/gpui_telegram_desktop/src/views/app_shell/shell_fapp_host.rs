@@ -356,6 +356,11 @@ impl AppShell {
         self.sync_installed_plugin_automations_with_scheduler(&host, cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
         self.sync_settings_plugins_snapshot(cx);
+        if self.community_workspace.is_some() {
+            self.sync_moments_vertical_snapshots(cx);
+        } else if self.scenes_workspace.is_some() {
+            self.push_moments_items_to_scenes_workspace(cx);
+        }
     }
 
     /// Installs or upgrades `.fapp` bytes through the Permission Diff Gate.

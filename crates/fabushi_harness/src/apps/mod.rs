@@ -36,6 +36,7 @@ pub mod game_template;
 pub mod hosted_installer;
 pub mod installer;
 mod installer_assets;
+pub mod interactive_spec;
 pub mod manifest;
 mod manifest_validation;
 pub mod mobile_ffi;
@@ -157,6 +158,13 @@ pub use installer::{
     CrashDecision, FabushiAppInstaller, InstallOptions, InstallOutcome, InstalledAppRecord,
     InstalledAppStatus, InstallerError, PackageInspectionReport, VerifiedAsset, build_strict_csp,
     build_strict_csp_with_extra_connect_origins, infer_mime_type, normalize_csp_connect_origin,
+};
+pub use interactive_spec::{
+    BuiltInteractiveFapp, CANONICAL_THREE_VENDOR_PREFIX, CameraTourMode, CameraTourSpec,
+    InteractiveAssetKind, InteractivePackageInput, InteractivePluginSpec, InteractiveRenderEngine,
+    InteractiveSigningConfig, build_interactive_fapp_package, detect_interactive_spec_from_html,
+    manifest_has_ui, manifest_is_swipe_feed_eligible, normalize_threejs_vendor_urls_for_fapp,
+    validate_interactive_spec,
 };
 pub use manifest::{
     AiToolContribution, AiToolExecutionMode, AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec,

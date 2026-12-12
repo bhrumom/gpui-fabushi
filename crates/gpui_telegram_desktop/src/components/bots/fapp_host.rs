@@ -344,6 +344,38 @@ impl DesktopFappHost {
         &self.installer
     }
 
+    pub fn installer_arc(&self) -> Arc<FabushiAppInstaller> {
+        Arc::clone(&self.installer)
+    }
+
+    /// Returns a loopback-safe async `fabushi.host.v1` JSON-RPC handler bound to this host's
+    /// [`HostBridgeDispatcher`] for [`fabushi_harness::scenes::LocalSceneRuntimeServer::set_fapp_host`].
+    pub fn rpc_handler(&self) -> fabushi_harness::scenes::FappRpcHandler {
+        let dispatcher = Arc::clone(&self.dispatcher);
+        Arc::new(move |bound_app_id: String, req_val: serde_json::Value| {
+            let dispatcher = Arc::clone(&dispatcher);
+            Box::pin(async move {
+                let req_json = serde_json::to_string(&req_val).unwrap_or_default();
+                let outcome = dispatch_bridge_rpc_bound_with_outcome_on_dispatcher(
+                    &dispatcher,
+                    &bound_app_id,
+                    &req_json,
+                )
+                .await;
+                serde_json::to_value(&outcome.response).unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": RPC_ERR_INVALID_REQUEST,
+                            "kind": "SERIALIZE_ERROR",
+                            "message": "failed to serialize fabushi.host.v1 response"
+                        }
+                    })
+                })
+            })
+        })
+    }
+
     pub fn hosted_installer(&self) -> &Arc<FabushiHostedAppInstaller> {
         &self.hosted_installer
     }
@@ -1498,6 +1530,7 @@ pub fn builtin_flagship_catalog_item(
         publisher_display_name: Some("Fabushi Official".to_string()),
         source_policy,
         monetization,
+        has_ui: true,
         ..Default::default()
     }
 }

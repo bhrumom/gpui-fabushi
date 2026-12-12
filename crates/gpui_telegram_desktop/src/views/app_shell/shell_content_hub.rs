@@ -493,9 +493,8 @@ impl AppShell {
             ActiveWorkspacePanel::ContentHub(sec) => {
                 (AppleSidebarSection::from_content_hub_section(sec), true)
             }
-            ActiveWorkspacePanel::Community | ActiveWorkspacePanel::Scenes => {
-                (AppleSidebarSection::Community, true)
-            }
+            ActiveWorkspacePanel::Community => (AppleSidebarSection::Community, true),
+            ActiveWorkspacePanel::Scenes => (AppleSidebarSection::Scenes, true),
             ActiveWorkspacePanel::RemoteComputers => (AppleSidebarSection::RemoteComputer, true),
             _ => (AppleSidebarSection::Chats, false),
         };
@@ -524,9 +523,8 @@ impl AppShell {
                 ActiveWorkspacePanel::ContentHub(sec) => {
                     Some(AppleSidebarSection::from_content_hub_section(sec))
                 }
-                ActiveWorkspacePanel::Community | ActiveWorkspacePanel::Scenes => {
-                    Some(AppleSidebarSection::Community)
-                }
+                ActiveWorkspacePanel::Community => Some(AppleSidebarSection::Community),
+                ActiveWorkspacePanel::Scenes => Some(AppleSidebarSection::Scenes),
                 ActiveWorkspacePanel::Calls => Some(AppleSidebarSection::Calls),
                 ActiveWorkspacePanel::TaskCenter => Some(AppleSidebarSection::Tasks),
                 ActiveWorkspacePanel::McpTools => None,
@@ -600,8 +598,8 @@ impl AppShell {
         });
     }
 
-    /// Switches between `Chats`, `Community`, Apple Content Hub verticals, and all OpenBot `PageRail`
-    /// destinations without clearing chat state.
+    /// Switches between `Chats`, `Scenes` ("刷一刷"), `Community`, Apple Content Hub verticals,
+    /// and all OpenBot `PageRail` destinations without clearing chat state.
     pub fn select_apple_sidebar_section(
         &mut self,
         section: AppleSidebarSection,
@@ -614,8 +612,19 @@ impl AppShell {
             self.open_marketplace_tab(MarketplaceNavTab::Plugins, cx);
             return;
         }
+        if section == AppleSidebarSection::Scenes {
+            self.leave_workspace_modal_panel_for_hub(cx);
+            self.dismiss_transient_popovers_for_hub(cx);
+            self.content_hub.update(cx, |h, hcx| {
+                if h.active_input != ContentHubInputTarget::QuickDrawerSearch {
+                    h.active_input = ContentHubInputTarget::None;
+                }
+                hcx.notify();
+            });
+            self.open_scenes_workspace(cx);
+            return;
+        }
         if let Some(moments_tab) = match section {
-            AppleSidebarSection::Scenes => Some(MomentsFeedTab::CodeScenes),
             AppleSidebarSection::Books => Some(MomentsFeedTab::Books),
             AppleSidebarSection::Music => Some(MomentsFeedTab::Music),
             AppleSidebarSection::Games => Some(MomentsFeedTab::Games),
@@ -2054,6 +2063,12 @@ impl AppShell {
                 creation_id,
                 action,
             } => {
+                if action.as_deref() == Some("open_in_swipe_feed") {
+                    self.leave_workspace_modal_panel_for_hub(cx);
+                    self.dismiss_transient_popovers_for_hub(cx);
+                    self.open_scenes_workspace_focused(Some(creation_id.clone()), cx);
+                    return;
+                }
                 let redirected_moments_tab = match section {
                     ContentHubSection::Books => Some(MomentsFeedTab::Books),
                     ContentHubSection::Music => Some(MomentsFeedTab::Music),
@@ -3192,7 +3207,11 @@ impl AppShell {
                         }
                         hcx.notify();
                     });
-                    shell.sync_moments_vertical_snapshots(cx);
+                    if shell.community_workspace.is_some() {
+                        shell.sync_moments_vertical_snapshots(cx);
+                    } else if shell.scenes_workspace.is_some() {
+                        shell.push_moments_items_to_scenes_workspace(cx);
+                    }
                     if shell.is_authenticated
                         && shell.content_hub.read(cx).miniapp_gov.admin_access
                             == ReviewerAccessState::Unknown

@@ -99,7 +99,7 @@ pub fn build_strict_csp_with_extra_connect_origins(
         }
     }
     format!(
-        "default-src 'self' {scheme_src} {origin}; script-src 'self' {scheme_src} {origin} 'wasm-unsafe-eval'; style-src 'self' {scheme_src} {origin} 'unsafe-inline'; img-src {}; font-src 'self' {scheme_src} {origin} data:; connect-src {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
+        "default-src 'self' {scheme_src} {origin}; script-src 'self' {scheme_src} {origin} 'wasm-unsafe-eval'; style-src 'self' {scheme_src} {origin} 'unsafe-inline'; img-src {}; font-src 'self' {scheme_src} {origin} data:; connect-src {}; worker-src 'self' {scheme_src} blob: data:; media-src 'self' {scheme_src} blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
         img_sources.join(" "),
         connect_sources.join(" ")
     )
@@ -126,6 +126,26 @@ pub fn infer_mime_type(rel_path: &str) -> &'static str {
         "image/jpeg"
     } else if lower.ends_with(".webp") {
         "image/webp"
+    } else if lower.ends_with(".glsl") || lower.ends_with(".wgsl") {
+        "text/plain; charset=utf-8"
+    } else if lower.ends_with(".glb") {
+        "model/gltf-binary"
+    } else if lower.ends_with(".gltf") {
+        "model/gltf+json"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
     } else if lower.ends_with(".csv") {
         "text/csv; charset=utf-8"
     } else if lower.ends_with(".md") || lower.ends_with(".txt") {

@@ -5708,3 +5708,28 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+---
+
+## Fabushi v2.59.0 Interactive Plugin / Game / 3D Asset Standard, Left-Rail Swipe Feed (`刷一刷`), Auto-Tour Takeover & 106-Plugin Market Catalog Verification (Append-Only)
+
+- **Release Anchor**: `v2.59.0` rebased cleanly atop `v2.58.1` (`3efdb43d`), maintaining lockstep version parity (`2.59.0`) across `Cargo.toml`, `Cargo.lock`, `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`zh`/`en`, strictly `Fabushi` external branding).
+- **Interactive Plugin & 3D Asset Standard + Offline Runtime**:
+  - Added canonical PRD (`PRD/2026-12-12-fabushi-interactive-plugin-and-3d-asset-standard.md`), Layer-1 schema & packager (`crates/fabushi_harness/src/apps/interactive_spec.rs`), wire-identical proto DTOs (`gpui_telegram_proto/src/miniapp_package_contracts.rs`), offline Three.js r180 + 27 transitive `examples/jsm` addons (`crates/fabushi_harness/assets/scenes/addons/**` + `scenes/vendor.rs`), unified auto-tour & seamless interactive takeover bridge (`scenes/tour_bridge.rs`), and loopback multi-file `.fapp` + `fabushi.host.v1` JSON-RPC server (`scenes/fapp_serve.rs` + `scenes/runtime_server.rs`).
+- **Desktop Left-Rail `刷一刷`, Zero-Click Live UI Plugin Stream & Market Integration**:
+  - Promoted `刷一刷` (`AppleSidebarSection::Scenes`) to a fixed primary top-rail icon directly below `Chats` (preserving R5 `OPENBOT_PAGE_RAIL_WIDTH = 52.0` and all existing pin-file invariants), removed top category filter tabs, streamed all UI-capable plugins (`全球法布施`, `.fapp` 3D scenes/games, online `hostedUrl` web games, 2D interactive animations) live on swipe-in with auto-tour playback, pointer/mouse seamless interactive takeover, background on-demand `.fapp` install + prefetch, Desktop Bot `publish_code_scene`, and Plugin Market interactive badges + `刷一刷体验` launch CTA.
+- **Server Seeding, Cloud Deploy, Bot Co-Creation & CLI**:
+  - Added `ServerDatabase::seed_market_plugins_dir_if_absent`, `/api/v1/fabushi/apps/packages/{app_id}/cover`, `has_ui`/`swipe_feed` catalog filters, `deploy-backend.yml` atomic sync of `assets/market_plugins` to `/opt/fabushi/market_plugins`, Bot tool `miniapp_package_interactive_asset` + `fabushi-3d-plugin-creator` bundled skill + `miniapp_scaffold_project(asset_kind=...)`, CLI `fabushi app pack-interactive`, and 106 verified Ed25519-signed `.fapp` packages in `assets/market_plugins/` (led by `World Slices XL`, `World Slices XXL`, and `Neon Snake`).
+- **Verified Automated Rust & E2E Suites (`v2.59.0`)**:
+  - `cargo test -p gpui_telegram_proto --lib miniapp`: **26 / 26 PASS** (incl. `interactive_plugin_spec_and_catalog_round_trip`).
+  - `cargo test -p fabushi_harness --lib apps::interactive_spec` + `apps::` + `scenes::`: **4 + 96 + 19 PASS** (`0` warnings in crate).
+  - `cargo test -p gpui_telegram_cli --lib` + `cargo check -p gpui_telegram_cli --tests` + real `fabushi app pack-interactive` -> `fabushi app verify`: **35 / 35 PASS** + E2E roundtrip PASS.
+  - `cargo test -p gpui_telegram_agent --lib miniapp` + `bundled_fabushi_creator_skills`: **21 + 1 PASS** (incl. `miniapp_scaffold_3d_scene_and_package_interactive_asset_e2e` and `fabushi-3d-plugin-creator`).
+  - `cargo test -p gpui_telegram_server --lib fapp` + `--test fapp_apps_routes_tests`: **15 + 7 PASS** (plus 6 fapp/miniapp/scenes server integration targets compile cleanly).
+  - `cargo test -p gpui_telegram_desktop --test fabushi_scenes_desktop_tests --test openbot_marketplace_alignment_tests --test openbot_avatar_theme_tests` + `--lib fapp_host` + `--lib local_miniapp_bridge` + `cargo check -p gpui_telegram_desktop --tests`: **4 + 5 + 12 + 38 + 22 PASS**.
+  - **Real Rust 106-Package E2E Verification (`assets/market_plugins/`)**: `fabushi app verify` **106 / 106 PASS**, `fabushi app install` + `fabushi app list` **106 / 106 PASS**, and `ServerDatabase::seed_market_plugins_dir_if_absent` via `FABUSHI_MARKET_PLUGINS_DIR=./assets/market_plugins` **PASS**.
+  - **Total Verified: 301 unit/integration tests + 106/106 real `.fapp` E2E package verifications PASS (`0` failures)**.
+- **Mandatory Delivery Guardrails (`v2.59.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py` (+ `--self-test`): **6 / 6 PASS** (**7 / 7** self-test PASS; all 9 R5 desktop layout constants & R3 invariants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py` (+ `--self-test`): **7 / 7 strict PASS** (**8 / 8** self-test PASS; max `crates/fabushi_harness/src/**/*.rs` file `<= 800` lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

@@ -4800,61 +4800,33 @@ impl AppShell {
         )
     }
 
-    /// Pushes live Moments items (Games, Books, Moments posts) and canonical Bot identities
-    /// into `ScenesWorkspace` so the Douyin immersive browse feed always mirrors real data.
+    /// Pushes live Moments items and unified UI plugins (installed `.fapp`, Plugin Market, and
+    /// offline showcase catalog) into `ScenesWorkspace` so "刷一刷" always mirrors real data.
     pub fn push_moments_items_to_scenes_workspace(&mut self, cx: &mut Context<Self>) {
         let Some(sw) = self.scenes_workspace.clone() else {
             return;
         };
+        let ui_plugins = self.build_unified_swipe_ui_plugins(cx);
         let (external_items, publish_identities, bot_resolver_entries, active_actor_id) =
             self.build_immersive_moments_payloads(cx);
         sw.update(cx, |w, wcx| {
             w.set_bot_avatar_resolver_entries(bot_resolver_entries, wcx);
             w.set_available_publish_identities(publish_identities, active_actor_id, wcx);
+            w.set_ui_plugins(ui_plugins, wcx);
             w.set_external_moments_items(external_items, wcx);
         });
     }
 
-    /// Enters the full-screen Douyin-style immersive vertical browse feed directly from Moments,
-    /// keeping `动态` (`AppleSidebarSection::Community`) highlighted on the far-left rail.
+    /// Enters the full-screen "刷一刷" interactive UI plugin & 3D world swipe feed,
+    /// highlighting the dedicated left-rail `刷一刷` (`AppleSidebarSection::Scenes`) destination.
     pub fn open_moments_immersive_browse(
         &mut self,
         filter: ImmersiveFeedFilter,
         focus_item_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.ensure_community_workspace_background(cx);
-        self.sync_moments_vertical_snapshots(cx);
-        self.leave_browser_panel_if_active(cx);
-        self.cleanup_settings_panel_if_active(cx);
-
-        let sw = self.ensure_scenes_workspace(cx);
-        let (external_items, publish_identities, bot_resolver_entries, active_actor_id) =
-            self.build_immersive_moments_payloads(cx);
-
-        self.active_panel = ActiveWorkspacePanel::Scenes;
-        self.sync_nav_rail_destination_silent(NavDestination::Community, cx);
-        self.sync_apple_sidebar_to_active_panel(cx);
-
-        let is_authed = self.is_authenticated;
-        let pal = self.theme_state.palette;
-        let lang = self.active_lang_id().to_string();
-        sw.update(cx, |w, wcx| {
-            w.set_authenticated(is_authed);
-            if w.palette != pal {
-                w.set_palette(pal, wcx);
-            }
-            if w.language_id != lang {
-                w.set_language(lang, wcx);
-            }
-            w.set_bot_avatar_resolver_entries(bot_resolver_entries, wcx);
-            w.set_available_publish_identities(publish_identities, active_actor_id, wcx);
-            w.set_external_moments_items(external_items, wcx);
-            w.set_filter_and_focus(filter, focus_item_id, wcx);
-            w.on_panel_shown(wcx);
-        });
-        self.refresh_scenes_feed_from_server(CodeSceneFeedTab::ForYou, cx);
-        cx.notify();
+        let _ = filter;
+        self.open_scenes_workspace_focused(focus_item_id, cx);
     }
 
     /// Opens the Bot-bound Publish Code Scene modal directly from Moments.

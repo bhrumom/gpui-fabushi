@@ -700,6 +700,8 @@ pub struct FabushiAppManifestV1 {
     pub source_policy: Option<super::source_policy::AppSourcePolicySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monetization: Option<super::source_policy::AppMonetizationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<super::interactive_spec::InteractivePluginSpec>,
 }
 
 impl Default for FabushiAppManifestV1 {
@@ -721,7 +723,18 @@ impl Default for FabushiAppManifestV1 {
             contributions: AppContributions::default(), compat: None,
             distribution_kind: AppDistributionKind::FappBundle,
             hosted_web: None, listing: None, source_policy: None, monetization: None,
+            interactive: None,
         }
+    }
+}
+
+impl FabushiAppManifestV1 {
+    /// Returns `true` when this manifest exposes a renderable UI surface.
+    pub fn has_ui(&self) -> bool { super::interactive_spec::manifest_has_ui(self) }
+
+    /// Returns `true` when this manifest is eligible for the direct "刷一刷" swipe feed.
+    pub fn is_swipe_feed_eligible(&self) -> bool {
+        super::interactive_spec::manifest_is_swipe_feed_eligible(self)
     }
 }
 
@@ -762,6 +775,10 @@ pub struct NegotiatedCapabilities {
     pub unsupported_by_host: BTreeSet<String>,
 }
 
+pub use super::interactive_spec::{
+    CameraTourMode, CameraTourSpec, InteractiveAssetKind, InteractivePluginSpec,
+    InteractiveRenderEngine,
+};
 pub use super::manifest_validation::*;
 pub use super::source_policy::{
     AppMonetizationSpec, AppPricingModel, AppSourcePolicySpec, AppSourceVisibility,

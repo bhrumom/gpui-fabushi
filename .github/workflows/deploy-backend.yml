@@ -28,6 +28,7 @@ on:
       - "crates/browser-policy/**"
       - "crates/bot-browser/**"
       - "inherited/**"
+      - "assets/market_plugins/**"
       - "infra/cloudflare-connect-gateway/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -277,6 +278,11 @@ jobs:
             target/release/fabushi_miniapp_server \
             target/release/publish_fabushi_miniapp \
             "$dest:$stage/"
+          if [ -d "assets/market_plugins" ] && [ -n "$(find assets/market_plugins -maxdepth 1 \( -name '*.fapp' -o -name 'catalog.json' \) -print -quit)" ]; then
+            tar -cf "$ssh_dir/market_plugins.tar" -C assets market_plugins
+            gcloud compute scp "${gce_flags[@]}" "$ssh_dir/market_plugins.tar" "$dest:$stage/market_plugins.tar"
+            rm -f -- "$ssh_dir/market_plugins.tar"
+          fi
           if [ -n "${FABUSHI_GITHUB_CLIENT_SECRET:-}" ]; then
             secret_file="$ssh_dir/github-oauth.env"
             (umask 077; printf 'FABUSHI_GITHUB_CLIENT_SECRET=%s\n' "$FABUSHI_GITHUB_CLIENT_SECRET" > "$secret_file")
@@ -334,6 +340,18 @@ jobs:
             sudo install -m 0755 "${stage}/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new"
             sudo mv -f "${REMOTE_DIR}/target/release/\${bin_name}.deploy-new" "${REMOTE_DIR}/target/release/\${bin_name}"
           done
+          if [ -f "${stage}/market_plugins.tar" ]; then
+            sudo rm -rf /opt/fabushi/market_plugins.deploy-new /opt/fabushi/market_plugins.prev
+            sudo mkdir -p /opt/fabushi/market_plugins.deploy-new
+            sudo tar -xf "${stage}/market_plugins.tar" -C /opt/fabushi/market_plugins.deploy-new --strip-components=1
+            if sudo test -d /opt/fabushi/market_plugins; then
+              sudo mv /opt/fabushi/market_plugins /opt/fabushi/market_plugins.prev
+            fi
+            sudo mv /opt/fabushi/market_plugins.deploy-new /opt/fabushi/market_plugins
+            sudo rm -rf /opt/fabushi/market_plugins.prev
+            sudo chown -R ubuntu:ubuntu /opt/fabushi/market_plugins
+            echo "Deployed market_plugins bundle to /opt/fabushi/market_plugins"
+          fi
           # Retain at most the 2 most recent backup directories so VM disk never exhausts
           mapfile -t excess_backups < <(sudo find /opt/fabushi -maxdepth 1 -mindepth 1 -type d -name 'gpui-release-backup.*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR>2 {print \$2}')
           if [ "\${#excess_backups[@]}" -gt 0 ]; then
@@ -670,6 +688,11 @@ jobs:
             sudo mv "/tmp/\${bin_name}" "${REMOTE_DIR}/target/release/\${bin_name}"
             sudo chmod 755 "${REMOTE_DIR}/target/release/\${bin_name}"
           done
+          if sudo test -d "${REMOTE_DIR}/assets/market_plugins"; then
+            sudo mkdir -p /opt/fabushi/market_plugins
+            sudo rsync -a --delete "${REMOTE_DIR}/assets/market_plugins/" /opt/fabushi/market_plugins/
+            sudo chown -R ubuntu:ubuntu /opt/fabushi/market_plugins
+          fi
 
           sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'
           import os, sys

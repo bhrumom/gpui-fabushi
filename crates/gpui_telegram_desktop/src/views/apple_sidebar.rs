@@ -197,7 +197,7 @@ impl AppleSidebarSection {
             Self::Chats => tr_str(lang, "消息", "Chats"),
             Self::Marketplace => tr_str(lang, "插件", "Plugins"),
             Self::Community => tr_str(lang, "动态", "Feed"),
-            Self::Scenes => tr_str(lang, "视界", "Scenes"),
+            Self::Scenes => tr_str(lang, "刷一刷", "Swipe"),
             Self::Books => tr_str(lang, "图书", "Books"),
             Self::Music => tr_str(lang, "音乐", "Music"),
             Self::Games => tr_str(lang, "游戏", "Games"),
@@ -213,6 +213,18 @@ impl AppleSidebarSection {
             Self::McpTools => tr_str(lang, "MCP 工具", "MCP Tools"),
             Self::RemoteComputer => tr_str(lang, "远程电脑", "Remote Computer"),
             Self::Browser => tr_str(lang, "浏览器", "Browser"),
+        }
+    }
+
+    /// Returns the hover tooltip label for this `PageRail` destination.
+    pub fn tooltip_label(self, lang: &str) -> &'static str {
+        match self {
+            Self::Scenes => tr_str(
+                lang,
+                "刷一刷 · 互动插件与 3D 世界",
+                "Swipe · Interactive Plugins & 3D Worlds",
+            ),
+            other => other.localized_label(lang),
         }
     }
 
@@ -709,7 +721,7 @@ impl AppleAppSidebar {
         let help_visible = !self.is_bottom_item_hidden(PageRailHideableItem::Help);
         let settings_visible = true;
         let total_rings = self.usage_ring_metrics.len().max(1);
-        let top_btn_count = 1 + self.pinned_sections.len() + 1;
+        let top_btn_count = 2 + self.pinned_sections.len() + 1;
         let top_h = TOP_CLEARANCE_HEIGHT
             + (top_btn_count as f32) * RAIL_BUTTON_SIZE_PX
             + (top_btn_count.saturating_sub(1) as f32) * RAIL_GROUP_GAP_PX;
@@ -952,7 +964,7 @@ impl AppleAppSidebar {
         };
         let frame_bg = if is_dark { rgb(0x181819) } else { rgb(0xF3F3F5) };
         let unread_dot_col = if is_dark { rgb(0x1893FF) } else { rgb(0x007AFF) };
-        let label = SharedString::from(section.localized_label(&self.language_id));
+        let label = SharedString::from(section.tooltip_label(&self.language_id));
         let hover_label = label.clone();
         let show_tooltip = !self.more_menu_open
             && !self.help_menu_open
@@ -1116,6 +1128,13 @@ impl Render for AppleAppSidebar {
                 active_dest == Some(AppleSidebarSection::Chats),
                 false,
                 self.unread_chats_count,
+                cx,
+            ))
+            .child(self.render_section_button(
+                AppleSidebarSection::Scenes,
+                active_dest == Some(AppleSidebarSection::Scenes),
+                false,
+                0,
                 cx,
             ));
 

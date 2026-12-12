@@ -130,6 +130,7 @@ pub(super) fn sample_manifest(id: &str, slug: &str, version: &str) -> FabushiApp
         listing: None,
         source_policy: None,
         monetization: None,
+        interactive: None,
     }
 }
 

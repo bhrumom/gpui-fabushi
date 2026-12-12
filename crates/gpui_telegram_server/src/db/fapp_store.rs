@@ -5,14 +5,16 @@
 //!   with 1:1 CloudStorage quotas (1024 active keys, 128B key, 4096B value, 5 MiB total)
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
 use fabushi_harness::apps::{
-    FappVerificationPolicy, ModeratorDecisionAction, SYNC_STORAGE_MAX_KEY_BYTES,
-    SYNC_STORAGE_MAX_KEYS, SYNC_STORAGE_MAX_TOTAL_BYTES, SYNC_STORAGE_MAX_VALUE_BYTES, SemVer,
-    can_transition_app_status, inspect_and_verify_fapp, is_valid_app_id,
-    is_valid_canonical_app_status, verifying_key_from_hex,
+    FappVerificationPolicy, MAX_FAPP_COMPRESSED_BYTES, ModeratorDecisionAction, SIGNATURE_PATH,
+    SYNC_STORAGE_MAX_KEY_BYTES, SYNC_STORAGE_MAX_KEYS, SYNC_STORAGE_MAX_TOTAL_BYTES,
+    SYNC_STORAGE_MAX_VALUE_BYTES, SemVer, can_transition_app_status, extract_standard_archive,
+    inspect_and_verify_fapp, is_valid_app_id, is_valid_canonical_app_status,
+    normalize_miniapp_category, verifying_key_from_hex,
 };
 pub use fabushi_harness::apps::{
     APP_STATUS_CHANGES_REQUESTED, APP_STATUS_DRAFT, APP_STATUS_PENDING_ADMIN_REVIEW,
@@ -352,6 +354,69 @@ pub struct AbuseReportOutcome {
     pub report_count: u32,
     pub quarantined: bool,
     pub already_reported: bool,
+}
+
+/// Summary report returned by [`ServerDatabase::seed_market_plugins_dir_if_absent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeedMarketPluginsReport {
+    pub dir: String,
+    pub scanned: usize,
+    pub inserted: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub failed: Vec<String>,
+}
+
+/// Resolves the directory containing pre-packaged Fabushi Plugin Market `.fapp` bundles.
+///
+/// Precedence:
+/// 1. `FABUSHI_MARKET_PLUGINS_DIR` env var (always honored when set, including in-memory test mode)
+/// 2. `/opt/fabushi/market_plugins` (Cloud VM deployment path)
+/// 3. `./assets/market_plugins` (workspace / source checkout)
+/// 4. `<exe_dir>/market_plugins` and `<exe_dir>/assets/market_plugins`
+///
+/// In in-memory mode (`in_memory == true`), automatic fallback probing is skipped unless
+/// `FABUSHI_MARKET_PLUGINS_DIR` is explicitly configured so ephemeral unit tests remain fast
+/// and deterministic.
+pub fn resolve_market_plugins_dir(in_memory: bool) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("FABUSHI_MARKET_PLUGINS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    if in_memory {
+        return None;
+    }
+    let mut candidates = vec![
+        PathBuf::from("/opt/fabushi/market_plugins"),
+        PathBuf::from("assets/market_plugins"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("market_plugins"));
+            candidates.push(exe_dir.join("assets").join("market_plugins"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn extract_archive_signature_key_id(bytes: &[u8]) -> Option<String> {
+    let extracted = extract_standard_archive(bytes, Some("package.fapp")).ok()?;
+    let sig_bytes = extracted.files.get(SIGNATURE_PATH)?;
+    if sig_bytes.len() > 16 * 1024 {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(sig_bytes).ok()?;
+    val.get("keyId")
+        .or_else(|| val.get("key_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 struct CachedFlagshipSeed {
@@ -716,6 +781,329 @@ impl ServerDatabase {
             })
             .map_err(|e| FappStoreError::Database(e.to_string()))?;
         Ok(inserted)
+    }
+
+    /// Idempotently seeds all verified `.fapp`/`.zip` plugin packages from `dir` (driven by
+    /// `dir/catalog.json` when present, or sorted `*.fapp`/`*.zip` scan otherwise) into
+    /// `fapp_packages` with `publisher_user_id = 0`, `status = 'published'`, `visibility = 'public'`,
+    /// and `moderation_status = 'approved'`, refreshing seeded rows whenever their SHA-256 changes.
+    pub fn seed_market_plugins_dir_if_absent(
+        &self,
+        dir: &Path,
+    ) -> Result<SeedMarketPluginsReport, String> {
+        let mut report = SeedMarketPluginsReport {
+            dir: dir.display().to_string(),
+            ..SeedMarketPluginsReport::default()
+        };
+        if !dir.is_dir() {
+            return Ok(report);
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MarketCatalogEntry {
+            file: String,
+            #[serde(default, alias = "featured_rank")]
+            featured_rank: Option<u32>,
+        }
+
+        #[derive(Debug, Default, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MarketCatalogFile {
+            #[serde(default, alias = "signing_public_key_hex", alias = "publicKeyHex")]
+            signing_public_key_hex: Option<String>,
+            #[serde(default, alias = "signing_key_id", alias = "keyId")]
+            signing_key_id: Option<String>,
+            #[serde(default)]
+            packages: Vec<MarketCatalogEntry>,
+        }
+
+        let catalog_path = dir.join("catalog.json");
+        let parsed_catalog = if catalog_path.is_file() {
+            let raw = std::fs::read_to_string(&catalog_path)
+                .map_err(|e| format!("failed reading {}: {e}", catalog_path.display()))?;
+            Some(
+                serde_json::from_str::<MarketCatalogFile>(&raw)
+                    .map_err(|e| format!("invalid {}: {e}", catalog_path.display()))?,
+            )
+        } else {
+            None
+        };
+
+        let catalog_vk = parsed_catalog
+            .as_ref()
+            .and_then(|c| c.signing_public_key_hex.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|hex_key| verifying_key_from_hex(hex_key).ok());
+        let catalog_key_id = parsed_catalog
+            .as_ref()
+            .and_then(|c| c.signing_key_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut candidates: Vec<(PathBuf, Option<u32>)> = Vec::new();
+        if let Some(ref cat) = parsed_catalog {
+            if !cat.packages.is_empty() {
+                for (idx, entry) in cat.packages.iter().enumerate() {
+                    let rel = entry.file.trim();
+                    if rel.is_empty()
+                        || rel.starts_with('/')
+                        || rel.contains('\\')
+                        || rel.contains("..")
+                    {
+                        report
+                            .failed
+                            .push(format!("rejected unsafe catalog entry file path `{rel}`"));
+                        continue;
+                    }
+                    candidates.push((
+                        dir.join(rel),
+                        entry.featured_rank.or(Some((idx + 1) as u32)),
+                    ));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                .map_err(|e| format!("failed reading dir {}: {e}", dir.display()))?
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("fapp")
+                                    || ext.eq_ignore_ascii_case("zip")
+                            })
+                })
+                .collect();
+            entries.sort();
+            for (idx, p) in entries.into_iter().enumerate() {
+                candidates.push((p, Some((idx + 1) as u32)));
+            }
+        }
+
+        let flagship_vk = verifying_key_from_hex(&fabushi_miniapp::flagship_builtin_public_key_hex()).ok();
+        let env_trusted_keys: Vec<(String, _)> = std::env::var("FABUSHI_APP_TRUSTED_KEYS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|pair| {
+                        let (kid, pub_hex) = pair.trim().split_once('=')?;
+                        let kid = kid.trim();
+                        if kid.is_empty() {
+                            return None;
+                        }
+                        verifying_key_from_hex(pub_hex)
+                            .ok()
+                            .map(|vk| (kid.to_string(), vk))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (pkg_path, featured_rank) in candidates {
+            report.scanned += 1;
+            let meta = match std::fs::symlink_metadata(&pkg_path) {
+                Ok(m) => m,
+                Err(err) => {
+                    report
+                        .failed
+                        .push(format!("{}: {err}", pkg_path.display()));
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                report.failed.push(format!(
+                    "{}: skipped non-regular file or symlink",
+                    pkg_path.display()
+                ));
+                continue;
+            }
+            if meta.len() as usize > MAX_FAPP_COMPRESSED_BYTES {
+                report.failed.push(format!(
+                    "{}: exceeds MAX_FAPP_COMPRESSED_BYTES ({})",
+                    pkg_path.display(),
+                    MAX_FAPP_COMPRESSED_BYTES
+                ));
+                continue;
+            }
+            let package_bytes = match std::fs::read(&pkg_path) {
+                Ok(b) => b,
+                Err(err) => {
+                    report
+                        .failed
+                        .push(format!("{}: read failed: {err}", pkg_path.display()));
+                    continue;
+                }
+            };
+
+            let mut policy = FappVerificationPolicy::default()
+                .allow_local_dev(false)
+                .allow_self_signed_community(true);
+            if let Some(vk) = flagship_vk {
+                policy
+                    .trusted_public_keys
+                    .insert(FLAGSHIP_BUILTIN_KEY_ID.to_string(), vk);
+            }
+            for (kid, vk) in &env_trusted_keys {
+                policy.trusted_public_keys.insert(kid.clone(), *vk);
+            }
+            if let Some(vk) = catalog_vk {
+                if let Some(ref kid) = catalog_key_id {
+                    policy.trusted_public_keys.insert(kid.clone(), vk);
+                }
+                if let Some(sig_kid) = extract_archive_signature_key_id(&package_bytes) {
+                    policy.trusted_public_keys.insert(sig_kid, vk);
+                }
+                policy
+                    .trusted_public_keys
+                    .insert("fabushi-showcase-v1".to_string(), vk);
+            }
+
+            let verified = match inspect_and_verify_fapp(&package_bytes, &policy) {
+                Ok(v) => v,
+                Err(err) => {
+                    report.failed.push(format!(
+                        "{}: verification failed: {err}",
+                        pkg_path.display()
+                    ));
+                    continue;
+                }
+            };
+
+            let app_id = verified.manifest.id.clone();
+            let version = verified.manifest.version.clone();
+            let slug = verified.manifest.slug.clone();
+            let title = verified.manifest.name.clone();
+            let description = verified.manifest.description.clone();
+            let category = normalize_miniapp_category(&verified.manifest.category);
+            let trust_tier_str = verified.manifest.trust_tier.as_str().to_string();
+            let sha256 = verified.package_sha256.clone();
+            let manifest_json = match serde_json::to_string(&verified.manifest) {
+                Ok(j) => j,
+                Err(err) => {
+                    report.failed.push(format!(
+                        "{}: serialize manifest failed: {err}",
+                        pkg_path.display()
+                    ));
+                    continue;
+                }
+            };
+
+            let existing: Option<(String, i64)> = match self.pool.with_reader(|conn| {
+                conn.query_row(
+                    "SELECT sha256, publisher_user_id FROM fapp_packages WHERE app_id = ?1 AND version = ?2",
+                    params![&app_id, &version],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+            }) {
+                Ok(ex) => ex,
+                Err(err) => {
+                    report
+                        .failed
+                        .push(format!("{app_id}@{version}: query failed: {err}"));
+                    continue;
+                }
+            };
+
+            let rank_offset = 10_000_i64.saturating_sub(featured_rank.unwrap_or(9_999) as i64);
+            let published_at_ms = FLAGSHIP_SEED_PUBLISHED_AT_MS + rank_offset * 1_000;
+            let updated_at = ms_to_rfc3339(published_at_ms);
+
+            if let Some((existing_sha, publisher_uid)) = existing {
+                if existing_sha == sha256 || publisher_uid != 0 {
+                    report.skipped += 1;
+                    continue;
+                }
+                match self.pool.with_conn(|conn| {
+                    let rows = conn
+                        .execute(
+                            "UPDATE fapp_packages
+                             SET slug = ?1, title = ?2, description = ?3, category = ?4,
+                                 trust_tier = ?5, sha256 = ?6, size_bytes = ?7,
+                                 manifest_json = ?8, package_bytes = ?9,
+                                 status = 'published', visibility = 'public',
+                                 moderation_status = 'approved', updated_at = ?10
+                             WHERE app_id = ?11 AND version = ?12 AND publisher_user_id = 0",
+                            params![
+                                &slug,
+                                &title,
+                                &description,
+                                &category,
+                                &trust_tier_str,
+                                &sha256,
+                                package_bytes.len() as i64,
+                                &manifest_json,
+                                package_bytes.as_slice(),
+                                &updated_at,
+                                &app_id,
+                                &version,
+                            ],
+                        )
+                        .map_err(|e| {
+                            gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                        })?;
+                    Ok(rows > 0)
+                }) {
+                    Ok(true) => report.updated += 1,
+                    Ok(false) => report.skipped += 1,
+                    Err(err) => report
+                        .failed
+                        .push(format!("{app_id}@{version}: update failed: {err}")),
+                }
+            } else {
+                match self.pool.with_conn(|conn| {
+                    let rows = conn
+                        .execute(
+                            "INSERT OR IGNORE INTO fapp_packages (
+                                app_id, version, slug, title, description, category, trust_tier,
+                                sha256, size_bytes, manifest_json, package_bytes,
+                                publisher_user_id, published_at_ms, install_count,
+                                distribution_kind, status, source_track, updated_at,
+                                visibility, moderation_status
+                             ) VALUES (
+                                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                                ?8, ?9, ?10, ?11,
+                                0, ?12, 0,
+                                'fappBundle', 'published', 'sdkUploaded', ?13,
+                                'public', 'approved'
+                             )",
+                            params![
+                                &app_id,
+                                &version,
+                                &slug,
+                                &title,
+                                &description,
+                                &category,
+                                &trust_tier_str,
+                                &sha256,
+                                package_bytes.len() as i64,
+                                &manifest_json,
+                                package_bytes.as_slice(),
+                                published_at_ms,
+                                &updated_at,
+                            ],
+                        )
+                        .map_err(|e| {
+                            gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                        })?;
+                    Ok(rows > 0)
+                }) {
+                    Ok(true) => report.inserted += 1,
+                    Ok(false) => report.skipped += 1,
+                    Err(err) => report
+                        .failed
+                        .push(format!("{app_id}@{version}: insert failed: {err}")),
+                }
+            }
+        }
+
+        Ok(report)
     }
 
     /// Persists a verified `.fapp` archive blob and metadata into `fapp_packages` with `published`

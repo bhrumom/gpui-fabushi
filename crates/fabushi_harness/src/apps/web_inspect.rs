@@ -635,6 +635,7 @@ pub fn build_hosted_web_manifest_from_metadata(
         }),
         source_policy: None,
         monetization: None,
+        interactive: None,
     };
 
     validate_manifest(&manifest)

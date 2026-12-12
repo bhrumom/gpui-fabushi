@@ -633,6 +633,37 @@ impl AppState {
         if let Err(err) = db.seed_flagship_fapp_if_absent() {
             tracing::warn!("seed_flagship_fapp_if_absent failed: {}", err);
         }
+        if let Some(market_dir) =
+            crate::db::fapp_store::resolve_market_plugins_dir(config.is_in_memory())
+        {
+            match db.seed_market_plugins_dir_if_absent(&market_dir) {
+                Ok(report) => {
+                    tracing::info!(
+                        dir = %report.dir,
+                        scanned = report.scanned,
+                        inserted = report.inserted,
+                        updated = report.updated,
+                        skipped = report.skipped,
+                        failed = report.failed.len(),
+                        "Seeded Fabushi Plugin Market .fapp packages into SQLite"
+                    );
+                    if !report.failed.is_empty() {
+                        tracing::warn!(
+                            dir = %report.dir,
+                            failures = ?report.failed,
+                            "Some market plugin packages failed seeding verification"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %market_dir.display(),
+                        error = %err,
+                        "seed_market_plugins_dir_if_absent failed"
+                    );
+                }
+            }
+        }
         if let Err(err) =
             db.seed_flagship_official_merchant_and_credentials(&miniapp_identity_secret)
         {

@@ -11,7 +11,7 @@ use crate::cli_parser::{
 use crate::error::CliError;
 use crate::unified_parser::{AppOp, UnifiedCommand, UnifiedParseOutcome};
 
-const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|tools|call|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|domain-challenge|domain-verify|domains|review-queue|review-decision|shortcuts|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync";
+const ALL_APP_SUBS: &str = "open|permissions|init|pack|pack-interactive|sign|verify|install|list|info|tools|call|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|domain-challenge|domain-verify|domains|review-queue|review-decision|shortcuts|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutsCliAction {
@@ -43,6 +43,24 @@ pub enum FappCliOp {
     },
     Pack {
         dir: String,
+        out: Option<String>,
+        key: Option<String>,
+        key_id: Option<String>,
+    },
+    PackInteractive {
+        input: String,
+        app_id: String,
+        name: String,
+        slug: Option<String>,
+        version: String,
+        description: Option<String>,
+        kind: Option<String>,
+        category: Option<String>,
+        author: Option<String>,
+        controls_hint: Option<String>,
+        attribution: Option<String>,
+        cover: Option<String>,
+        trust_tier: Option<String>,
         out: Option<String>,
         key: Option<String>,
         key_id: Option<String>,
@@ -312,6 +330,7 @@ pub fn parse_app_command(
         }
         "init" => parse_init(args, idx, opts, help),
         "pack" => parse_pack(args, idx, opts, help),
+        "pack-interactive" => parse_pack_interactive(args, idx, opts, help),
         "sign" => parse_sign(args, idx, opts, help),
         "verify" => parse_verify(args, idx, opts, help),
         "install" => parse_install(args, idx, opts, help),
@@ -465,6 +484,114 @@ fn parse_pack(
     Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
         op: AppOp::Fapp(FappCliOp::Pack {
             dir,
+            out,
+            key,
+            key_id,
+        }),
+    }))
+}
+
+fn parse_pack_interactive(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version_flag = false;
+    let mut input = None;
+    let mut app_id = None;
+    let mut name = None;
+    let mut slug = None;
+    let mut app_ver = "1.0.0".to_string();
+    let mut description = None;
+    let mut kind = None;
+    let mut category = None;
+    let mut author = None;
+    let mut controls_hint = None;
+    let mut attribution = None;
+    let mut cover = None;
+    let mut trust_tier = None;
+    let mut out = None;
+    let mut key = None;
+    let mut key_id = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            if matches!(flag, "--version" | "--app-version") {
+                app_ver = take_flag_val(args, &mut idx, flag, eq)?;
+                idx += 1;
+                continue;
+            }
+            if consume_global(args, &mut idx, opts, &mut help, &mut version_flag)? {
+                continue;
+            }
+            match flag {
+                "--id" | "--app-id" => app_id = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--name" | "--title" => name = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--slug" => slug = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--description" | "--desc" => {
+                    description = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--kind" | "--asset-kind" => kind = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--category" => category = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--author" => author = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--controls-hint" => {
+                    controls_hint = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--attribution" => attribution = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--cover" => cover = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--trust-tier" => trust_tier = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--out" | "-o" => out = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--key" | "--signing-key" => key = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--key-id" => key_id = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app pack-interactive'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if input.is_none() {
+            input = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app pack-interactive'",
+                args[idx]
+            )));
+        }
+    }
+    if version_flag {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let input = input.ok_or_else(|| {
+        CliError::Usage("'app pack-interactive' requires <INPUT_HTML_OR_DIR>".into())
+    })?;
+    let app_id = app_id.ok_or_else(|| {
+        CliError::Usage("'app pack-interactive' requires --id <APP_ID>".into())
+    })?;
+    let name = name.ok_or_else(|| {
+        CliError::Usage("'app pack-interactive' requires --name <NAME>".into())
+    })?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::PackInteractive {
+            input,
+            app_id,
+            name,
+            slug,
+            version: app_ver,
+            description,
+            kind,
+            category,
+            author,
+            controls_hint,
+            attribution,
+            cover,
+            trust_tier,
             out,
             key,
             key_id,
@@ -2329,5 +2456,55 @@ fn parse_shortcuts(
         other => Err(CliError::Usage(format!(
             "Unknown 'app shortcuts' action '{other}' (expected: list|add|remove)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod pack_interactive_tests {
+    use super::*;
+
+    #[test]
+    fn parses_app_pack_interactive_flags_and_positional() {
+        let args: Vec<String> = vec![
+            "pack-interactive",
+            "world-slices-xl.html",
+            "--id",
+            "io.fabushi.showcase.world-slices-xl",
+            "--name",
+            "World Slices XL",
+            "--kind",
+            "scene3d",
+            "--category",
+            "entertainment",
+            "--out",
+            "world-slices-xl.fapp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut opts = GlobalOptions::from_env();
+        let parsed = parse_app_command(&args, 0, &mut opts, false).expect("parse pack-interactive");
+        match parsed {
+            UnifiedParseOutcome::Command(UnifiedCommand::App {
+                op:
+                    AppOp::Fapp(FappCliOp::PackInteractive {
+                        input,
+                        app_id,
+                        name,
+                        kind,
+                        category,
+                        out,
+                        ..
+                    }),
+            }) => {
+                assert_eq!(input, "world-slices-xl.html");
+                assert_eq!(app_id, "io.fabushi.showcase.world-slices-xl");
+                assert_eq!(name, "World Slices XL");
+                assert_eq!(kind.as_deref(), Some("scene3d"));
+                assert_eq!(category.as_deref(), Some("entertainment"));
+                assert_eq!(out.as_deref(), Some("world-slices-xl.fapp"));
+            }
+            _ => panic!("unexpected parse outcome for app pack-interactive"),
+        }
     }
 }

@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.59.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.59.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "左侧主导航栏全新上线「刷一刷」固定入口（位于「消息」正下方，升级即见），移除顶部繁杂分类栏，聚焦极简全屏沉浸式互动体验流：所有带交互界面的插件（包括「全球法布施」、本地/云端 `.fapp` 3D 场景与游戏、在线 `hostedUrl` Web 游戏及 2D 互动动画）均可零点击门槛直接全屏实时渲染运行。",
+            "正式发布 Fabushi 互动插件、游戏与 3D 资产打包标准（`fabushi.app/v1` 新增 `interactive` 与 `tour` 元数据协议）：统一支持 3D 场景（`scene3d`）、3D/2D 游戏（`game3d`/`game2d`）、2D 动画（`animation2d`）、在线 Web 游戏（`web_game`）及 UI 插件（`ui_plugin`）；内置离线 Three.js r180 核心及 27 个常用扩展模块（`EffectComposer`、`UnrealBloomPass`、`OrbitControls`、`CSM`、`GTAOPass` 等），100% 离线零外部 CDN 依赖运行。",
+            "全新智能自动游览与无缝交互接管引擎（`window.__FABUSHI_TOUR__` + `window.__FABUSHI_SCENE_HOST__`）：含镜头导览轨迹的 3D 场景滑入屏幕即如短视频般自动巡航播放，支持「暂停并交互」「重播」「恢复游览」与音频静音控制；用户拖动或点击画布的瞬间自动暂停游览并将视角控制权无感移交至自由交互模式，滑走时自动暂停音频与动画释放算力。",
+            "插件市场首发上架 106 个经过 Ed25519 签名与安全校验的互动 3D 资产、游戏与动画插件包（领衔作品包括 `World Slices XL` 双引擎版、`World Slices XXL`、`霓虹贪吃蛇` 等），同步支持云端自动同步入库、离线兜底发现、后台按需安装与下一屏预加载，并在插件市场卡片新增 3D/游戏/自动游览徽章与一键「刷一刷体验」直达按钮。",
+            "全面升级 Bot 共创与开发者工具链：新增 `miniapp_package_interactive_asset` 工具、`fabushi-3d-plugin-creator` 内置创作技能，以及 `fabushi app pack-interactive` CLI 命令，支持将 Bot 创作的 3D 场景、小游戏、2D 动画或在线 Web 游戏一键打包为标准插件，即时在「刷一刷」中实机体验并可一键提审上架至 Fabushi 插件市场。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "扩展 Fabushi 本地回环运行时支持多文件 `.fapp` 离线资产服务、SHA-256 校验与跨平台 `fabushi.host.v1` JSON-RPC 桥接（同时覆盖 macOS `WKWebView` 与 Linux/Windows CEF 引擎），并为在线 `hostedUrl` Web 游戏提供独立源隔离容器，同时补齐桌面端 Bot `publish_code_scene` 桥接与服务端 `/api/v1/fabushi/apps/packages/{app_id}/cover` 封面接口。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Promoted Swipe (「刷一刷」) to a fixed primary entry on the left navigation rail directly below Chats and removed the top category filter bar for a distraction-free full-bleed stream: every UI-capable plugin (including Global Dharma, downloadable `.fapp` 3D scenes/games, online `hostedUrl` web games, and 2D interactive animations) now renders live immediately with zero play-button gates.",
+            "Introduced the unified Fabushi Interactive Plugin, Game & 3D Asset Package Standard (`fabushi.app/v1` `interactive` & `tour` schema) covering `scene3d`, `game3d`, `game2d`, `animation2d`, `web_game`, and `ui_plugin` packages, backed by offline-bundled Three.js r180 plus 27 transitive `examples/jsm` addons (`EffectComposer`, `UnrealBloomPass`, `OrbitControls`, `CSM`, `GTAOPass`, etc.) for 100% offline zero-CDN execution.",
+            "Added automatic camera-tour playback with seamless interactive takeover (`window.__FABUSHI_TOUR__` & `window.__FABUSHI_SCENE_HOST__`): 3D worlds with camera trajectories auto-play smoothly on swipe-in with Pause & Interact, Replay, Resume Tour, and audio mute controls, instantly handing camera control to the user on canvas drag/click and cleanly suspending WebAudio and animation frames on swipe-away.",
+            "Seeded the Fabushi Plugin Market with 106 Ed25519-signed, SAST-verified interactive 3D worlds, playable games, and animations led by `World Slices XL` (dual editions), `World Slices XXL`, and `Neon Snake`, complete with automated Cloud VM sync, offline catalog fallback, background on-demand installation + next-card prefetch, interactive badges, and one-click Open in Swipe buttons.",
+            "Upgraded Bot co-creation and developer packaging workflows with the new `miniapp_package_interactive_asset` tool, bundled `fabushi-3d-plugin-creator` skill, Three.js 3D scene starter in `miniapp_scaffold_project`, and `fabushi app pack-interactive` CLI command so Bot-authored 3D assets, games, and web apps package cleanly into standard `.fapp` bundles, surface immediately in Swipe, and publish directly to the Fabushi Plugin Market."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Extended Fabushi's loopback scene runtime to serve SHA-256 verified multi-file `.fapp` packages with cross-platform `fabushi.host.v1` JSON-RPC bridging across macOS `WKWebView` and Linux/Windows CEF, isolated third-party `hostedUrl` web games in dedicated origin-partitioned WebViews, wired Desktop Bot `publish_code_scene`, and added `/api/v1/fabushi/apps/packages/{app_id}/cover` thumbnail delivery and `has_ui`/`swipe_feed` catalog filters."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.58.1",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.58.1",

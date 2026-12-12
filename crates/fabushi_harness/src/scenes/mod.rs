@@ -1,20 +1,29 @@
-//! Unified Fabushi Code Scenes runtime kernel (`fabushi_harness::scenes`).
+//! Unified Fabushi Code Scenes & Interactive `.fapp` Runtime Kernel (`fabushi_harness::scenes`).
 //!
 //! Single authoritative Layer-1 engine shared by Desktop, Server, and Agents:
 //! - Complete offline Three.js r180 ES module pair (`three.module.min.js` + `three.core.min.js`)
+//!   plus 27 transitive `examples/jsm/*` addon modules (`THREE_R180_MIT_LICENSE`)
 //! - Fail-closed URL & HTML bundle validation
-//! - Sandboxed loopback scene runtime server (`127.0.0.1:0` with 128-bit CSPRNG path token)
-//!   supporting live interactive HTML/Canvas/WebGL/Three.js scenes, video toggle, vertical swipe
-//!   bridge events, and JS/WebGL error telemetry
+//! - Sandboxed loopback scene & multi-file `.fapp` runtime server (`127.0.0.1:0` with 128-bit
+//!   CSPRNG path token) supporting live interactive HTML/Canvas/WebGL/WebGPU/Three.js scenes,
+//!   verified offline `.fapp` UI plugins + `fabushi.host.v1` JSON-RPC, video toggle, unified
+//!   Auto-Tour Detection & Seamless Interactive Takeover bridge, and JS/WebGL error telemetry
 //! - Host-verified `fabushi_scene_publish` Bot tool specification & argument validator
 
+pub mod fapp_serve;
 pub mod runtime_html;
 pub mod runtime_server;
 pub mod tools;
+pub mod tour_bridge;
 pub mod vendor;
 
+pub use fapp_serve::{
+    FappRpcHandler, build_fapp_head_bridge_script, build_fapp_loopback_csp,
+    resolve_effective_fapp_playback, rewrite_fapp_html_root_paths, tour_hint_from_manifest,
+};
 pub use runtime_html::{
-    SceneInteractionMode, prepare_scene_html_for_runtime, render_video_stage_html,
+    SceneInteractionMode, prepare_scene_html_for_runtime, prepare_scene_html_with_options,
+    render_video_stage_html, rewrite_threejs_vendor_urls,
 };
 pub use runtime_server::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
@@ -28,9 +37,15 @@ pub use tools::{
     parse_scene_publish_args, parse_scene_tool_call, register_scene_tools_into_catalog,
     scene_tool_specs,
 };
+pub use tour_bridge::{
+    SceneHostBridgeConfig, SceneTourBridgeHint, build_runtime_preload_shim_script,
+    build_scene_host_bridge_script,
+};
 pub use vendor::{
-    THREE_R180_VENDOR_PREFIX, bundled_three_r180_core_js, bundled_three_r180_module_js,
-    resolve_vendor_three_asset, three_core_js_bytes, three_module_js_bytes,
+    BUNDLED_THREE_R180_ADDON_PATHS, THREE_R180_ADDONS_PREFIX, THREE_R180_MIT_LICENSE,
+    THREE_R180_VENDOR_PREFIX, bundled_three_r180_addon_paths, bundled_three_r180_core_js,
+    bundled_three_r180_module_js, resolve_vendor_three_addon, resolve_vendor_three_asset,
+    three_core_js_bytes, three_module_js_bytes,
 };
 
 /// Maximum accepted scene HTML bundle size (2 MiB).

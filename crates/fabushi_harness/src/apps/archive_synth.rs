@@ -399,6 +399,7 @@ pub(super) fn synthesize_agent_plugin_manifest(
         }),
         source_policy: None,
         monetization: None,
+        interactive: None,
     }
 }
 

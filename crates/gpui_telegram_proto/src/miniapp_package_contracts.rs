@@ -710,6 +710,206 @@ pub struct AppMonetizationSpec {
     pub entitlement_lease_secs: Option<i64>,
 }
 
+/// High-level interactive asset taxonomy for Fabushi UI plugins, 3D worlds, games, and animations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveAssetKind {
+    #[default]
+    UiPlugin,
+    #[serde(alias = "scene_3d")]
+    Scene3d,
+    #[serde(alias = "game_3d")]
+    Game3d,
+    #[serde(alias = "game_2d")]
+    Game2d,
+    #[serde(alias = "animation_2d")]
+    Animation2d,
+    WebGame,
+}
+
+impl InteractiveAssetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UiPlugin => "ui_plugin",
+            Self::Scene3d => "scene3d",
+            Self::Game3d => "game3d",
+            Self::Game2d => "game2d",
+            Self::Animation2d => "animation2d",
+            Self::WebGame => "web_game",
+        }
+    }
+
+    pub const fn display_label_zh(self) -> &'static str {
+        match self {
+            Self::UiPlugin => "UI 插件",
+            Self::Scene3d => "3D 场景",
+            Self::Game3d => "3D 游戏",
+            Self::Game2d => "2D 游戏",
+            Self::Animation2d => "2D 动画",
+            Self::WebGame => "在线 Web 游戏",
+        }
+    }
+
+    pub const fn is_3d(self) -> bool {
+        matches!(self, Self::Scene3d | Self::Game3d)
+    }
+
+    pub const fn is_game(self) -> bool {
+        matches!(self, Self::Game3d | Self::Game2d | Self::WebGame)
+    }
+}
+
+/// Primary rendering engine used by an interactive Fabushi plugin or 3D asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveRenderEngine {
+    #[default]
+    Dom,
+    #[serde(alias = "threejs")]
+    ThreeJs,
+    #[serde(alias = "webgl2", alias = "web_gl_2")]
+    WebGl2,
+    #[serde(alias = "webgpu")]
+    WebGpu,
+    #[serde(alias = "canvas_2d")]
+    Canvas2d,
+    WasmUi,
+}
+
+impl InteractiveRenderEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dom => "dom",
+            Self::ThreeJs => "three_js",
+            Self::WebGl2 => "web_gl2",
+            Self::WebGpu => "web_gpu",
+            Self::Canvas2d => "canvas2d",
+            Self::WasmUi => "wasm_ui",
+        }
+    }
+
+    pub const fn is_3d(self) -> bool {
+        matches!(self, Self::ThreeJs | Self::WebGl2 | Self::WebGpu)
+    }
+}
+
+/// Strategy used by the Fabushi runtime to start, loop, pause, and hand off camera tours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraTourMode {
+    #[default]
+    None,
+    AutoDetect,
+    DirectorApi,
+    Hotkey,
+    PlayButton,
+    AutoLoop,
+    CustomHook,
+}
+
+impl CameraTourMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AutoDetect => "auto_detect",
+            Self::DirectorApi => "director_api",
+            Self::Hotkey => "hotkey",
+            Self::PlayButton => "play_button",
+            Self::AutoLoop => "auto_loop",
+            Self::CustomHook => "custom_hook",
+        }
+    }
+}
+
+/// Guided camera trajectory / automated flythrough declaration (`manifest.interactive.tour`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraTourSpec {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub auto_play_on_feed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f32>,
+    #[serde(default)]
+    pub loops: bool,
+    #[serde(default)]
+    pub mode: CameraTourMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_selector: Option<String>,
+    #[serde(default = "default_true")]
+    pub stops_on_user_input: bool,
+}
+
+impl Default for CameraTourSpec {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            auto_play_on_feed: false,
+            duration_secs: None,
+            loops: false,
+            mode: CameraTourMode::None,
+            hotkey: None,
+            trigger_selector: None,
+            pause_selector: None,
+            stops_on_user_input: true,
+        }
+    }
+}
+
+/// Interactive UI plugin, game, and 3D/2D asset metadata (`manifest.interactive`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractivePluginSpec {
+    #[serde(default = "default_true")]
+    pub has_ui: bool,
+    #[serde(default = "default_true")]
+    pub swipe_feed_eligible: bool,
+    #[serde(default)]
+    pub asset_kind: InteractiveAssetKind,
+    #[serde(default)]
+    pub render_engine: InteractiveRenderEngine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_aspect: Option<String>,
+    #[serde(default)]
+    pub offline_ready: bool,
+    #[serde(default)]
+    pub requires_pointer_lock: bool,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_attribution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tour: Option<CameraTourSpec>,
+}
+
+impl Default for InteractivePluginSpec {
+    fn default() -> Self {
+        Self {
+            has_ui: true,
+            swipe_feed_eligible: true,
+            asset_kind: InteractiveAssetKind::UiPlugin,
+            render_engine: InteractiveRenderEngine::Dom,
+            recommended_aspect: None,
+            offline_ready: false,
+            requires_pointer_lock: false,
+            has_audio: false,
+            cover_asset: None,
+            controls_hint: None,
+            source_attribution: None,
+            tour: None,
+        }
+    }
+}
+
 /// Canonical `fabushi.app/v1` manifest embedded as `manifest.json` inside every `.fapp` package.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -762,6 +962,8 @@ pub struct FabushiAppManifestV1 {
     pub source_policy: Option<AppSourcePolicySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monetization: Option<AppMonetizationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<InteractivePluginSpec>,
 }
 
 impl Default for FabushiAppManifestV1 {
@@ -799,6 +1001,7 @@ impl Default for FabushiAppManifestV1 {
             listing: None,
             source_policy: None,
             monetization: None,
+            interactive: None,
         }
     }
 }
@@ -847,6 +1050,37 @@ pub fn capability_to_miniapp_permission(cap: &str) -> Option<MiniAppPermission> 
 }
 
 impl FabushiAppManifestV1 {
+    /// Returns `true` when this manifest exposes a renderable UI surface (backwards-compatible
+    /// with legacy manifests lacking `manifest.interactive`).
+    pub fn has_ui(&self) -> bool {
+        if let Some(spec) = &self.interactive {
+            return spec.has_ui;
+        }
+        self.entry
+            .web_index
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .entry
+                .web_dir
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.distribution_kind == AppDistributionKind::HostedUrl
+            || self
+                .entry
+                .fallback_web_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Returns `true` when this manifest is eligible for the direct "刷一刷" swipe feed.
+    pub fn is_swipe_feed_eligible(&self) -> bool {
+        if let Some(spec) = &self.interactive {
+            return spec.has_ui && spec.swipe_feed_eligible;
+        }
+        self.has_ui()
+    }
+
     /// Projects this `.fapp` manifest into the legacy [`MiniAppManifestDto`] for backward-compatible
     /// launchers, BotFather directories, and existing Desktop/Server surfaces.
     pub fn to_miniapp_manifest_dto(&self, ui_schema: Option<MiniAppUiSchema>) -> MiniAppManifestDto {
@@ -999,6 +1233,7 @@ impl FabushiAppManifestV1 {
             listing: None,
             source_policy: None,
             monetization: None,
+            interactive: None,
         }
     }
 
@@ -1509,6 +1744,25 @@ pub struct AppCatalogItemDto {
     pub source_policy: Option<AppSourcePolicySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monetization: Option<AppMonetizationSpec>,
+    #[serde(default)]
+    pub has_ui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<InteractivePluginSpec>,
+}
+
+impl AppCatalogItemDto {
+    /// Returns `true` when this catalog listing is eligible for direct playback in the "刷一刷" feed.
+    pub fn is_swipe_feed_eligible(&self) -> bool {
+        if let Some(spec) = &self.interactive {
+            return spec.has_ui && spec.swipe_feed_eligible;
+        }
+        self.has_ui
+            || self.distribution_kind == AppDistributionKind::HostedUrl
+            || self
+                .manifest
+                .as_ref()
+                .is_some_and(FabushiAppManifestV1::is_swipe_feed_eligible)
+    }
 }
 
 impl Default for AppCatalogItemDto {
@@ -1553,6 +1807,8 @@ impl Default for AppCatalogItemDto {
             moderation_verdict: None,
             source_policy: None,
             monetization: None,
+            has_ui: false,
+            interactive: None,
         }
     }
 }
@@ -2088,6 +2344,101 @@ mod tests {
             )
             .unwrap(),
             shortcuts
+        );
+    }
+
+    #[test]
+    fn interactive_plugin_spec_and_catalog_round_trip() {
+        let legacy = FabushiAppManifestV1 {
+            id: "com.fabushi.global-dharma".to_string(),
+            slug: "global-dharma".to_string(),
+            name: "Global Dharma".to_string(),
+            entry: AppEntrypointsSpec {
+                web_index: Some("ui/web/index.html".to_string()),
+                ..AppEntrypointsSpec::default()
+            },
+            ..FabushiAppManifestV1::default()
+        };
+        assert!(legacy.has_ui());
+        assert!(legacy.is_swipe_feed_eligible());
+
+        let headless = FabushiAppManifestV1::default();
+        assert!(!headless.has_ui());
+        assert!(!headless.is_swipe_feed_eligible());
+
+        let hosted = FabushiAppManifestV1 {
+            distribution_kind: AppDistributionKind::HostedUrl,
+            ..FabushiAppManifestV1::default()
+        };
+        assert!(hosted.has_ui());
+        assert!(hosted.is_swipe_feed_eligible());
+
+        let spec = InteractivePluginSpec {
+            has_ui: true,
+            swipe_feed_eligible: true,
+            asset_kind: InteractiveAssetKind::Scene3d,
+            render_engine: InteractiveRenderEngine::ThreeJs,
+            recommended_aspect: Some("16:9".to_string()),
+            offline_ready: true,
+            requires_pointer_lock: false,
+            has_audio: true,
+            cover_asset: Some("assets/cover.png".to_string()),
+            controls_hint: Some("Drag to orbit".to_string()),
+            source_attribution: Some("RezAIT00/agent-demos".to_string()),
+            tour: Some(CameraTourSpec {
+                supported: true,
+                auto_play_on_feed: true,
+                duration_secs: Some(100.0),
+                loops: true,
+                mode: CameraTourMode::DirectorApi,
+                hotkey: Some("KeyT".to_string()),
+                trigger_selector: None,
+                pause_selector: None,
+                stops_on_user_input: true,
+            }),
+        };
+        let manifest = FabushiAppManifestV1 {
+            id: "io.fabushi.showcase.world-slices-xl".to_string(),
+            slug: "world-slices-xl".to_string(),
+            name: "World Slices XL".to_string(),
+            interactive: Some(spec.clone()),
+            ..FabushiAppManifestV1::default()
+        };
+        let wire = serde_json::to_value(&manifest).expect("serialize interactive manifest");
+        assert_eq!(wire["interactive"]["hasUi"], true);
+        assert_eq!(wire["interactive"]["assetKind"], "scene3d");
+        assert_eq!(wire["interactive"]["renderEngine"], "three_js");
+        assert_eq!(wire["interactive"]["tour"]["durationSecs"], 100.0);
+        assert_eq!(wire["interactive"]["tour"]["mode"], "director_api");
+        assert_eq!(wire["interactive"]["tour"]["stopsOnUserInput"], true);
+        let decoded: FabushiAppManifestV1 = serde_json::from_value(wire).expect("decode");
+        assert_eq!(decoded, manifest);
+
+        // Compact aliases (`threejs`, `webgl2`, `webgpu`) deserialize cleanly.
+        let compact: InteractivePluginSpec = serde_json::from_str(
+            r#"{"assetKind":"game3d","renderEngine":"webgl2","tour":{"supported":true,"mode":"hotkey"}}"#,
+        )
+        .expect("compact alias");
+        assert_eq!(compact.asset_kind, InteractiveAssetKind::Game3d);
+        assert_eq!(compact.render_engine, InteractiveRenderEngine::WebGl2);
+        assert!(compact.has_ui && compact.swipe_feed_eligible);
+        assert!(compact.tour.as_ref().unwrap().stops_on_user_input);
+
+        let catalog_item = AppCatalogItemDto {
+            id: manifest.id.clone(),
+            slug: manifest.slug.clone(),
+            name: manifest.name.clone(),
+            has_ui: true,
+            interactive: Some(spec),
+            ..AppCatalogItemDto::default()
+        };
+        assert!(catalog_item.is_swipe_feed_eligible());
+        let item_wire = serde_json::to_value(&catalog_item).expect("serialize catalog item");
+        assert_eq!(item_wire["hasUi"], true);
+        assert_eq!(item_wire["interactive"]["assetKind"], "scene3d");
+        assert_eq!(
+            serde_json::from_value::<AppCatalogItemDto>(item_wire).expect("roundtrip catalog item"),
+            catalog_item
         );
     }
 }

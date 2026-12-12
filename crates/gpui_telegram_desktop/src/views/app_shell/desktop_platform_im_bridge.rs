@@ -10,6 +10,7 @@ use fabushi_harness::feed::goods_tools::{
     parse_goods_create_args, parse_goods_delete_args, parse_goods_list_args,
     parse_goods_update_args, validate_goods_image_url,
 };
+use fabushi_harness::scenes::tools::parse_scene_publish_args;
 use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
 use gpui_telegram_agent::hermes::toolsets::{BoxFuture, PlatformImBridge, PlatformImCaller};
 use gpui_telegram_client::net::api_community::validate_and_normalize_actor_id;
@@ -1763,6 +1764,85 @@ impl DesktopPlatformImBridge {
             "deleted": resp.deleted,
         }))
     }
+
+    async fn execute_desktop_publish_code_scene(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+    ) -> Result<Value, String> {
+        let parsed = parse_scene_publish_args(args)?;
+        let Some(token) = self
+            .client
+            .token()
+            .filter(|t| !t.trim().is_empty())
+        else {
+            return Err(
+                "Sign in required to execute PlatformIm tool 'fabushi_scene_publish' on desktop (no active session token)"
+                    .to_string(),
+            );
+        };
+        let (author_kind, author_bot_id_str, _author_name) = self.resolve_shop_seller_fields(caller);
+        let author_bot_id = author_bot_id_str
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&id| id > 0);
+        let runtime_kind =
+            gpui_telegram_proto::fabushi_scenes_contracts::CodeSceneRuntimeKind::parse_str(
+                &parsed.runtime_kind,
+            )
+            .unwrap_or_default();
+        let visibility = gpui_telegram_proto::moderation_contracts::ContentVisibility::parse(
+            &parsed.visibility,
+        )
+        .unwrap_or(gpui_telegram_proto::moderation_contracts::ContentVisibility::Public);
+        let req = gpui_telegram_proto::fabushi_scenes_contracts::CreateCodeSceneRequest {
+            author_kind,
+            author_bot_id,
+            author_avatar_shape: None,
+            author_avatar_url: None,
+            title: parsed.title,
+            subtitle: parsed.subtitle,
+            description: parsed.description,
+            slug: None,
+            runtime_kind,
+            aspect_ratio: parsed.aspect_ratio,
+            duration_secs: parsed.duration_secs,
+            tags: parsed.tags,
+            controls_hint: parsed.controls_hint,
+            tech_stack: parsed.tech_stack,
+            html_bundle: parsed.html_bundle,
+            video_url: parsed.video_url,
+            cover_image_url: parsed.cover_image_url,
+            source_repo_url: parsed.source_repo_url,
+            visibility,
+        };
+        let resp = self
+            .client
+            .scenes()
+            .publish_scene(&token, &req)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(ref tx) = self.event_tx {
+            let _ = tx.send(DesktopCommunityBridgeEvent {
+                event_kind: "code_scene_published".to_string(),
+                community_id: None,
+                post_id: Some(resp.scene.id.clone()),
+                comment_id: None,
+                actor_id: Some(resp.scene.author_actor_id.clone()),
+                payload_json: serde_json::to_string(&resp.scene).unwrap_or_default(),
+                timestamp_ms: Utc::now().timestamp_millis(),
+            });
+        }
+        Ok(json!({
+            "success": true,
+            "scene_id": resp.scene.id,
+            "slug": resp.scene.slug,
+            "title": resp.scene.title,
+            "visibility": resp.scene.visibility.as_str(),
+            "moderation_status": resp.scene.moderation_status,
+            "scene": resp.scene,
+        }))
+    }
 }
 
 /// Returns `true` when `tool_name` is handled natively by `DesktopPlatformImBridge` (excluding
@@ -1792,6 +1872,7 @@ pub fn is_supported_desktop_im_tool(tool_name: &str) -> bool {
                 | "create_book"
                 | "create_music"
                 | "create_game"
+                | "fabushi_scene_publish"
                 | "fabushi_goods_create"
                 | "fabushi_goods_update"
                 | "fabushi_goods_list"
@@ -3433,6 +3514,14 @@ impl PlatformImBridge for DesktopPlatformImBridge {
         caller: PlatformImCaller,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { self.execute_desktop_shop_delete(args, &caller).await })
+    }
+
+    fn publish_code_scene<'a>(
+        &'a self,
+        args: &'a Value,
+        caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.execute_desktop_publish_code_scene(args, &caller).await })
     }
 }
 

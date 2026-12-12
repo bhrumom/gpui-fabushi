@@ -1268,6 +1268,37 @@ origin: bundled
 3. Use `fabushi_goods_update` for price, stock, description, visibility, or shelf-status updates, `fabushi_goods_list` to verify live inventory, and `fabushi_goods_delete` when removing an item by exact `goods_id`.
 4. Always confirm the verified `goods_id`, formatted price, stock, visibility, and status in your final answer.
 "#,
+    r#"---
+name: fabushi-3d-plugin-creator
+description: "Create, package, preview, and publish interactive 3D Scenes, 3D/2D Games, 2D Animations, and UI Plugins conforming to the Fabushi Interactive Plugin Standard (fabushi.app/v1) for Plugin Market and 刷一刷."
+platforms: [macos, linux, windows]
+toolsets: [core, file, skills]
+tags: [fabushi, 3d, threejs, webgl, scene3d, game3d, game2d, animation2d, plugin, miniapp, swipe, 3D场景, 3D资产, 3D游戏, 2D动画, 插件包, 刷一刷, 游览轨迹, 插件市场]
+version: "1.0.0"
+origin: bundled
+---
+
+# Fabushi 3D & Interactive Plugin Creator
+
+Follow the canonical Fabushi Interactive Plugin, Game & 3D Asset Standard (`fabushi.app/v1`):
+
+## 1. Choose the Right Asset Kind & Distribution Track
+- **`fappBundle` (Downloadable offline-ready `.fapp` archive)**: use for interactive 3D scenes (`asset_kind="scene3d"`), 3D games (`"game3d"`), 2D games (`"game2d"`), 2D animations (`"animation2d"`), or rich UI plugins (`"ui_plugin"`). `logic/plugin.wasm` is optional; pure HTML/JS/WebGL/Three.js packages with `entry.webIndex = "ui/web/index.html"` run natively.
+- **`hostedUrl` (Online Web App / Web Game)**: use for live public HTTPS web games (`asset_kind="web_game"`). Provide `hosted_url` to `miniapp_package_interactive_asset` (for domains you own, verify ownership before public listing; otherwise save as a personal shortcut).
+
+## 2. Offline Three.js r180 & Guided Camera Tour Contract
+- Import Three.js via importmap pointing to `/vendor/three@0.180.0/build/three.module.js` and `/vendor/three@0.180.0/examples/jsm/` (served 100% offline by Fabushi's loopback runtime; CDN jsDelivr `three@*` URLs are also rewritten automatically during packaging). Keep zero unlisted external hosts so `offlineReady: true` holds.
+- For 3D worlds and camera-driven experiences, implement the standard `window.__FABUSHI_TOUR__` contract so `刷一刷` auto-plays a cinematic guided tour and seamlessly hands control to the user on drag/click:
+  - `window.__FABUSHI_TOUR__ = { start(), pause(), resume(), stop(), isPlaying(), duration }`
+  - Automatically pause/yield tour control (`stopsOnUserInput: true`) on `pointerdown`/`mousedown`/`wheel` when the user takes over the camera, and respond to `fabushi:scene-command` events (`tour_start`, `tour_pause`, `tour_resume`, `tour_restart`, `suspend`).
+
+## 3. End-to-End Authoring, Packaging & Publishing Flow
+1. **Scaffold (optional for multi-file projects)**: call `miniapp_scaffold_project` with `slug`, `name`, `description`, `category` (`"entertainment"` for 3D worlds/animations, `"game"` for playable games, `"education"` for visualizations, `"tool"` for interactive utilities), and `asset_kind` (`"scene3d"` | `"game3d"` | `"game2d"` | `"animation2d"` | `"ui_plugin"`). Customize `ui/web/index.html` and assets using `read_file`/`write_file`/`patch`.
+2. **Package & Preview into `刷一刷`**: call `miniapp_package_interactive_asset` with either `html_content` (single-file 3D/game/animation HTML), `project_dir` (multi-file workspace), or `hosted_url` (online web game), plus `slug`, `name`, `description`, optional `category`, `asset_kind`, `controls_hint`, `preview_install: true`, and optional `publish: true` + `visibility: "public" | "private"`.
+   - Packaging automatically detects `interactive` & `tour` metadata, rewrites Three.js CDN URLs to offline `/vendor/three@0.180.0/`, builds a verified `.fapp` bundle, and installs it locally so it appears **immediately** in `刷一刷` with zero-click live rendering.
+3. **Publish to Plugin Market**: pass `publish: true` on `miniapp_package_interactive_asset` (or call `miniapp_prepare_submission` -> `miniapp_request_official_review(draft_id, auto_publish=true, visibility="public"|"private")`) to list it in the Fabushi Plugin Market and `刷一刷`.
+4. Always report the verified `app_id`, `slug`, `asset_kind`, `tour` detection status, local `.fapp` path, preview status, and submission/market status to the user.
+"#,
 ];
 
 #[cfg(test)]
@@ -1285,6 +1316,7 @@ mod tests {
             "fabushi-music-composer",
             "fabushi-game-miniapp-studio",
             "fabushi-shop-goods-manager",
+            "fabushi-3d-plugin-creator",
         ] {
             let doc = mgr
                 .skill_view(skill_name)

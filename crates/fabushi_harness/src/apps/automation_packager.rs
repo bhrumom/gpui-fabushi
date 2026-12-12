@@ -741,6 +741,7 @@ pub fn package_automation_plugin(
         }),
         source_policy: None,
         monetization: None,
+        interactive: None,
     };
 
     let mut builder = FappPackageBuilder::new(manifest)?;

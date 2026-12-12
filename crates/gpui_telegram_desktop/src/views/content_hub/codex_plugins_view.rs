@@ -1267,6 +1267,117 @@ fn render_plugin_import_preview_card(
         )
 }
 
+fn interactive_swipe_badge_from_proto(
+    spec: Option<&gpui_telegram_proto::miniapp_package_contracts::InteractivePluginSpec>,
+    distribution_kind: gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind,
+    category: &str,
+    lang: &str,
+) -> Option<String> {
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppDistributionKind, CameraTourMode, InteractiveAssetKind,
+    };
+
+    if let Some(s) = spec {
+        let base = match s.asset_kind {
+            InteractiveAssetKind::Scene3d => tr_str(lang, "3D 场景", "3D Scene"),
+            InteractiveAssetKind::Game3d => tr_str(lang, "3D 游戏", "3D Game"),
+            InteractiveAssetKind::Game2d => tr_str(lang, "2D 游戏", "2D Game"),
+            InteractiveAssetKind::Animation2d => tr_str(lang, "2D 动画", "2D Animation"),
+            InteractiveAssetKind::WebGame => tr_str(lang, "在线 Web 游戏", "Web Game"),
+            InteractiveAssetKind::UiPlugin => {
+                if distribution_kind == AppDistributionKind::HostedUrl {
+                    tr_str(lang, "在线 Web 应用", "Web App")
+                } else {
+                    tr_str(lang, "UI 插件", "UI Plugin")
+                }
+            }
+        };
+        let has_tour = s
+            .tour
+            .as_ref()
+            .is_some_and(|t| t.supported && t.mode != CameraTourMode::None);
+        return Some(if has_tour {
+            format!("{base} · {}", tr_str(lang, "含自动游览", "Auto Tour"))
+        } else {
+            base.to_string()
+        });
+    }
+    if distribution_kind == AppDistributionKind::HostedUrl && category.eq_ignore_ascii_case("game")
+    {
+        return Some(tr_str(lang, "在线 Web 游戏", "Web Game").to_string());
+    }
+    None
+}
+
+fn interactive_swipe_badge_from_harness(
+    spec: Option<&fabushi_harness::apps::InteractivePluginSpec>,
+    lang: &str,
+) -> Option<String> {
+    let s = spec?;
+    let base = match s.asset_kind {
+        fabushi_harness::apps::InteractiveAssetKind::Scene3d => tr_str(lang, "3D 场景", "3D Scene"),
+        fabushi_harness::apps::InteractiveAssetKind::Game3d => tr_str(lang, "3D 游戏", "3D Game"),
+        fabushi_harness::apps::InteractiveAssetKind::Game2d => tr_str(lang, "2D 游戏", "2D Game"),
+        fabushi_harness::apps::InteractiveAssetKind::Animation2d => {
+            tr_str(lang, "2D 动画", "2D Animation")
+        }
+        fabushi_harness::apps::InteractiveAssetKind::WebGame => {
+            tr_str(lang, "在线 Web 游戏", "Web Game")
+        }
+        fabushi_harness::apps::InteractiveAssetKind::UiPlugin => {
+            tr_str(lang, "UI 插件", "UI Plugin")
+        }
+    };
+    let has_tour = s.tour.as_ref().is_some_and(|t| {
+        t.supported && t.mode != fabushi_harness::apps::CameraTourMode::None
+    });
+    Some(if has_tour {
+        format!("{base} · {}", tr_str(lang, "含自动游览", "Auto Tour"))
+    } else {
+        base.to_string()
+    })
+}
+
+fn render_swipe_experience_chip(
+    id: impl Into<ElementId>,
+    app_id: String,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContentHubWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(8.5))
+        .py(px(3.5))
+        .rounded(px(999.0))
+        .bg(rgba(0xFE2C551E))
+        .border_1()
+        .border_color(rgba(0xFE2C5555))
+        .hover(|s| s.bg(rgba(0xFE2C5532)))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if pal.mode.is_dark() {
+            rgb(0xFDA4AF)
+        } else {
+            ob.accent()
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_this, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(ContentHubEvent::OpenCreationDetail {
+                    section: ContentHubSection::AppStore,
+                    creation_id: app_id.clone(),
+                    action: Some("open_in_swipe_feed".to_string()),
+                });
+            }),
+        )
+        .child(tr_str(lang, "刷一刷体验", "Swipe"))
+        .into_any_element()
+}
+
 fn render_installed_fapp_plugin_row(
     rec: &InstalledAppRecord,
     pal: TdesktopThemePalette,
@@ -1274,9 +1385,14 @@ fn render_installed_fapp_plugin_row(
     cx: &mut Context<ContentHubWorkspace>,
 ) -> AnyElement {
     let app_id = rec.app_id.clone();
-    let has_ui = installed_fapp_has_ui(rec);
+    let app_id_swipe = rec.app_id.clone();
+    let has_ui = installed_fapp_has_ui(rec) || rec.manifest.is_swipe_feed_eligible();
     let badge = if rec.status != InstalledAppStatus::Active {
         Some(tr_str(lang, "已停用", "Disabled").to_string())
+    } else if let Some(ib) =
+        interactive_swipe_badge_from_harness(rec.manifest.interactive.as_ref(), lang)
+    {
+        Some(ib)
     } else if installed_fapp_is_zero_token(rec) {
         Some("0-Token".to_string())
     } else {
@@ -1293,6 +1409,23 @@ fn render_installed_fapp_plugin_row(
         0x22C55E,
         pal,
     );
+    let trailing: AnyElement = if has_ui && rec.status == InstalledAppStatus::Active {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(render_swipe_experience_chip(
+                SharedString::from(format!("codex-installed-swipe-{}", rec.app_id)),
+                app_id_swipe,
+                pal,
+                lang,
+                cx,
+            ))
+            .child(render_trailing_check(pal))
+            .into_any_element()
+    } else {
+        render_trailing_check(pal).into_any_element()
+    };
 
     render_codex_item_row(
         SharedString::from(format!("codex-installed-plugin-{}", rec.app_id)),
@@ -1300,7 +1433,7 @@ fn render_installed_fapp_plugin_row(
         rec.name.clone(),
         badge,
         desc,
-        render_trailing_check(pal).into_any_element(),
+        trailing,
         pal,
         move |_this, cx| {
             if has_ui {
@@ -1331,7 +1464,21 @@ fn render_catalog_fapp_plugin_row(
     let ver_row = item.version.clone();
     let app_id_btn = item.id.clone();
     let ver_btn = item.version.clone();
-    let badge = if installed {
+    let app_id_swipe = item.id.clone();
+    let swipe_eligible = item.is_swipe_feed_eligible();
+    let interactive_badge = interactive_swipe_badge_from_proto(
+        item.interactive.as_ref(),
+        item.distribution_kind,
+        &item.category,
+        lang,
+    );
+    let badge = if let Some(ib) = interactive_badge {
+        if installed {
+            Some(format!("{ib} · {}", tr_str(lang, "已安装", "Installed")))
+        } else {
+            Some(ib)
+        }
+    } else if installed {
         Some(tr_str(lang, "已安装", "Installed").to_string())
     } else {
         Some(format!("v{}", item.version))
@@ -1347,7 +1494,7 @@ fn render_catalog_fapp_plugin_row(
         0x6366F1,
         pal,
     );
-    let trailing: AnyElement = if installed {
+    let trailing_primary: AnyElement = if installed {
         render_trailing_check(pal).into_any_element()
     } else {
         render_trailing_plus_btn(
@@ -1362,6 +1509,23 @@ fn render_catalog_fapp_plugin_row(
             cx,
         )
         .into_any_element()
+    };
+    let trailing: AnyElement = if swipe_eligible {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(render_swipe_experience_chip(
+                SharedString::from(format!("codex-fapp-swipe-{}", item.id)),
+                app_id_swipe,
+                pal,
+                lang,
+                cx,
+            ))
+            .child(trailing_primary)
+            .into_any_element()
+    } else {
+        trailing_primary
     };
 
     render_codex_item_row(
@@ -1783,6 +1947,7 @@ fn render_hosted_catalog_app_row(
 ) -> AnyElement {
     let item_row = item.clone();
     let item_btn = item.clone();
+    let app_id_swipe = item.id.clone();
     let desc = if !item.description.trim().is_empty() {
         item.description.clone()
     } else {
@@ -1791,13 +1956,20 @@ fn render_hosted_catalog_app_row(
             .map(|h| h.canonical_origin.clone())
             .unwrap_or_else(|| tr_str(lang, "在线小程序应用", "Online web mini-app").to_string())
     };
+    let badge = interactive_swipe_badge_from_proto(
+        item.interactive.as_ref(),
+        item.distribution_kind,
+        &item.category,
+        lang,
+    )
+    .or_else(|| Some(tr_str(lang, "在线 Web 应用", "Web App").to_string()));
     let icon = render_emoji_or_icon_tile(
         item.icon_emoji.as_deref(),
         IconName::CommunityGlobe,
         0x3B82F6,
         pal,
     );
-    let trailing: AnyElement = if installed {
+    let trailing_primary: AnyElement = if installed {
         render_trailing_check(pal).into_any_element()
     } else {
         render_trailing_plus_btn(
@@ -1810,12 +1982,25 @@ fn render_hosted_catalog_app_row(
         )
         .into_any_element()
     };
+    let trailing = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(render_swipe_experience_chip(
+            SharedString::from(format!("codex-hosted-swipe-{}", item.id)),
+            app_id_swipe,
+            pal,
+            lang,
+            cx,
+        ))
+        .child(trailing_primary)
+        .into_any_element();
 
     render_codex_item_row(
         SharedString::from(format!("codex-hosted-row-{}", item.id)),
         icon,
         item.name.clone(),
-        Some(tr_str(lang, "小程序", "Mini App").to_string()),
+        badge,
         desc,
         trailing,
         pal,

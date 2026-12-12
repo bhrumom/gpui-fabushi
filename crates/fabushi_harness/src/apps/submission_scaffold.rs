@@ -248,6 +248,7 @@ pub fn scaffold_miniapp_project(
         }),
         source_policy: None,
         monetization: None,
+        interactive: None,
     };
     validate_manifest(&manifest)?;
 

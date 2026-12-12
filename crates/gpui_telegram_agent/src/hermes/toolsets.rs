@@ -5134,6 +5134,22 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "AI审核",
         "官方审核",
         "私密发布",
+        "3D场景",
+        "3d场景",
+        "3D资产",
+        "3d资产",
+        "3D游戏",
+        "3d游戏",
+        "3D世界",
+        "插件包",
+        "刷一刷",
+        "游览轨迹",
+        "导览",
+        "2D动画",
+        "2d动画",
+        "打包插件",
+        "上架市场",
+        "插件市场",
     ];
     if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
         return true;
@@ -5174,6 +5190,19 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "puzzle",
         "canvas game",
         "html5 game",
+        "3d scene",
+        "3d asset",
+        "3d game",
+        "3d world",
+        "world slice",
+        "three.js",
+        "threejs",
+        "2d animation",
+        "camera tour",
+        "package plugin",
+        "interactive asset",
+        "swipe feed",
+        "miniapp_package_interactive_asset",
     ];
     EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
@@ -5719,6 +5748,42 @@ pub fn build_progressive_tool_catalog(
                         "发布场景",
                         "动态",
                         "视界",
+                    ]
+                    .into_iter()
+                    .map(ToString::to_string),
+                );
+            }
+            "miniapp_package_interactive_asset" => {
+                tags.extend(
+                    [
+                        "miniapp",
+                        "fapp",
+                        "plugin",
+                        "3d",
+                        "scene3d",
+                        "game3d",
+                        "game2d",
+                        "animation2d",
+                        "ui_plugin",
+                        "web_game",
+                        "threejs",
+                        "webgl",
+                        "webgl2",
+                        "webgpu",
+                        "tour",
+                        "swipe",
+                        "package",
+                        "publish",
+                        "3D场景",
+                        "3D资产",
+                        "3D游戏",
+                        "2D动画",
+                        "插件包",
+                        "打包插件",
+                        "刷一刷",
+                        "游览轨迹",
+                        "上架市场",
+                        "插件市场",
                     ]
                     .into_iter()
                     .map(ToString::to_string),

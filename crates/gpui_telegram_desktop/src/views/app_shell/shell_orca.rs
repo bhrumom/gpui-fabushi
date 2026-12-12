@@ -124,10 +124,17 @@ impl AppShell {
             } => {
                 self.return_from_browser_to_chat(*open_browser_side_panel, cx);
             }
-            BrowserWorkspaceEvent::SendDockMessage { text } => {
+            BrowserWorkspaceEvent::SendDockMessage {
+                text,
+                agent_context,
+            } => {
                 let trimmed = text.trim().to_string();
                 if !trimmed.is_empty() {
-                    self.append_outgoing_text(trimmed, cx);
+                    self.append_outgoing_text_with_agent_context(
+                        trimmed,
+                        agent_context.clone(),
+                        cx,
+                    );
                     self.sync_browser_dock_context(cx);
                 }
             }

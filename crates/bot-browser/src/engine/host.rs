@@ -5347,6 +5347,14 @@ impl CefEngineHost {
         self.wake();
     }
 
+    pub fn highlight_node(&self, tab_id: u64, backend_node_id: Option<i64>) {
+        self.send(HostMsg::HighlightNode {
+            tab_id,
+            backend_node_id,
+        });
+        self.wake();
+    }
+
     pub fn find(&self, tab_id: u64, query: &str, forward: bool, find_next: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {

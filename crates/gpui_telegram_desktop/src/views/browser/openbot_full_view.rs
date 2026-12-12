@@ -1919,37 +1919,34 @@ impl BrowserWorkspace {
             );
         }
 
-        // 3. Main Floating Glass Composer Pill (`image_2.png`: `[avatar] 发消息给 New agent   ⌄  [↑]`)
+        // 3. Main Floating Glass Composer Pill (with optional removable Selected Elements strip)
         let dock_focused = self.active_input == ActiveBrowserInput::BrowserDockInput;
-        let has_draft = !self.dock.draft.trim().is_empty();
-        let show_stop = self.dock.working && !has_draft;
-        let placeholder = if is_zh {
+        let has_picked = !self.dock.picked_elements.is_empty();
+        let has_content = self.dock.has_pending_input();
+        let show_stop = self.dock.working && !has_content;
+        let placeholder = if has_picked {
+            if is_zh {
+                "描述想对已选元素做什么，或直接发送…".to_string()
+            } else {
+                "Ask about selected elements, or press Enter…".to_string()
+            }
+        } else if is_zh {
             format!("发消息给 {}", self.dock.active_agent.name)
         } else {
             format!("Message {}", self.dock.active_agent.name)
         };
 
-        let send_btn_bg = if show_stop || has_draft {
+        let send_btn_bg = if show_stop || has_content {
             ob.surface_light()
         } else {
             soft_rgba(ob.surface_light(), 0.72)
         };
 
-        let composer_pill = div()
-            .id("browser-dock-composer-pill")
+        let input_row = div()
             .w_full()
-            .h(px(44.0))
+            .h(px(if has_picked { 42.0 } else { 44.0 }))
             .pl(px(10.0))
             .pr(px(6.0))
-            .rounded_full()
-            .bg(glass_bg)
-            .border_1()
-            .border_color(if dock_focused {
-                ob.border_strong_hairline()
-            } else {
-                glass_border
-            })
-            .shadow_lg()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -2053,6 +2050,171 @@ impl BrowserWorkspace {
                         ob.text_on_light(),
                     )),
             );
+
+        let composer_pill = if has_picked {
+            let mut chips_row = div()
+                .id("browser-dock-picked-elements")
+                .w_full()
+                .px(px(10.0))
+                .pt(px(8.0))
+                .pb(px(4.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
+
+            for (idx, item) in self.dock.picked_elements.iter().enumerate() {
+                let (kind_label, preview_opt) =
+                    crate::views::browser::format_picked_element_chip(&item.element, is_zh);
+                let tab_id = item.element.tab_id;
+                let backend_node_id = item.element.backend_node_id;
+                let chip = div()
+                    .id(("browser-dock-picked-chip", idx))
+                    .h(px(26.0))
+                    .max_w(px(270.0))
+                    .pl(px(8.0))
+                    .pr(px(5.0))
+                    .rounded_full()
+                    .bg(soft_rgba(ob.accent(), 0.14))
+                    .border_1()
+                    .border_color(soft_rgba(ob.accent(), 0.34))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, _cx| {
+                        if *hovered {
+                            this.cef_host.highlight_node(tab_id, Some(backend_node_id));
+                        } else {
+                            this.cef_host.highlight_node(tab_id, None);
+                        }
+                    }))
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::SelectElement,
+                        12.0,
+                        ob.accent_text(),
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.accent_text())
+                            .child(kind_label),
+                    )
+                    .when_some(preview_opt, |pill, preview| {
+                        pill.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .child("·"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_primary())
+                                .child(preview),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("browser-dock-picked-remove", idx))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(soft_rgba(ob.accent(), 0.24)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.remove_dock_picked_element(idx, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(openbot_browser_icon(
+                                OpenBotBrowserIcon::CloseX,
+                                10.0,
+                                ob.text_secondary(),
+                            )),
+                    );
+                chips_row = chips_row.child(chip);
+            }
+
+            if self.dock.picked_elements.len() >= 2 {
+                chips_row = chips_row.child(
+                    div()
+                        .id("browser-dock-picked-clear")
+                        .ml_auto()
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_muted())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_dock_picked_elements(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(if is_zh { "清空" } else { "Clear" }),
+                );
+            }
+
+            div()
+                .id("browser-dock-composer-pill")
+                .w_full()
+                .rounded(px(20.0))
+                .bg(glass_bg)
+                .border_1()
+                .border_color(if dock_focused {
+                    ob.border_strong_hairline()
+                } else {
+                    glass_border
+                })
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(chips_row)
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .child(div().w_full().h(px(1.0)).bg(ob.border_hairline())),
+                )
+                .child(input_row)
+        } else {
+            div()
+                .id("browser-dock-composer-pill")
+                .w_full()
+                .h(px(44.0))
+                .rounded_full()
+                .bg(glass_bg)
+                .border_1()
+                .border_color(if dock_focused {
+                    ob.border_strong_hairline()
+                } else {
+                    glass_border
+                })
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .child(input_row)
+        };
 
         stack.child(composer_pill)
     }

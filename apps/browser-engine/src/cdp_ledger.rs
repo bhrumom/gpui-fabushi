@@ -527,6 +527,17 @@ pub enum CdpPending {
     /// Host-bridged text Copy/Cut (`menu_extras.rs`): isolated world then DOM selection read.
     CopySelectionWorld { cut: bool, session_id: Option<String> },
     CopySelectionRead { cut: bool },
+    /// User-initiated element picker (`engine/picks.rs`): resolves `backendNodeId` into semantic
+    /// role, accessible name, visible text, CSS selector, and bounding rect via internal CDP.
+    PickResolve { eref: String, backend_node_id: i64, session_id: Option<String> },
+    PickInspect { eref: String, backend_node_id: i64, session_id: Option<String>, object_id: String },
+    PickDescribe { eref: String, backend_node_id: i64, session_id: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPick {
+    pub backend_node_id: i64,
+    pub session_id: Option<String>,
 }
 
 pub struct PendingClear {
@@ -545,7 +556,7 @@ wrap_dev_tools_message_observer! {
         preview: Option<Arc<crate::preview::PreviewGrant>>,
         snap: Arc<Mutex<TabSnapshot>>,
         id_map: Arc<Mutex<HashMap<i32, CdpPending>>>,
-        internal_picked: Arc<Mutex<Vec<i64>>>,
+        internal_picked: Arc<Mutex<Vec<PendingPick>>>,
         pending_clears: Arc<Mutex<Vec<PendingClear>>>,
         cdp_ledger: Arc<Mutex<crate::cdp_ledger::EngineCdpLedger>>,
         passkeys: Arc<crate::passkeys::TabPasskeyGate>,
@@ -671,6 +682,21 @@ wrap_dev_tools_message_observer! {
                 }
                 return;
             }
+            if matches!(
+                pending,
+                CdpPending::PickResolve { .. }
+                    | CdpPending::PickInspect { .. }
+                    | CdpPending::PickDescribe { .. }
+            ) {
+                let fits = result.is_some_and(|b| b.len() <= crate::engine::picks::MAX_PICK_CDP_BYTES);
+                let val = if success != 0 && fits {
+                    result.and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                } else {
+                    None
+                };
+                self.pick_inspect_step(browser.as_deref(), pending, val.as_ref());
+                return;
+            }
             // Guard 1b (reply-side choke point): re-check committed origin uniformly before ANY
             // `CdpPending` variant (`Raw`, `CookieCount`, `ClearSite`) leaves the engine.
             let (CdpPending::Raw { request_id, .. }
@@ -713,7 +739,10 @@ wrap_dev_tools_message_observer! {
                 | CdpPending::CopyImageWorld { .. }
                 | CdpPending::CopyImageEncode
                 | CdpPending::CopySelectionWorld { .. }
-                | CdpPending::CopySelectionRead { .. } => unreachable!(),
+                | CdpPending::CopySelectionRead { .. }
+                | CdpPending::PickResolve { .. }
+                | CdpPending::PickInspect { .. }
+                | CdpPending::PickDescribe { .. } => unreachable!(),
                 CdpPending::CookieCount(req_id) => {
                     let count = val.get("cookies").and_then(Value::as_array).map_or(0, Vec::len);
                     let _ = self.out_tx.send(EngineMsg::CdpResponse {
@@ -896,6 +925,16 @@ wrap_dev_tools_message_observer! {
                     }
                     return 1;
                 }
+                if let Some(
+                    step @ (CdpPending::PickResolve { .. }
+                    | CdpPending::PickInspect { .. }
+                    | CdpPending::PickDescribe { .. }),
+                ) = pending
+                {
+                    let val = (ok && raw.len() <= crate::engine::picks::MAX_PICK_CDP_BYTES).then_some(&payload);
+                    self.pick_inspect_step(browser.as_deref(), step, val);
+                    return 1;
+                }
                 let Some(CdpPending::Raw { request_id, max_bytes, typed, reach, .. }) = pending else {
                     return 0;
                 };
@@ -920,7 +959,17 @@ wrap_dev_tools_message_observer! {
             if method == "Overlay.inspectNodeRequested"
                 && let Some(backend_id) = params["backendNodeId"].as_i64()
             {
-                self.internal_picked.lock().unwrap().push(backend_id);
+                let pick = PendingPick {
+                    backend_node_id: backend_id,
+                    session_id: session_id.clone(),
+                };
+                {
+                    let mut queue = self.internal_picked.lock().unwrap();
+                    if queue.last() != Some(&pick) {
+                        queue.push(pick);
+                    }
+                }
+                let _ = self.events.send(crate::Event::Pump(0));
             }
             if method == "Target.detachedFromTarget"
                 && let Some(detached_sid) = params.get("sessionId").and_then(Value::as_str)
@@ -1352,6 +1401,89 @@ impl TabCdpObserver {
                         cef::ImplFrame::del(&frame);
                     }
                 }
+            }
+            _ => {}
+        }
+    }
+
+    /// Advances user-initiated element pick resolution (`engine/picks.rs`):
+    /// `DOM.resolveNode` -> `Runtime.callFunctionOn` (+ `Runtime.releaseObject`) -> `DOM.describeNode` fallback.
+    fn pick_inspect_step(&self, browser: Option<&Browser>, step: CdpPending, reply: Option<&Value>) {
+        match step {
+            CdpPending::PickResolve { eref, backend_node_id, session_id } => {
+                let object_id = reply
+                    .and_then(|v| v.get("object"))
+                    .and_then(|o| o.get("objectId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let id = self.next_cdp_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(oid) = object_id {
+                    let msg = crate::engine::picks::pick_call_function_request(id, &oid, session_id.as_deref());
+                    self.id_map.lock().unwrap().insert(
+                        id,
+                        CdpPending::PickInspect {
+                            eref,
+                            backend_node_id,
+                            session_id,
+                            object_id: oid,
+                        },
+                    );
+                    self.send_all(browser, vec![msg]);
+                } else {
+                    let msg = crate::engine::picks::pick_describe_request(id, backend_node_id, session_id.as_deref());
+                    self.id_map.lock().unwrap().insert(
+                        id,
+                        CdpPending::PickDescribe {
+                            eref,
+                            backend_node_id,
+                            session_id,
+                        },
+                    );
+                    self.send_all(browser, vec![msg]);
+                }
+            }
+            CdpPending::PickInspect { eref, backend_node_id, session_id, object_id } => {
+                let rel_id = self.next_cdp_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let rel_msg = crate::engine::picks::pick_release_object_request(rel_id, &object_id, session_id.as_deref());
+                if let Some(picked) = crate::engine::picks::parse_picked_element_from_js(
+                    self.tab_id,
+                    &eref,
+                    backend_node_id,
+                    reply,
+                ) {
+                    self.send_all(browser, vec![rel_msg]);
+                    let _ = self.out_tx.send(EngineMsg::InspectState {
+                        tab_id: self.tab_id,
+                        active: false,
+                        picked: Some(picked),
+                    });
+                } else {
+                    let desc_id = self.next_cdp_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let desc_msg = crate::engine::picks::pick_describe_request(desc_id, backend_node_id, session_id.as_deref());
+                    self.id_map.lock().unwrap().insert(
+                        desc_id,
+                        CdpPending::PickDescribe {
+                            eref,
+                            backend_node_id,
+                            session_id,
+                        },
+                    );
+                    self.send_all(browser, vec![rel_msg, desc_msg]);
+                }
+            }
+            CdpPending::PickDescribe { eref, backend_node_id, .. } => {
+                let picked = crate::engine::picks::parse_picked_element_from_describe(
+                    self.tab_id,
+                    &eref,
+                    backend_node_id,
+                    reply,
+                );
+                let _ = self.out_tx.send(EngineMsg::InspectState {
+                    tab_id: self.tab_id,
+                    active: false,
+                    picked: Some(picked),
+                });
             }
             _ => {}
         }

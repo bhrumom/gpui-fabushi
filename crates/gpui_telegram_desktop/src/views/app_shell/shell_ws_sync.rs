@@ -37,20 +37,33 @@ impl AppShell {
     /// Appends an optimistic outgoing text message to the stage/sidebar and dispatches `send_message_rich`,
     /// clearing any active composer draft for the chat.
     pub fn append_outgoing_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.append_outgoing_text_inner(text, true, cx);
+        self.append_outgoing_text_inner(text, true, None, cx);
+    }
+
+    /// Appends an optimistic outgoing text message while silently attaching structured
+    /// `agent_context` (e.g. selected browser element locators) only to the AI prompt / server
+    /// context payload, keeping the visible chat bubble clean and human-readable.
+    pub fn append_outgoing_text_with_agent_context(
+        &mut self,
+        text: String,
+        agent_context: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.append_outgoing_text_inner(text, true, agent_context, cx);
     }
 
     /// Appends an optimistic outgoing text message triggered outside the composer text input
     /// (e.g. ReplyKeyboard button, sticker/dice/GIF, inspector/profile bot command, `/start`),
     /// preserving any unsent user draft in the composer and local/server draft stores.
     pub fn append_non_composer_outgoing_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.append_outgoing_text_inner(text, false, cx);
+        self.append_outgoing_text_inner(text, false, None, cx);
     }
 
     fn append_outgoing_text_inner(
         &mut self,
         text: String,
         clear_composer_draft: bool,
+        extra_agent_context: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.try_handle_local_vault_command(&text, cx) {
@@ -267,7 +280,7 @@ impl AppShell {
             || run_local_group;
 
         let build_bot_prompt = || {
-            if let Some(ref r) = reply_ref {
+            let base = if let Some(ref r) = reply_ref {
                 let snippet = r.snippet.trim();
                 let sender = r.sender_name.trim();
                 if !snippet.is_empty() {
@@ -283,6 +296,14 @@ impl AppShell {
                 }
             } else {
                 text.clone()
+            };
+            match extra_agent_context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ctx) => format!("{base}\n\n{ctx}"),
+                None => base,
             }
         };
 
@@ -359,7 +380,24 @@ impl AppShell {
             active_topic_id
         };
         let floating_tabs_base = if !skip_server_bot_reply {
-            self.collect_chat_floating_tabs_context(active_chat_id, cx)
+            let base = self.collect_chat_floating_tabs_context(active_chat_id, cx);
+            match (
+                base,
+                extra_agent_context
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (Some(mut existing), Some(extra)) => {
+                    if !existing.is_empty() {
+                        existing.push_str("\n\n");
+                    }
+                    existing.push_str(extra);
+                    Some(existing)
+                }
+                (None, Some(extra)) => Some(extra.to_string()),
+                (other, None) => other,
+            }
         } else {
             None
         };

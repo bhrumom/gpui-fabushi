@@ -38,8 +38,11 @@ pub enum BrowserWorkspaceEvent {
         open_browser_side_panel: bool,
     },
     /// User sent a chat message from the floating `BrowserDock` pill inside `BrowserFullView`.
+    /// `text` is clean human-readable content displayed in the chat bubble; `agent_context`
+    /// carries structured browser element locators (selector/rect/backendNodeId) silently for AI.
     SendDockMessage {
         text: String,
+        agent_context: Option<String>,
     },
     /// User clicked the Stop button inside the floating `BrowserDock` pill.
     StopActiveTurn,

@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.57.6",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.6",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复内置浏览器点击「选择元素」拾取网页元素后，底部浮动消息框中显示 `<@e1 (node #50)> node#50` 等原始内部符号的问题：内置 CEF 156 浏览器引擎升级至 `156.0.26.11`（`ENGINE_REVISION = 11`），拾取元素时通过内部 CDP（`DOM.resolveNode` + 只读脱敏 DOM 检查脚本 + `DOM.describeNode` 兜底）真实解析元素的语义类型、可读名称、文本/占位符、选择器与坐标，点击按钮内图标会自动向上识别所属按钮，并严格禁止读取密码框或验证码输入框内容。",
+            "重构内置浏览器浮动消息框的已选元素展示方式：改为清晰可读的胶囊标签芯片（例如「按钮 · 使用 Google 账户继续」「输入框 · 电子邮箱地址」），自动去重同一元素、支持悬停高亮页面对应元素、点击 `×` 单个移除或空草稿时按 `Backspace` 移除、按 `Esc` 取消拾取模式，并自动聚焦消息框方便立即输入指令或直接发送。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "实现聊天展示文本与 Agent 定位上下文分离：从浏览器浮动消息框发送后，聊天气泡中仅显示用户直观可读的内容（如「已选页面元素：按钮「使用 Google 账户继续」」），同时在后台静默向 AI 助手透传完整的 CSS 选择器、角色、坐标与页面地址，既清爽易懂又精准可靠。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed built-in browser element picking displaying raw internal tokens like `<@e1 (node #50)> node#50` inside the floating message box: upgraded the bundled CEF 156 browser engine to `156.0.26.11` (`ENGINE_REVISION = 11`) to genuinely resolve picked DOM nodes via internal CDP (`DOM.resolveNode` + read-only privacy-safe DOM inspection + `DOM.describeNode` fallback), automatically promoting decorative SVG/icon clicks to their owning button/link while never reading password or OTP input values.",
+            "Replaced raw symbol injection in the browser floating dock with clean, human-readable removable element chips (e.g., `Button · Continue with Google`, `Input · Email address`) featuring duplicate-pick deduplication, hover-to-highlight on the live page, individual `×` / Clear / empty-draft `Backspace` removal, `Esc` to cancel inspect mode, and automatic input focus."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Separated human-readable chat display from AI locator metadata: messages sent from the floating browser dock render clean natural descriptions in chat bubbles while silently attaching structured CSS selectors, roles, rects, and page URLs to the AI prompt for accurate automation."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.57.5",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.5",

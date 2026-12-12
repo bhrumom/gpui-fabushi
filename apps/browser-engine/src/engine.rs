@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 pub use crate::cef_runtime::CefRuntime;
 use crate::handlers::{
-    CdpPending, FrameRing, PendingClear, TabCdpObserver, TabDisplayHandler, TabExtPolicy,
-    TabLoadHandler, TabRenderHandler, TabRequestHandler, ViewRectState, cef_mods,
+    CdpPending, FrameRing, PendingClear, PendingPick, TabCdpObserver, TabDisplayHandler,
+    TabExtPolicy, TabLoadHandler, TabRenderHandler, TabRequestHandler, ViewRectState, cef_mods,
 };
 use crate::keys::send_key;
 use crate::preview::{PreviewGrant, PreviewRegistry};
@@ -47,7 +47,7 @@ pub(crate) struct ManagedTab {
     pub(crate) clipboard_gate: Arc<crate::clipboard_gate::TabClipboardGate>,
     pub(crate) input_guard: Arc<Mutex<crate::input_guard::InputGuard>>,
     pub(crate) emulation_scale: Arc<std::sync::atomic::AtomicU32>,
-    internal_picked: Arc<Mutex<Vec<i64>>>,
+    internal_picked: Arc<Mutex<Vec<PendingPick>>>,
     pending_clears: Arc<Mutex<Vec<PendingClear>>>,
     pub(crate) prompts: Arc<crate::prompts::TabPrompts>,
     menu: Arc<crate::menu::TabMenuState>,
@@ -1804,7 +1804,7 @@ mod emulation;
 mod extensions;
 mod frames;
 mod lifecycle;
-mod picks;
+pub(crate) mod picks;
 mod popups;
 mod profile_cookies;
 pub(crate) mod sign_in_gate;

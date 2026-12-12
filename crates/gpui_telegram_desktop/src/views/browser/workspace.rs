@@ -2450,6 +2450,11 @@ impl BrowserWorkspace {
                     cx.notify();
                     return true;
                 }
+                if tab.inspecting {
+                    self.cef_host.set_inspect(tab.id, false);
+                    cx.notify();
+                    return true;
+                }
                 if let Some(dlg) = tab.prompts.dialog.open() {
                     self.answer_active_js_dialog(tab.id, dlg.id, false, cx);
                     return true;
@@ -2499,6 +2504,17 @@ impl BrowserWorkspace {
                 self.address_suggestion_active_idx = Some(next);
                 cx.notify();
             }
+            return true;
+        }
+        if key == "backspace"
+            && target == ActiveBrowserInput::BrowserDockInput
+            && self.dock.draft.is_empty()
+            && !self.dock.picked_elements.is_empty()
+        {
+            if let Some(removed) = self.dock.pop_picked_element() {
+                self.cef_host.highlight_node(removed.element.tab_id, None);
+            }
+            cx.notify();
             return true;
         }
         let Some((buf, is_multiline)) = self.active_input_mut() else {
@@ -4049,23 +4065,25 @@ impl BrowserWorkspace {
                     }
                 }
                 CefHostUiEvent::PickedElement { element, .. } => {
-                    let summary = match element
-                        .text
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                    {
-                        Some(txt) => {
-                            format!("<{}> {} — \"{}\"", element.label, element.selector, txt)
-                        }
-                        None => format!("<{}> {}", element.label, element.selector),
-                    };
-                    if !self.dock.draft.is_empty() {
-                        self.dock.draft.push(' ');
-                    }
-                    self.dock.draft.push_str(&summary);
-                    self.dock.tucked = false;
-                    self.status_banner = Some(summary);
+                    let is_zh = self.language_id.starts_with("zh");
+                    let (page_url, page_title) = self
+                        .cef_host
+                        .tab(element.tab_id)
+                        .map(|t| (t.url, t.title))
+                        .unwrap_or_else(|| (self.current_url.clone(), self.page_title.clone()));
+                    let status = crate::views::browser::format_picked_element_status_banner(
+                        &element, is_zh,
+                    );
+                    self.dock.add_picked_element(
+                        crate::views::browser::DockPickedElement {
+                            element,
+                            page_url,
+                            page_title,
+                        },
+                    );
+                    self.assign_active_input(ActiveBrowserInput::BrowserDockInput);
+                    self.status_banner = Some(status);
+                    fields_changed = true;
                 }
                 CefHostUiEvent::DownloadUpdated { tab_id: _, file } => {
                     if file.state == bot_browser::engine::DownloadState::Completed
@@ -6247,13 +6265,48 @@ impl BrowserWorkspace {
         self.dock.reconcile_auto_tuck(island.as_ref());
     }
 
-    pub fn submit_dock_message(&mut self, cx: &mut Context<Self>) {
-        let text = self.dock.draft.trim().to_string();
-        if text.is_empty() {
+    pub fn remove_dock_picked_element(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(removed) = self.dock.remove_picked_element(idx) {
+            self.cef_host.highlight_node(removed.element.tab_id, None);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_dock_picked_elements(&mut self, cx: &mut Context<Self>) {
+        let removed = self.dock.clear_picked_elements();
+        if removed.is_empty() {
             return;
         }
+        let mut cleared_tabs = std::collections::HashSet::new();
+        for item in removed {
+            if cleared_tabs.insert(item.element.tab_id) {
+                self.cef_host.highlight_node(item.element.tab_id, None);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit_dock_message(&mut self, cx: &mut Context<Self>) {
+        let is_zh = self.language_id.starts_with("zh");
+        let Some((text, agent_context)) = crate::views::browser::build_dock_submission(
+            &self.dock.draft,
+            &self.dock.picked_elements,
+            is_zh,
+        ) else {
+            return;
+        };
         self.dock.draft.clear();
-        cx.emit(BrowserWorkspaceEvent::SendDockMessage { text });
+        let cleared = self.dock.clear_picked_elements();
+        let mut cleared_tabs = std::collections::HashSet::new();
+        for item in cleared {
+            if cleared_tabs.insert(item.element.tab_id) {
+                self.cef_host.highlight_node(item.element.tab_id, None);
+            }
+        }
+        cx.emit(BrowserWorkspaceEvent::SendDockMessage {
+            text,
+            agent_context,
+        });
         cx.notify();
     }
 

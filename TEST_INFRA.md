@@ -5625,3 +5625,29 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+### v2.57.6 — Built-in Browser Element Picker DOM Resolution, Human-Readable Floating Dock Element Chips & Clean Chat/Agent Handoff (2026-12-12, Append-Only)
+- **Scope**: Built atop `v2.57.5` (`3c76a893`):
+  - **CEF 156 Sidecar Engine (`apps/browser-engine`, `ENGINE_REVISION` 10 -> 11)**:
+    - Updated `TabCdpObserver` (`cdp_ledger.rs`, `handlers.rs`, `engine.rs`) to preserve optional OOPIF `session_id` on `Overlay.inspectNodeRequested`, deduplicate back-to-back identical picks, and immediately wake the pump loop (`Event::Pump(0)`).
+    - Replaced the hardcoded `node#<id>` / `@e<n> (node #<id>)` stub in `apps/browser-engine/src/engine/picks.rs` with an internal 3-step CDP DOM inspection pipeline (`DOM.resolveNode` -> `Runtime.callFunctionOn(PICK_INSPECT_JS)` + `Runtime.releaseObject`, with `DOM.describeNode` fallback and 256 KiB byte cap) that never flips `agent_driven` or reads password/OTP/payment input values, promotes decorative SVG/icon clicks to their owning interactive button/link, and resolves semantic `role`, accessible `name`, visible `text`, CSS `selector`, `rect`, and clean `label`.
+  - **Browser Runtime Bridge (`crates/bot-browser`)**:
+    - Bumped `ENGINE_REVISION` from `10` to `11` in `crates/bot-browser/src/engine/installer.rs` and exposed `CefBrowserHost::highlight_node(tab_id, Option<i64>)` in `crates/bot-browser/src/engine/host.rs`.
+  - **Desktop Floating Dock Chips & Clean Chat/Agent Handoff (`crates/gpui_telegram_desktop`)**:
+    - Added `crates/gpui_telegram_desktop/src/views/browser/picked_element.rs` with localized semantic role names (ZH/EN), raw-placeholder rejection (`node#50`, `@e1 (node #50)`, `<@e1 ...>`), chip/inline/status formatting, and `build_dock_submission` separating human-readable chat text from structured `[Browser Selected Elements]` agent locator context.
+    - Extended `BrowserDockUiState` (`openbot_session.rs`) with deduplicated/capped `picked_elements`, auto-tuck protection, and removable chip rendering in `openbot_full_view.rs` (`render_browser_dock`) with hover-to-highlight, individual `×` / Clear / empty-draft `Backspace` removal, `Esc` inspect cancellation (`workspace.rs`, `shell_input_ime.rs`), and auto-focus to `BrowserDockInput`.
+    - Wired `BrowserWorkspaceEvent::SendDockMessage { text, agent_context }` (`design_mode.rs`, `workspace.rs`, `shell_orca.rs`, `shell_ws_sync.rs`) via `append_outgoing_text_with_agent_context` so outgoing chat bubbles show only clean user-understandable content while AI turns silently receive exact selectors/rects/`backendNodeId`.
+    - Lockstep bumped `v2.57.6` across `Cargo.toml`, `Cargo.lock`, macOS/Windows installers, and bilingual `whats_new_releases.json`.
+- **Automated Verification Executed (`v2.57.6`, `CARGO_BUILD_JOBS=4`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p bot-browser --lib engine::`: **15 / 15 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --lib views::browser::`: **14 / 14 PASS** (including 4 new `picked_element::tests::*` tests and `dock_picked_elements_dedup_cap_and_prevent_auto_tuck`).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS**.
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` errors).
+  - `rustfmt --edition 2024 --emit stdout` parse check on all 4 modified `apps/browser-engine/src/` files + Node.js runtime verification of `PICK_INSPECT_JS` (SVG-in-button promotion, email placeholder, password redaction, heading text node): **PASS**.
+- **Mandatory Delivery Guardrails (`v2.57.6`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` and `crates/browser-policy/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).

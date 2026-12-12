@@ -1283,6 +1283,7 @@ impl BrowserIslandView {
 pub struct BrowserDockUiState {
     pub active_agent: BrowserTabOwner,
     pub draft: String,
+    pub picked_elements: Vec<crate::views::browser::DockPickedElement>,
     pub tucked: bool,
     pub folded_for_takeover: bool,
     pub working: bool,
@@ -1297,6 +1298,48 @@ pub struct BrowserDockUiState {
 impl BrowserDockUiState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns true if the dock holds unsent draft text or attached browser elements.
+    pub fn has_pending_input(&self) -> bool {
+        !self.draft.trim().is_empty() || !self.picked_elements.is_empty()
+    }
+
+    /// Adds or refreshes a selected browser element chip in the floating dock (deduplicating
+    /// repeated picks of the same `(tab_id, backend_node_id)` and expanding the dock).
+    pub fn add_picked_element(&mut self, item: crate::views::browser::DockPickedElement) {
+        if let Some(existing) = self.picked_elements.iter_mut().find(|existing| {
+            existing.element.tab_id == item.element.tab_id
+                && existing.element.backend_node_id == item.element.backend_node_id
+        }) {
+            *existing = item;
+        } else {
+            if self.picked_elements.len() >= crate::views::browser::MAX_DOCK_PICKED_ELEMENTS {
+                self.picked_elements.remove(0);
+            }
+            self.picked_elements.push(item);
+        }
+        self.tucked = false;
+        self.folded_for_takeover = false;
+    }
+
+    pub fn remove_picked_element(
+        &mut self,
+        idx: usize,
+    ) -> Option<crate::views::browser::DockPickedElement> {
+        if idx < self.picked_elements.len() {
+            Some(self.picked_elements.remove(idx))
+        } else {
+            None
+        }
+    }
+
+    pub fn pop_picked_element(&mut self) -> Option<crate::views::browser::DockPickedElement> {
+        self.picked_elements.pop()
+    }
+
+    pub fn clear_picked_elements(&mut self) -> Vec<crate::views::browser::DockPickedElement> {
+        std::mem::take(&mut self.picked_elements)
     }
 
     /// Computes the active `BrowserIslandView` following OpenBot's exact priority order
@@ -1372,7 +1415,7 @@ impl BrowserDockUiState {
     }
 
     /// Synchronizes auto-tuck behavior (`BrowserDock.tsx` lines 163-188):
-    /// - Auto-tucks when agent requests page interaction and draft is empty.
+    /// - Auto-tucks when agent requests page interaction and draft/picked elements are empty.
     /// - Re-opens automatically when takeover request finishes or answer is needed.
     pub fn reconcile_auto_tuck(&mut self, island: Option<&BrowserIslandView>) {
         if island.is_some_and(BrowserIslandView::needs_answer) {
@@ -1382,7 +1425,7 @@ impl BrowserDockUiState {
         }
         let asks = island.is_some_and(BrowserIslandView::asks_for_page);
         if asks {
-            if !self.tucked && self.draft.trim().is_empty() {
+            if !self.tucked && !self.has_pending_input() {
                 self.tucked = true;
                 self.folded_for_takeover = true;
             }
@@ -1531,5 +1574,68 @@ mod tests {
         assert_eq!(tab.preview_title(true), "浏览器页面");
         assert_eq!(tab.preview_title(false), "Browser page");
     }
+
+    #[test]
+    fn dock_picked_elements_dedup_cap_and_prevent_auto_tuck() {
+        let mut dock = BrowserDockUiState::new();
+        dock.tucked = true;
+        dock.folded_for_takeover = true;
+
+        let make_pick = |backend_node_id: i64, text: &str| {
+            crate::views::browser::DockPickedElement {
+                element: bot_browser::engine::PickedElement {
+                    tab_id: 1,
+                    eref: format!("@e{backend_node_id}"),
+                    backend_node_id,
+                    selector: format!("#el-{backend_node_id}"),
+                    label: format!("button: {text}"),
+                    role: Some("button".to_string()),
+                    name: Some(text.to_string()),
+                    text: Some(text.to_string()),
+                    rect: [10.0, 20.0, 120.0, 36.0],
+                },
+                page_url: "https://chatgpt.com/auth/login".to_string(),
+                page_title: "ChatGPT".to_string(),
+            }
+        };
+
+        // Picking an element expands the dock and deduplicates identical (tab_id, backend_node_id).
+        dock.add_picked_element(make_pick(50, "使用 Google 账户继续"));
+        assert!(!dock.tucked);
+        assert!(!dock.folded_for_takeover);
+        assert!(dock.has_pending_input());
+        assert_eq!(dock.picked_elements.len(), 1);
+
+        dock.add_picked_element(make_pick(50, "使用 Google 账户继续"));
+        assert_eq!(dock.picked_elements.len(), 1);
+
+        // Auto-tuck must not fold the dock while selected elements are attached.
+        let ask_island = BrowserIslandView::ActivityRequest {
+            agent_name: "Agent".to_string(),
+            reason: "Please sign in".to_string(),
+        };
+        dock.reconcile_auto_tuck(Some(&ask_island));
+        assert!(!dock.tucked);
+
+        // Enforces MAX_DOCK_PICKED_ELEMENTS cap.
+        for id in 1..=12 {
+            dock.add_picked_element(make_pick(id, &format!("按钮 {id}")));
+        }
+        assert_eq!(
+            dock.picked_elements.len(),
+            crate::views::browser::MAX_DOCK_PICKED_ELEMENTS
+        );
+
+        assert!(dock.pop_picked_element().is_some());
+        assert_eq!(
+            dock.picked_elements.len(),
+            crate::views::browser::MAX_DOCK_PICKED_ELEMENTS - 1
+        );
+        assert!(dock.remove_picked_element(0).is_some());
+        let cleared = dock.clear_picked_elements();
+        assert!(!cleared.is_empty());
+        assert!(!dock.has_pending_input());
+    }
 }
+
 

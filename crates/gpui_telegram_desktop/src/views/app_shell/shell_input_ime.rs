@@ -2275,11 +2275,12 @@ impl AppShell {
                 });
                 return true;
             }
-            let design_picker_active = self.browser_workspace.as_ref().is_some_and(|bw| {
+            let element_picker_active = self.browser_workspace.as_ref().is_some_and(|bw| {
                 let r = bw.read(cx);
-                r.design_mode.enabled && r.design_mode.picker_active
+                (r.design_mode.enabled && r.design_mode.picker_active)
+                    || r.active_cef_tab_state().is_some_and(|t| t.inspecting)
             });
-            if self.is_browser_workspace_input_active(cx) || design_picker_active {
+            if self.is_browser_workspace_input_active(cx) || element_picker_active {
                 if let Some(bw) = self.browser_workspace.clone() {
                     let handled = bw.update(cx, |w, wcx| {
                         w.handle_non_char_key_input("escape", false, wcx)

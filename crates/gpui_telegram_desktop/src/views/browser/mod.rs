@@ -10,6 +10,7 @@ pub mod openbot_browser_chrome;
 pub mod openbot_full_view;
 pub mod openbot_session;
 pub mod opencode_chrome;
+pub mod picked_element;
 pub mod recorder_panel;
 pub mod store_panel;
 pub mod task_spaces;
@@ -54,6 +55,11 @@ pub use openbot_session::{
     BROWSER_SEARCH_URL, BROWSER_TAB_MAX_WIDTH_PX, BROWSER_TAB_MIN_WIDTH_PX,
 };
 pub use opencode_chrome::OpenCodeBrowserUiState;
+pub use picked_element::{
+    build_dock_submission, format_picked_element_chip, format_picked_element_inline,
+    format_picked_element_status_banner, human_readable_element_text, is_raw_node_placeholder,
+    localized_element_kind, DockPickedElement, MAX_DOCK_PICKED_ELEMENTS,
+};
 pub use recorder_panel::{BrowserLogEntry, BrowserLogLevel, ChromeProbeUiState, RecorderPanelState};
 pub use store_panel::StorePanelState;
 pub use task_spaces::{

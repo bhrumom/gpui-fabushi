@@ -1401,7 +1401,7 @@ wrap_request_handler! {
     }
 }
 
-pub use crate::cdp_ledger::{CdpPending, PendingClear, TabCdpObserver};
+pub use crate::cdp_ledger::{CdpPending, PendingClear, PendingPick, TabCdpObserver};
 
 /// An event flag as the `u32` CEF's event structs take (the flag enum is `i32` on Windows).
 #[allow(clippy::unnecessary_cast)]

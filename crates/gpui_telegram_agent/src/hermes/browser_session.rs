@@ -110,6 +110,19 @@ pub enum BrowserAutomationEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_warning: Option<String>,
     },
+    DomainApprovalResolved {
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_session_id: Option<String>,
+        session_id: String,
+        origin: String,
+        host: String,
+        decision: OriginApprovalDecision,
+        #[serde(default)]
+        timed_out: bool,
+        #[serde(default)]
+        cancelled: bool,
+    },
     ControlModeChanged {
         session_id: String,
         mode: BrowserControlMode,
@@ -203,12 +216,56 @@ impl Drop for OriginApprovalPinGuard {
 
 struct PendingOriginCleanupGuard<'a> {
     gate: &'a OriginApprovalGate,
-    approval_id: String,
+    session: &'a BrowserAutomationSession,
+    meta: PendingOriginApproval,
+    emitted_resolved: bool,
+}
+
+impl PendingOriginCleanupGuard<'_> {
+    fn mark_resolved_and_emit(
+        &mut self,
+        decision: OriginApprovalDecision,
+        timed_out: bool,
+        cancelled: bool,
+    ) {
+        if self.emitted_resolved {
+            return;
+        }
+        self.emitted_resolved = true;
+        self.gate.pending.lock().remove(&self.meta.approval_id);
+        self.session
+            .emit_event(BrowserAutomationEvent::DomainApprovalResolved {
+                approval_id: self.meta.approval_id.clone(),
+                subagent_session_id: self.meta.subagent_session_id.clone(),
+                session_id: self.meta.browser_session_id.clone(),
+                origin: self.meta.origin.clone(),
+                host: self.meta.host.clone(),
+                decision,
+                timed_out,
+                cancelled,
+            });
+    }
 }
 
 impl Drop for PendingOriginCleanupGuard<'_> {
     fn drop(&mut self) {
-        self.gate.pending.lock().remove(&self.approval_id);
+        self.gate.pending.lock().remove(&self.meta.approval_id);
+        if !self.emitted_resolved {
+            self.emitted_resolved = true;
+            self.session
+                .emit_event(BrowserAutomationEvent::DomainApprovalResolved {
+                    approval_id: self.meta.approval_id.clone(),
+                    subagent_session_id: self.meta.subagent_session_id.clone(),
+                    session_id: self.meta.browser_session_id.clone(),
+                    origin: self.meta.origin.clone(),
+                    host: self.meta.host.clone(),
+                    decision: OriginApprovalDecision::Deny {
+                        note: Some("Origin approval cancelled".into()),
+                    },
+                    timed_out: false,
+                    cancelled: true,
+                });
+        }
     }
 }
 
@@ -302,9 +359,11 @@ impl OriginApprovalGate {
         self.pending
             .lock()
             .insert(approval_id.clone(), Arc::clone(&entry));
-        let _cleanup = PendingOriginCleanupGuard {
+        let mut cleanup = PendingOriginCleanupGuard {
             gate: self,
-            approval_id: approval_id.clone(),
+            session,
+            meta,
+            emitted_resolved: false,
         };
 
         if let Some(ref orch) = orchestrator {
@@ -352,14 +411,29 @@ impl OriginApprovalGate {
             cancel_notified.as_mut().enable();
 
             if let Some(dec) = entry.decision.lock().clone() {
+                cleanup.mark_resolved_and_emit(dec.clone(), false, false);
                 return Ok((approval_id, dec));
             }
             if cancellation.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                cleanup.mark_resolved_and_emit(
+                    OriginApprovalDecision::Deny {
+                        note: Some("Origin approval cancelled".into()),
+                    },
+                    false,
+                    true,
+                );
                 return Err(BotBrowserError::ControlCancelled(format!(
                     "Origin approval '{approval_id}' cancelled"
                 )));
             }
             if tokio::time::Instant::now() >= approval_deadline {
+                cleanup.mark_resolved_and_emit(
+                    OriginApprovalDecision::Deny {
+                        note: Some("Origin approval timed out after 180s".into()),
+                    },
+                    true,
+                    false,
+                );
                 return Err(BotBrowserError::ControlCancelled(format!(
                     "Origin approval '{approval_id}' timed out after 180s without user response"
                 )));
@@ -371,6 +445,13 @@ impl OriginApprovalGate {
                     _ = cancel_notified => {}
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     _ = tokio::time::sleep_until(approval_deadline) => {
+                        cleanup.mark_resolved_and_emit(
+                            OriginApprovalDecision::Deny {
+                                note: Some("Origin approval timed out after 180s".into()),
+                            },
+                            true,
+                            false,
+                        );
                         return Err(BotBrowserError::ControlCancelled(format!(
                             "Origin approval '{approval_id}' timed out after 180s without user response"
                         )));
@@ -381,6 +462,13 @@ impl OriginApprovalGate {
                     biased;
                     _ = notified => {}
                     _ = tokio::time::sleep_until(approval_deadline) => {
+                        cleanup.mark_resolved_and_emit(
+                            OriginApprovalDecision::Deny {
+                                note: Some("Origin approval timed out after 180s".into()),
+                            },
+                            true,
+                            false,
+                        );
                         return Err(BotBrowserError::ControlCancelled(format!(
                             "Origin approval '{approval_id}' timed out after 180s without user response"
                         )));
@@ -462,14 +550,24 @@ impl OriginApprovalGate {
     }
 }
 
-fn canonical_allow_always_rule(meta: &PendingOriginApproval) -> String {
-    if meta.is_loopback {
-        normalize_origin_rule(&meta.origin).unwrap_or_else(|_| meta.origin.clone())
+/// Computes the single canonical allowlist rule persisted on `AllowAlways`:
+/// - Loopback origins (`http://127.0.0.1:3000`, `http://localhost:5173`) preserve scheme + port
+///   as an exact origin so other local dev ports remain gated.
+/// - Public web hosts (`https://mp.weixin.qq.com`) normalize to the exact host (`mp.weixin.qq.com`)
+///   so Desktop preferences, `OriginApprovalGate`, and `BrowserSessionRegistry` never drift or
+///   persist duplicate `https://host` + `host` entries.
+pub fn canonical_allow_always_rule_for(origin: &str, host: &str, is_loopback: bool) -> String {
+    if is_loopback {
+        normalize_origin_rule(origin).unwrap_or_else(|_| origin.trim().to_string())
     } else {
-        normalize_origin_rule(&meta.host)
-            .or_else(|_| normalize_origin_rule(&meta.origin))
-            .unwrap_or_else(|_| meta.host.clone())
+        normalize_origin_rule(host)
+            .or_else(|_| normalize_origin_rule(origin))
+            .unwrap_or_else(|_| host.trim().to_string())
     }
+}
+
+fn canonical_allow_always_rule(meta: &PendingOriginApproval) -> String {
+    canonical_allow_always_rule_for(&meta.origin, &meta.host, meta.is_loopback)
 }
 
 /// Forwards events from a `broadcast::Receiver<BrowserAutomationEvent>` into a `tokio::sync::mpsc::Sender`.
@@ -608,6 +706,7 @@ pub struct BrowserAutomationSession {
     last_emitted_mode: Arc<SyncMutex<BrowserControlMode>>,
     safety_policy: SyncRwLock<BrowserPolicy>,
     browser_grant: SyncRwLock<BrowserGrant>,
+    session_allowed_origins: SyncRwLock<Vec<String>>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
     registry_event_tx: Option<broadcast::Sender<BrowserAutomationEvent>>,
 }
@@ -714,9 +813,31 @@ impl BrowserAutomationSession {
                 safety_policy.unwrap_or_else(default_browser_safety_policy),
             ),
             browser_grant: SyncRwLock::new(BrowserGrant::None),
+            session_allowed_origins: SyncRwLock::new(Vec::new()),
             event_tx,
             registry_event_tx,
         })
+    }
+
+    pub fn allow_session_origin(&self, origin: &str) {
+        let trimmed = origin.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = bot_browser::NormalizedOrigin::parse(trimmed)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| trimmed.to_string());
+        {
+            let mut guard = self.session_allowed_origins.write();
+            if !guard.iter().any(|existing| existing.eq_ignore_ascii_case(&norm)) {
+                guard.push(norm.clone());
+            }
+        }
+        self.backend().grant_session_allowed_origin(&norm);
+    }
+
+    pub fn session_allowed_origins(&self) -> Vec<String> {
+        self.session_allowed_origins.read().clone()
     }
 
     pub fn safety_policy(&self) -> BrowserPolicy {
@@ -3007,7 +3128,12 @@ impl BrowserSessionRegistry {
         self.origin_policy_explicitly_set
             .store(true, Ordering::SeqCst);
         if let Some(orch) = self.orchestrator() {
-            orch.set_origin_policy(Some(policy));
+            orch.set_origin_policy(Some(policy.clone()));
+        }
+        let existing: Vec<Arc<BrowserAutomationSession>> =
+            self.sessions.read().values().cloned().collect();
+        for sess in existing {
+            sess.backend().sync_origin_policy(Some(policy.clone()));
         }
     }
 
@@ -3028,12 +3154,24 @@ impl BrowserSessionRegistry {
             guard.clone()
         };
         if let Some(orch) = self.orchestrator() {
-            orch.set_origin_policy(Some(updated));
+            orch.set_origin_policy(Some(updated.clone()));
+        }
+        if self.is_origin_policy_explicit() {
+            let existing: Vec<Arc<BrowserAutomationSession>> =
+                self.sessions.read().values().cloned().collect();
+            for sess in existing {
+                sess.backend().sync_origin_policy(Some(updated.clone()));
+            }
         }
     }
 
     pub fn origin_approval_gate(&self) -> Arc<OriginApprovalGate> {
         Arc::clone(&self.origin_approval_gate)
+    }
+
+    pub fn has_pending_origin_approval(&self, browser_session_id: &str) -> bool {
+        self.origin_approval_gate
+            .has_pending_for_browser_session(browser_session_id)
     }
 
     pub fn register_origin_allow_always_callback(&self, cb: OriginAllowAlwaysCallback) {
@@ -3328,6 +3466,9 @@ impl BrowserSessionRegistry {
         session_id: impl Into<String>,
         backend: Arc<dyn BrowserSessionBackend>,
     ) -> Arc<BrowserAutomationSession> {
+        if self.is_origin_policy_explicit() {
+            backend.sync_origin_policy(Some(self.origin_policy()));
+        }
         let sid = session_id.into();
         let mut guard = self.sessions.write();
         if let Some(existing) = guard.get(&sid) {

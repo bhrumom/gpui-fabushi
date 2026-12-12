@@ -787,6 +787,8 @@ pub struct BrowserWorkspace {
     pub control_mode: BrowserControlMode,
     pub pending_domain_approval: Option<crate::views::stage::cards::BrowserDomainApprovalCard>,
     pub pending_domain_approval_guard: Option<crate::views::stage::cards::DomainApprovalPromptState>,
+    pub pending_domain_approval_queue:
+        std::collections::VecDeque<crate::views::stage::cards::BrowserDomainApprovalCard>,
     pub resolved_domain_approvals_queue: Vec<(
         crate::views::stage::cards::BrowserDomainApprovalCard,
         OriginApprovalDecision,
@@ -1051,6 +1053,7 @@ impl BrowserWorkspace {
             control_mode: BrowserControlMode::Idle,
             pending_domain_approval: None,
             pending_domain_approval_guard: None,
+            pending_domain_approval_queue: std::collections::VecDeque::new(),
             resolved_domain_approvals_queue: Vec::new(),
             active_takeover_reason: None,
             subagent_step_summary: None,
@@ -1114,6 +1117,7 @@ impl BrowserWorkspace {
             let _ = weak.update(app, |this, cx| {
                 if let Some(ref mut guard) = this.pending_domain_approval_guard {
                     if guard.approval_id == aid && guard.tick(std::time::Instant::now()) {
+                        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
                         cx.notify();
                     }
                 }
@@ -1131,18 +1135,37 @@ impl BrowserWorkspace {
         std::mem::take(&mut self.resolved_domain_approvals_queue)
     }
 
-    pub fn set_pending_domain_approval(
-        &mut self,
-        card: crate::views::stage::cards::BrowserDomainApprovalCard,
-        cx: &mut Context<Self>,
-    ) {
-        let already_same = self
+    pub fn is_agent_tab_session_id(session_id: &str) -> bool {
+        let s = session_id.trim();
+        s.starts_with("btab_")
+            || s.starts_with("atab_")
+            || s.starts_with("local_chat_")
+            || s.starts_with("local_group_")
+    }
+
+    pub fn has_pending_domain_approval_for_session(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        let in_ui = self
             .pending_domain_approval
             .as_ref()
-            .is_some_and(|existing| existing.approval_id == card.approval_id);
-        let aid = card.approval_id.clone();
-        self.pending_domain_approval = Some(card);
-        if !already_same || self.pending_domain_approval_guard.is_none() {
+            .is_some_and(|c| c.browser_session_id == sid)
+            || self
+                .pending_domain_approval_queue
+                .iter()
+                .any(|c| c.browser_session_id == sid);
+        in_ui || self.session_registry.has_pending_origin_approval(sid)
+    }
+
+    fn promote_next_pending_domain_approval(&mut self, cx: &mut Context<Self>) {
+        if self.pending_domain_approval.is_some() {
+            return;
+        }
+        if let Some(next) = self.pending_domain_approval_queue.pop_front() {
+            let aid = next.approval_id.clone();
+            self.pending_domain_approval = Some(next);
             self.pending_domain_approval_guard = Some(
                 crate::views::stage::cards::DomainApprovalPromptState::arm(
                     aid.clone(),
@@ -1151,6 +1174,115 @@ impl BrowserWorkspace {
             );
             self.schedule_domain_approval_guard_unlock_timer(aid, cx);
         }
+    }
+
+    /// Prepares and activates a blank (`about:blank`) tab for an agent session without loading any
+    /// unapproved URL or stealing a user tab. Used when opening the live side panel on initial
+    /// subagent start or while waiting for domain allowlist approval.
+    pub fn ensure_pending_bot_tab_blank(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let trimmed_sid = session_id.trim().to_string();
+        if trimmed_sid.is_empty() {
+            return;
+        }
+        if self.session.tab_by_id(&trimmed_sid).is_none() {
+            if self.has_only_untouched_default_tab() {
+                #[cfg(target_os = "macos")]
+                {
+                    let old_id = self.session.tabs[0].id.clone();
+                    self.wkwebview_pending_urls.remove(&old_id);
+                }
+                let tab = &mut self.session.tabs[0];
+                tab.id = trimmed_sid.clone();
+                tab.url = "about:blank".to_string();
+                tab.title.clear();
+                tab.nav_history.clear();
+                tab.nav_index = 0;
+                tab.loading = false;
+            } else {
+                let mut entry = BrowserTabEntry::new(
+                    trimmed_sid.clone(),
+                    "about:blank".to_string(),
+                    Some(self.dock.active_agent.agent_id.clone()),
+                    None,
+                    self.active_profile_id.clone(),
+                );
+                entry.title.clear();
+                entry.nav_history.clear();
+                entry.nav_index = 0;
+                entry.loading = false;
+                self.session.tabs.push(entry);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.wkwebview_pending_urls.remove(&trimmed_sid);
+            for (k, wv) in self.wkwebviews.iter_mut() {
+                if *k != trimmed_sid && !self.floating_visible_tab_ids.contains(k) {
+                    wv.set_allow_first_responder(false);
+                    wv.set_hidden(true);
+                }
+            }
+        }
+        self.session.active_tab_id = Some(trimmed_sid.clone());
+        self.active_session_id = trimmed_sid.clone();
+        self.task_spaces.select_tab(&trimmed_sid);
+        let tab_is_blank = self.session.tab_by_id(&trimmed_sid).is_none_or(|t| {
+            let u = t.url.trim();
+            u.is_empty() || u.eq_ignore_ascii_case("about:blank")
+        });
+        if tab_is_blank {
+            self.current_url.clear();
+            if self.active_input != ActiveBrowserInput::AddressBar {
+                self.url_input.clear();
+            }
+            self.page_title.clear();
+            self.is_loading = false;
+        }
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.notify();
+    }
+
+    pub fn set_pending_domain_approval(
+        &mut self,
+        card: crate::views::stage::cards::BrowserDomainApprovalCard,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.pending_domain_approval.as_ref() {
+            if existing.approval_id == card.approval_id {
+                let aid = card.approval_id.clone();
+                self.pending_domain_approval = Some(card);
+                if self.pending_domain_approval_guard.is_none() {
+                    self.pending_domain_approval_guard = Some(
+                        crate::views::stage::cards::DomainApprovalPromptState::arm(
+                            aid.clone(),
+                            std::time::Instant::now(),
+                        ),
+                    );
+                    self.schedule_domain_approval_guard_unlock_timer(aid, cx);
+                }
+            } else if let Some(slot) = self
+                .pending_domain_approval_queue
+                .iter_mut()
+                .find(|c| c.approval_id == card.approval_id)
+            {
+                *slot = card;
+            } else {
+                self.pending_domain_approval_queue.push_back(card);
+            }
+            cx.notify();
+            return;
+        }
+        let aid = card.approval_id.clone();
+        self.pending_domain_approval_queue
+            .retain(|c| c.approval_id != aid);
+        self.pending_domain_approval = Some(card);
+        self.pending_domain_approval_guard = Some(
+            crate::views::stage::cards::DomainApprovalPromptState::arm(
+                aid.clone(),
+                std::time::Instant::now(),
+            ),
+        );
+        self.schedule_domain_approval_guard_unlock_timer(aid, cx);
         cx.notify();
     }
 
@@ -1159,17 +1291,35 @@ impl BrowserWorkspace {
         approval_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let should_clear = match approval_id {
-            Some(aid) => self
-                .pending_domain_approval
-                .as_ref()
-                .is_some_and(|cur| cur.approval_id == aid),
-            None => self.pending_domain_approval.is_some(),
-        };
-        if should_clear {
-            self.pending_domain_approval = None;
-            self.pending_domain_approval_guard = None;
-            cx.notify();
+        match approval_id {
+            Some(aid) => {
+                let before_len = self.pending_domain_approval_queue.len();
+                self.pending_domain_approval_queue
+                    .retain(|c| c.approval_id != aid);
+                let removed_queued = self.pending_domain_approval_queue.len() != before_len;
+                let cleared_active = self
+                    .pending_domain_approval
+                    .as_ref()
+                    .is_some_and(|cur| cur.approval_id == aid);
+                if cleared_active {
+                    self.pending_domain_approval = None;
+                    self.pending_domain_approval_guard = None;
+                    self.promote_next_pending_domain_approval(cx);
+                }
+                if cleared_active || removed_queued {
+                    cx.notify();
+                }
+            }
+            None => {
+                let had_any = self.pending_domain_approval.is_some()
+                    || !self.pending_domain_approval_queue.is_empty();
+                self.pending_domain_approval = None;
+                self.pending_domain_approval_guard = None;
+                self.pending_domain_approval_queue.clear();
+                if had_any {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -1218,6 +1368,7 @@ impl BrowserWorkspace {
         self.pending_domain_approval_guard = None;
         self.resolved_domain_approvals_queue
             .push((card, resolved_decision));
+        self.promote_next_pending_domain_approval(cx);
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         cx.notify();
         Ok(())
@@ -2854,6 +3005,10 @@ impl BrowserWorkspace {
                 self.set_pending_domain_approval(card, cx);
                 cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             }
+            BrowserAutomationEvent::DomainApprovalResolved { approval_id, .. } => {
+                self.clear_pending_domain_approval(Some(&approval_id), cx);
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+            }
             BrowserAutomationEvent::ActionStatusUpdated {
                 session_id,
                 label,
@@ -3093,11 +3248,15 @@ impl BrowserWorkspace {
         if trimmed_sid.is_empty() {
             return;
         }
-        let target_url = url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"))
-            .map(ToString::to_string);
+        let approval_pending = self.has_pending_domain_approval_for_session(&trimmed_sid);
+        let target_url = if approval_pending {
+            None
+        } else {
+            url.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"))
+                .map(ToString::to_string)
+        };
         let target_title = title
             .as_deref()
             .map(str::trim)
@@ -3112,17 +3271,27 @@ impl BrowserWorkspace {
         let effective_activate =
             activate_ui || already_active_tab || self.session.active_tab_id.is_none();
 
-        // Ensure the bot's session has a tab entry. Only replace the untouched default Google tab
+        // Ensure the bot's session has a tab entry. Only replace the untouched default tab
         // when we are activating in the foreground; in background mode (e.g. fullscreen user
         // browsing `tab_1`), preserve the user's current tab untouched and append the bot's tab.
         if self.session.tab_by_id(&trimmed_sid).is_none() {
             if effective_activate && self.has_only_untouched_default_tab() {
+                #[cfg(target_os = "macos")]
+                {
+                    let old_id = self.session.tabs[0].id.clone();
+                    self.wkwebview_pending_urls.remove(&old_id);
+                }
                 let tab = &mut self.session.tabs[0];
                 tab.id = trimmed_sid.clone();
                 if let Some(ref u) = target_url {
                     tab.url = u.clone();
                     tab.nav_history = vec![u.clone()];
                     tab.nav_index = 0;
+                } else {
+                    tab.url = "about:blank".to_string();
+                    tab.nav_history.clear();
+                    tab.nav_index = 0;
+                    tab.title.clear();
                 }
                 if let Some(ref t) = target_title {
                     tab.title = t.clone();
@@ -3133,11 +3302,16 @@ impl BrowserWorkspace {
                     trimmed_sid.clone(),
                     target_url
                         .clone()
-                        .unwrap_or_else(|| BROWSER_NEW_TAB_URL.to_string()),
+                        .unwrap_or_else(|| "about:blank".to_string()),
                     Some(self.dock.active_agent.agent_id.clone()),
                     None,
                     self.active_profile_id.clone(),
                 );
+                if target_url.is_none() {
+                    entry.title.clear();
+                    entry.nav_history.clear();
+                    entry.nav_index = 0;
+                }
                 if let Some(ref t) = target_title {
                     entry.title = t.clone();
                 }
@@ -4817,12 +4991,27 @@ impl BrowserWorkspace {
         if trimmed_sid.is_empty() {
             return None;
         }
-        let hint_url = url_hint
-            .map(str::trim)
-            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+        let approval_pending = self.has_pending_domain_approval_for_session(trimmed_sid);
+        let hint_url = if approval_pending {
+            None
+        } else {
+            url_hint
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+        };
         let hint_host = hint_url
             .and_then(|u| bot_browser::NormalizedOrigin::parse(u).ok())
             .map(|o| o.host().to_ascii_lowercase());
+        // Only allow fuzzy tab rebinding (matching another tab by host or active tab) during
+        // explicit user-takeover resume (`open_if_missing == false`) and NEVER while domain
+        // approval is pending, and NEVER onto a private user tab (`bot_visible == false`).
+        let allow_fuzzy_rebind = !open_if_missing && !approval_pending;
+        let is_bot_visible_candidate = |tab_id: &str| -> bool {
+            !self
+                .session_registry
+                .tab_visibility(tab_id)
+                .is_some_and(|scope| !scope.bot_visible)
+        };
 
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
@@ -4831,9 +5020,12 @@ impl BrowserWorkspace {
                 .wkwebviews
                 .contains_key(trimmed_sid)
                 .then(|| trimmed_sid.to_string());
-            if matched_key.is_none() {
+            if matched_key.is_none() && allow_fuzzy_rebind {
                 if let Some(ref host) = hint_host {
                     for (k, wv) in &self.wkwebviews {
+                        if !is_bot_visible_candidate(k) {
+                            continue;
+                        }
                         let candidate_url = wv.current_url();
                         if let Ok(o) = bot_browser::NormalizedOrigin::parse(&candidate_url) {
                             if o.host().eq_ignore_ascii_case(host) {
@@ -4844,16 +5036,18 @@ impl BrowserWorkspace {
                     }
                 }
             }
-            if matched_key.is_none() {
+            if matched_key.is_none() && allow_fuzzy_rebind {
                 let active_key = self.active_wkwebview_tab_key();
-                if let Some(wv) = self.wkwebviews.get(&active_key) {
-                    let cur = wv.current_url();
-                    let u = cur.trim();
-                    if !u.is_empty()
-                        && !u.eq_ignore_ascii_case("about:blank")
-                        && !u.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
-                    {
-                        matched_key = Some(active_key);
+                if is_bot_visible_candidate(&active_key) {
+                    if let Some(wv) = self.wkwebviews.get(&active_key) {
+                        let cur = wv.current_url();
+                        let u = cur.trim();
+                        if !u.is_empty()
+                            && !u.eq_ignore_ascii_case("about:blank")
+                            && !u.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
+                        {
+                            matched_key = Some(active_key);
+                        }
                     }
                 }
             }
@@ -4921,9 +5115,12 @@ impl BrowserWorkspace {
 
         let mut resolved_cef_tid = self.tab_cef_ids.get(trimmed_sid).copied();
 
-        if resolved_cef_tid.is_none() {
+        if resolved_cef_tid.is_none() && allow_fuzzy_rebind {
             if let Some(ref host) = hint_host {
                 for tab in &self.session.tabs {
+                    if !is_bot_visible_candidate(&tab.id) {
+                        continue;
+                    }
                     if let Some(&tid) = self.tab_cef_ids.get(&tab.id) {
                         let candidate_url = self
                             .cef_host
@@ -4942,22 +5139,28 @@ impl BrowserWorkspace {
             }
         }
 
-        if resolved_cef_tid.is_none() {
-            if let Some(active_tid) = self.active_cef_tab_id() {
-                if let Some(ct) = self.cef_host.tab(active_tid) {
-                    let u = ct.url.trim();
-                    if !u.is_empty()
-                        && !u.eq_ignore_ascii_case("about:blank")
-                        && !u.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
-                    {
-                        resolved_cef_tid = Some(active_tid);
+        if resolved_cef_tid.is_none() && allow_fuzzy_rebind {
+            let active_tab_id = self.session.active_tab_id.clone();
+            if active_tab_id
+                .as_deref()
+                .is_none_or(is_bot_visible_candidate)
+            {
+                if let Some(active_tid) = self.active_cef_tab_id() {
+                    if let Some(ct) = self.cef_host.tab(active_tid) {
+                        let u = ct.url.trim();
+                        if !u.is_empty()
+                            && !u.eq_ignore_ascii_case("about:blank")
+                            && !u.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
+                        {
+                            resolved_cef_tid = Some(active_tid);
+                        }
                     }
                 }
             }
         }
 
         if resolved_cef_tid.is_none() && open_if_missing && self.cef_host.is_installed() {
-            let initial_url = hint_url.unwrap_or(BROWSER_NEW_TAB_URL);
+            let initial_url = hint_url.unwrap_or("about:blank");
             let tid = self.ensure_cef_tab_for_key(trimmed_sid, initial_url, cx);
             resolved_cef_tid = Some(tid);
         }
@@ -7605,16 +7808,28 @@ impl BrowserWorkspace {
             if self.has_only_untouched_default_tab()
                 && !self.wkwebviews.contains_key(&self.session.tabs[0].id)
             {
-                self.session.tabs[0].id = trimmed_sid.to_string();
+                let old_id = self.session.tabs[0].id.clone();
+                self.wkwebview_pending_urls.remove(&old_id);
+                let tab = &mut self.session.tabs[0];
+                tab.id = trimmed_sid.to_string();
+                tab.url = "about:blank".to_string();
+                tab.title.clear();
+                tab.nav_history.clear();
+                tab.nav_index = 0;
+                tab.loading = false;
                 self.session.active_tab_id = Some(trimmed_sid.to_string());
             } else {
-                let entry = BrowserTabEntry::new(
+                let mut entry = BrowserTabEntry::new(
                     trimmed_sid.to_string(),
-                    BROWSER_NEW_TAB_URL.to_string(),
+                    "about:blank".to_string(),
                     Some(self.dock.active_agent.agent_id.clone()),
                     None,
                     self.active_profile_id.clone(),
                 );
+                entry.title.clear();
+                entry.nav_history.clear();
+                entry.nav_index = 0;
+                entry.loading = false;
                 self.session.tabs.push(entry);
                 if self.session.active_tab_id.is_none() {
                     self.session.active_tab_id = Some(trimmed_sid.to_string());
@@ -7689,14 +7904,29 @@ impl BrowserWorkspace {
                 }
                 self.spawn_wkwebview_listener_for_tab(active_key.clone(), wakeup_rx, cx);
 
+                let approval_pending = self.has_pending_domain_approval_for_session(&active_key);
+                let is_bot_tab = Self::is_agent_tab_session_id(&active_key);
                 if let Some((cookies, url_after)) = self.pending_wkwebview_cookies.take() {
                     let pending_fallback = self.wkwebview_pending_urls.remove(&active_key);
                     let tab_fallback = self
                         .session
                         .tab_by_id(&active_key)
                         .map(|t| t.url.clone())
-                        .filter(|u| !u.trim().is_empty());
-                    let nav_url = url_after.or(pending_fallback).or(tab_fallback);
+                        .filter(|u| {
+                            let t = u.trim();
+                            !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+                        });
+                    let nav_url = if approval_pending {
+                        None
+                    } else {
+                        url_after
+                            .or(pending_fallback)
+                            .or(tab_fallback)
+                            .filter(|u| {
+                                let t = u.trim();
+                                !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+                            })
+                    };
                     let handle_imp = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
                     let key_after = active_key.clone();
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -7707,29 +7937,40 @@ impl BrowserWorkspace {
                             .await;
                         }
                         let _ = weak.update(app, |this, cx| {
-                            if let (Some(wv), Some(u)) = (
-                                this.wkwebviews.get_mut(&key_after),
-                                nav_url.as_deref(),
-                            ) {
-                                wv.load_url(u);
+                            if !this.has_pending_domain_approval_for_session(&key_after) {
+                                if let (Some(wv), Some(u)) = (
+                                    this.wkwebviews.get_mut(&key_after),
+                                    nav_url.as_deref(),
+                                ) {
+                                    wv.load_url(u);
+                                }
                             }
                             cx.notify();
                         });
                     })
                     .detach();
                 } else {
-                    let pending = self
-                        .wkwebview_pending_urls
-                        .remove(&active_key)
-                        .or_else(|| {
-                            self.session
-                                .tab_by_id(&active_key)
-                                .map(|t| t.url.clone())
-                                .filter(|u| !u.trim().is_empty())
-                        })
-                        .or_else(|| {
-                            (!self.current_url.trim().is_empty()).then(|| self.current_url.clone())
-                        });
+                    let pending = if approval_pending {
+                        self.wkwebview_pending_urls.remove(&active_key);
+                        None
+                    } else {
+                        self.wkwebview_pending_urls
+                            .remove(&active_key)
+                            .or_else(|| {
+                                self.session
+                                    .tab_by_id(&active_key)
+                                    .map(|t| t.url.clone())
+                                    .filter(|u| !u.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                (!is_bot_tab && !self.current_url.trim().is_empty())
+                                    .then(|| self.current_url.clone())
+                            })
+                            .filter(|u| {
+                                let t = u.trim();
+                                !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+                            })
+                    };
                     if let (Some(wv), Some(url)) =
                         (self.wkwebviews.get_mut(&active_key), pending.as_deref())
                     {
@@ -7743,7 +7984,9 @@ impl BrowserWorkspace {
                 }
             }
         } else if let Some(pending_url) = self.wkwebview_pending_urls.remove(&active_key) {
-            if !pending_url.trim().is_empty() && !pending_url.trim().eq_ignore_ascii_case("about:blank")
+            if !self.has_pending_domain_approval_for_session(&active_key)
+                && !pending_url.trim().is_empty()
+                && !pending_url.trim().eq_ignore_ascii_case("about:blank")
             {
                 if let Some(wv) = self.wkwebviews.get_mut(&active_key) {
                     wv.load_url(&pending_url);
@@ -7832,15 +8075,24 @@ impl BrowserWorkspace {
                         .session_registry
                         .register_active_backend(tab_id, backend);
                     self.spawn_wkwebview_listener_for_tab(tab_id.to_string(), wakeup_rx, cx);
-                    let target_url = self
-                        .wkwebview_pending_urls
-                        .remove(tab_id)
-                        .or_else(|| {
-                            self.session
-                                .tab_by_id(tab_id)
-                                .map(|t| t.url.clone())
-                                .filter(|u| !u.trim().is_empty())
-                        });
+                    let approval_pending = self.has_pending_domain_approval_for_session(tab_id);
+                    let target_url = if approval_pending {
+                        self.wkwebview_pending_urls.remove(tab_id);
+                        None
+                    } else {
+                        self.wkwebview_pending_urls
+                            .remove(tab_id)
+                            .or_else(|| {
+                                self.session
+                                    .tab_by_id(tab_id)
+                                    .map(|t| t.url.clone())
+                                    .filter(|u| !u.trim().is_empty())
+                            })
+                            .filter(|u| {
+                                let t = u.trim();
+                                !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+                            })
+                    };
                     if let (Some(wv), Some(url)) =
                         (self.wkwebviews.get_mut(tab_id), target_url.as_deref())
                     {

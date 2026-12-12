@@ -631,7 +631,20 @@ impl AppShell {
                 match res {
                     Ok((appr, dec)) => {
                         if dec == ExtApprovalDecision::Always && appr.kind == ExtApprovalKind::Site {
-                            let _ = self.persist_allowed_browser_origin_rule(&appr.origin, cx);
+                            let canonical_rule = match bot_browser::NormalizedOrigin::parse(&appr.origin) {
+                                Ok(norm) => {
+                                    let host = norm.host();
+                                    let is_loopback =
+                                        browser_policy::is_local_or_loopback_host(host);
+                                    gpui_telegram_agent::hermes::browser_session::canonical_allow_always_rule_for(
+                                        norm.as_str(),
+                                        host,
+                                        is_loopback,
+                                    )
+                                }
+                                Err(_) => appr.origin.clone(),
+                            };
+                            let _ = self.persist_allowed_browser_origin_rule(&canonical_rule, cx);
                         }
                         self.bot_browser.browser_settings_notice =
                             Some((false, format!("Resolved extension approval ({}): {:?}", appr.origin, dec)));

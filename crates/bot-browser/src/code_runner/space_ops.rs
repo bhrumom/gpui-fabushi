@@ -9,13 +9,19 @@ use super::dispatch::{
     DispatchHost, RoundSharedState, RpcDispatchReply, map_error_to_reply, record_touched_space,
 };
 use super::{CodeRunnerTabSummary, CodeRunnerTaskSpaceInfo};
+use crate::browser_run::{
+    ActionReceipt, BrowserRunGuard, BrowserRunStep, BrowserRunStepAction,
+    BrowserRunStepErrorPolicy, GuardDecision,
+};
 use crate::page_ledger::PageOrigin;
 use crate::round_status::{RoundSpaceState, RoundSpaceStatus, RoundStatusPage};
 use crate::types::BotBrowserError;
 
 pub(crate) async fn dispatch_space_method(
     host: &DispatchHost<'_>,
+    guard: &dyn BrowserRunGuard,
     shared: &Mutex<RoundSharedState>,
+    step_index: usize,
     method: &str,
     params: &Value,
 ) -> RpcDispatchReply {
@@ -45,7 +51,7 @@ pub(crate) async fn dispatch_space_method(
                     record_touched_space(shared, &info, false);
                     RpcDispatchReply::Ok(serde_json::to_value(info).unwrap_or(Value::Null))
                 }
-                Err(err) => map_error_to_reply(&err, shared, 0, method),
+                Err(err) => map_error_to_reply(&err, shared, step_index, method),
             }
         }
         "space.claim" => {
@@ -55,7 +61,7 @@ pub(crate) async fn dispatch_space_method(
                     record_touched_space(shared, &info, true);
                     RpcDispatchReply::Ok(serde_json::to_value(info).unwrap_or(Value::Null))
                 }
-                Err(err) => map_error_to_reply(&err, shared, 0, method),
+                Err(err) => map_error_to_reply(&err, shared, step_index, method),
             }
         }
         "space.takeOver" => {
@@ -65,7 +71,7 @@ pub(crate) async fn dispatch_space_method(
                     record_touched_space(shared, &info, true);
                     RpcDispatchReply::Ok(serde_json::to_value(info).unwrap_or(Value::Null))
                 }
-                Err(err) => map_error_to_reply(&err, shared, 0, method),
+                Err(err) => map_error_to_reply(&err, shared, step_index, method),
             }
         }
         "space.pages" | "space.tabs" => {
@@ -80,9 +86,61 @@ pub(crate) async fn dispatch_space_method(
             let url = params
                 .get("opts")
                 .and_then(|o| o.get("url"))
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let synthetic_step = BrowserRunStep {
+                action: BrowserRunStepAction::NewTab {
+                    url: url.map(ToString::to_string),
+                },
+                label: None,
+                if_visible: None,
+                on_error: BrowserRunStepErrorPolicy::Abort,
+                save_as: None,
+            };
+            match guard.before_step(step_index, &synthetic_step, false).await {
+                Ok(GuardDecision::Allow) => {}
+                Ok(GuardDecision::HardStop(hs)) => {
+                    let code = hs.code.clone();
+                    let guidance = hs.guidance.clone();
+                    shared.lock().mark_hard_stop(hs);
+                    return RpcDispatchReply::err(code, guidance, true);
+                }
+                Err(err) => return map_error_to_reply(&err, shared, step_index, method),
+            }
+            let started = std::time::Instant::now();
             match host_new_page(host, space_id, url).await {
                 Ok(tab) => {
+                    if url.is_some() {
+                        let receipt = ActionReceipt {
+                            step_index,
+                            action: method.to_string(),
+                            ok: true,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            url: (!tab.url.trim().is_empty()).then(|| tab.url.clone()),
+                            detail: Some(format!("opened {}", tab.label)),
+                            saved_var: None,
+                            value: None,
+                            popups: Vec::new(),
+                            dialog: None,
+                            transient_events: Vec::new(),
+                        };
+                        match guard
+                            .after_step(step_index, &synthetic_step, true, false, &receipt)
+                            .await
+                        {
+                            Ok(GuardDecision::Allow) => {}
+                            Ok(GuardDecision::HardStop(hs)) => {
+                                let code = hs.code.clone();
+                                let guidance = hs.guidance.clone();
+                                shared.lock().mark_hard_stop(hs);
+                                return RpcDispatchReply::err(code, guidance, true);
+                            }
+                            Err(err) => {
+                                return map_error_to_reply(&err, shared, step_index, method);
+                            }
+                        }
+                    }
                     shared.lock().tracker.add_page(
                         space_id,
                         RoundStatusPage {
@@ -95,7 +153,7 @@ pub(crate) async fn dispatch_space_method(
                     );
                     RpcDispatchReply::Ok(serde_json::to_value(tab).unwrap_or(Value::Null))
                 }
-                Err(err) => map_error_to_reply(&err, shared, 0, method),
+                Err(err) => map_error_to_reply(&err, shared, step_index, method),
             }
         }
         "space.handOff" => {

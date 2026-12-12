@@ -1,5 +1,40 @@
 [
   {
+    "version": "2.57.1",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "根治 Bot 访问网站时「先加载网页、再弹出白名单审批」问题：桌面端在子代理启动、域名审批请求与 `StepStarted` 阶段均不再提前预加载未授权 URL 或默认搜索页，严格等待用户点击「同意（本次）」或「永久加入白名单」后才开始加载目标网页。",
+            "补齐右侧边栏内置浏览器面板的域名白名单审批横幅与等待授权占位提示（完整保留 500ms 防误触保护与域名仿冒告警），支持在侧边栏直接一键拒绝、本次允许或永久加入白名单。",
+            "修复 `AllowOnce`（本次允许）在桌面端已注册浏览器后端（macOS WKWebView、CEF、Chrome 扩展）上的会话级授权透传与二次弹窗问题，并为 `WKWebView` 补齐底层域名策略拦截与重定向回退保护。",
+            "堵住 `browser_run` 模板变量 URL（`{{var}}`）与 `browser_code` `space.newPage({ url })` 绕过前置守卫的漏洞，并在 `browser_tabs` 新建标签页/任务空间被拒绝时自动回滚清理空白标签。",
+            "修复新建 Bot 标签页误接管用户私有标签页、永久加入白名单产生重复规则、多域名并发审批相互覆盖以及任务取消/超时后审批横幅残留不消失的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause where bots preloaded a website before the domain allowlist approval prompt appeared: Desktop no longer pre-navigates unapproved URLs or default search pages on subagent startup, domain approval prompts, or `StepStarted` events, ensuring pages begin loading only after the user clicks Allow Once or Allow Always.",
+            "Added the domain allowlist approval banner and pre-approval waiting state directly inside the right-side inline browser panel (preserving the 500ms anti-clickjacking InputGuard and IDN/Punycode spoof warnings).",
+            "Fixed `AllowOnce` session origin propagation across registered Desktop browser backends (macOS WKWebView, CEF, and Chrome extension) so approved sessions never fail backend policy checks or trigger duplicate prompts, and added defense-in-depth origin policy enforcement to `WkWebViewBackend`.",
+            "Closed origin-guard bypasses for templated `{{var}}` URLs in `browser_run` and `space.newPage({ url })` in `browser_code`, and added clean blank-tab rollback when `browser_tabs` create/create_space is denied.",
+            "Prevented new bot sessions from hijacking private user tabs, eliminated duplicate allowlist rules on `AllowAlways`, added FIFO queuing for concurrent domain approvals, and ensured cancelled or timed-out approvals cleanly dismiss stale UI banners."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.57.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.0",

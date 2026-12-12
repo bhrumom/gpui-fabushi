@@ -16972,6 +16972,28 @@ impl AppShell {
                         )
                     });
 
+                let pending_domain_apr: Option<(
+                    crate::views::stage::cards::BrowserDomainApprovalCard,
+                    bool,
+                )> = {
+                    let r = bw.read(cx);
+                    r.pending_domain_approval.as_ref().map(|apr| {
+                        let unlocked = r
+                            .pending_domain_approval_guard
+                            .as_ref()
+                            .is_some_and(|g| g.is_unlocked(std::time::Instant::now()));
+                        (apr.clone(), unlocked)
+                    })
+                };
+                let active_tab_is_blank = effective_url.trim().is_empty()
+                    || effective_url.trim().eq_ignore_ascii_case("about:blank");
+                let waiting_for_domain_approval_blank =
+                    pending_domain_apr.as_ref().is_some_and(|(apr, _)| {
+                        active_tab_is_blank
+                            && (active_tab_id.as_deref() == Some(apr.browser_session_id.as_str())
+                                || active_tab_id.is_none())
+                    });
+
                 // Live native browser viewport filling 100% edge-to-edge (no letterboxing, no VNC bars)
                 let viewport_body: AnyElement = if is_live_side_wkwebview {
                     #[cfg(target_os = "macos")]
@@ -16990,7 +17012,9 @@ impl AppShell {
                         let reserve_bottom_composer = maximized
                             && self.bot_fusion.side_panel.full_view_bot_dock_mode
                                 == FullViewBotDockMode::ComposerBar;
-                        let show_native = !side_popover_covering && wk_last_error.is_none();
+                        let show_native = !side_popover_covering
+                            && wk_last_error.is_none()
+                            && !waiting_for_domain_approval_blank;
                         let cached_preview = active_tab.and_then(|t| t.preview.image.clone());
                         let bw_for_canvas = bw.clone();
                         let active_tid_for_wk = active_tab_id.clone();
@@ -17649,6 +17673,282 @@ impl AppShell {
                         .child(menu)
                 });
 
+                let domain_approval_banner: Option<AnyElement> =
+                    pending_domain_apr.as_ref().map(|(apr, unlocked)| {
+                        let disp = apr.display_info();
+                        let accent_hex = if disp.has_spoof_warning {
+                            0xEF4444
+                        } else {
+                            0x3B82F6
+                        };
+                        let mut allow_once = div()
+                            .id("openbot-sp-br-domain-allow-once")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(ob.border_strong_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(if is_zh { "同意（本次）" } else { "Allow Once" });
+
+                        let mut allow_always = div()
+                            .id("openbot-sp-br-domain-allow-always")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(ob.accent())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(if is_zh {
+                                "永久加入白名单"
+                            } else {
+                                "Allow Always"
+                            });
+
+                        let mut deny_btn = div()
+                            .id("openbot-sp-br-domain-deny")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0xEF4444, 0.14))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(0xEF4444, 0.42))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xEF4444))
+                            .child(if is_zh { "拒绝" } else { "Deny" });
+
+                        if *unlocked {
+                            let bw_once = bw.clone();
+                            allow_once = allow_once
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        bw_once.update(cx, |w, wcx| {
+                                            let _ = w.resolve_pending_domain_approval_from_bar(
+                                                gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowOnce,
+                                                wcx,
+                                            );
+                                        });
+                                        this.sync_side_browser_pane_from_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                );
+                            let bw_always = bw.clone();
+                            allow_always = allow_always
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ob.accent_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        bw_always.update(cx, |w, wcx| {
+                                            let _ = w.resolve_pending_domain_approval_from_bar(
+                                                gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowAlways,
+                                                wcx,
+                                            );
+                                        });
+                                        this.sync_side_browser_pane_from_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                );
+                            let bw_deny = bw.clone();
+                            deny_btn = deny_btn
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        bw_deny.update(cx, |w, wcx| {
+                                            let _ = w.resolve_pending_domain_approval_from_bar(
+                                                gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::Deny { note: None },
+                                                wcx,
+                                            );
+                                        });
+                                        this.sync_side_browser_pane_from_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                );
+                        } else {
+                            allow_once = allow_once.opacity(0.45);
+                            allow_always = allow_always.opacity(0.45);
+                            deny_btn = deny_btn.opacity(0.45);
+                        }
+
+                        let mut banner = div()
+                            .id("openbot-sp-br-domain-approval-banner")
+                            .w_full()
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .bg(ob.bg_surface())
+                            .border_b_1()
+                            .border_color(rgb(accent_hex))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if disp.has_spoof_warning {
+                                                rgb(0xEF4444)
+                                            } else {
+                                                ob.text_primary()
+                                            })
+                                            .child(if disp.has_spoof_warning {
+                                                if is_zh {
+                                                    "高风险域名白名单审批"
+                                                } else {
+                                                    "Suspicious domain approval"
+                                                }
+                                            } else if is_zh {
+                                                "域名白名单审批"
+                                            } else {
+                                                "Domain allowlist approval"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(ob.text_muted())
+                                            .child(if *unlocked {
+                                                if is_zh {
+                                                    "允许后才开始加载"
+                                                } else {
+                                                    "Loads only after approval"
+                                                }
+                                            } else if is_zh {
+                                                "请核对域名…"
+                                            } else {
+                                                "Verify domain…"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(2.0))
+                                    .text_size(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_color(ob.text_muted())
+                                            .child(disp.host_prefix.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(disp.registrable.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(ob.text_muted())
+                                            .child(disp.host_suffix.clone()),
+                                    ),
+                            );
+
+                        if let Some(ref warn) = disp.warning_text {
+                            banner = banner.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xEF4444))
+                                    .child(warn.clone()),
+                            );
+                        }
+
+                        banner
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .pt(px(2.0))
+                                    .child(allow_always)
+                                    .child(allow_once)
+                                    .child(deny_btn),
+                            )
+                            .into_any_element()
+                    });
+
+                let waiting_approval_overlay: Option<AnyElement> =
+                    if waiting_for_domain_approval_blank {
+                        pending_domain_apr.as_ref().map(|(apr, _)| {
+                            let host_label = if apr.host.trim().is_empty() {
+                                apr.origin.clone()
+                            } else {
+                                apr.host.clone()
+                            };
+                            div()
+                                .id("openbot-sp-br-domain-waiting-overlay")
+                                .absolute()
+                                .inset_0()
+                                .bg(ob.bg_canvas())
+                                .p(px(24.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .child(crate::views::browser::openbot_browser_icon(
+                                    crate::views::browser::OpenBotBrowserIcon::Globe2,
+                                    28.0,
+                                    ob.accent(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(if is_zh {
+                                            format!("等待白名单授权：{host_label}")
+                                        } else {
+                                            format!("Awaiting allowlist approval: {host_label}")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(320.0))
+                                        .text_size(px(11.5))
+                                        .text_color(ob.text_muted())
+                                        .child(if is_zh {
+                                            "在你点击「同意（本次）」或「永久加入白名单」之前，目标网页不会开始加载。"
+                                        } else {
+                                            "The target website will not begin loading until you click Allow Once or Allow Always."
+                                        }),
+                                )
+                                .into_any_element()
+                        })
+                    } else {
+                        None
+                    };
+
                 div()
                     .id("openbot-sp-pane-browser-inline")
                     .relative()
@@ -17660,9 +17960,11 @@ impl AppShell {
                     .overflow_hidden()
                     .bg(ob.bg_canvas())
                     .child(toolbar)
+                    .when_some(domain_approval_banner, |el, banner| el.child(banner))
                     .child(
                         div()
                             .id("openbot-sp-br-live-viewport")
+                            .relative()
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
@@ -17696,7 +17998,8 @@ impl AppShell {
                                     }
                                 }),
                             )
-                            .child(viewport_body),
+                            .child(viewport_body)
+                            .when_some(waiting_approval_overlay, |el, ov| el.child(ov)),
                     )
                     .when_some(page_menu_popover, |el, pop| el.child(pop))
                     .into_any_element()

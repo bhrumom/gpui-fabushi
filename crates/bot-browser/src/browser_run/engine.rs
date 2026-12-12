@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::steps::{
     RunTabRegistry, evaluate_if_var_condition, execute_single_step, interpolate_locator,
-    resolve_var_path,
+    interpolate_step, resolve_var_path,
 };
 use super::{
     ActionReceipt, BrowserRunGuard, BrowserRunRequest, BrowserRunResult, BrowserRunStep,
@@ -236,8 +236,14 @@ fn execute_step_slice<'a>(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| step.action.default_status_label());
 
-            // 1. Pre-step security & takeover guard.
-            match guard.before_step(step_index, step, is_mutating).await? {
+            // 1. Pre-step security & takeover guard (always evaluated on fully interpolated step
+            //    so templated `{{url}}` / `{{selector}}` / `{{file}}` can never bypass origin policy,
+            //    SSRF validation, sensitive-locator checks, or domain approval).
+            let resolved_step = interpolate_step(step, &state.variables);
+            match guard
+                .before_step(step_index, &resolved_step, is_mutating)
+                .await?
+            {
                 GuardDecision::Allow => {}
                 GuardDecision::HardStop(hs) => {
                     state.quarantine.mark_hard_stop(hs);
@@ -535,7 +541,7 @@ fn execute_step_slice<'a>(
                     match guard
                         .after_step(
                             step_index,
-                            step,
+                            &resolved_step,
                             effective_is_navigation,
                             is_mutating,
                             &exec.receipt,

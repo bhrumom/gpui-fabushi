@@ -765,6 +765,280 @@ fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
 const HEADLESS_CHILD_ENV: &str = "GPUI_SYNC_PASTE_HEADLESS_CHILD";
 const HEADLESS_TARGET_ENV: &str = "GPUI_SYNC_PASTE_HEADLESS_TARGET";
 
+#[cfg(unix)]
+fn run_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel(cx: &mut App) {
+    use gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let client = Arc::new(TelegramClient::new(ClientConfig::default()));
+    let shell = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client, cx);
+        s.preferences_dir = tmp.path().to_path_buf();
+        s.preferences.browser.auto_open_agent_pages = true;
+        s.is_authenticated = true;
+        s.session_sync.user_id = Some(42);
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        s
+    });
+
+    shell.update(cx, |s, scx| {
+        s.stage.update(scx, |st, _| {
+            st.active_chat_id = Some(777);
+        });
+
+        // 1. Seed a private user tab (`bot_visible = false`) in BrowserWorkspace at a sensitive URL.
+        let bw = s.ensure_browser_workspace_background(scx);
+        bw.update(scx, |w, wcx| {
+            let mut user_tab = gpui_telegram_desktop::views::browser::BrowserTabEntry::new(
+                "user_private_tab".to_string(),
+                "https://bank.private.example/account".to_string(),
+                None,
+                None,
+                "default".to_string(),
+            );
+            user_tab.title = "My Bank".to_string();
+            w.session.tabs.push(user_tab);
+            w.session.active_tab_id = Some("user_private_tab".to_string());
+            w.current_url = "https://bank.private.example/account".to_string();
+            w.url_input = "https://bank.private.example/account".to_string();
+            wcx.notify();
+        });
+        s.bot_browser
+            .browser_registry
+            .set_tab_visibility("user_private_tab", Some(777), false);
+
+        // 2. Subagent step 0 fires with an UNAPPROVED `start_url` BEFORE domain approval.
+        //    Desktop MUST open the side panel onto a blank `about:blank` placeholder tab,
+        //    MUST NOT load the target URL or Google, and MUST NOT steal `user_private_tab`!
+        s.handle_browser_subagent_step_event(
+            777,
+            "bsub_login_1".to_string(),
+            "btab_login_1".to_string(),
+            0,
+            "browser_subagent_start".to_string(),
+            Some("https://login.unapproved.example/signin".to_string()),
+            "running".to_string(),
+            None,
+            scx,
+        );
+        assert!(s.bot_fusion.side_panel.state.open);
+        assert!(
+            s.bot_fusion
+                .side_panel
+                .state
+                .active_splits
+                .contains(&SidePanelPaneKind::Browser)
+        );
+        {
+            let r = bw.read(scx);
+            let bot_tab = r
+                .session
+                .tab_by_id("btab_login_1")
+                .expect("blank placeholder tab must exist for btab_login_1");
+            assert_eq!(
+                bot_tab.url, "about:blank",
+                "subagent step 0 must NEVER preload unapproved start_url or Google: got {}",
+                bot_tab.url
+            );
+            assert!(
+                r.current_url.is_empty() || r.current_url.eq_ignore_ascii_case("about:blank"),
+                "workspace current_url must remain blank before approval, got {}",
+                r.current_url
+            );
+            let private_tab = r
+                .session
+                .tab_by_id("user_private_tab")
+                .expect("user private tab must remain untouched");
+            assert_eq!(private_tab.url, "https://bank.private.example/account");
+        }
+
+        // 3. Domain approval prompt arrives for `https://login.unapproved.example`.
+        //    Both BrowserWorkspace AND SideBrowserPaneState must display it, and tab stays blank!
+        s.handle_browser_domain_approval_requested(
+            Some(777),
+            "appr_1".to_string(),
+            Some("bsub_login_1".to_string()),
+            "btab_login_1".to_string(),
+            "https://login.unapproved.example".to_string(),
+            "login.unapproved.example".to_string(),
+            false,
+            None,
+            scx,
+        );
+        {
+            let r = bw.read(scx);
+            assert_eq!(
+                r.pending_domain_approval
+                    .as_ref()
+                    .map(|c| c.approval_id.as_str()),
+                Some("appr_1")
+            );
+            assert!(r.has_pending_domain_approval_for_session("btab_login_1"));
+            let bot_tab = r.session.tab_by_id("btab_login_1").expect("bot tab");
+            assert_eq!(
+                bot_tab.url, "about:blank",
+                "DomainApprovalRequested must NEVER preload origin into tab: got {}",
+                bot_tab.url
+            );
+            assert!(
+                r.current_url.is_empty() || r.current_url.eq_ignore_ascii_case("about:blank"),
+                "current_url must stay blank while awaiting approval: got {}",
+                r.current_url
+            );
+        }
+        assert_eq!(
+            s.bot_fusion
+                .side_panel
+                .state
+                .browser
+                .pending_domain_approval
+                .as_ref()
+                .map(|b| b.approval_id.as_str()),
+            Some("appr_1"),
+            "side panel banner state must mirror pending domain approval"
+        );
+
+        // 4. Even if StepStarted arrives with a URL or OpenBrowserPreview is clicked while
+        //    pending approval, the tab MUST remain blank!
+        let mock_backend = Arc::new(LiveSyncMockBackend::new("about:blank", "", Vec::new()));
+        let _sess = s
+            .bot_browser
+            .browser_registry
+            .register_active_backend("btab_login_1", mock_backend);
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::StepStarted {
+                session_id: "btab_login_1".to_string(),
+                step_index: 1,
+                operation: "browser_navigate".to_string(),
+                locator: None,
+                url: Some("https://login.unapproved.example/signin".to_string()),
+            },
+            scx,
+        );
+        s.open_browser_live_preview_in_side_panel(
+            Some("btab_login_1"),
+            Some("https://login.unapproved.example/signin"),
+            scx,
+        );
+        {
+            let r = bw.read(scx);
+            let bot_tab = r.session.tab_by_id("btab_login_1").expect("bot tab");
+            assert_eq!(
+                bot_tab.url, "about:blank",
+                "StepStarted / preview click while pending approval must NEVER overwrite tab URL"
+            );
+        }
+
+        // 5. A second concurrent approval queues instead of overwriting `appr_1`.
+        s.handle_browser_domain_approval_requested(
+            Some(777),
+            "appr_2".to_string(),
+            Some("bsub_login_2".to_string()),
+            "btab_login_2".to_string(),
+            "https://mp.weixin.qq.com".to_string(),
+            "mp.weixin.qq.com".to_string(),
+            false,
+            None,
+            scx,
+        );
+        {
+            let r = bw.read(scx);
+            assert_eq!(
+                r.pending_domain_approval
+                    .as_ref()
+                    .map(|c| c.approval_id.as_str()),
+                Some("appr_1"),
+                "second approval must queue behind active appr_1"
+            );
+            assert_eq!(r.pending_domain_approval_queue.len(), 1);
+        }
+
+        // 6. Cancellation of `appr_1` clears it from UI and promotes `appr_2` automatically!
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::DomainApprovalResolved {
+                approval_id: "appr_1".to_string(),
+                subagent_session_id: Some("bsub_login_1".to_string()),
+                session_id: "btab_login_1".to_string(),
+                origin: "https://login.unapproved.example".to_string(),
+                host: "login.unapproved.example".to_string(),
+                decision: OriginApprovalDecision::Deny {
+                    note: Some("cancelled".to_string()),
+                },
+                timed_out: false,
+                cancelled: true,
+            },
+            scx,
+        );
+        assert!(
+            !s.bot_browser.pending_domain_approvals.contains_key("appr_1"),
+            "cancelled approval must be removed from pending_domain_approvals"
+        );
+        assert_eq!(
+            bw.read(scx)
+                .pending_domain_approval
+                .as_ref()
+                .map(|c| c.approval_id.as_str()),
+            Some("appr_2"),
+            "appr_2 must be promoted when appr_1 clears"
+        );
+        assert_eq!(
+            s.bot_fusion
+                .side_panel
+                .state
+                .browser
+                .pending_domain_approval
+                .as_ref()
+                .map(|b| b.approval_id.as_str()),
+            Some("appr_2")
+        );
+
+        // 7. Resolving `appr_2` with AllowAlways persists canonical `"mp.weixin.qq.com"` once
+        //    (no duplicate `"https://mp.weixin.qq.com"` entry) and clears the banner!
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::DomainApprovalResolved {
+                approval_id: "appr_2".to_string(),
+                subagent_session_id: Some("bsub_login_2".to_string()),
+                session_id: "btab_login_2".to_string(),
+                origin: "https://mp.weixin.qq.com".to_string(),
+                host: "mp.weixin.qq.com".to_string(),
+                decision: OriginApprovalDecision::AllowAlways,
+                timed_out: false,
+                cancelled: false,
+            },
+            scx,
+        );
+        assert!(bw.read(scx).pending_domain_approval.is_none());
+        assert!(
+            s.bot_fusion
+                .side_panel
+                .state
+                .browser
+                .pending_domain_approval
+                .is_none()
+        );
+        assert!(
+            s.preferences
+                .browser
+                .agent_allowed_origins
+                .iter()
+                .any(|r| r == "mp.weixin.qq.com"),
+            "AllowAlways must persist canonical host rule: {:?}",
+            s.preferences.browser.agent_allowed_origins
+        );
+        assert!(
+            !s.preferences
+                .browser
+                .agent_allowed_origins
+                .iter()
+                .any(|r| r == "https://mp.weixin.qq.com"),
+            "AllowAlways must NOT persist duplicate scheme-prefixed origin rule: {:?}",
+            s.preferences.browser.agent_allowed_origins
+        );
+    });
+
+    std::process::exit(0);
+}
+
 fn dispatch_headless_target(target: &str) -> ! {
     let target_owned = target.to_string();
     let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -776,6 +1050,10 @@ fn dispatch_headless_target(target: &str) -> ! {
                         #[cfg(unix)]
                         "test_cef_surface_view_transition_and_atomic_visibility_sync" => {
                             run_cef_surface_view_transition_and_atomic_visibility_sync(cx);
+                        }
+                        #[cfg(unix)]
+                        "test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel" => {
+                            run_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel(cx);
                         }
                         _ => panic!("unknown headless sync/paste test target: {target_owned}"),
                     }
@@ -845,6 +1123,14 @@ fn run_headless_subprocess(test_fn_name: &str) {
 #[test]
 fn test_cef_surface_view_transition_and_atomic_visibility_sync() {
     run_headless_subprocess("test_cef_surface_view_transition_and_atomic_visibility_sync");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel() {
+    run_headless_subprocess(
+        "test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel",
+    );
 }
 
 #[test]

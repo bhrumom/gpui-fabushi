@@ -602,6 +602,14 @@ pub trait BrowserSessionBackend: Send + Sync {
         None
     }
 
+    /// Propagates host-authoritative [`browser_policy::OriginPolicyConfig`] to backends that enforce
+    /// origin allowlists/blocklists directly (defense-in-depth alongside tool-layer approval gates).
+    fn sync_origin_policy(&self, _policy: Option<browser_policy::OriginPolicyConfig>) {}
+
+    /// Grants a session-scoped (`AllowOnce`) origin allowance on backends that enforce
+    /// [`browser_policy::OriginPolicyConfig`] directly.
+    fn grant_session_allowed_origin(&self, _origin: &str) {}
+
     /// Inspects live browser tab & engine health (renderer crashes, load errors, paint/frame stalls,
     /// blocking JS dialogs, or hung CEF UI thread) so autonomous bots can detect anomalies and recover.
     async fn health_report(&self) -> BrowserHealthReport {
@@ -2485,6 +2493,14 @@ fn is_transient_navigation_cdp_error(err: &BotBrowserError) -> bool {
 impl BrowserSessionBackend for CdpBrowserBackend {
     fn backend_kind(&self) -> BrowserBackendKind {
         self.kind
+    }
+
+    fn sync_origin_policy(&self, policy: Option<browser_policy::OriginPolicyConfig>) {
+        self.set_origin_policy(policy);
+    }
+
+    fn grant_session_allowed_origin(&self, origin: &str) {
+        self.allow_session_origin(origin);
     }
 
     async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {

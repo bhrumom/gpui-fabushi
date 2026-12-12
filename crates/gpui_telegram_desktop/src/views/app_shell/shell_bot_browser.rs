@@ -14466,12 +14466,7 @@ impl AppShell {
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }
-            BrowserAutomationEvent::StepStarted {
-                session_id, url, ..
-            }
-            | BrowserAutomationEvent::StepCompleted {
-                session_id, url, ..
-            } => {
+            BrowserAutomationEvent::StepStarted { session_id, .. } => {
                 if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
                 {
                     let backend = live_sess.backend();
@@ -14484,7 +14479,37 @@ impl AppShell {
                             session_id.clone(),
                             backend,
                             live_sess,
-                            url,
+                            None,
+                            None,
+                            None,
+                            Some(mode),
+                            activate_ui,
+                            wcx,
+                        );
+                    });
+                }
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
+            }
+            BrowserAutomationEvent::StepCompleted {
+                session_id, url, ..
+            } => {
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    let backend = live_sess.backend();
+                    let mode = live_sess.control_mode();
+                    let pending_approval =
+                        self.has_pending_domain_approval_for_session(&session_id, cx);
+                    let safe_url = if pending_approval { None } else { url };
+                    let bw = self.ensure_browser_workspace_background(cx);
+                    let activate_ui =
+                        self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
+                    bw.update(cx, |w, wcx| {
+                        w.sync_live_bot_session(
+                            session_id.clone(),
+                            backend,
+                            live_sess,
+                            safe_url,
                             None,
                             None,
                             Some(mode),
@@ -14521,6 +14546,21 @@ impl AppShell {
                     host,
                     is_loopback,
                     display_warning,
+                    cx,
+                );
+            }
+            BrowserAutomationEvent::DomainApprovalResolved {
+                approval_id,
+                decision,
+                timed_out,
+                cancelled,
+                ..
+            } => {
+                self.handle_browser_domain_approval_resolved(
+                    approval_id,
+                    decision,
+                    timed_out,
+                    cancelled,
                     cx,
                 );
             }
@@ -14565,12 +14605,59 @@ impl AppShell {
         }
     }
 
+    pub fn has_pending_domain_approval_for_session(
+        &self,
+        session_id: &str,
+        cx: &Context<Self>,
+    ) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        if self
+            .bot_browser
+            .pending_domain_approvals
+            .values()
+            .any(|card| card.browser_session_id == sid)
+        {
+            return true;
+        }
+        if self
+            .bot_browser
+            .browser_registry
+            .has_pending_origin_approval(sid)
+        {
+            return true;
+        }
+        self.browser_workspace
+            .as_ref()
+            .is_some_and(|bw| bw.read(cx).has_pending_domain_approval_for_session(sid))
+    }
+
     /// Opens the synchronized Right Side Panel directly in native live interactive browser mode,
     /// attached to `session_id` (or the active bot/browser session).
     pub fn open_browser_live_preview_in_side_panel(
         &mut self,
         session_id: Option<&str>,
         target_url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_browser_live_preview_in_side_panel_with_options(
+            session_id, target_url, true, cx,
+        );
+    }
+
+    /// Opens the synchronized Right Side Panel for `session_id`.
+    ///
+    /// When `allow_navigation` is `false` — OR whenever `session_id` has a pending domain
+    /// allowlist approval — this method NEVER loads `target_url`, NEVER opens a default Google
+    /// page, and NEVER steals a user tab; it only attaches an existing approved session or
+    /// activates a blank (`about:blank`) placeholder tab until the user explicitly approves.
+    pub fn open_browser_live_preview_in_side_panel_with_options(
+        &mut self,
+        session_id: Option<&str>,
+        target_url: Option<&str>,
+        allow_navigation: bool,
         cx: &mut Context<Self>,
     ) {
         let active_cid = self.ensure_active_side_panel_chat_bound(cx);
@@ -14585,6 +14672,16 @@ impl AppShell {
                     .active_session_id_for_chat(active_cid.map(|c| c as i64))
             });
 
+        let pending_approval_for_sid = requested_sid
+            .as_deref()
+            .is_some_and(|sid| self.has_pending_domain_approval_for_session(sid, cx));
+        let effective_allow_navigation = allow_navigation && !pending_approval_for_sid;
+        let effective_target_url = if effective_allow_navigation {
+            target_url.map(str::trim).filter(|u| !u.is_empty())
+        } else {
+            None
+        };
+
         if let Some(ref sid) = requested_sid {
             if let Some(live_sess) = self.bot_browser.browser_registry.get_session(sid) {
                 let backend = live_sess.backend();
@@ -14594,29 +14691,26 @@ impl AppShell {
                         sid.clone(),
                         backend,
                         live_sess,
-                        target_url
-                            .map(str::trim)
-                            .filter(|u| !u.is_empty())
-                            .map(ToString::to_string),
+                        effective_target_url.map(ToString::to_string),
                         None,
                         None,
                         Some(mode),
                         wcx,
                     );
                 });
+            } else if !effective_allow_navigation {
+                bw.update(cx, |w, wcx| {
+                    w.ensure_pending_bot_tab_blank(sid, wcx);
+                });
             } else {
                 let bound_cef = bw.update(cx, |w, wcx| {
-                    w.bind_live_cef_tab_for_session(sid, target_url, true, wcx)
+                    w.bind_live_cef_tab_for_session(sid, effective_target_url, true, wcx)
                 });
                 if let Some((live_sess, live_url, live_title)) = bound_cef {
                     let backend = live_sess.backend();
                     let mode = live_sess.control_mode();
-                    let effective_url = live_url.or_else(|| {
-                        target_url
-                            .map(str::trim)
-                            .filter(|u| !u.is_empty())
-                            .map(ToString::to_string)
-                    });
+                    let effective_url =
+                        live_url.or_else(|| effective_target_url.map(ToString::to_string));
                     bw.update(cx, |w, wcx| {
                         w.attach_live_bot_session(
                             sid.clone(),
@@ -14639,14 +14733,14 @@ impl AppShell {
                             {
                                 w.ensure_cdp_backend_ready(wcx);
                             }
-                            if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
+                            if let Some(u) = effective_target_url {
                                 w.navigate(u, wcx);
                             }
                         }
                     });
                 }
             }
-        } else {
+        } else if effective_allow_navigation {
             bw.update(cx, |w, wcx| {
                 if w.active_engine != crate::views::browser::BrowserEngineKind::WkWebView
                     && !(w.active_engine == crate::views::browser::BrowserEngineKind::CefEngine
@@ -14654,7 +14748,7 @@ impl AppShell {
                 {
                     w.ensure_cdp_backend_ready(wcx);
                 }
-                if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
+                if let Some(u) = effective_target_url {
                     let _ = w.open_new_tab(Some(u), None, false, None, wcx);
                 } else if self.bot_fusion.side_panel.browser_tab_ids.is_empty() {
                     let _ = w.open_new_tab(None, None, false, None, wcx);
@@ -14666,6 +14760,7 @@ impl AppShell {
         if let Some(tid) = resolved_tid {
             if !self.floating_tabs.detached_browser_tab_ids().contains(&tid) {
                 let is_bot_auto = tid.starts_with("btab_")
+                    || tid.starts_with("atab_")
                     || tid.starts_with("local_chat_")
                     || tid.starts_with("local_group_");
                 self.register_browser_tab_for_chat(active_cid, tid, true, is_bot_auto, cx);
@@ -15579,6 +15674,14 @@ impl AppShell {
             });
             let _ = rx.await;
             let _ = weak.update(app, |shell, cx| {
+                let prev_unlocked = shell
+                    .bot_fusion
+                    .side_panel
+                    .state
+                    .browser
+                    .pending_domain_approval
+                    .as_ref()
+                    .map(|b| b.armed_unlocked);
                 let ticked = shell.stage.update(cx, |st, st_cx| {
                     let changed = st.tick_domain_approval_guards();
                     if changed {
@@ -15587,7 +15690,15 @@ impl AppShell {
                     changed
                 });
                 shell.sync_side_browser_pane_from_workspace(cx);
-                if ticked {
+                let new_unlocked = shell
+                    .bot_fusion
+                    .side_panel
+                    .state
+                    .browser
+                    .pending_domain_approval
+                    .as_ref()
+                    .map(|b| b.armed_unlocked);
+                if ticked || prev_unlocked != new_unlocked {
                     cx.notify();
                 }
             });
@@ -15615,7 +15726,13 @@ impl AppShell {
             decision,
             gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowAlways
         ) {
-            let _ = self.persist_allowed_browser_origin_rule(&resolved_card.origin, cx);
+            let canonical_rule =
+                gpui_telegram_agent::hermes::browser_session::canonical_allow_always_rule_for(
+                    &resolved_card.origin,
+                    &resolved_card.host,
+                    resolved_card.is_loopback,
+                );
+            let _ = self.persist_allowed_browser_origin_rule(&canonical_rule, cx);
         }
         resolved_card.apply_decision(decision);
         let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
@@ -15642,6 +15759,64 @@ impl AppShell {
             self.sync_side_browser_pane_from_workspace(cx);
             cx.notify();
         }
+    }
+
+    /// Cleans up UI cards, `BrowserWorkspace`, and side-panel banners when a domain approval
+    /// resolves, times out, or is cancelled (e.g. turn aborted / future dropped).
+    pub fn handle_browser_domain_approval_resolved(
+        &mut self,
+        approval_id: String,
+        decision: gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision,
+        timed_out: bool,
+        cancelled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut card) = self
+            .bot_browser
+            .pending_domain_approvals
+            .remove(&approval_id)
+        {
+            if !timed_out && !cancelled {
+                self.finalize_resolved_domain_approval_ui(card, &decision, true, cx);
+                return;
+            }
+            let (status, note) = if timed_out {
+                (
+                    AssistCardStatus::Expired,
+                    Some("域名白名单审批已超时，页面未加载".to_string()),
+                )
+            } else {
+                (
+                    AssistCardStatus::Cancelled,
+                    Some("域名白名单审批已取消，页面未加载".to_string()),
+                )
+            };
+            card.status = status;
+            card.status_note = note.clone();
+            let card_id = card.card_id.clone();
+            let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
+            self.stage.update(cx, |st, st_cx| {
+                st.update_bot_assist_card_status(
+                    cid_u64,
+                    &card_id,
+                    status,
+                    note,
+                    None,
+                    None,
+                    None,
+                );
+                st_cx.notify();
+            });
+            self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
+        }
+        if let Some(ref bw) = self.browser_workspace {
+            let aid = approval_id;
+            bw.update(cx, |w, wcx| {
+                w.clear_pending_domain_approval(Some(&aid), wcx);
+            });
+        }
+        self.sync_side_browser_pane_from_workspace(cx);
+        cx.notify();
     }
 
     /// Marks all active `BrowserSubagentActivity` cards belonging to `chat_id` as `Completed`
@@ -15815,10 +15990,15 @@ impl AppShell {
             && self.preferences.browser.auto_open_agent_pages
             && self.active_panel == ActiveWorkspacePanel::Chats
         {
-            let target_url = target
-                .as_deref()
-                .filter(|t| t.starts_with("http://") || t.starts_with("https://"));
-            self.open_browser_live_preview_in_side_panel(Some(&browser_session_id), target_url, cx);
+            // Never pre-navigate to `target` from step 0 before origin allowlist approval completes:
+            // open the side panel onto a blank placeholder tab and let the agent's gated navigate
+            // load the website only after approval succeeds.
+            self.open_browser_live_preview_in_side_panel_with_options(
+                Some(&browser_session_id),
+                None,
+                false,
+                cx,
+            );
         } else {
             self.sync_side_browser_pane_from_workspace(cx);
             cx.notify();
@@ -15900,9 +16080,12 @@ impl AppShell {
         if self.preferences.browser.auto_open_agent_pages
             && self.active_panel == ActiveWorkspacePanel::Chats
         {
-            self.open_browser_live_preview_in_side_panel(
+            // Never pass the unapproved `origin` as a navigation URL: open the side panel
+            // onto a blank/existing tab so the approval banner is shown before any page load.
+            self.open_browser_live_preview_in_side_panel_with_options(
                 Some(&browser_session_id),
-                Some(&origin),
+                None,
+                false,
                 cx,
             );
         } else {

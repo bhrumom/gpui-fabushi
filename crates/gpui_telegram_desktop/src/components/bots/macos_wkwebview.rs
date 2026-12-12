@@ -30,7 +30,7 @@ use super::wkwebview_automation::{
     WkJsDialogQueue, WkKeyProbeResult, WkNativeKeyParams, WkPendingDialogInfo,
     apply_wk_snapshot_v2_fields, build_native_key_params, build_wk_dispatch_single_key_event_js,
     build_wk_fallback_press_key_js, build_wk_install_key_probe_js, build_wk_locator_action_js_core,
-    build_wk_read_key_probe_js, build_wk_refocus_for_key_js,
+    build_wk_read_key_probe_js, build_wk_refocus_for_key_js, evaluate_wk_backend_origin_policy,
     should_blur_wkwebview_dom_on_focus_yield, should_queue_js_dialog_non_blocking,
     should_skip_wk_key_fallback_after_native,
 };
@@ -6890,6 +6890,8 @@ impl TelemetryRecorder {
 pub struct WkWebViewBackend {
     shared: Arc<SharedWebViewState>,
     telemetry: Arc<Mutex<TelemetryRecorder>>,
+    origin_policy: RwLock<Option<browser_policy::OriginPolicyConfig>>,
+    session_allowed_origins: RwLock<Vec<String>>,
 }
 
 impl WkWebViewBackend {
@@ -6899,11 +6901,57 @@ impl WkWebViewBackend {
             telemetry: Arc::new(Mutex::new(TelemetryRecorder::new(
                 BrowserBackendKind::WkWebView,
             ))),
+            origin_policy: RwLock::new(None),
+            session_allowed_origins: RwLock::new(Vec::new()),
         }
     }
 
     pub fn is_alive(&self) -> bool {
         self.shared.alive.load(Ordering::Acquire)
+    }
+
+    fn enforce_origin_policy(&self, url: &str) -> Result<(), BotBrowserError> {
+        let allow_file = self.shared.allow_file_urls.load(Ordering::Acquire);
+        let policy = self.origin_policy.read().clone();
+        let allows = self.session_allowed_origins.read().clone();
+        evaluate_wk_backend_origin_policy(url, allow_file, policy.as_ref(), &allows)
+    }
+
+    async fn reset_to_blank_best_effort(&self) {
+        if !self.shared.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let id = self.shared.id;
+        let shared_clone = Arc::clone(&self.shared);
+        let (tx, rx) = oneshot::channel::<()>();
+        run_on_main_thread(move || {
+            if shared_clone.alive.load(Ordering::Acquire) {
+                WEBVIEW_REGISTRY.with(|reg| {
+                    let map = reg.borrow();
+                    if let Some(handles) = map.get(&id) {
+                        if !handles.webview.is_null() {
+                            unsafe {
+                                let _: () = msg_send![handles.webview, stopLoading];
+                                let ns_str = alloc_nsstring("about:blank");
+                                let ns_url: *mut Object =
+                                    msg_send![class!(NSURL), URLWithString: ns_str];
+                                let _: () = msg_send![ns_str, release];
+                                if !ns_url.is_null() {
+                                    let req: *mut Object =
+                                        msg_send![class!(NSURLRequest), requestWithURL: ns_url];
+                                    if !req.is_null() {
+                                        let _: *mut Object =
+                                            msg_send![handles.webview, loadRequest: req];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            let _ = tx.send(());
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
     }
 
     fn record_op(
@@ -7746,6 +7794,24 @@ impl BrowserSessionBackend for WkWebViewBackend {
         BrowserBackendKind::WkWebView
     }
 
+    fn sync_origin_policy(&self, policy: Option<browser_policy::OriginPolicyConfig>) {
+        *self.origin_policy.write() = policy;
+    }
+
+    fn grant_session_allowed_origin(&self, origin: &str) {
+        let trimmed = origin.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = NormalizedOrigin::parse(trimmed)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| trimmed.to_string());
+        let mut allows = self.session_allowed_origins.write();
+        if !allows.iter().any(|existing| existing.eq_ignore_ascii_case(&norm)) {
+            allows.push(norm);
+        }
+    }
+
     fn navigate<'life0, 'life1, 'async_trait>(
         &'life0 self,
         url: &'life1 str,
@@ -7764,6 +7830,10 @@ impl BrowserSessionBackend for WkWebViewBackend {
             let pinned = self.shared.pinned_fapp_id.read().clone();
             super::fapp_host::validate_fapp_scheme_pinning(url, pinned.as_deref())
                 .map_err(BotBrowserError::InvalidOrigin)?;
+        }
+        if let Err(err) = self.enforce_origin_policy(url) {
+            self.record_op("navigate", url, started, false, Some(err.to_string()));
+            return Err(err);
         }
 
         let prev_seq = self.shared.nav_seq.load(Ordering::Acquire);
@@ -7861,6 +7931,11 @@ impl BrowserSessionBackend for WkWebViewBackend {
         }
 
         let cur_url = self.current_url().await.unwrap_or_else(|_| url.trim().to_string());
+        if let Err(err) = self.enforce_origin_policy(&cur_url) {
+            self.reset_to_blank_best_effort().await;
+            self.record_op("navigate", &cur_url, started, false, Some(err.to_string()));
+            return Err(err);
+        }
         let title = self.page_title().await.unwrap_or_default();
         let origin_str = NormalizedOrigin::parse(&cur_url)
             .ok()
@@ -7920,11 +7995,19 @@ impl BrowserSessionBackend for WkWebViewBackend {
             });
         });
 
-        let res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
+        let mut res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err(BotBrowserError::Cdp("go_back channel closed".to_string())),
             Err(_) => Err(BotBrowserError::Cdp("WKWebView go_back timed out".to_string())),
         };
+        if res.is_ok() {
+            if let Ok(cur_url) = self.current_url().await {
+                if let Err(err) = self.enforce_origin_policy(&cur_url) {
+                    self.reset_to_blank_best_effort().await;
+                    res = Err(err);
+                }
+            }
+        }
         self.record_op(
             "go_back",
             "history",
@@ -7977,11 +8060,19 @@ impl BrowserSessionBackend for WkWebViewBackend {
             });
         });
 
-        let res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
+        let mut res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err(BotBrowserError::Cdp("go_forward channel closed".to_string())),
             Err(_) => Err(BotBrowserError::Cdp("WKWebView go_forward timed out".to_string())),
         };
+        if res.is_ok() {
+            if let Ok(cur_url) = self.current_url().await {
+                if let Err(err) = self.enforce_origin_policy(&cur_url) {
+                    self.reset_to_blank_best_effort().await;
+                    res = Err(err);
+                }
+            }
+        }
         self.record_op(
             "go_forward",
             "history",
@@ -8010,6 +8101,12 @@ impl BrowserSessionBackend for WkWebViewBackend {
             let t = cur.trim();
             (!t.is_empty() && !t.eq_ignore_ascii_case("about:blank")).then(|| t.to_string())
         };
+        if let Some(ref target) = fallback_url {
+            if let Err(err) = self.enforce_origin_policy(target) {
+                self.record_op("reload", target, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+        }
         let (tx, rx) = oneshot::channel::<Result<(), BotBrowserError>>();
 
         run_on_main_thread(move || {
@@ -8059,14 +8156,22 @@ impl BrowserSessionBackend for WkWebViewBackend {
             });
         });
 
-        let res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
+        let mut res = match tokio::time::timeout(DEFAULT_NAV_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err(BotBrowserError::Cdp("reload channel closed".to_string())),
             Err(_) => Err(BotBrowserError::Cdp("WKWebView reload timed out".to_string())),
         };
+        if res.is_ok() {
+            if let Ok(cur_url) = self.current_url().await {
+                if let Err(err) = self.enforce_origin_policy(&cur_url) {
+                    self.reset_to_blank_best_effort().await;
+                    res = Err(err);
+                }
+            }
+        }
         self.record_op(
             "reload",
-            "page",
+            "reload",
             started,
             res.is_ok(),
             res.as_ref().err().map(ToString::to_string),
@@ -9293,6 +9398,9 @@ impl BrowserSessionBackend for WkWebViewBackend {
                         (!t.is_empty() && !t.eq_ignore_ascii_case("about:blank"))
                             .then(|| t.to_string())
                     };
+                    if let Some(ref target) = fallback_url {
+                        self.enforce_origin_policy(target)?;
+                    }
                     let (tx, rx) = oneshot::channel::<Result<(), BotBrowserError>>();
                     run_on_main_thread(move || {
                         if !shared_clone.alive.load(Ordering::Acquire) {

@@ -224,6 +224,39 @@ pub fn should_queue_js_dialog_non_blocking(
     ai_automated || headless_or_offline
 }
 
+/// Defense-in-depth origin policy guard for `WkWebViewBackend` agent-driven navigations.
+///
+/// Permits `about:blank`, pinned `fabushi-app://` miniapp URIs, and explicitly allowed `file://`
+/// URIs, and enforces `bot_browser::validate_and_canonicalize_navigation_url` for all other URLs
+/// whenever an `OriginPolicyConfig` is active on the backend.
+pub fn evaluate_wk_backend_origin_policy(
+    url: &str,
+    allow_file_urls: bool,
+    policy: Option<&browser_policy::OriginPolicyConfig>,
+    session_allowed_origins: &[String],
+) -> Result<(), BotBrowserError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("fabushi-app://") {
+        return Ok(());
+    }
+    if allow_file_urls && lower.starts_with("file://") {
+        return Ok(());
+    }
+    let Some(policy_cfg) = policy else {
+        return Ok(());
+    };
+    bot_browser::validate_and_canonicalize_navigation_url(
+        trimmed,
+        Some(policy_cfg),
+        session_allowed_origins,
+    )
+    .map(|_| ())
+}
+
 /// Kind of page-authored JavaScript dialog captured by `WKUIDelegate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2237,6 +2270,69 @@ mod tests {
         let read_js = build_wk_read_key_probe_js();
         assert!(read_js.contains("const probePresent = Boolean(window.__fabushiKeyProbe);"));
         assert!(read_js.contains("probe_present: probePresent"));
+    }
+
+    #[test]
+    fn evaluate_wk_backend_origin_policy_gates_unapproved_and_honors_session_allow_once() {
+        let mut policy = browser_policy::OriginPolicyConfig::default();
+        policy.allowlist.push("allowed.example.com".to_string());
+        policy.blocklist.push("blocked.example.com".to_string());
+
+        // Special internal schemes & blank page always permitted; file:// respects allow_file_urls.
+        assert!(evaluate_wk_backend_origin_policy("about:blank", false, Some(&policy), &[]).is_ok());
+        assert!(evaluate_wk_backend_origin_policy("fabushi-app://demo/index.html", false, Some(&policy), &[]).is_ok());
+        assert!(evaluate_wk_backend_origin_policy("file:///tmp/demo.html", true, Some(&policy), &[]).is_ok());
+        assert!(evaluate_wk_backend_origin_policy("file:///tmp/demo.html", false, Some(&policy), &[]).is_err());
+
+        // Permanently allowlisted domain succeeds.
+        assert!(evaluate_wk_backend_origin_policy(
+            "https://allowed.example.com/login",
+            false,
+            Some(&policy),
+            &[],
+        )
+        .is_ok());
+
+        // Unapproved public origin MUST fail closed with OriginApprovalRequired.
+        let unapproved = evaluate_wk_backend_origin_policy(
+            "https://unapproved.example.com/login",
+            false,
+            Some(&policy),
+            &[],
+        )
+        .expect_err("unapproved domain must require approval before load");
+        assert!(matches!(
+            unapproved,
+            BotBrowserError::OriginApprovalRequired { .. }
+        ));
+
+        // Granting session-scoped AllowOnce lets the exact origin pass.
+        assert!(evaluate_wk_backend_origin_policy(
+            "https://unapproved.example.com/login",
+            false,
+            Some(&policy),
+            &["https://unapproved.example.com".to_string()],
+        )
+        .is_ok());
+
+        // Denied origin and SSRF/private IP remain hard-blocked even with session allows.
+        let denied = evaluate_wk_backend_origin_policy(
+            "https://blocked.example.com/",
+            false,
+            Some(&policy),
+            &["https://blocked.example.com".to_string()],
+        )
+        .expect_err("explicitly denied origin must stay blocked");
+        assert!(matches!(denied, BotBrowserError::OriginDenied { .. }));
+
+        let ssrf = evaluate_wk_backend_origin_policy(
+            "http://169.254.169.254/latest/meta-data/",
+            false,
+            Some(&policy),
+            &[],
+        )
+        .expect_err("IMDS metadata IP must be denied");
+        assert!(matches!(ssrf, BotBrowserError::OriginDenied { .. }));
     }
 }
 

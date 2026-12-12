@@ -1131,6 +1131,14 @@ impl BrowserSessionBackend for CefEngineBackend {
         BrowserBackendKind::CefEngine
     }
 
+    fn sync_origin_policy(&self, policy: Option<browser_policy::OriginPolicyConfig>) {
+        self.set_origin_policy(policy);
+    }
+
+    fn grant_session_allowed_origin(&self, origin: &str) {
+        self.allow_session_origin(origin);
+    }
+
     async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
         let start = Instant::now();
         let (canonical_url, _) = match self.cdp_delegate.validate_and_canonicalize_target_url(url) {

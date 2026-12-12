@@ -146,6 +146,94 @@ pub(crate) fn interpolate_locator(
     }
 }
 
+/// Resolves template `{{var}}` references inside a [`BrowserRunStep`] before passing it to
+/// [`BrowserRunGuard::before_step`] so templated URLs, selectors, upload filenames, and readonly
+/// JS expressions can never bypass origin policy, SSRF, or sensitive-locator guards.
+pub(crate) fn interpolate_step(
+    step: &BrowserRunStep,
+    vars: &BTreeMap<String, Value>,
+) -> BrowserRunStep {
+    if vars.is_empty() {
+        return step.clone();
+    }
+    let action = match &step.action {
+        BrowserRunStepAction::Navigate { url } => BrowserRunStepAction::Navigate {
+            url: interpolate_vars(url, vars),
+        },
+        BrowserRunStepAction::PageFetch {
+            url,
+            method,
+            headers,
+            body,
+        } => BrowserRunStepAction::PageFetch {
+            url: interpolate_vars(url, vars),
+            method: method.clone(),
+            headers: headers.clone(),
+            body: body.as_deref().map(|b| interpolate_vars(b, vars)),
+        },
+        BrowserRunStepAction::NewTab { url } => BrowserRunStepAction::NewTab {
+            url: url.as_deref().map(|u| interpolate_vars(u, vars)),
+        },
+        BrowserRunStepAction::Fill {
+            locator,
+            value,
+            is_secret,
+        } => BrowserRunStepAction::Fill {
+            locator: interpolate_locator(locator, vars),
+            value: if *is_secret {
+                value.clone()
+            } else {
+                interpolate_vars(value, vars)
+            },
+            is_secret: *is_secret,
+        },
+        BrowserRunStepAction::SelectOption {
+            locator,
+            label,
+            value,
+            index,
+        } => BrowserRunStepAction::SelectOption {
+            locator: interpolate_locator(locator, vars),
+            label: label.as_deref().map(|s| interpolate_vars(s, vars)),
+            value: value.as_deref().map(|s| interpolate_vars(s, vars)),
+            index: *index,
+        },
+        BrowserRunStepAction::PasteRich {
+            locator,
+            text,
+            html,
+        } => BrowserRunStepAction::PasteRich {
+            locator: interpolate_locator(locator, vars),
+            text: interpolate_vars(text, vars),
+            html: html.as_deref().map(|s| interpolate_vars(s, vars)),
+        },
+        BrowserRunStepAction::UploadFiles { locator, paths } => BrowserRunStepAction::UploadFiles {
+            locator: interpolate_locator(locator, vars),
+            paths: paths.iter().map(|p| interpolate_vars(p, vars)).collect(),
+        },
+        BrowserRunStepAction::EvalReadonly { expression } => BrowserRunStepAction::EvalReadonly {
+            expression: interpolate_vars(expression, vars),
+        },
+        BrowserRunStepAction::WaitForFunction {
+            expression,
+            timeout_ms,
+            polling_ms,
+        } => BrowserRunStepAction::WaitForFunction {
+            expression: interpolate_vars(expression, vars),
+            timeout_ms: *timeout_ms,
+            polling_ms: *polling_ms,
+        },
+        other => other.clone(),
+    };
+    BrowserRunStep {
+        action,
+        label: step.label.clone(),
+        if_visible: step.if_visible.clone(),
+        on_error: step.on_error,
+        save_as: step.save_as.clone(),
+    }
+}
+
 pub(crate) fn evaluate_if_var_condition(
     vars: &BTreeMap<String, Value>,
     var_name: &str,

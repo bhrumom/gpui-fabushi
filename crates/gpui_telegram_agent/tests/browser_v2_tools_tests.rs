@@ -1836,4 +1836,413 @@ async fn browser_code_executes_sandboxed_js_and_quarantines_hard_stop() {
     );
 }
 
+struct PolicyEnforcingMockBackend {
+    url: Mutex<String>,
+    nav_calls: Arc<Mutex<Vec<String>>>,
+    closed: Arc<AtomicBool>,
+    origin_policy: RwLock<Option<OriginPolicyConfig>>,
+    session_allows: RwLock<Vec<String>>,
+}
+
+impl PolicyEnforcingMockBackend {
+    fn new() -> Self {
+        Self {
+            url: Mutex::new("about:blank".to_string()),
+            nav_calls: Arc::new(Mutex::new(Vec::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            origin_policy: RwLock::new(None),
+            session_allows: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl BrowserSessionBackend for PolicyEnforcingMockBackend {
+    fn backend_kind(&self) -> BrowserBackendKind {
+        BrowserBackendKind::MockCdp
+    }
+
+    fn sync_origin_policy(&self, policy: Option<OriginPolicyConfig>) {
+        *self.origin_policy.write().unwrap() = policy;
+    }
+
+    fn grant_session_allowed_origin(&self, origin: &str) {
+        let norm = NormalizedOrigin::parse(origin)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| origin.to_string());
+        let mut g = self.session_allows.write().unwrap();
+        if !g.iter().any(|existing| existing.eq_ignore_ascii_case(&norm)) {
+            g.push(norm);
+        }
+    }
+
+    async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+        let policy = self.origin_policy.read().unwrap().clone();
+        let allows = self.session_allows.read().unwrap().clone();
+        bot_browser::validate_and_canonicalize_navigation_url(url, policy.as_ref(), &allows)?;
+        self.nav_calls.lock().unwrap().push(url.to_string());
+        *self.url.lock().unwrap() = url.to_string();
+        let origin = NormalizedOrigin::parse(url)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| url.to_string());
+        Ok(NavigationResult {
+            url: url.to_string(),
+            origin,
+            title: "Login Page".to_string(),
+            duration_ms: 4,
+            backend: BrowserBackendKind::MockCdp,
+        })
+    }
+
+    async fn go_back(&self) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+    async fn go_forward(&self) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+    async fn reload(&self) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+    async fn current_url(&self) -> Result<String, BotBrowserError> {
+        Ok(self.url.lock().unwrap().clone())
+    }
+    async fn page_title(&self) -> Result<String, BotBrowserError> {
+        Ok("Login Page".to_string())
+    }
+    async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+        let url = self.url.lock().unwrap().clone();
+        let origin = NormalizedOrigin::parse(&url)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_default();
+        Ok(BrowserSnapshot {
+            url,
+            origin,
+            title: "Login Page".to_string(),
+            text_excerpt: "Welcome".to_string(),
+            interactive_elements: Vec::new(),
+            redacted_field_count: 0,
+            ..Default::default()
+        })
+    }
+    async fn eval_js(&self, _script: &str) -> Result<Value, BotBrowserError> {
+        Ok(json!({}))
+    }
+    async fn click_locator(&self, _l: &SemanticLocator) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(MockV2BrowserBackend::ok_outcome("click", None, None))
+    }
+    async fn fill_locator(
+        &self,
+        _l: &SemanticLocator,
+        _v: &str,
+        _s: bool,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(MockV2BrowserBackend::ok_outcome("fill", None, None))
+    }
+    async fn press_key(&self, _k: &str) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(MockV2BrowserBackend::ok_outcome("press_key", None, None))
+    }
+    async fn scroll(&self, _dx: f64, _dy: f64) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(MockV2BrowserBackend::ok_outcome("scroll", None, None))
+    }
+    async fn wait_for_locator(
+        &self,
+        _l: &SemanticLocator,
+        _t: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(MockV2BrowserBackend::ok_outcome("wait", None, None))
+    }
+    async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+        Ok(Vec::new())
+    }
+    async fn export_cookies(
+        &self,
+        _domain_filter: Option<&str>,
+    ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+        Ok(Vec::new())
+    }
+    async fn import_cookies(&self, _c: &[BrowserCookie]) -> Result<usize, BotBrowserError> {
+        Ok(0)
+    }
+    async fn dispatch_pointer_event(&self, _e: PointerInputEvent) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+    async fn dispatch_key_event(&self, _e: KeyInputEvent) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+    async fn close(&self) -> Result<(), BotBrowserError> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn browser_navigate_waits_for_allow_once_never_preloads_and_propagates_session_grant() {
+    use gpui_telegram_agent::hermes::browser_session::{
+        OriginApprovalDecision, canonical_allow_always_rule_for,
+    };
+
+    assert_eq!(
+        canonical_allow_always_rule_for("https://mp.weixin.qq.com", "mp.weixin.qq.com", false),
+        "mp.weixin.qq.com"
+    );
+    assert_eq!(
+        canonical_allow_always_rule_for("http://127.0.0.1:3000", "127.0.0.1", true),
+        "http://127.0.0.1:3000"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let reg = Arc::new(BrowserSessionRegistry::new());
+    reg.set_origin_policy(OriginPolicyConfig {
+        allowlist: Vec::new(),
+        allow_loopback_dev: true,
+        ..Default::default()
+    });
+    let backend = Arc::new(PolicyEnforcingMockBackend::new());
+    let nav_calls = Arc::clone(&backend.nav_calls);
+    let sess = reg.register_active_backend("btab_login_1", backend);
+    let mut ev_rx = sess.subscribe();
+
+    let mut ctx = HermesToolContext::new(tmp.path());
+    ctx.session_id = "btab_login_1".to_string();
+    ctx.browser_sessions = Some(Arc::clone(&reg));
+    ctx.browser_subagent_tab_session_id = Some("btab_login_1".to_string());
+
+    let ctx_clone = ctx.clone();
+    let nav_task = tokio::spawn(async move {
+        execute_web_media_tool(
+            "browser_navigate",
+            json!({ "url": "https://login.target.example/signin" }),
+            &ctx_clone,
+        )
+        .await
+    });
+
+    // Wait for DomainApprovalRequested and verify StepStarted emitted url=None and ZERO loads ran!
+    let mut approval_id = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), ev_rx.recv()).await {
+            Ok(Ok(BrowserAutomationEvent::StepStarted { url, .. })) => {
+                assert!(
+                    url.is_none(),
+                    "StepStarted must NEVER broadcast unapproved URL before approval: {url:?}"
+                );
+            }
+            Ok(Ok(BrowserAutomationEvent::DomainApprovalRequested {
+                approval_id: aid,
+                origin,
+                ..
+            })) => {
+                assert_eq!(origin, "https://login.target.example");
+                approval_id = Some(aid);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let aid = approval_id.expect("expected DomainApprovalRequested before navigation");
+    assert!(
+        reg.has_pending_origin_approval("btab_login_1"),
+        "registry must report pending origin approval while gated"
+    );
+    assert!(
+        nav_calls.lock().unwrap().is_empty(),
+        "website MUST NOT start loading before user clicks Allow: {:?}",
+        nav_calls.lock().unwrap()
+    );
+
+    // User clicks AllowOnce -> backend receives session grant and navigation now executes once!
+    reg.resolve_origin_approval(&aid, OriginApprovalDecision::AllowOnce)
+        .expect("resolve AllowOnce");
+    let res = nav_task.await.expect("nav task join");
+    assert!(
+        res.success,
+        "AllowOnce must propagate grant_session_allowed_origin to policy-enforcing backend: {}",
+        res.output
+    );
+    assert_eq!(
+        nav_calls.lock().unwrap().as_slice(),
+        &["https://login.target.example/signin".to_string()],
+        "website must load exactly once AFTER AllowOnce approval"
+    );
+    assert!(!reg.has_pending_origin_approval("btab_login_1"));
+
+    // Confirm DomainApprovalResolved was emitted.
+    let mut saw_resolved = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let BrowserAutomationEvent::DomainApprovalResolved {
+            approval_id: rid,
+            decision,
+            timed_out,
+            cancelled,
+            ..
+        } = ev
+        {
+            if rid == aid {
+                assert_eq!(decision, OriginApprovalDecision::AllowOnce);
+                assert!(!timed_out);
+                assert!(!cancelled);
+                saw_resolved = true;
+            }
+        }
+    }
+    assert!(saw_resolved, "DomainApprovalResolved must be emitted on AllowOnce");
+}
+
+#[tokio::test]
+async fn browser_navigate_deny_or_abort_never_loads_and_emits_domain_approval_resolved() {
+    use gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let reg = Arc::new(BrowserSessionRegistry::new());
+    reg.set_origin_policy(OriginPolicyConfig {
+        allowlist: Vec::new(),
+        ..Default::default()
+    });
+    let backend = Arc::new(PolicyEnforcingMockBackend::new());
+    let nav_calls = Arc::clone(&backend.nav_calls);
+    let sess = reg.register_active_backend("btab_deny_1", backend);
+    let mut ev_rx = sess.subscribe();
+
+    let mut ctx = HermesToolContext::new(tmp.path());
+    ctx.session_id = "btab_deny_1".to_string();
+    ctx.browser_sessions = Some(Arc::clone(&reg));
+    ctx.browser_subagent_tab_session_id = Some("btab_deny_1".to_string());
+
+    // 1. User clicks Deny -> ZERO navigation calls, tool returns error, DomainApprovalResolved emitted.
+    let ctx_deny = ctx.clone();
+    let deny_task = tokio::spawn(async move {
+        execute_web_media_tool(
+            "browser_navigate",
+            json!({ "url": "https://denied.target.example/login" }),
+            &ctx_deny,
+        )
+        .await
+    });
+    let aid1 = loop {
+        if let Ok(BrowserAutomationEvent::DomainApprovalRequested { approval_id, .. }) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), ev_rx.recv())
+                .await
+                .expect("wait approval 1")
+        {
+            break approval_id;
+        }
+    };
+    reg.resolve_origin_approval(
+        &aid1,
+        OriginApprovalDecision::Deny {
+            note: Some("user declined".to_string()),
+        },
+    )
+    .expect("resolve Deny");
+    let deny_res = deny_task.await.expect("deny task join");
+    assert!(!deny_res.success);
+    assert!(nav_calls.lock().unwrap().is_empty());
+
+    // 2. Task aborted while awaiting approval -> ZERO navigation calls, pending cleared,
+    //    and DomainApprovalResolved { cancelled: true } emitted so Desktop clears stale banner!
+    let ctx_abort = ctx.clone();
+    let abort_task = tokio::spawn(async move {
+        execute_web_media_tool(
+            "browser_navigate",
+            json!({ "url": "https://cancelled.target.example/login" }),
+            &ctx_abort,
+        )
+        .await
+    });
+    let aid2 = loop {
+        if let Ok(BrowserAutomationEvent::DomainApprovalRequested { approval_id, .. }) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), ev_rx.recv())
+                .await
+                .expect("wait approval 2")
+        {
+            break approval_id;
+        }
+    };
+    abort_task.abort();
+    let _ = abort_task.await;
+    let mut saw_cancelled = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(BrowserAutomationEvent::DomainApprovalResolved {
+            approval_id,
+            decision,
+            cancelled,
+            ..
+        })) = tokio::time::timeout(std::time::Duration::from_millis(100), ev_rx.recv()).await
+        {
+            if approval_id == aid2 {
+                assert!(matches!(decision, OriginApprovalDecision::Deny { .. }));
+                assert!(cancelled);
+                saw_cancelled = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_cancelled,
+        "aborting a waiting navigate task must emit DomainApprovalResolved {{ cancelled: true }}"
+    );
+    assert!(!reg.has_pending_origin_approval("btab_deny_1"));
+    assert!(nav_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn browser_tabs_create_and_create_space_denied_roll_back_tab_without_loading() {
+    let tmp = TempDir::new().expect("tempdir");
+    let reg = Arc::new(BrowserSessionRegistry::new());
+    reg.set_origin_policy(OriginPolicyConfig {
+        allowlist: Vec::new(),
+        blocklist: vec!["blocked.target.example".to_string()],
+        ..Default::default()
+    });
+    let seed_backend = Arc::new(PolicyEnforcingMockBackend::new());
+    let seed_navs = Arc::clone(&seed_backend.nav_calls);
+    reg.register_active_backend("atab_seed", seed_backend);
+    reg.set_active_session_id(Some("atab_seed".to_string()));
+
+    let mut ctx = HermesToolContext::new(tmp.path());
+    ctx.session_id = "atab_seed".to_string();
+    ctx.browser_sessions = Some(Arc::clone(&reg));
+
+    // Register a fresh policy-enforcing tab factory via pre-registered backend is unnecessary
+    // if we test denial on an existing tab OR verify blocked URL fails before navigate.
+    // Test `create` with a newly registered tab id that fails origin blocklist:
+    let create_res = execute_web_media_tool(
+        "browser_tabs",
+        json!({
+            "action": "create",
+            "tab_id": "atab_denied_new",
+            "url": "https://blocked.target.example/login"
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(!create_res.success, "blocked origin create must fail");
+    assert!(
+        reg.get_session("atab_denied_new").is_none(),
+        "denied browser_tabs create must not leave an orphan tab registered"
+    );
+    assert_eq!(reg.active_session_id().as_deref(), Some("atab_seed"));
+    assert!(seed_navs.lock().unwrap().is_empty());
+
+    let space_res = execute_web_media_tool(
+        "browser_tabs",
+        json!({
+            "action": "create_space",
+            "space_name": "Denied Space",
+            "tab_id": "atab_denied_space",
+            "url": "https://blocked.target.example/login"
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(!space_res.success, "blocked origin create_space must fail");
+    assert!(
+        reg.get_session("atab_denied_space").is_none(),
+        "denied create_space must not leave an orphan tab registered"
+    );
+    assert!(seed_navs.lock().unwrap().is_empty());
+}
+
 

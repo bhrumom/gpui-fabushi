@@ -884,3 +884,214 @@ async fn browser_run_engine_v3_executes_for_each_if_var_popups_dialogs_and_round
         "unhandled popup must be folded into round_status_line: {status_line}"
     );
 }
+
+#[tokio::test]
+async fn browser_run_interpolates_templated_urls_before_guard_and_blocks_preload() {
+    struct UrlRecordingBlockingGuard {
+        seen_urls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl BrowserRunGuard for UrlRecordingBlockingGuard {
+        async fn before_step(
+            &self,
+            _step_index: usize,
+            step: &BrowserRunStep,
+            _is_mutating: bool,
+        ) -> Result<GuardDecision, BotBrowserError> {
+            match &step.action {
+                BrowserRunStepAction::Navigate { url } => {
+                    self.seen_urls.lock().push(url.clone());
+                    assert!(
+                        !url.contains("{{"),
+                        "guard must see interpolated URL, never raw template: {url}"
+                    );
+                    Err(BotBrowserError::OriginApprovalRequired {
+                        origin: "https://unapproved.example.com".to_string(),
+                        host: "unapproved.example.com".to_string(),
+                        is_loopback: false,
+                        display_warning: None,
+                    })
+                }
+                BrowserRunStepAction::NewTab { url: Some(url) } => {
+                    self.seen_urls.lock().push(url.clone());
+                    assert!(
+                        !url.contains("{{"),
+                        "NewTab guard must see interpolated URL: {url}"
+                    );
+                    Err(BotBrowserError::OriginApprovalRequired {
+                        origin: "https://unapproved.example.com".to_string(),
+                        host: "unapproved.example.com".to_string(),
+                        is_loopback: false,
+                        display_warning: None,
+                    })
+                }
+                BrowserRunStepAction::PageFetch { url, .. } => {
+                    self.seen_urls.lock().push(url.clone());
+                    assert!(
+                        !url.contains("{{"),
+                        "PageFetch guard must see interpolated URL: {url}"
+                    );
+                    Err(BotBrowserError::OriginApprovalRequired {
+                        origin: "https://unapproved.example.com".to_string(),
+                        host: "unapproved.example.com".to_string(),
+                        is_loopback: false,
+                        display_warning: None,
+                    })
+                }
+                _ => Ok(GuardDecision::Allow),
+            }
+        }
+    }
+
+    let backend = CodeRunnerMockBackend::new("about:blank", "");
+    backend.set_text("#next-url", "https://unapproved.example.com/login");
+    let guard = UrlRecordingBlockingGuard {
+        seen_urls: Mutex::new(Vec::new()),
+    };
+
+    // 1. Extract URL from DOM into {{target_url}}, then Navigate to "{{target_url}}".
+    //    Guard MUST receive the interpolated URL and block BEFORE backend.navigate runs.
+    let nav_req = BrowserRunRequest {
+        steps: vec![
+            BrowserRunStep {
+                action: BrowserRunStepAction::ExtractText {
+                    locator: SemanticLocator::from_css("#next-url"),
+                },
+                label: None,
+                if_visible: None,
+                on_error: BrowserRunStepErrorPolicy::Abort,
+                save_as: Some("target_url".to_string()),
+            },
+            BrowserRunStep {
+                action: BrowserRunStepAction::Navigate {
+                    url: "{{target_url}}".to_string(),
+                },
+                label: None,
+                if_visible: None,
+                on_error: BrowserRunStepErrorPolicy::Abort,
+                save_as: None,
+            },
+        ],
+        final_snapshot: None,
+        record_trace: false,
+        session_id: Some("tpl-nav".to_string()),
+        max_steps: None,
+    };
+    let nav_err = BrowserRunEngine::execute(&backend, &nav_req, &guard)
+        .await
+        .expect_err("unapproved templated navigate must fail closed with OriginApprovalRequired");
+    assert!(matches!(
+        nav_err,
+        BotBrowserError::OriginApprovalRequired { .. }
+    ));
+    assert!(
+        !backend.ops().iter().any(|op| op.starts_with("navigate:")),
+        "backend must NEVER load unapproved templated URL: {:?}",
+        backend.ops()
+    );
+
+    // 2. PageFetch with templated `{{target_url}}` must also be resolved before guard.before_step.
+    let fetch_req = BrowserRunRequest {
+        steps: vec![
+            BrowserRunStep {
+                action: BrowserRunStepAction::ExtractText {
+                    locator: SemanticLocator::from_css("#next-url"),
+                },
+                label: None,
+                if_visible: None,
+                on_error: BrowserRunStepErrorPolicy::Abort,
+                save_as: Some("target_url".to_string()),
+            },
+            BrowserRunStep {
+                action: BrowserRunStepAction::PageFetch {
+                    url: "{{target_url}}".to_string(),
+                    method: Some("GET".to_string()),
+                    headers: HashMap::new(),
+                    body: None,
+                },
+                label: None,
+                if_visible: None,
+                on_error: BrowserRunStepErrorPolicy::Abort,
+                save_as: None,
+            },
+        ],
+        final_snapshot: None,
+        record_trace: false,
+        session_id: Some("tpl-fetch".to_string()),
+        max_steps: None,
+    };
+    let fetch_err = BrowserRunEngine::execute(&backend, &fetch_req, &guard)
+        .await
+        .expect_err("unapproved templated page_fetch must fail closed with OriginApprovalRequired");
+    assert!(matches!(
+        fetch_err,
+        BotBrowserError::OriginApprovalRequired { .. }
+    ));
+    assert_eq!(
+        guard.seen_urls.lock().as_slice(),
+        &[
+            "https://unapproved.example.com/login".to_string(),
+            "https://unapproved.example.com/login".to_string(),
+        ]
+    );
+    assert!(!backend.ops().iter().any(|op| op.starts_with("fetch:")));
+}
+
+#[tokio::test]
+async fn browser_code_space_new_page_invokes_guard_before_opening_url() {
+    struct NewTabBlockingGuard {
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl BrowserRunGuard for NewTabBlockingGuard {
+        async fn before_step(
+            &self,
+            _step_index: usize,
+            step: &BrowserRunStep,
+            _is_mutating: bool,
+        ) -> Result<GuardDecision, BotBrowserError> {
+            if let BrowserRunStepAction::NewTab { url: Some(url) } = &step.action {
+                self.seen.lock().push(url.clone());
+                return Err(BotBrowserError::OriginApprovalRequired {
+                    origin: "https://unapproved.example.com".to_string(),
+                    host: "unapproved.example.com".to_string(),
+                    is_loopback: false,
+                    display_warning: None,
+                });
+            }
+            Ok(GuardDecision::Allow)
+        }
+    }
+
+    let backend = CodeRunnerMockBackend::new("https://app.example.com/", "App");
+    let runner = BrowserCodeRunner::new();
+    let guard = NewTabBlockingGuard {
+        seen: Mutex::new(Vec::new()),
+    };
+    let req = BrowserCodeRequest {
+        code: r#"
+            const t = await createTaskSpace("login");
+            await t.newPage({ url: 'https://unapproved.example.com/login' });
+        "#
+        .to_string(),
+        record_trace: false,
+        session_id: Some("code-new-page-guard".to_string()),
+        ..Default::default()
+    };
+    let res = runner
+        .execute(&backend, &req, &guard)
+        .await
+        .expect("runner returns structured result");
+    assert!(!res.ok, "space.newPage to unapproved origin must be rejected");
+    assert_eq!(
+        guard.seen.lock().as_slice(),
+        &["https://unapproved.example.com/login".to_string()]
+    );
+    assert!(
+        backend.ops().is_empty(),
+        "no backend navigation may run when space.newPage is blocked by guard: {:?}",
+        backend.ops()
+    );
+}

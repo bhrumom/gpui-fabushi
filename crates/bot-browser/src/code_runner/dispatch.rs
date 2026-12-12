@@ -165,7 +165,7 @@ pub(crate) async fn dispatch_rpc_method(
     };
 
     if method.starts_with("space.") {
-        return dispatch_space_method(host, shared, method, params).await;
+        return dispatch_space_method(host, guard, shared, step_index, method, params).await;
     }
 
     let space_id = params.get("spaceId").and_then(Value::as_u64).unwrap_or(1);

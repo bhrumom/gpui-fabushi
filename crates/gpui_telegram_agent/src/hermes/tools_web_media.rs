@@ -2020,9 +2020,14 @@ fn collect_session_allowed_origins(
         }
     }
     if let Some(s) = sess {
+        for origin in s.session_allowed_origins() {
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&origin)) {
+                out.push(origin);
+            }
+        }
         if let Some(orch) = resolve_orchestrator_for_session(ctx, s) {
             for origin in orch.session_allowed_origins(s.session_id()) {
-                if !out.contains(&origin) {
+                if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&origin)) {
                     out.push(origin);
                 }
             }
@@ -2042,6 +2047,7 @@ fn record_session_allowed_origin(
         }
     }
     if let Some(s) = sess {
+        s.allow_session_origin(origin);
         if let Some(orch) = resolve_orchestrator_for_session(ctx, s) {
             orch.allow_session_origin(s.session_id(), origin);
         }
@@ -2108,11 +2114,12 @@ async fn enforce_origin_policy_and_approval(
                     Ok(())
                 }
                 OriginApprovalDecision::AllowAlways => {
-                    if is_loopback {
-                        registry.allow_origin_permanently(&origin);
-                    } else {
-                        registry.allow_origin_permanently(&host);
-                    }
+                    let rule = super::browser_session::canonical_allow_always_rule_for(
+                        &origin,
+                        &host,
+                        is_loopback,
+                    );
+                    registry.allow_origin_permanently(&rule);
                     record_session_allowed_origin(ctx, Some(sess), &origin);
                     Ok(())
                 }
@@ -2744,10 +2751,10 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                 Err(err_res) => return err_res,
             };
         let sess = acquired.session();
-        let gate_info = match sess
-            .prepare_step("browser_navigate", None, Some(url.to_string()))
-            .await
-        {
+        // Do NOT broadcast the unapproved target URL in `StepStarted` before domain approval
+        // completes; otherwise Desktop UI listeners can mirror/load the unapproved URL before the
+        // user clicks Allow.
+        let gate_info = match sess.prepare_step("browser_navigate", None, None).await {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_navigate", e.to_string()),
         };
@@ -6459,41 +6466,37 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
             }
             bot_browser::BrowserRunStepAction::Navigate { url }
             | bot_browser::BrowserRunStepAction::PageFetch { url, .. } => {
-                if !url.contains("{{") {
-                    if let Err(err) = validate_browser_navigation_url(url, self.ctx).await {
-                        return Err(BotBrowserError::OriginDenied {
-                            code: "NAVIGATION_POLICY_DENIED".to_string(),
-                            reason: err,
-                        });
-                    }
-                    if let Err(err) =
-                        enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
-                            .await
-                    {
-                        return Err(BotBrowserError::OriginDenied {
-                            code: "ORIGIN_POLICY_DENIED".to_string(),
-                            reason: err,
-                        });
-                    }
+                if let Err(err) = validate_browser_navigation_url(url, self.ctx).await {
+                    return Err(BotBrowserError::OriginDenied {
+                        code: "NAVIGATION_POLICY_DENIED".to_string(),
+                        reason: err,
+                    });
+                }
+                if let Err(err) =
+                    enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
+                        .await
+                {
+                    return Err(BotBrowserError::OriginDenied {
+                        code: "ORIGIN_POLICY_DENIED".to_string(),
+                        reason: err,
+                    });
                 }
             }
             bot_browser::BrowserRunStepAction::NewTab { url: Some(url) } => {
-                if !url.contains("{{") {
-                    if let Err(err) = validate_browser_navigation_url(url, self.ctx).await {
-                        return Err(BotBrowserError::OriginDenied {
-                            code: "NAVIGATION_POLICY_DENIED".to_string(),
-                            reason: err,
-                        });
-                    }
-                    if let Err(err) =
-                        enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
-                            .await
-                    {
-                        return Err(BotBrowserError::OriginDenied {
-                            code: "ORIGIN_POLICY_DENIED".to_string(),
-                            reason: err,
-                        });
-                    }
+                if let Err(err) = validate_browser_navigation_url(url, self.ctx).await {
+                    return Err(BotBrowserError::OriginDenied {
+                        code: "NAVIGATION_POLICY_DENIED".to_string(),
+                        reason: err,
+                    });
+                }
+                if let Err(err) =
+                    enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
+                        .await
+                {
+                    return Err(BotBrowserError::OriginDenied {
+                        code: "ORIGIN_POLICY_DENIED".to_string(),
+                        reason: err,
+                    });
                 }
             }
             bot_browser::BrowserRunStepAction::EvalReadonly { expression }
@@ -6503,9 +6506,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                         "JavaScript evaluation is disabled on Chrome extension tabs".to_string(),
                     ));
                 }
-                if !expression.contains("{{") {
-                    bot_browser::validate_readonly_eval_expression(expression)?;
-                }
+                bot_browser::validate_readonly_eval_expression(expression)?;
             }
             bot_browser::BrowserRunStepAction::UploadFiles { paths, .. } => {
                 if paths.is_empty() {
@@ -6514,13 +6515,11 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     ));
                 }
                 for raw in paths {
-                    if !raw.contains("{{") {
-                        validate_single_segment_filename(raw).map_err(|e| {
-                            BotBrowserError::PermissionDenied(format!(
-                                "Rejected upload filename '{raw}' in browser_run: single-segment sandbox filename required ({e:?})"
-                            ))
-                        })?;
-                    }
+                    validate_single_segment_filename(raw).map_err(|e| {
+                        BotBrowserError::PermissionDenied(format!(
+                            "Rejected upload filename '{raw}' in browser_run: single-segment sandbox filename required ({e:?})"
+                        ))
+                    })?;
                 }
             }
             _ => {}
@@ -8862,6 +8861,8 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             } else {
                 None
             };
+            let prev_active_sid = registry.active_session_id();
+            let existed_before = registry.get_session(&new_tab_id).is_some();
             let cdp_url = resolve_browser_cdp_endpoint(&args, ctx);
             let sess = match registry
                 .resolve_session_for_chat(
@@ -8881,18 +8882,26 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             if ctx.chat_id.is_some() {
                 registry.set_tab_visibility(new_tab_id.clone(), ctx.chat_id, true);
             }
-            registry.set_active_session_id(Some(new_tab_id.clone()));
 
             if let Some(u) = initial_url {
                 if let Err(err) =
                     enforce_origin_policy_and_approval("browser_tabs", u, ctx, &sess).await
                 {
+                    if !existed_before {
+                        let _ = sess.backend().close().await;
+                        let _ = registry.unregister_backend(&new_tab_id);
+                        if let Some(orch) = registry.orchestrator() {
+                            let _ = orch.close_session(&new_tab_id).await;
+                        }
+                        registry.set_active_session_id(prev_active_sid);
+                    }
                     return HermesToolResult::err("browser_tabs", err);
                 }
+                registry.set_active_session_id(Some(new_tab_id.clone()));
                 if let Err(e) = sess.backend().navigate(u).await {
                     return HermesToolResult::err("browser_tabs", e.to_string());
                 }
-                let _ = post_action_host_enforce_and_record(
+                if let Err(err) = post_action_host_enforce_and_record(
                     "browser_tabs",
                     "create_tab",
                     true,
@@ -8903,7 +8912,12 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     Some(u),
                     None,
                 )
-                .await;
+                .await
+                {
+                    return HermesToolResult::err("browser_tabs", err);
+                }
+            } else {
+                registry.set_active_session_id(Some(new_tab_id.clone()));
             }
             let ledger_page = if let Some(sid) = space_id_opt {
                 registry.add_tab_to_space(sid, &new_tab_id, PageOrigin::Agent).ok()
@@ -9071,6 +9085,8 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 let tab_id = initial_tab.clone().unwrap_or_else(|| {
                     format!("atab_{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
                 });
+                let prev_active_sid = registry.active_session_id();
+                let existed_before = registry.get_session(&tab_id).is_some();
                 let cdp_url = resolve_browser_cdp_endpoint(&args, ctx);
                 let sess = match registry
                     .resolve_session_for_chat(
@@ -9093,10 +9109,33 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 if let Err(err) =
                     enforce_origin_policy_and_approval("browser_tabs", u, ctx, &sess).await
                 {
+                    if !existed_before {
+                        let _ = sess.backend().close().await;
+                        let _ = registry.unregister_backend(&tab_id);
+                        if let Some(orch) = registry.orchestrator() {
+                            let _ = orch.close_session(&tab_id).await;
+                        }
+                        registry.set_active_session_id(prev_active_sid);
+                    }
                     return HermesToolResult::err("browser_tabs", err);
                 }
                 if let Err(e) = sess.backend().navigate(u).await {
                     return HermesToolResult::err("browser_tabs", e.to_string());
+                }
+                if let Err(err) = post_action_host_enforce_and_record(
+                    "browser_tabs",
+                    "create_space",
+                    true,
+                    ProtectedPageGuardMode::Navigation,
+                    None,
+                    &sess,
+                    ctx,
+                    Some(u),
+                    None,
+                )
+                .await
+                {
+                    return HermesToolResult::err("browser_tabs", err);
                 }
                 initial_tab = Some(tab_id);
             }

@@ -501,6 +501,14 @@ fn click_command_for_options(tab_id: u64, target: ExtTarget, options: &ClickOpti
 impl BrowserSessionBackend for ExtensionBridgeBackend {
     fn backend_kind(&self) -> BrowserBackendKind { BrowserBackendKind::ChromeExtension }
 
+    fn sync_origin_policy(&self, policy: Option<browser_policy::OriginPolicyConfig>) {
+        self.set_origin_policy(policy);
+    }
+
+    fn grant_session_allowed_origin(&self, origin: &str) {
+        self.allow_origin_for_session(origin);
+    }
+
     async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
         let started = Instant::now();
         let (canonical, expected) = self.validate_before_nav("navigate", url, started).await?;

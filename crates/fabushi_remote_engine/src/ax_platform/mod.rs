@@ -2,7 +2,13 @@
 
 pub mod linux;
 pub mod macos;
+pub mod point_inspect;
 pub mod windows;
+
+pub use point_inspect::{
+    PointInspectAncestor, PointInspectResult, PointPermissionStatus, inspect_element_at_point,
+    probe_point_permissions,
+};
 
 use crate::error::{EngineResult, RemoteEngineError};
 use std::io::Read;

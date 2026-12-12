@@ -36,6 +36,7 @@ pub struct TrayWinWin {
     pub assist_code: Option<String>,
     pub language_id: String,
     pub online_devices: Vec<TrayQuickDevice>,
+    pub point_and_chat_hotkey_label: Option<String>,
 }
 
 fn format_assist_id(raw: &str) -> String {
@@ -70,6 +71,7 @@ impl TrayWinWin {
             assist_code: None,
             language_id: "en".to_string(),
             online_devices: Vec::new(),
+            point_and_chat_hotkey_label: None,
         }
     }
 
@@ -210,6 +212,17 @@ impl TrayWinWin {
         }
     }
 
+    /// Updates the displayed Point and Chat global hotkey badge in the Windows tray menu.
+    pub fn set_point_and_chat_hotkey_label(&mut self, label: Option<String>) {
+        let normalized = label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if self.point_and_chat_hotkey_label == normalized {
+            return;
+        }
+        self.point_and_chat_hotkey_label = normalized;
+        let lang = self.language_id.clone();
+        self.configure_fabushi_remote_menu(&lang);
+    }
+
     /// Rebuilds the Windows notification-area context menu for Fabushi remote control.
     pub fn configure_fabushi_remote_menu(&mut self, lang: &str) {
         self.language_id = lang.to_string();
@@ -257,6 +270,22 @@ impl TrayWinWin {
             title: String::new(),
             is_separator: true,
             is_enabled: false,
+        });
+        let pac_hotkey = self
+            .point_and_chat_hotkey_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Alt+Shift+Space");
+        self.actions.push(WinTrayAction {
+            id: tray_action_ids::POINT_AND_CHAT.to_string(),
+            title: if is_zh {
+                format!("指向提问\t{pac_hotkey}")
+            } else {
+                format!("Point and Chat\t{pac_hotkey}")
+            },
+            is_separator: false,
+            is_enabled: true,
         });
         self.actions.push(WinTrayAction {
             id: tray_action_ids::SHOW_FABUSHI.to_string(),
@@ -840,6 +869,13 @@ mod tests {
             "en",
         );
         assert!(tray.actions.iter().any(|a| a.title.contains("Remote Paused")));
+        assert!(tray
+            .actions
+            .iter()
+            .any(|a| a.id == tray_action_ids::POINT_AND_CHAT
+                && a.is_enabled
+                && a.title.contains("Point and Chat")));
+        assert!(tray.trigger_action(tray_action_ids::POINT_AND_CHAT));
         assert!(tray
             .actions
             .iter()

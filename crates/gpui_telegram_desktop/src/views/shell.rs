@@ -5,9 +5,10 @@
 
 pub use crate::views::app_shell::shell_state::{
     FloatingGameTarget, GlobalFloatingDockMode, GlobalFloatingDockState, GlobalFloatingMediaKind,
-    ShellCodingHostState, ShellComputersState, ShellMiniAppState, ShellOverlayState,
-    ShellRemoteHostRuntime, ShellRtcTalkState, ShellSessionSyncState, ShellThemeVisualState,
-    reconcile_stage_message_list, should_switch_to_chats_on_sidebar_selection,
+    PointAndChatCapturedRaw, PointAndChatShellState, ShellCodingHostState, ShellComputersState,
+    ShellMiniAppState, ShellOverlayState, ShellRemoteHostRuntime, ShellRtcTalkState,
+    ShellSessionSyncState, ShellThemeVisualState, reconcile_stage_message_list,
+    should_switch_to_chats_on_sidebar_selection,
 };
 pub use crate::views::app_shell::shell_truth::*;
 pub use crate::views::auth::{
@@ -226,6 +227,7 @@ pub struct AppShell {
     pub bot_fusion: ShellBotFusionState,
     pub floating_tabs: ShellFloatingTabsState,
     pub cua_runtime: crate::views::app_shell::ShellCuaRuntimeState,
+    pub point_and_chat: PointAndChatShellState,
     pub(crate) tab_session: crate::views::app_shell::ShellTabSessionState,
     pub theme_state: ShellThemeVisualState,
     pub last_window_appearance: Option<WindowAppearance>,
@@ -433,6 +435,14 @@ impl AppShell {
         let session_go_limit_tray = cx.new(|_| SessionGoLimitTray::new(init_palette, init_lang));
         let session_free_limit_panel =
             cx.new(|_| SessionFreeLimitPanel::new(init_palette, init_lang));
+        let init_point_hotkey_label =
+            fabushi_ui_specs::point_and_chat::HotkeySpec::parse(&preferences.point_and_chat_hotkey)
+                .unwrap_or_else(|_| {
+                    fabushi_ui_specs::point_and_chat::HotkeySpec::default_for_platform(
+                        std::env::consts::OS,
+                    )
+                })
+                .display_label(cfg!(target_os = "macos"));
         let mut shell_instance = Self {
             nav_rail,
             apple_sidebar,
@@ -485,6 +495,11 @@ impl AppShell {
             bot_fusion: ShellBotFusionState::default(),
             floating_tabs: ShellFloatingTabsState::new(),
             cua_runtime: crate::views::app_shell::ShellCuaRuntimeState::new(),
+            point_and_chat: PointAndChatShellState::new(
+                init_lang.starts_with("zh"),
+                init_palette,
+                init_point_hotkey_label,
+            ),
             tab_session: crate::views::app_shell::ShellTabSessionState::default(),
             theme_state: init_theme_state,
             last_window_appearance: None,
@@ -559,6 +574,7 @@ impl AppShell {
         shell_instance.hydrate_settings_from_preferences(cx);
         shell_instance.ensure_openbot_chrome_palette(cx);
         shell_instance.refresh_settings_truth(cx);
+        shell_instance.init_point_and_chat(cx);
         shell_instance.ensure_remote_host_runtime_bootstrapped(cx);
         let _ = shell_instance.ensure_flagship_fapp_ready(cx);
 
@@ -2201,6 +2217,11 @@ impl AppShell {
         let client = self.client.clone();
 
         self.proxy_op_generation = self.proxy_op_generation.wrapping_add(1);
+        self.close_point_overlays(cx);
+        self.close_point_popover_window_only(cx);
+        self.point_and_chat.clear_turn_tracking();
+        self.point_and_chat.active_chat_id = None;
+        self.point_and_chat.machine.reset();
         self.teardown_active_account_state(true, cx);
         self.clear_stored_session_for_shell(active_scope.as_ref());
 
@@ -4096,6 +4117,7 @@ impl AppShell {
             .update(cx, |r, rcx| r.sync_preferences(prefs_snapshot, rcx));
         self.sync_theme_and_locale_to_views(cx);
         self.ensure_openbot_chrome_palette(cx);
+        self.sync_point_and_chat_theme_and_locale();
         self.refresh_whats_new_for_locale_change(cx);
         cx.notify();
     }
@@ -5692,6 +5714,7 @@ impl Render for AppShell {
                 self.sync_theme_and_locale_to_views(cx);
             }
         }
+        self.sync_point_and_chat_theme_and_locale();
 
         let (mut rail_more_open, mut rail_help_open) = {
             let rail = self.apple_sidebar.read(cx);
@@ -7723,9 +7746,60 @@ impl Render for AppShell {
                                                             .apple_sidebar
                                                             .read(cx)
                                                             .community_unread_count;
+                                                        let point_lbl = tr_str(
+                                                            &lang_hdr,
+                                                            "指向提问",
+                                                            "Point & Chat",
+                                                        );
                                                         let feed_lbl =
                                                             tr_str(&lang_hdr, "动态", "Feed");
                                                         s.child(
+                                                            div()
+                                                                .id("hdr-trigger-point-and-chat")
+                                                                .cursor_pointer()
+                                                                .h(px(26.0))
+                                                                .px(px(8.0))
+                                                                .mr(px(6.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(7.0))
+                                                                .bg(ob_hdr.bg_control())
+                                                                .border_1()
+                                                                .border_color(
+                                                                    ob_hdr.border_hairline(),
+                                                                )
+                                                                .hover(|st| {
+                                                                    st.bg(ob_hdr.bg_control_hover())
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.trigger_point_and_chat(
+                                                                            None, cx,
+                                                                        );
+                                                                    }),
+                                                                )
+                                                                .child(tg_icon_rgba(
+                                                                    IconName::ScreenShare,
+                                                                    13.0,
+                                                                    ob_hdr.text_secondary(),
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.0))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            ob_hdr.text_primary(),
+                                                                        )
+                                                                        .child(point_lbl),
+                                                                ),
+                                                        )
+                                                        .child(
                                                             div()
                                                                 .id("hdr-open-feed-side-panel")
                                                                 .relative()
@@ -8144,6 +8218,7 @@ impl AppShell {
             &lang,
             cx,
         );
+        self.sync_point_and_chat_theme_and_locale();
     }
 
     /// Processes OpenBot sidebar `+` menu / search / navigation callbacks and tracks chat history.
@@ -9192,9 +9267,13 @@ impl AppShell {
             .take(32)
             .map(|d| (d.id.to_string(), d.peer_name.clone()))
             .collect();
+        let point_hint = self.point_and_chat.hotkey_status.display_label.clone();
         let entity = cx.new(|pcx| {
             let mut palette = UnifiedCommandPalette::new(pal, lang, pcx);
             palette.state.sync_sessions(&sessions);
+            if !point_hint.trim().is_empty() {
+                palette.state.set_point_and_chat_shortcut_hint(point_hint);
+            }
             palette.state.open(scope);
             palette
         });
@@ -9241,6 +9320,9 @@ impl AppShell {
         self.close_command_palette(cx);
         match action {
             CommandPaletteAction::Close => {}
+            CommandPaletteAction::PointAndChat => {
+                self.trigger_point_and_chat(None, cx);
+            }
             CommandPaletteAction::ToggleAutoAccept => {
                 let _ = self.toggle_auto_accept_shortcut(cx);
             }

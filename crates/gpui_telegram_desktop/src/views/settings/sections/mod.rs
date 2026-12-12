@@ -64,7 +64,7 @@ pub use settings_premium::SettingsPremiumSections;
 pub use settings_privacy_security::{
     PendingDeviceSyncRow, SettingsPrivacySecuritySections, SettingsVaultAction, VaultCustodyStatus,
 };
-pub use settings_shortcuts::SettingsShortcutsSections;
+pub use settings_shortcuts::{PointAndChatSettingsEvent, SettingsShortcutsSections};
 pub use settings_websites::SettingsWebsitesSections;
 pub use settings_chat::ChatThemePreset;
 pub use settings_notifications::BadgeCountType;

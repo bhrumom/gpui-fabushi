@@ -1124,7 +1124,7 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to keyboard shortcuts toggle/filter changes and persists to `AppPreferences`.
+    /// Subscribes to keyboard shortcuts and Point and Chat settings changes and persists to `AppPreferences`.
     pub(super) fn observe_shortcuts(
         ent: &Entity<SettingsShortcutsSections>,
         cx: &mut Context<Self>,
@@ -1134,18 +1134,69 @@ impl SettingsRouter {
             |router: &mut SettingsRouter,
              ss: Entity<SettingsShortcutsSections>,
              cx: &mut Context<SettingsRouter>| {
-                let sync_opt = ss.update(cx, |s, _| {
-                    if !s.pending_sync {
-                        return None;
-                    }
-                    s.pending_sync = false;
-                    Some((s.shortcuts_enabled, s.search_query.clone()))
+                let (sync_opt, pt_events) = ss.update(cx, |s, _| {
+                    let sync = if !s.pending_sync {
+                        None
+                    } else {
+                        s.pending_sync = false;
+                        Some((s.shortcuts_enabled, s.search_query.clone()))
+                    };
+                    let pt = s.drain_point_and_chat_events();
+                    (sync, pt)
                 });
                 if let Some((enabled, filter)) = sync_opt {
                     router.preferences.shortcuts_enabled = enabled;
                     router.preferences.shortcuts_filter = filter.clone();
                     cx.emit(SettingsRouterEvent::UpdateShortcutsPrefs { enabled, filter });
                     cx.notify();
+                }
+                if !pt_events.is_empty() {
+                    let mut forwarded = false;
+                    for ev in pt_events {
+                        match ev {
+                            crate::views::settings::sections::PointAndChatSettingsEvent::CopyWaylandCliCommand => {
+                                cx.emit(SettingsRouterEvent::CopyClipboard(
+                                    "fabushi point-and-chat".to_string(),
+                                ));
+                                cx.emit(SettingsRouterEvent::ShowToast(
+                                    tr_str(
+                                        router.lang_id,
+                                        "已复制命令行触发指令：fabushi point-and-chat",
+                                        "Copied CLI command: fabushi point-and-chat",
+                                    )
+                                    .to_string(),
+                                ));
+                            }
+                            crate::views::settings::sections::PointAndChatSettingsEvent::SetEnabled(v) => {
+                                router.preferences.point_and_chat_enabled = v;
+                                router.pending_point_and_chat_events.push(
+                                    crate::views::settings::sections::PointAndChatSettingsEvent::SetEnabled(v),
+                                );
+                                forwarded = true;
+                            }
+                            crate::views::settings::sections::PointAndChatSettingsEvent::SetHotkey(h) => {
+                                router.preferences.point_and_chat_hotkey = h.clone();
+                                router.pending_point_and_chat_events.push(
+                                    crate::views::settings::sections::PointAndChatSettingsEvent::SetHotkey(h),
+                                );
+                                forwarded = true;
+                            }
+                            crate::views::settings::sections::PointAndChatSettingsEvent::SetIncludeSurroundingContext(inc) => {
+                                router.preferences.point_and_chat_include_context_image = inc;
+                                router.pending_point_and_chat_events.push(
+                                    crate::views::settings::sections::PointAndChatSettingsEvent::SetIncludeSurroundingContext(inc),
+                                );
+                                forwarded = true;
+                            }
+                            other => {
+                                router.pending_point_and_chat_events.push(other);
+                                forwarded = true;
+                            }
+                        }
+                    }
+                    if forwarded {
+                        cx.notify();
+                    }
                 }
             },
         )

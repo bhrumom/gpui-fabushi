@@ -4372,6 +4372,164 @@ pub async fn hermes_status(
         .into_response()
 }
 
+const MAX_TURN_CREATE_IMAGES: usize = 4;
+const MAX_TURN_CREATE_TOTAL_IMAGE_DECODED_BYTES: usize = 6 * 1024 * 1024;
+const MAX_TURN_CREATE_IMAGE_B64_CHARS: usize = 9 * 1024 * 1024;
+const MAX_TURN_CREATE_STRUCTURED_CONTEXT_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+struct TurnCreateImageInput {
+    #[serde(default)]
+    mime_type: String,
+    #[serde(default)]
+    data_base64: String,
+    #[serde(default)]
+    filename: Option<String>,
+}
+
+fn parse_turn_create_multimodal_inputs(
+    payload: &Value,
+) -> Result<
+    (
+        Vec<gpui_telegram_agent::hermes::providers::ProviderImageAttachment>,
+        Vec<String>,
+    ),
+    (StatusCode, &'static str, String),
+> {
+    use base64::Engine as _;
+
+    let raw_images: Vec<TurnCreateImageInput> = match payload.get("images") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_images",
+                format!("images must be an array of image attachments: {e}"),
+            )
+        })?,
+    };
+    if raw_images.len() > MAX_TURN_CREATE_IMAGES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "too_many_images",
+            format!("at most {MAX_TURN_CREATE_IMAGES} images are allowed per turn"),
+        ));
+    }
+
+    let mut total_decoded_bytes = 0usize;
+    let mut images = Vec::with_capacity(raw_images.len());
+    for (idx, item) in raw_images.into_iter().enumerate() {
+        let mime = item.mime_type.trim().to_ascii_lowercase();
+        if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "unsupported_image_mime",
+                format!(
+                    "images[{idx}].mime_type '{}' is not allowed (expected image/png, image/jpeg, or image/webp)",
+                    item.mime_type.trim()
+                ),
+            ));
+        }
+        if item.data_base64.len() > MAX_TURN_CREATE_IMAGE_B64_CHARS {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "images_too_large",
+                format!(
+                    "images[{idx}] exceeds the {} MiB decoded image limit",
+                    MAX_TURN_CREATE_TOTAL_IMAGE_DECODED_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        let clean_b64: String = item
+            .data_base64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if clean_b64.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_image_base64",
+                format!("images[{idx}].data_base64 cannot be empty"),
+            ));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&clean_b64)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_image_base64",
+                    format!("images[{idx}].data_base64 is not valid base64: {e}"),
+                )
+            })?;
+        if decoded.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_image_base64",
+                format!("images[{idx}] decoded to 0 bytes"),
+            ));
+        }
+        total_decoded_bytes = total_decoded_bytes.saturating_add(decoded.len());
+        if total_decoded_bytes > MAX_TURN_CREATE_TOTAL_IMAGE_DECODED_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "images_too_large",
+                format!(
+                    "total decoded images exceed {} MiB limit",
+                    MAX_TURN_CREATE_TOTAL_IMAGE_DECODED_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        let filename = item
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                crate::routes::bot_media_ingress::sanitize_server_attachment_filename(raw, "png")
+            });
+        images.push(
+            gpui_telegram_agent::hermes::providers::ProviderImageAttachment {
+                mime_type: mime,
+                data_base64: clean_b64,
+                filename,
+            },
+        );
+    }
+
+    let raw_sections: Vec<String> = match payload.get("structured_context_sections") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_structured_context",
+                format!("structured_context_sections must be an array of strings: {e}"),
+            )
+        })?,
+    };
+    let mut total_context_bytes = 0usize;
+    let mut structured_context_sections = Vec::with_capacity(raw_sections.len());
+    for section in raw_sections {
+        let trimmed = section.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_context_bytes = total_context_bytes.saturating_add(trimmed.len());
+        if total_context_bytes > MAX_TURN_CREATE_STRUCTURED_CONTEXT_BYTES {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "structured_context_too_large",
+                format!(
+                    "structured_context_sections exceeds {} KiB total limit",
+                    MAX_TURN_CREATE_STRUCTURED_CONTEXT_BYTES / 1024
+                ),
+            ));
+        }
+        structured_context_sections.push(trimmed.to_string());
+    }
+
+    Ok((images, structured_context_sections))
+}
+
 pub async fn hermes_turns_create(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
@@ -4389,6 +4547,12 @@ pub async fn hermes_turns_create(
             "prompt is required",
         );
     }
+
+    let (turn_images, turn_structured_context_sections) =
+        match parse_turn_create_multimodal_inputs(&payload) {
+            Ok(parsed) => parsed,
+            Err((status, code, msg)) => return err_resp(status, code, &msg),
+        };
 
     let chat_id = payload.get("chat_id").and_then(|v| v.as_i64());
     if let Some(cid) = chat_id {
@@ -4654,7 +4818,8 @@ pub async fn hermes_turns_create(
         caller_allowed_chat_ids: Some(caller_scope.allowed_chat_ids),
         caller_is_admin: caller_scope.is_admin,
         caller_owns_bot: Some(owns_bot),
-        images: Vec::new(),
+        images: turn_images,
+        structured_context_sections: turn_structured_context_sections,
         ..Default::default()
     };
 
@@ -4674,6 +4839,15 @@ pub async fn hermes_turns_create(
             .session_id
             .clone()
             .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
+        let fallback_system_prompt = if req.structured_context_sections.is_empty() {
+            req.system_prompt.clone()
+        } else {
+            let joined = req.structured_context_sections.join("\n\n");
+            Some(match req.system_prompt.as_deref() {
+                Some(base) if !base.trim().is_empty() => format!("{base}\n\n{joined}"),
+                _ => joined,
+            })
+        };
         match crate::hermes_im_bridge::run_hosted_bot_fallback_turn(
             &state,
             &engine,
@@ -4682,7 +4856,7 @@ pub async fn hermes_turns_create(
             req.bot_id.as_deref().and_then(parse_bot_id_str_u64).map(UserId),
             Some(sid.clone()),
             req.model.as_deref(),
-            req.system_prompt.clone(),
+            fallback_system_prompt,
             &req.prompt,
             &req.images,
             None,
@@ -10802,5 +10976,75 @@ mod tests {
         assert!(sp.contains("cloud_server"));
         assert!(sp.contains("NOT on the user's local macOS/Windows computer"));
         assert!(sp.contains("computer_windows"));
+    }
+
+    #[test]
+    fn turn_create_multimodal_inputs_enforce_mime_count_and_size_limits() {
+        use base64::Engine as _;
+
+        // Empty / omitted fields are accepted
+        let (imgs, ctxs) = parse_turn_create_multimodal_inputs(&json!({ "prompt": "hi" }))
+            .expect("omitted optional fields");
+        assert!(imgs.is_empty());
+        assert!(ctxs.is_empty());
+
+        // Valid PNG/JPEG/WEBP + structured context
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfake");
+        let valid_payload = json!({
+            "prompt": "what changed?",
+            "images": [
+                { "mime_type": "image/png", "data_base64": b64, "filename": "region.png" },
+                { "mime_type": "image/jpeg", "data_base64": b64 },
+                { "mime_type": "image/webp", "data_base64": b64 },
+            ],
+            "structured_context_sections": ["## Fabushi Point and Chat Screen Context"]
+        });
+        let (imgs, ctxs) =
+            parse_turn_create_multimodal_inputs(&valid_payload).expect("valid multimodal payload");
+        assert_eq!(imgs.len(), 3);
+        assert_eq!(ctxs.len(), 1);
+
+        // Disallowed MIME rejected
+        let bad_mime = json!({
+            "images": [{ "mime_type": "image/svg+xml", "data_base64": b64 }]
+        });
+        let err = parse_turn_create_multimodal_inputs(&bad_mime).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "unsupported_image_mime");
+
+        // > 4 images rejected
+        let too_many = json!({
+            "images": [
+                { "mime_type": "image/png", "data_base64": b64 },
+                { "mime_type": "image/png", "data_base64": b64 },
+                { "mime_type": "image/png", "data_base64": b64 },
+                { "mime_type": "image/png", "data_base64": b64 },
+                { "mime_type": "image/png", "data_base64": b64 },
+            ]
+        });
+        let err = parse_turn_create_multimodal_inputs(&too_many).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "too_many_images");
+
+        // > 6 MiB total decoded rejected
+        let two_mib = base64::engine::general_purpose::STANDARD.encode(vec![0xABu8; 2 * 1024 * 1024 + 1]);
+        let too_large = json!({
+            "images": [
+                { "mime_type": "image/png", "data_base64": two_mib },
+                { "mime_type": "image/png", "data_base64": two_mib },
+                { "mime_type": "image/png", "data_base64": two_mib },
+            ]
+        });
+        let err = parse_turn_create_multimodal_inputs(&too_large).unwrap_err();
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.1, "images_too_large");
+
+        // > 16 KiB structured_context_sections rejected
+        let big_ctx = json!({
+            "structured_context_sections": ["x".repeat(MAX_TURN_CREATE_STRUCTURED_CONTEXT_BYTES + 1)]
+        });
+        let err = parse_turn_create_multimodal_inputs(&big_ctx).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "structured_context_too_large");
     }
 }

@@ -263,6 +263,7 @@ pub enum CommandPaletteAction {
         query: Option<String>,
     },
     ToggleAutoAccept,
+    PointAndChat,
     Close,
 }
 
@@ -499,6 +500,14 @@ impl CommandPaletteState {
                 keywords: kws.iter().map(|s| (*s).to_string()).collect(),
             });
         }
+        let pac_os = match host_os {
+            HostOs::MacOs => "macos",
+            HostOs::Windows => "windows",
+            HostOs::Linux => "linux",
+        };
+        let pac_hint = fabushi_ui_specs::point_and_chat::HotkeySpec::default_for_platform(pac_os)
+            .display_label(matches!(host_os, HostOs::MacOs));
+        registry.register(Self::build_point_and_chat_entry(pac_hint));
 
         let mut state = Self {
             is_open: false,
@@ -514,6 +523,35 @@ impl CommandPaletteState {
         };
         state.rebuild_results();
         state
+    }
+
+    fn build_point_and_chat_entry(shortcut_hint: String) -> CommandEntry {
+        CommandEntry {
+            id: "cmd:point_and_chat".to_string(),
+            title: "Point and Chat · 指向提问".to_string(),
+            slash_alias: Some("/point".to_string()),
+            category: "commands".to_string(),
+            order: 150,
+            shortcut_hint: Some(shortcut_hint),
+            keywords: vec![
+                "point".into(),
+                "chat".into(),
+                "screen".into(),
+                "ask".into(),
+                "capture".into(),
+                "select".into(),
+                "指向提问".into(),
+                "屏幕提问".into(),
+                "截屏".into(),
+            ],
+        }
+    }
+
+    /// Updates the displayed shortcut badge for the `Point and Chat` palette command.
+    pub fn set_point_and_chat_shortcut_hint(&mut self, hint: impl Into<String>) {
+        self.registry
+            .register(Self::build_point_and_chat_entry(hint.into()));
+        self.rebuild_results();
     }
 
     /// Returns closed [`DialogSize`] bounds `(width, height)` in pixels (`680x600` for `Large`).
@@ -665,6 +703,10 @@ impl CommandPaletteState {
         let (mapped_id, section) = match entry.id.as_str() {
             "cmd:new_session" => (
                 "action:new_agent".to_string(),
+                GlobalSearchSectionKind::Actions,
+            ),
+            "cmd:point_and_chat" => (
+                "action:point_and_chat".to_string(),
                 GlobalSearchSectionKind::Actions,
             ),
             "cmd:settings" => (
@@ -836,6 +878,9 @@ impl CommandPaletteState {
                     query: Some(sec.to_string()),
                 };
             }
+            if raw_gs == "action:point_and_chat" {
+                return CommandPaletteAction::PointAndChat;
+            }
             return CommandPaletteAction::ExecuteCommand {
                 id: raw_gs.to_string(),
                 slash_alias: entry.slash_alias.clone(),
@@ -861,6 +906,7 @@ impl CommandPaletteState {
             };
         }
         match entry.id.as_str() {
+            "cmd:point_and_chat" => CommandPaletteAction::PointAndChat,
             "cmd:auto_accept" => CommandPaletteAction::ToggleAutoAccept,
             "cmd:settings" => CommandPaletteAction::OpenSettings { query: None },
             "provider:connect" => CommandPaletteAction::OpenProviderConnect { provider_id: None },
@@ -1260,7 +1306,16 @@ impl Render for UnifiedCommandPalette {
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(ob.text_primary())
                                                         .truncate()
-                                                        .child(entry.title.clone()),
+                                                        .child(if entry.id == "cmd:point_and_chat" {
+                                                            tr_str(
+                                                                &lang,
+                                                                "指向提问 · Point and Chat",
+                                                                "Point and Chat · 指向提问",
+                                                            )
+                                                            .to_string()
+                                                        } else {
+                                                            entry.title.clone()
+                                                        }),
                                                 )
                                                 .when_some(entry.slash_alias.clone(), |el, alias| {
                                                     el.child(
@@ -1354,5 +1409,42 @@ impl ShortcutChord {
             && self.shift == shift
             && self.meta == meta
             && self.code.eq_ignore_ascii_case(code.trim())
+    }
+}
+
+#[cfg(test)]
+mod point_and_chat_palette_tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn point_and_chat_command_is_searchable_bilingually_and_emits_action() {
+        let mut mac_palette = CommandPaletteState::new(HostOs::MacOs);
+        mac_palette.set_query("point");
+        let first = mac_palette.selected_match().expect("match 'point'");
+        assert_eq!(first.entry.id, "cmd:point_and_chat");
+        assert_eq!(first.entry.shortcut_hint.as_deref(), Some("⌥Space"));
+        assert_eq!(
+            mac_palette.activate_selected(),
+            Some(CommandPaletteAction::PointAndChat)
+        );
+
+        let mut linux_palette = CommandPaletteState::new(HostOs::Linux);
+        linux_palette.set_query("指向提问");
+        let zh_match = linux_palette.selected_match().expect("match zh label");
+        assert_eq!(zh_match.entry.id, "cmd:point_and_chat");
+        assert_eq!(
+            zh_match.entry.shortcut_hint.as_deref(),
+            Some("Alt+Shift+Space")
+        );
+        linux_palette.set_point_and_chat_shortcut_hint("Ctrl+Alt+Space");
+        let updated = linux_palette.selected_match().expect("updated match");
+        assert_eq!(
+            updated.entry.shortcut_hint.as_deref(),
+            Some("Ctrl+Alt+Space")
+        );
+        assert_eq!(
+            linux_palette.activate_selected(),
+            Some(CommandPaletteAction::PointAndChat)
+        );
     }
 }

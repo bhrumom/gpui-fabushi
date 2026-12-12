@@ -742,6 +742,18 @@ impl AppShell {
             })
             .collect();
 
+        let pt_hotkey_label = (!self.point_and_chat.hotkey_status.display_label.trim().is_empty())
+            .then(|| self.point_and_chat.hotkey_status.display_label.clone());
+        self.remote_host
+            .tray_mac
+            .set_point_and_chat_hotkey_label(pt_hotkey_label.clone());
+        self.remote_host
+            .tray_win
+            .set_point_and_chat_hotkey_label(pt_hotkey_label.clone());
+        self.remote_host
+            .tray_linux
+            .set_point_and_chat_hotkey_label(pt_hotkey_label);
+
         self.remote_host
             .tray_mac
             .set_remote_control_state_and_devices(
@@ -951,6 +963,9 @@ impl AppShell {
             return;
         }
         match action_id {
+            tray_action_ids::POINT_AND_CHAT => {
+                self.trigger_point_and_chat(None, cx);
+            }
             tray_action_ids::SHOW_FABUSHI => {
                 cx.activate(true);
             }
@@ -1086,18 +1101,26 @@ impl AppShell {
             return;
         }
         self.remote_host.hub_events_started = true;
-        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
+        #[derive(Clone, Copy)]
+        enum RemoteHostWake {
+            HubOrTray,
+            GlobalHotkey,
+            PointAndChatIpc,
+        }
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<RemoteHostWake>();
         let mut hub_rx = shared_remote_engine().hub.subscribe_events();
         let mac_notify = crate::platform::mac::tray_mac::TrayMacMac::action_notify();
         let win_notify = crate::platform::win::tray_win::TrayWinWin::action_notify();
         let linux_notify = crate::platform::linux::tray_linux::TrayLinuxLinux::action_notify();
+        let hotkey_notify = self.point_and_chat.hotkey_manager.trigger_notify();
+        let ipc_point_notify = DesktopLocalIpcHandler::point_and_chat_notify();
         self.client.runtime().spawn(async move {
             loop {
                 tokio::select! {
                     ev = hub_rx.recv() => {
                         match ev {
                             Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                if wake_tx.unbounded_send(()).is_err() {
+                                if wake_tx.unbounded_send(RemoteHostWake::HubOrTray).is_err() {
                                     break;
                                 }
                             }
@@ -1105,17 +1128,27 @@ impl AppShell {
                         }
                     }
                     _ = mac_notify.notified() => {
-                        if wake_tx.unbounded_send(()).is_err() {
+                        if wake_tx.unbounded_send(RemoteHostWake::HubOrTray).is_err() {
                             break;
                         }
                     }
                     _ = win_notify.notified() => {
-                        if wake_tx.unbounded_send(()).is_err() {
+                        if wake_tx.unbounded_send(RemoteHostWake::HubOrTray).is_err() {
                             break;
                         }
                     }
                     _ = linux_notify.notified() => {
-                        if wake_tx.unbounded_send(()).is_err() {
+                        if wake_tx.unbounded_send(RemoteHostWake::HubOrTray).is_err() {
+                            break;
+                        }
+                    }
+                    _ = hotkey_notify.notified() => {
+                        if wake_tx.unbounded_send(RemoteHostWake::GlobalHotkey).is_err() {
+                            break;
+                        }
+                    }
+                    _ = ipc_point_notify.notified() => {
+                        if wake_tx.unbounded_send(RemoteHostWake::PointAndChatIpc).is_err() {
                             break;
                         }
                     }
@@ -1125,25 +1158,55 @@ impl AppShell {
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             use futures::StreamExt;
             let mut last_count = 0usize;
-            while wake_rx.next().await.is_some() {
+            while let Some(wake) = wake_rx.next().await {
                 let keep = weak
                     .update(app, |shell, cx| {
-                        while let Some(act) = shell.remote_host.tray_mac.poll_native_action() {
-                            shell.handle_tray_action(&act, cx);
-                        }
-                        while let Some(act) = shell.remote_host.tray_win.poll_native_action() {
-                            shell.handle_tray_action(&act, cx);
-                        }
-                        while let Some(act) = shell.remote_host.tray_linux.poll_native_action() {
-                            shell.handle_tray_action(&act, cx);
-                        }
-                        let current_sessions = shell.combined_remote_sessions();
-                        let count = current_sessions.len();
-                        if count != last_count {
-                            last_count = count;
-                            shell.sync_remote_tray_status(cx);
-                            shell.sync_computers_to_views(cx);
-                            cx.notify();
+                        match wake {
+                            RemoteHostWake::GlobalHotkey => {
+                                if shell.preferences.point_and_chat_enabled {
+                                    shell.trigger_point_and_chat(None, cx);
+                                }
+                            }
+                            RemoteHostWake::PointAndChatIpc => {
+                                let mut triggered = false;
+                                while let Some(req) =
+                                    DesktopLocalIpcHandler::pop_pending_point_and_chat_trigger()
+                                {
+                                    let bot_override = req.bot_user_id.or_else(|| {
+                                        req.bot_id.as_deref().and_then(|s| s.trim().parse::<i64>().ok())
+                                    });
+                                    shell.trigger_point_and_chat(bot_override, cx);
+                                    triggered = true;
+                                }
+                                if !triggered {
+                                    shell.trigger_point_and_chat(None, cx);
+                                }
+                            }
+                            RemoteHostWake::HubOrTray => {
+                                while let Some(act) =
+                                    shell.remote_host.tray_mac.poll_native_action()
+                                {
+                                    shell.handle_tray_action(&act, cx);
+                                }
+                                while let Some(act) =
+                                    shell.remote_host.tray_win.poll_native_action()
+                                {
+                                    shell.handle_tray_action(&act, cx);
+                                }
+                                while let Some(act) =
+                                    shell.remote_host.tray_linux.poll_native_action()
+                                {
+                                    shell.handle_tray_action(&act, cx);
+                                }
+                                let current_sessions = shell.combined_remote_sessions();
+                                let count = current_sessions.len();
+                                if count != last_count {
+                                    last_count = count;
+                                    shell.sync_remote_tray_status(cx);
+                                    shell.sync_computers_to_views(cx);
+                                    cx.notify();
+                                }
+                            }
                         }
                         true
                     })

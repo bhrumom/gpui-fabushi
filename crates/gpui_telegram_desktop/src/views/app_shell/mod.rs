@@ -90,6 +90,10 @@ pub mod shell_orca;
 pub mod shell_overlays_render;
 pub mod shell_panels;
 pub mod shell_panels_sync;
+pub mod shell_point_and_chat;
+pub mod shell_point_and_chat_capture;
+pub mod shell_point_and_chat_mirror;
+pub mod shell_point_and_chat_turn;
 pub mod shell_pts_updates;
 pub mod shell_reactions_sync;
 pub mod shell_scenes;
@@ -195,8 +199,9 @@ pub use shell_panels::{
 };
 pub use shell_state::{
     FloatingGameTarget, GlobalFloatingDockMode, GlobalFloatingDockState, GlobalFloatingMediaKind,
-    ShellCodingHostState, ShellComputersState, ShellMiniAppState, ShellOverlayState,
-    ShellRtcTalkState, ShellSessionSyncState, ShellThemeVisualState, reconcile_stage_message_list,
+    PointAndChatCapturedRaw, PointAndChatShellState, ShellCodingHostState, ShellComputersState,
+    ShellMiniAppState, ShellOverlayState, ShellRtcTalkState, ShellSessionSyncState,
+    ShellThemeVisualState, reconcile_stage_message_list,
     should_switch_to_chats_on_sidebar_selection,
 };
 pub use shell_theme::{

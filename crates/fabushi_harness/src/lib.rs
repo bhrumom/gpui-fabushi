@@ -25,6 +25,7 @@ pub mod memory;
 pub mod miniapp;
 pub mod moderation;
 pub mod opencode_ops;
+pub mod point_and_chat;
 pub mod runtime_downloads;
 pub mod scenes;
 pub mod scheduler;
@@ -238,6 +239,10 @@ pub use moderation::{
     build_system_prompt, check_report_eligibility, compute_submission_content_sha256,
     designated_models_for_domain, enforce_post_guardrails, is_safe_moderation_url,
     rubric_for_domain, run_domain_moderation, run_stage1_preflight,
+};
+pub use point_and_chat::{
+    MAX_HARNESS_ATTACHED_REGIONS, MAX_HARNESS_SCREEN_TEXT_BYTES, POINT_AND_CHAT_CONFIG_REL_PATH,
+    PointAndChatHarnessConfig, PointAndChatRegionContext, build_point_and_chat_structured_context,
 };
 pub use runtime_core::HarnessTurnFence;
 pub use scenes::{

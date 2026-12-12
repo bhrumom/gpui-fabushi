@@ -74,6 +74,8 @@ pub struct TrayLinuxLinux {
     pub language_id: String,
     #[serde(default)]
     pub online_devices: Vec<TrayQuickDevice>,
+    #[serde(default)]
+    pub point_and_chat_hotkey_label: Option<String>,
 }
 
 impl TrayLinuxLinux {
@@ -88,10 +90,11 @@ impl TrayLinuxLinux {
             is_muted: false,
             is_visible: true,
             menu_items: vec![
-                TrayMenuItemLinux { id: 1, title: "Show Fabushi".into(), enabled: true, is_separator: false },
-                TrayMenuItemLinux { id: 2, title: "Open Fabushi Remote".into(), enabled: true, is_separator: false },
-                TrayMenuItemLinux { id: 3, title: String::new(), enabled: false, is_separator: true },
-                TrayMenuItemLinux { id: 4, title: "Quit Fabushi".into(), enabled: true, is_separator: false },
+                TrayMenuItemLinux { id: 1, title: "Point and Chat   Alt+Shift+Space".into(), enabled: true, is_separator: false },
+                TrayMenuItemLinux { id: 2, title: "Show Fabushi".into(), enabled: true, is_separator: false },
+                TrayMenuItemLinux { id: 3, title: "Open Fabushi Remote".into(), enabled: true, is_separator: false },
+                TrayMenuItemLinux { id: 4, title: String::new(), enabled: false, is_separator: true },
+                TrayMenuItemLinux { id: 5, title: "Quit Fabushi".into(), enabled: true, is_separator: false },
             ],
             click_count: 0,
             actions: Vec::new(),
@@ -104,6 +107,7 @@ impl TrayLinuxLinux {
             assist_code: None,
             language_id: "en".to_string(),
             online_devices: Vec::new(),
+            point_and_chat_hotkey_label: None,
         }
     }
 
@@ -163,6 +167,17 @@ impl TrayLinuxLinux {
         self.configure_fabushi_remote_menu(&lang);
     }
 
+    /// Updates the displayed Point and Chat global hotkey badge in the Linux SNI menu.
+    pub fn set_point_and_chat_hotkey_label(&mut self, label: Option<String>) {
+        let normalized = label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if self.point_and_chat_hotkey_label == normalized {
+            return;
+        }
+        self.point_and_chat_hotkey_label = normalized;
+        let lang = self.language_id.clone();
+        self.configure_fabushi_remote_menu(&lang);
+    }
+
     /// Rebuilds the Fabushi remote control SNI/AppIndicator menu and `menu_items`.
     pub fn configure_fabushi_remote_menu(&mut self, lang: &str) {
         self.language_id = lang.to_string();
@@ -218,6 +233,22 @@ impl TrayLinuxLinux {
 
         push_item(&mut self.actions, "status_indicator", status_title, false);
         push_sep(&mut self.actions);
+        let pac_hotkey = self
+            .point_and_chat_hotkey_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Alt+Shift+Space");
+        push_item(
+            &mut self.actions,
+            tray_action_ids::POINT_AND_CHAT,
+            if is_zh {
+                format!("指向提问   {pac_hotkey}")
+            } else {
+                format!("Point and Chat   {pac_hotkey}")
+            },
+            true,
+        );
         push_item(
             &mut self.actions,
             tray_action_ids::SHOW_FABUSHI,
@@ -488,6 +519,13 @@ mod tests {
             "zh-CN",
         );
         assert!(tray.actions.iter().any(|a| a.title.contains("远控已暂停")));
+        assert!(tray
+            .actions
+            .iter()
+            .any(|a| a.id == tray_action_ids::POINT_AND_CHAT
+                && a.is_enabled
+                && a.title.contains("指向提问")));
+        assert!(tray.trigger_action(tray_action_ids::POINT_AND_CHAT));
         assert!(tray
             .actions
             .iter()

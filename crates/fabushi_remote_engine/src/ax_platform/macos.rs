@@ -14,6 +14,12 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use crate::accessibility::classify_ax_actions;
+    use crate::ax_platform::point_inspect::{
+        MAX_ANCESTORS, MAX_AX_TEXT_BYTES, MAX_SNIPPET_CHARS, POINT_INSPECT_BUDGET,
+        PointInspectAncestor, PointInspectResult, compose_ax_text, fallback_window_result,
+        is_distinct_larger_ancestor, normalize_bounds_f32, point_in_bounds, sanitize_browser_url,
+        sanitize_snippet,
+    };
     use crate::ax_platform::{PlatformAppRecord, PlatformAxNode, PlatformWindowRecord};
     use crate::error::{EngineResult, RemoteEngineError};
     use core_foundation::base::TCFType;
@@ -42,6 +48,7 @@ mod imp {
     const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 
     const MAX_REMOTE_TOKEN_ELEMENT_ID: u64 = 2_000;
@@ -167,6 +174,8 @@ mod imp {
         fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
         fn CFDictionaryGetTypeID() -> CFTypeID;
         fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFURLGetTypeID() -> CFTypeID;
+        fn CFURLGetString(an_url: CFTypeRef) -> CFStringRef;
     }
 
     unsafe extern "C" {
@@ -1878,13 +1887,488 @@ mod imp {
             .ok_or_else(|| RemoteEngineError::InvalidArgument("missing AX path".into()))?;
         perform_ax_path_action(target_pid, path, action, value)
     }
+
+    // ── Read-Only Point Inspection Beneath Fabushi Overlay ─────────────────────
+
+    struct OwnedAxElement(*const c_void);
+
+    impl OwnedAxElement {
+        fn new(ptr: *const c_void) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+
+        fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedAxElement {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0 as CFTypeRef) };
+            }
+        }
+    }
+
+    struct TopmostMacWindow {
+        app_name: String,
+        process_or_bundle: String,
+        pid: u32,
+        window_id: Option<u64>,
+        window_title: String,
+        window_bounds: [f32; 4],
+    }
+
+    fn ax_bounds_f32(element: *const c_void) -> Option<[f32; 4]> {
+        let pos_val = ax_copy_value(element, "AXPosition")?;
+        let mut pt = AxCgPoint::default();
+        let ok_pos = unsafe {
+            AXValueGetValue(
+                pos_val,
+                K_AX_VALUE_CGPOINT_TYPE,
+                (&mut pt as *mut AxCgPoint).cast::<c_void>(),
+            )
+        };
+        unsafe { CFRelease(pos_val) };
+        if !ok_pos {
+            return None;
+        }
+        let size_val = ax_copy_value(element, "AXSize")?;
+        let mut sz = AxCgSize::default();
+        let ok_size = unsafe {
+            AXValueGetValue(
+                size_val,
+                K_AX_VALUE_CGSIZE_TYPE,
+                (&mut sz as *mut AxCgSize).cast::<c_void>(),
+            )
+        };
+        unsafe { CFRelease(size_val) };
+        if !ok_size {
+            return None;
+        }
+        normalize_bounds_f32([
+            pt.x as f32,
+            pt.y as f32,
+            sz.width.max(0.0) as f32,
+            sz.height.max(0.0) as f32,
+        ])
+    }
+
+    fn ax_url_string(element: *const c_void, attribute: &str) -> Option<String> {
+        let val = ax_copy_value(element, attribute)?;
+        let tid = unsafe { CFGetTypeID(val) };
+        let raw = if tid == unsafe { CFStringGetTypeID() } {
+            let s = unsafe { CFString::wrap_under_get_rule(val as CFStringRef) };
+            Some(s.to_string())
+        } else if tid == unsafe { CFURLGetTypeID() } {
+            let cf_str = unsafe { CFURLGetString(val) };
+            if cf_str.is_null() {
+                None
+            } else {
+                let s = unsafe { CFString::wrap_under_get_rule(cf_str) };
+                Some(s.to_string())
+            }
+        } else {
+            None
+        };
+        unsafe { CFRelease(val) };
+        raw.and_then(|s| sanitize_browser_url(&s))
+    }
+
+    /// Non-blocking single-shot Chromium/Electron AX opt-in so hovering over browsers/Electron
+    /// apps never triggers a sleep loop inside the 200ms hover budget.
+    fn try_enable_chromium_ax_nonblocking(pid: i32, app_el: *const c_void) {
+        let stamp = proc_start_stamp(pid);
+        if let Some(st) = stamp {
+            if let Some(entry) = ax_opt_in_cache().lock().get(&pid).copied() {
+                if entry.stamp == st {
+                    return;
+                }
+            }
+        }
+        unsafe { AXUIElementSetMessagingTimeout(app_el, 0.04) };
+        let manual_attr = CFString::new("AXManualAccessibility");
+        let manual_rc = unsafe {
+            AXUIElementSetAttributeValue(
+                app_el,
+                manual_attr.as_concrete_TypeRef(),
+                kCFBooleanTrue as CFTypeRef,
+            )
+        };
+        let kind = if manual_rc == AX_OK {
+            Some(AxOptInKind::OptedIn)
+        } else if manual_rc == K_AX_ERROR_ATTRIBUTE_UNSUPPORTED {
+            if crate::input::macos_bg::is_chromium_or_electron_pid(pid as u32) {
+                let enh_attr = CFString::new("AXEnhancedUserInterface");
+                let enh_rc = unsafe {
+                    AXUIElementSetAttributeValue(
+                        app_el,
+                        enh_attr.as_concrete_TypeRef(),
+                        kCFBooleanTrue as CFTypeRef,
+                    )
+                };
+                (enh_rc == AX_OK).then_some(AxOptInKind::OptedIn)
+            } else {
+                Some(AxOptInKind::NotNeeded)
+            }
+        } else {
+            None
+        };
+        if let (Some(opt_kind), Some(st)) = (kind, stamp) {
+            ax_opt_in_cache().lock().insert(
+                pid,
+                ProcessAxCacheEntry {
+                    stamp: st,
+                    kind: opt_kind,
+                },
+            );
+        }
+    }
+
+    fn find_topmost_window_at_point(
+        screen_x: f64,
+        screen_y: f64,
+        exclude_pid: u32,
+    ) -> Option<TopmostMacWindow> {
+        let opts = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+        let arr = unsafe { CGWindowListCopyWindowInfo(opts, 0) };
+        if arr.is_null() {
+            return None;
+        }
+        let count = unsafe { CFArrayGetCount(arr) }.max(0);
+        let mut matched: Option<TopmostMacWindow> = None;
+        for i in 0..count {
+            let item = unsafe { CFArrayGetValueAtIndex(arr, i) };
+            if item.is_null()
+                || unsafe { CFGetTypeID(item as CFTypeRef) } != unsafe { CFDictionaryGetTypeID() }
+            {
+                continue;
+            }
+            let dict = item as CFDictionaryRef;
+            if cf_dict_i64(dict, "kCGWindowLayer").unwrap_or(0) != 0 {
+                continue;
+            }
+            let pid = cf_dict_i64(dict, "kCGWindowOwnerPID").unwrap_or(0);
+            if pid <= 0 {
+                continue;
+            }
+            let pid_u32 = pid as u32;
+            if pid_u32 == exclude_pid {
+                continue;
+            }
+            if cf_dict_f64(dict, "kCGWindowAlpha").is_some_and(|a| a <= 0.01) {
+                continue;
+            }
+            let app_name = cf_dict_string(dict, "kCGWindowOwnerName")
+                .unwrap_or_else(|| format!("pid-{pid_u32}"));
+            if matches!(app_name.as_str(), "Window Server" | "WindowServer") {
+                continue;
+            }
+
+            let bounds_key = CFString::new("kCGWindowBounds");
+            let bounds_ptr =
+                unsafe { CFDictionaryGetValue(dict, bounds_key.as_concrete_TypeRef().cast()) };
+            if bounds_ptr.is_null()
+                || unsafe { CFGetTypeID(bounds_ptr as CFTypeRef) }
+                    != unsafe { CFDictionaryGetTypeID() }
+            {
+                continue;
+            }
+            let bdict = bounds_ptr as CFDictionaryRef;
+            let raw_bounds = [
+                cf_dict_f64(bdict, "X").unwrap_or(0.0) as f32,
+                cf_dict_f64(bdict, "Y").unwrap_or(0.0) as f32,
+                cf_dict_f64(bdict, "Width").unwrap_or(0.0).max(0.0) as f32,
+                cf_dict_f64(bdict, "Height").unwrap_or(0.0).max(0.0) as f32,
+            ];
+            let Some(window_bounds) = normalize_bounds_f32(raw_bounds) else {
+                continue;
+            };
+            if !point_in_bounds(window_bounds, screen_x, screen_y) {
+                continue;
+            }
+
+            let win_num = cf_dict_i64(dict, "kCGWindowNumber").unwrap_or(0);
+            let window_id = (win_num > 0).then_some(win_num as u64);
+            let window_title = cf_dict_string(dict, "kCGWindowName").unwrap_or_default();
+            let (bundle_id, exec_path, _) = crate::input::macos_bg::pid_app_metadata(pid_u32);
+            let process_or_bundle = bundle_id
+                .or_else(|| {
+                    exec_path.and_then(|p| {
+                        std::path::Path::new(&p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(ToString::to_string)
+                    })
+                })
+                .unwrap_or_else(|| app_name.clone());
+
+            matched = Some(TopmostMacWindow {
+                app_name,
+                process_or_bundle,
+                pid: pid_u32,
+                window_id,
+                window_title,
+                window_bounds,
+            });
+            break;
+        }
+        unsafe { CFRelease(arr as CFTypeRef) };
+        matched
+    }
+
+    /// Inspects the UI element at logical screen coordinates `(screen_x, screen_y)` beneath
+    /// Fabushi's overlay by resolving the topmost non-`exclude_pid` window via `CGWindowList`
+    /// and querying `AXUIElementCopyElementAtPosition` directly against that application's PID.
+    pub fn inspect_element_at_point(
+        screen_x: f64,
+        screen_y: f64,
+        exclude_pid: u32,
+    ) -> Option<PointInspectResult> {
+        let win = find_topmost_window_at_point(screen_x, screen_y, exclude_pid)?;
+        let TopmostMacWindow {
+            app_name,
+            process_or_bundle,
+            pid,
+            window_id,
+            mut window_title,
+            window_bounds,
+        } = win;
+
+        if !crate::macos_permissions::is_accessibility_trusted() {
+            return Some(fallback_window_result(
+                app_name,
+                process_or_bundle,
+                pid,
+                window_id,
+                window_title,
+                window_bounds,
+                false,
+            ));
+        }
+
+        let deadline = Instant::now() + POINT_INSPECT_BUDGET;
+        let Some(app_el) = OwnedAxElement::new(unsafe { AXUIElementCreateApplication(pid as i32) })
+        else {
+            return Some(fallback_window_result(
+                app_name,
+                process_or_bundle,
+                pid,
+                window_id,
+                window_title,
+                window_bounds,
+                true,
+            ));
+        };
+
+        try_enable_chromium_ax_nonblocking(pid as i32, app_el.as_ptr());
+        if !cap_timeout_until(app_el.as_ptr(), deadline, Some(0.20)) {
+            return Some(fallback_window_result(
+                app_name,
+                process_or_bundle,
+                pid,
+                window_id,
+                window_title,
+                window_bounds,
+                true,
+            ));
+        }
+
+        let mut hit_ptr: *const c_void = ptr::null();
+        let rc = unsafe {
+            AXUIElementCopyElementAtPosition(
+                app_el.as_ptr(),
+                screen_x as f32,
+                screen_y as f32,
+                &mut hit_ptr,
+            )
+        };
+        drop(app_el);
+
+        let Some(hit_el) = (rc == AX_OK)
+            .then(|| OwnedAxElement::new(hit_ptr))
+            .flatten()
+        else {
+            return Some(fallback_window_result(
+                app_name,
+                process_or_bundle,
+                pid,
+                window_id,
+                window_title,
+                window_bounds,
+                true,
+            ));
+        };
+
+        if !cap_timeout_until(hit_el.as_ptr(), deadline, Some(0.08)) {
+            return Some(fallback_window_result(
+                app_name,
+                process_or_bundle,
+                pid,
+                window_id,
+                window_title,
+                window_bounds,
+                true,
+            ));
+        }
+
+        let role = ax_string(hit_el.as_ptr(), "AXRole").unwrap_or_else(|| "AXElement".to_string());
+        let is_secure = role == "AXSecureTextField";
+        let title = ax_string(hit_el.as_ptr(), "AXTitle").unwrap_or_default();
+        let value = if is_secure {
+            String::new()
+        } else {
+            ax_string(hit_el.as_ptr(), "AXValue").unwrap_or_default()
+        };
+        let description = ax_string(hit_el.as_ptr(), "AXDescription").unwrap_or_default();
+        let selected_text = if is_secure {
+            String::new()
+        } else {
+            ax_string(hit_el.as_ptr(), "AXSelectedText").unwrap_or_default()
+        };
+        let mut browser_url = ax_url_string(hit_el.as_ptr(), "AXURL")
+            .or_else(|| ax_url_string(hit_el.as_ptr(), "AXDocument"));
+        let bounds = ax_bounds_f32(hit_el.as_ptr()).unwrap_or(window_bounds);
+
+        let mut snippet = [&selected_text, &title, &value, &description]
+            .iter()
+            .map(|s| sanitize_snippet(s, MAX_SNIPPET_CHARS))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+
+        let mut ax_text = compose_ax_text(
+            &[
+                ("selected", selected_text.as_str()),
+                ("title", title.as_str()),
+                ("value", value.as_str()),
+                ("description", description.as_str()),
+            ],
+            MAX_AX_TEXT_BYTES,
+        );
+
+        let mut ancestors: Vec<PointInspectAncestor> = Vec::new();
+        let mut last_bounds = bounds;
+        let mut cur = hit_el;
+
+        for _ in 0..16 {
+            if ancestors.len() >= MAX_ANCESTORS
+                || Instant::now() >= deadline
+                || !cap_timeout_until(cur.as_ptr(), deadline, Some(0.04))
+            {
+                break;
+            }
+            let Some(parent_ptr) = ax_copy_element(cur.as_ptr(), "AXParent") else {
+                break;
+            };
+            let Some(parent) = OwnedAxElement::new(parent_ptr) else {
+                break;
+            };
+            if !cap_timeout_until(parent.as_ptr(), deadline, Some(0.04)) {
+                break;
+            }
+            let p_role = ax_string(parent.as_ptr(), "AXRole").unwrap_or_default();
+            if p_role == "AXApplication" {
+                break;
+            }
+            if browser_url.is_none()
+                && matches!(
+                    p_role.as_str(),
+                    "AXWebArea" | "AXWindow" | "AXLink" | "AXGroup"
+                )
+            {
+                browser_url = ax_url_string(parent.as_ptr(), "AXURL")
+                    .or_else(|| ax_url_string(parent.as_ptr(), "AXDocument"));
+            }
+
+            let p_title = ax_string(parent.as_ptr(), "AXTitle").unwrap_or_default();
+            let p_desc = ax_string(parent.as_ptr(), "AXDescription").unwrap_or_default();
+            let p_val = if p_role == "AXSecureTextField" {
+                String::new()
+            } else {
+                ax_string(parent.as_ptr(), "AXValue").unwrap_or_default()
+            };
+            if p_role == "AXWindow" && window_title.trim().is_empty() && !p_title.trim().is_empty()
+            {
+                window_title = sanitize_snippet(&p_title, MAX_SNIPPET_CHARS);
+            }
+            let p_snippet = [&p_title, &p_desc, &p_val]
+                .iter()
+                .map(|s| sanitize_snippet(s, MAX_SNIPPET_CHARS))
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            if snippet.is_empty() && !p_snippet.is_empty() {
+                snippet = p_snippet.clone();
+            }
+            if ax_text.is_empty() && !p_snippet.is_empty() {
+                ax_text = p_snippet.clone();
+            }
+
+            if let Some(p_bounds) = ax_bounds_f32(parent.as_ptr()) {
+                if is_distinct_larger_ancestor(p_bounds, last_bounds) {
+                    ancestors.push(PointInspectAncestor {
+                        role: if p_role.is_empty() {
+                            "AXGroup".to_string()
+                        } else {
+                            p_role.clone()
+                        },
+                        snippet: p_snippet,
+                        bounds: p_bounds,
+                    });
+                    last_bounds = p_bounds;
+                }
+            }
+            let stop_after_window = p_role == "AXWindow";
+            cur = parent;
+            if stop_after_window {
+                break;
+            }
+        }
+
+        let clean_window_title = sanitize_snippet(&window_title, MAX_SNIPPET_CHARS);
+        if ancestors.len() < MAX_ANCESTORS
+            && is_distinct_larger_ancestor(window_bounds, last_bounds)
+        {
+            ancestors.push(PointInspectAncestor {
+                role: "AXWindow".to_string(),
+                snippet: clean_window_title.clone(),
+                bounds: window_bounds,
+            });
+        }
+
+        if snippet.is_empty() {
+            snippet = if clean_window_title.is_empty() {
+                sanitize_snippet(&app_name, MAX_SNIPPET_CHARS)
+            } else {
+                clean_window_title.clone()
+            };
+        }
+        if ax_text.is_empty() {
+            ax_text = clean_window_title.clone();
+        }
+
+        Some(PointInspectResult {
+            app_name,
+            process_or_bundle,
+            pid,
+            window_id,
+            window_title: clean_window_title,
+            browser_url,
+            role,
+            snippet,
+            ax_text,
+            bounds,
+            window_bounds: Some(window_bounds),
+            ancestors,
+            ax_available: true,
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{
     capture_tree, capture_window_ax_tree, capture_window_ax_tree_for_window,
-    hit_test_and_perform_background, list_apps, list_windows, perform_ax_path_action,
-    perform_ax_path_action_for_window, perform_semantic_action,
+    hit_test_and_perform_background, inspect_element_at_point, list_apps, list_windows,
+    perform_ax_path_action, perform_ax_path_action_for_window, perform_semantic_action,
 };
 
 #[cfg(target_os = "macos")]

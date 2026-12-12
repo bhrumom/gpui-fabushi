@@ -18,7 +18,7 @@ use crate::views::settings::sections::{
     SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
     SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
     SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
-    SettingsWebsitesSections,
+    SettingsWebsitesSections, PointAndChatSettingsEvent,
     settings_ai_providers::{AiProviderField, SettingsAiProvidersEvent},
     settings_billing::BillingInputField,
     settings_computers::{
@@ -540,18 +540,43 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Shortcuts,
+        title_en: "Point and Chat",
+        title_zh: "指向提问",
+        desc_en: "Global screen-ask shortcut, surrounding context capture, permissions and Wayland CLI",
+        desc_zh: "全局指向提问热键、窗口上下文截图、系统权限与 Wayland CLI 指令",
+        keywords: &[
+            "point",
+            "point and chat",
+            "screen",
+            "screenshot",
+            "capture",
+            "hotkey",
+            "wayland",
+            "accessibility",
+            "screen recording",
+            "指向提问",
+            "指向",
+            "截屏",
+            "屏幕录制",
+            "辅助功能",
+        ],
+    },
+    SettingsNavSearchRow {
+        section: SettingsSectionType::Shortcuts,
         title_en: "Keyboard Shortcuts",
         title_zh: "键盘快捷键",
-        desc_en: "Customize global hotkeys, navigation and composer bindings",
-        desc_zh: "查看与自定义全局热键、导航与输入快捷键",
+        desc_en: "Point and Chat global hotkey, navigation and workspace bindings",
+        desc_zh: "指向提问全局热键、导航与工作区快捷键",
         keywords: &[
             "shortcut",
             "hotkey",
             "keyboard",
             "keybind",
+            "point",
             "快捷键",
             "热键",
             "键盘",
+            "指向提问",
         ],
     },
     SettingsNavSearchRow {
@@ -732,6 +757,9 @@ pub struct SettingsRouter {
     pub settings_search: Option<Entity<SettingsSearch>>,
     pub update_snapshot: Option<DesktopUpdateSnapshot>,
     pub browser_snapshot: Option<BrowserSettingsSnapshot>,
+    pub point_and_chat_hotkey_status: crate::platform::global_hotkey::GlobalHotkeyStatus,
+    pub point_and_chat_permissions: fabushi_remote_engine::PointPermissionStatus,
+    pub pending_point_and_chat_events: Vec<PointAndChatSettingsEvent>,
     pub(super) last_active_input_key: Option<SettingsActiveInputKey>,
 }
 
@@ -842,8 +870,34 @@ impl SettingsRouter {
             settings_search: None,
             update_snapshot: None,
             browser_snapshot: None,
+            point_and_chat_hotkey_status: crate::platform::global_hotkey::GlobalHotkeyStatus::default(),
+            point_and_chat_permissions: fabushi_remote_engine::probe_point_permissions(),
+            pending_point_and_chat_events: Vec::new(),
             last_active_input_key: None,
         }
+    }
+
+    /// Synchronizes live Point and Chat global hotkey status and OS privacy permissions into Settings.
+    pub fn sync_point_and_chat_status(
+        &mut self,
+        hotkey_status: crate::platform::global_hotkey::GlobalHotkeyStatus,
+        permissions: fabushi_remote_engine::PointPermissionStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.point_and_chat_hotkey_status = hotkey_status.clone();
+        self.point_and_chat_permissions = permissions;
+        if let Some(ref ss) = self.settings_shortcuts {
+            ss.update(cx, |sec, scx| {
+                sec.sync_point_and_chat_status(hotkey_status, permissions);
+                scx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Drains queued Point and Chat settings events for `AppShell`.
+    pub fn drain_point_and_chat_events(&mut self) -> Vec<PointAndChatSettingsEvent> {
+        std::mem::take(&mut self.pending_point_and_chat_events)
     }
 
     /// Updates authentication state on the settings router and propagates it into `SettingsInformationSections`.
@@ -1106,6 +1160,9 @@ impl SettingsRouter {
     fn hydrate_shortcuts(prefs: &AppPreferences, ss: &mut SettingsShortcutsSections) {
         ss.shortcuts_enabled = prefs.shortcuts_enabled;
         ss.search_query = prefs.shortcuts_filter.clone();
+        ss.point_and_chat_enabled = prefs.point_and_chat_enabled;
+        ss.point_and_chat_hotkey = prefs.point_and_chat_hotkey.clone();
+        ss.point_and_chat_include_context_image = prefs.point_and_chat_include_context_image;
     }
 
     fn hydrate_business(prefs: &AppPreferences, sb: &mut SettingsBusinessSections) {
@@ -1506,11 +1563,18 @@ impl SettingsRouter {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Entity<SettingsShortcutsSections> {
+        let hotkey_status = self.point_and_chat_hotkey_status.clone();
+        let permissions = fabushi_remote_engine::probe_point_permissions();
+        self.point_and_chat_permissions = permissions;
         lazy_section!(
             self,
             cx,
             settings_shortcuts,
-            |pal, lang| SettingsShortcutsSections::new_live(pal, lang),
+            move |pal, lang| {
+                let mut sec = SettingsShortcutsSections::new_live(pal, lang);
+                sec.sync_point_and_chat_status(hotkey_status, permissions);
+                sec
+            },
             Self::hydrate_shortcuts,
             Self::observe_shortcuts
         )

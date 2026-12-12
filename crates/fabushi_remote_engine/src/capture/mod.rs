@@ -4,7 +4,10 @@ pub mod macos_window;
 pub mod windows_window;
 #[cfg(target_os = "linux")]
 pub mod linux_window;
+pub mod point_capture;
 pub mod window_stream;
+
+pub use point_capture::{PointCaptureBundle, PointCaptureRequest, capture_point_and_chat_bundle};
 
 use crate::codec::{
     compute_dirty_rects, compute_frame_hash, AbrController, AbrDecision, NetworkMetricsSample,

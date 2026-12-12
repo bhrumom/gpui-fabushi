@@ -231,6 +231,14 @@ pub struct HermesCommandResponse {
     pub data: Option<Value>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HermesTurnImageAttachmentDto {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HermesTurnRequest {
     pub prompt: String,
@@ -248,6 +256,10 @@ pub struct HermesTurnRequest {
     pub system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yolo_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<HermesTurnImageAttachmentDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structured_context_sections: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2554,5 +2566,46 @@ impl HermesClient {
         self.http
             .request_json(Method::POST, &path, Some(token), None::<&()>)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hermes_turn_request_omits_empty_multimodal_fields_and_roundtrips_populated() {
+        let minimal = HermesTurnRequest {
+            prompt: "what changed since last time?".to_string(),
+            ..Default::default()
+        };
+        let min_val = serde_json::to_value(&minimal).expect("serialize minimal");
+        assert!(min_val.get("images").is_none());
+        assert!(min_val.get("structured_context_sections").is_none());
+        let decoded_min: HermesTurnRequest =
+            serde_json::from_value(min_val).expect("deserialize minimal");
+        assert_eq!(decoded_min, minimal);
+
+        let full = HermesTurnRequest {
+            prompt: "summarize this".to_string(),
+            images: vec![HermesTurnImageAttachmentDto {
+                mime_type: "image/png".to_string(),
+                data_base64: "iVBORw0KGgo=".to_string(),
+                filename: Some("point_region.png".to_string()),
+            }],
+            structured_context_sections: vec!["## Fabushi Point and Chat Screen Context".to_string()],
+            ..Default::default()
+        };
+        let full_val = serde_json::to_value(&full).expect("serialize full");
+        assert_eq!(full_val["images"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            full_val["structured_context_sections"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        let decoded_full: HermesTurnRequest =
+            serde_json::from_value(full_val).expect("deserialize full");
+        assert_eq!(decoded_full, full);
     }
 }

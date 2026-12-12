@@ -55,17 +55,31 @@ pub fn probe_windows_desktop() -> WindowsDesktopProbe {
 #[cfg(target_os = "windows")]
 mod win32_uia {
     use super::*;
+    use crate::ax_platform::point_inspect::{
+        MAX_ANCESTORS, MAX_AX_TEXT_BYTES, MAX_SNIPPET_CHARS, POINT_INSPECT_BUDGET,
+        PointInspectAncestor, PointInspectResult, compose_ax_text, fallback_window_result,
+        is_distinct_larger_ancestor, normalize_bounds_f32, point_in_bounds, sanitize_browser_url,
+        sanitize_snippet,
+    };
     use crate::input::windows_bg::{
         NoActivateGuard, is_chromium_target_window, is_xaml_host_hwnd,
     };
     use std::collections::BTreeMap;
     use std::ffi::c_void;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
-        HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, TRUE,
+        CloseHandle, FALSE, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, TRUE,
     };
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     };
     use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
     use windows::Win32::UI::Accessibility::{
@@ -89,8 +103,8 @@ mod win32_uia {
         UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        SetThreadDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
+        MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -99,10 +113,12 @@ mod win32_uia {
         GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
-    use windows::core::{BOOL, BSTR, HRESULT, Interface};
+    use windows::core::{BOOL, BSTR, HRESULT, Interface, PWSTR};
 
     const MAX_TREE_NODES: usize = 2500;
     const MAX_RAW_DEPTH: usize = 32;
+    const MAX_POINT_INSPECT_DEPTH: usize = 12;
+    const WS_EX_TRANSPARENT_BIT: u32 = 0x0000_0020;
 
     struct ThreadDpiV2Guard {
         previous: DPI_AWARENESS_CONTEXT,
@@ -1361,6 +1377,521 @@ mod win32_uia {
         }
         Ok(false)
     }
+
+    // ── Read-Only Point Inspection Beneath Fabushi Overlay ─────────────────────
+
+    struct MonitorScaleEntry {
+        phys_rect: RECT,
+        scale: f64,
+    }
+
+    fn logical_point_to_physical(screen_x: f64, screen_y: f64) -> (i32, i32, f32) {
+        unsafe extern "system" fn collect_monitors(
+            monitor: HMONITOR,
+            _hdc: HDC,
+            rect: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let entries = unsafe { &mut *(data.0 as *mut Vec<MonitorScaleEntry>) };
+            if let Some(r) = unsafe { rect.as_ref() } {
+                let mut dpi_x = 96u32;
+                let mut dpi_y = 96u32;
+                let scale = if unsafe {
+                    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                }
+                .is_ok()
+                    && dpi_x > 0
+                {
+                    (f64::from(dpi_x) / 96.0).clamp(1.0, 4.0)
+                } else {
+                    1.0
+                };
+                entries.push(MonitorScaleEntry {
+                    phys_rect: *r,
+                    scale,
+                });
+            }
+            TRUE
+        }
+
+        let mut monitors: Vec<MonitorScaleEntry> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect_monitors),
+                LPARAM(&mut monitors as *mut Vec<MonitorScaleEntry> as isize),
+            );
+        }
+
+        let scale = monitors
+            .iter()
+            .find(|m| {
+                let logical = [
+                    (f64::from(m.phys_rect.left) / m.scale) as f32,
+                    (f64::from(m.phys_rect.top) / m.scale) as f32,
+                    (f64::from(m.phys_rect.right - m.phys_rect.left) / m.scale) as f32,
+                    (f64::from(m.phys_rect.bottom - m.phys_rect.top) / m.scale) as f32,
+                ];
+                point_in_bounds(logical, screen_x, screen_y)
+            })
+            .or_else(|| monitors.first())
+            .map(|m| m.scale)
+            .unwrap_or(1.0);
+
+        let phys_x = (screen_x * scale).round() as i32;
+        let phys_y = (screen_y * scale).round() as i32;
+        (phys_x, phys_y, scale as f32)
+    }
+
+    fn phys_rect_to_logical(rect: RECT, scale: f32) -> Option<[f32; 4]> {
+        let s = if scale.is_finite() && scale > 0.1 {
+            scale
+        } else {
+            1.0
+        };
+        normalize_bounds_f32([
+            rect.left as f32 / s,
+            rect.top as f32 / s,
+            (rect.right - rect.left) as f32 / s,
+            (rect.bottom - rect.top) as f32 / s,
+        ])
+    }
+
+    fn window_visual_rect(hwnd: HWND) -> Option<RECT> {
+        let mut dwm = RECT::default();
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut dwm as *mut RECT).cast::<c_void>(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok()
+            && dwm.right > dwm.left
+            && dwm.bottom > dwm.top
+        {
+            return Some(dwm);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    fn window_is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+    }
+
+    fn query_process_exe_names(pid: u32) -> Option<(String, String)> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe_name = full
+            .rsplit(['\\', '/'])
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let app_stem = exe_name
+            .strip_suffix(".exe")
+            .or_else(|| exe_name.strip_suffix(".EXE"))
+            .unwrap_or(&exe_name)
+            .to_string();
+        Some((app_stem, exe_name))
+    }
+
+    struct TopmostWin32Window {
+        hwnd: HWND,
+        pid: u32,
+        title: String,
+        class_name: String,
+        rect: RECT,
+    }
+
+    fn find_topmost_window_at_phys_point(
+        phys_x: i32,
+        phys_y: i32,
+        exclude_pid: u32,
+    ) -> Option<TopmostWin32Window> {
+        struct SearchState {
+            phys_x: i32,
+            phys_y: i32,
+            exclude_pid: u32,
+            found: Option<TopmostWin32Window>,
+        }
+
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
+                return TRUE;
+            }
+            let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+            let mut pid = 0u32;
+            let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid == 0 || pid == state.exclude_pid {
+                return TRUE;
+            }
+            if window_is_cloaked(hwnd) {
+                return TRUE;
+            }
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+            let is_click_through_overlay =
+                (ex_style & WS_EX_LAYERED.0) != 0 && (ex_style & WS_EX_TRANSPARENT_BIT) != 0;
+            let is_tool_overlay =
+                (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_NOACTIVATE.0) != 0;
+            if is_click_through_overlay || is_tool_overlay {
+                return TRUE;
+            }
+
+            let Some(rect) = window_visual_rect(hwnd) else {
+                return TRUE;
+            };
+            if state.phys_x < rect.left
+                || state.phys_x >= rect.right
+                || state.phys_y < rect.top
+                || state.phys_y >= rect.bottom
+            {
+                return TRUE;
+            }
+
+            let class_name = read_window_class(hwnd);
+            if matches!(class_name.as_str(), "Progman" | "WorkerW") {
+                return TRUE;
+            }
+
+            let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+            let title = if title_len > 0 {
+                let mut buf = vec![0u16; (title_len as usize) + 1];
+                let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+                String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+            } else {
+                String::new()
+            };
+            if title.is_empty() && (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return TRUE;
+            }
+
+            state.found = Some(TopmostWin32Window {
+                hwnd,
+                pid,
+                title,
+                class_name,
+                rect,
+            });
+            FALSE
+        }
+
+        let mut state = SearchState {
+            phys_x,
+            phys_y,
+            exclude_pid,
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_cb),
+                LPARAM(&mut state as *mut SearchState as isize),
+            );
+        }
+        state.found
+    }
+
+    fn build_point_inspect_cache_request(
+        automation: &IUIAutomation,
+    ) -> EngineResult<IUIAutomationCacheRequest> {
+        let req = unsafe { automation.CreateCacheRequest() }.map_err(|e| {
+            RemoteEngineError::Unavailable(format!("CreateCacheRequest failed: {e}"))
+        })?;
+        for prop in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_HelpTextPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ] {
+            let _ = unsafe { req.AddProperty(prop) };
+        }
+        let _ = unsafe { req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0)) };
+        if let Ok(cond) = unsafe { automation.ControlViewCondition() } {
+            let _ = unsafe { req.SetTreeFilter(&cond) };
+        }
+        Ok(req)
+    }
+
+    struct UiaTrailNode {
+        role: String,
+        name: String,
+        value: String,
+        help_text: String,
+        bounds: [f32; 4],
+    }
+
+    fn extract_cached_trail_node(
+        element: &IUIAutomationElement,
+        scale: f32,
+        fallback_bounds: [f32; 4],
+    ) -> UiaTrailNode {
+        let role = unsafe { element.CachedControlType() }
+            .ok()
+            .map(|ct| control_type_name(ct.0))
+            .unwrap_or_else(|| "Unknown".to_string());
+        let name = unsafe { element.CachedName() }
+            .ok()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let is_password = read_cached_is_password(element) == Some(true);
+        let value = if is_password {
+            String::new()
+        } else {
+            read_cached_bstr(element, UIA_ValueValuePropertyId).unwrap_or_default()
+        };
+        let help_text = read_cached_bstr(element, UIA_HelpTextPropertyId).unwrap_or_default();
+        let bounds = unsafe { element.CachedBoundingRectangle() }
+            .ok()
+            .and_then(|r| phys_rect_to_logical(r, scale))
+            .unwrap_or(fallback_bounds);
+        UiaTrailNode {
+            role,
+            name,
+            value,
+            help_text,
+            bounds,
+        }
+    }
+
+    /// Inspects the UI element at logical screen coordinates `(screen_x, screen_y)` beneath
+    /// Fabushi's overlay by enumerating top-level Win32 windows in Z-order (skipping
+    /// `exclude_pid`) and performing a bounded cached UIA child descent rooted at that `HWND`.
+    pub fn inspect_element_at_point(
+        screen_x: f64,
+        screen_y: f64,
+        exclude_pid: u32,
+    ) -> Option<PointInspectResult> {
+        let _dpi = ThreadDpiV2Guard::enter();
+        let deadline = Instant::now() + POINT_INSPECT_BUDGET;
+        let (phys_x, phys_y, scale) = logical_point_to_physical(screen_x, screen_y);
+        let win = find_topmost_window_at_phys_point(phys_x, phys_y, exclude_pid)?;
+        let window_bounds = phys_rect_to_logical(win.rect, scale)?;
+        let window_id = Some((win.hwnd.0 as usize as u64).max(1));
+
+        let (app_name, process_or_bundle) = query_process_exe_names(win.pid).unwrap_or_else(|| {
+            let fallback = if win.class_name.is_empty() {
+                format!("pid-{}", win.pid)
+            } else {
+                win.class_name.clone()
+            };
+            (fallback.clone(), fallback)
+        });
+
+        let fallback = |ax_available: bool| {
+            fallback_window_result(
+                app_name.clone(),
+                process_or_bundle.clone(),
+                win.pid,
+                window_id,
+                win.title.clone(),
+                window_bounds,
+                ax_available,
+            )
+        };
+
+        if Instant::now() >= deadline {
+            return Some(fallback(true));
+        }
+
+        let Ok(automation) = create_automation() else {
+            return Some(fallback(false));
+        };
+        let Ok(cache_req) = build_point_inspect_cache_request(&automation) else {
+            return Some(fallback(false));
+        };
+        let Ok(root_uncached) = (unsafe { automation.ElementFromHandle(win.hwnd) }) else {
+            return Some(fallback(true));
+        };
+        let Ok(mut current) = (unsafe { root_uncached.BuildUpdatedCache(&cache_req) }) else {
+            return Some(fallback(true));
+        };
+
+        let mut trail: Vec<UiaTrailNode> = Vec::with_capacity(MAX_POINT_INSPECT_DEPTH);
+        for depth in 0..MAX_POINT_INSPECT_DEPTH {
+            let node = extract_cached_trail_node(&current, scale, window_bounds);
+            let prev_bounds = node.bounds;
+            trail.push(node);
+
+            if depth + 1 >= MAX_POINT_INSPECT_DEPTH || Instant::now() >= deadline {
+                break;
+            }
+            let Ok(Some(children)) = cached_children(&current) else {
+                break;
+            };
+            let count = unsafe { children.Length() }.unwrap_or(0).clamp(0, 256);
+            let mut best_child: Option<(i64, IUIAutomationElement)> = None;
+            for i in 0..count {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let Ok(child) = (unsafe { children.GetElement(i) }) else {
+                    continue;
+                };
+                if read_cached_bool(&child, UIA_IsOffscreenPropertyId) == Some(true) {
+                    continue;
+                }
+                let Ok(rect) = (unsafe { child.CachedBoundingRectangle() }) else {
+                    continue;
+                };
+                if rect.right <= rect.left || rect.bottom <= rect.top {
+                    continue;
+                }
+                if phys_x < rect.left
+                    || phys_x >= rect.right
+                    || phys_y < rect.top
+                    || phys_y >= rect.bottom
+                {
+                    continue;
+                }
+                let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
+                if area > 0 && best_child.as_ref().is_none_or(|(best_area, _)| area <= *best_area) {
+                    best_child = Some((area, child));
+                }
+            }
+
+            let Some((_, next_child)) = best_child else {
+                break;
+            };
+            if Instant::now() >= deadline {
+                trail.push(extract_cached_trail_node(&next_child, scale, prev_bounds));
+                break;
+            }
+            match unsafe { next_child.BuildUpdatedCache(&cache_req) } {
+                Ok(cached_next) => current = cached_next,
+                Err(_) => {
+                    trail.push(extract_cached_trail_node(&next_child, scale, prev_bounds));
+                    break;
+                }
+            }
+        }
+
+        let Some(leaf) = trail.last() else {
+            return Some(fallback(true));
+        };
+
+        let mut browser_url = sanitize_browser_url(&leaf.value)
+            .or_else(|| sanitize_browser_url(&leaf.name));
+
+        let mut snippet = [&leaf.name, &leaf.value, &leaf.help_text]
+            .iter()
+            .map(|s| sanitize_snippet(s, MAX_SNIPPET_CHARS))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+
+        let mut ax_text = compose_ax_text(
+            &[
+                ("name", leaf.name.as_str()),
+                ("value", leaf.value.as_str()),
+                ("help", leaf.help_text.as_str()),
+            ],
+            MAX_AX_TEXT_BYTES,
+        );
+
+        let mut ancestors: Vec<PointInspectAncestor> = Vec::new();
+        let mut last_bounds = leaf.bounds;
+        for anc in trail[..trail.len().saturating_sub(1)].iter().rev() {
+            if browser_url.is_none() {
+                browser_url = sanitize_browser_url(&anc.value)
+                    .or_else(|| sanitize_browser_url(&anc.name));
+            }
+            let anc_snippet = [&anc.name, &anc.value, &anc.help_text]
+                .iter()
+                .map(|s| sanitize_snippet(s, MAX_SNIPPET_CHARS))
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            if snippet.is_empty() && !anc_snippet.is_empty() {
+                snippet = anc_snippet.clone();
+            }
+            if ax_text.is_empty() && !anc_snippet.is_empty() {
+                ax_text = anc_snippet.clone();
+            }
+            if ancestors.len() < MAX_ANCESTORS && is_distinct_larger_ancestor(anc.bounds, last_bounds) {
+                ancestors.push(PointInspectAncestor {
+                    role: anc.role.clone(),
+                    snippet: anc_snippet,
+                    bounds: anc.bounds,
+                });
+                last_bounds = anc.bounds;
+            }
+        }
+
+        let clean_window_title = sanitize_snippet(&win.title, MAX_SNIPPET_CHARS);
+        if ancestors.len() < MAX_ANCESTORS
+            && is_distinct_larger_ancestor(window_bounds, last_bounds)
+        {
+            ancestors.push(PointInspectAncestor {
+                role: "Window".to_string(),
+                snippet: clean_window_title.clone(),
+                bounds: window_bounds,
+            });
+        }
+        if snippet.is_empty() {
+            snippet = if clean_window_title.is_empty() {
+                sanitize_snippet(&app_name, MAX_SNIPPET_CHARS)
+            } else {
+                clean_window_title.clone()
+            };
+        }
+        if ax_text.is_empty() {
+            ax_text = clean_window_title.clone();
+        }
+
+        Some(PointInspectResult {
+            app_name,
+            process_or_bundle,
+            pid: win.pid,
+            window_id,
+            window_title: clean_window_title,
+            browser_url,
+            role: leaf.role.clone(),
+            snippet,
+            ax_text,
+            bounds: leaf.bounds,
+            window_bounds: Some(window_bounds),
+            ancestors,
+            ax_available: true,
+        })
+    }
 }
 
 pub fn list_windows(pid_filter: Option<u32>) -> EngineResult<Vec<PlatformWindowRecord>> {
@@ -1507,5 +2038,26 @@ pub fn hit_test_and_perform_background(
     {
         let _ = (target_pid, window_id, screen_x, screen_y, action, value);
         Ok(false)
+    }
+}
+
+pub fn inspect_element_at_point(
+    screen_x: f64,
+    screen_y: f64,
+    exclude_pid: u32,
+) -> Option<crate::ax_platform::point_inspect::PointInspectResult> {
+    if is_headless_test_env() {
+        let _ = (screen_x, screen_y, exclude_pid);
+        return None;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        win32_uia::inspect_element_at_point(screen_x, screen_y, exclude_pid)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (screen_x, screen_y, exclude_pid);
+        None
     }
 }

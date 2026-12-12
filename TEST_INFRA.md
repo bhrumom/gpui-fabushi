@@ -5415,3 +5415,39 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+## Fabushi v2.55.0 Point and Chat (指向提问) Screen-Pointing Overlay, Global Hotkeys & Floating Streaming Popover Verification (2026-12-12, Append-Only)
+
+- **Scope**: Rebased cleanly atop `v2.54.1` (`152014cb`), delivering **Fabushi Point and Chat (`指向提问`)** end-to-end across Layer 0 (`fabushi_ui_specs`), Layer 1 (`fabushi_harness`, `fabushi_remote_engine`), Layer 3 (`gpui_telegram_server`, `gpui_telegram_client`, `gpui_telegram_cli`, `gpui_telegram_desktop`), and cross-platform OS bridges (macOS Carbon/AppKit/AX/ScreenCaptureKit, Windows Win32/UIA/Tray, Linux AT-SPI2/X11/Wayland CLI IPC/Tray).
+- **Key Architectural & Behavioral Capabilities Verified**:
+  1. **Layer 0 Pure-Rust Point and Chat Specs (`crates/fabushi_ui_specs/src/point_and_chat/`)**:
+     - Added modular zero-GPUI specs (`mod.rs`, `geometry.rs`, `hotkey.rs`, `state.rs`, `context_fence.rs` — every file strictly `<= 800` lines): HiDPI/multi-monitor `ScreenRect` clamping & popover placement, cross-platform hotkey parser/conflict validator (`⌥Space` on macOS, `Alt+Shift+Space` on Windows/Linux), hover/hierarchy/drag/escape/blur-guard state machine, and bounded prompt-injection context fencing.
+  2. **Layer 1 Harness Config & Cryptographic Nonce Context Fencing (`crates/fabushi_harness/src/point_and_chat.rs`)**:
+     - Persists Point and Chat preferences under `~/.fabushi/` with read-only legacy fallback; wraps captured window metadata, redacted URLs, AX snippets, and OCR text in random-nonce `UntrustedDataFence` sections capped by region count and byte length.
+  3. **OS-Native Element Inspection, Multi-Monitor Capture & Permission Preflight (`crates/fabushi_remote_engine/src/{ax_platform/point_inspect.rs,ax_platform/{macos,windows,linux}.rs,capture/point_capture.rs}`)**:
+     - Added live element-at-point hit-testing with parent-child container ancestor filtering (`is_distinct_larger_ancestor`), honest OS Screen Recording / Accessibility preflight (`probe_point_permissions`), single-frame multi-region cropping with HiDPI scaling, optional `<45%` surrounding context frame, and bounded OCR span joining.
+  4. **Multimodal API, Wayland-Ready CLI IPC & Cross-Platform Global Hotkeys (`gpui_telegram_server/src/routes/hermes.rs`, `gpui_telegram_client/src/net/hermes_client.rs`, `gpui_telegram_cli/src/{unified_parser,unified_commands,help}.rs`, `gpui_telegram_desktop/{native/macos_global_hotkey.m,src/platform/{global_hotkey.rs,mac/tray_mac.rs,win/tray_win.rs,linux/tray_linux.rs},src/views/app_shell/desktop_ipc_host.rs}`)**:
+     - Added bounded multimodal `images` & `structured_context_sections` support on `/api/v1/fabushi/turns` and `HermesTurnRequest` with strict MIME/count/size enforcement.
+     - Added `fabushi point-and-chat` CLI IPC trigger (Wayland-ready), native global hotkey manager (macOS Carbon/AppKit non-activating panel bridge + Windows/Linux backends), and menu bar / system tray triggers.
+  5. **Desktop Transparent Overlay, Anchored Frosted-Glass Popover & Seamless DM Handoff (`crates/gpui_telegram_desktop/src/views/{point_and_chat/*,app_shell/shell_point_and_chat*.rs,openbot/command_palette.rs,settings/sections/settings_shortcuts.rs,shell.rs}`)**:
+     - Built non-fullscreen floating selection overlay with `Fabushi` cursor pill, scroll/arrow ancestor expansion, seamless drag-to-marquee & multi-region capture, and macOS/Windows/Linux multi-monitor coordinate geometry.
+     - Built anchored frosted-glass floating Ask & streaming Markdown chat popover with specialist Bot switcher, inline tool approvals, pin-on-top, blur-dismiss guards, live local-harness mirroring, dedicated Point and Chat Settings section, and one-click `Open in Fabushi ↗` DM handoff.
+- **Automated Verification Executed (`v2.55.0` post-rebase atop `152014cb`, `CARGO_BUILD_JOBS=2`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`: **EXIT 0** (`v2.55.0`, `Cargo.lock` 17 workspace crates bumped to `2.55.0`, 0 errors).
+  - `cargo test --offline -p fabushi_ui_specs point_and_chat`: **8 / 8 PASS**.
+  - `cargo test --offline -p fabushi_harness --lib point_and_chat`: **2 / 2 PASS**.
+  - `cargo test --offline -p fabushi_remote_engine --lib point_`: **13 / 13 PASS**.
+  - `cargo test --offline -p gpui_telegram_client --lib hermes_turn`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_cli --lib point_and_chat`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_server --lib turn_create_multimodal -- --test-threads=2`: **1 / 1 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --lib -- --test-threads=2 point_and_chat global_hotkey tray_mac tray_win tray_linux popups_ui`: **24 / 24 PASS** (`20` Point and Chat / global hotkey / tray tests + `4` `popups_ui` tests).
+  - `cargo test --offline -p gpui_telegram_desktop --test point_and_chat_desktop_tests -- --test-threads=2`: **7 / 7 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **12 / 12 PASS** (verifying `whats_new_releases.json[0]["version"] == "2.55.0"` and strictly `Fabushi` branding).
+  - **Total Verified: 69 / 69 targeted headless tests PASS (`0` failures)** + cross-platform static FFI/ObjC/Win32/UIA/GPUI audit.
+- **Mandatory Delivery Guardrails (`v2.55.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

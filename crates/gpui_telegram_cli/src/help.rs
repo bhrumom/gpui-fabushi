@@ -153,6 +153,10 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "SCREEN, INPUT, CLIPBOARD & FILES:");
     let _ = writeln!(
         out,
+        "  point-and-chat [--bot <ID>]       Trigger Fabushi Point and Chat overlay via local Desktop IPC (Wayland/external shortcuts)"
+    );
+    let _ = writeln!(
+        out,
         "  screen capture <ID|--m> [--out PATH] [--display INDEX]"
     );
     let _ = writeln!(
@@ -378,6 +382,13 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
         "browser" => Some(crate::browser_cmd::format_browser_cli_overview(p)),
         "status" => Some(format!(
             "Usage: {p} status [--output json|text]\nInspect local Fabushi IPC daemon, desktop, and session status.\n"
+        )),
+        "point-and-chat" | "point_and_chat" => Some(format!(
+            "Usage: {p} point-and-chat [--bot <BOT_ID>] [--socket <PATH>] [--output json|text]\n\
+Trigger Fabushi Point and Chat (指向提问) on a running local Fabushi Desktop instance via local IPC (`ui.point_and_chat`).\n\
+\n\
+Tip for Linux Wayland users:\n\
+  Bind `{p} point-and-chat` to any compositor shortcut (GNOME, KDE, Sway, Hyprland) to launch Point and Chat from any app.\n"
         )),
         "echo" => Some(format!(
             "Usage: {p} echo [message...]\nEcho a message via local Fabushi IPC.\n"

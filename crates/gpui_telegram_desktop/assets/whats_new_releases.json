@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.55.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.55.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出「指向提问（Point and Chat）」跨应用屏幕即指即问能力：在任意应用界面按下全局快捷键（macOS 默认 `⌥Space`，Windows / Linux 默认 `Alt+Shift+Space`），或通过菜单栏 / 系统托盘、命令面板、窗口顶栏图标及 `fabushi point-and-chat` CLI（完整支持 Wayland 桌面环境）一键呼出，无需切回主窗口或手工截图粘贴。",
+            "实时语义元素高亮与无缝框选覆盖层：移动指针即可实时追踪当前窗口下的原生界面控件并显示 `Fabushi` 跟随指示胶囊，支持滚轮 / 方向键在父子容器层级间平滑扩展或收窄范围，拖拽即可无缝切换为自由框选并支持多区域组合捕获，完整适配多显示器与高分屏（HiDPI / Retina）坐标几何。",
+            "锚定式磨砂玻璃悬浮对话气泡与主会话无缝衔接：选定目标后立即就近弹出独立浮层，支持流式 Markdown 回复、切换本地专家 Bot 助手、行内工具审批、置顶常驻与连续追问；自动打包多区域高清截图、周边窗口上下文与本机 OCR 文本并施加加密随机 Nonce 防提示词注入隔离围栏，点击「在 Fabushi 中打开 ↗」即可将完整截图与对话无缝延续至正式 Bot 私聊。",
+            "诚实的系统权限预检与专属「指向提问」设置专区：在 macOS 屏幕录制 / 辅助功能与跨平台捕获能力未就绪时清晰提示并支持一键直达系统设置，并可在设置中自定义全局快捷键、默认助手、上下文隐私开关与实时能力状态。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced Fabushi Point and Chat for instant cross-app screen-pointing Q&A: invoke from any application via global hotkey (`⌥Space` on macOS, `Alt+Shift+Space` on Windows/Linux), menu bar / system tray, Command Palette, top-bar trigger, or `fabushi point-and-chat` CLI IPC (Wayland-ready) without switching windows or manually taking screenshots.",
+            "Live semantic element hover highlight and seamless marquee overlay: hover over any window to outline native UI elements with a floating `Fabushi` cursor pill, scroll or press arrow keys to expand or contract parent-child container hierarchies, drag seamlessly into a custom marquee region with multi-region capture support, and operate accurately across multi-monitor HiDPI/Retina displays.",
+            "Anchored frosted-glass floating Ask & streaming chat popover: opens beside your selection without leaving your active app, featuring streaming Markdown responses, specialist Bot switcher, inline tool approvals, pin-on-top, and follow-up turns; automatically packages multi-region screenshots, surrounding window context, and local OCR wrapped in cryptographic nonce prompt-injection fencing, with seamless `Open in Fabushi ↗` DM handoff.",
+            "Honest OS Screen Recording / Accessibility preflight and dedicated Point and Chat Settings section: clearly surfaces capture and accessibility readiness with direct system settings links, plus dedicated controls for custom global hotkeys, default assistant, context privacy options, and live status diagnostics."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.54.1",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.54.1",

@@ -200,6 +200,28 @@ pub async fn execute_unified(
         UnifiedCommand::Term { op } => handle_term(opts, &backend, op).await,
         UnifiedCommand::Lterm { op } => handle_lterm(opts, &backend, op).await,
 
+        UnifiedCommand::PointAndChat { bot_id } => {
+            if opts.remote {
+                return Err(CliError::Usage(
+                    "'point-and-chat' requires local Fabushi Desktop IPC and cannot be used with '--remote'. Start Fabushi Desktop and omit '--remote'.".into(),
+                ));
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("source".to_string(), json!("cli"));
+            if let Some(bid) = bot_id {
+                params.insert("bot_id".to_string(), json!(bid));
+            }
+            let val = backend
+                .call_ipc_required("ui.point_and_chat", Value::Object(params))
+                .await?;
+            render_output(opts, val, |v| {
+                v.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "Triggered Fabushi Point and Chat overlay.".to_string())
+            })
+        }
+
         UnifiedCommand::ScreenCapture {
             target,
             out_path,

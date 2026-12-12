@@ -1269,6 +1269,106 @@ impl ShellCodingHostState {
     }
 }
 
+/// Raw captured PNG payloads keyed by `AttachedScreenRegion.id` so multimodal Bot turns can encode
+/// vision attachments and persist cropped screenshots into the target Bot's DM chat.
+#[derive(Clone, Debug)]
+pub struct PointAndChatCapturedRaw {
+    pub region_id: String,
+    pub target_png: Vec<u8>,
+    pub target_width: u32,
+    pub target_height: u32,
+    pub context_png: Option<Vec<u8>>,
+}
+
+/// Live orchestration state for **Fabushi Point and Chat (指向提问)** held on `AppShell`.
+pub struct PointAndChatShellState {
+    pub hotkey_manager: Arc<crate::platform::global_hotkey::GlobalHotkeyManager>,
+    pub hotkey_status: crate::platform::global_hotkey::GlobalHotkeyStatus,
+    pub shared: Arc<parking_lot::RwLock<crate::views::point_and_chat::PointAndChatSharedState>>,
+    pub machine: fabushi_ui_specs::point_and_chat::PointAndChatMachine,
+    pub overlay_windows: Vec<gpui::WindowHandle<crate::views::point_and_chat::PointOverlayView>>,
+    pub popover_window: Option<gpui::WindowHandle<crate::views::point_and_chat::PointPopoverView>>,
+    pub action_tx:
+        tokio::sync::mpsc::UnboundedSender<crate::views::point_and_chat::PointAndChatAction>,
+    pub action_rx:
+        Option<tokio::sync::mpsc::UnboundedReceiver<crate::views::point_and_chat::PointAndChatAction>>,
+    pub hover_gen: Arc<std::sync::atomic::AtomicU64>,
+    pub capture_gen: u64,
+    pub next_region_seq: u64,
+    pub next_turn_item_seq: u64,
+    pub last_hover_inspect: Option<(usize, fabushi_remote_engine::PointInspectResult)>,
+    pub active_displays:
+        Vec<(fabushi_ui_specs::point_and_chat::DisplayViewport, Option<gpui::DisplayId>)>,
+    pub captured_raw_images: Vec<PointAndChatCapturedRaw>,
+    pub sent_region_ids: HashSet<String>,
+    pub replace_regions_on_next_capture: bool,
+    pub active_chat_id: Option<u64>,
+    pub active_turn_mirror: Option<(u64, u64, String)>,
+    pub pending_bootstrap_turn: Option<(u64, String)>,
+    pub ipc_bot_override: Option<i64>,
+    pub last_popover_anchor: Option<(
+        fabushi_ui_specs::point_and_chat::ScreenRect,
+        fabushi_ui_specs::point_and_chat::DisplayViewport,
+        Option<gpui::DisplayId>,
+    )>,
+    pub initialized: bool,
+}
+
+impl PointAndChatShellState {
+    /// Initializes an idle Point and Chat state bound to the initial theme palette, locale, and hotkey label.
+    pub fn new(
+        is_zh: bool,
+        palette: TdesktopThemePalette,
+        hotkey_label: impl Into<String>,
+    ) -> Self {
+        let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hotkey_manager = Arc::new(crate::platform::global_hotkey::GlobalHotkeyManager::new());
+        let hotkey_status = hotkey_manager.status();
+        Self {
+            hotkey_manager,
+            hotkey_status,
+            shared: Arc::new(parking_lot::RwLock::new(
+                crate::views::point_and_chat::PointAndChatSharedState::new(
+                    is_zh,
+                    palette,
+                    hotkey_label,
+                ),
+            )),
+            machine: fabushi_ui_specs::point_and_chat::PointAndChatMachine::new(),
+            overlay_windows: Vec::new(),
+            popover_window: None,
+            action_tx,
+            action_rx: Some(action_rx),
+            hover_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            capture_gen: 0,
+            next_region_seq: 0,
+            next_turn_item_seq: 0,
+            last_hover_inspect: None,
+            active_displays: Vec::new(),
+            captured_raw_images: Vec::new(),
+            sent_region_ids: HashSet::new(),
+            replace_regions_on_next_capture: false,
+            active_chat_id: None,
+            active_turn_mirror: None,
+            pending_bootstrap_turn: None,
+            ipc_bot_override: None,
+            last_popover_anchor: None,
+            initialized: false,
+        }
+    }
+
+    /// Resets transient session-bound pointers (e.g. on logout or popover dismissal).
+    pub fn clear_turn_tracking(&mut self) {
+        self.active_turn_mirror = None;
+        self.pending_bootstrap_turn = None;
+        self.sent_region_ids.clear();
+        self.captured_raw_images.clear();
+        self.last_hover_inspect = None;
+        self.replace_regions_on_next_capture = false;
+        self.ipc_bot_override = None;
+    }
+}
+
 /// Returns `true` when `sidebar.selection_revision` advances with a selected dialog,
 /// preventing hover or background notifications at an unchanged revision from switching panels.
 pub fn should_switch_to_chats_on_sidebar_selection(

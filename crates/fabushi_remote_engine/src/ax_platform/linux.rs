@@ -724,6 +724,29 @@ pub fn hit_test_and_perform_background(
     }
 }
 
+/// Inspects the UI element at logical screen coordinates `(screen_x, screen_y)` beneath
+/// Fabushi's overlay on Linux, skipping `exclude_pid`, with bounded AT-SPI2 hit-testing
+/// and graceful fallback to window bounds (or `None` on Wayland compositors without geometry).
+pub fn inspect_element_at_point(
+    screen_x: f64,
+    screen_y: f64,
+    exclude_pid: u32,
+) -> Option<crate::ax_platform::point_inspect::PointInspectResult> {
+    if is_headless_test_env() {
+        let _ = (screen_x, screen_y, exclude_pid);
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        native_linux::inspect_element_at_point(screen_x, screen_y, exclude_pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (screen_x, screen_y, exclude_pid);
+        None
+    }
+}
+
 fn headless_linux_ax_fixture(pid: u32, window_id: u64) -> PlatformAxNode {
     PlatformAxNode {
         element_id: format!("linux-headless:{pid}:root"),
@@ -773,6 +796,12 @@ fn headless_linux_ax_fixture(pid: u32, window_id: u64) -> PlatformAxNode {
 #[cfg(target_os = "linux")]
 mod native_linux {
     use super::*;
+    use crate::ax_platform::point_inspect::{
+        MAX_ANCESTORS, MAX_AX_TEXT_BYTES, MAX_SNIPPET_CHARS, POINT_INSPECT_BUDGET,
+        PointInspectAncestor, PointInspectResult, compose_ax_text, fallback_window_result,
+        is_distinct_larger_ancestor, normalize_bounds_f32, point_in_bounds, sanitize_browser_url,
+        sanitize_snippet,
+    };
     use std::sync::mpsc;
     use std::time::Instant;
     use x11rb::connection::Connection as _;
@@ -1030,6 +1059,19 @@ mod native_linux {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = EngineResult<T>> + 'static,
     {
+        run_atspi_isolated_with_slack(budget, Duration::from_millis(500), work)
+    }
+
+    fn run_atspi_isolated_with_slack<T, F, Fut>(
+        budget: Duration,
+        recv_slack: Duration,
+        work: F,
+    ) -> EngineResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = EngineResult<T>> + 'static,
+    {
         let (tx, rx) = mpsc::sync_channel::<EngineResult<T>>(1);
         std::thread::Builder::new()
             .name("fabushi-atspi-op".to_string())
@@ -1056,7 +1098,7 @@ mod native_linux {
                 RemoteEngineError::Unavailable(format!("failed to spawn AT-SPI2 worker: {err}"))
             })?;
 
-        match rx.recv_timeout(budget + Duration::from_millis(500)) {
+        match rx.recv_timeout(budget + recv_slack) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RemoteEngineError::Timeout(
                 "AT-SPI2 D-Bus worker timed out".to_string(),
@@ -2082,5 +2124,335 @@ mod native_linux {
             }
             Ok(false)
         })
+    }
+
+    // ── Read-Only Point Inspection Beneath Fabushi Overlay ─────────────────────
+
+    fn fast_list_windows_for_point_inspect(
+        deadline: Instant,
+    ) -> Option<(Vec<PlatformWindowRecord>, bool)> {
+        if non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            let hyprctl = find_binary_on_path("hyprctl")?;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let out = run_bounded_probe_command(&hyprctl, &["clients", "-j"], rem, MAX_PROBE_BYTES)
+                .ok()?;
+            if out.timed_out || out.exit_code != Some(0) {
+                return None;
+            }
+            let wins = parse_hyprctl_clients_json(&out.stdout).ok()?;
+            return Some((wins, true));
+        }
+
+        if non_empty_env("DISPLAY").is_some() {
+            if let Ok(wins) = list_windows_x11rb(None) {
+                return Some((wins, false));
+            }
+        }
+        None
+    }
+
+    fn select_topmost_window_at_point(
+        windows: Vec<PlatformWindowRecord>,
+        screen_x: f64,
+        screen_y: f64,
+        exclude_pid: u32,
+        prefer_focused: bool,
+    ) -> Option<(PlatformWindowRecord, [f32; 4])> {
+        let mut candidates: Vec<(PlatformWindowRecord, [f32; 4])> = windows
+            .into_iter()
+            .filter(|w| w.pid != 0 && w.pid != exclude_pid && w.is_visible && !w.is_minimized)
+            .filter_map(|w| {
+                let b = normalize_bounds_f32([
+                    w.bounds[0] as f32,
+                    w.bounds[1] as f32,
+                    w.bounds[2] as f32,
+                    w.bounds[3] as f32,
+                ])?;
+                point_in_bounds(b, screen_x, screen_y).then_some((w, b))
+            })
+            .collect();
+
+        if prefer_focused {
+            if let Some(pos) = candidates.iter().position(|(w, _)| w.is_focused) {
+                return Some(candidates.remove(pos));
+            }
+        }
+        // X11 `_NET_CLIENT_LIST_STACKING` and `query_tree` are bottom-to-top, so the last
+        // matching window is topmost in Z-order.
+        candidates.pop()
+    }
+
+    async fn read_description_bounded(
+        conn: &zbus::Connection,
+        oref: &AtspiRef,
+        deadline: Instant,
+    ) -> Option<String> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let proxy = build_uncached_proxy(conn, &oref.bus, &oref.path, IFACE_ACCESSIBLE)
+            .await
+            .ok()?;
+        let s = tokio::time::timeout(rem, proxy.get_property::<String>("Description"))
+            .await
+            .ok()?
+            .ok()?;
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn atspi_extents_to_screen_bounds(
+        ext: [i32; 4],
+        coord_type: u32,
+        window_bounds: [f32; 4],
+    ) -> Option<[f32; 4]> {
+        let (ox, oy) = if coord_type == ATSPI_COORD_WINDOW {
+            (window_bounds[0], window_bounds[1])
+        } else {
+            (0.0, 0.0)
+        };
+        normalize_bounds_f32([
+            ext[0] as f32 + ox,
+            ext[1] as f32 + oy,
+            ext[2] as f32,
+            ext[3] as f32,
+        ])
+    }
+
+    /// Inspects the UI element at logical screen coordinates `(screen_x, screen_y)` beneath
+    /// Fabushi's overlay on Linux by locating the topmost non-`exclude_pid` window and running
+    /// a bounded (`<= 200ms`) AT-SPI2 `Component.GetAccessibleAtPoint` descent + ancestor walk.
+    pub fn inspect_element_at_point(
+        screen_x: f64,
+        screen_y: f64,
+        exclude_pid: u32,
+    ) -> Option<PointInspectResult> {
+        let deadline = Instant::now() + POINT_INSPECT_BUDGET;
+        let (windows, prefer_focused) = fast_list_windows_for_point_inspect(deadline)?;
+        let (win, window_bounds) =
+            select_topmost_window_at_point(windows, screen_x, screen_y, exclude_pid, prefer_focused)?;
+
+        let process_or_bundle = read_proc_exe(win.pid)
+            .and_then(|p| {
+                std::path::Path::new(&p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| read_proc_comm(win.pid))
+            .unwrap_or_else(|| win.app_name.clone());
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem < Duration::from_millis(15) {
+            return Some(fallback_window_result(
+                win.app_name,
+                process_or_bundle,
+                win.pid,
+                Some(win.window_id),
+                win.title,
+                window_bounds,
+                false,
+            ));
+        }
+
+        let target_pid = win.pid;
+        let win_id = win.window_id;
+        let app_name = win.app_name.clone();
+        let proc_name = process_or_bundle.clone();
+        let win_title = win.title.clone();
+        let sx_i32 = screen_x.round() as i32;
+        let sy_i32 = screen_y.round() as i32;
+        let win_origin = (win.bounds[0], win.bounds[1]);
+
+        let atspi_res = run_atspi_isolated_with_slack(rem, Duration::from_millis(30), move || async move {
+            let conn = connect_atspi_bus().await?;
+            let Some(app_ref) = resolve_app_for_pid(&conn, target_pid).await? else {
+                return Ok(None);
+            };
+            let title_hint = (!win_title.trim().is_empty()).then_some(win_title.as_str());
+            let frame = choose_window_root(&conn, &app_ref, title_hint).await?;
+
+            let (coord_type, query_x, query_y) =
+                if let Some(screen_rect) = read_extents(&conn, &frame, ATSPI_COORD_SCREEN).await {
+                    if rect_contains(screen_rect, sx_i32, sy_i32) {
+                        (ATSPI_COORD_SCREEN, sx_i32, sy_i32)
+                    } else {
+                        (
+                            ATSPI_COORD_WINDOW,
+                            sx_i32.saturating_sub(win_origin.0),
+                            sy_i32.saturating_sub(win_origin.1),
+                        )
+                    }
+                } else {
+                    (
+                        ATSPI_COORD_WINDOW,
+                        sx_i32.saturating_sub(win_origin.0),
+                        sy_i32.saturating_sub(win_origin.1),
+                    )
+                };
+
+            let mut chain = vec![frame.clone()];
+            let mut current = frame;
+            for _ in 0..12 {
+                let step_rem = deadline.saturating_duration_since(Instant::now());
+                if step_rem.is_zero() {
+                    break;
+                }
+                let mut next_ref: Option<AtspiRef> = None;
+                if let Ok(comp) =
+                    build_uncached_proxy(&conn, &current.bus, &current.path, IFACE_COMPONENT).await
+                {
+                    if let Ok(Ok((bus, path))) = tokio::time::timeout(
+                        step_rem,
+                        comp.call::<_, _, (String, OwnedObjectPath)>(
+                            "GetAccessibleAtPoint",
+                            &(query_x, query_y, coord_type),
+                        ),
+                    )
+                    .await
+                    {
+                        let path_str = path.to_string();
+                        if !bus.is_empty()
+                            && path_str != "/org/a11y/atspi/null"
+                            && path_str != current.path
+                        {
+                            next_ref = Some(AtspiRef {
+                                bus,
+                                path: path_str,
+                            });
+                        }
+                    }
+                }
+                match next_ref {
+                    Some(next) if !chain.iter().any(|seen| seen.path == next.path) => {
+                        chain.push(next.clone());
+                        current = next;
+                    }
+                    _ => break,
+                }
+            }
+
+            let Some(leaf_ref) = chain.last() else {
+                return Ok(None);
+            };
+            let role = read_role_name(&conn, leaf_ref).await;
+            let name = read_name(&conn, leaf_ref).await.unwrap_or_default();
+            let description = read_description_bounded(&conn, leaf_ref, deadline)
+                .await
+                .unwrap_or_default();
+            let is_password = role.eq_ignore_ascii_case("password text");
+            let value = if is_password || Instant::now() >= deadline {
+                String::new()
+            } else {
+                read_text_value(&conn, leaf_ref).await.unwrap_or_default()
+            };
+            let bounds = read_extents(&conn, leaf_ref, coord_type)
+                .await
+                .and_then(|ext| atspi_extents_to_screen_bounds(ext, coord_type, window_bounds))
+                .unwrap_or(window_bounds);
+
+            let mut browser_url = sanitize_browser_url(&value)
+                .or_else(|| sanitize_browser_url(&name));
+            let mut snippet = [&name, &value, &description]
+                .iter()
+                .map(|s| sanitize_snippet(s, MAX_SNIPPET_CHARS))
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            let mut ax_text = compose_ax_text(
+                &[
+                    ("name", name.as_str()),
+                    ("value", value.as_str()),
+                    ("description", description.as_str()),
+                ],
+                MAX_AX_TEXT_BYTES,
+            );
+
+            let mut ancestors: Vec<PointInspectAncestor> = Vec::new();
+            let mut last_bounds = bounds;
+            for anc_ref in chain[..chain.len().saturating_sub(1)].iter().rev() {
+                if ancestors.len() >= MAX_ANCESTORS || Instant::now() >= deadline {
+                    break;
+                }
+                let a_role = read_role_name(&conn, anc_ref).await;
+                let a_name = read_name(&conn, anc_ref).await.unwrap_or_default();
+                if browser_url.is_none() {
+                    browser_url = sanitize_browser_url(&a_name);
+                }
+                let a_snippet = sanitize_snippet(&a_name, MAX_SNIPPET_CHARS);
+                if snippet.is_empty() && !a_snippet.is_empty() {
+                    snippet = a_snippet.clone();
+                }
+                if ax_text.is_empty() && !a_snippet.is_empty() {
+                    ax_text = a_snippet.clone();
+                }
+                if let Some(a_bounds) = read_extents(&conn, anc_ref, coord_type)
+                    .await
+                    .and_then(|ext| atspi_extents_to_screen_bounds(ext, coord_type, window_bounds))
+                {
+                    if is_distinct_larger_ancestor(a_bounds, last_bounds) {
+                        ancestors.push(PointInspectAncestor {
+                            role: a_role,
+                            snippet: a_snippet,
+                            bounds: a_bounds,
+                        });
+                        last_bounds = a_bounds;
+                    }
+                }
+            }
+
+            let clean_window_title = sanitize_snippet(&win_title, MAX_SNIPPET_CHARS);
+            if ancestors.len() < MAX_ANCESTORS
+                && is_distinct_larger_ancestor(window_bounds, last_bounds)
+            {
+                ancestors.push(PointInspectAncestor {
+                    role: "frame".to_string(),
+                    snippet: clean_window_title.clone(),
+                    bounds: window_bounds,
+                });
+            }
+            if snippet.is_empty() {
+                snippet = if clean_window_title.is_empty() {
+                    sanitize_snippet(&app_name, MAX_SNIPPET_CHARS)
+                } else {
+                    clean_window_title.clone()
+                };
+            }
+            if ax_text.is_empty() {
+                ax_text = clean_window_title.clone();
+            }
+
+            Ok(Some(PointInspectResult {
+                app_name,
+                process_or_bundle: proc_name,
+                pid: target_pid,
+                window_id: Some(win_id),
+                window_title: clean_window_title,
+                browser_url,
+                role,
+                snippet,
+                ax_text,
+                bounds,
+                window_bounds: Some(window_bounds),
+                ancestors,
+                ax_available: true,
+            }))
+        });
+
+        match atspi_res {
+            Ok(Some(result)) => Some(result),
+            _ => Some(fallback_window_result(
+                win.app_name,
+                process_or_bundle,
+                win.pid,
+                Some(win.window_id),
+                win.title,
+                window_bounds,
+                false,
+            )),
+        }
     }
 }

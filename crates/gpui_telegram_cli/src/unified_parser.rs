@@ -58,6 +58,9 @@ pub enum UnifiedCommand {
     },
 
     // Screen, Input, Clipboard, Files
+    PointAndChat {
+        bot_id: Option<i64>,
+    },
     ScreenCapture {
         target: TargetSelector,
         out_path: Option<String>,
@@ -769,6 +772,9 @@ pub fn parse_unified_command(
                 return Ok(None);
             }
             parse_mcp(args, idx, opts, help_requested)?
+        }
+        "point-and-chat" | "point_and_chat" => {
+            parse_point_and_chat(args, idx, opts, help_requested)?
         }
         "browser" => crate::browser_cmd::parse_browser_command(args, idx, opts, help_requested)?,
         "harness" | "rpc" | "orca" | "hermes" | "orchestration" | "workspace" | "workspaces"
@@ -2308,4 +2314,113 @@ fn parse_mcp(
         None => return Err(missing_sub("mcp", "status|grants|revoke|config|serve-stdio")),
     };
     Ok(UnifiedParseOutcome::Command(UnifiedCommand::Mcp { op }))
+}
+
+fn parse_point_and_chat(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help_requested: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut bot_id: Option<i64> = None;
+    let mut ver = false;
+
+    while idx < args.len() {
+        let raw = &args[idx];
+        let (flag, eq_val) = split_flag_eq(raw);
+        match flag {
+            "--bot" | "--bot-id" => {
+                let val = crate::cli_parser::take_flag_val(args, &mut idx, flag, eq_val)?;
+                let parsed = val.trim().parse::<i64>().map_err(|_| {
+                    CliError::Validation(format!(
+                        "Invalid integer for '{flag}': '{val}' (expected positive bot user_id)"
+                    ))
+                })?;
+                if parsed <= 0 {
+                    return Err(CliError::Validation(format!(
+                        "Invalid value for '{flag}': '{val}' (expected positive bot user_id)"
+                    )));
+                }
+                bot_id = Some(parsed);
+                idx += 1;
+            }
+            _ if raw.starts_with('-') => {
+                if !consume_global_or_help(args, &mut idx, opts, &mut help_requested, &mut ver)? {
+                    return Err(unknown_flag("point-and-chat", raw));
+                }
+            }
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "Unexpected argument '{raw}' for 'point-and-chat'. Run 'fabushi point-and-chat --help' for usage."
+                )));
+            }
+        }
+    }
+
+    if help_requested {
+        return Ok(UnifiedParseOutcome::Help("point-and-chat".into()));
+    }
+    if ver {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::PointAndChat {
+        bot_id,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_parser::{CliCommand, OutputFormat, parse_args};
+    use crate::help::format_topic_help;
+    use crate::registry::{build_default_registry, default_cli_schema};
+
+    #[test]
+    fn parses_point_and_chat_default_bot_and_help() {
+        let registry = build_default_registry();
+        let schema = default_cli_schema(&registry);
+
+        let args = vec!["point-and-chat".to_string()];
+        let parsed = parse_args(&args, &registry, &schema, None).expect("default parse");
+        assert_eq!(
+            parsed.command,
+            CliCommand::Unified(UnifiedCommand::PointAndChat { bot_id: None })
+        );
+
+        let with_bot = vec![
+            "point-and-chat".to_string(),
+            "--bot".to_string(),
+            "777000".to_string(),
+            "--output".to_string(),
+            "text".to_string(),
+        ];
+        let parsed_bot = parse_args(&with_bot, &registry, &schema, None).expect("bot parse");
+        assert_eq!(parsed_bot.options.output_format, Some(OutputFormat::Text));
+        assert_eq!(
+            parsed_bot.command,
+            CliCommand::Unified(UnifiedCommand::PointAndChat {
+                bot_id: Some(777_000)
+            })
+        );
+
+        let help_args = vec!["point-and-chat".to_string(), "--help".to_string()];
+        let parsed_help = parse_args(&help_args, &registry, &schema, None).expect("help parse");
+        assert_eq!(
+            parsed_help.command,
+            CliCommand::Help {
+                topic: Some("point-and-chat".to_string())
+            }
+        );
+        let help_text = format_topic_help(&schema, Some("point-and-chat")).expect("topic help");
+        assert!(help_text.contains("ui.point_and_chat"));
+        assert!(help_text.contains("Wayland"));
+
+        let bad_bot = vec![
+            "point-and-chat".to_string(),
+            "--bot".to_string(),
+            "0".to_string(),
+        ];
+        assert!(parse_args(&bad_bot, &registry, &schema, None).is_err());
+    }
 }

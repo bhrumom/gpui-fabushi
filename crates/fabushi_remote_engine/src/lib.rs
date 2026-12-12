@@ -31,6 +31,13 @@ pub mod terminal;
 pub mod trajectory;
 pub mod verify_state;
 
+pub use ax_platform::point_inspect::{
+    PointInspectAncestor, PointInspectResult, PointPermissionStatus, inspect_element_at_point,
+    probe_point_permissions,
+};
+pub use capture::point_capture::{
+    PointCaptureBundle, PointCaptureRequest, capture_point_and_chat_bundle,
+};
 pub use control_lease::LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX;
 pub use cua_runtime::{
     HumanTakeoverInputKind, HumanTakeoverInputRequest, HumanTakeoverInputResult,

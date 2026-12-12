@@ -24,6 +24,7 @@ pub mod media_viewer;
 pub mod modal_boxes_suite;
 pub mod nav_rail;
 pub mod openbot;
+pub mod point_and_chat;
 pub mod remote_terminal_view;
 pub mod scenes;
 pub mod settings;

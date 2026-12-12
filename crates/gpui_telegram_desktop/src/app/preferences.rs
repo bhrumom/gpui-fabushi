@@ -179,6 +179,10 @@ fn default_search_engine() -> String {
 fn default_preferred_browser_engine() -> String {
     "auto".to_string()
 }
+fn default_point_and_chat_hotkey() -> String {
+    fabushi_ui_specs::point_and_chat::HotkeySpec::default_for_platform(std::env::consts::OS)
+        .to_config_string()
+}
 
 /// Built-in browser behavior, search engine, remote sign-in sharing, engine prefetch,
 /// and AI browser subagent domain-policy preferences.
@@ -461,6 +465,18 @@ pub struct AppPreferences {
     /// Preferred credential boundary for cloud-hosted / mobile-fallback bot turns.
     #[serde(default)]
     pub cloud_hosting_credential_mode: CloudHostingCredentialMode,
+    /// Enable Fabushi Point and Chat (指向提问) global hotkey and overlay capture.
+    #[serde(default = "default_true")]
+    pub point_and_chat_enabled: bool,
+    /// Persisted global hotkey spec string (e.g. `"Alt+Space"` on macOS, `"Alt+Shift+Space"` on Windows/Linux).
+    #[serde(default = "default_point_and_chat_hotkey")]
+    pub point_and_chat_hotkey: String,
+    /// Attach surrounding window context image when a pointed target covers < 45% of its window.
+    #[serde(default = "default_true")]
+    pub point_and_chat_include_context_image: bool,
+    /// Last Fabushi Bot user ID targeted inside Point and Chat (`None` uses default primary Bot).
+    #[serde(default)]
+    pub point_and_chat_last_bot_user_id: Option<i64>,
 }
 
 impl Default for AppPreferences {
@@ -502,6 +518,10 @@ impl Default for AppPreferences {
             bot_execution_modes: std::collections::BTreeMap::new(),
             allow_cloud_oauth_sync: false,
             cloud_hosting_credential_mode: CloudHostingCredentialMode::PlatformGateway,
+            point_and_chat_enabled: true,
+            point_and_chat_hotkey: default_point_and_chat_hotkey(),
+            point_and_chat_include_context_image: true,
+            point_and_chat_last_bot_user_id: None,
         }
     }
 }
@@ -799,6 +819,31 @@ mod execution_mode_and_oauth_boundary_tests {
             BotExecutionMode::LocalFirst
         );
         assert!(!reverted.bot_execution_modes.contains_key(&777_000));
+    }
+
+    #[test]
+    fn point_and_chat_preferences_default_and_deserialize_from_legacy_json() {
+        let def = AppPreferences::default();
+        let expected_hotkey =
+            fabushi_ui_specs::point_and_chat::HotkeySpec::default_for_platform(std::env::consts::OS)
+                .to_config_string();
+        assert!(def.point_and_chat_enabled);
+        assert_eq!(def.point_and_chat_hotkey, expected_hotkey);
+        assert!(def.point_and_chat_include_context_image);
+        assert_eq!(def.point_and_chat_last_bot_user_id, None);
+
+        let mut val = serde_json::to_value(&def).expect("serialize default prefs");
+        let obj = val.as_object_mut().expect("prefs json object");
+        obj.remove("point_and_chat_enabled");
+        obj.remove("point_and_chat_hotkey");
+        obj.remove("point_and_chat_include_context_image");
+        obj.remove("point_and_chat_last_bot_user_id");
+        let restored: AppPreferences =
+            serde_json::from_value(val).expect("deserialize legacy prefs without point_and_chat");
+        assert!(restored.point_and_chat_enabled);
+        assert_eq!(restored.point_and_chat_hotkey, expected_hotkey);
+        assert!(restored.point_and_chat_include_context_image);
+        assert_eq!(restored.point_and_chat_last_bot_user_id, None);
     }
 }
 

@@ -8,6 +8,7 @@
 
 pub mod avatar;
 pub mod contracts;
+pub mod point_and_chat;
 pub(crate) mod std_util;
 pub mod theme;
 pub mod ui_probe;

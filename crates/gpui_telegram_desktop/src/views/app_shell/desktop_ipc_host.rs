@@ -351,12 +351,34 @@ impl FabushiBrowserRpcHandler for DesktopBrowserRpcAdapter {
     }
 }
 
+/// Trigger payload emitted by local IPC method `"ui.point_and_chat"` (used by `fabushi point-and-chat`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PointAndChatIpcTrigger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+const MAX_PENDING_POINT_AND_CHAT_TRIGGERS: usize = 16;
+
+fn pending_point_and_chat_triggers()
+-> &'static parking_lot::Mutex<std::collections::VecDeque<PointAndChatIpcTrigger>> {
+    static QUEUE: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::VecDeque<PointAndChatIpcTrigger>>,
+    > = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| parking_lot::Mutex::new(std::collections::VecDeque::new()))
+}
+
 /// Handles local JSON-RPC 2.0 requests from `fabushi` CLI and local automation clients.
 pub struct DesktopLocalIpcHandler {
     client: parking_lot::RwLock<Arc<TelegramClient>>,
     pub engine: &'static LocalRemoteEngine,
     pub local_node_id: parking_lot::RwLock<Option<String>>,
     browser_rpc: parking_lot::RwLock<Option<Arc<dyn FabushiBrowserRpcHandler>>>,
+    point_and_chat_notify: parking_lot::RwLock<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl DesktopLocalIpcHandler {
@@ -370,7 +392,37 @@ impl DesktopLocalIpcHandler {
             engine,
             local_node_id: parking_lot::RwLock::new(None),
             browser_rpc: parking_lot::RwLock::new(None),
+            point_and_chat_notify: parking_lot::RwLock::new(None),
         }
+    }
+
+    /// Process-wide notifier woken whenever local IPC `"ui.point_and_chat"` is received.
+    pub fn point_and_chat_notify() -> Arc<tokio::sync::Notify> {
+        static NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+        Arc::clone(NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new())))
+    }
+
+    /// Pops the oldest pending `"ui.point_and_chat"` trigger payload queued from local IPC.
+    pub fn pop_pending_point_and_chat_trigger() -> Option<PointAndChatIpcTrigger> {
+        pending_point_and_chat_triggers().lock().pop_front()
+    }
+
+    fn enqueue_point_and_chat_trigger(trigger: PointAndChatIpcTrigger) {
+        let mut q = pending_point_and_chat_triggers().lock();
+        if q.len() >= MAX_PENDING_POINT_AND_CHAT_TRIGGERS {
+            q.pop_front();
+        }
+        q.push_back(trigger);
+    }
+
+    /// Attaches an optional custom notifier (e.g. `GlobalHotkeyManager::trigger_notify()`)
+    /// woken alongside [`DesktopLocalIpcHandler::point_and_chat_notify`] on `"ui.point_and_chat"`.
+    pub fn set_point_and_chat_notify(&self, notify: Option<Arc<tokio::sync::Notify>>) {
+        *self.point_and_chat_notify.write() = notify;
+    }
+
+    pub fn point_and_chat_notify_hook(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.point_and_chat_notify.read().clone()
     }
 
     pub fn set_browser_rpc(&self, handler: Option<Arc<dyn FabushiBrowserRpcHandler>>) {
@@ -1498,6 +1550,63 @@ impl DesktopLocalIpcHandler {
             };
         }
 
+        // Desktop UI trigger domain (`ui.point_and_chat`)
+        if method.starts_with("ui.") {
+            return match method {
+                "ui.point_and_chat" => {
+                    let bot_id = p
+                        .get("bot_id")
+                        .or_else(|| p.get("bot"))
+                        .or_else(|| p.get("bot_username"))
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        });
+                    let bot_user_id = p
+                        .get("bot_user_id")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| bot_id.as_deref().and_then(|s| s.parse::<i64>().ok()));
+                    let source = p
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| Some("ipc".to_string()));
+                    let trigger = PointAndChatIpcTrigger {
+                        bot_id: bot_id.clone(),
+                        bot_user_id,
+                        source: source.clone(),
+                    };
+                    Self::enqueue_point_and_chat_trigger(trigger);
+                    if let Some(hook) = self.point_and_chat_notify.read().clone() {
+                        hook.notify_one();
+                    }
+                    Self::point_and_chat_notify().notify_one();
+                    LocalIpcResponse::ok(
+                        id,
+                        serde_json::json!({
+                            "ok": true,
+                            "triggered": true,
+                            "method": "ui.point_and_chat",
+                            "bot_id": bot_id,
+                            "bot_user_id": bot_user_id,
+                            "source": source,
+                            "message": "Triggered Fabushi Point and Chat overlay.",
+                        }),
+                    )
+                }
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
+            };
+        }
+
         LocalIpcResponse::err(
             id,
             "method_not_found",
@@ -1509,5 +1618,30 @@ impl DesktopLocalIpcHandler {
 impl LocalIpcHandler for DesktopLocalIpcHandler {
     fn handle(&self, req: LocalIpcRequest) -> BoxFuture<'_, LocalIpcResponse> {
         Box::pin(async move { self.dispatch(req).await })
+    }
+}
+
+#[cfg(test)]
+mod point_and_chat_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn point_and_chat_ipc_trigger_queue_and_static_notify_are_stable() {
+        assert!(Arc::ptr_eq(
+            &DesktopLocalIpcHandler::point_and_chat_notify(),
+            &DesktopLocalIpcHandler::point_and_chat_notify()
+        ));
+        // Drain any prior items and verify bounded FIFO enqueue/pop behavior.
+        while DesktopLocalIpcHandler::pop_pending_point_and_chat_trigger().is_some() {}
+        DesktopLocalIpcHandler::enqueue_point_and_chat_trigger(PointAndChatIpcTrigger {
+            bot_id: Some("777000".to_string()),
+            bot_user_id: Some(777_000),
+            source: Some("cli".to_string()),
+        });
+        let popped = DesktopLocalIpcHandler::pop_pending_point_and_chat_trigger()
+            .expect("queued trigger");
+        assert_eq!(popped.bot_id.as_deref(), Some("777000"));
+        assert_eq!(popped.bot_user_id, Some(777_000));
+        assert_eq!(popped.source.as_deref(), Some("cli"));
     }
 }

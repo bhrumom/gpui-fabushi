@@ -3032,6 +3032,13 @@ impl AppShell {
                 st_cx.notify();
             }
         });
+        self.mirror_point_and_chat_approval_required(
+            chat_id,
+            &pending.id,
+            &pending.tool_name,
+            &pending.summary,
+            &pending.risk_level,
+        );
         cx.notify();
     }
 
@@ -3175,6 +3182,7 @@ impl AppShell {
         self.bot_browser
             .pending_tool_approvals_by_chat
             .retain(|_, list| !list.is_empty());
+        self.mirror_point_and_chat_approval_resolved(approval_id);
 
         let lang = self.active_lang_id().to_string();
         let is_denied = matches!(
@@ -4780,6 +4788,7 @@ impl AppShell {
             self.bot_browser.pending_watch_wakeups.remove(&chat_id);
             self.bot_browser.pending_takeover_resumes.remove(&chat_id);
         }
+        let is_main_thread = normalized_tid.is_none();
         let key: LocalTurnKey = (chat_id, normalized_tid);
         self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
         let cancel_seq = self.bot_browser.local_turn_seq;
@@ -4803,6 +4812,9 @@ impl AppShell {
             }
         }
         self.unblock_paused_browser_sessions_for_chat(chat_id, true);
+        if is_main_thread {
+            self.mirror_point_and_chat_turn_cancelled(chat_id);
+        }
         if let Some((_, handle)) = self.bot_browser.active_local_turns.lock().remove(&key) {
             handle.abort();
             return true;
@@ -5179,6 +5191,148 @@ impl AppShell {
                     shell.apply_local_fabushi_turn_error_to_shell_in_thread(
                         chat_id,
                         target_thread_id.as_deref(),
+                        target.bot_user_id,
+                        &target.display_name,
+                        msg,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Point-and-Chat-aware variant of [`Self::spawn_local_fabushi_turn_or_wait_bootstrap_in_thread`]
+    /// that forwards trust-boundary-fenced `extra_structured_context_sections`, binds the live
+    /// streaming mirror `(chat_id, turn_seq, assistant_turn_item_id)`, and surfaces honest provider
+    /// errors straight into `PointAndChatSharedState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_local_fabushi_turn_or_wait_bootstrap_for_point_and_chat(
+        &mut self,
+        chat_id: u64,
+        target: LocalFabushiBotTarget,
+        prompt: String,
+        images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
+        extra_structured_context_sections: Vec<String>,
+        assistant_turn_item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_run_local_fabushi_turn(cx) {
+            if let Some(turn_seq) = self.spawn_local_fabushi_turn_with_structured_context(
+                chat_id,
+                None,
+                target,
+                None,
+                prompt,
+                images,
+                Vec::new(),
+                extra_structured_context_sections,
+                cx,
+            ) {
+                self.point_and_chat.active_turn_mirror =
+                    Some((chat_id, turn_seq, assistant_turn_item_id));
+                self.point_and_chat.pending_bootstrap_turn = None;
+            }
+            return;
+        }
+        let Some(fence) = self.capture_client_fence() else {
+            self.mirror_point_and_chat_turn_error(
+                chat_id,
+                None,
+                tr_str(
+                    self.active_lang_id(),
+                    "请先登录 Fabushi 账号后再使用指向提问。",
+                    "Sign in to Fabushi before sending a Point and Chat prompt.",
+                ),
+                false,
+            );
+            return;
+        };
+        self.point_and_chat.pending_bootstrap_turn =
+            Some((chat_id, assistant_turn_item_id.clone()));
+        let lang = self.active_lang_id().to_string();
+        let is_zh = lang.starts_with("zh");
+        let init_label = tr_str(
+            &lang,
+            "本机引擎初始化中…",
+            "Initializing local engine…",
+        )
+        .to_string();
+        self.mirror_point_and_chat_progress_unsequenced(chat_id, Some(init_label));
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            let mut ready = false;
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let check = weak
+                    .update(app, |shell, cx| {
+                        if !fence.is_valid(shell)
+                            || shell.point_and_chat.pending_bootstrap_turn.as_ref()
+                                != Some(&(chat_id, assistant_turn_item_id.clone()))
+                        {
+                            return Some(false);
+                        }
+                        if !shell.magpie_local.discovered_items.is_empty() {
+                            shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
+                        }
+                        if shell.can_run_local_fabushi_turn(cx) {
+                            Some(true)
+                        } else if !shell.is_local_fabushi_bootstrap_pending(cx) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                match check {
+                    Some(true) => {
+                        ready = true;
+                        break;
+                    }
+                    Some(false) => break,
+                    None => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell)
+                    || shell.point_and_chat.pending_bootstrap_turn.as_ref()
+                        != Some(&(chat_id, assistant_turn_item_id.clone()))
+                {
+                    return;
+                }
+                shell.point_and_chat.pending_bootstrap_turn = None;
+                if ready || shell.can_run_local_fabushi_turn(cx) {
+                    if let Some(turn_seq) = shell.spawn_local_fabushi_turn_with_structured_context(
+                        chat_id,
+                        None,
+                        target,
+                        None,
+                        prompt,
+                        images,
+                        Vec::new(),
+                        extra_structured_context_sections,
+                        cx,
+                    ) {
+                        shell.point_and_chat.active_turn_mirror =
+                            Some((chat_id, turn_seq, assistant_turn_item_id));
+                    }
+                } else {
+                    let msg = if is_zh {
+                        "本机暂无可用 AI 模型。请打开「AI 供应商设置」连接支持视觉理解的模型后重试。"
+                    } else {
+                        "No local AI provider is ready. Open Provider Settings to connect a vision-capable model and retry."
+                    };
+                    shell.mirror_point_and_chat_turn_error(chat_id, None, msg, true);
+                    shell.apply_local_fabushi_turn_error_to_shell_in_thread(
+                        chat_id,
+                        None,
                         target.bot_user_id,
                         &target.display_name,
                         msg,
@@ -8324,11 +8478,39 @@ impl AppShell {
         attachments: Vec<LocalTurnAttachment>,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.spawn_local_fabushi_turn_with_structured_context(
+            chat_id,
+            target_thread_id,
+            target,
+            explicit_session_id,
+            prompt,
+            images,
+            attachments,
+            Vec::new(),
+            cx,
+        );
+    }
+
+    /// Multimodal local Fabushi Bot turn runner that additionally appends trust-boundary-fenced
+    /// `extra_structured_context_sections` (used by Point and Chat) and returns the allocated `turn_seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_local_fabushi_turn_with_structured_context(
+        &mut self,
+        chat_id: u64,
+        target_thread_id: Option<String>,
+        target: LocalFabushiBotTarget,
+        explicit_session_id: Option<String>,
+        prompt: String,
+        images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
+        attachments: Vec<LocalTurnAttachment>,
+        extra_structured_context_sections: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let Some(host) = self.bot_browser.local_fabushi.clone() else {
-            return;
+            return None;
         };
         let Some(user_id) = self.session_sync.user_id else {
-            return;
+            return None;
         };
         if self.bot_browser.watch_listener_generation == 0 {
             self.spawn_watch_runtime_listener(Arc::clone(&host), cx);
@@ -8461,7 +8643,7 @@ impl AppShell {
         }
 
         let Some(fence) = self.capture_client_fence() else {
-            return;
+            return None;
         };
         let client = self.client.clone();
         let runtime = self.client.runtime().clone();
@@ -8917,12 +9099,17 @@ impl AppShell {
                     sec.apply_bot_runtime_policy(&base_ws, &bot_runtime_policy_bg, false);
                 }
 
-                let (bundle_prompt_override, bundle_structured_sections) =
+                let (bundle_prompt_override, mut bundle_structured_sections) =
                     if let Some(ref bundle) = fetched_bundle {
                         sync_public_bot_bundle_into_engine(&engine, bundle)
                     } else {
                         (None, Vec::new())
                     };
+                for sec in extra_structured_context_sections {
+                    if !sec.trim().is_empty() {
+                        bundle_structured_sections.push(sec);
+                    }
+                }
 
                 let mut floating_combined = floating_tabs_base.unwrap_or_default();
                 for (win_id, title, backend) in floating_live_backends {
@@ -9593,6 +9780,11 @@ impl AppShell {
                                 if !fence.is_valid(shell) {
                                     return;
                                 }
+                                shell.mirror_point_and_chat_progress(
+                                    chat_id,
+                                    turn_seq,
+                                    Some(detail_lbl.clone()),
+                                );
                                 shell.stage.update(cx, |st, st_cx| {
                                     if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                                         st.set_live_agent_steps(steps_snap);
@@ -9641,6 +9833,7 @@ impl AppShell {
                                 if !fence.is_valid(shell) || !is_current_turn() {
                                     return;
                                 }
+                                shell.mirror_point_and_chat_text_delta(chat_id, turn_seq, &txt);
                                 shell.stage.update(cx, |st, st_cx| {
                                     st.upsert_streaming_bot_message_in_thread(
                                         chat_id,
@@ -9733,6 +9926,7 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
+                            shell.mirror_point_and_chat_text_delta(chat_id, turn_seq, &txt_ui);
                             if !is_side_chat_turn {
                                 shell.sidebar.update(cx, |sb, sb_cx| {
                                     if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id)
@@ -9983,6 +10177,11 @@ impl AppShell {
                                 if !fence.is_valid(shell) || !is_current_turn() {
                                     return Vec::new();
                                 }
+                                shell.mirror_point_and_chat_progress(
+                                    chat_id,
+                                    turn_seq,
+                                    Some(act_detail.clone()),
+                                );
                                 if !is_side_chat_turn {
                                     shell.sidebar.update(cx, |sb, sb_cx| {
                                         sb.set_typing(chat_id, Some(typing_txt));
@@ -10149,6 +10348,11 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
+                            shell.mirror_point_and_chat_progress(
+                                chat_id,
+                                turn_seq,
+                                Some(review_lbl.clone()),
+                            );
                             if !is_side_chat_turn {
                                 shell.sidebar.update(cx, |sb, sb_cx| {
                                     sb.set_typing(chat_id, Some(review_lbl.clone()));
@@ -10225,6 +10429,7 @@ impl AppShell {
                                 if !fence.is_valid(shell) || !is_current_turn() {
                                     return;
                                 }
+                                shell.mirror_point_and_chat_text_delta(chat_id, turn_seq, &txt);
                                 shell.stage.update(cx, |st, st_cx| {
                                     st.upsert_streaming_bot_message_in_thread(
                                         chat_id,
@@ -10547,11 +10752,21 @@ impl AppShell {
                             })
                             .flatten();
 
+                        let final_reply_for_point = if !reply_text.is_empty() {
+                            reply_text.clone()
+                        } else {
+                            last_commentary_text.clone().unwrap_or_default()
+                        };
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             shell.prune_resolved_local_tool_approvals_for_chat(chat_id, cx);
+                            shell.mirror_point_and_chat_turn_done(
+                                chat_id,
+                                turn_seq,
+                                &final_reply_for_point,
+                            );
                             if let Some(feed_turn) = feed_turn_payload {
                                 let feed_svc =
                                     shell.ensure_fabushi_harness().feed_service().clone();
@@ -10942,6 +11157,12 @@ impl AppShell {
                                 &message,
                                 cx,
                             );
+                            shell.mirror_point_and_chat_turn_error(
+                                chat_id,
+                                Some(turn_seq),
+                                &message,
+                                false,
+                            );
                             cx.notify();
                         });
                         if finalized_partial_for_archive && !is_side_chat_turn && is_current_turn() {
@@ -11060,6 +11281,7 @@ impl AppShell {
                         }
                     }
                     shell.complete_browser_subagent_activity_cards_for_chat(chat_id, cx);
+                    shell.mirror_point_and_chat_turn_stopped(chat_id, turn_seq);
                     if viewing_target {
                         shell.composer.update(cx, |c, ccx| {
                             c.set_agent_busy(false);
@@ -11100,6 +11322,7 @@ impl AppShell {
             }
         })
         .detach();
+        Some(turn_seq)
     }
 
     /// Resolves the local Hermes engine, session ID, model override, and system persona

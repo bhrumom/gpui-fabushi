@@ -1,5 +1,6 @@
 //! Module definitions for `crates/gpui_telegram_desktop/src/platform`
 
+pub mod global_hotkey;
 pub mod linux;
 pub mod mac;
 pub mod platform_current_geo_location;

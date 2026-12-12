@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Canonical tray action identifiers shared across macOS/Windows/Linux system trays and `AppShell`.
 pub mod tray_action_ids {
+    pub const POINT_AND_CHAT: &str = "point_and_chat";
     pub const SHOW_FABUSHI: &str = "show_fabushi";
     pub const OPEN_REMOTE_COMPUTERS: &str = "open_remote_computers";
     pub const OPEN_ALIAS: &str = "open";
@@ -58,6 +59,8 @@ pub struct TrayMacMac {
     pub language_id: String,
     #[serde(default)]
     pub online_devices: Vec<TrayQuickDevice>,
+    #[serde(default)]
+    pub point_and_chat_hotkey_label: Option<String>,
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     native_slot_id: u64,
@@ -101,6 +104,7 @@ impl TrayMacMac {
             assist_code: None,
             language_id: "en".to_string(),
             online_devices: Vec::new(),
+            point_and_chat_hotkey_label: None,
             #[cfg(target_os = "macos")]
             native_slot_id: 0,
             #[cfg(target_os = "macos")]
@@ -197,6 +201,17 @@ impl TrayMacMac {
         self.configure_fabushi_remote_menu(&lang);
     }
 
+    /// Updates the displayed Point and Chat global hotkey badge in the menu bar item.
+    pub fn set_point_and_chat_hotkey_label(&mut self, label: Option<String>) {
+        let normalized = label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if self.point_and_chat_hotkey_label == normalized {
+            return;
+        }
+        self.point_and_chat_hotkey_label = normalized;
+        let lang = self.language_id.clone();
+        self.configure_fabushi_remote_menu(&lang);
+    }
+
     /// Rebuilds the standard Fabushi remote-control & app tray menu in `lang`.
     pub fn configure_fabushi_remote_menu(&mut self, lang: &str) {
         self.language_id = lang.to_string();
@@ -244,6 +259,22 @@ impl TrayMacMac {
             title: String::new(),
             is_separator: true,
             is_enabled: false,
+        });
+        let pac_hotkey = self
+            .point_and_chat_hotkey_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("⌥Space");
+        self.actions.push(MacTrayAction {
+            id: tray_action_ids::POINT_AND_CHAT.to_string(),
+            title: if is_zh {
+                format!("指向提问   {pac_hotkey}")
+            } else {
+                format!("Point and Chat   {pac_hotkey}")
+            },
+            is_separator: false,
+            is_enabled: true,
         });
         self.actions.push(MacTrayAction {
             id: tray_action_ids::SHOW_FABUSHI.to_string(),
@@ -966,6 +997,14 @@ mod tests {
             "zh-CN",
         );
         assert!(tray.actions.iter().any(|a| a.title.contains("远控已暂停")));
+        assert!(tray
+            .actions
+            .iter()
+            .any(|a| a.id == tray_action_ids::POINT_AND_CHAT
+                && a.is_enabled
+                && a.title.contains("指向提问")
+                && a.title.contains("⌥Space")));
+        assert!(tray.trigger_action(tray_action_ids::POINT_AND_CHAT).unwrap());
         assert!(tray
             .actions
             .iter()

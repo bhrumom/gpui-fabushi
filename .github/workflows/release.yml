@@ -1222,6 +1222,7 @@ jobs:
         if: needs.prepare-release.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"

@@ -91,7 +91,7 @@ where
         if owner_only_0600 {
             enforce_owner_only_0600(&tmp_path).map_err(|e| io::Error::other(e.to_string()))?;
         }
-        fs::rename(&tmp_path, path)?;
+        rename_atomic_target(&tmp_path, path)?;
         renamed = true;
         sync_parent_dir(parent)?;
         Ok(())
@@ -109,6 +109,44 @@ where
         }
     }
     write_res
+}
+
+#[cfg(windows)]
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+
+#[cfg(windows)]
+fn is_transient_windows_fs_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(WINDOWS_ERROR_ACCESS_DENIED) | Some(WINDOWS_ERROR_SHARING_VIOLATION)
+        )
+}
+
+#[cfg(not(windows))]
+fn rename_atomic_target(tmp_path: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(tmp_path, path)
+}
+
+#[cfg(windows)]
+fn rename_atomic_target(tmp_path: &Path, path: &Path) -> io::Result<()> {
+    const MAX_ATTEMPTS: u32 = 16;
+    const MAX_BACKOFF_MS: u64 = 15;
+
+    let mut attempt: u32 = 0;
+    loop {
+        match fs::rename(tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt + 1 < MAX_ATTEMPTS && is_transient_windows_fs_error(&err) => {
+                attempt += 1;
+                let delay_ms = u64::from(attempt).min(MAX_BACKOFF_MS);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -301,6 +339,34 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    fn read_target_for_concurrent_test(path: &Path) -> io::Result<String> {
+        fs::read_to_string(path)
+    }
+
+    #[cfg(windows)]
+    fn read_target_for_concurrent_test(path: &Path) -> io::Result<String> {
+        const MAX_ATTEMPTS: u32 = 20;
+
+        let mut attempt: u32 = 0;
+        loop {
+            match fs::read_to_string(path) {
+                Ok(contents) => return Ok(contents),
+                Err(err)
+                    if attempt + 1 < MAX_ATTEMPTS && is_transient_windows_fs_error(&err) =>
+                {
+                    attempt += 1;
+                    if attempt <= 4 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     #[test]
     fn concurrent_atomic_writers_never_expose_partial_or_zero_byte_reads() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -334,7 +400,8 @@ mod tests {
                 b.wait();
                 let mut observed = 0usize;
                 while !done_r.load(Ordering::Acquire) || observed < 20 {
-                    let raw = fs::read_to_string(&p).expect("reader must always find target");
+                    let raw =
+                        read_target_for_concurrent_test(&p).expect("reader must always find target");
                     assert!(!raw.is_empty(), "reader observed 0-byte torn file");
                     let parsed: serde_json::Value =
                         serde_json::from_str(&raw).expect("reader observed partial/corrupt JSON");
@@ -426,5 +493,28 @@ mod tests {
         fs::remove_file(&wal).expect("unlink symlink");
         harden_sqlite_permissions(&db).expect("missing sidecars ok");
         harden_sqlite_permissions(Path::new(":memory:")).expect(":memory: ok");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_transient_fs_error_classifier_matches_access_denied_and_sharing_violation() {
+        assert!(is_transient_windows_fs_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "access denied"
+        )));
+        assert!(is_transient_windows_fs_error(
+            &io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED)
+        ));
+        assert!(is_transient_windows_fs_error(
+            &io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION)
+        ));
+        assert!(!is_transient_windows_fs_error(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing"
+        )));
+        assert!(!is_transient_windows_fs_error(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid"
+        )));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "orca_ide"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Retired legacy workspace anchor; all runtime capabilities now live in fabushi_harness."

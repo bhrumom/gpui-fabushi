@@ -5340,3 +5340,33 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+## Fabushi v2.53.0 Turbo Release & CI Build Overhaul + Cross-Platform CI Stability Fixes Verification (2026-12-12, Append-Only)
+
+- **Root-Cause Scope**: Cleanly rebased atop `v2.52.3` (`7e5dab2e`, preserving CEF 156 `ENGINE_REVISION = 10` / `156.0.26-10`), eliminating multi-hour CI/Release bottlenecks (`sccache` GHA quota exhaustion, tag-ref cache isolation, `inherited/` mtime rebuilds, slow `lto="thin"`/`2-CGU` macOS builds, redundant server builds in macOS/Windows releases, unnecessary CEF 156 rebuilds when compiled browser inputs are unchanged) and fixing cross-platform CI test failures (macOS `E0004` + nested auth-gate brace truncation in `milestone_1_nav_calls_regression_tests`, Windows NTFS transient `PermissionDenied` in `atomic_io`, and Linux `--profile ci` stack overflow in `hermes_engine_tests`).
+- **Core Engineering Changes**:
+  1. **Release Profile & Workspace Version Decoupling (`Cargo.toml`, 11 internal library `Cargo.toml`s, `Cargo.lock`)**:
+     - Tuned `[profile.release]` to `opt-level = 2`, `lto = "off"`, `codegen-units = 64`, `panic = "abort"`, `debug = 0`, `strip = "symbols"`, `incremental = false`, with `[profile.release.package."*"]` (`opt-level = 2`, `codegen-units = 16`) and `[profile.release.package.gpui_telegram_desktop]` (`opt-level = 1`, `codegen-units = 64`).
+     - Decoupled 11 zero-`CARGO_PKG_VERSION` intermediate library crates (`atproto_core`, `gpui_telegram_proto`, `gpui_telegram_community`, `gpui_telegram_media`, `gpui_telegram_webrtc`, `gpui_telegram_client`, `gpui_telegram_test_harness`, `fabushi_subscription`, `opencode_core`, `fabushi_ui_specs`, `orca_ide`) to fixed `version = "0.1.0"` while keeping `version.workspace = true` (`2.53.0`) on all 17 remaining versioned/binary workspace crates (`crates/browser-policy/Cargo.toml` untouched per Red Line #6).
+  2. **Turbo Release, Cache Pre-Warm & CI Workflows (`.github/workflows/{release.yml,warm-release-cache.yml,ci.yml,deploy-backend.yml}`, `scripts/{package_release.py,package_windows.py,windows/FabushiSetup.iss}`, `apps/browser-engine/scripts/package-windows.ps1`)**:
+     - Removed `sccache` GHA backend across workflows and enabled `main`-seeded `Swatinem/rust-cache@v2` (`cache-workspace-crates: true`, `save-if: github.ref == 'refs/heads/main'`) plus scheduled `warm-release-cache.yml` pre-warming and deterministic `inherited/packages/proto/generated` mtime normalization.
+     - Added 10-second compiled-input-fingerprinted CEF 156 reuse (`check-browser-engine`) with strict byte-size and SHA-256 verification before skipping the 3 OS CEF build jobs.
+     - Separated macOS and Windows release builds to desktop + daemon binaries only, enabled Windows `lld-link.exe`, `lzma2/fast`, and multi-threaded `zstd -T0 -9`, split Linux desktop/server compilation with `pigz -6` compression, and consolidated CI test invocations onto shared `target/ci/`.
+  3. **Cross-Platform CI Test Fixes (`crates/gpui_telegram_desktop/tests/milestone_1_nav_calls_regression_tests.rs`, `crates/fabushi_harness/src/atomic_io.rs`, `crates/gpui_telegram_agent/tests/hermes_engine_tests.rs`)**:
+     - Added missing `NavDestination::Scenes` match arms in `NavigationStateMachineSimulator` (`on_nav_rail` / `on_nav_rail_notified`) and upgraded `test_adversarial_source_oracle_all_back_to_chats_use_set_active_destination` to extract the full brace-balanced `NavDestination::Calls => { ... }` arm so nested auth-gate blocks do not truncate the arm check.
+     - Added `#[cfg(windows)]` bounded backoff retries on transient NTFS `PermissionDenied` / OS errors 5 and 32 in `atomic_io.rs` (`rename_atomic_target` and concurrent reader test helper) without masking permanent errors.
+     - Wrapped `test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanban_mcp` in a 16 MiB-stack worker thread + 16 MiB-stack Tokio runtime to eliminate Linux `--profile ci` stack overflows.
+- **Automated Verification Executed (`CARGO_BUILD_JOBS=2`, `mold`, `env -u DISPLAY -u WAYLAND_DISPLAY`, post-rebase atop `7e5dab2e`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `fabushi_harness --lib atomic_io`: **7 / 7 PASS** (0.75s).
+  - `gpui_telegram_agent --profile ci --test hermes_engine_tests test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanban_mcp`: **1 / 1 PASS** (0.30s).
+  - `gpui_telegram_desktop --test milestone_1_nav_calls_regression_tests -- --test-threads=2` (re-verified post-rebase atop `7e5dab2e`): **14 / 14 PASS** (0.13s).
+  - `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2` (re-verified post-rebase atop `7e5dab2e`): **12 / 12 PASS** (0.02s, verifying `whats_new_releases.json[0]["version"] == "2.53.0"` and zero legacy brand names).
+  - `cargo check --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon` (re-verified post-rebase atop `7e5dab2e`): **EXIT 0** (at `v2.53.0`, 11 intermediate crates at `0.1.0` + 17 workspace crates at `2.53.0` in `Cargo.lock`).
+  - **Total Verified: 34 / 34 targeted tests PASS (`0` failures)** + `cargo check --release` **EXIT 0**.
+- **Mandatory Delivery Guardrails (`v2.53.0`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/Cargo.toml` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

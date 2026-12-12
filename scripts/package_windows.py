@@ -204,7 +204,7 @@ def main() -> int:
     zip_path = dist_dir / zip_name
     if zip_path.exists():
         zip_path.unlink()
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for fpath in staged_files:
             rel_arc = fpath.relative_to(stage_dir).as_posix()
             zf.write(fpath, arcname=f"Fabushi/{rel_arc}")

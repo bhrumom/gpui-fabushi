@@ -163,12 +163,36 @@ if ($StageOnly) {
     ForEach-Object { "OpenCode Browser Engine/$_" }
 }
 
-# 4. The archive: ustar, zstd level 19 (an 8 MB window, so unpacking needs little memory).
+# 4. The archive: ustar, zstd level 9 (multi-threaded zstd -T0 when available, else tar.exe level 9).
 $name = "OpenCode-Browser-Engine-$Version-windows-$Arch.tar.zst"
 $zst = Join-Path $Out $name
 Remove-Item $zst -ErrorAction SilentlyContinue
-& "$env:SystemRoot\System32\tar.exe" --format ustar --zstd --options 'zstd:compression-level=19' -cf $zst -C $stage @entries
-if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
+$zstdBin = (Get-Command zstd.exe -ErrorAction SilentlyContinue).Source
+if (-not $zstdBin) { $zstdBin = (Get-Command zstd -ErrorAction SilentlyContinue).Source }
+if (-not $zstdBin) {
+  foreach ($cand in @(
+    'C:\Program Files\Git\usr\bin\zstd.exe',
+    'C:\ProgramData\chocolatey\bin\zstd.exe',
+    'C:\msys64\usr\bin\zstd.exe'
+  )) {
+    if (Test-Path -LiteralPath $cand) { $zstdBin = $cand; break }
+  }
+}
+if ($zstdBin) {
+  $tarTmp = Join-Path $Out "$name.tar"
+  Remove-Item $tarTmp -ErrorAction SilentlyContinue
+  try {
+    & "$env:SystemRoot\System32\tar.exe" --format ustar -cf $tarTmp -C $stage @entries
+    if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
+    & $zstdBin -T0 -9 --rm -f $tarTmp -o $zst
+    if ($LASTEXITCODE -ne 0) { throw 'zstd compression failed' }
+  } finally {
+    Remove-Item $tarTmp -ErrorAction SilentlyContinue
+  }
+} else {
+  & "$env:SystemRoot\System32\tar.exe" --format ustar --zstd --options 'zstd:compression-level=9' -cf $zst -C $stage @entries
+  if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
+}
 $size = (Get-Item $zst).Length
 $sha256 = (Get-FileHash -Algorithm SHA256 $zst).Hash.ToLower()
 

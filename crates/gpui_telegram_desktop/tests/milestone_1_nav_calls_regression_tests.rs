@@ -104,6 +104,9 @@ impl NavigationStateMachineSimulator {
             NavDestination::Community => {
                 self.active_panel = ActiveWorkspacePanel::Community;
             }
+            NavDestination::Scenes => {
+                self.active_panel = ActiveWorkspacePanel::Scenes;
+            }
             NavDestination::OrcaBots => {
                 self.active_panel = ActiveWorkspacePanel::OrcaBots;
             }
@@ -150,6 +153,9 @@ impl NavigationStateMachineSimulator {
                 }
                 NavDestination::Community => {
                     self.active_panel = ActiveWorkspacePanel::Community;
+                }
+                NavDestination::Scenes => {
+                    self.active_panel = ActiveWorkspacePanel::Scenes;
                 }
                 NavDestination::OrcaBots => {
                     self.active_panel = ActiveWorkspacePanel::OrcaBots;
@@ -894,7 +900,22 @@ fn test_adversarial_source_oracle_all_back_to_chats_use_set_active_destination()
     let calls_arm = normalized
         .split("NavDestination::Calls => {")
         .nth(1)
-        .and_then(|s| s.split('}').next())
+        .map(|s| {
+            let mut depth = 1usize;
+            for (idx, ch) in s.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &s[..idx];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            s
+        })
         .unwrap_or("");
     assert!(
         calls_arm.contains("shell.active_panel = ActiveWorkspacePanel::Calls;")

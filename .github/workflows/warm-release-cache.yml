@@ -1,0 +1,188 @@
+name: Warm Release Build Caches (main)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Sunday 04:00 UTC cache refresh on main so tag releases always hit warm caches.
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-telegram-warm-release-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CI: "true"
+
+jobs:
+  warm-macos-arm64:
+    name: Warm macOS arm64 Release Cache (main)
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
+      - name: Resolve macOS Python Version for dmgbuild Cache Key
+        id: pyver
+        run: |
+          DMGBUILD_PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"
+          PY_VER="$("$DMGBUILD_PY" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          echo "py_bin=${DMGBUILD_PY}" >> "$GITHUB_OUTPUT"
+          echo "py_ver=${PY_VER}" >> "$GITHUB_OUTPUT"
+      - name: Cache macOS dmgbuild Virtualenv
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dmgbuild-venv
+          key: dmgbuild-venv-${{ runner.os }}-${{ runner.arch }}-py${{ steps.pyver.outputs.py_ver }}-v1
+      - name: Ensure Metal Toolchain, Protobuf & dmgbuild Venv
+        run: |
+          set -euo pipefail
+          xcrun -sdk macosx metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain || true
+          command -v protoc >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install protobuf
+          command -v cmake >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
+          DMGBUILD_PY="${{ steps.pyver.outputs.py_bin }}"
+          if [ ! -x "$RUNNER_TEMP/dmgbuild-venv/bin/dmgbuild" ] || ! "$RUNNER_TEMP/dmgbuild-venv/bin/python" -c "import dmgbuild, ds_store, mac_alias" >/dev/null 2>&1; then
+            rm -rf "$RUNNER_TEMP/dmgbuild-venv"
+            "$DMGBUILD_PY" -m venv "$RUNNER_TEMP/dmgbuild-venv"
+            "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --upgrade pip "dmgbuild>=1.6.7"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "macos-15-release-fast-v1"
+      - name: Warm Release Artifacts (macOS arm64)
+        run: |
+          set -euo pipefail
+          cargo build --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon
+
+  warm-linux-x86_64:
+    name: Warm Linux x86_64 Release Cache (main)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
+      - name: Cache Linux APT Packages (mold + pigz + GPUI headers)
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-cache
+          key: apt-ubuntu24-mold-gpui-v2
+      - name: Install Linux Dependencies & mold Linker
+        run: |
+          PKGS="mold clang pigz pkg-config protobuf-compiler libclang-dev libssl-dev libegl-dev libgl-dev libgles2-mesa-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev libdbus-1-dev libzstd-dev libsqlite3-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libvulkan-dev libasound2-dev libfontconfig1-dev libfreetype6-dev"
+          if [ -f ~/apt-cache/debs.tar.zst ]; then
+            sudo tar --zstd -xf ~/apt-cache/debs.tar.zst -C /
+            sudo apt-get install -y --no-install-recommends --no-upgrade $PKGS
+          else
+            mkdir -p ~/apt-cache
+            sudo rm -f /var/cache/apt/archives/*.deb
+            sudo apt-get update -o Acquire::Languages=none
+            sudo apt-get install -y -d --no-install-recommends $PKGS
+            sudo tar --zstd -cf ~/apt-cache/debs.tar.zst /var/cache/apt/archives /var/lib/apt/lists
+            sudo chown -R "$USER:$USER" ~/apt-cache
+            sudo apt-get install -y --no-install-recommends $PKGS
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "ubuntu-24-release-fast-v1"
+      - name: Warm Release Artifacts (Linux x86_64)
+        run: |
+          set -euo pipefail
+          cargo build --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon
+          cargo build --release --bin gpui_telegram_server
+
+  warm-windows-x86_64:
+    name: Warm Windows x86_64 Release Cache (main)
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
+      - name: Setup Protobuf Compiler (protoc)
+        uses: arduino/setup-protoc@v3
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Configure lld-link.exe Parallel Windows Linker
+        shell: pwsh
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          $llvmLld = 'C:\Program Files\LLVM\bin\lld-link.exe'
+          $binDir = Join-Path $env:RUNNER_TEMP 'lld-bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $lldDst = Join-Path $binDir 'lld-link.exe'
+          if (Test-Path -LiteralPath $rustLld) {
+            Copy-Item -LiteralPath $rustLld -Destination $lldDst -Force
+            Write-Host "Using rustup bundled rust-lld as lld-link.exe: $rustLld"
+          } elseif (Test-Path -LiteralPath $llvmLld) {
+            Copy-Item -LiteralPath $llvmLld -Destination $lldDst -Force
+            Write-Host "Using preinstalled LLVM lld-link.exe: $llvmLld"
+          } else {
+            Write-Host "::warning::lld-link.exe not found; falling back to default MSVC link.exe"
+          }
+          if (Test-Path -LiteralPath $lldDst) {
+            $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            & $lldDst --version
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "windows-latest-release-fast-v1"
+      - name: Warm Release Artifacts (Windows x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin gpui_telegram_desktop --bin fabushi-cli-shim --bin fabushi-remote-daemon

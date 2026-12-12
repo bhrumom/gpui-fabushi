@@ -55,7 +55,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "2.52.3"
+version = "2.53.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Teamwork GPUI Telegram Contributors"]
@@ -183,13 +183,21 @@ lto = "off"
 codegen-units = 16
 
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 16
+opt-level = 2
+lto = "off"
+codegen-units = 64
 panic = "abort"
 debug = 0
 strip = "symbols"
 incremental = false
+
+[profile.release.package."*"]
+opt-level = 2
+codegen-units = 16
+
+[profile.release.package.gpui_telegram_desktop]
+opt-level = 1
+codegen-units = 64
 
 [patch.crates-io]
 gpui = { path = "vendor/gpui-0.2.2" }

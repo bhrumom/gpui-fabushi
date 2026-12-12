@@ -554,8 +554,30 @@ fn test_context_refs_workspace_discovery_compressor_and_3tier_prompt() {
 //    ProcessRegistry, Security/TIR/Injection, TTS WAV, 14 Kanban Tools, Delegate, Cron, Clarify, MCP
 // ============================================================================
 
-#[tokio::test]
-async fn test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanban_mcp() {
+#[test]
+fn test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanban_mcp() {
+    // Under `--profile ci` (`opt-level = 0`), this integration test's unoptimized async state
+    // machine exceeds Linux's 2 MiB default worker/test thread stack. Run on an explicit 16 MiB
+    // stack so plain `cargo test` passes deterministically without requiring `RUST_MIN_STACK`.
+    std::thread::Builder::new()
+        .name("hermes_engine_mega_test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("build tokio runtime for hermes_engine_mega_test");
+            rt.block_on(
+                run_tools_toolsets_patch_rollback_backends_processes_security_tts_kanban_mcp(),
+            );
+        })
+        .expect("spawn hermes_engine_mega_test thread")
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+}
+
+async fn run_tools_toolsets_patch_rollback_backends_processes_security_tts_kanban_mcp() {
     // 29 toolsets & 40+ tools
     assert_eq!(ToolsetId::all().len(), 29);
     let specs = all_builtin_tool_specs();

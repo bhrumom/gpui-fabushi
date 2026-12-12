@@ -2,7 +2,7 @@
 ; Invoked by scripts/package_windows.py with /DAppVersion, /DStageDir, /DOutDir, /DOutBaseFilename, /DIconPath
 
 #ifndef AppVersion
-  #define AppVersion "2.52.3"
+  #define AppVersion "2.53.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\windows-stage"
@@ -38,7 +38,7 @@ OutputBaseFilename={#OutBaseFilename}
 SetupIconFile={#IconPath}
 UninstallDisplayIcon={app}\Fabushi.exe
 UninstallDisplayName=Fabushi
-Compression=lzma2/max
+Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes

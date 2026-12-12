@@ -51,7 +51,7 @@ DMG_APPLICATIONS_ICON_POS = (432, 196)
 
 
 def log(msg: str):
-    print(f"[package_release] {msg}")
+    print(f"[package_release] {msg}", flush=True)
 
 
 def parse_args():
@@ -840,7 +840,7 @@ def create_app_zip(dist_dir: Path, app_dir: Path, app_name: str, version: str, a
             check=True,
         )
     else:
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for root, _, files in os.walk(app_dir):
                 for file in sorted(files):
                     if file == ".DS_Store" or file.startswith("._"):
@@ -1349,10 +1349,51 @@ def create_release_tarballs(
     tarball_path = dist_dir / tarball_name
 
     log(f"Creating release archive: {tarball_path}...")
-    with tarfile.open(tarball_path, "w:gz", compresslevel=9) as tar:
-        tar.add(str(app_dir), arcname=app_dir.name, filter=_tar_clean_filter)
-        tar.add(str(bin_dir), arcname=bin_dir.name, filter=_tar_clean_filter)
-        tar.add(str(notes_file), arcname=notes_file.name, filter=_tar_clean_filter)
+    tar_bin = shutil.which("tar")
+    compressor = shutil.which("pigz") or shutil.which("gzip")
+    same_parent = all(
+        p.parent.resolve() == dist_dir.resolve()
+        for p in (app_dir, bin_dir, notes_file)
+    )
+    used_fast_tar = False
+    if tar_bin and compressor and same_parent:
+        env = {**os.environ, "COPYFILE_DISABLE": "1"}
+        tar_cmd = [
+            tar_bin,
+            "--exclude=.DS_Store",
+            "--exclude=._*",
+            "-C",
+            str(dist_dir),
+            "-cf",
+            "-",
+            app_dir.name,
+            bin_dir.name,
+            notes_file.name,
+        ]
+        comp_cmd = [compressor, "-6"]
+        try:
+            with open(tarball_path, "wb") as out_f:
+                p_tar = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, env=env)
+                p_comp = subprocess.Popen(comp_cmd, stdin=p_tar.stdout, stdout=out_f)
+                assert p_tar.stdout is not None
+                p_tar.stdout.close()
+                comp_rc = p_comp.wait()
+                tar_rc = p_tar.wait()
+            if tar_rc == 0 and comp_rc == 0:
+                used_fast_tar = True
+            else:
+                log(
+                    f"WARNING: fast tar/gzip pipeline exited ({tar_rc}, {comp_rc}); "
+                    "falling back to Python tarfile"
+                )
+        except OSError as exc:
+            log(f"WARNING: fast tar/gzip pipeline unavailable ({exc}); falling back to Python tarfile")
+
+    if not used_fast_tar:
+        with tarfile.open(tarball_path, "w:gz", compresslevel=6) as tar:
+            tar.add(str(app_dir), arcname=app_dir.name, filter=_tar_clean_filter)
+            tar.add(str(bin_dir), arcname=bin_dir.name, filter=_tar_clean_filter)
+            tar.add(str(notes_file), arcname=notes_file.name, filter=_tar_clean_filter)
 
     os.chmod(tarball_path, 0o644)
     log(f"Created archive: {tarball_path} ({tarball_path.stat().st_size} bytes)")

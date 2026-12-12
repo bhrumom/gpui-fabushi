@@ -7,40 +7,45 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Existing GitHub Release tag to upload assets to (optional)"
+        description: "Release tag to build/publish (optional; defaults to v<Cargo.toml version> when dispatched on main)"
         required: false
         type: string
+      force_rebuild_cef:
+        description: "Force full 3-OS rebuild of CEF 156 Browser Engine instead of reusing unchanged assets"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: gpui-telegram-release-${{ github.ref }}
+  group: gpui-telegram-release-${{ inputs.tag_name || github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
   CI: "true"
 
 jobs:
   prepare-release:
     name: Prepare Draft GitHub Release
     runs-on: ubuntu-24.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      version: ${{ steps.resolve.outputs.version }}
+      is_release: ${{ steps.resolve.outputs.is_release }}
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
             Cargo.toml
           sparse-checkout-cone-mode: false
-      - name: Verify Release Tag Matches Cargo.toml Workspace Version
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+      - name: Resolve & Validate Release Tag Against Cargo.toml
+        id: resolve
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          EXPECTED_VERSION="${TAG_NAME#v}"
           CARGO_VERSION="$(python3 -c '
           import pathlib
           in_ws = False
@@ -55,19 +60,62 @@ jobs:
                   print(s.split("=", 1)[1].strip().strip("\"\x27"))
                   break
           ')"
+          if [ -z "$CARGO_VERSION" ]; then
+            echo "::error::Failed to read [workspace.package].version from Cargo.toml"
+            exit 1
+          fi
+
+          INPUT_TAG="${{ inputs.tag_name }}"
+          REF="${{ github.ref }}"
+          REF_NAME="${{ github.ref_name }}"
+          EVENT_NAME="${{ github.event_name }}"
+
+          TAG_NAME=""
+          if [ -n "$INPUT_TAG" ]; then
+            TAG_NAME="$INPUT_TAG"
+          elif [[ "$REF" == refs/tags/v* ]]; then
+            TAG_NAME="$REF_NAME"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then
+            TAG_NAME="v${CARGO_VERSION}"
+          fi
+
+          echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+          if [ -z "$TAG_NAME" ]; then
+            echo "tag_name=${REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "Non-release dispatch on ${REF}; version=${CARGO_VERSION}"
+            exit 0
+          fi
+
+          EXPECTED_VERSION="${TAG_NAME#v}"
           echo "Release tag: ${TAG_NAME} -> expected version ${EXPECTED_VERSION}; Cargo.toml workspace version: ${CARGO_VERSION}"
-          if [ -z "$CARGO_VERSION" ] || [ "$CARGO_VERSION" != "$EXPECTED_VERSION" ]; then
+          if [ "$CARGO_VERSION" != "$EXPECTED_VERSION" ]; then
             echo "::error::Release tag ${TAG_NAME} expects version ${EXPECTED_VERSION}, but Cargo.toml [workspace.package].version is '${CARGO_VERSION}'. Bump Cargo.toml before tagging so compiled binaries match the release version and do not cause an update loop."
             exit 1
           fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ]; then
+            if [ -z "$(git ls-remote --tags origin "refs/tags/${TAG_NAME}")" ]; then
+              echo "Creating and pushing annotated tag ${TAG_NAME} at HEAD ($(git rev-parse --short HEAD))..."
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "$TAG_NAME" -m "Fabushi ${TAG_NAME}" HEAD
+              git push origin "refs/tags/${TAG_NAME}"
+            else
+              echo "Remote tag ${TAG_NAME} already exists; reusing existing tag."
+            fi
+          fi
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "is_release=true" >> "$GITHUB_OUTPUT"
       - name: Create Draft Release if Missing
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: steps.resolve.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          TAG_NAME="${{ steps.resolve.outputs.tag_name }}"
           if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes
             for attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -81,15 +129,25 @@ jobs:
           fi
 
   release-macos-arm64:
-    name: Build, Sign & Notarize macOS arm64 Installer (2-CGU ThinLTO)
+    name: Build, Sign & Notarize macOS arm64 Installer (Turbo Release)
     needs: [prepare-release]
     runs-on: macos-15
-    env:
-      # Cap ThinLTO codegen units to 2 on macOS arm64 so rustc emits ~625 .rcgu.o objects
-      # instead of >5,000, avoiding cc/clang ARG_MAX (E2BIG, exit status 71) link failures.
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "2"
     steps:
       - uses: actions/checkout@v4
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
       - name: Verify Apple Signing & Notarization Secrets
         shell: bash
         env:
@@ -182,6 +240,19 @@ jobs:
           echo "APPLE_TEAM_ID_RESOLVED=$team_id" >> "$GITHUB_ENV"
           echo "SIGNING_KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
           security find-identity -v -p codesigning "$keychain"
+      - name: Resolve macOS Python Version for dmgbuild Cache Key
+        id: pyver
+        run: |
+          DMGBUILD_PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"
+          PY_VER="$("$DMGBUILD_PY" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          echo "py_bin=${DMGBUILD_PY}" >> "$GITHUB_OUTPUT"
+          echo "py_ver=${PY_VER}" >> "$GITHUB_OUTPUT"
+      - name: Cache macOS dmgbuild Virtualenv
+        id: dmgbuild-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dmgbuild-venv
+          key: dmgbuild-venv-${{ runner.os }}-${{ runner.arch }}-py${{ steps.pyver.outputs.py_ver }}-v1
       - name: Verify Metal Toolchain, Protobuf & Styled DMG Tooling (dmgbuild)
         run: |
           set -euo pipefail
@@ -190,18 +261,22 @@ jobs:
           command -v cmake >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
           test -x /usr/bin/SetFile
           test -x /usr/bin/tiffutil
-          DMGBUILD_PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"
-          "$DMGBUILD_PY" -m venv "$RUNNER_TEMP/dmgbuild-venv"
-          "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --upgrade pip "dmgbuild>=1.6.7"
+          DMGBUILD_PY="${{ steps.pyver.outputs.py_bin }}"
+          if [ ! -x "$RUNNER_TEMP/dmgbuild-venv/bin/dmgbuild" ] || ! "$RUNNER_TEMP/dmgbuild-venv/bin/python" -c "import dmgbuild, ds_store, mac_alias" >/dev/null 2>&1; then
+            rm -rf "$RUNNER_TEMP/dmgbuild-venv"
+            "$DMGBUILD_PY" -m venv "$RUNNER_TEMP/dmgbuild-venv"
+            "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --upgrade pip "dmgbuild>=1.6.7"
+          fi
           "$RUNNER_TEMP/dmgbuild-venv/bin/python" -c "import dmgbuild, ds_store, mac_alias; print('dmgbuild:', getattr(dmgbuild, '__version__', 'installed'))"
           echo "DMGBUILD_VENV=$RUNNER_TEMP/dmgbuild-venv" >> "$GITHUB_ENV"
           echo "DMGBUILD_BIN=$RUNNER_TEMP/dmgbuild-venv/bin/dmgbuild" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
-          shared-key: "macos-15-release-lto2-v1"
+          cache-on-failure: false
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "macos-15-release-fast-v1"
       - name: Build, Sign & Notarize Fabushi.app & Styled Drag-to-Applications DMG
         env:
           MACOS_CODESIGN_IDENTITY: ${{ env.MACOS_CODESIGN_IDENTITY }}
@@ -234,18 +309,12 @@ jobs:
             done
           }
 
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          if [[ "$TAG_NAME" == v* ]]; then
-            VERSION="${TAG_NAME#v}"
-          else
-            VERSION="$(python3 -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
-          fi
-          cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi --bin fabushi-remote-daemon
-          codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/gpui_telegram_server
-          codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/fabushi
+          VERSION="${{ needs.prepare-release.outputs.version }}"
+          # Build desktop multi-call binary (serves GUI + fabushi CLI) and remote daemon only.
+          # gpui_telegram_server is Linux-only (deploy-backend.yml + release-linux-x86_64).
+          cargo build --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon
           codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/fabushi-remote-daemon
           python3 scripts/package_release.py --version "$VERSION" --skip-clean --notarize --require-styled-dmg --dmgbuild "$DMGBUILD_BIN"
-          sccache --show-stats || true
       - name: Verify Styled DMG Layout, Gatekeeper Assessment & /Applications Install Smoke Test
         shell: bash
         run: |
@@ -306,12 +375,7 @@ jobs:
           xcrun stapler validate -v "$installed_app"
           spctl --assess --type execute --verbose=4 "$installed_app"
 
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          if [[ "$TAG_NAME" == v* ]]; then
-            EXPECTED_VERSION="${TAG_NAME#v}"
-          else
-            EXPECTED_VERSION="$(python3 -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
-          fi
+          EXPECTED_VERSION="${{ needs.prepare-release.outputs.version }}"
           plist_short="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed_app/Contents/Info.plist")"
           plist_bundle="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$installed_app/Contents/Info.plist")"
           echo "Verified Fabushi.app Info.plist versions: short=$plist_short bundle=$plist_bundle (expected $EXPECTED_VERSION)"
@@ -347,22 +411,18 @@ jobs:
             dist/SHA256SUMS
             dist/RELEASE_NOTES.md
             target/release/gpui_telegram_desktop
-            target/release/gpui_telegram_server
-            target/release/fabushi
             target/release/fabushi-remote-daemon
           retention-days: 30
       - name: Upload macOS Assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: needs.prepare-release.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          cp target/release/gpui_telegram_server "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64"
-          cp target/release/fabushi "dist/fabushi-cli-${TAG_NAME}-macos-arm64"
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           cp target/release/fabushi-remote-daemon "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64"
-          shasum -a 256 "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64" "dist/fabushi-cli-${TAG_NAME}-macos-arm64" "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64" >> dist/SHA256SUMS
+          shasum -a 256 "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64" >> dist/SHA256SUMS
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           assets=(
             dist/Fabushi-*.dmg
@@ -370,8 +430,6 @@ jobs:
             dist/Fabushi-*.zip
             dist/latest-mac.json
             dist/*.tar.gz
-            "dist/gpui_telegram_server-${TAG_NAME}-macos-arm64"
-            "dist/fabushi-cli-${TAG_NAME}-macos-arm64"
             "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64"
             dist/SHA256SUMS
           )
@@ -385,19 +443,33 @@ jobs:
           fi
 
   release-linux-x86_64:
-    name: Build Linux x86_64 Release Archive (mold + 16-CGU ThinLTO)
+    name: Build Linux x86_64 Release Archive (mold + Turbo Release)
     needs: [prepare-release]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Cache Linux APT Packages (mold + GPUI headers)
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
+      - name: Cache Linux APT Packages (mold + pigz + GPUI headers)
         uses: actions/cache@v4
         with:
           path: ~/apt-cache
-          key: apt-ubuntu24-mold-gpui-v1
+          key: apt-ubuntu24-mold-gpui-v2
       - name: Install Linux Dependencies & mold Linker
         run: |
-          PKGS="mold clang pkg-config protobuf-compiler libclang-dev libssl-dev libegl-dev libgl-dev libgles2-mesa-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev libdbus-1-dev libzstd-dev libsqlite3-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libvulkan-dev libasound2-dev libfontconfig1-dev libfreetype6-dev"
+          PKGS="mold clang pigz pkg-config protobuf-compiler libclang-dev libssl-dev libegl-dev libgl-dev libgles2-mesa-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev libdbus-1-dev libzstd-dev libsqlite3-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libvulkan-dev libasound2-dev libfontconfig1-dev libfreetype6-dev"
           if [ -f ~/apt-cache/debs.tar.zst ]; then
             sudo tar --zstd -xf ~/apt-cache/debs.tar.zst -C /
             sudo apt-get install -y --no-install-recommends --no-upgrade $PKGS
@@ -411,21 +483,21 @@ jobs:
             sudo apt-get install -y --no-install-recommends $PKGS
           fi
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
-          shared-key: "ubuntu-24-release-lto16-v1"
-      - name: Build Parallel ThinLTO Linux Binaries
+          cache-on-failure: false
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "ubuntu-24-release-fast-v1"
+      - name: Build Turbo Release Linux Binaries
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          if [[ "$TAG_NAME" == v* ]]; then
-            EXPECTED_VERSION="${TAG_NAME#v}"
-          else
-            EXPECTED_VERSION="$(python3 -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
-          fi
-          cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi-remote-daemon
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
+          EXPECTED_VERSION="${{ needs.prepare-release.outputs.version }}"
+          # Split desktop+daemon from server so tantivy & fabushi_miniapp/server never unify into desktop.
+          # Never export raw RUSTFLAGS here so .cargo/config.toml's clang + -fuse-ld=mold stays active.
+          cargo build --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon
+          cargo build --release --bin gpui_telegram_server
           stage_dir="$RUNNER_TEMP/linux-stage"
           rm -rf "$stage_dir"
           mkdir -p "$stage_dir"
@@ -441,31 +513,49 @@ jobs:
           daemon_ver="$("$stage_dir/fabushi-remote-daemon" --version)"
           echo "Verified Linux remote daemon version: $daemon_ver"
           echo "$daemon_ver" | grep -Fq "$EXPECTED_VERSION"
-          tar -czf "gpui_telegram-${TAG_NAME}-linux-x86_64.tar.gz" -C "$stage_dir" gpui_telegram_desktop gpui_telegram_server fabushi fabushi-remote-daemon
-          sccache --show-stats || true
+          archive="gpui_telegram-${TAG_NAME}-linux-x86_64.tar.gz"
+          if command -v pigz >/dev/null 2>&1; then
+            tar -cf - -C "$stage_dir" gpui_telegram_desktop gpui_telegram_server fabushi fabushi-remote-daemon | pigz -6 > "$archive"
+          else
+            tar -cf - -C "$stage_dir" gpui_telegram_desktop gpui_telegram_server fabushi fabushi-remote-daemon | gzip -6 > "$archive"
+          fi
+          ls -lh "$archive"
       - uses: actions/upload-artifact@v4
         with:
           name: gpui-telegram-linux-x86_64
           path: gpui_telegram-*-linux-x86_64.tar.gz
           retention-days: 30
       - name: Upload Linux Archive to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: needs.prepare-release.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          set -euo pipefail
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           gh release upload "$TAG_NAME" "gpui_telegram-${TAG_NAME}-linux-x86_64.tar.gz" --clobber
 
   release-windows-x86_64:
-    name: Build Windows x86_64 Installer & Portable Archive (16-CGU ThinLTO)
+    name: Build Windows x86_64 Installer & Portable Archive (lld-link + Turbo Release)
     needs: [prepare-release]
     runs-on: windows-latest
-    env:
-      RUSTC_WRAPPER: ""
-      SCCACHE_GHA_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
       - name: Setup Protobuf Compiler (protoc)
         uses: arduino/setup-protoc@v3
       - name: Ensure Inno Setup (ISCC)
@@ -476,41 +566,54 @@ jobs:
             choco install innosetup -y --no-progress
           }
       - uses: dtolnay/rust-toolchain@stable
+      - name: Configure lld-link.exe Parallel Windows Linker
+        shell: pwsh
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          $llvmLld = 'C:\Program Files\LLVM\bin\lld-link.exe'
+          $binDir = Join-Path $env:RUNNER_TEMP 'lld-bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $lldDst = Join-Path $binDir 'lld-link.exe'
+          if (Test-Path -LiteralPath $rustLld) {
+            Copy-Item -LiteralPath $rustLld -Destination $lldDst -Force
+            Write-Host "Using rustup bundled rust-lld as lld-link.exe: $rustLld"
+          } elseif (Test-Path -LiteralPath $llvmLld) {
+            Copy-Item -LiteralPath $llvmLld -Destination $lldDst -Force
+            Write-Host "Using preinstalled LLVM lld-link.exe: $llvmLld"
+          } else {
+            Write-Host "::warning::lld-link.exe not found; falling back to default MSVC link.exe"
+          }
+          if (Test-Path -LiteralPath $lldDst) {
+            $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            & $lldDst --version
+          }
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
-          shared-key: "windows-latest-release-lto16-v1"
+          cache-on-failure: false
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "windows-latest-release-fast-v1"
       - name: Build & Package Fabushi Windows x86_64 Installer & Portable ZIP
         shell: bash
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          if [[ "$TAG_NAME" == v* ]]; then
-            VERSION="${TAG_NAME#v}"
-          else
-            VERSION="$(python -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
-          fi
-          cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi --bin fabushi-cli-shim --bin fabushi-remote-daemon
+          VERSION="${{ needs.prepare-release.outputs.version }}"
+          # Build desktop multi-call binary, thin console CLI shim, and remote daemon only.
+          cargo build --release --bin gpui_telegram_desktop --bin fabushi-cli-shim --bin fabushi-remote-daemon
           python scripts/package_windows.py --version "$VERSION" --require-installer
       - name: Smoke Test Windows Release Artifacts
         shell: bash
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          if [[ "$TAG_NAME" == v* ]]; then
-            EXPECTED_VERSION="${TAG_NAME#v}"
-          else
-            EXPECTED_VERSION="$(python -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
-          fi
+          EXPECTED_VERSION="${{ needs.prepare-release.outputs.version }}"
           test -f dist/Fabushi-*-windows-x86_64-setup.exe
           test -f dist/Fabushi-*-windows-x86_64.zip
           test -f dist/latest-windows.json
           test -f dist/SHA256SUMS-windows.txt
           manifest_ver="$(python -c 'import json; print(json.load(open("dist/latest-windows.json"))["version"])')"
           test "$manifest_ver" = "$EXPECTED_VERSION"
-          cli_ver="$(./target/release/fabushi.exe --version)"
-          echo "Verified Windows standalone CLI: $cli_ver"
-          echo "$cli_ver" | grep -Fq "$EXPECTED_VERSION"
           shim_ver="$(./dist/windows-stage/bin/fabushi.exe --version)"
           echo "Verified Windows console shim CLI: $shim_ver"
           echo "$shim_ver" | grep -qi "fabushi"
@@ -525,28 +628,24 @@ jobs:
           path: |
             dist/Fabushi-*-windows-x86_64-setup.exe
             dist/Fabushi-*-windows-x86_64.zip
-            dist/fabushi-cli-v[0-9]*-windows-x86_64.exe
             dist/fabushi-remote-daemon-*-windows-x86_64.exe
-            dist/gpui_telegram_server-*-windows-x86_64.exe
             dist/latest-windows.json
             dist/SHA256SUMS-windows.txt
           retention-days: 30
       - name: Upload Windows Assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: needs.prepare-release.outputs.is_release == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          VERSION="${TAG_NAME#v}"
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
+          VERSION="${{ needs.prepare-release.outputs.version }}"
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           assets=(
             "dist/Fabushi-${VERSION}-windows-x86_64-setup.exe"
             "dist/Fabushi-${VERSION}-windows-x86_64.zip"
-            "dist/fabushi-cli-${TAG_NAME}-windows-x86_64.exe"
             "dist/fabushi-remote-daemon-${TAG_NAME}-windows-x86_64.exe"
-            "dist/gpui_telegram_server-${TAG_NAME}-windows-x86_64.exe"
             "dist/latest-windows.json"
             "dist/SHA256SUMS-windows.txt"
           )
@@ -555,14 +654,281 @@ jobs:
             gh release upload "$TAG_NAME" "$asset" --clobber
           done
 
+  check-browser-engine:
+    name: Check & Reuse Unchanged CEF 156 Browser Engine
+    needs: [prepare-release]
+    runs-on: ubuntu-24.04
+    outputs:
+      reused: ${{ steps.check.outputs.reused }}
+      source_fingerprint: ${{ steps.check.outputs.source_fingerprint }}
+      reused_from_tag: ${{ steps.check.outputs.reused_from_tag }}
+      engine_version: ${{ steps.check.outputs.engine_version }}
+      cef_version: ${{ steps.check.outputs.cef_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            apps/browser-engine
+            crates/browser-policy
+            crates/bot-browser/src/engine/installer.rs
+          sparse-checkout-cone-mode: false
+      - name: Inspect Browser Engine Fingerprint & Reuse Verified Release Assets
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          IS_RELEASE: ${{ needs.prepare-release.outputs.is_release }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild_cef }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          CEF_PATHS = [
+              "apps/browser-engine/Cargo.toml",
+              "apps/browser-engine/Cargo.lock",
+              "apps/browser-engine/build.rs",
+              "apps/browser-engine/entitlements.plist",
+              "apps/browser-engine/win",
+              "apps/browser-engine/src",
+              "crates/browser-policy",
+              "crates/bot-browser/src/engine/installer.rs",
+          ]
+          REQUIRED_TARGETS = ("macos-arm64", "linux-x64", "windows-x64")
+
+          def write_output(key: str, val: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={val}\n")
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  while chunk := fh.read(1024 * 1024):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def tree_fingerprint(ref: str) -> str:
+              out = subprocess.check_output(["git", "ls-tree", "-r", ref, "--", *CEF_PATHS])
+              return hashlib.sha256(out).hexdigest()
+
+          lock_txt = Path("apps/browser-engine/Cargo.lock").read_text(encoding="utf-8")
+          m_cef = re.search(r'name = "cef-dll-sys"\r?\nversion = "[^"\n]+\+([^"\n]+)"', lock_txt)
+          assert m_cef, "Could not find cef-dll-sys version in apps/browser-engine/Cargo.lock"
+          cef_build = m_cef.group(1)
+
+          installer_txt = Path("crates/bot-browser/src/engine/installer.rs").read_text(encoding="utf-8")
+          m_rev = re.search(r'^pub const ENGINE_REVISION: u32 = (\d+);', installer_txt, re.M)
+          assert m_rev, "Could not find ENGINE_REVISION in crates/bot-browser/src/engine/installer.rs"
+          engine_rev = m_rev.group(1)
+
+          cargo_txt = Path("apps/browser-engine/Cargo.toml").read_text(encoding="utf-8")
+          m_eng = re.search(r'^version\s*=\s*"([^"]+)"', cargo_txt, re.M)
+          engine_crate_ver = m_eng.group(1) if m_eng else f"{cef_build}.{engine_rev}"
+
+          expected_release_ver = f"{cef_build}-{engine_rev}"
+          current_fp = tree_fingerprint("HEAD")
+
+          write_output("source_fingerprint", current_fp)
+          write_output("engine_version", engine_crate_ver)
+          write_output("cef_version", cef_build)
+          print(
+              f"CEF expected_release_ver={expected_release_ver} "
+              f"engine_version={engine_crate_ver} source_fingerprint={current_fp}"
+          )
+
+          force_rebuild = os.environ.get("FORCE_REBUILD", "").lower() == "true"
+          is_release = os.environ.get("IS_RELEASE", "").lower() == "true"
+          target_tag = os.environ.get("TARGET_TAG", "").strip()
+          gh_repo = os.environ["GH_REPO"]
+
+          if force_rebuild or not is_release or not target_tag:
+              print(f"Skipping CEF reuse (force_rebuild={force_rebuild}, is_release={is_release}, tag={target_tag!r}).")
+              write_output("reused", "false")
+              write_output("reused_from_tag", "")
+              raise SystemExit(0)
+
+          try:
+              releases_raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{gh_repo}/releases?per_page=30"],
+                  text=True,
+              )
+              releases = json.loads(releases_raw)
+          except Exception as exc:
+              print(f"::warning::Failed listing GitHub releases for CEF reuse ({exc}); falling back to rebuild.")
+              write_output("reused", "false")
+              write_output("reused_from_tag", "")
+              raise SystemExit(0)
+
+          # Prefer published releases first, then drafts if needed, never reusing target_tag itself.
+          ordered = [r for r in releases if not r.get("draft") and r.get("tag_name") != target_tag]
+          ordered += [r for r in releases if r.get("draft") and r.get("tag_name") != target_tag]
+
+          work_root = Path(os.environ["RUNNER_TEMP"]) / "cef-reuse"
+          if work_root.exists():
+              shutil.rmtree(work_root)
+          work_root.mkdir(parents=True, exist_ok=True)
+
+          for rel in ordered:
+              cand_tag = rel.get("tag_name") or ""
+              asset_names = {a.get("name", "") for a in rel.get("assets", [])}
+              if "browser-engine-index.json" not in asset_names:
+                  continue
+
+              cand_dir = Path(tempfile.mkdtemp(prefix="cand-", dir=work_root))
+              try:
+                  subprocess.run(
+                      ["gh", "release", "download", cand_tag, "-R", gh_repo, "-p", "browser-engine-index.json", "-D", str(cand_dir)],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  idx_path = cand_dir / "browser-engine-index.json"
+                  idx = json.loads(idx_path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  print(f"Candidate {cand_tag}: failed reading browser-engine-index.json ({exc}); skipping.")
+                  continue
+
+              rel_obj = idx.get("release") or {}
+              if idx.get("schema") != 1 or idx.get("artifact") != "browser-engine":
+                  continue
+              if rel_obj.get("version") != expected_release_ver:
+                  print(f"Candidate {cand_tag}: version {rel_obj.get('version')!r} != {expected_release_ver!r}; skipping.")
+                  continue
+
+              targets = rel_obj.get("targets") or {}
+              if not all(t in targets for t in REQUIRED_TARGETS):
+                  print(f"Candidate {cand_tag}: missing required targets ({list(targets.keys())}); skipping.")
+                  continue
+
+              # Verify provenance: either matching embedded source_fingerprint OR identical compiled-input git tree on candidate tag.
+              cand_fp = idx.get("source_fingerprint")
+              provenance_ok = False
+              if cand_fp:
+                  provenance_ok = (cand_fp == current_fp)
+                  if not provenance_ok:
+                      print(f"Candidate {cand_tag}: source_fingerprint mismatch ({cand_fp[:12]} != {current_fp[:12]}).")
+              else:
+                  try:
+                      subprocess.run(
+                          [
+                              "git", "fetch", "--no-tags", "--depth=1",
+                              "origin", f"+refs/tags/{cand_tag}:refs/tags/{cand_tag}",
+                          ],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                      )
+                      tag_fp = tree_fingerprint(f"refs/tags/{cand_tag}^{{tree}}")
+                      provenance_ok = (tag_fp == current_fp)
+                      print(f"Candidate {cand_tag}: bootstrapped git tree fingerprint match={provenance_ok}")
+                  except Exception as exc:
+                      print(f"Candidate {cand_tag}: could not verify git tree ({exc}); skipping.")
+                      continue
+
+              if not provenance_ok:
+                  continue
+
+              # Verify all 3 archives exist on candidate release, download them, and verify SHA-256 + byte size.
+              downloaded_files: list[Path] = []
+              normalized_targets = {}
+              all_valid = True
+              for t in REQUIRED_TARGETS:
+                  entry = targets[t]
+                  fname = os.path.basename(str(entry.get("url", "")))
+                  exp_size = int(entry.get("size") or 0)
+                  exp_sha = str(entry.get("sha256", "")).strip().lower()
+                  if not fname or fname not in asset_names or exp_size <= 0 or len(exp_sha) != 64:
+                      print(f"Candidate {cand_tag}: invalid metadata for {t}; skipping.")
+                      all_valid = False
+                      break
+                  try:
+                      subprocess.run(
+                          ["gh", "release", "download", cand_tag, "-R", gh_repo, "-p", fname, "-D", str(cand_dir)],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                      )
+                  except Exception as exc:
+                      print(f"Candidate {cand_tag}: download failed for {fname} ({exc}); skipping.")
+                      all_valid = False
+                      break
+                  fpath = cand_dir / fname
+                  actual_size = fpath.stat().st_size
+                  actual_sha = sha256_file(fpath)
+                  if actual_size != exp_size or actual_sha != exp_sha:
+                      print(
+                          f"::warning::Candidate {cand_tag}: integrity mismatch for {fname} "
+                          f"(size {actual_size} vs {exp_size}, sha256 {actual_sha[:12]} vs {exp_sha[:12]})."
+                      )
+                      all_valid = False
+                      break
+                  downloaded_files.append(fpath)
+                  normalized_targets[t] = {
+                      "url": fname,
+                      "size": actual_size,
+                      "sha256": actual_sha,
+                  }
+
+              if not all_valid:
+                  continue
+
+              out_index = {
+                  "schema": 1,
+                  "artifact": "browser-engine",
+                  "engine_version": engine_crate_ver,
+                  "cef_version": cef_build,
+                  "source_fingerprint": current_fp,
+                  "reused_from_tag": cand_tag,
+                  "release": {
+                      "version": expected_release_ver,
+                      "targets": normalized_targets,
+                  },
+              }
+              out_index_path = work_root / "browser-engine-index.json"
+              out_index_path.write_text(json.dumps(out_index, indent=2) + "\n", encoding="utf-8")
+
+              try:
+                  subprocess.run(
+                      ["gh", "release", "upload", target_tag, "-R", gh_repo, *[str(p) for p in downloaded_files], str(out_index_path), "--clobber"],
+                      check=True,
+                  )
+              except Exception as exc:
+                  print(f"::warning::Failed uploading reused CEF assets to {target_tag} ({exc}); falling back to rebuild.")
+                  write_output("reused", "false")
+                  write_output("reused_from_tag", "")
+                  raise SystemExit(0)
+
+              print(f"Successfully reused and verified all 3 CEF 156 archives from {cand_tag} -> {target_tag}!")
+              print(json.dumps(out_index, indent=2))
+              write_output("reused", "true")
+              write_output("reused_from_tag", cand_tag)
+              raise SystemExit(0)
+
+          print("No matching prebuilt CEF 156 release found; will build CEF across macOS, Linux, and Windows.")
+          write_output("reused", "false")
+          write_output("reused_from_tag", "")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.reused == 'true'
+        with:
+          name: browser-engine-index
+          path: ${{ runner.temp }}/cef-reuse/browser-engine-index.json
+          retention-days: 30
+
   release-browser-engine-macos-arm64:
     name: Build, Sign & Notarize OpenCode CEF 156 Browser Engine (macOS arm64)
-    needs: [prepare-release]
+    needs: [prepare-release, check-browser-engine]
+    if: needs.check-browser-engine.outputs.reused != 'true'
     runs-on: macos-15
     timeout-minutes: 60
-    env:
-      RUSTC_WRAPPER: ""
-      SCCACHE_GHA_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
       - name: Import Apple Developer ID Certificate into Temporary Keychain
@@ -649,12 +1015,12 @@ jobs:
           path: ${{ runner.temp }}/engine-out/meta-macos-arm64.json
           retention-days: 7
       - name: Upload macOS Browser Engine Asset to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: needs.prepare-release.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           zip_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-macos-arm64.zip | head -n 1)"
           gh release upload "$TAG_NAME" "$zip_path" --clobber
@@ -669,12 +1035,10 @@ jobs:
 
   release-browser-engine-linux-x86_64:
     name: Build & Package OpenCode CEF 156 Browser Engine (Linux x86_64)
-    needs: [prepare-release]
+    needs: [prepare-release, check-browser-engine]
+    if: needs.check-browser-engine.outputs.reused != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      RUSTC_WRAPPER: ""
-      SCCACHE_GHA_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux Browser Engine Build & CEF Dependencies
@@ -712,24 +1076,22 @@ jobs:
           path: ${{ runner.temp }}/engine-out/meta-linux-x64.json
           retention-days: 7
       - name: Upload Linux Browser Engine Asset to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: needs.prepare-release.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           archive_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-linux-x64.tar.zst | head -n 1)"
           gh release upload "$TAG_NAME" "$archive_path" --clobber
 
   release-browser-engine-windows-x86_64:
     name: Build & Package OpenCode CEF 156 Browser Engine (Windows x86_64)
-    needs: [prepare-release]
+    needs: [prepare-release, check-browser-engine]
+    if: needs.check-browser-engine.outputs.reused != 'true'
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      RUSTC_WRAPPER: ""
-      SCCACHE_GHA_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -781,13 +1143,13 @@ jobs:
           path: ${{ runner.temp }}/engine-out/meta-windows-x64.json
           retention-days: 7
       - name: Upload Windows Browser Engine Asset to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: needs.prepare-release.outputs.is_release == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           archive_path="$(ls "$RUNNER_TEMP/engine-out"/OpenCode-Browser-Engine-*-windows-x64.tar.zst | head -n 1)"
           gh release upload "$TAG_NAME" "$archive_path" --clobber
@@ -795,19 +1157,29 @@ jobs:
   publish-browser-engine-index:
     name: Publish Unified browser-engine-index.json
     needs:
+      - prepare-release
+      - check-browser-engine
       - release-browser-engine-macos-arm64
       - release-browser-engine-linux-x86_64
       - release-browser-engine-windows-x86_64
-    if: always() && (needs.release-browser-engine-macos-arm64.result == 'success' || needs.release-browser-engine-linux-x86_64.result == 'success' || needs.release-browser-engine-windows-x86_64.result == 'success')
+    if: >-
+      always()
+      && needs.check-browser-engine.outputs.reused != 'true'
+      && (needs.release-browser-engine-macos-arm64.result == 'success'
+          || needs.release-browser-engine-linux-x86_64.result == 'success'
+          || needs.release-browser-engine-windows-x86_64.result == 'success')
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: browser-engine-meta-*
           path: ${{ runner.temp }}/engine-meta
           merge-multiple: true
       - name: Build Unified browser-engine-index.json
+        env:
+          SOURCE_FINGERPRINT: ${{ needs.check-browser-engine.outputs.source_fingerprint }}
+          ENGINE_VERSION: ${{ needs.check-browser-engine.outputs.engine_version }}
+          CEF_VERSION: ${{ needs.check-browser-engine.outputs.cef_version }}
         run: |
           set -euo pipefail
           python3 - "$RUNNER_TEMP/engine-meta" "$RUNNER_TEMP/browser-engine-index.json" <<'PY'
@@ -828,6 +1200,9 @@ jobs:
           index = {
               "schema": 1,
               "artifact": "browser-engine",
+              "engine_version": os.environ.get("ENGINE_VERSION", ""),
+              "cef_version": os.environ.get("CEF_VERSION", ""),
+              "source_fingerprint": os.environ.get("SOURCE_FINGERPRINT", ""),
               "release": {
                   "version": version,
                   "targets": targets,
@@ -844,12 +1219,12 @@ jobs:
           path: ${{ runner.temp }}/browser-engine-index.json
           retention-days: 30
       - name: Upload browser-engine-index.json to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        if: needs.prepare-release.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           gh release upload "$TAG_NAME" "$RUNNER_TEMP/browser-engine-index.json" --clobber
 
@@ -860,8 +1235,18 @@ jobs:
       - release-macos-arm64
       - release-linux-x86_64
       - release-windows-x86_64
+      - check-browser-engine
       - publish-browser-engine-index
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+    if: >-
+      always()
+      && needs.prepare-release.result == 'success'
+      && needs.prepare-release.outputs.is_release == 'true'
+      && needs.release-macos-arm64.result == 'success'
+      && needs.release-linux-x86_64.result == 'success'
+      && needs.release-windows-x86_64.result == 'success'
+      && needs.check-browser-engine.result == 'success'
+      && (needs.check-browser-engine.outputs.reused == 'true'
+          || needs.publish-browser-engine-index.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - name: Verify Core Release Assets & Publish Release
@@ -870,7 +1255,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           assets="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"
           echo "Attached release assets for ${TAG_NAME}:"
           echo "$assets"
@@ -888,6 +1273,10 @@ jobs:
             echo "::error::Missing Windows desktop update archive Fabushi-*-windows-*.zip on ${TAG_NAME}; refusing to publish."
             exit 1
           fi
+          for engine_pat in '^OpenCode-Browser-Engine-.*-macos-arm64\.zip$' '^OpenCode-Browser-Engine-.*-linux-x64\.tar\.zst$' '^OpenCode-Browser-Engine-.*-windows-x64\.tar\.zst$'; do
+            if ! echo "$assets" | grep -Eq "$engine_pat"; then
+              echo "::error::Missing browser engine archive matching '${engine_pat}' on ${TAG_NAME}; refusing to publish."
+              exit 1
+            fi
+          done
           gh release edit "$TAG_NAME" --draft=false --latest
-
-

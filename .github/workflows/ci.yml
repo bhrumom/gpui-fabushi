@@ -24,8 +24,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "0"
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
+  RUST_MIN_STACK: "8388608"
   CI: "true"
 
 jobs:
@@ -49,18 +48,32 @@ jobs:
         run: python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo
 
   linux-fast-verify:
-    name: Linux Turbo Check & Nextest (mold + sccache)
+    name: Linux Turbo Check & Nextest (mold + workspace cache)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Cache Linux APT Packages (mold + GPUI headers)
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
+      - name: Cache Linux APT Packages (mold + pigz + GPUI headers)
         uses: actions/cache@v4
         with:
           path: ~/apt-cache
-          key: apt-ubuntu24-mold-gpui-v1
+          key: apt-ubuntu24-mold-gpui-v2
       - name: Install Linux Dependencies & mold Linker
         run: |
-          PKGS="mold clang pkg-config protobuf-compiler libclang-dev libssl-dev libegl-dev libgl-dev libgles2-mesa-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev libdbus-1-dev libzstd-dev libsqlite3-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libvulkan-dev libasound2-dev libfontconfig1-dev libfreetype6-dev"
+          PKGS="mold clang pigz pkg-config protobuf-compiler libclang-dev libssl-dev libegl-dev libgl-dev libgles2-mesa-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev libdbus-1-dev libzstd-dev libsqlite3-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libvulkan-dev libasound2-dev libfontconfig1-dev libfreetype6-dev"
           if [ -f ~/apt-cache/debs.tar.zst ]; then
             sudo tar --zstd -xf ~/apt-cache/debs.tar.zst -C /
             sudo apt-get install -y --no-install-recommends --no-upgrade $PKGS
@@ -74,11 +87,11 @@ jobs:
             sudo apt-get install -y --no-install-recommends $PKGS
           fi
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          shared-key: "ubuntu-24-turbo-v1"
+          cache-workspace-crates: true
+          shared-key: "ubuntu-24-turbo-v2"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -87,9 +100,10 @@ jobs:
           python3 scripts/check_opencode_guardrails.py
           python3 scripts/check_fabushi_harness_guardrails.py
           python3 scripts/run_fabushi_e2e.py --compile-only
-      - name: Run Parallel Nextest & Workspace Binary Check on Linux
+      - name: Run Unified Parallel Nextest & Workspace Binary Check on Linux
         run: |
-          cargo nextest run --profile ci \
+          # Unified lib sweep (gpui_telegram_server activates gpui_telegram_community/storage once across all crates)
+          cargo nextest run --profile ci --cargo-profile ci \
             -p bot-browser \
             -p browser-policy \
             -p opencode_core \
@@ -100,61 +114,95 @@ jobs:
             -p gpui_telegram_core \
             -p gpui_telegram_proto \
             -p fabushi_remote_engine \
+            -p gpui_telegram_community \
             -p gpui_telegram_server \
             -p gpui_telegram_client \
             -p gpui_telegram_cli \
-            --lib
-          cargo nextest run --profile ci \
-            -p gpui_telegram_community --features storage \
-            --lib
-          cargo nextest run --profile ci \
-            -p fabushi_app \
-            -p fabushi_cli_shim \
-            -p fabushi_remote_daemon \
-            --bins
-          cargo nextest run --profile ci \
             -p atproto_core \
             -p atproto_pds \
             -p atproto_relay \
             -p bsky_appview \
             -p bsky_feedgen \
-            -p bsky_ozone
-          cargo nextest run --profile ci \
+            -p bsky_ozone \
+            --lib
+          # Unified bin + integration test sweep sharing the exact same feature superset & target/ci
+          cargo nextest run --profile ci --cargo-profile ci \
+            -p fabushi_app --bin gpui_telegram_desktop \
+            -p fabushi_cli_shim --bin fabushi-cli-shim \
+            -p fabushi_remote_daemon --bin fabushi-remote-daemon \
+            -p atproto_core --test data_model_crypto_interop --test lexicon_richtext_interop --test mst_repo_label_interop --test syntax_interop \
+            -p atproto_pds --test auth_sessions_admin --test proxy_raw_wellknown_bots --test repo_blobs_identity --test sync_firehose_ws \
+            -p atproto_relay --test admin_ratelimit_ssrf --test jetstream_ws --test pds_slurper_and_xrpc --test verify_commit_edge_cases \
+            -p bsky_appview --test appview_integration \
+            -p bsky_feedgen --test feedgen_integration \
+            -p bsky_ozone --test ozone_integration \
             -p fabushi_remote_engine --test engine_tests \
             -p gpui_telegram_proto --test proto_tests --test api_rpc_endpoints_tests \
             -p gpui_telegram_agent --test hermes_engine_tests --test community_tools_tests --test watch_runtime_tests \
             -p gpui_telegram_server --test db_pts_messaging_tests --test server_routes_auth_tests --test hermes_gateway_and_bot_bugfix_tests --test mcp_oauth_official_mcp_remote_assist_tests --test community_rest_auth_media_tests --test community_bot_api_hermes_ws_tests --test marketplace_connectors_real_e2e --test atproto_bluesky_server_fusion_tests \
             -p gpui_telegram_client --test auth_client_tests --test community_client_tests --test bluesky_atproto_client_e2e \
             -p gpui_telegram_cli --test cli_integration_tests --test openbot_cli_tests \
-            -p gpui_telegram_desktop --test tdesktop_full_parity_integration_tests --test desktop_views_tests --test desktop_text_input_ime_tests --test desktop_autoupdate_e2e_tests --test hermes_desktop_bugfix_tests --test remote_control_ui_tests --test community_shell_feed_tests --test community_views_full_tests --test bluesky_desktop_ui_e2e --test openbot_avatar_theme_tests --test openbot_ui_fusion_tests --test openbot_staged_progress_tests --test openbot_context_usage_tests --test orca_desktop_m5_tests --test native_bot_fusion_tests --test openbot_marketplace_alignment_tests --test muse_apple_ui_alignment_tests --test browser_sync_and_paste_tests
-          cargo check --workspace --lib --bins
-      - name: Report sccache Hit Statistics & Clean Temp Garbage
-        run: |
-          sccache --show-stats || true
-          python3 scripts/clean_build_garbage.py
+            -p gpui_telegram_desktop \
+              --test tdesktop_full_parity_integration_tests \
+              --test desktop_views_tests \
+              --test desktop_text_input_ime_tests \
+              --test desktop_autoupdate_e2e_tests \
+              --test hermes_desktop_bugfix_tests \
+              --test remote_control_ui_tests \
+              --test milestone_1_nav_calls_regression_tests \
+              --test community_shell_feed_tests \
+              --test community_views_full_tests \
+              --test bluesky_desktop_ui_e2e \
+              --test openbot_avatar_theme_tests \
+              --test openbot_ui_fusion_tests \
+              --test openbot_staged_progress_tests \
+              --test openbot_context_usage_tests \
+              --test orca_desktop_m5_tests \
+              --test native_bot_fusion_tests \
+              --test openbot_marketplace_alignment_tests \
+              --test muse_apple_ui_alignment_tests \
+              --test browser_sync_and_paste_tests
+          cargo check --profile ci --workspace --lib --bins
+      - name: Clean Temp Garbage
+        run: python3 scripts/clean_build_garbage.py
 
   macos-gpui-verify:
-    name: macOS Apple Silicon Turbo Check & Nextest (sccache)
+    name: macOS Apple Silicon Turbo Check & Nextest (workspace cache)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
       - name: Verify Metal Toolchain & Protobuf
         run: |
           xcrun -sdk macosx metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain || true
           command -v protoc >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install protobuf
           command -v cmake >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          shared-key: "macos-15-turbo-v1"
+          cache-workspace-crates: true
+          shared-key: "macos-15-turbo-v2"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Run Parallel Nextest & Workspace Binary Check on macOS
+      - name: Run Unified Parallel Nextest & Workspace Binary Check on macOS
         run: |
-          cargo nextest run --profile ci \
+          # Unified lib sweep sharing target/ci and gpui_telegram_server feature superset
+          cargo nextest run --profile ci --cargo-profile ci \
             -p bot-browser \
             -p browser-policy \
             -p opencode_core \
@@ -168,26 +216,28 @@ jobs:
             -p gpui_telegram_media \
             -p gpui_telegram_webrtc \
             -p gpui_telegram_agent \
+            -p gpui_telegram_community \
             -p gpui_telegram_server \
             -p gpui_telegram_client \
             -p gpui_telegram_cli \
-            --lib
-          cargo nextest run --profile ci \
-            -p gpui_telegram_community --features storage \
-            --lib
-          cargo nextest run --profile ci \
-            -p fabushi_app \
-            -p fabushi_cli_shim \
-            -p fabushi_remote_daemon \
-            --bins
-          cargo nextest run --profile ci \
             -p atproto_core \
             -p atproto_pds \
             -p atproto_relay \
             -p bsky_appview \
             -p bsky_feedgen \
-            -p bsky_ozone
-          cargo nextest run --profile ci \
+            -p bsky_ozone \
+            --lib
+          # Unified bin + integration test sweep sharing exact feature superset & target/ci
+          cargo nextest run --profile ci --cargo-profile ci \
+            -p fabushi_app --bin gpui_telegram_desktop \
+            -p fabushi_cli_shim --bin fabushi-cli-shim \
+            -p fabushi_remote_daemon --bin fabushi-remote-daemon \
+            -p atproto_core --test data_model_crypto_interop --test lexicon_richtext_interop --test mst_repo_label_interop --test syntax_interop \
+            -p atproto_pds --test auth_sessions_admin --test proxy_raw_wellknown_bots --test repo_blobs_identity --test sync_firehose_ws \
+            -p atproto_relay --test admin_ratelimit_ssrf --test jetstream_ws --test pds_slurper_and_xrpc --test verify_commit_edge_cases \
+            -p bsky_appview --test appview_integration \
+            -p bsky_feedgen --test feedgen_integration \
+            -p bsky_ozone --test ozone_integration \
             -p fabushi_remote_engine --test engine_tests \
             -p gpui_telegram_proto --test proto_tests --test api_rpc_endpoints_tests \
             -p gpui_telegram_media --test waveform_5bit_codec_roundtrip \
@@ -219,7 +269,7 @@ jobs:
               --test openbot_marketplace_alignment_tests \
               --test muse_apple_ui_alignment_tests \
               --test browser_sync_and_paste_tests
-          cargo check --workspace --lib --bins
+          cargo check --profile ci --workspace --lib --bins
           cargo build --profile ci --bin gpui_telegram_desktop --bin fabushi --bin fabushi-remote-daemon
       - uses: actions/upload-artifact@v4
         with:
@@ -229,39 +279,76 @@ jobs:
             target/ci/fabushi
             target/ci/fabushi-remote-daemon
           retention-days: 7
-      - name: Report sccache Hit Statistics & Clean Temp Garbage
-        run: |
-          sccache --show-stats || true
-          python3 scripts/clean_build_garbage.py
+      - name: Clean Temp Garbage
+        run: python3 scripts/clean_build_garbage.py
 
   windows-gpui-verify:
-    name: Windows x86_64 Turbo Check & Binary Build
+    name: Windows x86_64 Turbo Check & Binary Build (lld-link)
     runs-on: windows-latest
-    env:
-      RUSTC_WRAPPER: ""
-      SCCACHE_GHA_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
+      - name: Restore Deterministic Mtimes for inherited/packages/proto/generated
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, os, subprocess
+          base = "inherited/packages/proto/generated"
+          if os.path.isdir(base):
+              tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", base])
+              ts = 1704067200 + (int(hashlib.sha256(tree).hexdigest()[:8], 16) % 10_000_000)
+              for root, _dirs, files in os.walk(base, topdown=False):
+                  for name in files:
+                      os.utime(os.path.join(root, name), (ts, ts))
+                  os.utime(root, (ts, ts))
+              print(f"Normalized deterministic mtime={ts} across {base}")
+          PY
       - name: Setup Protobuf Compiler (protoc)
         uses: arduino/setup-protoc@v3
       - uses: dtolnay/rust-toolchain@stable
+      - name: Configure lld-link.exe Parallel Windows Linker
+        shell: pwsh
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          $llvmLld = 'C:\Program Files\LLVM\bin\lld-link.exe'
+          $binDir = Join-Path $env:RUNNER_TEMP 'lld-bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $lldDst = Join-Path $binDir 'lld-link.exe'
+          if (Test-Path -LiteralPath $rustLld) {
+            Copy-Item -LiteralPath $rustLld -Destination $lldDst -Force
+            Write-Host "Using rustup bundled rust-lld as lld-link.exe: $rustLld"
+          } elseif (Test-Path -LiteralPath $llvmLld) {
+            Copy-Item -LiteralPath $llvmLld -Destination $lldDst -Force
+            Write-Host "Using preinstalled LLVM lld-link.exe: $llvmLld"
+          } else {
+            Write-Host "::warning::lld-link.exe not found; falling back to default MSVC link.exe"
+          }
+          if (Test-Path -LiteralPath $lldDst) {
+            $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            & $lldDst --version
+          }
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          shared-key: "windows-latest-turbo-v1"
+          cache-workspace-crates: true
+          shared-key: "windows-latest-turbo-v2"
       - name: Check & Build Windows Desktop, Server & CLI Binaries
         shell: bash
         run: |
           set -euo pipefail
-          cargo check --workspace --lib --bins
-          cargo test --profile ci -p fabushi_app --bins
-          cargo test --profile ci -p fabushi_cli_shim --bins
-          cargo test --profile ci -p fabushi_remote_engine --test engine_tests
+          cargo check --profile ci --workspace --lib --bins
+          cargo test --profile ci \
+            -p gpui_telegram_community --features gpui_telegram_community/sqlite \
+            -p atproto_core \
+            -p fabushi_harness \
+            -p fabushi_ui_specs \
+            --lib
           cargo test --profile ci -p gpui_telegram_client --lib config::tests
-          cargo test --profile ci -p gpui_telegram_community --features sqlite --lib
-          cargo test --profile ci -p atproto_core --lib
-          cargo test --profile ci -p fabushi_harness --lib
-          cargo test --profile ci -p fabushi_ui_specs --lib
+          cargo test --profile ci \
+            -p fabushi_app --bin gpui_telegram_desktop \
+            -p fabushi_cli_shim --bin fabushi-cli-shim \
+            -p fabushi_remote_engine --test engine_tests
           cargo build --profile ci --bin gpui_telegram_desktop --bin fabushi --bin fabushi-cli-shim --bin fabushi-remote-daemon
       - name: Clean Temp Garbage
         shell: bash

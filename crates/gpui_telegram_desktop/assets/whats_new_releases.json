@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.53.0",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.53.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面重构全平台发布与持续集成（CI）构建管线，大幅缩短桌面端编译与发版耗时：调整发布配置为 `opt-level=2`、`lto=\"off\"` 与 `64-CGU` 并行代码生成，解除 11 个内部库 crate 的版本号联动缓存失效，在全平台构建步骤中统一确定性时间戳以消除增量构建误触发，并清理冗余的跨平台远程编译缓存路径。",
+            "实现全平台增量构建缓存跨版本复用与 10 秒级内置浏览器引擎复用：在 macOS、Linux、Windows 上启用 `main` 分支预热的 `rust-cache` 共享工作区缓存并新增定时预热工作流；当内置浏览器（CEF 156）编译输入未变化时直接校验并复用既有签名与 SHA-256 资产，跳过耗时的三端浏览器引擎重复编译。",
+            "细化各平台原生构建与打包加速：macOS 与 Windows 发版任务剥离服务端二进制以专注桌面端与守护进程构建，Windows 切换至 `lld-link` 链接器并采用高速 `lzma2/fast` 安装包压缩与多线程 `zstd` 归档，Linux 拆分桌面端与服务端编译链路并采用 `pigz` 并行压缩发布包。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 macOS 导航栏回归测试遗漏 `Scenes` 视图分支导致的编译错误。",
+            "修复 Windows NTFS 文件系统下原子写入重命名与并发读取偶发瞬时 `PermissionDenied`（OS 错误 5/32）的稳定性问题，增加有界退避重试而不吞没永久性错误。",
+            "修复 Linux CI 测试配置下大规模集成测试栈溢出问题，将测试运行线程与 Tokio 运行时栈空间提升至 16 MiB 并统一 CI 测试执行链路。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Overhauled cross-platform Release and CI build pipelines for drastically faster desktop compilation and release turnaround: tuned the release profile (`opt-level=2`, `lto=\"off\"`, `64-CGU` parallel codegen), decoupled 11 internal library crate versions to prevent cascading cache invalidation on version bumps, normalized deterministic `inherited/` timestamps across all platforms, and eliminated overhead from redundant remote compiler cache wrappers.",
+            "Enabled `main`-seeded cross-release `rust-cache` sharing and 10-second verified CEF 156 browser-engine reuse: added workspace crate caching with scheduled cache pre-warming on `main`, and introduced a compiled-input fingerprint check that verifies and reuses unchanged CEF 156 archives by exact size and SHA-256 instead of rebuilding all three platform engines.",
+            "Streamlined per-platform build and packaging stages: separated macOS and Windows release builds to focus on desktop and daemon binaries (dropping unnecessary server builds), adopted `lld-link` and faster `lzma2/fast` + multi-threaded `zstd` packaging on Windows, and split Linux desktop/server compilation with parallel `pigz` archive compression."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed a macOS compilation failure in the navigation regression test suite caused by a missing `Scenes` panel match arm.",
+            "Fixed intermittent Windows NTFS transient `PermissionDenied` (OS error 5/32) failures during atomic file rename and concurrent reads by adding bounded backoff retries while preserving permanent error propagation.",
+            "Fixed a Linux `--profile ci` stack overflow in the large agent integration test by raising the test thread and Tokio worker stack size to 16 MiB and consolidating CI test profiles."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.52.3",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.52.3",

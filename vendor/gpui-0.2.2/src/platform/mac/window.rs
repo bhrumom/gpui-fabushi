@@ -2634,7 +2634,8 @@ extern "C" fn insert_text(this: &Object, _: Sel, text: id, replacement_range: NS
             input_handler.replace_text_in_range(replacement_range, text)
         });
         {
-            let mut lock = get_window_state(this).lock();
+            let window_state = get_window_state(this);
+            let mut lock = window_state.lock();
             lock.did_mutate_input_handler = true;
             lock.request_frame_locked();
         }
@@ -2663,7 +2664,8 @@ extern "C" fn set_marked_text(
             input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
         });
         {
-            let mut lock = get_window_state(this).lock();
+            let window_state = get_window_state(this);
+            let mut lock = window_state.lock();
             lock.did_mutate_input_handler = true;
             lock.request_frame_locked();
         }
@@ -2672,7 +2674,8 @@ extern "C" fn set_marked_text(
 extern "C" fn unmark_text(this: &Object, _: Sel) {
     with_input_handler(this, |input_handler| input_handler.unmark_text());
     unsafe {
-        let mut lock = get_window_state(this).lock();
+        let window_state = get_window_state(this);
+        let mut lock = window_state.lock();
         lock.did_mutate_input_handler = true;
         lock.request_frame_locked();
     }

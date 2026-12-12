@@ -1,5 +1,32 @@
 [
   {
+    "version": "2.57.4",
+    "date": "2026-12-12",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 macOS 平台 `gpui` 窗口输入法回调（`insert_text` / `set_marked_text` / `unmark_text`）中的临时状态锁生命周期编译错误，恢复 macOS arm64 安装包与公证 DMG 发布流水线，并包含 v2.57.3 全部 GitHub 持久授权与自动续期修复。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed macOS `gpui` IME callback temporary lock lifetime compilation errors (`insert_text`, `set_marked_text`, `unmark_text`) to restore the macOS arm64 signed & notarized DMG release pipeline, shipping all v2.57.3 persistent GitHub OAuth refresh and keep-alive fixes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.57.3",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.57.3",

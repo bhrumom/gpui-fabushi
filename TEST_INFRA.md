@@ -5597,3 +5597,15 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all harness files ≤ 800 lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/`, `crates/browser-policy/`, and `apps/browser-engine/` 100% untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only).
+
+
+---
+
+### v2.57.4 — macOS `gpui` IME Lock Lifetime Release Unblock (2026-12-12, Append-Only)
+- **Scope**: Built atop `v2.57.3` (`66987b72`):
+  - Fixed 3 macOS-only Rust `E0716` temporary-value-dropped-while-borrowed errors introduced in `v2.57.2` inside `vendor/gpui-0.2.2/src/platform/mac/window.rs` (`insert_text`, `set_marked_text`, `unmark_text`) by binding `let window_state = get_window_state(this);` prior to `.lock()`.
+  - Lockstep bumped `v2.57.4` across `Cargo.toml`, `Cargo.lock` (17 workspace crates), macOS/Windows installers, and bilingual `whats_new_releases.json` so signed & notarized macOS arm64 DMG, Windows x64 installer, Linux x64 archive, and backend deployment all publish cleanly together with `v2.57.3` GitHub OAuth persistence fixes.
+- **Mandatory Delivery Guardrails (`v2.57.4`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions).

@@ -58,15 +58,15 @@ use crate::views::stage::selectable_text::{
 };
 use crate::views::stage::session_hud::{
     AgentMode, ExecutionLocationHudState, SessionHudAction, SessionHudState,
-    render_execution_location_popover, render_session_hud,
+    render_execution_location_popover,
 };
 use crate::views::stage::stage_bars::{
-    ChatSearchBarLayout, MuseStageHeaderProps, OpenBotHeaderProps, OpenBotModelPickerPopoverProps,
-    TopBarUiAction, compute_chat_search_bar_layout, render_muse_apple_stage_header,
-    render_openbot_conversation_header, render_openbot_model_picker_popover,
-    render_openbot_pinned_messages_popover, render_pinned_banner_46px,
-    render_scroll_to_bottom_fab, render_side_chats_popover, render_stage_more_menu_overlay,
-    render_stage_search_bar, render_stage_top_bar_with_group_ext,
+    ChatSearchBarLayout, MUSE_STAGE_BOT_HEADER_HEIGHT_PX, MuseStageHeaderProps, OpenBotHeaderProps,
+    OpenBotModelPickerPopoverProps, TopBarUiAction, compute_chat_search_bar_layout,
+    render_muse_apple_stage_header, render_openbot_conversation_header,
+    render_openbot_model_picker_popover, render_openbot_pinned_messages_popover,
+    render_pinned_banner_46px, render_scroll_to_bottom_fab, render_side_chats_popover,
+    render_stage_more_menu_overlay, render_stage_search_bar, render_stage_top_bar_with_group_ext,
     resolve_muse_side_chats_popover_top_y,
 };
 use crate::views::stage::stage_bubble::{
@@ -6104,7 +6104,15 @@ impl Render for ConversationStage {
                     .relative()
                     .size_full()
                     .px(px(12.0))
-                    .pt(px(if is_apple && !self.compact_floating_overlay { 104.0 } else { 14.0 }))
+                    .pt(px(if is_apple && !self.compact_floating_overlay {
+                        if self.is_bot_chat || self.active_fabushi_bot.is_some() {
+                            MUSE_STAGE_BOT_HEADER_HEIGHT_PX
+                        } else {
+                            104.0
+                        }
+                    } else {
+                        14.0
+                    }))
                     .pb(px(if is_apple { 34.0 } else { 46.0 }))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
@@ -7380,71 +7388,6 @@ impl Render for ConversationStage {
                     .children(comment_items),
             );
         } else {
-            if has_active_chat
-                && (self.is_bot_chat
-                    || self.active_fabushi_bot.is_some()
-                    || self.session_hud.execution_location.is_some()
-                    || !self.session_hud.model_label.is_empty())
-            {
-                root = root.child(render_session_hud(
-                    &self.session_hud,
-                    &self.palette,
-                    &self.lang_id,
-                    cx,
-                    |this, action, cx| {
-                        this.handle_session_hud_action(action, cx);
-                    },
-                ));
-                if let Some((is_amber, notice_text)) =
-                    detect_execution_surface_clarity_notice(
-                        self.session_hud.execution_location.as_ref(),
-                        &self.messages,
-                        &self.lang_id,
-                    )
-                {
-                    let is_dark = self.palette.mode.is_dark();
-                    let (dot_hex, bg_hex, fg_hex) = if is_amber {
-                        (
-                            0xF59E0Bu32,
-                            0xF59E0Bu32,
-                            if is_dark { 0xFCD34Du32 } else { 0xB45309u32 },
-                        )
-                    } else {
-                        (
-                            0x3B82F6u32,
-                            0x3B82F6u32,
-                            if is_dark { 0x93C5FDu32 } else { 0x1D4ED8u32 },
-                        )
-                    };
-                    root = root.child(
-                        div()
-                            .id("stage-execution-surface-clarity-strip")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(3.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(
-                                bg_hex,
-                                if is_dark { 0.14 } else { 0.09 },
-                            ))
-                            .border_b_1()
-                            .border_color(TdesktopThemePalette::rgba_with_alpha(
-                                bg_hex,
-                                if is_dark { 0.28 } else { 0.22 },
-                            ))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(dot_hex)))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(fg_hex))
-                                    .child(notice_text),
-                            ),
-                    );
-                }
-            }
             root = root.child(transcript);
         }
 
@@ -7701,11 +7644,7 @@ impl Render for ConversationStage {
             let has_inline_header = !self.external_header_hosted
                 && show_top_chrome
                 && !(self.select_mode_active || !self.selected_message_ids.is_empty());
-            let has_session_hud = self.active_comments_thread.is_none()
-                && (self.is_bot_chat
-                    || self.active_fabushi_bot.is_some()
-                    || self.session_hud.execution_location.is_some()
-                    || !self.session_hud.model_label.is_empty());
+            let has_session_hud = false;
             let top_y = resolve_muse_side_chats_popover_top_y(
                 self.stage_bounds_probe.get(),
                 self.transcript_bounds_probe.get(),
@@ -7762,7 +7701,7 @@ pub(crate) fn stage_now_ms() -> u64 {
 /// - Blue (`is_amber = false`) when the HUD is green `• 本机` yet the latest incoming bot bubble
 ///   came from the cloud server (e.g. triggered from mobile/web or earlier cloud turn) so a cloud
 ///   reply can never silently look like local execution.
-pub(crate) fn detect_execution_surface_clarity_notice(
+pub fn detect_execution_surface_clarity_notice(
     exec_loc: Option<&ExecutionLocationHudState>,
     messages: &[MessageItemModel],
     lang_id: &str,

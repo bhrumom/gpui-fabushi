@@ -1607,12 +1607,14 @@ pub const THREE_COL_STAGE_MIN_WIDTH_PX: f32 =
 pub const SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX: f32 = 300.0;
 /// Extra leftward drag distance (px) past the middle column's minimum width required to auto-enter right-tab Full View (`image_5.png` -> `image_6.png`).
 pub const SIDE_PANEL_FULLSCREEN_PULL_THRESHOLD_PX: f32 = 64.0;
-/// Avatar diameter (px) when resting at top-center of the chat stage header.
-pub const PROFILE_HEADER_AVATAR_PX: f32 = 50.0;
+/// Avatar diameter (px) when resting at top-center of the chat stage header (matches `MUSE_STAGE_BOT_AVATAR_PX`).
+pub const PROFILE_HEADER_AVATAR_PX: f32 =
+    crate::views::stage::stage_bars::MUSE_STAGE_BOT_AVATAR_PX;
 /// Avatar top offset (px) when resting at top-center of the chat stage header.
-pub const PROFILE_HEADER_AVATAR_TOP_Y: f32 = 8.0;
+pub const PROFILE_HEADER_AVATAR_TOP_Y: f32 =
+    crate::views::stage::stage_bars::MUSE_STAGE_BOT_HEADER_TOP_PAD_PX;
 /// Hero avatar diameter (px) when resting inside the normal-size edge-docked profile panel.
-pub const PROFILE_HERO_AVATAR_PX: f32 = 72.0;
+pub const PROFILE_HERO_AVATAR_PX: f32 = 92.0;
 /// Shrunk avatar diameter (px) when the profile card enters compact mode on shorter windows (`image_7.png`, `image_9.png`).
 pub const PROFILE_COMPACT_AVATAR_PX: f32 = 34.0;
 /// Further refined avatar diameter (px) in compact mode once scrolled down (`image_7.png`, `image_10.png`).
@@ -1867,13 +1869,25 @@ impl ProfileCardMotionState {
                 PROFILE_HERO_AVATAR_PX,
             )
         };
-        let start_top_y = PROFILE_HEADER_AVATAR_TOP_Y;
+        let is_bot_snap = self.avatar_snapshot.as_ref().map_or(true, |s| s.is_bot);
+        let is_group_snap = self.avatar_snapshot.as_ref().is_some_and(|s| s.is_group);
+        let start_top_y = if is_bot_snap {
+            PROFILE_HEADER_AVATAR_TOP_Y
+        } else {
+            8.0
+        };
+        let start_avatar_px = if is_bot_snap {
+            PROFILE_HEADER_AVATAR_PX
+        } else if is_group_snap {
+            44.0
+        } else {
+            46.0
+        };
         let p = self.eased_progress_at(now);
 
         let avatar_center_x = start_center_x + (end_center_x - start_center_x) * p;
         let avatar_top_y = start_top_y + (end_top_y - start_top_y) * p;
-        let avatar_size_px =
-            PROFILE_HEADER_AVATAR_PX + (end_avatar_px - PROFILE_HEADER_AVATAR_PX) * p;
+        let avatar_size_px = start_avatar_px + (end_avatar_px - start_avatar_px) * p;
         let card_slide_x = (1.0 - p) * 38.0;
         let card_opacity = p.clamp(0.0, 1.0);
 

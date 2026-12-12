@@ -1499,5 +1499,124 @@ fn per_bot_soul_and_memory_cards_open_right_sidebar_markdown_tabs_edit_persist_a
         });
 }
 
+#[test]
+fn dot_style_stage_removes_top_session_hud_and_enlarges_frameless_bot_avatar() {
+    use gpui_telegram_desktop::views::stage::stage_bars::{
+        MUSE_STAGE_BOT_AVATAR_PX, MUSE_STAGE_BOT_HEADER_HEIGHT_PX,
+        MUSE_STAGE_BOT_HEADER_TOP_PAD_PX, MUSE_STAGE_BOT_PILL_OVERLAP_PX,
+    };
 
+    // 1. Enlarged floating bot avatar geometry (80px container -> ~59px visible 3D silhouette
+    //    after PRISM_SAFE_MARGIN + 88% sprite framing), cleanly aligned with profile card flight.
+    assert!((MUSE_STAGE_BOT_AVATAR_PX - 80.0).abs() < f32::EPSILON);
+    assert!((MUSE_STAGE_BOT_HEADER_TOP_PAD_PX - 4.0).abs() < f32::EPSILON);
+    assert!((MUSE_STAGE_BOT_PILL_OVERLAP_PX - 10.0).abs() < f32::EPSILON);
+    assert!((MUSE_STAGE_BOT_HEADER_HEIGHT_PX - 128.0).abs() < f32::EPSILON);
+    assert!((PROFILE_HEADER_AVATAR_PX - MUSE_STAGE_BOT_AVATAR_PX).abs() < f32::EPSILON);
+    assert!((PROFILE_HEADER_AVATAR_TOP_Y - MUSE_STAGE_BOT_HEADER_TOP_PAD_PX).abs() < f32::EPSILON);
+    assert!(
+        PROFILE_HERO_AVATAR_PX > PROFILE_HEADER_AVATAR_PX,
+        "Profile card hero avatar ({PROFILE_HERO_AVATAR_PX}) must expand smoothly from stage header avatar ({PROFILE_HEADER_AVATAR_PX})"
+    );
 
+    // 2. Popover anchor geometry matches enlarged bot avatar without HUD offset.
+    let bot_idle_top_y = compute_muse_side_chats_popover_top_y(true, false, false, false);
+    assert!(
+        (bot_idle_top_y - (4.0 + 80.0 - 10.0 + 28.0)).abs() < 0.01,
+        "expected bot popover top_y = 102.0, got {bot_idle_top_y}"
+    );
+    let human_idle_top_y = compute_muse_side_chats_popover_top_y(false, false, false, false);
+    assert!(
+        (human_idle_top_y - (8.0 + 46.0 - 6.0 + 28.0)).abs() < 0.01,
+        "human DM popover top_y must remain 76.0, got {human_idle_top_y}"
+    );
+
+    // 3. Shared-element ProfileCardMotionState flight starts flush at (4.0, 80.0) for bots
+    //    and (8.0, 46.0) for human DMs, expanding to PROFILE_HERO_AVATAR_PX (92.0) on open.
+    let now = Instant::now();
+    let bot_snap = ProfileAvatarSnapshot {
+        chat_id: 77,
+        title: "Fabushi".into(),
+        initials: "F".into(),
+        avatar_url: None,
+        active_fabushi_bot: None,
+        is_bot: true,
+        is_group: false,
+        group_member_tiles: Vec::new(),
+        group_member_briefs: Vec::new(),
+        bot_activity_state: "idle".into(),
+        custom_photo: None,
+        style_flat: false,
+        expression: BloubExpression::Neutre,
+        avatar_color: 0x0A84FF,
+    };
+    let mut bot_motion = ProfileCardMotionState::default();
+    bot_motion.begin_open(bot_snap, now);
+    let frame_start = bot_motion.compute_frame_for_viewport(840.0, 800.0, true, now);
+    assert!((frame_start.avatar_size_px - 80.0).abs() < 0.01);
+    assert!((frame_start.avatar_top_y - 4.0).abs() < 0.01);
+    let frame_end = bot_motion.compute_frame_for_viewport(
+        840.0,
+        800.0,
+        true,
+        now + Duration::from_millis(PROFILE_OPEN_ANIM_MS + 20),
+    );
+    assert!((frame_end.avatar_size_px - PROFILE_HERO_AVATAR_PX).abs() < 0.01);
+
+    let dm_snap = ProfileAvatarSnapshot {
+        chat_id: 88,
+        title: "Alice".into(),
+        initials: "A".into(),
+        avatar_url: None,
+        active_fabushi_bot: None,
+        is_bot: false,
+        is_group: false,
+        group_member_tiles: Vec::new(),
+        group_member_briefs: Vec::new(),
+        bot_activity_state: String::new(),
+        custom_photo: None,
+        style_flat: false,
+        expression: BloubExpression::Neutre,
+        avatar_color: 0x34C759,
+    };
+    let mut dm_motion = ProfileCardMotionState::default();
+    dm_motion.begin_open(dm_snap, now);
+    let dm_start = dm_motion.compute_frame_for_viewport(840.0, 800.0, true, now);
+    assert!((dm_start.avatar_size_px - 46.0).abs() < 0.01);
+    assert!((dm_start.avatar_top_y - 8.0).abs() < 0.01);
+
+    // 4. ConversationStage::render must not mount the top Session HUD strip or clarity banner,
+    //    keeping the Dot-style full-bleed top fade cleanly above messages.
+    let stage_src = include_str!("../src/views/conversation_stage.rs");
+    assert!(
+        !stage_src.contains("render_session_hud("),
+        "ConversationStage::render must not mount top Session HUD bar"
+    );
+    assert!(
+        !stage_src.contains("\"stage-execution-surface-clarity-strip\""),
+        "ConversationStage::render must not mount execution clarity strip above transcript"
+    );
+    assert!(
+        stage_src.contains("MUSE_STAGE_BOT_HEADER_HEIGHT_PX"),
+        "ConversationStage scroll viewport must reserve MUSE_STAGE_BOT_HEADER_HEIGHT_PX for bot chats"
+    );
+
+    // 5. Floating Muse stage bot avatar must render framelessly at MUSE_STAGE_BOT_AVATAR_PX
+    //    without a circular dark box-shadow halo behind the 3D silhouette.
+    let bars_src = include_str!("../src/views/stage/stage_bars.rs");
+    let bot_arm_start = bars_src
+        .find("format!(\"muse-stage-bot:{chat_id_val}\")")
+        .expect("muse-stage-bot branch must exist in render_muse_apple_stage_header");
+    let bot_arm_end = bars_src[bot_arm_start..]
+        .find(".into_any_element()")
+        .expect("muse-stage-bot branch must terminate with into_any_element()");
+    let bot_arm = &bars_src[bot_arm_start..bot_arm_start + bot_arm_end];
+    assert!(
+        bot_arm.contains("MUSE_STAGE_BOT_AVATAR_PX"),
+        "muse-stage-bot branch must use MUSE_STAGE_BOT_AVATAR_PX"
+    );
+    assert!(
+        !bot_arm.contains(".rounded_full()") && !bot_arm.contains(".shadow("),
+        "muse-stage-bot wrapper must stay frameless without circular disc shadow: {bot_arm}"
+    );
+}

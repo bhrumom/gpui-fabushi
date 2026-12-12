@@ -3441,6 +3441,18 @@ pub fn format_muse_stage_name_pill_label(
     }
 }
 
+/// Prominent floating bot avatar container diameter (px) in the Muse / Dot stage header.
+/// Accounts for the 3D-SDF `PRISM_SAFE_MARGIN` (10%) + 88% sprite framing so the visible
+/// mascot silhouette renders at ~59px, matching the bold hero proportion in Dot.
+pub const MUSE_STAGE_BOT_AVATAR_PX: f32 = 80.0;
+/// Top padding (px) above the floating bot avatar container inside `#muse-stage-floating-header`.
+pub const MUSE_STAGE_BOT_HEADER_TOP_PAD_PX: f32 = 4.0;
+/// Upward tuck (px) of `#muse-name-topic-switcher` under the bot avatar's transparent safe margin
+/// so the name pill sits snugly beneath the visible 3D silhouette.
+pub const MUSE_STAGE_BOT_PILL_OVERLAP_PX: f32 = 10.0;
+/// Total height (px) of the top gradient fade scrim for bot chats in `#muse-stage-floating-header`.
+pub const MUSE_STAGE_BOT_HEADER_HEIGHT_PX: f32 = 128.0;
+
 /// Computes the vertical anchor (in px from stage top) where the centered topic-switcher
 /// hover bridge begins (touching the bottom edge of the name pill so cursor motion from
 /// the pill into the popover has zero dead gap).
@@ -3450,15 +3462,19 @@ pub fn compute_muse_side_chats_popover_top_y(
     is_thinking: bool,
     has_inline_header: bool,
 ) -> f32 {
-    let avatar_h = if is_group {
-        44.0
+    let (top_pad, avatar_h, pill_overlap) = if is_group {
+        (8.0, 44.0, 6.0)
     } else if is_bot {
-        50.0
+        (
+            MUSE_STAGE_BOT_HEADER_TOP_PAD_PX,
+            MUSE_STAGE_BOT_AVATAR_PX,
+            MUSE_STAGE_BOT_PILL_OVERLAP_PX,
+        )
     } else {
-        46.0
+        (8.0, 46.0, 6.0)
     };
     let pill_h = if is_thinking { 44.0 } else { 28.0 };
-    let base = 8.0 + avatar_h - 6.0 + pill_h;
+    let base = top_pad + avatar_h - pill_overlap + pill_h;
     if has_inline_header {
         base + 38.0
     } else {
@@ -3546,7 +3562,8 @@ pub struct MuseStageHeaderProps<'a> {
 }
 
 /// Renders the Muse / Dot / Apple Messages style floating centered avatar header with:
-/// - Centered prominent 48–50px avatar (clicking opens the floating Assistant / Peer Profile card),
+/// - Centered prominent frameless 80px bot avatar (~59px visible 3D silhouette; clicking opens
+///   the floating Assistant / Peer Profile card),
 /// - Frosted name pill directly beneath the avatar acting as the topic switcher entry
 ///   (hovering or clicking pops up the centered Main Chat / Side Chats switcher; shows `name/topic`
 ///   whenever switched to a non-main chat topic).
@@ -3568,9 +3585,27 @@ pub fn render_muse_apple_stage_header<V: 'static>(
     let sub_lower = props.subtitle.to_ascii_lowercase();
     let is_online = sub_lower == "online" || props.subtitle == "在线";
     let canvas_bg = ob.bg_canvas();
-    let fade_top = TdesktopThemePalette::rgba_with_alpha(palette.stage_bg, 0.94);
+    let fade_top = TdesktopThemePalette::rgba_with_alpha(
+        palette.stage_bg,
+        if is_dark { 0.96 } else { 0.95 },
+    );
     let fade_bottom = TdesktopThemePalette::rgba_with_alpha(palette.stage_bg, 0.0);
     let hover_key = format!("muse-stage-avatar:{chat_id_val}");
+    let header_h = if is_bot {
+        MUSE_STAGE_BOT_HEADER_HEIGHT_PX
+    } else {
+        100.0
+    };
+    let header_top_pad = if is_bot {
+        MUSE_STAGE_BOT_HEADER_TOP_PAD_PX
+    } else {
+        8.0
+    };
+    let pill_overlap_px = if is_bot {
+        MUSE_STAGE_BOT_PILL_OVERLAP_PX
+    } else {
+        6.0
+    };
 
     let avatar_el: AnyElement = if is_group {
         let (members, agents) = build_channel_avatar_inputs(
@@ -3600,7 +3635,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
             Some(&hover_key),
             props.active_fabushi_bot,
             &fallback_seed,
-            52.0,
+            MUSE_STAGE_BOT_AVATAR_PX,
             mood,
             activity,
             is_thinking,
@@ -3609,16 +3644,9 @@ pub fn render_muse_apple_stage_header<V: 'static>(
             is_dark,
         );
         div()
-            .w(px(52.0))
-            .h(px(52.0))
+            .w(px(MUSE_STAGE_BOT_AVATAR_PX))
+            .h(px(MUSE_STAGE_BOT_AVATAR_PX))
             .flex_shrink_0()
-            .rounded_full()
-            .shadow(vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, if is_dark { 0.34 } else { 0.12 }),
-                offset: point(px(0.0), px(3.0)),
-                blur_radius: px(10.0),
-                spread_radius: px(0.0),
-            }])
             .child(avatar)
             .into_any_element()
     } else {
@@ -3754,7 +3782,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
         .top(px(0.0))
         .left(px(0.0))
         .right(px(0.0))
-        .h(px(100.0))
+        .h(px(header_h))
         .bg(linear_gradient(
             180.0,
             linear_color_stop(fade_top, 0.0),
@@ -3763,7 +3791,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(8.0))
+        .pt(px(header_top_pad))
         // Centered Muse / Apple Messages avatar + frosted name/topic switcher pill
         // (hidden while avatar moves to/lives in right-edge profile panel)
         .when(!props.hide_center_avatar, |hdr| {
@@ -3800,7 +3828,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                         div()
                             .id("muse-name-topic-switcher")
                             .relative()
-                            .mt(px(-6.0))
+                            .mt(px(-pill_overlap_px))
                             .px(px(12.0))
                             .py(px(3.0))
                             .max_w(px(300.0))

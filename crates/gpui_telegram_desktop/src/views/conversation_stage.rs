@@ -799,6 +799,9 @@ pub enum StageAction {
     RefreshAndActivateAiProvider(String),
     RefreshAllAiProviders,
     ToggleProfilePopover(bool),
+    InspectGroupMember {
+        user_id: u64,
+    },
     CompactActiveContext,
     StartFreshBotChat,
     // M4 Forum Topics & Linked Channel Discussion Comments (TD-F18, TD-F19)
@@ -1201,7 +1204,9 @@ pub struct ConversationStage {
     pub expanded_long_msg_ids: HashSet<u64>,
     pub scroll_rail_hovered: bool,
     pub scroll_rail_hovered_turn_idx: Option<usize>,
+    pub peer_user_id: Option<u64>,
     pub group_member_briefs: Vec<ChannelAgentBrief>,
+    pub group_header_members: Vec<crate::components::avatar::GroupHeaderMemberInfo>,
     pub chat_custom_colors: HashMap<u64, String>,
     pub chat_bg_tint_hex: Option<String>,
     pub explicit_bubble_accent_hex: Option<String>,
@@ -1489,7 +1494,9 @@ impl ConversationStage {
             expanded_long_msg_ids: HashSet::new(),
             scroll_rail_hovered: false,
             scroll_rail_hovered_turn_idx: None,
+            peer_user_id: None,
             group_member_briefs: Vec::new(),
+            group_header_members: Vec::new(),
             chat_custom_colors: HashMap::new(),
             chat_bg_tint_hex: None,
             explicit_bubble_accent_hex: None,
@@ -2639,8 +2646,19 @@ impl ConversationStage {
         self.group_member_tiles = tiles;
     }
 
+    pub fn set_peer_user_id(&mut self, peer_user_id: Option<u64>) {
+        self.peer_user_id = peer_user_id.filter(|&id| id > 0);
+    }
+
     pub fn set_group_member_briefs(&mut self, briefs: Vec<ChannelAgentBrief>) {
         self.group_member_briefs = briefs;
+    }
+
+    pub fn set_group_header_members(
+        &mut self,
+        members: Vec<crate::components::avatar::GroupHeaderMemberInfo>,
+    ) {
+        self.group_header_members = members;
     }
 
     pub fn set_bot_hues_map(&mut self, map: HashMap<u64, String>) {
@@ -4317,8 +4335,10 @@ impl ConversationStage {
         self.room_agent_states.clear();
         self.pending_stage_action = None;
         self.permission_dock.sync_requests(Vec::new());
+        self.peer_user_id = None;
         self.group_member_tiles.clear();
         self.group_member_briefs.clear();
+        self.group_header_members.clear();
         self.bot_hues_by_user_id.clear();
         self.bot_avatar_specs_by_user_id.clear();
         self.clear_all_bot_card_drafts();
@@ -4625,8 +4645,10 @@ impl ConversationStage {
             self.active_bot_card_field = None;
             self.bot_assist_ime_preedit = None;
             self.pending_bot_assist_action = None;
+            self.peer_user_id = None;
             self.group_member_tiles.clear();
             self.group_member_briefs.clear();
+            self.group_header_members.clear();
             self.permission_dock.sync_requests(Vec::new());
             self.draft_side_chat = false;
             self.thread_tabs = self
@@ -6693,6 +6715,7 @@ impl Render for ConversationStage {
                     .then(|| self.format_bot_activity_label());
                     let muse_props = MuseStageHeaderProps {
                         chat_id: self.active_chat_id,
+                        peer_user_id: self.peer_user_id,
                         title: &self.chat_title,
                         subtitle: &self.chat_subtitle,
                         initials: &self.chat_avatar_initials,
@@ -6702,6 +6725,7 @@ impl Render for ConversationStage {
                         is_group_chat,
                         group_member_tiles: group_tiles,
                         group_member_briefs: &self.group_member_briefs,
+                        group_header_members: &self.group_header_members,
                         bot_activity_state: &self.bot_activity_state,
                         bot_activity_label: formatted_activity_label.as_deref(),
                         active_thread_label,

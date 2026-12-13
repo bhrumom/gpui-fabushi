@@ -942,6 +942,17 @@ impl ConversationStage {
                     crate::views::conversation_stage::StageAction::ToggleProfilePopover(false),
                 );
             }
+            TopBarUiAction::InspectGroupMember { user_id } => {
+                self.close_execution_popover();
+                self.more_menu_open = false;
+                self.pinned_popover_open = false;
+                self.model_picker_open = false;
+                self.context_popover_open = false;
+                self.close_side_chats_popover();
+                self.pending_stage_action = Some(
+                    crate::views::conversation_stage::StageAction::InspectGroupMember { user_id },
+                );
+            }
             TopBarUiAction::ToggleContextUsagePopover => {
                 self.close_execution_popover();
                 self.more_menu_open = false;

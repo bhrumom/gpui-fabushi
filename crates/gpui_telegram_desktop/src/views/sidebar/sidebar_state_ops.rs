@@ -1509,6 +1509,7 @@ impl ChatSidebar {
         self.bot_execution_states.remove(&id);
         self.bot_fabushi_visuals.remove(&id);
         self.group_member_briefs.remove(&id);
+        self.peer_user_ids.remove(&id);
         if self.active_chat_id == Some(id) {
             self.clear_selection();
         } else if let Some(sel) = self.active_chat_id {
@@ -1626,6 +1627,7 @@ impl ChatSidebar {
                 .get(&item.id)
                 .cloned()
                 .unwrap_or_default(),
+            peer_user_id: self.peer_user_ids.get(&item.id).copied(),
             fabushi_shape: fabushi_vis.as_ref().map(|(s, _)| s.clone()),
             fabushi_color: fabushi_vis.as_ref().map(|(_, c)| *c),
             grok_avatar,

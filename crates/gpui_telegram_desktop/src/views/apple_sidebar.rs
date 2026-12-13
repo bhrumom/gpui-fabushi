@@ -467,6 +467,7 @@ pub struct AppleAppSidebar {
     pub community_unread_count: u32,
     pub creations_count: usize,
     pub pending_review_count: usize,
+    pub account_user_id: Option<u64>,
     pub account_name: String,
     pub account_initials: String,
     pub account_avatar_path: Option<String>,
@@ -518,6 +519,7 @@ impl AppleAppSidebar {
             community_unread_count: 0,
             creations_count: 0,
             pending_review_count: 0,
+            account_user_id: None,
             account_name: String::new(),
             account_initials: String::new(),
             account_avatar_path: None,
@@ -583,6 +585,7 @@ impl AppleAppSidebar {
         self.community_unread_count = 0;
         self.creations_count = 0;
         self.pending_review_count = 0;
+        self.account_user_id = None;
         self.account_name.clear();
         self.account_initials.clear();
         self.account_avatar_path = None;
@@ -846,6 +849,10 @@ impl AppleAppSidebar {
         self.is_connected = is_connected;
     }
 
+    pub fn set_account_user_id(&mut self, user_id: Option<u64>) {
+        self.account_user_id = user_id.filter(|&id| id > 0);
+    }
+
     pub fn set_account_avatar_path(&mut self, path: Option<String>) {
         self.account_avatar_path = path.filter(|p| !p.trim().is_empty());
     }
@@ -1099,13 +1106,16 @@ impl Render for AppleAppSidebar {
         let show_account_tip = !self.more_menu_open
             && !self.help_menu_open
             && self.hovered_tooltip.as_ref() == Some(&account_label);
-        let account_seed = if !self.account_name.trim().is_empty() {
-            self.account_name.trim().to_string()
-        } else if !self.account_initials.trim().is_empty() {
-            self.account_initials.trim().to_string()
+        let fallback_name = if !self.account_name.trim().is_empty() {
+            self.account_name.as_str()
         } else {
-            "fabushi-workspace".to_string()
+            self.account_initials.as_str()
         };
+        let account_seed = crate::components::avatar::canonical_user_avatar_seed(
+            self.account_user_id.unwrap_or(0),
+            fallback_name,
+            None,
+        );
         let account_logo_tile_px = layout.bottom_items.account_tile_px;
 
         let is_zh = self.language_id.starts_with("zh");

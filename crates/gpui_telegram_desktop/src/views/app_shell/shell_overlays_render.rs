@@ -3732,7 +3732,101 @@ impl AppShell {
                         )
                     })
                     .when(is_authenticated, |col| {
-                        col.child(menu_row(
+                        let uid = self.session_sync.user_id.unwrap_or(0);
+                        let (acc_name, acc_uname, acc_photo) = {
+                            let r = self.nav_rail.read(cx);
+                            let name = if !r.account_name.trim().is_empty() {
+                                r.account_name.clone()
+                            } else if let Some(u) = self.session_sync.username.as_deref().filter(|s| !s.trim().is_empty()) {
+                                u.trim().to_string()
+                            } else {
+                                tr_str(lang, "我的账号", "My Account").to_string()
+                            };
+                            let uname = self
+                                .session_sync
+                                .username
+                                .as_deref()
+                                .map(|u| u.trim().trim_start_matches('@'))
+                                .filter(|u| !u.is_empty())
+                                .map(|u| format!("@{u}"));
+                            let photo = self
+                                .session_sync
+                                .my_avatar_media_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(crate::views::stage::rich_meta::lookup_local_media_path)
+                                .map(|p| p.display().to_string());
+                            (name, uname, photo)
+                        };
+                        let id_sub = acc_uname
+                            .clone()
+                            .unwrap_or_else(|| if uid > 0 { format!("ID {uid}") } else { String::new() });
+                        col.child(
+                            div()
+                                .id("account-popover-identity-header")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .hover(move |s| s.bg(rgb(pal.menu_hover_bg)))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.sidebar.update(cx, |s, scx| {
+                                            s.is_account_popover_open = false;
+                                            scx.notify();
+                                        });
+                                        this.handle_main_menu_command(MainMenuCommand::MyProfile, cx);
+                                    }),
+                                )
+                                .child(crate::components::avatar::render_canonical_user_avatar(
+                                    uid,
+                                    &acc_name,
+                                    self.session_sync.username.as_deref(),
+                                    acc_photo.as_deref(),
+                                    32.0,
+                                    is_dark,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(pal.text_primary))
+                                                .child(acc_name),
+                                        )
+                                        .when(!id_sub.is_empty(), |c| {
+                                            c.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(pal.text_secondary))
+                                                    .child(id_sub),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mx(px(8.0))
+                                .h(px(1.0))
+                                .my(px(4.0))
+                                .bg(pal.separator_rgba()),
+                        )
+                        .child(menu_row(
                             "account-popover-profile",
                             IconName::ContactsUsers,
                             tr_str(lang, "个人资料", "Profile"),

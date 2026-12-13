@@ -1772,10 +1772,12 @@ impl AppShell {
                         )
                     })
                     .hash(&mut h);
+                s.peer_user_id.hash(&mut h);
                 s.is_bot_chat.hash(&mut h);
                 s.is_effective_group_chat().hash(&mut h);
-                s.group_member_tiles.len().hash(&mut h);
-                s.group_member_briefs.len().hash(&mut h);
+                s.group_member_tiles.hash(&mut h);
+                s.group_member_briefs.hash(&mut h);
+                s.group_header_members.hash(&mut h);
                 s.bot_activity_state.hash(&mut h);
                 s.bot_activity_detail.hash(&mut h);
                 s.active_thread_id.hash(&mut h);
@@ -2410,6 +2412,8 @@ impl AppShell {
                 i.floating_card_height_px.to_bits().hash(&mut h);
                 i.floating_card_compact.hash(&mut h);
                 i.floating_hero_avatar_hidden.hash(&mut h);
+                i.channel_owner_user_id.hash(&mut h);
+                i.selected_group_member_id.hash(&mut h);
                 i.bot_busy_mode.hash(&mut h);
                 i.bot_is_busy.hash(&mut h);
                 pending
@@ -2977,6 +2981,7 @@ impl AppShell {
                                     2200,
                                     cx,
                                 );
+                                s.refresh_my_avatar_across_groups(cx);
                                 s.refresh_settings_truth(cx);
                             }
                             Err(e) => {

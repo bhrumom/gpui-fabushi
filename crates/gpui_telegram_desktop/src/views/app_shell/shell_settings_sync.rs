@@ -710,6 +710,7 @@ impl AppShell {
                                             si.sync_avatar(Some(fid), Some(path_s));
                                             sicx.notify();
                                         });
+                                        s.refresh_my_avatar_across_groups(cx);
                                     }
                                 }
                             },

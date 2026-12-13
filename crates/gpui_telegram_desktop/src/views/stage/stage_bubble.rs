@@ -3065,7 +3065,24 @@ pub fn render_message_row_openbot<V: 'static>(
                             palette.mode.is_dark(),
                         )
                         .into_any_element()
+                    } else if is_apple {
+                        crate::components::avatar::render_canonical_user_avatar_interactive(
+                            format!("bubble-sender:{msg_id}"),
+                            Some(&sender_hover_key),
+                            sender_uid,
+                            &msg.sender_name,
+                            None,
+                            meta.and_then(|m| m.avatar_url.as_deref()),
+                            av_size,
+                            false,
+                            palette.mode.is_dark(),
+                        )
+                        .into_any_element()
                     } else {
+                        let resolved_photo = meta
+                            .and_then(|m| m.avatar_url.as_deref())
+                            .and_then(|u| crate::views::stage::rich_meta::resolve_image_source(u, None));
+                        let has_photo = resolved_photo.is_some();
                         div()
                             .w(px(av_size))
                             .h(px(av_size))
@@ -3075,10 +3092,13 @@ pub fn render_message_row_openbot<V: 'static>(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(if is_apple { 12.0 } else { 12.0 }))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xFFFFFF))
-                            .when(meta.and_then(|m| m.avatar_url.as_ref()).is_none(), |a| {
+                            .when_some(resolved_photo, |a, src| {
+                                a.child(img(src).w(px(av_size)).h(px(av_size)).object_fit(ObjectFit::Cover))
+                            })
+                            .when(!has_photo, |a| {
                                 a.child(msg.avatar_initials.clone())
                             })
                             .into_any_element()

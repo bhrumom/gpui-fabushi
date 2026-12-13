@@ -282,6 +282,7 @@ pub struct SidebarDialogMeta {
     pub is_bot: bool,
     pub is_group: bool,
     pub group_member_briefs: Vec<ChannelAgentBrief>,
+    pub peer_user_id: Option<u64>,
     pub fabushi_shape: Option<String>,
     pub fabushi_color: Option<u32>,
     pub grok_avatar: Option<BotGrokAvatarVisual>,
@@ -1101,7 +1102,22 @@ pub(crate) fn render_dialog_avatar_with_interactive_options(
                 circle_base(bg_hex).child(tg_icon(IconName::BotRobot, bot_icon_px, 0xFFFFFF))
             }
             DialogAvatarKind::ClassicInitials { bg_hex, initials } => {
-                circle_base(bg_hex).child(initials)
+                if is_openbot && !meta.is_saved_messages && !meta.is_group {
+                    let _ = (bg_hex, initials);
+                    crate::components::avatar::render_canonical_user_avatar_interactive(
+                        &instance_key,
+                        hover_group_key,
+                        meta.peer_user_id.unwrap_or(0),
+                        &item.peer_name,
+                        None,
+                        None,
+                        avatar_size_px,
+                        false,
+                        is_dark,
+                    )
+                } else {
+                    circle_base(bg_hex).child(initials)
+                }
             }
         }
     };

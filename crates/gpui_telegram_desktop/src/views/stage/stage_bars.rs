@@ -86,6 +86,9 @@ pub enum TopBarUiAction {
     ClearSideChatsSearch,
     ToggleProfilePopover,
     DismissProfilePopover,
+    InspectGroupMember {
+        user_id: u64,
+    },
     ToggleContextUsagePopover,
     ContextPopoverAction(crate::views::openbot::ContextPopoverUiAction),
     // M4 In-chat filtered search actions (TD-F45)
@@ -2272,38 +2275,26 @@ pub fn render_openbot_conversation_header<V: 'static>(
         )
         .into_any_element()
     } else {
-        let pid = chat_id_val as i64;
-        let (grad_top, grad_bot) = palette.peer_avatar_gradient(pid);
-        let img_src = props.avatar_url.and_then(|u| resolve_image_source(u, None));
+        let human_avatar = crate::components::avatar::render_canonical_user_avatar_interactive(
+            format!("stage-header-peer:{chat_id_val}"),
+            Some(&header_hover_key),
+            0,
+            props.title,
+            None,
+            props.avatar_url,
+            20.0,
+            false,
+            is_dark,
+        );
         div()
             .relative()
             .w(px(20.0))
             .h(px(20.0))
             .flex_shrink_0()
-            .child(
-                div()
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgb(grad_top), 0.0),
-                        linear_color_stop(rgb(grad_bot), 1.0),
-                    ))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when_some(img_src, |el, src| {
-                        el.child(img(src).size_full().object_fit(ObjectFit::Cover))
-                    })
-                    .when(props.avatar_url.map_or(true, |u| u.trim().is_empty()), |el| {
-                        el.text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .child(props.initials.to_string())
-                    }),
-            )
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(human_avatar)
             .when(is_online, |el| {
                 el.child(
                     div()
@@ -2332,6 +2323,7 @@ pub fn render_openbot_conversation_header<V: 'static>(
     let title_inner = div()
         .id("topbar-peer-header")
         .relative()
+        .occlude()
         .h(px(layout.title_btn_height_px))
         .max_w(px(340.0))
         .px(px(10.0))
@@ -3630,6 +3622,7 @@ pub fn render_muse_stage_top_fade_scrim(
 /// Props for the Muse / Apple Messages style centered floating avatar header inside `ConversationStage`.
 pub struct MuseStageHeaderProps<'a> {
     pub chat_id: Option<u64>,
+    pub peer_user_id: Option<u64>,
     pub title: &'a str,
     pub subtitle: &'a str,
     pub initials: &'a str,
@@ -3639,6 +3632,7 @@ pub struct MuseStageHeaderProps<'a> {
     pub is_group_chat: bool,
     pub group_member_tiles: Option<&'a [(String, u32)]>,
     pub group_member_briefs: &'a [ChannelAgentBrief],
+    pub group_header_members: &'a [crate::components::avatar::GroupHeaderMemberInfo],
     pub bot_activity_state: &'a str,
     pub bot_activity_label: Option<&'a str>,
     pub active_thread_label: Option<&'a str>,
@@ -3674,27 +3668,185 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
         6.0
     };
 
+    let a_member_click = on_action.clone();
     let avatar_el: AnyElement = if is_group {
-        let (members, agents) = build_channel_avatar_inputs(
-            chat_id_val,
-            props.group_member_tiles,
-            props.group_member_briefs,
-        );
-        let img_url = props.avatar_url.filter(|u| !u.trim().is_empty());
-        crate::components::avatar::render_channel_avatar_with_hover(
-            &members,
-            &agents,
-            ChannelAvatarLayout::Row,
-            None,
-            img_url,
-            false,
-            44.0,
-            None,
-            is_dark,
-            0.0,
-            Some(&hover_key),
-        )
-        .into_any_element()
+        let img_url = props
+            .avatar_url
+            .filter(|u| crate::components::avatar::is_usable_custom_avatar_url(u));
+        if img_url.is_none() && !props.group_header_members.is_empty() {
+            let slot_px = 46.0_f32;
+            let cutout_rgb = if is_dark { 0x1C1C1E } else { 0xF5F5F7 };
+            let shown_members: Vec<&crate::components::avatar::GroupHeaderMemberInfo> =
+                props.group_header_members.iter().take(4).collect();
+            let shown_count = shown_members.len();
+            let mut row = div().flex().items_center().h(px(slot_px));
+            for (idx, member) in shown_members.into_iter().enumerate() {
+                let uid = member.user_id;
+                let m_hover_key = format!("muse-stage-group-member:{chat_id_val}:{uid}");
+                let m_hover_cb = m_hover_key.clone();
+                let a_click = a_member_click.clone();
+                let has_custom_photo = member
+                    .brief
+                    .avatar_url
+                    .as_deref()
+                    .is_some_and(crate::components::avatar::is_usable_custom_avatar_url);
+                let border_px = if has_custom_photo && shown_count >= 2 {
+                    2.0
+                } else {
+                    0.0
+                };
+                let inner_px = (slot_px - 2.0 * border_px).max(16.0);
+                let overlap_px = if has_custom_photo { -10.0 } else { -7.0 };
+                let (resolved_seed, resolved_prism, resolved_candy) =
+                    crate::components::avatar::resolve_channel_brief_avatar_style(
+                        Some(&member.brief),
+                        &member.brief.id,
+                    );
+                let mut p = crate::components::bloub_avatar::AgentAvatarProps::new(resolved_seed)
+                    .with_size(inner_px)
+                    .with_hue_and_color(
+                        member.brief.avatar_hue,
+                        member.brief.avatar_color.clone(),
+                    )
+                    .with_prism_override(resolved_prism)
+                    .with_candy_override(resolved_candy)
+                    .with_url(member.brief.avatar_url.clone())
+                    .with_allow_hover_face(true);
+                p.cutout_ring = None;
+                p.dark_scheme = is_dark;
+                let cell_key = format!("muse-group-member|{chat_id_val}|{idx}|{uid}");
+                let face_el = crate::components::bloub_avatar::render_live_agent_avatar(
+                    crate::components::bloub_avatar::LiveAvatarSpec::new(cell_key, p)
+                        .with_optional_hover_group(Some(m_hover_key))
+                        .with_prism(resolved_prism)
+                        .with_candy(resolved_candy),
+                );
+                let hover_halo = TdesktopThemePalette::rgba_with_alpha(
+                    palette.accent,
+                    if is_dark { 0.20 } else { 0.14 },
+                );
+                row = row.child(
+                    div()
+                        .id(("topbar-group-member-avatar", uid))
+                        .relative()
+                        .w(px(slot_px))
+                        .h(px(slot_px))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .occlude()
+                        .rounded_full()
+                        .hover(move |s| s.bg(hover_halo))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(idx > 0, |el| el.ml(px(overlap_px)))
+                        .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
+                            if crate::components::bloub_avatar::set_live_avatar_group_hover(
+                                &m_hover_cb,
+                                *hovered,
+                            ) {
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_click(
+                                    this,
+                                    TopBarUiAction::InspectGroupMember { user_id: uid },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(slot_px))
+                                .h(px(slot_px))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(has_custom_photo, |el| {
+                                    el.rounded_full().overflow_hidden().when(
+                                        border_px > 0.0,
+                                        |c| {
+                                            c.bg(rgb(cutout_rgb))
+                                                .border(px(border_px))
+                                                .border_color(rgb(cutout_rgb))
+                                        },
+                                    )
+                                })
+                                .child(face_el),
+                        )
+                        .when(member.is_owner, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(0.0))
+                                    .right(px(0.0))
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded_full()
+                                    .bg(rgb(0xF5A623))
+                                    .border(px(1.5))
+                                    .border_color(canvas_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(8.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child("★"),
+                            )
+                        }),
+                );
+            }
+            if props.group_header_members.len() > 4 {
+                let extra = props.group_header_members.len() - 4;
+                row = row.child(
+                    div()
+                        .ml(px(-4.0))
+                        .px(px(6.0))
+                        .h(px(22.0))
+                        .rounded_full()
+                        .bg(if is_dark {
+                            rgb(0x2E2E34)
+                        } else {
+                            rgb(0xE2E2E8)
+                        })
+                        .border_1()
+                        .border_color(canvas_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(format!("+{extra}")),
+                );
+            }
+            row.into_any_element()
+        } else {
+            let (members, agents) = build_channel_avatar_inputs(
+                chat_id_val,
+                props.group_member_tiles,
+                props.group_member_briefs,
+            );
+            crate::components::avatar::render_channel_avatar_with_hover(
+                &members,
+                &agents,
+                ChannelAvatarLayout::Row,
+                None,
+                img_url,
+                false,
+                46.0,
+                None,
+                is_dark,
+                0.0,
+                Some(&hover_key),
+            )
+            .into_any_element()
+        }
     } else if is_bot {
         let fallback_seed = format!("bot_{}_{}", chat_id_val, props.title);
         let avatar = super::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
@@ -3717,40 +3869,26 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
             .child(avatar)
             .into_any_element()
     } else {
-        let pid = chat_id_val as i64;
-        let (grad_top, grad_bot) = palette.peer_avatar_gradient(pid);
-        let img_src = props.avatar_url.and_then(|u| resolve_image_source(u, None));
+        let human_avatar = crate::components::avatar::render_canonical_user_avatar_interactive(
+            format!("muse-stage-peer:{chat_id_val}"),
+            Some(&hover_key),
+            props.peer_user_id.unwrap_or(0),
+            props.title,
+            None,
+            props.avatar_url,
+            46.0,
+            true,
+            is_dark,
+        );
         div()
             .relative()
             .w(px(46.0))
             .h(px(46.0))
             .flex_shrink_0()
-            .child(
-                div()
-                    .w(px(46.0))
-                    .h(px(46.0))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(ob.border_strong_hairline())
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgb(grad_top), 0.0),
-                        linear_color_stop(rgb(grad_bot), 1.0),
-                    ))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when_some(img_src, |el, src| {
-                        el.child(img(src).size_full().object_fit(ObjectFit::Cover))
-                    })
-                    .when(props.avatar_url.map_or(true, |u| u.trim().is_empty()), |el| {
-                        el.text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .child(props.initials.to_string())
-                    }),
-            )
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(human_avatar)
             .when(is_online, |el| {
                 el.child(
                     div()
@@ -3851,6 +3989,7 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
             div()
                 .id("topbar-peer-header")
                 .cursor_pointer()
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4069,6 +4208,7 @@ pub fn render_muse_top_chrome_floating_avatar<V: 'static>(
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopChromeAvatarSnapshot {
     pub chat_id: Option<u64>,
+    pub peer_user_id: Option<u64>,
     pub title: String,
     pub subtitle: String,
     pub initials: String,
@@ -4078,6 +4218,7 @@ pub struct TopChromeAvatarSnapshot {
     pub is_group_chat: bool,
     pub group_member_tiles: Vec<(String, u32)>,
     pub group_member_briefs: Vec<ChannelAgentBrief>,
+    pub group_header_members: Vec<crate::components::avatar::GroupHeaderMemberInfo>,
     pub bot_activity_state: String,
     pub bot_activity_label: Option<String>,
     pub active_thread_label: Option<String>,
@@ -4099,6 +4240,7 @@ impl TopChromeAvatarSnapshot {
     pub fn matches_borrowed(
         &self,
         chat_id: Option<u64>,
+        peer_user_id: Option<u64>,
         title: &str,
         subtitle: &str,
         initials: &str,
@@ -4108,6 +4250,7 @@ impl TopChromeAvatarSnapshot {
         is_group_chat: bool,
         group_member_tiles: &[(String, u32)],
         group_member_briefs: &[ChannelAgentBrief],
+        group_header_members: &[crate::components::avatar::GroupHeaderMemberInfo],
         bot_activity_state: &str,
         bot_activity_label: Option<&str>,
         active_thread_label: Option<&str>,
@@ -4121,6 +4264,7 @@ impl TopChromeAvatarSnapshot {
         lang_id: &str,
     ) -> bool {
         self.chat_id == chat_id
+            && self.peer_user_id == peer_user_id
             && self.title == title
             && self.subtitle == subtitle
             && self.initials == initials
@@ -4130,6 +4274,7 @@ impl TopChromeAvatarSnapshot {
             && self.is_group_chat == is_group_chat
             && self.group_member_tiles.as_slice() == group_member_tiles
             && self.group_member_briefs.as_slice() == group_member_briefs
+            && self.group_header_members.as_slice() == group_header_members
             && self.bot_activity_state == bot_activity_state
             && self.bot_activity_label.as_deref() == bot_activity_label
             && self.active_thread_label.as_deref() == active_thread_label
@@ -4152,6 +4297,7 @@ impl TopChromeAvatarSnapshot {
             .then_some(self.group_member_tiles.as_slice());
         MuseStageHeaderProps {
             chat_id: self.chat_id,
+            peer_user_id: self.peer_user_id,
             title: &self.title,
             subtitle: &self.subtitle,
             initials: &self.initials,
@@ -4161,6 +4307,7 @@ impl TopChromeAvatarSnapshot {
             is_group_chat: self.is_group_chat,
             group_member_tiles: group_tiles_slice,
             group_member_briefs: &self.group_member_briefs,
+            group_header_members: &self.group_header_members,
             bot_activity_state: &self.bot_activity_state,
             bot_activity_label: self.bot_activity_label.as_deref(),
             active_thread_label: self.active_thread_label.as_deref(),

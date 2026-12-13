@@ -715,3 +715,189 @@ fn legacy_avatar_elimination_locks_all_surfaces_to_prism_and_candy_3d() {
         "render_agent_avatar must not fall back to legacy Head Cases"
     );
 }
+
+#[test]
+fn canonical_user_and_bot_avatar_identity_parity_across_all_surfaces() {
+    use gpui_telegram_desktop::components::avatar::{
+        ResolvedFabushiAvatarStyle, canonical_bot_avatar_brief, canonical_user_avatar_brief,
+        canonical_user_avatar_seed, canonical_user_avatar_style,
+        resolve_channel_brief_avatar_style, resolve_live_fabushi_avatar_style,
+    };
+
+    // 1. Canonical user avatar seed is strictly immutable by user_id regardless of display name
+    //    or @username formatting drift across surfaces (bottom-left rail vs group vs settings).
+    let uid = 121u64;
+    let seed_rail = canonical_user_avatar_seed(uid, "121", None);
+    let seed_group = canonical_user_avatar_seed(uid, "Display Name Changed", Some("@user121"));
+    assert_eq!(seed_rail, "user:121");
+    assert_eq!(seed_rail, seed_group);
+
+    let direct_style = canonical_user_avatar_style(uid, "121", None);
+    let rail_style = resolve_live_fabushi_avatar_style("", "", &seed_rail);
+    assert_eq!(
+        direct_style, rail_style,
+        "bottom-left account rail and canonical_user_avatar_style must produce identical 3D Prism avatar"
+    );
+
+    // 2. Group member ChannelAgentBrief for a human user must resolve to the EXACT same Prism
+    //    shape & colorway as the bottom-left account button (no plain-seed mangling, no hue override).
+    let user_brief = canonical_user_avatar_brief(uid, "121", Some("user121"), None);
+    assert_eq!(user_brief.avatar_color, None);
+    assert_eq!(user_brief.avatar_hue, None);
+    let (resolved_seed, resolved_prism, resolved_candy) =
+        resolve_channel_brief_avatar_style(Some(&user_brief), &user_brief.id);
+    assert_eq!(resolved_seed, "user:121");
+    assert!(resolved_candy.is_none());
+    match direct_style {
+        ResolvedFabushiAvatarStyle::Prism(shape, color) => {
+            assert_eq!(
+                resolved_prism,
+                Some((shape, color)),
+                "group avatar for user:{uid} must match bottom-left account avatar 1:1"
+            );
+        }
+        ResolvedFabushiAvatarStyle::Candy(shape, color) => {
+            assert_eq!(resolved_candy, Some((shape, color)));
+        }
+    }
+
+    // 3. Bot briefs must preserve full `prism:*` / `candy:*` wire shapes and named colorways
+    //    (e.g. `prism:camera` + `prism_rainbow`, `candy:lantern` + `peach_cream`) without lossy
+    //    stripping through legacy plush normalizers.
+    let prism_bot = canonical_bot_avatar_brief(201, "bot-11", "prism:camera", "prism_rainbow", None);
+    let (_, bot_prism, bot_candy) =
+        resolve_channel_brief_avatar_style(Some(&prism_bot), &prism_bot.id);
+    assert_eq!(
+        bot_prism,
+        Some((
+            fabushi_ui_specs::avatar::PrismShapeId::Camera,
+            fabushi_ui_specs::avatar::PrismColorId::PrismRainbow
+        ))
+    );
+    assert!(bot_candy.is_none());
+
+    let candy_bot =
+        canonical_bot_avatar_brief(202, "bot-github", "candy:rocket", "butter_lemon", None);
+    let (_, c_prism, c_candy) =
+        resolve_channel_brief_avatar_style(Some(&candy_bot), &candy_bot.id);
+    assert!(c_prism.is_none());
+    assert_eq!(
+        c_candy,
+        Some((
+            fabushi_ui_specs::avatar::PrismShapeId::Rocket,
+            fabushi_ui_specs::avatar::CandyColorId::ButterLemon
+        ))
+    );
+}
+
+#[test]
+fn group_owner_resolution_and_topbar_avatar_click_interaction_invariants() {
+    use gpui_telegram_desktop::views::context_inspector::ContextInspector;
+    use gpui_telegram_desktop::views::drawer::inspector_tabs::MemberItem;
+
+    // 1. ContextInspector::resolved_group_owner accurately identifies the 群主 both via
+    //    explicit `owner` role and via `channel_owner_user_id` even when bots are present.
+    let mut insp = ContextInspector::new();
+    insp.viewer_user_id = Some(121);
+    insp.sync_members(
+        vec![
+            MemberItem {
+                id: 501,
+                name: "11".to_string(),
+                initials: "11".to_string(),
+                color: 0,
+                role: "AI Bot".to_string(),
+                is_online: true,
+                is_bot: true,
+                ..Default::default()
+            },
+            MemberItem {
+                id: 121,
+                name: "121".to_string(),
+                initials: "12".to_string(),
+                color: 0,
+                role: "owner".to_string(),
+                is_online: true,
+                is_bot: false,
+                ..Default::default()
+            },
+            MemberItem {
+                id: 502,
+                name: "github".to_string(),
+                initials: "GH".to_string(),
+                color: 0,
+                role: "AI Bot".to_string(),
+                is_online: true,
+                is_bot: true,
+                ..Default::default()
+            },
+        ],
+        String::new(),
+        true,
+    );
+    assert_eq!(insp.channel_owner_user_id, Some(121));
+    let owner = insp
+        .resolved_group_owner()
+        .expect("group owner must resolve");
+    assert_eq!(owner.id, 121);
+    assert_eq!(owner.name, "121");
+
+    // 2. Source-level architecture invariants guarding against regressions:
+    //    - `#topbar-peer-header` MUST `.occlude()` over `WindowControlArea::Drag`
+    //    - Group header renders per-member clickable avatars emitting `InspectGroupMember`
+    //    - `clusters_and_editor.rs` gates circular cutout discs strictly on `has_custom_photo`
+    //    - `apple_sidebar.rs` derives `account_seed` from `canonical_user_avatar_seed`
+    //    - `inspector_panels.rs` renders the Group Owner / Focused Member info card
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let read_src = |rel: &str| {
+        std::fs::read_to_string(manifest.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+    };
+
+    let stage_bars = read_src("src/views/stage/stage_bars.rs");
+    for fn_anchor in [
+        "fn render_openbot_conversation_header",
+        "fn render_muse_avatar_and_pill_column",
+    ] {
+        let fn_idx = stage_bars
+            .find(fn_anchor)
+            .unwrap_or_else(|| panic!("{fn_anchor} present"));
+        let peer_rel = stage_bars[fn_idx..]
+            .find(".id(\"topbar-peer-header\")")
+            .unwrap_or_else(|| panic!("#topbar-peer-header present in {fn_anchor}"));
+        let peer_idx = fn_idx + peer_rel;
+        let peer_hdr_snippet =
+            &stage_bars[peer_idx..(peer_idx + 220).min(stage_bars.len())];
+        assert!(
+            peer_hdr_snippet.contains(".occlude()"),
+            "#topbar-peer-header in {fn_anchor} must call .occlude() so WindowControlArea::Drag cannot swallow clicks"
+        );
+    }
+    assert!(
+        stage_bars.contains("topbar-group-member-avatar")
+            && stage_bars.contains("TopBarUiAction::InspectGroupMember"),
+        "group stage header must expose clickable per-member avatars emitting InspectGroupMember"
+    );
+
+    let clusters = read_src("src/components/bloub_avatar/clusters_and_editor.rs");
+    assert!(
+        clusters.contains("let has_custom_photo =")
+            && clusters.contains(".when(has_custom_photo, |el|"),
+        "group Row/Cluster avatar renderer must only apply circular cutout discs to custom uploaded photos"
+    );
+
+    let apple_sidebar = read_src("src/views/apple_sidebar.rs");
+    assert!(
+        apple_sidebar.contains("canonical_user_avatar_seed(")
+            && apple_sidebar.contains("account_user_id"),
+        "bottom-left AppleAppSidebar must derive account avatar from canonical_user_avatar_seed(account_user_id)"
+    );
+
+    let inspector_panels = read_src("src/views/drawer/inspector_panels.rs");
+    assert!(
+        inspector_panels.contains("openbot-ch-focused-member-card")
+            && inspector_panels.contains("resolved_group_owner()"),
+        "group profile / settings panel must surface the Group Owner & Focused Member info card"
+    );
+}
+

@@ -418,6 +418,11 @@ impl AppShell {
             .username
             .as_deref()
             .and_then(clean_moment_handle);
+        let canonical_human_seed = crate::components::avatar::canonical_user_avatar_seed(
+            uid,
+            &display_name,
+            human_handle.as_deref(),
+        );
         let human = MomentsIdentityOption {
             actor_id: format!("user:{uid}"),
             actor_kind: FeedAuthorKind::Human,
@@ -426,9 +431,9 @@ impl AppShell {
             bio: String::new(),
             bot_id: None,
             chat_id: None,
-            avatar_seed: format!("user:{uid}"),
+            avatar_seed: canonical_human_seed,
             avatar_shape: None,
-            avatar_color: Some("#3B82F6".to_string()),
+            avatar_color: None,
             avatar_url: human_avatar_url,
         };
 

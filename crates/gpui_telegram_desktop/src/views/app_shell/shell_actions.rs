@@ -116,6 +116,25 @@ pub fn map_chat_members_to_inspector(
                 .admin_title
                 .as_deref()
                 .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"));
+            let member_username = m
+                .username
+                .as_deref()
+                .or_else(|| contact_opt.and_then(|c| c.username.as_deref()))
+                .map(|u| u.trim().trim_start_matches('@').to_string())
+                .filter(|u| !u.is_empty());
+            let member_avatar_url = m
+                .profile_photo_file_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|fid| {
+                    crate::views::stage::rich_meta::lookup_local_media_path(fid)
+                        .map(|p| p.display().to_string())
+                        .or_else(|| {
+                            crate::components::avatar::is_usable_custom_avatar_url(fid)
+                                .then(|| fid.to_string())
+                        })
+                });
             MemberItem {
                 id: m.user_id,
                 initials: derive_initials(&name),
@@ -133,6 +152,8 @@ pub fn map_chat_members_to_inspector(
                 avatar_seed: m.agent_id.clone(),
                 avatar_shape: m.avatar_shape.clone(),
                 avatar_color: m.avatar_color.clone(),
+                username: member_username,
+                avatar_url: member_avatar_url,
                 admin_title: m.custom_title.clone().or_else(|| m.admin_title.clone()),
                 admin_rights: m.admin_rights,
                 banned_rights: m.banned_rights,

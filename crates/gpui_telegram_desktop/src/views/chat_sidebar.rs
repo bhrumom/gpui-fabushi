@@ -370,6 +370,7 @@ pub struct ChatSidebar {
     pub channel_chat_ids: std::collections::HashSet<u64>,
     pub group_member_briefs:
         std::collections::HashMap<u64, Vec<crate::components::avatar::ChannelAgentBrief>>,
+    pub peer_user_ids: std::collections::HashMap<u64, u64>,
     pub custom_folders: Vec<gpui_telegram_proto::contracts::chats::ChatFolderDto>,
     pub folder_tags_enabled: bool,
     pub include_muted_in_badge: bool,
@@ -527,6 +528,7 @@ impl ChatSidebar {
             group_chat_ids: std::collections::HashSet::new(),
             channel_chat_ids: std::collections::HashSet::new(),
             group_member_briefs: std::collections::HashMap::new(),
+            peer_user_ids: std::collections::HashMap::new(),
             custom_folders: Vec::new(),
             folder_tags_enabled: false,
             include_muted_in_badge: false,
@@ -973,6 +975,7 @@ impl ChatSidebar {
         self.group_chat_ids.clear();
         self.channel_chat_ids.clear();
         self.group_member_briefs.clear();
+        self.peer_user_ids.clear();
         self.custom_folders.clear();
         self.is_loading_dialogs = false;
         self.has_synced_dialogs = false;

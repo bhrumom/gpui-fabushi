@@ -6048,6 +6048,10 @@ impl Render for AppShell {
 
         {
             let is_authed = self.is_authenticated;
+            let my_user_id = is_authed
+                .then_some(self.session_sync.user_id)
+                .flatten()
+                .filter(|&id| id > 0);
             let my_avatar_local_path = is_authed
                 .then(|| {
                     self.session_sync
@@ -6065,7 +6069,8 @@ impl Render for AppShell {
                 rail_more_open = sb.more_menu_open;
                 rail_help_open = sb.help_menu_open;
                 let effective_conn = is_authed && r.is_connected;
-                sb.account_name != r.account_name
+                sb.account_user_id != my_user_id
+                    || sb.account_name != r.account_name
                     || sb.account_initials != r.account_initials
                     || sb.account_avatar_path != my_avatar_local_path
                     || sb.is_connected != effective_conn
@@ -6083,6 +6088,9 @@ impl Render for AppShell {
                     )
                 };
                 self.apple_sidebar.update(cx, |sb, scx| {
+                    if sb.account_user_id != my_user_id {
+                        sb.set_account_user_id(my_user_id);
+                    }
                     if sb.account_name != acc_name
                         || sb.account_initials != acc_initials
                         || sb.is_connected != is_conn
@@ -8054,6 +8062,7 @@ impl Render for AppShell {
                                         || !host.snapshot.as_ref().is_some_and(|cur| {
                                             cur.matches_borrowed(
                                                 st.active_chat_id,
+                                                st.peer_user_id,
                                                 &st.chat_title,
                                                 &st.chat_subtitle,
                                                 &st.chat_avatar_initials,
@@ -8063,6 +8072,7 @@ impl Render for AppShell {
                                                 st.is_effective_group_chat(),
                                                 &st.group_member_tiles,
                                                 &st.group_member_briefs,
+                                                &st.group_header_members,
                                                 &st.bot_activity_state,
                                                 activity_lbl.as_deref(),
                                                 st.active_thread_label(),
@@ -8089,6 +8099,7 @@ impl Render for AppShell {
                                         (
                                             TopChromeAvatarSnapshot {
                                                 chat_id: st.active_chat_id,
+                                                peer_user_id: st.peer_user_id,
                                                 title: st.chat_title.clone(),
                                                 subtitle: st.chat_subtitle.clone(),
                                                 initials: st.chat_avatar_initials.clone(),
@@ -8098,6 +8109,9 @@ impl Render for AppShell {
                                                 is_group_chat: st.is_effective_group_chat(),
                                                 group_member_tiles: st.group_member_tiles.clone(),
                                                 group_member_briefs: st.group_member_briefs.clone(),
+                                                group_header_members: st
+                                                    .group_header_members
+                                                    .clone(),
                                                 bot_activity_state: st.bot_activity_state.clone(),
                                                 bot_activity_label: activity_lbl,
                                                 active_thread_label: st
@@ -8810,36 +8824,62 @@ impl AppShell {
         };
         let av_color = crate::views::app_shell::shell_actions::peer_avatar_color(local_id);
 
-        // Build immediate group cluster avatar briefs from selected bots' canonical cloud specs
-        // so the sidebar row and stage header match on Frame 0 before the server round-trip finishes.
+        // Build immediate group cluster avatar briefs from creator + selected members' canonical
+        // specs so the sidebar row and stage header match on Frame 0 before the server round-trip.
         let mut initial_briefs: Vec<crate::components::avatar::ChannelAgentBrief> = Vec::new();
+        if let Some(my_uid) = self.session_sync.user_id.filter(|&u| u > 0) {
+            let my_name = self.nav_rail.read(cx).account_name.clone();
+            let my_photo = self.resolve_user_custom_avatar_url(my_uid, None);
+            initial_briefs.push(crate::components::avatar::canonical_user_avatar_brief(
+                my_uid,
+                &my_name,
+                self.session_sync.username.as_deref(),
+                my_photo,
+            ));
+        }
         for &uid in &sub.member_user_ids {
+            if Some(uid) == self.session_sync.user_id {
+                continue;
+            }
             if let Some(fb) = self
                 .miniapps
                 .fabushi_bots
                 .iter()
                 .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == uid)
             {
-                let (shape_opt, ob_hue, ob_color) =
-                    crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
-                        &fb.avatar_shape,
-                        &fb.avatar_color,
-                    );
-                let agent_seed = if !fb.agent_id.trim().is_empty() {
-                    fb.agent_id.clone()
-                } else {
-                    format!("bot-{uid}")
-                };
-                let seed_opt = shape_opt
-                    .map(|s| format!("plush:{}|{agent_seed}", s.as_str()))
-                    .or_else(|| Some(agent_seed.clone()));
-                initial_briefs.push(crate::components::avatar::ChannelAgentBrief {
-                    id: agent_seed,
-                    avatar_seed: seed_opt,
-                    avatar_hue: ob_hue,
-                    avatar_color: ob_color,
-                    avatar_url: None,
-                });
+                initial_briefs.push(crate::components::avatar::canonical_bot_avatar_brief(
+                    uid,
+                    &fb.agent_id,
+                    &fb.avatar_shape,
+                    &fb.avatar_color,
+                    None,
+                ));
+            } else if let Some(c) = self
+                .session_sync
+                .contacts_list
+                .iter()
+                .find(|c| c.user_id == uid)
+            {
+                let cname = format!(
+                    "{} {}",
+                    c.first_name.trim(),
+                    c.last_name.as_deref().unwrap_or("").trim()
+                )
+                .trim()
+                .to_string();
+                initial_briefs.push(crate::components::avatar::canonical_user_avatar_brief(
+                    uid,
+                    &cname,
+                    c.username.as_deref(),
+                    None,
+                ));
+            } else if uid > 0 {
+                initial_briefs.push(crate::components::avatar::canonical_user_avatar_brief(
+                    uid,
+                    "",
+                    None,
+                    None,
+                ));
             }
         }
         let briefs_for_stage = initial_briefs.clone();
@@ -10095,6 +10135,7 @@ mod top_chrome_avatar_isolation_tests {
     fn sample_avatar_snapshot() -> TopChromeAvatarSnapshot {
         TopChromeAvatarSnapshot {
             chat_id: Some(777_000),
+            peer_user_id: None,
             title: "法布施助手".to_string(),
             subtitle: "online".to_string(),
             initials: "法".to_string(),
@@ -10104,6 +10145,7 @@ mod top_chrome_avatar_isolation_tests {
             is_group_chat: false,
             group_member_tiles: Vec::new(),
             group_member_briefs: Vec::new(),
+            group_header_members: Vec::new(),
             bot_activity_state: "idle".to_string(),
             bot_activity_label: None,
             active_thread_label: None,
@@ -10140,6 +10182,7 @@ mod top_chrome_avatar_isolation_tests {
         assert!(!host.sync_snapshot_for_render(Some(snap.clone()), Some(probe.clone())));
         assert!(snap.matches_borrowed(
             Some(777_000),
+            None,
             "法布施助手",
             "online",
             "法",
@@ -10147,6 +10190,7 @@ mod top_chrome_avatar_isolation_tests {
             None,
             true,
             false,
+            &[],
             &[],
             &[],
             "idle",
@@ -10165,6 +10209,7 @@ mod top_chrome_avatar_isolation_tests {
         // 3. Meaningful prop transitions (activity state, width, hide) trigger sync cleanly.
         assert!(!snap.matches_borrowed(
             Some(777_000),
+            None,
             "法布施助手",
             "online",
             "法",
@@ -10172,6 +10217,7 @@ mod top_chrome_avatar_isolation_tests {
             None,
             true,
             false,
+            &[],
             &[],
             &[],
             "thinking",

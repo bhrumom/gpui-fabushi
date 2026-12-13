@@ -837,6 +837,9 @@ impl AppShell {
                                                     );
                                                 }
                                             }
+                                            if let Some(pid) = rc.peer_user_id.filter(|&u| u > 0) {
+                                                sb.peer_user_ids.insert(cid, pid);
+                                            }
                                             if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == cid) {
                                                 d.is_pinned = rc.is_pinned;
                                                 d.is_muted = rc.is_muted;

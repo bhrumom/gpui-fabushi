@@ -47,8 +47,9 @@ pub use clusters_and_editor::{
     channel_icon_tile_colors, compute_working_badge_layout, known_channel_icon,
     render_agent_avatar, render_agent_flat_svg, render_avatar_editor_popover,
     render_channel_avatar, render_channel_avatar_with_hover, render_channel_icon_tile,
-    render_felt_status_badge, render_sidebar_felt_badge, resolve_channel_cluster,
-    resolve_channel_cluster_sized, sidebar_plush_ring_svg_defs, working_ball_hop_sample,
+    render_felt_status_badge, render_sidebar_felt_badge, resolve_channel_brief_avatar_style,
+    resolve_channel_cluster, resolve_channel_cluster_sized, sidebar_plush_ring_svg_defs,
+    working_ball_hop_sample,
 };
 pub use crew_pile::*;
 pub use eyefit::*;

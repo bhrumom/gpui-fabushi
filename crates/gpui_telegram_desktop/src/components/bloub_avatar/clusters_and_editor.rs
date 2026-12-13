@@ -2097,7 +2097,7 @@ fn build_cluster_cells(
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelAgentBrief {
     pub id: String,
     pub avatar_seed: Option<String>,
@@ -2187,6 +2187,74 @@ pub fn render_channel_avatar(
     )
 }
 
+fn is_avatar_spec_token(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "prism" | "candy" | "plush" | "bloub" | "classic"
+    ) || lower.starts_with("prism:")
+        || lower.starts_with("candy:")
+        || lower.starts_with("plush:")
+        || lower.starts_with("bloub:")
+        || lower.starts_with("sutra:")
+        || lower.starts_with("headcase:")
+        || lower.starts_with("core:")
+        || lower.starts_with("grok2d:")
+}
+
+/// Resolves a [`ChannelAgentBrief`] into its canonical `(seed, Prism override, Candy override)`
+/// without mangling plain user seeds (like `"user:121"`) as shape spec tokens.
+pub fn resolve_channel_brief_avatar_style(
+    brief: Option<&ChannelAgentBrief>,
+    fallback_id: &str,
+) -> (
+    String,
+    Option<(
+        fabushi_ui_specs::avatar::PrismShapeId,
+        fabushi_ui_specs::avatar::PrismColorId,
+    )>,
+    Option<(
+        fabushi_ui_specs::avatar::PrismShapeId,
+        fabushi_ui_specs::avatar::CandyColorId,
+    )>,
+) {
+    use crate::components::avatar::{
+        ResolvedFabushiAvatarStyle, resolve_live_fabushi_avatar_style,
+    };
+    use fabushi_ui_specs::avatar::{PrismColorId, PrismShapeId};
+    let Some(b) = brief else {
+        let shape = PrismShapeId::from_seed(fallback_id);
+        let col = PrismColorId::resolve(None, shape, fallback_id);
+        return (fallback_id.to_string(), Some((shape, col)), None);
+    };
+    let raw_seed = b.avatar_seed.as_deref().map(str::trim).unwrap_or("");
+    let color_str = b.avatar_color.as_deref().unwrap_or("");
+    let (spec_part, real_seed) = if !raw_seed.is_empty() {
+        if let Some((spec, seed)) = raw_seed.split_once('|') {
+            let clean_seed = if seed.trim().is_empty() {
+                b.id.as_str()
+            } else {
+                seed.trim()
+            };
+            (spec.trim(), clean_seed)
+        } else if is_avatar_spec_token(raw_seed) {
+            (raw_seed, b.id.as_str())
+        } else {
+            ("", raw_seed)
+        }
+    } else {
+        ("", fallback_id)
+    };
+    match resolve_live_fabushi_avatar_style(spec_part, color_str, real_seed) {
+        ResolvedFabushiAvatarStyle::Prism(shape, col) => {
+            (real_seed.to_string(), Some((shape, col)), None)
+        }
+        ResolvedFabushiAvatarStyle::Candy(shape, col) => {
+            (real_seed.to_string(), None, Some((shape, col)))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_channel_avatar_with_hover(
     members: &[ChannelMember],
@@ -2265,71 +2333,29 @@ pub fn render_channel_avatar_with_hover(
     let _ = (now_sec, ring_kind);
     let cutout_rgb = if dark_scheme { 0x1C1C1E } else { 0xF5F5F7 };
 
-    let resolve_brief_avatar =
-        |brief: Option<&ChannelAgentBrief>,
-         fallback_id: &str|
-         -> (
-            String,
-            Option<(
-                fabushi_ui_specs::avatar::PrismShapeId,
-                fabushi_ui_specs::avatar::PrismColorId,
-            )>,
-            Option<(
-                fabushi_ui_specs::avatar::PrismShapeId,
-                fabushi_ui_specs::avatar::CandyColorId,
-            )>,
-        ) {
-            use crate::components::avatar::{
-                ResolvedFabushiAvatarStyle, resolve_live_fabushi_avatar_style,
-            };
-            use fabushi_ui_specs::avatar::{PrismColorId, PrismShapeId};
-            let Some(b) = brief else {
-                let shape = PrismShapeId::from_seed(fallback_id);
-                let col = PrismColorId::resolve(None, shape, fallback_id);
-                return (fallback_id.to_string(), Some((shape, col)), None);
-            };
-            let raw_seed = b.avatar_seed.as_deref().map(str::trim).unwrap_or("");
-            let color_str = b.avatar_color.as_deref().unwrap_or("");
-            let (spec_part, real_seed) = if !raw_seed.is_empty() {
-                if let Some((spec, seed)) = raw_seed.split_once('|') {
-                    let clean_seed = if seed.trim().is_empty() {
-                        b.id.as_str()
-                    } else {
-                        seed.trim()
-                    };
-                    (spec.trim(), clean_seed)
-                } else {
-                    (raw_seed, b.id.as_str())
-                }
-            } else {
-                ("", fallback_id)
-            };
-            match resolve_live_fabushi_avatar_style(spec_part, color_str, real_seed) {
-                ResolvedFabushiAvatarStyle::Prism(shape, col) => {
-                    (real_seed.to_string(), Some((shape, col)), None)
-                }
-                ResolvedFabushiAvatarStyle::Candy(shape, col) => {
-                    (real_seed.to_string(), None, Some((shape, col)))
-                }
-            }
-        };
-
     match layout {
         ChannelAvatarLayout::Row => {
             let shown_count = eval.shown_member_ids.len();
-            let use_cutout = shown_count >= 2;
-            let border_px = if use_cutout {
+            let photo_border_px = if shown_count >= 2 {
                 if eval.size_px >= 32.0 { 2.0 } else { 1.5 }
             } else {
                 0.0
             };
-            let inner_px = (eval.size_px - 2.0 * border_px).max(8.0);
-            let visual_overlap = -(eval.size_px * 0.28).clamp(4.0, 13.0);
             let mut row = div().flex().items_center().h(px(eval.size_px));
             for (idx, agent_id) in eval.shown_member_ids.iter().enumerate() {
                 let brief = find_agent(agent_id);
+                let has_custom_photo = brief
+                    .and_then(|b| b.avatar_url.as_deref())
+                    .is_some_and(crate::components::avatar::is_usable_custom_avatar_url);
+                let border_px = if has_custom_photo { photo_border_px } else { 0.0 };
+                let inner_px = (eval.size_px - 2.0 * border_px).max(8.0);
+                let visual_overlap = if has_custom_photo {
+                    -(eval.size_px * 0.24).clamp(4.0, 11.0)
+                } else {
+                    -(eval.size_px * 0.16).clamp(3.0, 9.0)
+                };
                 let (resolved_seed, resolved_prism, resolved_candy) =
-                    resolve_brief_avatar(brief, agent_id);
+                    resolve_channel_brief_avatar_style(brief, agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
                     .with_size(inner_px)
                     .with_hue_and_color(
@@ -2359,15 +2385,15 @@ pub fn render_channel_avatar_with_hover(
                         .w(px(eval.size_px))
                         .h(px(eval.size_px))
                         .flex_shrink_0()
-                        .rounded_full()
-                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(use_cutout, |el| {
-                            el.bg(rgb(cutout_rgb))
-                                .border(px(border_px))
-                                .border_color(rgb(cutout_rgb))
+                        .when(has_custom_photo, |el| {
+                            el.rounded_full().overflow_hidden().when(border_px > 0.0, |c| {
+                                c.bg(rgb(cutout_rgb))
+                                    .border(px(border_px))
+                                    .border_color(rgb(cutout_rgb))
+                            })
                         })
                         .when(idx > 0, |el| el.ml(px(visual_overlap)))
                         .child(face_el),
@@ -2376,7 +2402,7 @@ pub fn render_channel_avatar_with_hover(
             row
         }
         ChannelAvatarLayout::Cluster => {
-            // Frameless overlapping full-bleed circular group cluster with crisp #1C1C1E cutout borders.
+            // Frameless 3D cluster for Prism/Candy figurines; circular cutout borders only for uploaded custom photos.
             let size = eval.size_px;
             let mut container = div()
                 .relative()
@@ -2386,7 +2412,7 @@ pub fn render_channel_avatar_with_hover(
 
             let total_slots = eval.cells.len() + usize::from(eval.plus_pill.is_some());
             let use_cutout = total_slots >= 2;
-            let border_px = if use_cutout {
+            let photo_border_px = if use_cutout {
                 if size >= 48.0 { 2.0 } else { 1.5 }
             } else {
                 0.0
@@ -2396,7 +2422,7 @@ pub fn render_channel_avatar_with_hover(
                 match total_slots {
                     0 | 1 => (0.0, 0.0, size),
                     2 => {
-                        let d = (size * 0.66).round().max(12.0);
+                        let d = (size * 0.70).round().max(12.0);
                         if slot_idx == 0 {
                             (0.0, 0.0, d)
                         } else {
@@ -2404,7 +2430,7 @@ pub fn render_channel_avatar_with_hover(
                         }
                     }
                     3 => {
-                        let d = (size * 0.58).round().max(11.0);
+                        let d = (size * 0.62).round().max(11.0);
                         match slot_idx {
                             0 => (((size - d) * 0.5).round(), 0.0, d),
                             1 => (0.0, size - d, d),
@@ -2412,7 +2438,7 @@ pub fn render_channel_avatar_with_hover(
                         }
                     }
                     _ => {
-                        let d = (size * 0.56).round().max(11.0);
+                        let d = (size * 0.58).round().max(11.0);
                         match slot_idx {
                             0 => (0.0, 0.0, d),
                             1 => (size - d, 0.0, d),
@@ -2425,11 +2451,15 @@ pub fn render_channel_avatar_with_hover(
 
             for (cell_idx, cell) in eval.cells.iter().enumerate() {
                 let brief = find_agent(&cell.agent_id);
+                let has_custom_photo = brief
+                    .and_then(|b| b.avatar_url.as_deref())
+                    .is_some_and(crate::components::avatar::is_usable_custom_avatar_url);
                 let (left_px, top_px, circle_d) = slot_rect(cell_idx);
+                let border_px = if has_custom_photo { photo_border_px } else { 0.0 };
                 let inner_px = (circle_d - 2.0 * border_px).max(8.0);
 
                 let (resolved_seed, resolved_prism, resolved_candy) =
-                    resolve_brief_avatar(brief, &cell.agent_id);
+                    resolve_channel_brief_avatar_style(brief, &cell.agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
                     .with_size(inner_px)
                     .with_hue_and_color(
@@ -2463,15 +2493,15 @@ pub fn render_channel_avatar_with_hover(
                         .top(px(top_px))
                         .w(px(circle_d))
                         .h(px(circle_d))
-                        .rounded_full()
-                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(use_cutout, |el| {
-                            el.bg(rgb(cutout_rgb))
-                                .border(px(border_px))
-                                .border_color(rgb(cutout_rgb))
+                        .when(has_custom_photo, |el| {
+                            el.rounded_full().overflow_hidden().when(border_px > 0.0, |c| {
+                                c.bg(rgb(cutout_rgb))
+                                    .border(px(border_px))
+                                    .border_color(rgb(cutout_rgb))
+                            })
                         })
                         .child(face_el),
                 );
@@ -2508,7 +2538,7 @@ pub fn render_channel_avatar_with_hover(
                         .px(px(3.0))
                         .rounded_full()
                         .bg(pill_bg)
-                        .border(px(border_px))
+                        .border(px(photo_border_px))
                         .border_color(rgb(cutout_rgb))
                         .overflow_hidden()
                         .flex()

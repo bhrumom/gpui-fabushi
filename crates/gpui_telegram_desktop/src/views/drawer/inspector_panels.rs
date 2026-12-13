@@ -2918,27 +2918,56 @@ pub fn render_openbot_channel_settings_root(
     let preedit = inspector.openbot_input_preedit(cx);
     let copied_prefix = tr_str(lang, "已复制", "Copied").to_string();
 
-    // Build ChannelAvatar cluster inputs from live group members
-    let member_entries: Vec<ChannelMember> = inspector
-        .members
-        .members
+    // Resolve authoritative Group Owner (`群主`) & build deterministic canonical hero cluster briefs
+    // (owner first, then humans, then bots — matching the stage header and pinned sidebar tiles 1:1).
+    let owner_member = inspector.resolved_group_owner();
+    let owner_uid = owner_member.map(|m| m.id).or(inspector.channel_owner_user_id);
+    let viewer_uid = inspector.viewer_user_id;
+    let lead_id_top = inspector.channel_lead_user_id;
+
+    let mut ordered_hero_members: Vec<&crate::views::drawer::inspector_tabs::MemberItem> =
+        inspector.members.members.iter().collect();
+    ordered_hero_members.sort_by_key(|m| {
+        let is_owner = owner_uid == Some(m.id)
+            || m.role.eq_ignore_ascii_case("owner")
+            || m.role.eq_ignore_ascii_case("creator")
+            || m.role == "群主";
+        if is_owner {
+            0u8
+        } else if !m.is_bot {
+            1u8
+        } else {
+            2u8
+        }
+    });
+
+    let briefs: Vec<ChannelAgentBrief> = ordered_hero_members
         .iter()
         .take(4)
-        .map(|m| ChannelMember {
-            agent_id: format!("member-{}", m.id),
+        .map(|m| {
+            let is_bot_member = m.is_bot || m.role.to_ascii_lowercase().contains("bot");
+            if is_bot_member {
+                crate::components::avatar::canonical_bot_avatar_brief(
+                    m.id,
+                    m.avatar_seed.as_deref().unwrap_or(""),
+                    m.avatar_shape.as_deref().unwrap_or(""),
+                    m.avatar_color.as_deref().unwrap_or(""),
+                    m.avatar_url.clone(),
+                )
+            } else {
+                crate::components::avatar::canonical_user_avatar_brief(
+                    m.id,
+                    &m.name,
+                    m.username.as_deref(),
+                    m.avatar_url.clone(),
+                )
+            }
         })
         .collect();
-    let briefs: Vec<ChannelAgentBrief> = inspector
-        .members
-        .members
+    let member_entries: Vec<ChannelMember> = briefs
         .iter()
-        .take(4)
-        .map(|m| ChannelAgentBrief {
-            id: format!("member-{}", m.id),
-            avatar_seed: Some(m.name.clone()),
-            avatar_hue: Some(AvatarHue::ALL[(m.id as usize) % AvatarHue::ALL.len()]),
-            avatar_color: None,
-            avatar_url: None,
+        .map(|b| ChannelMember {
+            agent_id: b.id.clone(),
         })
         .collect();
     let channel_icon_opt = inspector
@@ -2988,6 +3017,39 @@ pub fn render_openbot_channel_settings_root(
         .into_any_element()
     };
 
+    let ch_name = if inspector.channel_draft_name.trim().is_empty() {
+        inspector.profile.name.clone()
+    } else {
+        inspector.channel_draft_name.clone()
+    };
+    let ch_instr = if inspector.channel_draft_instructions.is_empty() {
+        inspector.profile.bio.clone()
+    } else {
+        inspector.channel_draft_instructions.clone()
+    };
+
+    let member_count = inspector.members.members.len();
+    let group_subtitle_txt = if let Some(owner) = owner_member {
+        let owner_suffix = if viewer_uid == Some(owner.id) {
+            tr_str(lang, " (我)", " (You)")
+        } else {
+            ""
+        };
+        if lang.starts_with("zh") {
+            format!("{member_count} 位成员 · 群主: {}{owner_suffix}", owner.name)
+        } else {
+            format!("{member_count} members · Owner: {}{owner_suffix}", owner.name)
+        }
+    } else if member_count > 0 {
+        if lang.starts_with("zh") {
+            format!("{member_count} 位成员")
+        } else {
+            format!("{member_count} members")
+        }
+    } else {
+        tr_str(lang, "群聊", "Group").to_string()
+    };
+
     let hero = div()
         .w_full()
         .pt(px(if inspector.floating_card_mode {
@@ -2999,6 +3061,7 @@ pub fn render_openbot_channel_settings_root(
         .flex()
         .flex_col()
         .items_center()
+        .gap(px(8.0))
         .child(
             div()
                 .relative()
@@ -3037,22 +3100,363 @@ pub fn render_openbot_channel_settings_root(
                     )
                 }),
         )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(ch_name.clone()),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(ob.text_muted())
+                        .child(group_subtitle_txt),
+                ),
+        )
         .when(inspector.channel_picture_editor_open && !read_only, |col| {
             col.child(render_channel_picture_editor_popover(
                 inspector, pal, lang, cx,
             ))
         });
 
-    let ch_name = if inspector.channel_draft_name.trim().is_empty() {
-        inspector.profile.name.clone()
-    } else {
-        inspector.channel_draft_name.clone()
+    let localize_member_role = |m: &crate::views::drawer::inspector_tabs::MemberItem| -> &'static str {
+        let is_owner = owner_uid == Some(m.id)
+            || m.role.eq_ignore_ascii_case("owner")
+            || m.role.eq_ignore_ascii_case("creator")
+            || m.role == "群主";
+        let is_bot_m = m.is_bot || m.role.to_ascii_lowercase().contains("bot");
+        let is_lead_m = lead_id_top == Some(m.id)
+            || m.role.eq_ignore_ascii_case("lead")
+            || m.role == "主理人";
+        if is_owner {
+            tr_str(lang, "群主", "Owner")
+        } else if m.role.eq_ignore_ascii_case("admin") || m.role == "管理员" {
+            tr_str(lang, "管理员", "Admin")
+        } else if is_lead_m && is_bot_m {
+            tr_str(lang, "主理人 · AI 助手", "Lead · AI Bot")
+        } else if is_bot_m {
+            tr_str(lang, "AI 助手", "AI Bot")
+        } else {
+            tr_str(lang, "成员", "Member")
+        }
     };
-    let ch_instr = if inspector.channel_draft_instructions.is_empty() {
-        inspector.profile.bio.clone()
-    } else {
-        inspector.channel_draft_instructions.clone()
-    };
+
+    // Focused Member / Group Owner (`群主`) Info Card — shown immediately below hero so clicking
+    // any group avatar always surfaces the Group Owner or clicked member's full identity & actions.
+    let focused_member = inspector
+        .selected_group_member_id
+        .and_then(|sel_id| inspector.members.members.iter().find(|m| m.id == sel_id))
+        .or(owner_member);
+
+    let focused_member_card: Option<AnyElement> = focused_member.map(|fm| {
+        let fm_id = fm.id;
+        let fm_name = fm.name.clone();
+        let fm_is_owner = owner_uid == Some(fm_id)
+            || fm.role.eq_ignore_ascii_case("owner")
+            || fm.role.eq_ignore_ascii_case("creator")
+            || fm.role == "群主";
+        let fm_is_self = viewer_uid == Some(fm_id);
+        let fm_is_bot = fm.is_bot || fm.role.to_ascii_lowercase().contains("bot");
+        let fm_role_label = localize_member_role(fm);
+        let fm_header_label = if fm_is_owner {
+            tr_str(lang, "群主信息", "Group Owner")
+        } else if fm_is_bot {
+            tr_str(lang, "AI 助手信息", "AI Assistant")
+        } else {
+            tr_str(lang, "成员信息", "Member Info")
+        };
+        let fm_avatar: AnyElement = if fm_is_bot {
+            let seed = fm
+                .avatar_seed
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fm.name);
+            crate::components::avatar::render_canonical_bot_avatar(
+                seed,
+                fm.avatar_shape.as_deref(),
+                fm.avatar_color.as_deref(),
+                48.0,
+                AvatarMood::Idle,
+                None,
+                is_dark,
+            )
+            .into_any_element()
+        } else {
+            crate::components::avatar::render_canonical_user_avatar(
+                fm_id,
+                &fm.name,
+                fm.username.as_deref(),
+                fm.avatar_url.as_deref(),
+                48.0,
+                is_dark,
+            )
+            .into_any_element()
+        };
+        let fm_handle_line = fm
+            .username
+            .as_deref()
+            .map(|u| u.trim().trim_start_matches('@'))
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("@{u} · ID {fm_id}"))
+            .unwrap_or_else(|| format!("ID {fm_id}"));
+        let badge_bg = if fm_is_owner {
+            rgba(0xF5A62328)
+        } else if fm_is_bot {
+            ob.accent_soft()
+        } else {
+            ob.bg_control_active()
+        };
+        let badge_fg = if fm_is_owner {
+            rgb(0xF5A623)
+        } else if fm_is_bot {
+            ob.accent_text()
+        } else {
+            ob.text_muted()
+        };
+        let copy_id_str = fm_id.to_string();
+        let copied_prefix_card = copied_prefix.clone();
+        let owner_switch_id = (!fm_is_owner).then_some(owner_uid).flatten();
+
+        div()
+            .id("openbot-ch-focused-member-card")
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_muted())
+                            .child(fm_header_label),
+                    )
+                    .when_some(owner_switch_id, |hdr, oid| {
+                        hdr.child(
+                            div()
+                                .id("openbot-ch-focus-owner-btn")
+                                .cursor_pointer()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0xF5A62322))
+                                .hover(|s| s.bg(rgba(0xF5A62336)))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xF5A623))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.selected_group_member_id = Some(oid);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "查看群主", "View Owner")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(48.0))
+                            .h(px(48.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(fm_avatar),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(if fm_is_self {
+                                                format!(
+                                                    "{}{}",
+                                                    fm_name,
+                                                    tr_str(lang, " (我)", " (You)")
+                                                )
+                                            } else {
+                                                fm_name.clone()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(badge_bg)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(badge_fg)
+                                            .child(fm_role_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(ob.text_muted())
+                                    .child(fm_handle_line),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(if fm_is_self {
+                        div()
+                            .id("openbot-ch-focused-edit-my-profile")
+                            .cursor_pointer()
+                            .flex_1()
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.pending_openbot_action =
+                                        Some(OpenBotInspectorAction::OpenMyProfileSettings);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::Edit, 12.0, ob.text_primary()))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .child(tr_str(lang, "编辑个人资料", "Edit Profile")),
+                            )
+                    } else {
+                        let dm_name = fm_name.clone();
+                        div()
+                            .id("openbot-ch-focused-open-dm")
+                            .cursor_pointer()
+                            .flex_1()
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(ob.accent_soft())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.pending_openbot_action =
+                                        Some(OpenBotInspectorAction::OpenMemberDm {
+                                            user_id: fm_id,
+                                            member_name: dm_name.clone(),
+                                        });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::BotRobot, 12.0, ob.accent_text()))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.accent_text())
+                                    .child(tr_str(lang, "发起私聊", "Message")),
+                            )
+                    })
+                    .child(
+                        div()
+                            .id("openbot-ch-focused-copy-id")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_id_str.clone(),
+                                    ));
+                                    this.show_copied_feedback(
+                                        format!("{copied_prefix_card}: {copy_id_str}"),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_secondary())
+                                    .child(tr_str(lang, "复制 ID", "Copy ID")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    });
 
     let fields = div()
         .w_full()
@@ -3755,19 +4159,26 @@ pub fn render_openbot_channel_settings_root(
         )
     });
 
-    // Members Roster (36px rows, 24x24px avatar, Lead Crown always visible when lead, Remove + Add Member inline picker)
+    // Members Roster (36px rows, canonical 26x26px avatar, localized role badges, click row to inspect)
     let lead_id = inspector.channel_lead_user_id;
+    let focused_mid = focused_member.map(|fm| fm.id);
     let mut member_rows: Vec<AnyElement> = Vec::new();
-    for m in &inspector.members.members {
+    for m in &ordered_hero_members {
         let mid = m.id;
         let mname = m.name.clone();
         let mname_rm = m.name.clone();
-        let is_lead = lead_id == Some(mid)
+        let is_owner = owner_uid == Some(mid)
             || m.role.eq_ignore_ascii_case("owner")
+            || m.role.eq_ignore_ascii_case("creator")
+            || m.role == "群主";
+        let is_self = viewer_uid == Some(mid);
+        let is_focused = focused_mid == Some(mid);
+        let is_lead = lead_id == Some(mid)
+            || is_owner
             || m.role.eq_ignore_ascii_case("lead")
-            || m.role == "群主"
             || m.role == "主理人";
         let is_bot_role = m.is_bot || m.role.to_ascii_lowercase().contains("bot");
+        let role_label = localize_member_role(m);
         let av_el: AnyElement = if is_bot_role {
             let seed = m
                 .avatar_seed
@@ -3779,40 +4190,60 @@ pub fn render_openbot_channel_settings_root(
                 seed,
                 m.avatar_shape.as_deref(),
                 m.avatar_color.as_deref(),
-                24.0,
+                26.0,
                 AvatarMood::Idle,
                 None,
-                inspector.palette.mode.is_dark(),
+                is_dark,
             )
             .into_any_element()
         } else {
-            div()
-                .w(px(24.0))
-                .h(px(24.0))
-                .rounded_full()
-                .bg(rgb(if m.color != 0 { m.color } else { 0x3A3A3C }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xFFFFFF))
-                .child(m.initials.clone())
-                .into_any_element()
+            crate::components::avatar::render_canonical_user_avatar(
+                mid,
+                &m.name,
+                m.username.as_deref(),
+                m.avatar_url.as_deref(),
+                26.0,
+                is_dark,
+            )
+            .into_any_element()
+        };
+        let row_role_bg = if is_owner {
+            rgba(0xF5A62324)
+        } else if is_bot_role {
+            ob.accent_soft()
+        } else {
+            ob.bg_control_active()
+        };
+        let row_role_fg = if is_owner {
+            rgb(0xF5A623)
+        } else if is_bot_role {
+            ob.accent_text()
+        } else {
+            ob.text_muted()
         };
 
         member_rows.push(
             div()
                 .id(("openbot-ch-member-row", mid))
+                .cursor_pointer()
                 .w_full()
-                .min_h(px(36.0))
+                .min_h(px(38.0))
                 .px(px(10.0))
-                .py(px(4.0))
+                .py(px(5.0))
+                .when(is_focused, |el| el.bg(ob.bg_control_active()))
                 .hover(|s| s.bg(ob.hover()))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.selected_group_member_id = Some(mid);
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -3820,7 +4251,16 @@ pub fn render_openbot_channel_settings_root(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(av_el)
+                        .child(
+                            div()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(av_el),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -3834,17 +4274,28 @@ pub fn render_openbot_channel_settings_root(
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_primary())
-                                        .child(m.name.clone()),
+                                        .child(if is_self {
+                                            format!(
+                                                "{}{}",
+                                                m.name,
+                                                tr_str(lang, " (我)", " (You)")
+                                            )
+                                        } else {
+                                            m.name.clone()
+                                        }),
                                 )
-                                .when(!m.role.is_empty(), |r| {
-                                    r.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.0))
-                                            .text_color(ob.text_muted())
-                                            .child(m.role.clone()),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.5))
+                                        .bg(row_role_bg)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(row_role_fg)
+                                        .child(role_label),
+                                ),
                         ),
                 )
                 .child(
@@ -4188,7 +4639,7 @@ pub fn render_openbot_channel_settings_root(
         )],
     );
 
-    div()
+    let mut col = div()
         .w_full()
         .flex()
         .flex_col()
@@ -4226,11 +4677,27 @@ pub fn render_openbot_channel_settings_root(
             )
         })
         .child(hero)
-        .child(fields)
-        .child(browser_and_isolation)
-        .child(links_group)
-        .when_some(context_actions, |col, acts| col.child(acts))
-        .when_some(guard, |col, g| {
+        .when_some(focused_member_card, |col, card| col.child(card));
+
+    if inspector.floating_card_mode {
+        col = col
+            .child(members_group)
+            .when_some(inline_picker, |c, p| c.child(p))
+            .child(fields)
+            .child(browser_and_isolation)
+            .child(links_group)
+            .when_some(context_actions, |c, acts| c.child(acts));
+    } else {
+        col = col
+            .child(fields)
+            .child(browser_and_isolation)
+            .child(links_group)
+            .when_some(context_actions, |c, acts| c.child(acts))
+            .child(members_group)
+            .when_some(inline_picker, |c, p| c.child(p));
+    }
+
+    col.when_some(guard, |col, g| {
             let is_danger = inspector
                 .active_confirm_dialog_state()
                 .map(|s| s.destructive)
@@ -4326,8 +4793,6 @@ pub fn render_openbot_channel_settings_root(
                 _ => col,
             }
         })
-        .child(members_group)
-        .when_some(inline_picker, |col, p| col.child(p))
         .child(leave_group)
         .into_any_element()
 }
@@ -4639,49 +5104,15 @@ pub fn render_openbot_contact_profile_root(
     } else {
         contact_layout.avatar_px
     };
-    let avatar_el: AnyElement = if let Some(ref path) = model.avatar_path {
-        div()
-            .w(px(hero_sz))
-            .h(px(hero_sz))
-            .rounded_full()
-            .overflow_hidden()
-            .border_1()
-            .border_color(ob.border_hairline())
-            .child(
-                img(path.clone())
-                    .w(px(hero_sz))
-                    .h(px(hero_sz))
-                    .object_fit(ObjectFit::Cover),
-            )
-            .into_any_element()
-    } else {
-        let init = if model.avatar_initials.trim().is_empty() {
-            "?".to_string()
-        } else {
-            model.avatar_initials.clone()
-        };
-        div()
-            .w(px(hero_sz))
-            .h(px(hero_sz))
-            .rounded_full()
-            .bg(rgb(if model.avatar_color != 0 {
-                model.avatar_color
-            } else {
-                0x3A3A3C
-            }))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(if inspector.floating_card_mode {
-                26.0
-            } else {
-                22.0
-            }))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(0xFFFFFF))
-            .child(init)
-            .into_any_element()
-    };
+    let avatar_el: AnyElement = crate::components::avatar::render_canonical_user_avatar(
+        model.peer_user_id.unwrap_or(0),
+        &model.name,
+        (!model.username.trim().is_empty()).then_some(model.username.as_str()),
+        model.avatar_path.as_deref(),
+        hero_sz,
+        pal.mode.is_dark(),
+    )
+    .into_any_element();
 
     let online = contact_layout.online;
     let online_dot_rgb = crate::views::content_hub::apple_primitives::parse_hex_color(

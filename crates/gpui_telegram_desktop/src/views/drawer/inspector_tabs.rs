@@ -76,6 +76,10 @@ pub struct MemberItem {
     #[serde(default)]
     pub avatar_color: Option<String>,
     #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
     pub admin_title: Option<String>,
     #[serde(default)]
     pub admin_rights: u32,
@@ -648,6 +652,13 @@ pub enum OpenBotInspectorAction {
     },
     /// Dismisses the right-edge floating profile card with the avatar return-to-center animation.
     CloseFloatingProfileCard,
+    /// Navigates from a group member card directly into a 1:1 DM with that member or bot.
+    OpenMemberDm {
+        user_id: u64,
+        member_name: String,
+    },
+    /// Opens Settings -> Personal Information (`个人资料`) when the user clicks their own card.
+    OpenMyProfileSettings,
     NotifyStatus(String),
 }
 
@@ -1136,6 +1147,7 @@ pub struct ProfileTabModel {
     pub facts: Vec<(String, String)>,
     pub is_notifications_enabled: bool,
     pub is_bot: bool,
+    pub peer_user_id: Option<u64>,
     pub bot_id: u64,
     pub bot_persona_prompt: String,
     pub bot_commands: Vec<(String, String)>,

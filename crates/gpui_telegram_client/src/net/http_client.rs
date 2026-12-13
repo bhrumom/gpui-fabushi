@@ -964,6 +964,8 @@ pub struct ChatMemberItem {
     pub avatar_shape: Option<String>,
     #[serde(default)]
     pub avatar_color: Option<String>,
+    #[serde(default)]
+    pub profile_photo_file_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

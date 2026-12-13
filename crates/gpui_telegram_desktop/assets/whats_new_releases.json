@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.61.3",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面统一全端用户与 AI 助手头像身份系统，彻底修复左下角账号头像与群聊、置顶、群聊设置、个人资料、消息气泡及动态中的「我的头像」对应不上的问题：所有人类用户头像统一按不可变 `user:{user_id}` 规范种子（`canonical_user_avatar_seed`）及已上传自定义头像照片（`profile_photo_file_id` / `my_avatar_media_id`）单源解析，AI 助手群头像完整保留 `prism:*` / `candy:*` 形状与配色方案，并修复群组头像解析器将纯用户种子误作形状 token 的缺陷与消息气泡自定义头像空白圆圈缺陷。",
+            "修复群聊头像显示被深色 `#1C1C1E` 圆形蒙版遮挡裁切的问题：无框 3D Prism / Candy 立体形象在群聊顶栏、置顶宫格、侧栏列表与群设置页均以通透无框立体形态自然排列，仅对用户上传的照片头像启用圆形裁切与间隔描边，同时优化多人组合排布比例。",
+            "修复点击群聊顶部头像无法弹出群主及成员信息的问题：为顶栏头像容器 `#topbar-peer-header` 补齐 `.occlude()` 防止被 macOS 窗口拖拽热区吞噬点击；支持直接点击群顶栏中任意成员头像（群主带专属星标角标）打开浮动群资料卡并聚焦展示该成员或群主的完整信息（规范头像、名称、`(我)` 标识、`群主`/`AI 助手`/`成员` 角色标签、用户名与 ID，以及「编辑个人资料 / 发起私聊 / 复制 ID」快捷操作）；同步将「群主信息」卡片与可点击成员列表置顶展示，不再被淹没在长设置表单底部。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Unified the canonical user and AI assistant avatar identity pipeline across the entire desktop app so your avatar matches 1:1 across the bottom-left account rail, group headers, pinned tiles, sidebar rows, group settings, member roster, Settings -> Profile, account popover, message bubbles, 1:1 contact profiles, and Moments: all human avatars now derive from immutable `user:{user_id}` seeds (`canonical_user_avatar_seed`) plus synced uploaded photos (`profile_photo_file_id` / `my_avatar_media_id`), bot briefs preserve full `prism:*` / `candy:*` wire specs, and plain-seed misparsing and custom-photo blank-circle regressions are resolved.",
+            "Fixed group avatar clipping inside dark `#1C1C1E` circular cutout discs: frameless 3D Prism and Candy figurines now render cleanly without opaque circular masks across group headers, pinned clusters, sidebar rows, and group settings (reserving circular cutout frames strictly for custom uploaded photos) with improved multi-member spacing.",
+            "Fixed clicking group avatars not popping up group owner & member information: added `.occlude()` to `#topbar-peer-header` so the macOS window drag strip never swallows avatar clicks; made each member avatar in the group top header individually clickable (with an owner star indicator) to open the floating group profile card focused on the Group Owner or clicked member with canonical avatar, localized role badges, handle/ID, and quick Edit Profile / Message / Copy ID actions, and hoisted the Group Owner card and clickable member roster to the top of group profile views."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.61.2",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.2",

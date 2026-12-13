@@ -311,6 +311,12 @@ pub struct ContextInspector {
     pub channel_folders: Vec<String>,
     pub channel_folder_draft: String,
     pub channel_validation_error: Option<String>,
+    /// Authoritative group creator / owner (`群主`) user ID when known.
+    pub channel_owner_user_id: Option<u64>,
+    /// Current signed-in user ID so group/member cards can mark `(我)` and open My Profile.
+    pub viewer_user_id: Option<u64>,
+    /// Currently focused member user ID inside group profile / settings (e.g. clicked from header).
+    pub selected_group_member_id: Option<u64>,
     // Muse floating assistant profile card & decluttered bot profile tabs
     pub floating_card_mode: bool,
     pub bot_profile_card_tab: u8,
@@ -461,6 +467,9 @@ impl ContextInspector {
             channel_folders: Vec::new(),
             channel_folder_draft: String::new(),
             channel_validation_error: None,
+            channel_owner_user_id: None,
+            viewer_user_id: None,
+            selected_group_member_id: None,
             floating_card_mode: false,
             bot_profile_card_tab: 0,
             hovered_bot_profile_tab: None,
@@ -528,6 +537,7 @@ impl ContextInspector {
             facts: Vec::new(),
             is_notifications_enabled: true,
             is_bot: false,
+            peer_user_id: Some(1),
             bot_id: 0,
             bot_persona_prompt: String::new(),
             bot_commands: Vec::new(),
@@ -616,6 +626,7 @@ impl ContextInspector {
             facts: Vec::new(),
             is_notifications_enabled: true,
             is_bot: false,
+            peer_user_id: None,
             bot_id: 0,
             bot_persona_prompt: String::new(),
             bot_commands: Vec::new(),
@@ -684,6 +695,8 @@ impl ContextInspector {
         self.viewer_is_owner = false;
         self.viewer_is_admin = false;
         self.viewer_admin_rights = 0;
+        self.channel_owner_user_id = None;
+        self.selected_group_member_id = None;
         self.pending_join_requests_count = 0;
         self.active_invites_count = 0;
         self.my_boosts_count = 0;
@@ -1757,6 +1770,7 @@ impl ContextInspector {
             .set_offset(point(px(0.0), px(0.0)));
         self.floating_hero_avatar_hidden = false;
         self.pending_leave_chat = false;
+        self.selected_group_member_id = None;
         self.selected_activity_topic_id = None;
         self.activity_filter_menu_open = false;
         self.activity_detail_menu_open = false;
@@ -1949,6 +1963,12 @@ impl ContextInspector {
             self.channel_boost_level = details.boost_level;
             self.channel_boosts_current = details.boost_count;
         }
+        if viewer_user_id > 0 {
+            self.viewer_user_id = Some(viewer_user_id);
+        }
+        if details.creator_id > 0 {
+            self.channel_owner_user_id = Some(details.creator_id);
+        }
         let is_owner = details.creator_id > 0 && details.creator_id == viewer_user_id;
         let viewer_mem = self.members.members.iter().find(|m| m.id == viewer_user_id);
         let role_lower = viewer_mem
@@ -1960,12 +1980,48 @@ impl ContextInspector {
             self.viewer_is_owner || role_lower == "admin" || self.viewer_admin_rights != 0;
     }
 
+    /// Resolves the authoritative group owner (`群主`) member entry from `channel_owner_user_id`
+    /// or explicit `owner`/`creator`/`群主` role, falling back to the first human member.
+    pub fn resolved_group_owner(&self) -> Option<&MemberItem> {
+        if let Some(owner_id) = self.channel_owner_user_id {
+            if let Some(m) = self.members.members.iter().find(|m| m.id == owner_id) {
+                return Some(m);
+            }
+        }
+        self.members
+            .members
+            .iter()
+            .find(|m| {
+                m.role.eq_ignore_ascii_case("owner")
+                    || m.role.eq_ignore_ascii_case("creator")
+                    || m.role == "群主"
+            })
+            .or_else(|| self.members.members.iter().find(|m| !m.is_bot))
+            .or_else(|| self.members.members.first())
+    }
+
     pub fn sync_members(
         &mut self,
         members: Vec<MemberItem>,
         invite_link: String,
         is_group_or_channel: bool,
     ) {
+        let explicit_owner = members
+            .iter()
+            .find(|m| {
+                m.role.eq_ignore_ascii_case("owner")
+                    || m.role.eq_ignore_ascii_case("creator")
+                    || m.role == "群主"
+            })
+            .map(|m| m.id);
+        if let Some(owner_id) = explicit_owner {
+            self.channel_owner_user_id = Some(owner_id);
+        } else if self.channel_owner_user_id.is_some_and(|oid| {
+            !members.is_empty() && !members.iter().any(|m| m.id == oid)
+        }) {
+            self.channel_owner_user_id = members.iter().find(|m| !m.is_bot).map(|m| m.id);
+        }
+
         let explicit_lead = members
             .iter()
             .find(|m| m.role.eq_ignore_ascii_case("lead") || m.role == "主理人")

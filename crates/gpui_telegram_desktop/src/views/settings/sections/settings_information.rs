@@ -726,20 +726,43 @@ impl Render for SettingsInformationSections {
                                 self.avatar_media_id.as_deref().unwrap_or(""),
                                 self.avatar_local_path.as_deref(),
                             );
+                            let has_custom_photo = resolved_src.is_some();
+                            let canonical_fallback = if has_custom_photo {
+                                None
+                            } else {
+                                let active_uid = self
+                                    .accounts
+                                    .iter()
+                                    .find(|a| a.is_active)
+                                    .map(|a| a.account_id)
+                                    .unwrap_or(0);
+                                Some(crate::components::avatar::render_canonical_user_avatar(
+                                    active_uid,
+                                    &display_name,
+                                    (!self.username.trim().is_empty())
+                                        .then_some(self.username.as_str()),
+                                    None,
+                                    46.0,
+                                    pal.mode.is_dark(),
+                                ))
+                            };
+                            let _ = &avatar_initial;
                             div()
                                 .id("settings-profile-avatar-upload")
                                 .cursor_pointer()
                                 .w(px(46.0))
                                 .h(px(46.0))
                                 .flex_shrink_0()
-                                .rounded_full()
-                                .overflow_hidden()
-                                .bg(ob.bg_control_active())
-                                .border_1()
-                                .border_color(ob.border_strong_hairline())
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .when(has_custom_photo, |el| {
+                                    el.rounded_full()
+                                        .overflow_hidden()
+                                        .bg(ob.bg_control_active())
+                                        .border_1()
+                                        .border_color(ob.border_strong_hairline())
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -755,11 +778,10 @@ impl Render for SettingsInformationSections {
                                                 .h(px(46.0))
                                                 .object_fit(ObjectFit::Cover),
                                         )
+                                    } else if let Some(av) = canonical_fallback {
+                                        el.child(av)
                                     } else {
-                                        el.text_size(px(18.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ob.text_primary())
-                                            .child(avatar_initial)
+                                        el
                                     }
                                 })
                         })

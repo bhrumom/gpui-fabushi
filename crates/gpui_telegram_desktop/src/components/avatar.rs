@@ -5,7 +5,7 @@ use gpui::*;
 pub use crate::components::bloub_avatar::{
     ChannelAgentBrief, ChannelAvatarLayout, FeltStatusBadgeState, SidebarFeltBadge,
     render_channel_avatar, render_channel_avatar_with_hover, render_felt_status_badge,
-    set_live_avatar_group_hover,
+    resolve_channel_brief_avatar_style, set_live_avatar_group_hover,
 };
 pub use crate::components::grok_bot_avatar::{
     GROK_COLOR_PALETTE, GrokBotAvatarProps, GrokPersonaState, render_grok_bot_avatar,
@@ -840,7 +840,7 @@ pub fn render_plush_bot_avatar_with_controller(
     )
 }
 
-fn is_usable_custom_avatar_url(url: &str) -> bool {
+pub fn is_usable_custom_avatar_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return false;
@@ -860,6 +860,196 @@ fn is_usable_custom_avatar_url(url: &str) -> bool {
         return std::path::Path::new(fs_path).is_file();
     }
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+/// Rich per-member metadata attached to the group header avatar row so clicking an individual
+/// member avatar (such as the group owner `群主` or a bot) opens their profile/info cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupHeaderMemberInfo {
+    pub user_id: u64,
+    pub display_name: String,
+    pub username: Option<String>,
+    pub role: String,
+    pub is_bot: bool,
+    pub is_owner: bool,
+    pub is_self: bool,
+    pub brief: ChannelAgentBrief,
+}
+
+/// Single-source-of-truth deterministic avatar seed for any human user across every Fabushi
+/// surface (bottom-left account rail, group header, pinned cluster, group settings, member
+/// roster, message bubbles, contact profile, settings profile, and Community Moments).
+///
+/// Always prefers the immutable `user:{user_id}` key whenever `user_id > 0` so a user's avatar
+/// never drifts across surfaces due to display-name formatting, `@username` prefixes, or group
+/// context.
+pub fn canonical_user_avatar_seed(
+    user_id: u64,
+    display_name: &str,
+    username: Option<&str>,
+) -> String {
+    if user_id > 0 {
+        return format!("user:{user_id}");
+    }
+    let clean_name = display_name.trim();
+    if !clean_name.is_empty() {
+        return clean_name.to_string();
+    }
+    if let Some(uname) = username
+        .map(|u| u.trim().trim_start_matches('@'))
+        .filter(|u| !u.is_empty())
+    {
+        return uname.to_string();
+    }
+    "fabushi-workspace".to_string()
+}
+
+/// Resolves the canonical 3D Prism style for a human user when no custom profile photo is set.
+pub fn canonical_user_avatar_style(
+    user_id: u64,
+    display_name: &str,
+    username: Option<&str>,
+) -> ResolvedFabushiAvatarStyle {
+    let seed = canonical_user_avatar_seed(user_id, display_name, username);
+    resolve_live_fabushi_avatar_style("", "", &seed)
+}
+
+/// Builds a canonical [`ChannelAgentBrief`] for a human user (self, group owner, or member),
+/// guaranteeing 1:1 visual parity with the bottom-left account button, Settings profile,
+/// message bubbles, and contact profile.
+pub fn canonical_user_avatar_brief(
+    user_id: u64,
+    display_name: &str,
+    username: Option<&str>,
+    avatar_url: Option<String>,
+) -> ChannelAgentBrief {
+    let seed = canonical_user_avatar_seed(user_id, display_name, username);
+    let clean_url = avatar_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty() && is_usable_custom_avatar_url(u));
+    ChannelAgentBrief {
+        id: seed.clone(),
+        avatar_seed: Some(seed),
+        avatar_hue: None,
+        avatar_color: None,
+        avatar_url: clean_url,
+    }
+}
+
+/// Builds a canonical [`ChannelAgentBrief`] for an AI bot, preserving the full wire shape
+/// (`prism:*`, `candy:*`, `plush:*`, `bloub:*`) and colorway (`PrismColorId`, `CandyColorId`,
+/// `#rrggbb`) without lossy legacy normalization.
+pub fn canonical_bot_avatar_brief(
+    bot_user_id: u64,
+    agent_id: &str,
+    raw_shape: &str,
+    raw_color: &str,
+    avatar_url: Option<String>,
+) -> ChannelAgentBrief {
+    let clean_seed = if !agent_id.trim().is_empty() {
+        agent_id.trim().to_string()
+    } else if bot_user_id > 0 {
+        format!("bot-{bot_user_id}")
+    } else {
+        "agent".to_string()
+    };
+    let clean_shape = raw_shape.trim();
+    let clean_color = raw_color.trim();
+    let encoded_seed = if !clean_shape.is_empty() {
+        format!("{clean_shape}|{clean_seed}")
+    } else {
+        clean_seed.clone()
+    };
+    let clean_url = avatar_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty() && is_usable_custom_avatar_url(u));
+    ChannelAgentBrief {
+        id: clean_seed,
+        avatar_seed: Some(encoded_seed),
+        avatar_hue: None,
+        avatar_color: (!clean_color.is_empty()).then(|| clean_color.to_string()),
+        avatar_url: clean_url,
+    }
+}
+
+/// Renders a human user's canonical avatar (uploaded custom photo if valid, otherwise their
+/// deterministic frameless Prism 3D silhouette keyed by [`canonical_user_avatar_seed`]).
+pub fn render_canonical_user_avatar_interactive(
+    instance_key: impl Into<String>,
+    hover_group_key: Option<&str>,
+    user_id: u64,
+    display_name: &str,
+    username: Option<&str>,
+    custom_photo_url: Option<&str>,
+    size_px: f32,
+    follow_pointer: bool,
+    dark_scheme: bool,
+) -> Div {
+    let safe_size = if size_px.is_finite() && size_px > 0.0 {
+        size_px
+    } else {
+        32.0
+    };
+    if let Some(photo_src) = custom_photo_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .and_then(|u| crate::views::stage::rich_meta::resolve_image_source(u, None))
+    {
+        return div()
+            .w(px(safe_size))
+            .h(px(safe_size))
+            .flex_shrink_0()
+            .rounded_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(photo_src)
+                    .w(px(safe_size))
+                    .h(px(safe_size))
+                    .object_fit(ObjectFit::Cover),
+            );
+    }
+    let seed = canonical_user_avatar_seed(user_id, display_name, username);
+    render_resolved_fabushi_bot_avatar_interactive(
+        instance_key,
+        hover_group_key,
+        &seed,
+        "",
+        "",
+        safe_size,
+        fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+        None,
+        false,
+        crate::components::bloub_avatar::AvatarMotionMode::Hover,
+        follow_pointer,
+        None,
+        dark_scheme,
+    )
+}
+
+/// Non-pointer-tracking wrapper around [`render_canonical_user_avatar_interactive`].
+pub fn render_canonical_user_avatar(
+    user_id: u64,
+    display_name: &str,
+    username: Option<&str>,
+    custom_photo_url: Option<&str>,
+    size_px: f32,
+    dark_scheme: bool,
+) -> Div {
+    let seed = canonical_user_avatar_seed(user_id, display_name, username);
+    render_canonical_user_avatar_interactive(
+        format!("canonical-user|{seed}|{size_px:.1}"),
+        None,
+        user_id,
+        display_name,
+        username,
+        custom_photo_url,
+        size_px,
+        false,
+        dark_scheme,
+    )
 }
 
 /// 16 Original Fabushi Prism 3D-SDF Rainbow & Jewel Laser avatar presets (`prism:*` wire tokens).

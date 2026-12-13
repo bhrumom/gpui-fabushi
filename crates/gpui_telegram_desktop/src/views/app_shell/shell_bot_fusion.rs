@@ -8700,7 +8700,9 @@ impl AppShell {
                     false,
                 );
             }
+            let viewer_uid = self.session_sync.user_id.filter(|&u| u > 0);
             self.inspector.update(cx, |insp, icx| {
+                insp.viewer_user_id = viewer_uid;
                 insp.floating_card_mode = true;
                 insp.embedded_in_side_panel = false;
                 insp.is_open = true;
@@ -8890,42 +8892,21 @@ impl AppShell {
             )
             .into_any_element();
         }
-        let pid = snap.chat_id as i64;
-        let (grad_top, grad_bot) = pal.peer_avatar_gradient(pid);
-        let img_src = snap
-            .avatar_url
-            .as_deref()
-            .and_then(|u| crate::views::stage::rich_meta::resolve_image_source(u, None));
-        div()
-            .w(px(size_px))
-            .h(px(size_px))
-            .rounded_full()
-            .overflow_hidden()
-            .border_1()
-            .border_color(ob.border_strong_hairline())
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgb(grad_top), 0.0),
-                linear_color_stop(rgb(grad_bot), 1.0),
-            ))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when_some(img_src, |el, src| {
-                el.child(img(src).size_full().object_fit(ObjectFit::Cover))
-            })
-            .when(
-                snap.avatar_url
-                    .as_deref()
-                    .map_or(true, |u| u.trim().is_empty()),
-                |el| {
-                    el.text_size(px((size_px * 0.34).clamp(14.0, 26.0)))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .child(snap.initials.clone())
-                },
-            )
-            .into_any_element()
+        let peer_uid = self
+            .session_sync
+            .chat_peer_user_ids
+            .get(&snap.chat_id)
+            .copied()
+            .unwrap_or(0);
+        crate::components::avatar::render_canonical_user_avatar(
+            peer_uid,
+            &snap.title,
+            None,
+            snap.avatar_url.as_deref(),
+            size_px,
+            is_dark,
+        )
+        .into_any_element()
     }
 
     /// Reconciles external changes to `inspector.is_open` or `bot_fusion.companion_open`
@@ -11762,6 +11743,21 @@ impl AppShell {
         match action {
             OpenBotInspectorAction::OpenSidePanelPane(pane) => {
                 self.open_unified_side_panel_pane(pane, cx);
+            }
+            OpenBotInspectorAction::OpenMemberDm {
+                user_id,
+                member_name,
+            } => {
+                if self.inspector.read(cx).floating_card_mode {
+                    self.set_floating_profile_card_open(false, cx);
+                }
+                self.open_sender_dm_by_user_id(user_id, member_name, cx);
+            }
+            OpenBotInspectorAction::OpenMyProfileSettings => {
+                if self.inspector.read(cx).floating_card_mode {
+                    self.set_floating_profile_card_open(false, cx);
+                }
+                self.handle_main_menu_command(crate::views::MainMenuCommand::MyProfile, cx);
             }
             OpenBotInspectorAction::OpenWorkflowsPage => {
                 self.open_marketplace_tab(
@@ -16517,39 +16513,25 @@ impl AppShell {
                 )
                 .into_any_element()
             } else {
-                let pid = bot_chat_id as i64;
-                let (grad_top, grad_bot) = pal.peer_avatar_gradient(pid);
-                let img_src = chat_avatar_url
-                    .as_deref()
-                    .and_then(|u| crate::views::stage::rich_meta::resolve_image_source(u, None));
-                div()
-                    .w(px(size))
-                    .h(px(size))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(rgb(grad_top), 0.0),
-                        linear_color_stop(rgb(grad_bot), 1.0),
-                    ))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when_some(img_src, |el, src| {
-                        el.child(img(src).size_full().object_fit(ObjectFit::Cover))
-                    })
-                    .when(
-                        chat_avatar_url
-                            .as_deref()
-                            .map_or(true, |u| u.trim().is_empty()),
-                        |el| {
-                            el.text_size(px((size * 0.44).max(9.0)))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .child(bot_initials.clone())
-                        },
-                    )
-                    .into_any_element()
+                let peer_uid = self
+                    .session_sync
+                    .chat_peer_user_ids
+                    .get(&bot_chat_id)
+                    .copied()
+                    .unwrap_or(0);
+                let _ = &bot_initials;
+                crate::components::avatar::render_canonical_user_avatar_interactive(
+                    format!("{slot_prefix}:{bot_chat_id}"),
+                    hover_key,
+                    peer_uid,
+                    &bot_name,
+                    None,
+                    chat_avatar_url.as_deref(),
+                    size,
+                    follow_pointer,
+                    is_dark,
+                )
+                .into_any_element()
             }
         };
 

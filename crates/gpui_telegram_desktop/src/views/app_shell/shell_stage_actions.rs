@@ -978,6 +978,74 @@ impl AppShell {
         .detach();
     }
 
+    /// Resolves a human user's optional custom profile photo URL (checking explicit `photo_file_id`
+    /// first, then `self.session_sync.my_avatar_media_id` when `user_id` is the signed-in user).
+    pub fn resolve_user_custom_avatar_url(
+        &self,
+        user_id: u64,
+        photo_file_id: Option<&str>,
+    ) -> Option<String> {
+        let candidate = photo_file_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (self.session_sync.user_id == Some(user_id))
+                    .then(|| self.session_sync.my_avatar_media_id.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?;
+        crate::views::stage::rich_meta::lookup_local_media_path(candidate)
+            .map(|p| p.display().to_string())
+            .or_else(|| {
+                crate::components::avatar::is_usable_custom_avatar_url(candidate)
+                    .then(|| candidate.to_string())
+            })
+    }
+
+    /// Re-syncs cached group avatar briefs for the active group (and sidebar cached groups) after
+    /// the signed-in user's profile photo changes so bottom-left & group avatars stay in lockstep.
+    pub fn refresh_my_avatar_across_groups(&mut self, cx: &mut Context<Self>) {
+        if let Some(active_cid) = self.stage.read(cx).active_chat_id {
+            self.sync_composer_mention_candidates(active_cid, None, cx);
+        }
+        let Some(my_uid) = self.session_sync.user_id.filter(|&u| u > 0) else {
+            return;
+        };
+        let my_seed = crate::components::avatar::canonical_user_avatar_seed(
+            my_uid,
+            &self.nav_rail.read(cx).account_name,
+            self.session_sync.username.as_deref(),
+        );
+        let my_photo = self.resolve_user_custom_avatar_url(my_uid, None);
+        self.sidebar.update(cx, |sb, sbcx| {
+            let mut changed = false;
+            for briefs in sb.group_member_briefs.values_mut() {
+                for b in briefs.iter_mut() {
+                    if b.id == my_seed && b.avatar_url != my_photo {
+                        b.avatar_url = my_photo.clone();
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                sbcx.notify();
+            }
+        });
+        self.inspector.update(cx, |insp, icx| {
+            let mut changed = false;
+            for m in &mut insp.members.members {
+                if m.id == my_uid && m.avatar_url != my_photo {
+                    m.avatar_url = my_photo.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                icx.notify();
+            }
+        });
+    }
+
     /// Synchronizes live `@mention` autocomplete candidates, group composite avatar tiles, and
     /// per-bot hue mappings for `chat_id`.
     pub fn sync_composer_mention_candidates(
@@ -1001,8 +1069,11 @@ impl AppShell {
                 .map(|m| ChatMemberItem {
                     user_id: m.id,
                     role: m.role.clone(),
-                    admin_title: None,
-                    admin_rights: 0,
+                    first_name: Some(m.name.clone()),
+                    username: m.username.clone(),
+                    profile_photo_file_id: m.avatar_url.clone(),
+                    admin_title: m.admin_title.clone(),
+                    admin_rights: m.admin_rights,
                     permissions_bitmask: 0,
                     joined_at_ms: 0,
                     is_bot: m.is_bot,
@@ -1017,12 +1088,18 @@ impl AppShell {
         };
         let effective_members = members.unwrap_or(&fallback_members);
 
+        let peer_uid_for_dm = (!is_group)
+            .then(|| {
+                rc_opt
+                    .as_ref()
+                    .and_then(|rc| rc.peer_user_id)
+                    .or_else(|| self.session_sync.chat_peer_user_ids.get(&chat_id).copied())
+                    .filter(|&u| u > 0)
+            })
+            .flatten();
+
         let active_dm_peer = if !is_group {
-            let peer_uid = rc_opt
-                .as_ref()
-                .and_then(|rc| rc.peer_user_id)
-                .or_else(|| self.session_sync.chat_peer_user_ids.get(&chat_id).copied())
-                .unwrap_or(0);
+            let peer_uid = peer_uid_for_dm.unwrap_or(0);
             let fb_match =
                 self.miniapps.fabushi_bots.iter().find(|b| {
                     peer_uid > 0 && b.bot_user_id > 0 && b.bot_user_id as u64 == peer_uid
@@ -1125,10 +1202,46 @@ impl AppShell {
             }
         }
         let is_dark = self.theme_state.palette.mode.is_dark();
+        let my_uid = self.session_sync.user_id.filter(|&u| u > 0);
+        let my_account_name = self.nav_rail.read(cx).account_name.clone();
+        let inspector_owner_uid = self.inspector.read(cx).channel_owner_user_id;
+        let resolved_owner_uid = effective_members
+            .iter()
+            .find(|m| {
+                m.role.eq_ignore_ascii_case("owner")
+                    || m.role.eq_ignore_ascii_case("creator")
+                    || m.role == "群主"
+            })
+            .map(|m| m.user_id)
+            .or(inspector_owner_uid);
+
         let mut member_tiles: Vec<(String, u32)> = Vec::new();
         let mut member_briefs: Vec<crate::components::avatar::ChannelAgentBrief> = Vec::new();
+        let mut header_members: Vec<crate::components::avatar::GroupHeaderMemberInfo> = Vec::new();
         if is_group && !effective_members.is_empty() {
-            for m in effective_members {
+            // Order deterministically: Group Owner (`群主`) first, then other humans, then bots.
+            let mut ordered: Vec<&ChatMemberItem> = effective_members.iter().collect();
+            ordered.sort_by_key(|m| {
+                let is_owner = resolved_owner_uid == Some(m.user_id)
+                    || m.role.eq_ignore_ascii_case("owner")
+                    || m.role.eq_ignore_ascii_case("creator")
+                    || m.role == "群主";
+                if is_owner {
+                    0u8
+                } else if !m.is_bot {
+                    1u8
+                } else {
+                    2u8
+                }
+            });
+
+            for m in ordered {
+                let is_owner = resolved_owner_uid == Some(m.user_id)
+                    || m.role.eq_ignore_ascii_case("owner")
+                    || m.role.eq_ignore_ascii_case("creator")
+                    || m.role == "群主";
+                let is_self = my_uid == Some(m.user_id);
+
                 if let Some(fb) = self
                     .miniapps
                     .fabushi_bots
@@ -1155,25 +1268,23 @@ impl AppShell {
                             fill,
                         ));
                     }
-                    let (shape_opt, ob_hue, ob_color) =
-                        crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
-                            &fb.avatar_shape,
-                            &fb.avatar_color,
-                        );
-                    let agent_seed = if !fb.agent_id.trim().is_empty() {
-                        fb.agent_id.clone()
-                    } else {
-                        format!("bot-{}", m.user_id)
-                    };
-                    let seed_opt = shape_opt
-                        .map(|s| format!("plush:{}|{agent_seed}", s.as_str()))
-                        .or_else(|| Some(agent_seed.clone()));
-                    member_briefs.push(crate::components::avatar::ChannelAgentBrief {
-                        id: agent_seed,
-                        avatar_seed: seed_opt,
-                        avatar_hue: ob_hue,
-                        avatar_color: ob_color,
-                        avatar_url: None,
+                    let brief = crate::components::avatar::canonical_bot_avatar_brief(
+                        m.user_id,
+                        &fb.agent_id,
+                        &fb.avatar_shape,
+                        &fb.avatar_color,
+                        None,
+                    );
+                    member_briefs.push(brief.clone());
+                    header_members.push(crate::components::avatar::GroupHeaderMemberInfo {
+                        user_id: m.user_id,
+                        display_name: fb.display_name.clone(),
+                        username: (!fb.username.trim().is_empty()).then(|| fb.username.clone()),
+                        role: m.role.clone(),
+                        is_bot: true,
+                        is_owner,
+                        is_self,
+                        brief,
                     });
                 } else if m.is_bot {
                     let cloud_name = format!(
@@ -1183,7 +1294,15 @@ impl AppShell {
                     )
                     .trim()
                     .to_string();
-                    let init = derive_initials(&cloud_name);
+                    let display_name = if !cloud_name.is_empty() {
+                        cloud_name
+                    } else if let Some(u) = m.username.as_deref().filter(|u| !u.trim().is_empty())
+                    {
+                        u.trim().trim_start_matches('@').to_string()
+                    } else {
+                        format!("Bot {}", m.user_id)
+                    };
+                    let init = derive_initials(&display_name);
                     let raw_shape = m.avatar_shape.as_deref().unwrap_or("");
                     let raw_color = m.avatar_color.as_deref().unwrap_or("");
                     let fill = crate::components::avatar::parse_fabushi_hex_color(raw_color)
@@ -1204,35 +1323,59 @@ impl AppShell {
                             fill,
                         ));
                     }
-                    let (shape_opt, ob_hue, ob_color) =
-                        crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
-                            raw_shape, raw_color,
-                        );
-                    let agent_seed = m
-                        .agent_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("bot-{}", m.user_id));
-                    let seed_opt = shape_opt
-                        .map(|s| format!("plush:{}|{agent_seed}", s.as_str()))
-                        .or_else(|| Some(agent_seed.clone()));
-                    member_briefs.push(crate::components::avatar::ChannelAgentBrief {
-                        id: agent_seed,
-                        avatar_seed: seed_opt,
-                        avatar_hue: ob_hue,
-                        avatar_color: ob_color,
-                        avatar_url: None,
+                    let brief = crate::components::avatar::canonical_bot_avatar_brief(
+                        m.user_id,
+                        m.agent_id.as_deref().unwrap_or(""),
+                        raw_shape,
+                        raw_color,
+                        None,
+                    );
+                    member_briefs.push(brief.clone());
+                    header_members.push(crate::components::avatar::GroupHeaderMemberInfo {
+                        user_id: m.user_id,
+                        display_name,
+                        username: m.username.clone(),
+                        role: m.role.clone(),
+                        is_bot: true,
+                        is_owner,
+                        is_self,
+                        brief,
                     });
-                } else if let Some(c) = self
-                    .session_sync
-                    .contacts_list
-                    .iter()
-                    .find(|c| c.user_id == m.user_id)
-                {
-                    let name = contact_display_name(c);
-                    let init = derive_initials(&name);
+                } else {
+                    let contact_opt = self
+                        .session_sync
+                        .contacts_list
+                        .iter()
+                        .find(|c| c.user_id == m.user_id);
+                    let cloud_name = format!(
+                        "{} {}",
+                        m.first_name.as_deref().unwrap_or(""),
+                        m.last_name.as_deref().unwrap_or("")
+                    )
+                    .trim()
+                    .to_string();
+                    let display_name = if !cloud_name.is_empty() {
+                        cloud_name
+                    } else if is_self && !my_account_name.trim().is_empty() {
+                        my_account_name.trim().to_string()
+                    } else if let Some(c) = contact_opt {
+                        contact_display_name(c)
+                    } else if let Some(u) = m.username.as_deref().filter(|u| !u.trim().is_empty())
+                    {
+                        u.trim().trim_start_matches('@').to_string()
+                    } else {
+                        format!("User {}", m.user_id)
+                    };
+                    let username = m
+                        .username
+                        .clone()
+                        .or_else(|| contact_opt.and_then(|c| c.username.clone()))
+                        .or_else(|| is_self.then(|| self.session_sync.username.clone()).flatten());
+                    let photo_url = self.resolve_user_custom_avatar_url(
+                        m.user_id,
+                        m.profile_photo_file_id.as_deref(),
+                    );
+                    let init = derive_initials(&display_name);
                     let (fill, _, _) = TdesktopThemePalette::bot_hue_colors(
                         TdesktopThemePalette::bot_hue_name_for_id(m.user_id),
                         is_dark,
@@ -1247,27 +1390,22 @@ impl AppShell {
                             fill,
                         ));
                     }
-                    member_briefs.push(crate::components::avatar::ChannelAgentBrief {
-                        id: format!("user-{}", m.user_id),
-                        avatar_seed: Some(format!("user-{}", m.user_id)),
-                        avatar_hue: None,
-                        avatar_color: Some(format!("#{:06x}", fill & 0x00FF_FFFF)),
-                        avatar_url: None,
-                    });
-                } else {
-                    let (fill, _, _) = TdesktopThemePalette::bot_hue_colors(
-                        TdesktopThemePalette::bot_hue_name_for_id(m.user_id),
-                        is_dark,
+                    let brief = crate::components::avatar::canonical_user_avatar_brief(
+                        m.user_id,
+                        &display_name,
+                        username.as_deref(),
+                        photo_url,
                     );
-                    if member_tiles.len() < 3 {
-                        member_tiles.push(("M".to_string(), fill));
-                    }
-                    member_briefs.push(crate::components::avatar::ChannelAgentBrief {
-                        id: format!("member-{}", m.user_id),
-                        avatar_seed: Some(format!("member-{}", m.user_id)),
-                        avatar_hue: None,
-                        avatar_color: Some(format!("#{:06x}", fill & 0x00FF_FFFF)),
-                        avatar_url: None,
+                    member_briefs.push(brief.clone());
+                    header_members.push(crate::components::avatar::GroupHeaderMemberInfo {
+                        user_id: m.user_id,
+                        display_name,
+                        username,
+                        role: m.role.clone(),
+                        is_bot: false,
+                        is_owner,
+                        is_self,
+                        brief,
                     });
                 }
             }
@@ -1284,11 +1422,17 @@ impl AppShell {
             st.set_bot_hues_map(bot_hues);
             st.set_bot_avatar_specs_map(bot_avatar_specs);
             if st.active_chat_id == Some(chat_id) {
+                if !is_group {
+                    st.set_peer_user_id(peer_uid_for_dm);
+                }
                 if !member_tiles.is_empty() {
                     st.set_group_member_tiles(member_tiles);
                 }
                 if !member_briefs.is_empty() {
                     st.set_group_member_briefs(member_briefs);
+                }
+                if !header_members.is_empty() {
+                    st.set_group_header_members(header_members);
                 }
             }
             st_cx.notify();
@@ -1296,6 +1440,8 @@ impl AppShell {
     }
 
     /// Navigates straight to a group message sender's 1:1 DM (reusing an existing DM or creating one).
+    /// When clicking your own avatar inside a group chat, opens the group profile card focused on
+    /// your member/owner card (or My Profile outside groups) instead of silently ignoring the click.
     pub fn open_sender_dm_by_user_id(
         &mut self,
         user_id: u64,
@@ -1306,6 +1452,20 @@ impl AppShell {
             return;
         }
         if self.session_sync.user_id == Some(user_id) {
+            let is_group = self.stage.read(cx).is_effective_group_chat();
+            if is_group {
+                self.inspector.update(cx, |insp, icx| {
+                    insp.selected_group_member_id = Some(user_id);
+                    icx.notify();
+                });
+                if self.theme_state.palette.is_apple_style() {
+                    self.set_floating_profile_card_open(true, cx);
+                } else {
+                    self.set_inspector_open(true, cx);
+                }
+            } else {
+                self.handle_main_menu_command(crate::views::MainMenuCommand::MyProfile, cx);
+            }
             return;
         }
         // 1. Check existing 1:1 DM in rich_chats_by_id / chat_peer_user_ids / contacts_list
@@ -2436,6 +2596,13 @@ impl AppShell {
                         if avatar_path.is_none() && details.is_none() {
                             avatar_path = insp.profile.avatar_path.clone();
                         }
+                        let resolved_peer_uid = rich_chat
+                            .as_ref()
+                            .and_then(|rc| rc.peer_user_id)
+                            .or_else(|| shell.session_sync.chat_peer_user_ids.get(&chat_id).copied())
+                            .filter(|&u| u > 0);
+                        insp.profile.peer_user_id = resolved_peer_uid;
+                        insp.viewer_user_id = shell.session_sync.user_id.filter(|&u| u > 0);
                         if let Some(ref rc) = rich_chat {
                             insp.profile.is_bot = rc.is_bot;
                             if !rc.is_bot {
@@ -2457,6 +2624,9 @@ impl AppShell {
                             if let Some(ref mems) = members {
                                 let mut mapped = map_chat_members_to_inspector(mems, &contacts);
                                 let is_dark = shell.theme_state.palette.mode.is_dark();
+                                let my_uid = shell.session_sync.user_id.filter(|&u| u > 0);
+                                let my_photo_url = my_uid
+                                    .and_then(|uid| shell.resolve_user_custom_avatar_url(uid, None));
                                 for item in &mut mapped {
                                     if let Some(fb) = shell
                                         .miniapps
@@ -2471,16 +2641,38 @@ impl AppShell {
                                                 item.initials = init;
                                             }
                                         }
+                                        if !fb.agent_id.trim().is_empty() {
+                                            item.avatar_seed = Some(fb.agent_id.trim().to_string());
+                                        }
+                                        if !fb.avatar_shape.trim().is_empty() {
+                                            item.avatar_shape = Some(fb.avatar_shape.trim().to_string());
+                                        }
+                                        if !fb.avatar_color.trim().is_empty() {
+                                            item.avatar_color = Some(fb.avatar_color.trim().to_string());
+                                        }
+                                        if item.username.is_none() && !fb.username.trim().is_empty() {
+                                            item.username = Some(
+                                                fb.username.trim().trim_start_matches('@').to_string(),
+                                            );
+                                        }
                                         let hue = if TdesktopThemePalette::is_tinted_bot_hue(&fb.avatar_color) {
                                             fb.avatar_color.as_str()
                                         } else {
                                             TdesktopThemePalette::bot_hue_name_for_id(item.id)
                                         };
                                         item.color = TdesktopThemePalette::bot_hue_colors(hue, is_dark).0;
+                                        item.is_bot = true;
                                         if !item.role.eq_ignore_ascii_case("Lead") {
                                             item.role = "AI Bot".to_string();
                                         }
                                         item.is_online = true;
+                                    } else if my_uid == Some(item.id) {
+                                        if item.avatar_url.is_none() {
+                                            item.avatar_url = my_photo_url.clone();
+                                        }
+                                        if item.username.is_none() {
+                                            item.username = shell.session_sync.username.clone();
+                                        }
                                     }
                                 }
                                 insp.sync_members(mapped, inv, true);
@@ -2525,6 +2717,7 @@ impl AppShell {
                             insp.my_boosts_count = bs.my_boosts;
                         }
                     });
+                    shell.sync_composer_mention_candidates(chat_id, members.as_deref(), cx);
                     shell.push_e2ee_state_to_inspector_and_stage(chat_id, cx);
                 }
                 if let Some(pin_list) = pins {
@@ -4741,6 +4934,34 @@ impl AppShell {
                         self.set_floating_profile_card_open(open, cx);
                     } else {
                         self.set_inspector_open(open, cx);
+                    }
+                }
+                StageAction::InspectGroupMember { user_id } => {
+                    let already_focused_open = {
+                        let insp = self.inspector.read(cx);
+                        let open = if self.theme_state.palette.is_apple_style() {
+                            insp.is_open && insp.floating_card_mode
+                        } else {
+                            insp.is_open
+                        };
+                        open && insp.selected_group_member_id == Some(user_id)
+                    };
+                    if already_focused_open {
+                        if self.theme_state.palette.is_apple_style() {
+                            self.set_floating_profile_card_open(false, cx);
+                        } else {
+                            self.set_inspector_open(false, cx);
+                        }
+                    } else {
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.selected_group_member_id = Some(user_id);
+                            icx.notify();
+                        });
+                        if self.theme_state.palette.is_apple_style() {
+                            self.set_floating_profile_card_open(true, cx);
+                        } else {
+                            self.set_inspector_open(true, cx);
+                        }
                     }
                 }
                 StageAction::OpenAssistantSettings

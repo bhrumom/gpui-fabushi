@@ -686,6 +686,10 @@ pub struct BotAttachWebView {
     pub native_surface_hidden: bool,
     /// Mirrors whether the host desktop window is currently active/key (`Window::is_window_active()`).
     pub host_window_active: bool,
+    /// When `true` (default-on), open/visible Mini Apps stay in `BackgroundActive` instead of
+    /// downgrading to `Suspended` (and avoid WebKit media suspension) while the host window is
+    /// inactive or the screen is locked.
+    pub keep_awake_when_locked: bool,
     /// Most recent host power mode computed for this Mini App (`Active`, `BackgroundActive`, `Suspended`).
     pub host_power_mode: MiniAppHostPowerMode,
     /// Last lifecycle state dispatched to the Mini App (`host.visibilityChanged`) for zero-churn dedup.
@@ -839,6 +843,7 @@ impl BotAttachWebView {
             native_keyboard_focused: false,
             native_surface_hidden: false,
             host_window_active: true,
+            keep_awake_when_locked: true,
             host_power_mode: MiniAppHostPowerMode::Suspended,
             last_emitted_host_lifecycle: None,
             attached_webview_posture: None,
@@ -932,7 +937,11 @@ impl BotAttachWebView {
             return false;
         }
         if let Some(summary) = state_summary {
+            let prev_bg = self.has_active_background_work();
             self.last_webmcp_state_summary = Some(summary.clone());
+            if self.has_active_background_work() != prev_bg {
+                self.sync_host_lifecycle_state();
+            }
         }
         self.last_state_invalidation_payload = Some(payload.clone());
         #[cfg(target_os = "macos")]
@@ -2869,21 +2878,59 @@ impl BotAttachWebView {
         }
     }
 
+    /// Returns whether this Mini App keeps open/visible surfaces in `BackgroundActive` instead of
+    /// `Suspended` when the host window is inactive or the screen is locked.
+    pub fn keep_awake_when_locked(&self) -> bool {
+        self.keep_awake_when_locked
+    }
+
+    /// Updates the lock-screen/background keep-awake policy for this Mini App and immediately
+    /// resynchronizes its host lifecycle state when the value changes.
+    pub fn set_keep_awake_when_locked(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.keep_awake_when_locked == enabled {
+            return;
+        }
+        self.keep_awake_when_locked = enabled;
+        if self.sync_host_lifecycle_state() {
+            cx.notify();
+        }
+    }
+
+    /// Inspects a JSON state summary object (flat or nested under `state` / `state_summary` /
+    /// `payload` / `broadcast`) for active background workflow flags (`is_transferring`,
+    /// `is_in_session`, `loop_active`, and their camelCase equivalents).
+    fn json_state_has_active_background_work(v: &serde_json::Value) -> bool {
+        let has_flag = |obj: &serde_json::Value| -> bool {
+            [
+                "is_transferring",
+                "isTransferring",
+                "is_in_session",
+                "isInSession",
+                "loop_active",
+                "loopActive",
+            ]
+            .iter()
+            .any(|k| obj.get(*k).and_then(|b| b.as_bool()).unwrap_or(false))
+        };
+        if has_flag(v) {
+            return true;
+        }
+        ["state", "state_summary", "payload", "broadcast"]
+            .iter()
+            .filter_map(|nested| v.get(*nested).filter(|inner| inner.is_object()))
+            .any(has_flag)
+    }
+
     /// Returns `true` when this Mini App has an active background workflow (AI control, PiP, active
-    /// global transfer, or active zen session) that should enter `BackgroundActive` instead of full
-    /// `Suspended` when hidden/occluded/window-inactive.
+    /// global transfer, active continuous loop across between-round pauses, or active zen session)
+    /// that should enter `BackgroundActive` instead of full `Suspended` when hidden/occluded/window-inactive.
     pub fn has_active_background_work(&self) -> bool {
         if self.control_mode == MiniAppControlMode::AiControlling || self.is_floating_pip {
             return true;
         }
-        self.last_webmcp_state_summary.as_ref().is_some_and(|v| {
-            v.get("is_transferring")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false)
-                || v.get("is_in_session")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false)
-        })
+        self.last_webmcp_state_summary
+            .as_ref()
+            .is_some_and(Self::json_state_has_active_background_work)
     }
 
     /// Computes the authoritative host visibility & power-save lifecycle snapshot for this Mini App.
@@ -2908,7 +2955,7 @@ impl BotAttachWebView {
         let focused = visible && window_active && self.has_native_keyboard_focus();
         let power_mode = if visible && window_active && !self.external_modal_occluding {
             MiniAppHostPowerMode::Active
-        } else if self.has_active_background_work() {
+        } else if self.has_active_background_work() || (self.keep_awake_when_locked && visible) {
             MiniAppHostPowerMode::BackgroundActive
         } else {
             MiniAppHostPowerMode::Suspended
@@ -2926,6 +2973,10 @@ impl BotAttachWebView {
     /// native macOS WebKit media playback strictly on state transitions — zero polling/IPC churn.
     pub fn sync_host_lifecycle_state(&mut self) -> bool {
         let next = self.compute_host_lifecycle_state();
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut wv) = self.macos_webview {
+            wv.set_media_playback_suspended(next.power_mode == MiniAppHostPowerMode::Suspended);
+        }
         if self.last_emitted_host_lifecycle == Some(next) {
             return false;
         }
@@ -2934,8 +2985,7 @@ impl BotAttachWebView {
         #[cfg(target_os = "macos")]
         {
             let allow_bridge_js = self.should_inject_webview_bridge() || self.fapp_offline_mode;
-            if let Some(ref mut wv) = self.macos_webview {
-                wv.set_media_playback_suspended(next.power_mode == MiniAppHostPowerMode::Suspended);
+            if let Some(ref wv) = self.macos_webview {
                 if allow_bridge_js {
                     wv.dispatch_host_visibility_state(
                         next.visible,
@@ -4943,7 +4993,11 @@ impl BotAttachWebView {
                     }
                 }
                 if let Some(summary) = parsed.get("state_summary").filter(|v| v.is_object()) {
+                    let prev_bg = self.has_active_background_work();
                     self.last_webmcp_state_summary = Some(summary.clone());
+                    if self.has_active_background_work() != prev_bg {
+                        self.sync_host_lifecycle_state();
+                    }
                 }
                 self.request_page_text_snapshot();
                 self.maybe_queue_capabilities_sync();
@@ -5017,7 +5071,11 @@ impl BotAttachWebView {
                     }
                 }
                 if let Some(summary) = parsed.get("state_summary").filter(|v| v.is_object()) {
+                    let prev_bg = self.has_active_background_work();
                     self.last_webmcp_state_summary = Some(summary.clone());
+                    if self.has_active_background_work() != prev_bg {
+                        self.sync_host_lifecycle_state();
+                    }
                 }
                 self.native_nav_in_flight = false;
                 self.native_initial_load_settled = true;
@@ -5162,7 +5220,11 @@ impl BotAttachWebView {
                             resp.app_ready = self.webmcp_app_ready;
                         }
                         if let Some(ref summary) = resp.state_summary {
+                            let prev_bg = self.has_active_background_work();
                             self.last_webmcp_state_summary = Some(summary.clone());
+                            if self.has_active_background_work() != prev_bg {
+                                self.sync_host_lifecycle_state();
+                            }
                         }
                         let is_mixed_content = !resp.ok
                             && (is_mixed_content_blocked_value(&parsed)
@@ -5637,6 +5699,12 @@ mod tests {
     #[test]
     fn test_miniapp_host_power_lifecycle_transitions_and_background_work() {
         let mut wv = BotAttachWebView::new();
+        assert!(
+            wv.keep_awake_when_locked(),
+            "BotAttachWebView must default keep_awake_when_locked to true"
+        );
+        // Disable keep-awake to exercise power-saving Suspended transitions on idle window blur.
+        wv.keep_awake_when_locked = false;
         wv.presentation_mode = MiniAppPresentationMode::SidePanel;
         wv.is_open = true;
         wv.disclaimer_accepted = true;
@@ -5663,7 +5731,7 @@ mod tests {
         assert!(wv.has_native_keyboard_focus());
         assert!(wv.compute_host_lifecycle_state().focused);
 
-        // Window loses activation while idle -> yields focus and enters Suspended.
+        // Window loses activation while idle with keep_awake_when_locked=false -> Suspended.
         assert!(wv.set_host_window_active(false));
         assert!(!wv.native_keyboard_focused);
         assert!(!wv.has_native_keyboard_focus());
@@ -5707,6 +5775,125 @@ mod tests {
         assert!(!s4.visible);
         assert!(s4.occluded);
         assert_eq!(s4.power_mode, MiniAppHostPowerMode::Suspended);
+    }
+
+    #[test]
+    fn test_miniapp_loop_active_keeps_background_active_across_pauses() {
+        let mut wv = BotAttachWebView::new();
+        wv.keep_awake_when_locked = false;
+        wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+        wv.is_loading = false;
+        wv.native_surface_hidden = false;
+        wv.host_window_active = false;
+        wv.sync_host_lifecycle_state();
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::Suspended);
+
+        // 1. Snake-case `loop_active: true` during between-round `loop_waiting` (`is_transferring: false`)
+        //    must stay BackgroundActive even with `keep_awake_when_locked == false`.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":false,"loop_active":true}}"#,
+        );
+        assert!(wv.has_active_background_work());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::BackgroundActive
+        );
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::BackgroundActive);
+
+        // Even when tab is hidden in the background, an active loop stays BackgroundActive.
+        wv.hide_native_webview();
+        assert!(wv.has_active_background_work());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::BackgroundActive
+        );
+
+        // 2. CamelCase `loopActive: true` is recognized identically.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"activeTab":"home","isTransferring":false,"loopActive":true}}"#,
+        );
+        assert!(wv.has_active_background_work());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::BackgroundActive
+        );
+
+        // 3. Nested JSON summary (e.g., `{"broadcast":{"loop_active":true}}`) is also recognized.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"broadcast":{"loop_active":true}}}"#,
+        );
+        assert!(wv.has_active_background_work());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::BackgroundActive
+        );
+
+        // 4. Stopping the loop (`loop_active: false`, even if user preference `is_looping: true`)
+        //    clears background work and returns cleanly to Suspended when keep_awake_when_locked=false.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":false,"is_looping":true,"loop_active":false,"loopActive":false}}"#,
+        );
+        assert!(!wv.has_active_background_work());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::Suspended
+        );
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::Suspended);
+    }
+
+    #[test]
+    fn test_miniapp_keep_awake_when_locked_policy_transitions() {
+        let mut wv = BotAttachWebView::new();
+        assert!(wv.keep_awake_when_locked());
+        wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+        wv.is_loading = false;
+        wv.native_surface_hidden = false;
+        wv.host_window_active = true;
+        wv.sync_host_lifecycle_state();
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::Active);
+
+        // 1. keep_awake_when_locked=true + visible + host_window_active=false (idle on lock screen)
+        //    -> stays BackgroundActive (NOT Suspended) while yielding keyboard focus.
+        assert!(!wv.has_active_background_work());
+        assert!(wv.set_host_window_active(false));
+        let locked_state = wv.compute_host_lifecycle_state();
+        assert!(locked_state.visible);
+        assert!(!locked_state.window_active);
+        assert!(!locked_state.focused);
+        assert_eq!(locked_state.power_mode, MiniAppHostPowerMode::BackgroundActive);
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::BackgroundActive);
+
+        // 2. Disabling keep_awake_when_locked while idle + host_window_active=false restores
+        //    power-saving Suspended immediately upon lifecycle sync.
+        wv.keep_awake_when_locked = false;
+        assert!(wv.sync_host_lifecycle_state());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::Suspended
+        );
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::Suspended);
+
+        // 3. Re-enabling keep_awake_when_locked while visible + host_window_active=false returns
+        //    immediately to BackgroundActive.
+        wv.keep_awake_when_locked = true;
+        assert!(wv.sync_host_lifecycle_state());
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::BackgroundActive);
+
+        // 4. Hiding an idle tab (not visible in host & no active background work) still transitions
+        //    to Suspended even when keep_awake_when_locked is true.
+        wv.hide_native_webview();
+        let hidden_idle = wv.compute_host_lifecycle_state();
+        assert!(!hidden_idle.visible);
+        assert_eq!(hidden_idle.power_mode, MiniAppHostPowerMode::Suspended);
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::Suspended);
     }
 
     #[test]

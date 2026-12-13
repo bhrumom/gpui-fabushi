@@ -5,7 +5,7 @@ use crate::theme::assets::IconName;
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::settings::settings_theme_ui::{
     settings_action_row_desc, settings_container, settings_group_card, settings_section_block,
-    settings_static_row,
+    settings_static_row, settings_toggle_row,
 };
 use crate::views::settings::settings_type::SettingsSectionType;
 use gpui::prelude::FluentBuilder;
@@ -25,11 +25,13 @@ pub struct SettingsMainProfile {
 pub struct SettingsMainSections {
     pub profile: SettingsMainProfile,
     pub interface_scale_pct: u32,
+    pub keep_awake_when_locked: bool,
     pub active_section: Option<SettingsSectionType>,
     pub toast_message: Option<String>,
     pub pending_copy_text: Option<String>,
     pub pending_scale_change: Option<u32>,
     pub pending_language_code: Option<&'static str>,
+    pub pending_keep_awake_change: Option<bool>,
     pub ai_providers_summary: Option<String>,
     pub needs_provider_selection: bool,
     pub is_visible: bool,
@@ -49,11 +51,13 @@ impl SettingsMainSections {
                 is_premium: true,
             },
             interface_scale_pct: 100,
+            keep_awake_when_locked: true,
             active_section: None,
             toast_message: None,
             pending_copy_text: None,
             pending_scale_change: None,
             pending_language_code: None,
+            pending_keep_awake_change: None,
             ai_providers_summary: None,
             needs_provider_selection: false,
             is_visible: true,
@@ -122,6 +126,11 @@ impl SettingsMainSections {
     pub fn select_language(&mut self, lang_code: &'static str) {
         self.language_id = lang_code.to_string();
         self.pending_language_code = Some(lang_code);
+    }
+
+    pub fn set_keep_awake_when_locked(&mut self, enabled: bool) {
+        self.keep_awake_when_locked = enabled;
+        self.pending_keep_awake_change = Some(enabled);
     }
 
     pub fn navigate_to(&mut self, section: SettingsSectionType) {
@@ -274,6 +283,34 @@ impl Render for SettingsMainSections {
                             pal,
                         ),
                     ],
+                ),
+            ))
+            .child(settings_section_block(
+                tr_str(&lang, "后台运行", "Background Execution"),
+                None,
+                pal,
+                settings_group_card(
+                    pal,
+                    vec![settings_toggle_row(
+                        IconName::WorkflowZap,
+                        tr_str(
+                            &lang,
+                            "锁屏与息屏时保持运行（防止系统休眠）",
+                            "Keep running when locked or idle (Prevent Sleep)",
+                        ),
+                        Some(tr_str(
+                            &lang,
+                            "保持 Fabushi 与小程序在电脑锁屏、息屏或空闲时持续运行，防止系统休眠与 App Nap 降频（允许屏幕正常关闭）。",
+                            "Keep Fabushi and mini-apps running while your computer is locked, idle, or the display is off by preventing system sleep and App Nap (display can still turn off).",
+                        )),
+                        self.keep_awake_when_locked,
+                        pal,
+                        |this| {
+                            let next = !this.keep_awake_when_locked;
+                            this.set_keep_awake_when_locked(next);
+                        },
+                        cx,
+                    )],
                 ),
             ))
             .child(settings_section_block(

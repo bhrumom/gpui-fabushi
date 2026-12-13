@@ -523,6 +523,10 @@ pub struct AppPreferences {
     /// Last Fabushi Bot user ID targeted inside Point and Chat (`None` uses default primary Bot).
     #[serde(default)]
     pub point_and_chat_last_bot_user_id: Option<i64>,
+    /// Keep Fabushi and embedded mini-apps running when the computer is locked, idle, or the
+    /// display is off by preventing OS system sleep and App Nap (machine-local only, default `true`).
+    #[serde(default = "default_true")]
+    pub keep_awake_when_locked: bool,
 }
 
 impl Default for AppPreferences {
@@ -568,6 +572,7 @@ impl Default for AppPreferences {
             point_and_chat_hotkey: default_point_and_chat_hotkey(),
             point_and_chat_include_context_image: true,
             point_and_chat_last_bot_user_id: None,
+            keep_awake_when_locked: true,
         }
     }
 }
@@ -890,6 +895,38 @@ mod execution_mode_and_oauth_boundary_tests {
         assert_eq!(restored.point_and_chat_hotkey, expected_hotkey);
         assert!(restored.point_and_chat_include_context_image);
         assert_eq!(restored.point_and_chat_last_bot_user_id, None);
+    }
+
+    #[test]
+    fn keep_awake_when_locked_defaults_true_migrates_legacy_json_and_round_trips_false() {
+        let def = AppPreferences::default();
+        assert!(def.keep_awake_when_locked);
+
+        // Existing users upgrading without `keep_awake_when_locked` in preferences.json must get `true`.
+        let mut val = serde_json::to_value(&def).expect("serialize default prefs");
+        let obj = val.as_object_mut().expect("prefs json object");
+        obj.remove("keep_awake_when_locked");
+        let restored: AppPreferences =
+            serde_json::from_value(val).expect("deserialize legacy prefs without keep_awake");
+        assert!(restored.keep_awake_when_locked);
+
+        // Explicit `false` must round-trip cleanly via JSON and atomic file persistence.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        AppPreferences::update_file_in_dir(tmp.path(), |prefs| {
+            assert!(prefs.keep_awake_when_locked);
+            prefs.keep_awake_when_locked = false;
+            Ok(((), true))
+        })
+        .expect("persist keep_awake_when_locked = false");
+
+        let loaded = AppPreferences::load_from_dir_strict(tmp.path())
+            .expect("load strict")
+            .expect("prefs present");
+        assert!(!loaded.keep_awake_when_locked);
+
+        let json = serde_json::to_string(&loaded).expect("serialize false pref");
+        let reparsed: AppPreferences = serde_json::from_str(&json).expect("reparse false pref");
+        assert!(!reparsed.keep_awake_when_locked);
     }
 }
 

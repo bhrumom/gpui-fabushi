@@ -228,6 +228,9 @@ pub struct AppShell {
     pub floating_tabs: ShellFloatingTabsState,
     pub cua_runtime: crate::views::app_shell::ShellCuaRuntimeState,
     pub point_and_chat: PointAndChatShellState,
+    /// Cross-platform OS keep-awake and App Nap suppression controller synchronized with
+    /// `AppPreferences::keep_awake_when_locked`.
+    pub keep_awake: crate::platform::keep_awake::KeepAwakeController,
     pub(crate) tab_session: crate::views::app_shell::ShellTabSessionState,
     pub theme_state: ShellThemeVisualState,
     pub last_window_appearance: Option<WindowAppearance>,
@@ -500,6 +503,7 @@ impl AppShell {
                 init_palette,
                 init_point_hotkey_label,
             ),
+            keep_awake: crate::platform::keep_awake::KeepAwakeController::new(),
             tab_session: crate::views::app_shell::ShellTabSessionState::default(),
             theme_state: init_theme_state,
             last_window_appearance: None,
@@ -572,6 +576,7 @@ impl AppShell {
         .detach();
         shell_instance.sync_theme_and_locale_to_views(cx);
         shell_instance.hydrate_settings_from_preferences(cx);
+        shell_instance.sync_keep_awake_from_preferences(cx);
         shell_instance.ensure_openbot_chrome_palette(cx);
         shell_instance.refresh_settings_truth(cx);
         shell_instance.init_point_and_chat(cx);
@@ -1601,6 +1606,7 @@ impl AppShell {
         if inherit_prelogin_theme_and_lang && !prefs_file.exists() {
             prefs.appearance.theme_mode = self.preferences.appearance.theme_mode;
             prefs.localization.language_code = self.preferences.localization.language_code.clone();
+            prefs.keep_awake_when_locked = self.preferences.keep_awake_when_locked;
         }
         self.local_storage = storage;
         self.preferences = prefs;
@@ -1651,6 +1657,7 @@ impl AppShell {
         self.overlays.is_passcode_locked = self.has_local_passcode_configured();
         self.sync_theme_and_locale_to_views(cx);
         self.hydrate_settings_from_preferences(cx);
+        self.sync_keep_awake_from_preferences(cx);
     }
 
     fn bind_account_storage_dir(&mut self, scope: &AccountScopeKey, cx: &mut Context<Self>) {
@@ -4126,8 +4133,26 @@ impl AppShell {
         self.sync_theme_and_locale_to_views(cx);
         self.ensure_openbot_chrome_palette(cx);
         self.sync_point_and_chat_theme_and_locale();
+        self.sync_keep_awake_from_preferences(cx);
         self.refresh_whats_new_for_locale_change(cx);
         cx.notify();
+    }
+
+    /// Synchronizes the cross-platform OS keep-awake controller and every live Mini App
+    /// `BotAttachWebView` instance with `self.preferences.keep_awake_when_locked`.
+    pub fn sync_keep_awake_from_preferences(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.preferences.keep_awake_when_locked;
+        let _ = self.keep_awake.set_enabled(enabled);
+        for ov in self.all_miniapp_entities() {
+            ov.update(cx, |w, wcx| {
+                w.set_keep_awake_when_locked(enabled, wcx);
+            });
+        }
+        if let Some(game_wv) = self.overlays.floating_dock.game_webview.clone() {
+            game_wv.update(cx, |w, wcx| {
+                w.set_keep_awake_when_locked(enabled, wcx);
+            });
+        }
     }
 
     /// Returns `true` when a non-empty local passcode hash is configured.

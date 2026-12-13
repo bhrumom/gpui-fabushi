@@ -47,6 +47,7 @@ pub enum SettingsRouterEvent {
     LockAppNow,
     CopyClipboard(String),
     UpdateInterfaceScale(u32),
+    UpdateKeepAwakeWhenLocked(bool),
     OpenModal {
         title: String,
         kind: ModalDialogKind,
@@ -132,6 +133,7 @@ pub enum SettingsRouterEvent {
         native_window_frame: bool,
         tray_icon_enabled: bool,
         auto_update_enabled: bool,
+        keep_awake_when_locked: bool,
     },
     PickDownloadPath,
     OpenExportDataModal,
@@ -252,10 +254,32 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         section: SettingsSectionType::Main,
         title_en: "General",
         title_zh: "通用",
-        desc_en: "Language, interface scale, chat folders and default AI provider",
-        desc_zh: "界面语言、界面缩放、对话分组与默认服务商",
+        desc_en: "Language, interface scale, background execution, chat folders and default AI provider",
+        desc_zh: "界面语言、界面缩放、后台运行、对话分组与默认服务商",
         keywords: &[
             "general", "overview", "main", "home", "scale", "通用", "常规", "缩放", "主页",
+        ],
+    },
+    SettingsNavSearchRow {
+        section: SettingsSectionType::Main,
+        title_en: "Keep Awake & Background Execution",
+        title_zh: "防休眠与后台运行",
+        desc_en: "Keep Fabushi and mini-apps running when locked, idle, or the display is off",
+        desc_zh: "锁屏与息屏时保持 Fabushi 与小程序持续运行，防止系统休眠与 App Nap",
+        keywords: &[
+            "防休眠",
+            "锁屏",
+            "息屏",
+            "待机",
+            "休眠",
+            "后台运行",
+            "小程序",
+            "keep awake",
+            "sleep",
+            "idle",
+            "lock",
+            "app nap",
+            "miniapp",
         ],
     },
     SettingsNavSearchRow {
@@ -1083,6 +1107,7 @@ impl SettingsRouter {
 
     fn hydrate_main(prefs: &AppPreferences, m: &mut SettingsMainSections) {
         m.interface_scale_pct = prefs.interface_scale_pct.clamp(100, 300);
+        m.keep_awake_when_locked = prefs.keep_awake_when_locked;
     }
 
     fn hydrate_notifications(prefs: &AppPreferences, sn: &mut SettingsNotificationsSections) {
@@ -1166,6 +1191,7 @@ impl SettingsRouter {
         sa.native_window_frame = prefs.native_window_frame;
         sa.tray_icon_enabled = prefs.tray_icon_enabled;
         sa.auto_update_enabled = prefs.auto_update_enabled;
+        sa.keep_awake_when_locked = prefs.keep_awake_when_locked;
     }
 
     fn hydrate_local_storage(prefs: &AppPreferences, ls: &mut SettingsLocalStorageSections) {
@@ -3175,5 +3201,36 @@ impl SettingsRouter {
         self.sync_active_input_key(cx);
         cx.notify();
         Some(handled)
+    }
+}
+
+#[cfg(test)]
+mod keep_awake_nav_search_tests {
+    use super::*;
+
+    #[test]
+    fn keep_awake_bilingual_keywords_match_general_settings() {
+        for query in [
+            "防休眠",
+            "锁屏",
+            "息屏",
+            "待机",
+            "休眠",
+            "后台运行",
+            "小程序",
+            "keep awake",
+            "sleep",
+            "idle",
+            "lock",
+            "app nap",
+            "miniapp",
+        ] {
+            let hits = SettingsRouter::rank_nav_search_entries(query);
+            assert!(
+                hits.iter().any(|h| h.section == SettingsSectionType::Main
+                    && h.title_en == "Keep Awake & Background Execution"),
+                "expected keep-awake search hit for query '{query}'"
+            );
+        }
     }
 }

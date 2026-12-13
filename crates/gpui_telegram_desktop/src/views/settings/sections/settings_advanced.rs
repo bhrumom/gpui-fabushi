@@ -26,6 +26,7 @@ pub struct SettingsAdvancedSections {
     pub ask_download_path: bool,
     pub download_path: String,
     pub auto_update_enabled: bool,
+    pub keep_awake_when_locked: bool,
     pub is_visible: bool,
     pub local_storage_managed: bool,
     pub update_available: bool,
@@ -59,6 +60,7 @@ impl SettingsAdvancedSections {
             ask_download_path: false,
             download_path: "~/Downloads/Fabushi".into(),
             auto_update_enabled: true,
+            keep_awake_when_locked: true,
             is_visible: false,
             local_storage_managed: false,
             update_available: false,
@@ -347,6 +349,26 @@ impl Render for SettingsAdvancedSections {
                             pal,
                             |this| {
                                 this.tray_icon_enabled = !this.tray_icon_enabled;
+                                this.pending_prefs_sync = true;
+                            },
+                            cx,
+                        ),
+                        settings_toggle_row(
+                            IconName::WorkflowZap,
+                            tr_str(
+                                &lang,
+                                "锁屏与息屏时保持运行（防止系统休眠）",
+                                "Keep running when locked or idle (Prevent Sleep)",
+                            ),
+                            Some(tr_str(
+                                &lang,
+                                "保持 Fabushi 与小程序在电脑锁屏、息屏或空闲时持续运行，防止系统休眠与 App Nap 降频（允许屏幕正常关闭）。",
+                                "Keep Fabushi and mini-apps running while your computer is locked, idle, or the display is off by preventing system sleep and App Nap (display can still turn off).",
+                            )),
+                            self.keep_awake_when_locked,
+                            pal,
+                            |this| {
+                                this.keep_awake_when_locked = !this.keep_awake_when_locked;
                                 this.pending_prefs_sync = true;
                             },
                             cx,

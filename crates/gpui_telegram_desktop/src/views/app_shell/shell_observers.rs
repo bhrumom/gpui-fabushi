@@ -2680,6 +2680,10 @@ impl AppShell {
                 let pct = *pct;
                 self.update_preferences(cx, |p| p.interface_scale_pct = pct);
             }
+            SettingsRouterEvent::UpdateKeepAwakeWhenLocked(enabled) => {
+                let enabled = *enabled;
+                self.update_preferences(cx, |p| p.keep_awake_when_locked = enabled);
+            }
             SettingsRouterEvent::OpenModal {
                 title,
                 kind,
@@ -3675,6 +3679,7 @@ impl AppShell {
                 native_window_frame,
                 tray_icon_enabled,
                 auto_update_enabled,
+                keep_awake_when_locked,
             } => {
                 self.update_preferences(cx, |p| {
                     p.ask_download_path = *ask_download_path;
@@ -3682,6 +3687,7 @@ impl AppShell {
                     p.native_window_frame = *native_window_frame;
                     p.tray_icon_enabled = *tray_icon_enabled;
                     p.auto_update_enabled = *auto_update_enabled;
+                    p.keep_awake_when_locked = *keep_awake_when_locked;
                 });
                 self.push_user_settings_to_backend(cx);
             }

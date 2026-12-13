@@ -235,13 +235,29 @@ pre.output {{ margin: 0; padding: 10px 12px; border-radius: 11px; background: va
     var hasParent = !!(window.parent && window.parent !== window);
     if (!hasWk && !hasNative && !hasParent) {{ return Promise.reject(new Error("当前预览模式未挂载 Fabushi 宿主桥接 (fabushi.host.v1)")); }}
     return new Promise(function (resolve, reject) {{
-      var timer = setTimeout(function () {{ delete pending[id]; reject(new Error("宿主响应超时 (workflow.trigger)")); }}, 15000);
-      pending[id] = {{ resolve: resolve, reject: reject, timer: timer }};
+      var timeoutMs = 15000, startedAt = Date.now(), wakeGraceUsed = false;
+      var entry = {{ resolve: resolve, reject: reject, timer: null }};
+      function onTimeout() {{
+        if (!pending[id]) {{ return; }}
+        var elapsedMs = Date.now() - startedAt;
+        if (!wakeGraceUsed && elapsedMs > timeoutMs + 4000) {{
+          wakeGraceUsed = true;
+          entry.timer = setTimeout(onTimeout, 8000);
+          return;
+        }}
+        delete pending[id];
+        var timeoutErr = new Error("Host RPC timeout: " + String(method || "workflow.trigger"));
+        timeoutErr.code = -32008;
+        timeoutErr.kind = "TIMEOUT";
+        reject(timeoutErr);
+      }}
+      entry.timer = setTimeout(onTimeout, timeoutMs);
+      pending[id] = entry;
       try {{
         if (hasWk) {{ window.webkit.messageHandlers.fabushiHost.postMessage(JSON.stringify(req)); }}
         else if (hasNative) {{ window.FabushiNativeBridge.postMessage(JSON.stringify(req)); }}
         else {{ window.parent.postMessage(req, "*"); }}
-      }} catch (err) {{ clearTimeout(timer); delete pending[id]; reject(err); }}
+      }} catch (err) {{ clearTimeout(entry.timer); delete pending[id]; reject(err); }}
     }});
   }}
 
@@ -319,3 +335,31 @@ pre.output {{ margin: 0; padding: 10px 12px; border-radius: 11px; background: va
     )
     .into_bytes()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_miniapp_html_includes_sleep_drift_rpc_wake_grace_guard() {
+        let bytes = synthesize_automation_miniapp_html(
+            "Nightly Sync",
+            "Runs scheduled background workflow",
+            "1.0.0",
+            "com.fabushi.nightly-sync",
+            None,
+            &[],
+        );
+        let html = String::from_utf8(bytes).expect("valid utf-8 html");
+        assert!(html.contains("var timeoutMs = 15000, startedAt = Date.now(), wakeGraceUsed = false;"));
+        assert!(html.contains("if (!wakeGraceUsed && elapsedMs > timeoutMs + 4000)"));
+        assert!(html.contains("entry.timer = setTimeout(onTimeout, 8000);"));
+        assert!(html.contains("Host RPC timeout: "));
+        assert!(html.contains("timeoutErr.code = -32008;"));
+        assert!(html.contains("timeoutErr.kind = \"TIMEOUT\";"));
+        assert!(!html.contains("eval("));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+    }
+}
+

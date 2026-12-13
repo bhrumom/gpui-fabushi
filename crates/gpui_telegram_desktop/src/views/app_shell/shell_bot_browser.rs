@@ -13635,6 +13635,7 @@ impl AppShell {
         }
         self.flush_workspace_tab_session_now(cx);
         self.client.local_store.flush_and_checkpoint();
+        let _ = self.keep_awake.set_enabled(false);
     }
 
     /// Converts a persisted unarchived Main Chat local bot reply into a `MessageItemModel` so

@@ -206,12 +206,14 @@ impl AppShell {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let scope_slug = self.active_account_scope_slug();
-        let ent = cx.new(|_| {
+        let keep_awake = self.preferences.keep_awake_when_locked;
+        let ent = cx.new(|wcx| {
             let mut w = BotAttachWebView::new();
             w.set_palette(pal);
             w.set_language(lang);
             w.set_account_scope_slug(scope_slug);
             w.presentation_mode = presentation;
+            w.set_keep_awake_when_locked(keep_awake, wcx);
             w
         });
         let mut prev_miniapp_input: Option<BotWebViewInputTarget> = None;
@@ -359,11 +361,13 @@ impl AppShell {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let scope_slug = self.active_account_scope_slug();
+        let keep_awake = self.preferences.keep_awake_when_locked;
         if let Some(ref existing) = self.miniapps.miniapp_overlay {
-            existing.update(cx, |w, _| {
+            existing.update(cx, |w, wcx| {
                 w.set_palette(pal);
                 w.set_language(lang);
                 w.set_account_scope_slug(scope_slug);
+                w.set_keep_awake_when_locked(keep_awake, wcx);
             });
             return existing.clone();
         }

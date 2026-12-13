@@ -32,12 +32,13 @@ impl SettingsRouter {
             |router: &mut SettingsRouter,
              main: Entity<SettingsMainSections>,
              cx: &mut Context<SettingsRouter>| {
-                let (target, copied, scale, lang_code) = main.update(cx, |m, _| {
+                let (target, copied, scale, lang_code, keep_awake) = main.update(cx, |m, _| {
                     (
                         m.active_section.take(),
                         m.pending_copy_text.take(),
                         m.pending_scale_change.take(),
                         m.pending_language_code.take(),
+                        m.pending_keep_awake_change.take(),
                     )
                 });
                 if let Some(txt) = copied {
@@ -49,6 +50,18 @@ impl SettingsRouter {
                 }
                 if let Some(code) = lang_code {
                     router.select_language_code(code, cx);
+                }
+                if let Some(enabled) = keep_awake {
+                    router.preferences.keep_awake_when_locked = enabled;
+                    if let Some(ref sa) = router.settings_advanced {
+                        sa.update(cx, |s, scx| {
+                            if s.keep_awake_when_locked != enabled {
+                                s.keep_awake_when_locked = enabled;
+                                scx.notify();
+                            }
+                        });
+                    }
+                    cx.emit(SettingsRouterEvent::UpdateKeepAwakeWhenLocked(enabled));
                 }
                 if let Some(target) = target {
                     if target.is_top_level_nav_tab() {
@@ -702,6 +715,7 @@ impl SettingsRouter {
                                 s.native_window_frame,
                                 s.tray_icon_enabled,
                                 s.auto_update_enabled,
+                                s.keep_awake_when_locked,
                             ))
                         } else {
                             None
@@ -724,6 +738,7 @@ impl SettingsRouter {
                     native_window_frame,
                     tray_icon_enabled,
                     auto_update_enabled,
+                    keep_awake_when_locked,
                 )) = prefs_sync
                 {
                     router.preferences.ask_download_path = ask_download_path;
@@ -731,12 +746,22 @@ impl SettingsRouter {
                     router.preferences.native_window_frame = native_window_frame;
                     router.preferences.tray_icon_enabled = tray_icon_enabled;
                     router.preferences.auto_update_enabled = auto_update_enabled;
+                    router.preferences.keep_awake_when_locked = keep_awake_when_locked;
+                    if let Some(ref sm) = router.settings_main {
+                        sm.update(cx, |m, mcx| {
+                            if m.keep_awake_when_locked != keep_awake_when_locked {
+                                m.keep_awake_when_locked = keep_awake_when_locked;
+                                mcx.notify();
+                            }
+                        });
+                    }
                     cx.emit(SettingsRouterEvent::UpdateAdvancedPrefs {
                         ask_download_path,
                         opengl_enabled,
                         native_window_frame,
                         tray_icon_enabled,
                         auto_update_enabled,
+                        keep_awake_when_locked,
                     });
                 }
                 if pick_dl_path {

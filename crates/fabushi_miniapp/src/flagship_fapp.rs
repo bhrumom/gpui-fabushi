@@ -708,5 +708,29 @@ mod tests {
         assert_eq!(manifest["monetization"]["requireEntitlementForDownload"], false);
         assert_eq!(manifest["monetization"]["requireEntitlementForLaunch"], false);
     }
+
+    #[test]
+    fn flagship_web_bundle_hardens_sleep_drift_rpc_and_loop_auto_recovery() {
+        let files = flagship_payload_files();
+        let app_js = std::str::from_utf8(&files["ui/web/app.js"]).expect("utf8 app.js");
+        for required in [
+            "wakeGraceUsed",
+            "method.startsWith('net.udp.')",
+            "25_000",
+            "isAbortError",
+            "isRecoverableSleepOrRpcError",
+            "recoveryAttempts",
+            "isLoopContinuation",
+            "RECOVERY_BACKOFF_MS",
+            "activeBroadcast.running",
+            "activeBroadcast.loopActive",
+        ] {
+            assert!(
+                app_js.contains(required),
+                "flagship ui/web/app.js missing required sleep-drift / loop-recovery hook `{required}`"
+            );
+        }
+    }
 }
+
 

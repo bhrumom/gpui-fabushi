@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.60.2",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "「设置 → 通用 → 后台运行」与「设置 → 这台电脑 → 高级与更新 → 网络与系统」新增默认开启的「锁屏与息屏时保持运行（防止系统休眠）」开关（同步接入设置即时搜索）：跨平台调用原生防休眠能力（macOS `NSProcessInfo` + IOKit `IOPMAssertion` 防止系统休眠与 App Nap 降频、Windows `SetThreadExecutionState` + EcoQoS 控制、Linux `systemd-inhibit`），在锁屏或息屏时持续保持 Fabushi 与小程序稳定运行，同时仍允许屏幕正常关闭熄灭。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复锁屏、窗口失焦或循环轮次间隙时小程序（如「全球法布施 / 禅房」等持续运行类小程序）被宿主误挂起的问题：将防休眠策略联动至小程序宿主生命周期、新增 `loop_active` 后台运行态识别并保持活跃后台标签页挂载，同时修复 macOS `WKWebView` 媒体播放误挂起问题。",
+            "修复系统短暂休眠唤醒后小程序 Host RPC 桥接误判超时导致循环永久停止的问题：在 `host_shell.html`、`hosted_bundle.html` 与自动化小程序桥接中新增唤醒时钟漂移宽限窗口，为 `net.udp.loopback` 增加可中止退避重试与容错降级，并引入连续循环自动恢复机制（有上限指数退避重连，且不干扰用户主动停止）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added a default-on \"Keep running when locked or idle (Prevent Sleep)\" toggle in Settings -> General -> Background Execution and Settings -> This Computer -> Advanced & Updates -> Network & System (fully indexed in Settings instant search): uses native OS keep-awake assertions on macOS (`NSProcessInfo` + IOKit `IOPMAssertion` preventing idle sleep and App Nap throttling), Windows (`SetThreadExecutionState` + EcoQoS), and Linux (`systemd-inhibit`) to keep Fabushi and mini-apps running while still allowing the display to turn off and lock normally."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed mini-apps (such as Global Dharma / Zen Room) being suspended during lock screen, window blur, or loop pauses: propagated keep-awake policy into the mini-app host lifecycle, added `loop_active` background-work detection, kept active background mini-app tabs mounted, and fixed macOS `WKWebView` media playback suspension so looping mini-apps stay active across rounds.",
+            "Fixed transient OS sleep/wake events permanently halting looping mini-apps with spurious Host RPC timeouts: added a post-wake sleep-drift grace window to the Host RPC bridge (`host_shell.html` / `hosted_bundle.html` and automation mini-app UI), hardened `net.udp.loopback` with abortable retry and fallback handling, and added capped-backoff continuous-loop auto-recovery that cleanly yields to manual cancellation."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.60.1",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.1",

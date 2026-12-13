@@ -325,6 +325,7 @@
   function defaultHostRpcTimeoutMs(method) {
     if (method === 'payments.requestPayment' || method === 'payments.requestSubscription') return 300_000;
     if (method === 'auth.login' || method === 'auth.requestScope') return 120_000;
+    if (typeof method === 'string' && method.startsWith('net.udp.')) return 25_000;
     return 10_000;
   }
 
@@ -397,11 +398,22 @@
         return Promise.reject(Object.assign(new Error('Host bridge unavailable'), { code: -32009, kind: 'OFFLINE_UNAVAILABLE' }));
       }
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
+        const startedAt = Date.now();
+        let wakeGraceUsed = false;
+        const entry = { resolve, reject, timer: null };
+        const onTimeout = () => {
+          if (!pending.has(id)) return;
+          const elapsedMs = Date.now() - startedAt;
+          if (!wakeGraceUsed && elapsedMs > effectiveTimeout + 4_000) {
+            wakeGraceUsed = true;
+            entry.timer = setTimeout(onTimeout, 8_000);
+            return;
+          }
           pending.delete(id);
           reject(Object.assign(new Error(`Host RPC timeout: ${method}`), { code: -32008, kind: 'TIMEOUT' }));
-        }, effectiveTimeout);
-        pending.set(id, { resolve, reject, timer });
+        };
+        entry.timer = setTimeout(onTimeout, effectiveTimeout);
+        pending.set(id, entry);
         try {
           if (window.webkit?.messageHandlers?.fabushiHost) {
             window.webkit.messageHandlers.fabushiHost.postMessage(JSON.stringify(req));
@@ -411,7 +423,7 @@
             window.parent.postMessage(req, '*');
           }
         } catch (err) {
-          clearTimeout(timer);
+          clearTimeout(entry.timer);
           pending.delete(id);
           reject(err);
         }
@@ -831,6 +843,7 @@
     loopTimer: null,
     loopNextAtMs: 0,
     loopSpec: null,
+    recoveryAttempts: 0,
   };
 
   function normalizeBaseUrl(raw) {
@@ -1587,6 +1600,7 @@
     activeBroadcast.loopMaxRounds = 0;
     activeBroadcast.loopIntervalSecs = 0;
     activeBroadcast.loopSpec = null;
+    activeBroadcast.recoveryAttempts = 0;
   }
 
   function toggleLoopMode() {
@@ -1719,7 +1733,7 @@
       port: target.udp_port || 9999,
       countryCode: target.code,
       payloadBase64,
-    }, 15_000);
+    }, 25_000);
     const bytesSent = Number(res && res.bytesSent) || 0;
     const packetsSent = Number(res && res.packetsSent) || 0;
     return {
@@ -1802,28 +1816,97 @@
     };
   }
 
+  function isAbortError(err) {
+    return !!(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  }
+
+  function isRecoverableSleepOrRpcError(err) {
+    if (!err || isAbortError(err)) return false;
+    const code = err.code;
+    const kind = typeof err.kind === 'string' ? err.kind.toUpperCase() : '';
+    if (
+      code === -32602 ||
+      kind === 'INVALID_PARAMS' ||
+      kind === 'PERMISSION_DENIED' ||
+      kind === 'UNAUTHORIZED' ||
+      kind === 'FORBIDDEN'
+    ) {
+      return false;
+    }
+    if (
+      code === -32008 ||
+      code === -32009 ||
+      kind === 'TIMEOUT' ||
+      kind === 'OFFLINE_UNAVAILABLE' ||
+      kind === 'TRANSPORT_ERROR' ||
+      kind === 'DISCONNECTED' ||
+      kind === 'BRIDGE_CLOSED' ||
+      kind === 'NETWORK_ERROR'
+    ) {
+      return true;
+    }
+    const msg = typeof err.message === 'string' ? err.message : String(err || '');
+    if (!msg) return false;
+    if (/invalid|malformed|0\s*字节|超出单次传输上限|未加载全球国家/i.test(msg)) {
+      return false;
+    }
+    return /host rpc timeout|\btimeout\b|timed out|host bridge|bridge\s+(closed|unavailable|disconnected)|disconnected|connection closed|channel closed|\bipc\b|\budp\b|network|failed to fetch|load failed|net::|econn|enobufs|etimedout|socket|offline|未能送达任何目标|未能完成字节校验|传输中断|网络|连接/i.test(msg);
+  }
+
   async function sendLocalPrayerWheelBurst(payloadBytes, payloadB64, rounds, signal) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
     if (canUseNativeUdp() && payloadB64) {
-      const res = await hostBridge.call('net.udp.loopback', {
-        payloadBase64: payloadB64,
-        rounds,
-      }, 15_000);
-      const bytesReceived = Number(res && (res.bytesReceived || res.bytesSent)) || 0;
-      const roundsCompleted = Number(res && res.roundsCompleted) || 0;
-      if (res && res.ok && bytesReceived > 0 && roundsCompleted > 0) {
-        return {
-          ok: true,
-          transport: String(res.transport || 'udp_loopback'),
-          endpoint: `${res.endpoint || '127.0.0.1'} (UDP 回环)`,
-          roundsCompleted,
-          bytesReceived,
-        };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (signal && signal.aborted) {
+          throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+        }
+        try {
+          const res = await hostBridge.call('net.udp.loopback', {
+            payloadBase64: payloadB64,
+            rounds,
+          }, 25_000);
+          const bytesReceived = Number(res && (res.bytesReceived || res.bytesSent)) || 0;
+          const roundsCompleted = Number(res && res.roundsCompleted) || 0;
+          if (res && res.ok && bytesReceived > 0 && roundsCompleted > 0) {
+            return {
+              ok: true,
+              transport: String(res.transport || 'udp_loopback'),
+              endpoint: `${res.endpoint || '127.0.0.1'} (UDP 回环)`,
+              roundsCompleted,
+              bytesReceived,
+            };
+          }
+          break;
+        } catch (err) {
+          if (isAbortError(err) || (signal && signal.aborted)) {
+            throw err;
+          }
+          if (attempt === 0) {
+            await sleepAbortable(600, signal);
+            continue;
+          }
+        }
       }
     }
-    return runBrowserMessageChannelLoopback(payloadBytes, rounds, signal);
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    }
+    try {
+      return await runBrowserMessageChannelLoopback(payloadBytes, rounds, signal);
+    } catch (fallbackErr) {
+      if (isAbortError(fallbackErr) || (signal && signal.aborted)) {
+        throw fallbackErr;
+      }
+      return {
+        ok: false,
+        transport: 'udp_loopback_degraded',
+        endpoint: '127.0.0.1 (UDP 回环重连中)',
+        roundsCompleted: 0,
+        bytesReceived: 0,
+      };
+    }
   }
 
   async function runBrowserFieldResonancePulse(payloadBytes, title, pulseIndex, signal) {
@@ -1866,7 +1949,7 @@
       try {
         const res = await hostBridge.call('net.udp.fieldBroadcast', {
           payloadBase64: payloadB64,
-        }, 10_000);
+        }, 25_000);
         const bytesSent = Number(res && res.bytesSent) || 0;
         if (res && res.ok && bytesSent > 0) {
           const isMcast = res.transport === 'udp_multicast';
@@ -1878,7 +1961,7 @@
           };
         }
       } catch (err) {
-        if (signal && signal.aborted) throw err;
+        if (isAbortError(err) || (signal && signal.aborted)) throw err;
       }
     }
     return runBrowserFieldResonancePulse(payloadBytes, title, pulseIndex, signal);
@@ -1904,8 +1987,11 @@
     return hasher.hex();
   }
 
-  async function startRealBroadcast(overrideSpec) {
-    const isContinuation = !!(overrideSpec && overrideSpec._loopContinuation);
+  async function startRealBroadcast(overrideSpec, opts) {
+    const isContinuation = !!(
+      (overrideSpec && overrideSpec._loopContinuation) ||
+      (opts && opts.isLoopContinuation)
+    );
     if (activeBroadcast.running) {
       return { ok: false, error: '已有正在进行的法布施传输任务，请等待完成或先停止' };
     }
@@ -1996,6 +2082,7 @@
 
     if (!isContinuation) {
       activeBroadcast.loopRound = 0;
+      activeBroadcast.recoveryAttempts = 0;
     }
     activeBroadcast.loopActive = wantLoop;
     activeBroadcast.loopMaxRounds = wantLoop ? parsedMaxRounds : 0;
@@ -2019,6 +2106,7 @@
       : (wantLoopback ? 'wheel' : 'field');
     const sessionId = `gd_${sessionTag}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const ac = new AbortController();
+    let internalErrorAbort = false;
     const SMALL_FULL_LIMIT = 256 * 1024;
     const HTTPS_SLICE_BYTES = 64 * 1024;
     const UDP_SLICE_BYTES = 256 * 1024;
@@ -2171,6 +2259,9 @@
         const nowTs = performance.now();
         if (countryBytes > 0) {
           deliveredCountries.push(target.code);
+          if (activeBroadcast.recoveryAttempts && deliveredCountries.length >= 3) {
+            activeBroadcast.recoveryAttempts = 0;
+          }
           totalGlobalBytes += countryBytes;
           activeBroadcast.deliveredCodes.push(target.code);
           activeBroadcast.recentTargets.push({
@@ -2463,7 +2554,15 @@
         })());
       }
 
-      await Promise.all(channelTasks);
+      try {
+        await Promise.all(channelTasks);
+      } catch (taskErr) {
+        if (!ac.signal.aborted) {
+          internalErrorAbort = true;
+          try { ac.abort(); } catch (_) {}
+        }
+        throw taskErr;
+      }
 
       const verifiedBytes = totalCombinedBytes();
       const deliveredCount = deliveredCountries.length;
@@ -2557,6 +2656,7 @@
       activeBroadcast.deliveredNodes = deliveredNodes;
       activeBroadcast.sha256 = contentSha256;
       activeBroadcast.loopRound = (activeBroadcast.loopRound || 0) + 1;
+      activeBroadcast.recoveryAttempts = 0;
 
       const modeNames = [];
       if (deliveredCount > 0) modeNames.push(transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS 全球直发');
@@ -2595,7 +2695,7 @@
                 _loopContinuation: true,
               })
             : { looping: true, _loopContinuation: true };
-          startRealBroadcast(nextSpec).catch(() => {});
+          startRealBroadcast(nextSpec, { isLoopContinuation: true }).catch(() => {});
         }, delayMs);
       } else {
         const totalRoundsDone = activeBroadcast.loopRound || 1;
@@ -2645,16 +2745,72 @@
         state_summary: snapshotSummary(),
       };
     } catch (err) {
-      const wasAborted = (err && err.name === 'AbortError') || ac.signal.aborted;
+      const wasAborted = isAbortError(err) || (ac.signal.aborted && !internalErrorAbort);
+      const wasLooping = !!activeBroadcast.loopActive;
+      const savedLoopSpec = activeBroadcast.loopSpec ? Object.assign({}, activeBroadcast.loopSpec) : null;
+      const savedMaxRounds = activeBroadcast.loopMaxRounds || runParams.max_rounds || 0;
+      const savedIntervalSecs = activeBroadcast.loopIntervalSecs != null
+        ? activeBroadcast.loopIntervalSecs
+        : (runParams.loop_interval_secs || 0);
+      if (!ac.signal.aborted) {
+        try { ac.abort(); } catch (_) {}
+      }
       activeBroadcast.running = false;
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
-      resetBroadcastLoopState();
+      activeBroadcast.onParamsUpdated = null;
       if (wasAborted) {
+        resetBroadcastLoopState();
         activeBroadcast.status = 'cancelled';
         return { ok: false, cancelled: true, error: '已取消传输' };
       }
       const errMsg = (err && err.message) ? err.message : '传输中断';
+      if (!wasAborted && wasLooping && savedLoopSpec && isRecoverableSleepOrRpcError(err)) {
+        const RECOVERY_BACKOFF_MS = [3000, 6000, 15000, 30000];
+        const nextAttempt = (activeBroadcast.recoveryAttempts || 0) + 1;
+        const delayMs = RECOVERY_BACKOFF_MS[Math.min(nextAttempt - 1, RECOVERY_BACKOFF_MS.length - 1)];
+        const waitSecs = Math.max(1, Math.ceil(delayMs / 1000));
+        activeBroadcast.loopActive = true;
+        activeBroadcast.loopMaxRounds = savedMaxRounds;
+        activeBroadcast.loopIntervalSecs = savedIntervalSecs;
+        activeBroadcast.loopSpec = savedLoopSpec;
+        activeBroadcast.recoveryAttempts = nextAttempt;
+        activeBroadcast.status = 'loop_waiting';
+        activeBroadcast.errorText = '';
+        const recoveryNotice = `检测到休眠/连接中断（${errMsg}），将于 ${waitSecs} 秒后自动恢复循环发送（第 ${nextAttempt} 次）`;
+        activeBroadcast.receiptText = recoveryNotice;
+        clearBroadcastLoopTimer();
+        activeBroadcast.loopNextAtMs = Date.now() + delayMs;
+        activeBroadcast.loopTimer = setTimeout(() => {
+          activeBroadcast.loopTimer = null;
+          activeBroadcast.loopNextAtMs = 0;
+          if (!activeBroadcast.loopActive || activeBroadcast.running) return;
+          const nextSpec = Object.assign({}, savedLoopSpec, {
+            looping: true,
+            maxRounds: savedMaxRounds,
+            intervalSecs: savedIntervalSecs,
+            _loopContinuation: true,
+          });
+          startRealBroadcast(nextSpec, { isLoopContinuation: true }).catch(() => {});
+        }, delayMs);
+        if (wasm && lastVm) {
+          dispatch({ type: 'transfer_failed', session_id: sessionId, error: recoveryNotice });
+          dispatch({ type: 'clear_toast' });
+        }
+        showDirectToast(recoveryNotice, 4000);
+        forceHudRefresh();
+        return {
+          ok: false,
+          recovering: true,
+          recovery_attempts: nextAttempt,
+          retry_in_ms: delayMs,
+          loop_active: true,
+          error: errMsg,
+          summary: recoveryNotice,
+          state_summary: snapshotSummary(),
+        };
+      }
+      resetBroadcastLoopState();
       activeBroadcast.status = 'error';
       activeBroadcast.errorText = errMsg;
       if (wasm && lastVm) {
@@ -4349,7 +4505,9 @@
       const roundTag = isLoopActive ? ` · 第 ${activeBroadcast.loopRound + 1} 轮循环中` : '';
       status_text = `${transportLbl}: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · 已送达 ${doneCnt}/${totCnt} 国 · ${formatBytesShort(sent)}${roundTag}`;
     } else if (activeBroadcast.status === 'loop_waiting' && isLoopActive) {
-      status_text = `循环法布施进行中（已完成第 ${activeBroadcast.loopRound} 轮 · ${transportLbl}）：《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》`;
+      status_text = (activeBroadcast.recoveryAttempts > 0 && activeBroadcast.receiptText)
+        ? activeBroadcast.receiptText
+        : `循环法布施进行中（已完成第 ${activeBroadcast.loopRound} 轮 · ${transportLbl}）：《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》`;
     } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
       status_text = activeBroadcast.receiptText;
     } else if (lastVm.is_in_session) {
@@ -4570,6 +4728,7 @@
       vm.is_paused ? 1 : 0,
       vm.is_looping ? 1 : 0,
       activeBroadcast.loopActive ? 1 : 0,
+      activeBroadcast.recoveryAttempts > 0 ? 1 : 0,
       vm.is_global_send_enabled ? 1 : 0,
       vm.is_local_loopback_enabled ? 1 : 0,
       vm.is_field_energy_mode ? 1 : 0,
@@ -4828,14 +4987,25 @@
         const roundCap = activeBroadcast.loopMaxRounds > 0 ? ` / ${activeBroadcast.loopMaxRounds}` : '';
         const waitSecs = Math.max(1, Math.ceil(Math.max(0, activeBroadcast.loopNextAtMs - Date.now()) / 1000));
         const reachedStr = formatReachedPreview(activeBroadcast.deliveredNodes, 5);
+        const isRecovering = (activeBroadcast.recoveryAttempts || 0) > 0;
         telemetry = h('div', { class: 'receipt-card pe' },
           h('div', { class: 'row sp' },
-            h('strong', { style: 'font-size:12.5px', text: `🔁 持续循环 · 已完成第 ${activeBroadcast.loopRound}${roundCap} 轮` }),
+            h('strong', {
+              style: 'font-size:12.5px',
+              text: isRecovering
+                ? `🔄 休眠/连接波动 · 自动恢复中（第 ${activeBroadcast.recoveryAttempts} 次）`
+                : `🔁 持续循环 · 已完成第 ${activeBroadcast.loopRound}${roundCap} 轮`,
+            }),
             h('button', { class: 'btn btn-red', style: 'padding:3px 9px;font-size:11px;border-radius:999px', text: '停止', onClick: () => cancelRealBroadcast() })
           ),
           h('div', { style: 'font-size:12px', text: activeBroadcast.receiptText || `《${activeBroadcast.title || '经文'}》 · ${formatBytesShort(activeBroadcast.uploadedBytes || 0)}` }),
           reachedStr && h('div', { style: 'font-size:11px;color:#FFF0B5;opacity:.92', text: `📍 已送达：${reachedStr}` }),
-          h('div', { style: 'font-size:11px;opacity:.75', text: `约 ${waitSecs}s 后继续第 ${activeBroadcast.loopRound + 1} 轮发送` })
+          h('div', {
+            style: 'font-size:11px;opacity:.75',
+            text: isRecovering
+              ? `约 ${waitSecs}s 后自动恢复第 ${activeBroadcast.loopRound + 1} 轮发送`
+              : `约 ${waitSecs}s 后继续第 ${activeBroadcast.loopRound + 1} 轮发送`,
+          })
         );
       } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
         const reachedStr = formatReachedPreview(activeBroadcast.deliveredNodes, 6);
@@ -7251,7 +7421,12 @@
 
   function computeTickPlan(nowMs = performance.now()) {
     if (!wasm || !lastVm) return { intervalMs: 0, wantScene: false, mode: 'uninitialized' };
-    const hasBgWork = !!(lastVm.is_transferring || (lastVm.is_in_session && !lastVm.is_paused));
+    const hasBgWork = !!(
+      activeBroadcast.running ||
+      activeBroadcast.loopActive ||
+      lastVm.is_transferring ||
+      (lastVm.is_in_session && !lastVm.is_paused)
+    );
     const tabHasCanvas = lastVm.active_tab !== 'profile';
     const modalBlocking = isModalOpen(lastVm);
     const hiddenOrSuspended = document.hidden

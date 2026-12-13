@@ -651,8 +651,16 @@ fn body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx
         assert!(!side_wv.read(cx).native_keyboard_focused);
         assert!(!s.should_native_webview_own_keyboard(cx));
 
-        // Window deactivation transitions idle SidePanel MiniApp to Suspended & reactivates cleanly.
+        // Window deactivation keeps open SidePanel MiniApp in BackgroundActive under default-on
+        // `keep_awake_when_locked = true`, transitions immediately to Suspended when disabled,
+        // and reactivates cleanly to Active.
+        assert!(side_wv.read(cx).keep_awake_when_locked());
         s.sync_miniapps_window_active(false, cx);
+        assert_eq!(
+            side_wv.read(cx).host_power_mode,
+            gpui_telegram_desktop::components::bots::bot_attach_web_view::MiniAppHostPowerMode::BackgroundActive
+        );
+        side_wv.update(cx, |w, wcx| w.set_keep_awake_when_locked(false, wcx));
         assert_eq!(
             side_wv.read(cx).host_power_mode,
             gpui_telegram_desktop::components::bots::bot_attach_web_view::MiniAppHostPowerMode::Suspended
@@ -662,6 +670,7 @@ fn body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx
             side_wv.read(cx).host_power_mode,
             gpui_telegram_desktop::components::bots::bot_attach_web_view::MiniAppHostPowerMode::Active
         );
+        side_wv.update(cx, |w, wcx| w.set_keep_awake_when_locked(true, wcx));
     });
 
     // 5. FloatingWindow MiniApp bound to active chat must likewise allow Composer focus & two-way handoff.

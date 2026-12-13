@@ -6115,15 +6115,16 @@ impl EmbeddedWkWebView {
         if self.webview.is_null() {
             return;
         }
-        self.set_media_playback_suspended(!visible);
-        if self.is_miniapp {
-            let vis_js = if visible {
-                "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:true}}));}catch(_){}})();"
-            } else {
-                "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:false}}));}catch(_){}})();"
-            };
-            self.evaluate_js(vis_js);
+        // MiniApp surfaces delegate media-playback suspension and canonical visibility/power-mode
+        // events exclusively to `BotAttachWebView::sync_host_lifecycle_state()`, which accounts for
+        // `keep_awake_when_locked` and active background work (`loop_active`, `is_transferring`,
+        // `is_in_session`). Unconditionally calling `set_media_playback_suspended(true)` here on
+        // `set_hidden(true)` would suspend active background loops and leave media suspended when
+        // `sync_host_lifecycle_state()` already cached `BackgroundActive`.
+        if self.shared.is_miniapp_surface {
+            return;
         }
+        self.set_media_playback_suspended(!visible);
     }
 
     pub fn set_hidden(&mut self, hidden: bool) {

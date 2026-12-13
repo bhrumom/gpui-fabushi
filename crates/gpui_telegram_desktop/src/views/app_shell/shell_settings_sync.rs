@@ -1131,5 +1131,6 @@ impl AppShell {
             sr.sync_preferences(prefs, scx);
         });
         self.sync_theme_and_locale_to_views(cx);
+        self.sync_keep_awake_from_preferences(cx);
     }
 }

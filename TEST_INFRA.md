@@ -6145,3 +6145,15 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants untouched).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all files in `crates/fabushi_harness/src` `<= 799` lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` missing inherited/target paths or symbols, `0` non-`dist/` Gate 6.7 violations; `inherited/`, `apps/browser-engine/**`, `crates/browser-policy/**`, `crates/bot-browser/src/engine/installer.rs` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+### v2.63.1 — macOS Apple Silicon Release Compilation Fix (`active_slide_gen` & `PasskeyRefusedInfo`) Unblocking Full Cross-Platform Swipe Feed Release (2026-12-13, Append-Only)
+- **Root Cause & Fix**:
+  - `crates/gpui_telegram_desktop/src/views/scenes/workspace.rs` (`#[cfg(target_os = "macos")]` lines `2456` & `2874`): fixed `this.state.slide_gen` / `self.state.slide_gen` -> `active_slide_gen` (`error[E0609]`), matching `ScenesWorkspaceState::active_slide_gen`.
+  - `crates/gpui_telegram_desktop/src/views/browser/workspace.rs` (`#[cfg(target_os = "macos")]` line `8986`): removed the pre-existing `v2.62.2` (`68cecd2b`) nonexistent `main_frame: pk_ev.main_frame,` field from `bot_browser::engine::PasskeyRefusedInfo` (`error[E0560]`), which had blocked macOS arm64 builds on `v2.62.2`–`v2.63.0`.
+  - Confirmed via `v2.63.0` macOS arm64 release CI log (`49135425552` / job `151148016713`) that all `macos_wkwebview.rs` ObjC/AppKit/CATransaction changes compiled cleanly with **0 errors and 0 warnings**, and `Build Linux x86_64 Release Archive`, `Check & Reuse Unchanged CEF 156 Browser Engine`, and `Deploy Backend Server to Cloud VM` (`49135423122`) all succeeded.
+- **Automated Verification (`v2.63.1`, serialized `CARGO_BUILD_JOBS=2` + `mold`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo check -p gpui_telegram_desktop`: **PASS** (0 errors, 0 warnings in modified files; `Cargo.lock` 17-crate parity updated to `2.63.1`).
+  - `cargo test -p gpui_telegram_desktop --test fabushi_scenes_desktop_tests -- --test-threads=2`: **14 / 14 PASS** (0 warnings).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS**; `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS**; `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

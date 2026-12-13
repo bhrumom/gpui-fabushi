@@ -1,5 +1,32 @@
 [
   {
+    "version": "2.63.1",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 macOS Apple Silicon 正式版构建中的两处编译回归，完整交付「刷一刷」抖音级固定 3 槽零抖动合成器、真视觉就绪预热、零点击自动漫游、抗破音音频总线与单次往返 `.fapp` 流式加载：修正 `views/scenes/workspace.rs` 中 `ScenesWorkspaceState::active_slide_gen` 字段名引用，并清理 `views/browser/workspace.rs` 中 `PasskeyRefusedInfo` 不存在的 `main_frame` 字段以同步恢复 macOS 安装包打包与公证。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed two macOS Apple Silicon release compilation regressions to ship the full TikTok-grade Swipe Feed fixed 3-slot zero-jank compositor, true-visual-ready prewarm, zero-click auto-tour, crack-free audio bus, and single-RTT `.fapp` streaming release: corrected `ScenesWorkspaceState::active_slide_gen` references in `views/scenes/workspace.rs` and removed the nonexistent `main_frame` field from `PasskeyRefusedInfo` initialization in `views/browser/workspace.rs` to restore macOS arm64 DMG signing and notarization."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.63.0",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.0",

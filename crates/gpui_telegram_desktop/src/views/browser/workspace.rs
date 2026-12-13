@@ -8983,7 +8983,6 @@ impl BrowserWorkspace {
                         tab_id.to_string(),
                         bot_browser::engine::PasskeyRefusedInfo {
                             origin: pk_ev.origin,
-                            main_frame: pk_ev.main_frame,
                             kind: pk_ev.kind,
                             page_url: pk_ev.page_url,
                             opener_url: None,

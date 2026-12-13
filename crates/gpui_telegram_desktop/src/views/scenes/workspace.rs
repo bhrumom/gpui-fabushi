@@ -2453,7 +2453,7 @@ impl ScenesWorkspace {
                 ))
                 .await;
             let _ = weak.update(app, |this, cx| {
-                if this.state.slide_gen != expected_slide_gen
+                if this.state.active_slide_gen != expected_slide_gen
                     || this.state.scene_ready
                     || this.state.stage_error.is_some()
                 {
@@ -2871,7 +2871,7 @@ impl ScenesWorkspace {
                     } else if !already_warm {
                         self.schedule_active_stage_ready_fallback(
                             slot_item_id.to_string(),
-                            self.state.slide_gen,
+                            self.state.active_slide_gen,
                             cx,
                         );
                     }

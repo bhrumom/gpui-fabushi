@@ -130,6 +130,10 @@ impl DesktopCompositeFeedDriver {
         *self.author_identity.write() = identity;
     }
 
+    pub fn get_author_identity(&self) -> Option<FeedAuthorIdentity> {
+        self.author_identity.read().clone()
+    }
+
     fn resolve_author_identity(&self) -> Option<FeedAuthorIdentity> {
         self.author_identity.read().clone()
     }
@@ -286,15 +290,23 @@ impl DesktopCompositeFeedDriver {
         count
     }
 
-    fn build_local_driver(&self) -> Option<FabushiFeedDriverImpl> {
-        let host = self.shared_local_fabushi.read().clone()?;
-        let engine = host.engine_for_bot(None);
-        let mut driver = FabushiFeedDriverImpl::new(engine);
-        if let Some(wf) = self.workflow_service.read().clone() {
-            driver = driver.with_workflow_service(wf);
-        }
-        if let Some(sched) = self.scheduler.read().clone() {
-            driver = driver.with_scheduler(sched);
+    fn build_driver_for_bot(
+        &self,
+        host: &FabushiBotHost,
+        bot_user_id: Option<i64>,
+        attach_shared_services: bool,
+        enable_web_search: bool,
+        author_override: Option<FeedAuthorIdentity>,
+    ) -> FabushiFeedDriverImpl {
+        let engine = host.engine_for_bot(bot_user_id);
+        let mut driver = FabushiFeedDriverImpl::new(engine).with_web_search(enable_web_search);
+        if attach_shared_services {
+            if let Some(wf) = self.workflow_service.read().clone() {
+                driver = driver.with_workflow_service(wf);
+            }
+            if let Some(sched) = self.scheduler.read().clone() {
+                driver = driver.with_scheduler(sched);
+            }
         }
         if let Some(uid) = self.user_id.read().clone() {
             driver = driver.with_user_id(uid);
@@ -303,10 +315,40 @@ impl DesktopCompositeFeedDriver {
         if !lang.trim().is_empty() {
             driver = driver.with_preferred_language(lang);
         }
-        if let Some(author) = self.resolve_author_identity() {
+        if let Some(author) = author_override {
             driver = driver.with_author_identity(author);
         }
-        Some(driver)
+        driver
+    }
+
+    fn build_local_driver(&self) -> Option<FabushiFeedDriverImpl> {
+        let host = self.shared_local_fabushi.read().clone()?;
+        let author = self.resolve_author_identity();
+        let preferred_bot_id = author.as_ref().and_then(|a| a.bot_id).filter(|&id| id > 0);
+        if let Some(bid) = preferred_bot_id {
+            let preferred_driver =
+                self.build_driver_for_bot(&host, Some(bid), true, true, author.clone());
+            if preferred_driver.has_usable_local_provider() {
+                return Some(preferred_driver);
+            }
+        }
+        let core_driver = self.build_driver_for_bot(&host, None, true, true, author.clone());
+        if core_driver.has_usable_local_provider() {
+            return Some(core_driver);
+        }
+        for active_bid in host.list_active_bot_ids().into_iter().take(8) {
+            if let Ok(bid_i64) = i64::try_from(active_bid) {
+                if Some(bid_i64) == preferred_bot_id {
+                    continue;
+                }
+                let candidate =
+                    self.build_driver_for_bot(&host, Some(bid_i64), true, true, author.clone());
+                if candidate.has_usable_local_provider() {
+                    return Some(candidate);
+                }
+            }
+        }
+        Some(core_driver)
     }
 
     fn can_attempt_server_fallback(&self) -> bool {
@@ -328,6 +370,68 @@ impl DesktopCompositeFeedDriver {
             "No configured AI provider or subscription is available for Fabushi Feed. Configure a provider in Settings → AI Subscriptions & Providers and retry."
         };
         FeedDriverError::Unavailable(msg.to_string())
+    }
+}
+
+fn merge_feed_external_context(
+    primary: &mut FeedExternalContext,
+    extra: FeedExternalContext,
+) {
+    fn extend_dedup(target: &mut Vec<String>, items: Vec<String>, cap: usize) {
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if target.len() >= cap {
+                break;
+            }
+            if !target.iter().any(|existing| existing.trim().eq_ignore_ascii_case(trimmed)) {
+                target.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if primary.user_profile_summary.trim().is_empty() && !extra.user_profile_summary.trim().is_empty()
+    {
+        primary.user_profile_summary = extra.user_profile_summary;
+    }
+    extend_dedup(&mut primary.memory_highlights, extra.memory_highlights, 28);
+    extend_dedup(&mut primary.active_goals, extra.active_goals, 18);
+    extend_dedup(&mut primary.active_tasks, extra.active_tasks, 24);
+    extend_dedup(&mut primary.active_schedules, extra.active_schedules, 18);
+    extend_dedup(&mut primary.allowed_urls, extra.allowed_urls, 48);
+    extend_dedup(&mut primary.connected_services, extra.connected_services, 24);
+    extend_dedup(&mut primary.active_entities, extra.active_entities, 28);
+
+    for snip in extra.mcp_snippets {
+        if primary.mcp_snippets.len() >= 14 {
+            break;
+        }
+        let dup = primary.mcp_snippets.iter().any(|existing| {
+            existing.origin == snip.origin
+                && existing.title.eq_ignore_ascii_case(&snip.title)
+        });
+        if !dup {
+            primary.mcp_snippets.push(snip);
+        }
+    }
+    for sig in extra.signals {
+        if primary.signals.len() >= 36 {
+            break;
+        }
+        let dup = primary.signals.iter().any(|existing| {
+            if let (Some(a), Some(b)) = (&existing.dedup_key, &sig.dedup_key) {
+                if !a.trim().is_empty() && a == b {
+                    return true;
+                }
+            }
+            existing.source_origin == sig.source_origin
+                && existing.title.eq_ignore_ascii_case(&sig.title)
+        });
+        if !dup {
+            primary.signals.push(sig);
+        }
     }
 }
 
@@ -355,10 +459,39 @@ impl FeedGenerationDriver for DesktopCompositeFeedDriver {
         req: &FeedContextGatherRequest,
     ) -> Result<FeedExternalContext, FeedDriverError> {
         let _ = self.sync_multi_bot_and_memory_profile_signals();
-        let Some(driver) = self.build_local_driver() else {
+        let Some(host) = self.shared_local_fabushi.read().clone() else {
             return Err(self.no_provider_error());
         };
-        driver.gather_context(req).await
+        let author = self.resolve_author_identity();
+        let preferred_bot_id = author.as_ref().and_then(|a| a.bot_id).filter(|&id| id > 0);
+        let primary_bot_id = preferred_bot_id;
+        let mut extra_engines = Vec::new();
+        if primary_bot_id.is_some() {
+            extra_engines.push(host.engine_for_bot(None));
+        }
+        let mut extra_targets: Vec<Option<i64>> = Vec::new();
+        for active_bid in host.list_active_bot_ids().into_iter().take(8) {
+            if let Ok(bid_i64) = i64::try_from(active_bid) {
+                if Some(bid_i64) != primary_bot_id && !extra_targets.contains(&Some(bid_i64)) {
+                    extra_targets.push(Some(bid_i64));
+                    extra_engines.push(host.engine_for_bot(Some(bid_i64)));
+                }
+            }
+        }
+        let primary_driver = self
+            .build_driver_for_bot(&host, primary_bot_id, true, true, author.clone())
+            .with_extra_engines(extra_engines);
+        let mut merged = primary_driver.gather_context(req).await?;
+
+        // Also merge any per-bot MCP / task signals from active custom bot engines so nothing
+        // outside `extra_engines` memory/Honcho/commitment harvesting is ever missed.
+        for bot_opt in extra_targets {
+            let extra_driver = self.build_driver_for_bot(&host, bot_opt, false, false, None);
+            if let Ok(extra_ctx) = extra_driver.gather_context(req).await {
+                merge_feed_external_context(&mut merged, extra_ctx);
+            }
+        }
+        Ok(merged)
     }
 
     async fn synthesize_post(

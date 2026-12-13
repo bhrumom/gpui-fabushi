@@ -139,6 +139,25 @@ fn default_true() -> bool {
     true
 }
 
+/// Local-gate and Stage-1 reflection candidate hints forwarded alongside Moment publishes
+/// so Desktop-to-Server sync preserves verified local relevance context and avoids
+/// cold-start server re-gating rejections.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FabushiMomentCandidateHintsDto {
+    #[serde(default)]
+    pub topic_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_relevance_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_noise_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_summary: Option<String>,
+    #[serde(default)]
+    pub local_gate_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<String>,
+}
+
 /// Canonical wire representation of a Moments post (backward-compatible with Editorial posts).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FabushiMomentPostDto {
@@ -216,6 +235,15 @@ pub struct FabushiMomentPostDto {
     pub moderation_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moderation_summary: Option<String>,
+    /// Optional butler archetype (`"milestone_artifact" | "quiet_observation" | "sleep_reflection" | "soft_proposal" | "intervention_notice"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub butler_archetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_hints: Option<FabushiMomentCandidateHintsDto>,
 }
 
 /// Response payload for `GET /api/v1/fabushi/moments`.
@@ -230,7 +258,7 @@ pub struct FabushiMomentsListResponse {
 }
 
 /// Request payload for `POST /api/v1/fabushi/moments`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FabushiMomentPublishRequest {
     #[serde(default)]
     pub author_kind: FabushiMomentAuthorKindDto,
@@ -255,6 +283,17 @@ pub struct FabushiMomentPublishRequest {
     pub source_origin: FabushiMomentOriginDto,
     #[serde(default)]
     pub visibility: ContentVisibility,
+    /// Optional butler archetype (`"milestone_artifact" | "quiet_observation" | "sleep_reflection" | "soft_proposal" | "intervention_notice"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub butler_archetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_hints: Option<FabushiMomentCandidateHintsDto>,
 }
 
 /// Response payload for `POST /api/v1/fabushi/moments`.
@@ -611,5 +650,72 @@ mod tests {
         assert_eq!(FabushiMomentRankModeDto::parse("latest"), Some(FabushiMomentRankModeDto::Latest));
         assert_eq!(FabushiMomentFeedbackKindDto::parse("not_interested"), Some(FabushiMomentFeedbackKindDto::NotInterested));
         assert_eq!(FabushiMomentFeedbackKindDto::parse("mute_author"), Some(FabushiMomentFeedbackKindDto::MuteAuthor));
+    }
+
+    #[test]
+    fn moments_proactive_butler_fields_and_candidate_hints_roundtrip_and_compat() {
+        // Legacy minimal publish request and post without new proactive/butler fields still deserialize cleanly.
+        let legacy_req: FabushiMomentPublishRequest =
+            serde_json::from_str(r#"{"body":"Legacy moment body"}"#)
+                .expect("deserialize legacy publish request");
+        assert_eq!(legacy_req.body, "Legacy moment body");
+        assert_eq!(legacy_req.butler_archetype, None);
+        assert_eq!(legacy_req.commitment_id, None);
+        assert_eq!(legacy_req.coalesce_key, None);
+        assert_eq!(legacy_req.action_prompt, None);
+        assert_eq!(legacy_req.candidate_hints, None);
+        let serialized_legacy = serde_json::to_string(&legacy_req).expect("serialize legacy req");
+        assert!(!serialized_legacy.contains("butler_archetype"));
+        assert!(!serialized_legacy.contains("candidate_hints"));
+
+        let empty_hints: FabushiMomentCandidateHintsDto =
+            serde_json::from_str("{}").expect("deserialize empty hints");
+        assert!(empty_hints.topic_tags.is_empty());
+        assert!(!empty_hints.local_gate_verified);
+        assert_eq!(empty_hints.user_relevance_score, None);
+
+        let hints = FabushiMomentCandidateHintsDto {
+            topic_tags: vec!["rust".to_string(), "release".to_string()],
+            user_relevance_score: Some(0.92),
+            anti_noise_score: Some(0.88),
+            evidence_summary: Some("Release artifacts uploaded for v2.62.0".to_string()),
+            local_gate_verified: true,
+            origin_kind: Some("butler_proactive".to_string()),
+        };
+
+        let req = FabushiMomentPublishRequest {
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(777_000),
+            title: Some("Release v2.62.0 ready".to_string()),
+            body: "All three platform bundles passed verification.".to_string(),
+            tags: vec!["release".to_string()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            butler_archetype: Some("milestone_artifact".to_string()),
+            commitment_id: Some("pcmt_release_262".to_string()),
+            coalesce_key: Some("release:v2.62.0".to_string()),
+            action_prompt: Some("Inspect release notes and trigger publish".to_string()),
+            candidate_hints: Some(hints.clone()),
+            ..Default::default()
+        };
+        let req_raw = serde_json::to_string(&req).expect("serialize proactive publish req");
+        let req_parsed: FabushiMomentPublishRequest =
+            serde_json::from_str(&req_raw).expect("deserialize proactive publish req");
+        assert_eq!(req_parsed, req);
+
+        let post = FabushiMomentPostDto {
+            id: "fpost_butler_1".to_string(),
+            title: "Release v2.62.0 ready".to_string(),
+            body: "All three platform bundles passed verification.".to_string(),
+            action_prompt: Some("Inspect release notes and trigger publish".to_string()),
+            butler_archetype: Some("milestone_artifact".to_string()),
+            commitment_id: Some("pcmt_release_262".to_string()),
+            coalesce_key: Some("release:v2.62.0".to_string()),
+            candidate_hints: Some(hints),
+            ..Default::default()
+        };
+        let post_raw = serde_json::to_string(&post).expect("serialize proactive post");
+        let post_parsed: FabushiMomentPostDto =
+            serde_json::from_str(&post_raw).expect("deserialize proactive post");
+        assert_eq!(post_parsed, post);
     }
 }

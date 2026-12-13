@@ -1123,6 +1123,7 @@ impl AppState {
             pipeline: Arc::downgrade(&message_pipeline),
             gateway_hub: Arc::downgrade(&gateway_hub),
             fabushi_bots: Arc::downgrade(&fabushi_bots),
+            harness: Arc::downgrade(&harness),
         }));
         if tokio::runtime::Handle::try_current().is_ok() {
             if let Err(err) = harness.start_workflow_scheduler() {
@@ -1754,6 +1755,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
         .merge(routes::fabushi_moments::router())
+        .merge(routes::fabushi_proactive::router())
         .merge(routes::fabushi_scenes::router())
         .merge(routes::fabushi_shop::router())
         .merge(routes::moderation::router())
@@ -6837,6 +6839,7 @@ struct ServerWorkflowEventSink {
     pipeline: std::sync::Weak<crate::messaging::pipeline::MessagePipeline>,
     gateway_hub: std::sync::Weak<GatewayHub>,
     fabushi_bots: std::sync::Weak<gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
+    harness: std::sync::Weak<crate::harness_service::FabushiHarnessService>,
 }
 
 fn parse_strict_owner_user_id(raw: &str) -> Option<UserId> {
@@ -6985,6 +6988,9 @@ fn authorize_workflow_chat_delivery(
 
 impl fabushi_harness::WorkflowEventSink for ServerWorkflowEventSink {
     fn on_event(&self, event: fabushi_harness::WorkflowRuntimeEvent) {
+        if let Some(harness) = self.harness.upgrade() {
+            harness.ingest_workflow_event(&event);
+        }
         let (workflow_id, owner_user_id, owner_bot_id, target_chat_id, deliver_to_chat, text) =
             match event {
                 fabushi_harness::WorkflowRuntimeEvent::RunCompleted {

@@ -1593,6 +1593,8 @@ pub struct HermesToolContext {
     /// Pre-projected first-class Mini-App tools (`miniapp__<short>__<tool>`) available on this turn.
     pub projected_miniapp_tools: Vec<ProjectedMiniAppTool>,
     pub feed_service: Option<Arc<fabushi_harness::feed::FabushiFeedService>>,
+    /// Layer-1 Fabushi Proactive Butler Engine attached by `HermesEngine` / `FabushiBotHost`.
+    pub proactive_service: Option<Arc<fabushi_harness::FabushiProactiveService>>,
     /// Host-authoritative Bot identity stamped onto `fabushi_feed_create` posts.
     pub feed_author_identity: Option<fabushi_harness::feed::FeedAuthorIdentity>,
     /// Host callback invoked whenever a Moment post is published during or after a turn.
@@ -1693,6 +1695,7 @@ impl HermesToolContext {
             bound_miniapps: Vec::new(),
             projected_miniapp_tools: Vec::new(),
             feed_service: None,
+            proactive_service: None,
             feed_author_identity: None,
             moment_published_callback: None,
             miniapp_studio_bridge: None,
@@ -1787,6 +1790,14 @@ impl HermesToolContext {
         service: Arc<fabushi_harness::feed::FabushiFeedService>,
     ) -> Self {
         self.feed_service = Some(service);
+        self
+    }
+
+    pub fn with_proactive_service(
+        mut self,
+        service: Arc<fabushi_harness::FabushiProactiveService>,
+    ) -> Self {
+        self.proactive_service = Some(service);
         self
     }
 
@@ -3710,6 +3721,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
     specs.extend(crate::community_tools::community_tool_specs());
     specs.extend(crate::feed_tools::personal_feed_tool_specs());
     specs.extend(crate::feed_tools::moment_tool_specs());
+    specs.extend(crate::proactive_driver::proactive_tool_specs());
     specs.extend(super::miniapp_studio_tools::miniapp_studio_tool_specs());
     specs.extend(super::browser_profile_tools::browser_profile_hermes_tool_specs());
     specs
@@ -4477,7 +4489,13 @@ impl HermesToolExecutor {
             | ToolsetId::Honcho
             | ToolsetId::Voice => execute_agentic_tool(effective_name, args, ctx).await,
             ToolsetId::PlatformIm => {
-                if fabushi_harness::is_moment_tool(effective_name) {
+                if fabushi_harness::is_proactive_tool(effective_name) {
+                    crate::proactive_driver::execute_proactive_tool_in_context(
+                        effective_name,
+                        args,
+                        ctx,
+                    )
+                } else if fabushi_harness::is_moment_tool(effective_name) {
                     crate::feed_tools::execute_moment_tool_in_context(effective_name, args, ctx)
                         .await
                 } else if crate::feed_tools::is_personal_feed_tool(effective_name) {
@@ -4841,6 +4859,11 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
     if PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS.contains(&spec.name.as_str()) {
         return ToolExposureTier::DirectScene {
             scene: "personal_feed".to_string(),
+        };
+    }
+    if fabushi_harness::is_proactive_tool(&spec.name) {
+        return ToolExposureTier::DirectScene {
+            scene: fabushi_harness::PROACTIVE_TOOL_SCENE_NAME.to_string(),
         };
     }
     if PROGRESSIVE_COMMUNITY_SCENE_TOOLS.contains(&spec.name.as_str()) {
@@ -5316,6 +5339,32 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         });
         if has_hydrated_feed || prompt_mentions_personal_feed(prompt, &lower) {
             scenes.push("personal_feed");
+        }
+    }
+    if let Some(ref proactive) = ctx.proactive_service {
+        let has_hydrated_proactive = ctx
+            .hydrated_tools
+            .read()
+            .ok()
+            .is_some_and(|h| h.iter().any(|t| fabushi_harness::is_proactive_tool(t)));
+        let has_active_watch = ctx
+            .watch_runtime
+            .as_ref()
+            .is_some_and(|rt| !rt.list_tasks(ctx.chat_id, Some(&ctx.session_id), true).is_empty());
+        let host_ctx = crate::proactive_driver::resolve_host_proactive_tool_context(ctx);
+        let policy = proactive.get_policy(&host_ctx.bot_id);
+        let has_open_commitments = policy.proactive_enabled
+            && proactive
+                .list_commitments(Some(&host_ctx.bot_id), false, 1)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        if has_hydrated_proactive
+            || (policy.proactive_enabled
+                && (has_active_watch
+                    || has_open_commitments
+                    || crate::proactive_driver::prompt_mentions_proactive_butler(prompt, &lower)))
+        {
+            scenes.push(fabushi_harness::PROACTIVE_TOOL_SCENE_NAME);
         }
     }
     if ctx.platform_im_bridge.is_some() {
@@ -5837,6 +5886,30 @@ pub fn build_progressive_tool_catalog(
                     "发动态",
                     "评论",
                     "点赞",
+                ]
+                .into_iter()
+                .map(ToString::to_string),
+            );
+        }
+        if fabushi_harness::is_proactive_tool(&spec.name) {
+            tags.extend(
+                [
+                    "proactive",
+                    "butler",
+                    "schedule",
+                    "watch",
+                    "followup",
+                    "reminder",
+                    "snooze",
+                    "cancel",
+                    "agenda",
+                    "跟进",
+                    "监控",
+                    "提醒",
+                    "稍后提醒",
+                    "取消跟进",
+                    "主动",
+                    "管家",
                 ]
                 .into_iter()
                 .map(ToString::to_string),

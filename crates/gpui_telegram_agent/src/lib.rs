@@ -7,6 +7,7 @@ pub mod hermes;
 pub mod mcp;
 pub mod moments_reflection;
 pub mod opencode;
+pub mod proactive_driver;
 pub mod talk;
 pub mod tasks;
 pub mod wallet;
@@ -99,6 +100,11 @@ pub mod fabushi {
         ReflectionOutcome, ReflectionQualityScores, ReflectionSkipReason, TurnToolSignal,
         MOMENT_REFLECTION_COOLDOWN_MS,
     };
+    pub use crate::proactive_driver::{
+        execute_proactive_tool_in_context, is_proactive_tool, parse_proactive_turn_decision,
+        proactive_tool_specs, resolve_host_proactive_tool_context, AgentProactiveProbeBackend,
+        AgentProactiveTurnExecutor, PROACTIVE_TOOL_NAMES, SAFE_REAUTH_RECOMMENDATION,
+    };
     pub use crate::mcp::{register_reverse_mcp_bridge_tools, McpRuntimeBridge};
     pub use crate::opencode::tool_io::ToolOutputSpiller as ToolOutputSpooler;
     pub use crate::opencode::*;
@@ -145,6 +151,11 @@ pub use moments_reflection::{
     summarize_tool_args_for_reflection, CompletedTurnTelemetry, ReflectionDecision,
     ReflectionOutcome, ReflectionQualityScores, ReflectionSkipReason, TurnToolSignal,
     MOMENT_REFLECTION_COOLDOWN_MS,
+};
+pub use proactive_driver::{
+    execute_proactive_tool_in_context, is_proactive_tool, parse_proactive_turn_decision,
+    proactive_tool_specs, resolve_host_proactive_tool_context, AgentProactiveProbeBackend,
+    AgentProactiveTurnExecutor, PROACTIVE_TOOL_NAMES, SAFE_REAUTH_RECOMMENDATION,
 };
 pub use computer::{
     parse_cloud_credentials_from_prompt, redact_cloud_secrets, AgentCloudServerConfigInput,

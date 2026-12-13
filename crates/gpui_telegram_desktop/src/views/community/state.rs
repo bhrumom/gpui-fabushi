@@ -97,6 +97,9 @@ pub enum CommunityWorkspaceAction {
         chat_id: Option<u64>,
         bot_name: String,
     },
+    /// Triggers immediate proactive commitments check, sleep-time dreaming consolidation,
+    /// editorial generation, and server sync directly from the Moments header / empty state.
+    OrganizeLivingMomentsNow,
     // ── Integrated Moments Vertical Tabs (Music / Books / Games / Shop) ──
     PlayMomentsMusic {
         creation_id: String,

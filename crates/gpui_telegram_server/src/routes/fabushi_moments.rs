@@ -63,6 +63,8 @@ const MAX_MEDIA_CAPTION_CHARS: usize = 240;
 pub struct MomentsListQuery {
     pub author_id: Option<String>,
     pub author_bot_id: Option<i64>,
+    pub butler_archetype: Option<String>,
+    pub commitment_id: Option<String>,
     pub limit: Option<usize>,
     pub sort: Option<String>,
 }
@@ -120,7 +122,14 @@ pub fn persist_harness_feed_post_to_server_moments(
     fallback_owner_user_id: Option<i64>,
     post: &FeedPost,
 ) {
-    persist_harness_feed_post_to_server_moments_with_feed(db, fallback_owner_user_id, None, post);
+    persist_harness_feed_post_to_server_moments_with_butler_meta(
+        db,
+        fallback_owner_user_id,
+        None,
+        post,
+        None,
+        None,
+    );
 }
 
 /// Variant of [`persist_harness_feed_post_to_server_moments`] that accepts the owner's per-user
@@ -131,6 +140,27 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
     fallback_owner_user_id: Option<i64>,
     owner_feed: Option<&fabushi_harness::FabushiFeedService>,
     post: &FeedPost,
+) {
+    persist_harness_feed_post_to_server_moments_with_butler_meta(
+        db,
+        fallback_owner_user_id,
+        owner_feed,
+        post,
+        None,
+        None,
+    );
+}
+
+/// Persists a `fabushi_harness::FeedPost` into server `fabushi_moments_posts` while preserving
+/// optional proactive butler metadata (`butler_archetype`, `commitment_id`, `coalesce_key`,
+/// `action_prompt`).
+pub fn persist_harness_feed_post_to_server_moments_with_butler_meta(
+    db: &ServerDatabase,
+    fallback_owner_user_id: Option<i64>,
+    owner_feed: Option<&fabushi_harness::FabushiFeedService>,
+    post: &FeedPost,
+    explicit_archetype: Option<&str>,
+    explicit_commitment_id: Option<&str>,
 ) {
     let body = post.body.trim();
     if body.is_empty() {
@@ -150,13 +180,18 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
     };
 
     let owner_user_id = if let Some(bot_id) = post.author_bot_id {
-        db.get_bot_by_user_id(bot_id)
-            .ok()
-            .flatten()
-            .map(|b| b.owner_user_id)
-            .filter(|&uid| uid > 0)
-            .or(fallback_owner_user_id)
-            .unwrap_or(0)
+        if bot_id == OFFICIAL_DEFAULT_BOT_USER_ID {
+            fallback_owner_user_id.unwrap_or(0)
+        } else {
+            db.get_bot_by_user_id(bot_id)
+                .ok()
+                .flatten()
+                .filter(|b| !b.is_official)
+                .map(|b| b.owner_user_id)
+                .filter(|&uid| uid > 0)
+                .or(fallback_owner_user_id)
+                .unwrap_or(0)
+        }
     } else if let Some(uid) = post
         .author_id
         .as_deref()
@@ -197,9 +232,34 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
         .collect();
     let body_clamped: String = body.chars().take(MAX_MOMENT_BODY_CHARS).collect();
     let tags = sanitize_tags(&post.tags);
+    let butler_archetype = explicit_archetype
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            (post.source_origin.as_deref() == Some("butler_proactive"))
+                .then(|| post.category.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let commitment_id = explicit_commitment_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect::<String>());
+    let coalesce_key = post
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(160).collect::<String>());
+    let action_prompt = post
+        .action_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(400).collect::<String>());
 
     if source_origin == FabushiMomentOriginDto::BotAutonomous {
-        let decision = moments_reco_bridge::evaluate_server_autonomous_moment_gate_with_feed(
+        let decision = moments_reco_bridge::evaluate_server_autonomous_moment_gate_with_hints(
             None,
             owner_feed,
             db,
@@ -209,6 +269,9 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
             &title,
             &body_clamped,
             &tags,
+            butler_archetype.as_deref(),
+            None,
+            butler_archetype.is_some(),
         );
         if !decision.accepted {
             tracing::warn!(
@@ -291,6 +354,10 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
         moderation_summary: None,
         moderation_model: None,
         moderation_sha256: None,
+        butler_archetype,
+        commitment_id,
+        coalesce_key,
+        action_prompt,
     };
 
     if let Err(err) = db.upsert_moment_post(&input) {
@@ -304,7 +371,7 @@ pub fn persist_harness_feed_post_to_server_moments_with_feed(
     }
 }
 
-/// `GET /api/v1/fabushi/moments` (supports `?sort=recommended|latest`)
+/// `GET /api/v1/fabushi/moments` (supports `?sort=recommended|latest&butler_archetype=...&commitment_id=...`)
 async fn moments_list(
     State(state): State<Arc<AppState>>,
     auth: AuthBearer,
@@ -332,6 +399,18 @@ async fn moments_list(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         author_bot_id: query.author_bot_id,
+        butler_archetype: query
+            .butler_archetype
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        commitment_id: query
+            .commitment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         limit: fetch_limit,
     };
     match state.db.list_moments(&filter) {
@@ -436,11 +515,40 @@ async fn moments_publish(
         .take(MAX_MOMENT_TITLE_CHARS)
         .collect::<String>();
     let sanitized_tags = sanitize_tags(&req.tags);
+    let butler_archetype = req
+        .butler_archetype
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let commitment_id = req
+        .commitment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect::<String>());
+    let coalesce_key = req
+        .coalesce_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(160).collect::<String>());
+    let action_prompt = req
+        .action_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(400).collect::<String>());
 
     // Enforce Layer-1 Autonomous Value Gate on Server for ALL BotAutonomous publishes.
+    // Honors verified owner-bot `candidate_hints.local_gate_verified` or `butler_archetype`
+    // without rejecting against a cold-start server profile, while still enforcing plumbing
+    // rejection, user mute rules, moderation, and ownership.
     if source_origin == FabushiMomentOriginDto::BotAutonomous {
-        let decision = moments_reco_bridge::evaluate_server_autonomous_moment_gate(
+        let owner_verified = actor.owner_user_id == auth.user_id.0 as i64;
+        let decision = moments_reco_bridge::evaluate_server_autonomous_moment_gate_with_hints(
             Some(&state),
+            None,
             &state.db,
             actor.owner_user_id,
             &actor.actor_id,
@@ -448,6 +556,9 @@ async fn moments_publish(
             &title,
             body,
             &sanitized_tags,
+            butler_archetype.as_deref(),
+            req.candidate_hints.as_ref(),
+            owner_verified,
         );
         if !decision.accepted {
             let reason = decision
@@ -539,6 +650,10 @@ async fn moments_publish(
         moderation_summary: Some(mod_outcome.summary_text()),
         moderation_model: Some(verdict.model_id.clone()),
         moderation_sha256: Some(verdict.content_sha256.clone()),
+        butler_archetype,
+        commitment_id,
+        coalesce_key,
+        action_prompt,
     };
 
     match state.db.upsert_moment_post(&input) {
@@ -3421,5 +3536,164 @@ mod tests {
             before.total_engagements + 1,
             "single NotInterested feedback must increment total_engagements by exactly 1 (zero double-counting)"
         );
+    }
+
+    #[tokio::test]
+    async fn moments_routes_butler_hints_coalescing_plumbing_guard_and_query_filters() {
+        use gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentCandidateHintsDto;
+
+        let state = test_state();
+        let alice_uid = UserId(8501);
+        let alice_token = seed_user(&state, alice_uid.0, "alice_butler", "Alice Butler", false);
+        crate::server::ensure_default_ai_bot(&state.db);
+        state
+            .db
+            .ensure_bot_registry_for_existing_bot_user(
+                OFFICIAL_DEFAULT_BOT_USER_ID,
+                0,
+                "Official Fabushi AI Assistant",
+            )
+            .unwrap();
+        let app = router().with_state(Arc::clone(&state));
+
+        // 1. Concise butler milestone with `local_gate_verified: true` & `butler_archetype`
+        // passes cold-start server gate without 422 rejection and persists butler metadata.
+        let payload_1 = serde_json::to_vec(&FabushiMomentPublishRequest {
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+            title: Some("Release v2.62.0 Build Verified".to_string()),
+            body: "Finished compiling macOS arm64 bundle and verified signing metadata.".to_string(),
+            tags: vec!["release".to_string()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            butler_archetype: Some("milestone_artifact".to_string()),
+            commitment_id: Some("pcmt_release_262".to_string()),
+            coalesce_key: Some("release:v2.62.0".to_string()),
+            action_prompt: Some("Review release notes and publish".to_string()),
+            candidate_hints: Some(FabushiMomentCandidateHintsDto {
+                topic_tags: vec!["release".to_string(), "macos".to_string()],
+                user_relevance_score: Some(0.90),
+                anti_noise_score: Some(0.88),
+                evidence_summary: Some("Signed macOS bundle ready".to_string()),
+                local_gate_verified: true,
+                origin_kind: Some("butler_proactive".to_string()),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let resp_1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload_1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_1.status(), StatusCode::OK);
+        let pub_1: FabushiMomentPublishResponse = read_json(resp_1).await;
+        assert_eq!(
+            pub_1.post.butler_archetype.as_deref(),
+            Some("milestone_artifact")
+        );
+        assert_eq!(
+            pub_1.post.commitment_id.as_deref(),
+            Some("pcmt_release_262")
+        );
+        assert_eq!(pub_1.post.coalesce_key.as_deref(), Some("release:v2.62.0"));
+        assert_eq!(
+            pub_1.post.action_prompt.as_deref(),
+            Some("Review release notes and publish")
+        );
+
+        // 2. Second update with same `coalesce_key` updates in-place instead of duplicating.
+        let payload_2 = serde_json::to_vec(&FabushiMomentPublishRequest {
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+            title: Some("Release v2.62.0 All Artifacts Ready".to_string()),
+            body: "macOS, Linux, and Windows bundles are signed and ready for tag push.".to_string(),
+            tags: vec!["release".to_string()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            butler_archetype: Some("milestone_artifact".to_string()),
+            commitment_id: Some("pcmt_release_262".to_string()),
+            coalesce_key: Some("release:v2.62.0".to_string()),
+            action_prompt: Some("Push v2.62.0 tag".to_string()),
+            candidate_hints: Some(FabushiMomentCandidateHintsDto {
+                local_gate_verified: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let resp_2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload_2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_2.status(), StatusCode::OK);
+        let pub_2: FabushiMomentPublishResponse = read_json(resp_2).await;
+        assert_eq!(pub_2.post.id, pub_1.post.id, "must coalesce onto existing card");
+        assert_eq!(pub_2.post.title, "Release v2.62.0 All Artifacts Ready");
+
+        // 3. Raw operational plumbing is STILL rejected with 422 even when `local_gate_verified: true`!
+        let plumbing_payload = serde_json::to_vec(&FabushiMomentPublishRequest {
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+            title: Some("启动超时，先查状态再重试".to_string()),
+            body: "我启动小程序时遇到30s超时，先查状态发现循环已发送15/250，不要盲目重试。"
+                .to_string(),
+            tags: vec!["timeout".to_string(), "miniapp".to_string()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            butler_archetype: Some("quiet_observation".to_string()),
+            candidate_hints: Some(FabushiMomentCandidateHintsDto {
+                local_gate_verified: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let plumbing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/fabushi/moments")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(plumbing_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plumbing_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 4. Query filters `?butler_archetype=...&commitment_id=...` return the exact coalesced card.
+        let list_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/fabushi/moments?butler_archetype=milestone_artifact&commitment_id=pcmt_release_262")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_dto: FabushiMomentsListResponse = read_json(list_resp).await;
+        assert_eq!(list_dto.posts.len(), 1);
+        assert_eq!(list_dto.posts[0].id, pub_1.post.id);
     }
 }

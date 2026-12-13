@@ -69,8 +69,37 @@ fn default_busy_mode() -> String {
     "steer".to_string()
 }
 
+fn default_quiet_hours_start_hour() -> u8 {
+    23
+}
+
+fn default_quiet_hours_end_hour() -> u8 {
+    8
+}
+
+fn default_quiet_hours_tz() -> String {
+    "UTC".to_string()
+}
+
+fn default_daily_proactive_token_cap() -> u64 {
+    30_000
+}
+
+fn default_daily_chat_nudge_cap() -> u32 {
+    4
+}
+
+fn default_daily_moment_cap() -> u32 {
+    3
+}
+
+fn default_min_chat_cooldown_secs() -> u64 {
+    1_800
+}
+
 /// Real, persistent per-bot runtime policy enforced across agent turns, computer use,
-/// local scripts/workflows, file tools, folder confinement, and LLM model failover.
+/// local scripts/workflows, file tools, folder confinement, proactive butler scheduling,
+/// and LLM model failover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotRuntimePolicy {
@@ -93,6 +122,28 @@ pub struct BotRuntimePolicy {
     pub allow_autonomous_moments: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona_override: Option<String>,
+    #[serde(default = "default_true")]
+    pub proactive_enabled: bool,
+    #[serde(default = "default_true")]
+    pub proactive_idle_only: bool,
+    #[serde(default = "default_true")]
+    pub quiet_hours_enabled: bool,
+    #[serde(default = "default_quiet_hours_start_hour")]
+    pub quiet_hours_start_hour: u8,
+    #[serde(default = "default_quiet_hours_end_hour")]
+    pub quiet_hours_end_hour: u8,
+    #[serde(default = "default_quiet_hours_tz")]
+    pub quiet_hours_tz: String,
+    #[serde(default = "default_daily_proactive_token_cap")]
+    pub daily_proactive_token_cap: u64,
+    #[serde(default = "default_daily_chat_nudge_cap")]
+    pub daily_chat_nudge_cap: u32,
+    #[serde(default = "default_daily_moment_cap")]
+    pub daily_moment_cap: u32,
+    #[serde(default = "default_min_chat_cooldown_secs")]
+    pub min_chat_cooldown_secs: u64,
+    #[serde(default = "default_true")]
+    pub dreaming_enabled: bool,
     #[serde(default)]
     pub updated_at_ms: i64,
 }
@@ -110,13 +161,24 @@ impl Default for BotRuntimePolicy {
             busy_mode: default_busy_mode(),
             allow_autonomous_moments: true,
             persona_override: None,
+            proactive_enabled: true,
+            proactive_idle_only: true,
+            quiet_hours_enabled: true,
+            quiet_hours_start_hour: default_quiet_hours_start_hour(),
+            quiet_hours_end_hour: default_quiet_hours_end_hour(),
+            quiet_hours_tz: default_quiet_hours_tz(),
+            daily_proactive_token_cap: default_daily_proactive_token_cap(),
+            daily_chat_nudge_cap: default_daily_chat_nudge_cap(),
+            daily_moment_cap: default_daily_moment_cap(),
+            min_chat_cooldown_secs: default_min_chat_cooldown_secs(),
+            dreaming_enabled: true,
             updated_at_ms: 0,
         }
     }
 }
 
 impl BotRuntimePolicy {
-    /// Normalizes limits, whitespace, duplicates, and enum strings in-place.
+    /// Normalizes limits, whitespace, duplicates, timezone, and enum strings in-place.
     pub fn normalize(&mut self) {
         self.backup_models = dedup_bounded(&self.backup_models, MAX_BOT_BACKUP_MODELS, true);
         self.additional_folders = dedup_bounded(&self.additional_folders, MAX_BOT_FOLDER_RULES, false);
@@ -134,6 +196,20 @@ impl BotRuntimePolicy {
                 *p = trimmed.to_string();
             }
         }
+        self.quiet_hours_start_hour = self.quiet_hours_start_hour.min(23);
+        self.quiet_hours_end_hour = self.quiet_hours_end_hour.min(23);
+        let tz_trimmed = self.quiet_hours_tz.trim();
+        self.quiet_hours_tz = if !tz_trimmed.is_empty()
+            && crate::scheduler::parse_timezone(Some(tz_trimmed)).is_ok()
+        {
+            tz_trimmed.to_string()
+        } else {
+            default_quiet_hours_tz()
+        };
+        self.daily_proactive_token_cap = self.daily_proactive_token_cap.min(5_000_000);
+        self.daily_chat_nudge_cap = self.daily_chat_nudge_cap.min(100);
+        self.daily_moment_cap = self.daily_moment_cap.min(50);
+        self.min_chat_cooldown_secs = self.min_chat_cooldown_secs.min(86_400);
     }
 }
 
@@ -185,6 +261,10 @@ impl BotPolicyStore {
         format!("{BOT_POLICY_KV_PREFIX}{bot_id}")
     }
 
+    fn kv_key_str(bot_key: &str) -> String {
+        format!("{BOT_POLICY_KV_PREFIX}{}", bot_key.trim())
+    }
+
     /// Returns the persisted policy for `bot_id` if one has ever been saved locally.
     pub fn get_persisted(&self, bot_id: u64) -> Option<BotRuntimePolicy> {
         if bot_id == 0 {
@@ -205,6 +285,31 @@ impl BotPolicyStore {
         self.get_persisted(bot_id).unwrap_or_default()
     }
 
+    /// Returns the effective local policy for a string `bot_id` (routing numeric IDs through
+    /// the cached `u64` path so Desktop/Server numeric bot IDs share one canonical key).
+    pub fn get_by_key(&self, bot_id: &str) -> BotRuntimePolicy {
+        let trimmed = bot_id.trim();
+        if trimmed.is_empty() {
+            return BotRuntimePolicy::default();
+        }
+        if let Ok(num) = trimmed.parse::<u64>() {
+            if num > 0 {
+                return self.get(num);
+            }
+        }
+        let Some(raw) = self
+            .state_db
+            .kv_get(&Self::kv_key_str(trimmed))
+            .ok()
+            .flatten()
+        else {
+            return BotRuntimePolicy::default();
+        };
+        let mut parsed: BotRuntimePolicy = serde_json::from_str(&raw).unwrap_or_default();
+        parsed.normalize();
+        parsed
+    }
+
     /// Persists a full normalized [`BotRuntimePolicy`] to SQLite and updates the in-memory cache.
     pub fn save(
         &self,
@@ -221,6 +326,27 @@ impl BotPolicyStore {
         Ok(policy)
     }
 
+    /// Persists a normalized [`BotRuntimePolicy`] for a string `bot_id`.
+    pub fn save_by_key(
+        &self,
+        bot_id: &str,
+        mut policy: BotRuntimePolicy,
+    ) -> Result<BotRuntimePolicy, StorageError> {
+        let trimmed = bot_id.trim();
+        if let Ok(num) = trimmed.parse::<u64>() {
+            if num > 0 {
+                return self.save(num, policy);
+            }
+        }
+        policy.normalize();
+        policy.updated_at_ms = Utc::now().timestamp_millis();
+        if !trimmed.is_empty() {
+            let encoded = serde_json::to_string(&policy)?;
+            self.state_db.kv_set(&Self::kv_key_str(trimmed), &encoded)?;
+        }
+        Ok(policy)
+    }
+
     /// Atomically reads, mutates, normalizes, and persists the policy for `bot_id`.
     pub fn update(
         &self,
@@ -230,6 +356,17 @@ impl BotPolicyStore {
         let mut current = self.get(bot_id);
         mutate(&mut current);
         self.save(bot_id, current)
+    }
+
+    /// Atomically reads, mutates, normalizes, and persists the policy for a string `bot_id`.
+    pub fn update_by_key(
+        &self,
+        bot_id: &str,
+        mutate: impl FnOnce(&mut BotRuntimePolicy),
+    ) -> Result<BotRuntimePolicy, StorageError> {
+        let mut current = self.get_by_key(bot_id);
+        mutate(&mut current);
+        self.save_by_key(bot_id, current)
     }
 }
 
@@ -259,6 +396,10 @@ mod tests {
                 p.additional_folders = vec![" /tmp/shared ".into(), "/tmp/shared".into()];
                 p.excluded_folders = vec!["/etc".into(), "/Users/me/.ssh".into()];
                 p.busy_mode = "QUEUE".into();
+                p.quiet_hours_tz = "Asia/Shanghai".into();
+                p.quiet_hours_start_hour = 22;
+                p.quiet_hours_end_hour = 7;
+                p.daily_proactive_token_cap = 45_000;
             })
             .expect("save policy");
         assert_eq!(saved.access_level, BotAccessLevel::Workspace);
@@ -269,6 +410,10 @@ mod tests {
         assert_eq!(saved.additional_folders, vec!["/tmp/shared"]);
         assert_eq!(saved.excluded_folders, vec!["/etc", "/Users/me/.ssh"]);
         assert_eq!(saved.busy_mode, "queue");
+        assert_eq!(saved.quiet_hours_tz, "Asia/Shanghai");
+        assert_eq!(saved.quiet_hours_start_hour, 22);
+        assert_eq!(saved.quiet_hours_end_hour, 7);
+        assert_eq!(saved.daily_proactive_token_cap, 45_000);
         assert!(saved.updated_at_ms > 0);
         drop(store1);
 
@@ -277,5 +422,29 @@ mod tests {
         let store2 = BotPolicyStore::new(Arc::new(db2));
         let loaded = store2.get_persisted(777_000).expect("persisted policy");
         assert_eq!(loaded, saved);
+        assert_eq!(store2.get_by_key("777000"), saved);
+    }
+
+    #[test]
+    fn legacy_policy_json_deserializes_with_safe_proactive_defaults() {
+        let legacy = r#"{"access_level":"ask","computer_use":true}"#;
+        let mut parsed: BotRuntimePolicy = serde_json::from_str(legacy).expect("parse legacy");
+        assert!(parsed.proactive_enabled);
+        assert!(parsed.proactive_idle_only);
+        assert!(parsed.quiet_hours_enabled);
+        assert_eq!(parsed.quiet_hours_start_hour, 23);
+        assert_eq!(parsed.quiet_hours_end_hour, 8);
+        assert_eq!(parsed.quiet_hours_tz, "UTC");
+        assert_eq!(parsed.daily_proactive_token_cap, 30_000);
+        assert_eq!(parsed.daily_chat_nudge_cap, 4);
+        assert_eq!(parsed.daily_moment_cap, 3);
+        assert_eq!(parsed.min_chat_cooldown_secs, 1_800);
+        assert!(parsed.dreaming_enabled);
+
+        parsed.quiet_hours_tz = "Invalid/Nowhere".into();
+        parsed.quiet_hours_start_hour = 99;
+        parsed.normalize();
+        assert_eq!(parsed.quiet_hours_tz, "UTC");
+        assert_eq!(parsed.quiet_hours_start_hour, 23);
     }
 }

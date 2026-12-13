@@ -2230,7 +2230,14 @@ impl AppShell {
             }
         }
         self.coding_host.registered_for_auth_gen = None;
-        let _ = self.ensure_fabushi_harness();
+        let harness = self.ensure_fabushi_harness();
+        let rt_handle = self.client.runtime().handle().clone();
+        harness.start_autonomous_feed_scheduler(&rt_handle);
+        if let Err(err) = harness.start_proactive_scheduler(&rt_handle) {
+            eprintln!("[AppShell] Failed to start local proactive butler scheduler at login: {err}");
+        }
+        self.ensure_feed_event_listener(cx);
+        self.ensure_proactive_event_listener(cx);
         self.ensure_coding_host_runtime(cx);
         self.announce_coding_host_to_server(cx);
         self.bootstrap_local_bot_browser_and_vault_with_auth(vault_bootstrap, cx);

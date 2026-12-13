@@ -423,4 +423,169 @@ impl FabushiFeedService {
         });
         Ok(updated)
     }
+
+    /// Publishes or coalesces a proactive butler Moment onto a single living card.
+    /// Rejects raw plumbing via `assess_internal_plumbing`, respects dismissals, coalesces
+    /// updates on the same `dedup_key` within 24h (preserving likes/comments), audits to
+    /// `autonomous_publish_audit`, and broadcasts `FeedEvent::PostsChanged`.
+    pub fn upsert_butler_moment(
+        &self,
+        draft: crate::proactive::types::ButlerMomentDraft,
+    ) -> Result<crate::proactive::types::ButlerMomentUpsertOutcome, FeedError> {
+        use crate::feed::cards::canonical_action_label;
+        use crate::feed::moments_service::{sanitize_moment_tags, sanitize_optional_media_ref};
+        use crate::feed::moments_types::{
+            FeedAuthorKind, FeedMomentMedia, FeedPostOrigin, MAX_MOMENT_BODY_CHARS,
+            MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TITLE_CHARS,
+        };
+        use crate::feed::reco_plumbing::assess_internal_plumbing;
+        use crate::feed::types::FeedActionKind;
+        use crate::proactive::types::{ButlerMomentArchetype, ButlerMomentUpsertOutcome};
+
+        const COALESCE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+        let now_ms = Utc::now().timestamp_millis();
+        let title: String = draft.title.trim().chars().take(MAX_MOMENT_TITLE_CHARS).collect();
+        let body: String = draft.body.trim().chars().take(MAX_MOMENT_BODY_CHARS).collect();
+        if title.is_empty() || body.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "butler moment title and body must be non-empty".to_string(),
+            ));
+        }
+
+        let bot_clean = draft.bot_id.trim();
+        let bot_num = bot_clean.parse::<i64>().ok().filter(|&id| id > 0);
+        let author_id = match (bot_num, bot_clean.is_empty()) {
+            (Some(n), _) => format!("bot:{n}"),
+            (None, false) => format!("bot:{bot_clean}"),
+            (None, true) => "bot:fabushi".to_string(),
+        };
+        let tags = sanitize_moment_tags(draft.tags);
+        let archetype = draft.archetype.as_str();
+        let plumbing = assess_internal_plumbing(&title, &body, &tags, Some(archetype));
+        if plumbing.is_plumbing {
+            let reason = format!("butler_moment_plumbing_rejected: {}", plumbing.matched_signals.join(","));
+            self.record_autonomous_gate_reject_audit(&author_id, bot_num, &title, &body, &tags, reason.clone(), now_ms);
+            return Err(FeedError::QualityRejected(reason));
+        }
+
+        let zh = contains_cjk(&title) || contains_cjk(&body);
+        let dedup_key = clean_opt_str(draft.dedup_key.as_deref());
+        let action_kind = match draft.archetype {
+            ButlerMomentArchetype::SoftProposal | ButlerMomentArchetype::InterventionNotice => FeedActionKind::StartNow,
+            _ => FeedActionKind::Discuss,
+        };
+        let action_label = canonical_action_label(action_kind, zh).to_string();
+        let action_prompt = clean_opt_str(draft.action_prompt.as_deref());
+        let why_shown = clean_opt_str(draft.why_shown.as_deref()).unwrap_or_else(|| {
+            match clean_opt_str(draft.commitment_id.as_deref()) {
+                Some(cid) => format!("butler:{archetype} ({cid})"),
+                None => format!("butler:{archetype}"),
+            }
+        });
+
+        if let Some(ref key) = dedup_key {
+            if let Some(existing) = self.store.find_by_dedup_key(key)? {
+                if existing.dismissed {
+                    return Err(FeedError::RateLimited("butler_moment_dismissed_by_user".to_string()));
+                }
+                if now_ms.saturating_sub(existing.created_at_ms) <= COALESCE_WINDOW_MS {
+                    let merged = crate::proactive::moments_bridge::coalesce_butler_body(&existing.body, &body, zh);
+                    let changed = merged != existing.body || title != existing.title;
+                    let patch = UpdateFeedPostPatch {
+                        title: Some(title),
+                        body: Some(merged),
+                        why_shown: Some(why_shown),
+                        action_kind: Some(action_kind),
+                        action_label: Some(action_label),
+                        action_prompt: Some(action_prompt),
+                        is_read: changed.then_some(false),
+                        severity: Some(existing.severity.max(draft.severity)),
+                        source_origin: Some(Some("butler_proactive".to_string())),
+                        dedup_key: Some(Some(key.clone())),
+                        target_chat_hint: Some(clean_opt_str(draft.target_chat_hint.as_deref())),
+                        ..Default::default()
+                    };
+                    let updated = self.store.update_post(&existing.id, &patch, now_ms)?;
+                    crate::proactive::moments_bridge::record_butler_audit(&self.store, &author_id, bot_num, &updated.title, archetype, &tags, plumbing.score, now_ms);
+                    let _ = self.events_tx.send(FeedEvent::PostsChanged {
+                        reason: "butler_moment_coalesced".to_string(),
+                        post_id: Some(updated.id.clone()),
+                    });
+                    return Ok(ButlerMomentUpsertOutcome { post: updated, coalesced: true });
+                }
+            }
+        }
+
+        let media = draft
+            .media_urls
+            .into_iter()
+            .take(MAX_MOMENT_MEDIA_ITEMS)
+            .filter_map(|u| sanitize_optional_media_ref(Some(u), "media_url").ok().flatten())
+            .map(|url| FeedMomentMedia {
+                id: format!("fmedia_{}", Uuid::new_v4().simple()),
+                url: Some(url),
+                ..Default::default()
+            })
+            .collect();
+        let signal_kind = draft.signal_kind.unwrap_or(match draft.archetype {
+            ButlerMomentArchetype::InterventionNotice => FeedSignalKind::ActionRequired,
+            ButlerMomentArchetype::MilestoneArtifact => FeedSignalKind::WorkflowAlert,
+            ButlerMomentArchetype::SoftProposal => FeedSignalKind::ThreadFollowup,
+            _ => FeedSignalKind::DigestBriefing,
+        });
+        let icon_kind = draft.icon_kind.unwrap_or(match draft.archetype {
+            ButlerMomentArchetype::MilestoneArtifact => FeedIconKind::ChecklistTask,
+            ButlerMomentArchetype::InterventionNotice => FeedIconKind::SecurityKey,
+            ButlerMomentArchetype::SleepReflection => FeedIconKind::SparkleInsight,
+            ButlerMomentArchetype::SoftProposal => FeedIconKind::BotThread,
+            ButlerMomentArchetype::QuietObservation => FeedIconKind::MarketNews,
+        });
+        let author_name = clean_opt_str(draft.bot_display_name.as_deref())
+            .or_else(|| {
+                self.driver
+                    .read()
+                    .as_ref()
+                    .and_then(|d| d.author_identity())
+                    .map(|a| a.display_name)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "Fabushi".to_string());
+
+        let post = FeedPost {
+            id: format!("fpost_{}", Uuid::new_v4().simple()),
+            title: title.clone(),
+            body,
+            icon: icon_kind.default_emoji().to_string(),
+            category: archetype.to_string(),
+            why_shown,
+            action_kind,
+            action_label,
+            action_prompt,
+            is_read: false,
+            author_id: Some(author_id.clone()),
+            author_kind: FeedAuthorKind::Bot,
+            author_bot_id: bot_num,
+            author_name,
+            media,
+            tags: tags.clone(),
+            moment_origin: FeedPostOrigin::BotAutonomous,
+            trigger_kind: FeedTriggerKind::AgentCreated,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            signal_kind,
+            severity: draft.severity,
+            icon_kind,
+            source_origin: Some("butler_proactive".to_string()),
+            dedup_key,
+            target_chat_hint: clean_opt_str(draft.target_chat_hint.as_deref()),
+            ..Default::default()
+        };
+        self.store.insert_post(&post)?;
+        crate::proactive::moments_bridge::record_butler_audit(&self.store, &author_id, bot_num, &title, archetype, &tags, plumbing.score, now_ms);
+        let _ = self.events_tx.send(FeedEvent::PostsChanged {
+            reason: "butler_moment_published".to_string(),
+            post_id: Some(post.id.clone()),
+        });
+        Ok(ButlerMomentUpsertOutcome { post, coalesced: false })
+    }
 }

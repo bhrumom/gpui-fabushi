@@ -12276,6 +12276,67 @@ impl AppShell {
                     self.show_chat_toast(cid, msg.to_string(), 1800, cx);
                 }
             }
+            OpenBotInspectorAction::UpdateBotProactivePolicy {
+                proactive_enabled,
+                proactive_idle_only,
+                quiet_hours_enabled,
+                quiet_hours_start_hour,
+                quiet_hours_end_hour,
+                daily_proactive_token_cap,
+                daily_chat_nudge_cap,
+                daily_moment_cap,
+                dreaming_enabled,
+            } => {
+                let target_bot_id = self
+                    .active_fabushi_bot_for_fusion(cx)
+                    .map(|b| b.bot_user_id)
+                    .or_else(|| self.effective_inspector_bot_id(cx).map(|id| id as i64));
+                if let Some(bid) = target_bot_id.filter(|&id| id > 0) {
+                    let mut policy = self.resolve_effective_bot_runtime_policy(bid);
+                    policy.proactive_enabled = proactive_enabled;
+                    policy.proactive_idle_only = proactive_idle_only;
+                    policy.quiet_hours_enabled = quiet_hours_enabled;
+                    policy.quiet_hours_start_hour = quiet_hours_start_hour;
+                    policy.quiet_hours_end_hour = quiet_hours_end_hour;
+                    policy.daily_proactive_token_cap = daily_proactive_token_cap;
+                    policy.daily_chat_nudge_cap = daily_chat_nudge_cap;
+                    policy.daily_moment_cap = daily_moment_cap;
+                    policy.dreaming_enabled = dreaming_enabled;
+                    if let Ok(saved) = self
+                        .ensure_fabushi_harness()
+                        .bot_policies()
+                        .save(bid as u64, policy)
+                    {
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.apply_bot_runtime_policy(&saved);
+                            icx.notify();
+                        });
+                    }
+                    if let Some(cw) = self.community_workspace.clone() {
+                        cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                    }
+                    self.sync_local_workflows_to_tasks_workspace(cx);
+                }
+                if let Some(cid) = active_chat {
+                    let msg = tr_str(
+                        &lang,
+                        "管家主动策略已保存",
+                        "Butler proactivity policy saved",
+                    );
+                    self.show_chat_toast(cid, msg.to_string(), 1800, cx);
+                }
+            }
+            OpenBotInspectorAction::OrganizeBotMomentsNow => {
+                let target_bot = self
+                    .active_fabushi_bot_for_fusion(cx)
+                    .map(|b| (b.bot_user_id, b.display_name))
+                    .or_else(|| {
+                        self.effective_inspector_bot_id(cx)
+                            .filter(|&id| id > 0)
+                            .map(|id| (id as i64, String::new()))
+                    });
+                self.run_living_moments_organize_pass(target_bot, cx);
+            }
             OpenBotInspectorAction::SetBotPermissions {
                 access,
                 computer_use,

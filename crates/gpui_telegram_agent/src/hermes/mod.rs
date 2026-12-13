@@ -4130,6 +4130,7 @@ pub(crate) struct HermesEngineInner {
     workflow_scheduler_started: AtomicBool,
     automation_traces: Arc<SessionAutomationTraceStore>,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
+    proactive_service: RwLock<Option<Arc<fabushi_harness::FabushiProactiveService>>>,
     bot_author_identity: RwLock<Option<fabushi_harness::feed::FeedAuthorIdentity>>,
     bot_moment_identity: RwLock<Option<fabushi_harness::MomentActorIdentity>>,
     moment_published_callback:
@@ -4751,6 +4752,7 @@ impl HermesEngine {
             workflow_scheduler_started: AtomicBool::new(false),
             automation_traces: Arc::new(SessionAutomationTraceStore::new()),
             feed_service: RwLock::new(None),
+            proactive_service: RwLock::new(None),
             bot_author_identity: RwLock::new(None),
             bot_moment_identity: RwLock::new(None),
             moment_published_callback: RwLock::new(None),
@@ -5771,6 +5773,20 @@ impl HermesEngine {
 
     pub fn feed_service(&self) -> Option<Arc<fabushi_harness::feed::FabushiFeedService>> {
         self.inner.feed_service.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_proactive_service(&self, service: Arc<fabushi_harness::FabushiProactiveService>) {
+        if let Ok(mut guard) = self.inner.proactive_service.write() {
+            *guard = Some(service);
+        }
+    }
+
+    pub fn proactive_service(&self) -> Option<Arc<fabushi_harness::FabushiProactiveService>> {
+        self.inner
+            .proactive_service
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn set_bot_author_identity(&self, identity: fabushi_harness::feed::FeedAuthorIdentity) {
@@ -6952,6 +6968,7 @@ impl HermesEngine {
         ctx.teammate_handler = self.teammate_handler();
         ctx.platform_im_bridge = self.platform_im_bridge();
         ctx.feed_service = self.feed_service();
+        ctx.proactive_service = self.proactive_service();
         ctx.feed_author_identity = self.bot_author_identity();
         if let Some(identity) = self.bot_moment_identity() {
             let identity_matches_bot = ctx.bot_id.is_none()
@@ -10156,18 +10173,53 @@ impl HermesEngine {
                     dialectic_profile,
                     memory_entries,
                 };
-                if crate::moments_reflection::check_turn_eligibility(&telemetry).is_ok() {
-                    let providers_for_reflection = turn_providers.clone();
-                    let on_published = tool_ctx.moment_published_callback.clone();
-                    tokio::spawn(async move {
-                        let _ = crate::moments_reflection::maybe_reflect_and_publish_moment(
-                            feed_service,
-                            providers_for_reflection,
-                            telemetry,
-                            on_published,
-                        )
-                        .await;
-                    });
+                match crate::moments_reflection::check_turn_eligibility(&telemetry) {
+                    Ok(eligible_bot_id) => {
+                        let providers_for_reflection = turn_providers.clone();
+                        let on_published = tool_ctx.moment_published_callback.clone();
+                        let log_session_id = telemetry.session_id.clone();
+                        tokio::spawn(async move {
+                            let outcome =
+                                crate::moments_reflection::maybe_reflect_and_publish_moment(
+                                    feed_service,
+                                    providers_for_reflection,
+                                    telemetry,
+                                    on_published,
+                                )
+                                .await;
+                            match outcome {
+                                crate::moments_reflection::ReflectionOutcome::Published(post) => {
+                                    tracing::info!(
+                                        bot_id = eligible_bot_id,
+                                        session_id = %log_session_id,
+                                        post_id = %post.id,
+                                        category = %post.category,
+                                        coalesce_key = ?post.dedup_key,
+                                        title = %post.title,
+                                        "Post-turn autonomous Moment published"
+                                    );
+                                }
+                                crate::moments_reflection::ReflectionOutcome::Skipped(reason) => {
+                                    tracing::debug!(
+                                        bot_id = eligible_bot_id,
+                                        session_id = %log_session_id,
+                                        reason = ?reason,
+                                        "Post-turn autonomous Moment reflection skipped"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Err(reason) => {
+                        tracing::debug!(
+                            bot_id = ?telemetry.author.bot_id,
+                            session_id = %telemetry.session_id,
+                            tool_calls = telemetry.tool_calls_count,
+                            response_chars = telemetry.response_text.trim().chars().count(),
+                            reason = ?reason,
+                            "Post-turn autonomous Moment reflection ineligible"
+                        );
+                    }
                 }
             }
         }
@@ -10448,6 +10500,28 @@ impl HermesEngine {
         let mut effective_prefetch = ephemeral_prefetch.to_vec();
         if self.feed_service().is_some() {
             effective_prefetch.push(crate::feed_tools::personal_feed_prompt_guidance().to_string());
+        }
+        if let Some(proactive) = self.proactive_service() {
+            let resolved_bot_id = bot_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    self.bot_moment_identity()
+                        .and_then(|id| id.bot_id)
+                        .map(|id| id.to_string())
+                })
+                .or_else(|| self.bound_agent_id())
+                .unwrap_or_else(|| {
+                    crate::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID.to_string()
+                });
+            let policy = proactive.get_policy(&resolved_bot_id);
+            if policy.proactive_enabled {
+                let hint = proactive.build_butler_system_prompt_hint(&resolved_bot_id);
+                if !hint.trim().is_empty() {
+                    effective_prefetch.push(hint);
+                }
+            }
         }
 
         let mut merged_structured_sections: Vec<String> =

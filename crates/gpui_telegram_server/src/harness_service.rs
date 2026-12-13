@@ -17,6 +17,10 @@ use fabushi_harness::mcp::{
     FabushiMcpHub, McpRegisteredTool, McpServerDescriptor, McpServerHealth, McpToolRiskLevel,
 };
 use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
+use fabushi_harness::proactive::{
+    FabushiProactiveService, ProactiveEvent, register_proactive_tools_into_catalog,
+};
+use fabushi_harness::scheduler::{FabushiScheduler, SchedulerConfig};
 use fabushi_harness::security::BotPolicyStore;
 use fabushi_harness::security::approval::ApprovalLedger;
 use fabushi_harness::server_ops::{FabushiServerOps, LOCAL_EXECUTION_HOST_ID};
@@ -26,7 +30,7 @@ use fabushi_harness::tools::catalog::{
 };
 use fabushi_harness::workflows::{
     ExecutionSurface, FabushiWorkflowService, SafeWorkflowHttpClient, VaultWorkflowSecretResolver,
-    WorkflowBootRecoveryReport, WorkflowEventSink,
+    WorkflowBootRecoveryReport, WorkflowEventSink, WorkflowRuntimeEvent,
 };
 use gpui_telegram_agent::hermes::toolsets::{ToolsetId, all_builtin_tool_specs};
 use gpui_telegram_core::types::UserId;
@@ -61,15 +65,115 @@ const DIRECT_CORE_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Per-user account-isolated Fabushi harness operations handle backed by one per-user
-/// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps` + `FabushiFeedService`.
+/// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps` + `FabushiFeedService`
+/// + `FabushiProactiveService`.
 pub struct FabushiUserWorkspace {
     pub user_id: UserId,
     pub data_dir: PathBuf,
     pub webhook_base_url: String,
+    pub state_db: Arc<FabushiStateDb>,
+    pub policy_store: Arc<BotPolicyStore>,
+    pub scheduler: Arc<FabushiScheduler>,
     pub memory: Arc<FabushiMemoryService>,
     pub ops: Arc<FabushiServerOps>,
     pub feed: Arc<FabushiFeedService>,
+    pub proactive_service: Arc<FabushiProactiveService>,
     pub im_links: Arc<RwLock<HashMap<String, i64>>>,
+    schedulers_started: AtomicBool,
+}
+
+impl FabushiUserWorkspace {
+    /// Idempotently starts the per-user autonomous editorial feed scheduler, the proactive
+    /// butler scheduler, and the background mirror forwarding `ProactiveEvent::MomentPublished`
+    /// into `ServerDatabase` (`fabushi_moments_posts`) whenever a Tokio runtime is active.
+    pub fn ensure_schedulers_started(self: &Arc<Self>, db: &crate::db::ServerDatabase) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .schedulers_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        if let Err(err) = self
+            .feed
+            .start_autonomous_scheduler_on(Arc::clone(&self.scheduler), &rt)
+        {
+            tracing::warn!(
+                user_id = self.user_id.0,
+                phase = "user_workspace_feed_scheduler",
+                error = %err,
+                "Failed to start per-user autonomous feed scheduler"
+            );
+        }
+        if let Err(err) = self.proactive_service.start_scheduler() {
+            tracing::warn!(
+                user_id = self.user_id.0,
+                phase = "user_workspace_proactive_scheduler",
+                error = %err,
+                "Failed to start per-user proactive butler scheduler"
+            );
+        }
+        spawn_proactive_moment_mirror_task(
+            &rt,
+            &self.proactive_service,
+            &self.feed,
+            db.clone(),
+            Some(self.user_id.0 as i64),
+        );
+    }
+}
+
+fn spawn_proactive_moment_mirror_task(
+    rt: &tokio::runtime::Handle,
+    proactive: &Arc<FabushiProactiveService>,
+    feed: &Arc<FabushiFeedService>,
+    db: crate::db::ServerDatabase,
+    owner_user_id: Option<i64>,
+) {
+    let mut rx = proactive.subscribe();
+    let weak_feed = Arc::downgrade(feed);
+    let weak_proactive = Arc::downgrade(proactive);
+    rt.spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ProactiveEvent::MomentPublished {
+                    commitment_id,
+                    post_id,
+                    archetype,
+                    ..
+                }) => {
+                    let Some(feed_arc) = weak_feed.upgrade() else {
+                        break;
+                    };
+                    if let Ok(Some(post)) = feed_arc.get_post(&post_id) {
+                        crate::routes::fabushi_moments::persist_harness_feed_post_to_server_moments_with_butler_meta(
+                            &db,
+                            owner_user_id,
+                            Some(feed_arc.as_ref()),
+                            &post,
+                            Some(archetype.as_str()),
+                            commitment_id.as_deref(),
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(
+                        owner_user_id = ?owner_user_id,
+                        skipped,
+                        "Proactive Moment mirror task lagged behind event bus"
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+            if weak_proactive.strong_count() == 0 {
+                break;
+            }
+        }
+    });
 }
 
 /// Resolved brand/bootstrap settings produced via `fabushi_harness::brand` with
@@ -180,12 +284,15 @@ pub fn public_cloud_fallback_env_configured() -> bool {
 /// Unified server-side Fabushi Agent Harness coordinator mounted on `AppState::harness`.
 pub struct FabushiHarnessService {
     bootstrap: ResolvedHarnessBootstrap,
+    server_db: crate::db::ServerDatabase,
     state_db: Arc<FabushiStateDb>,
     memory_service: Arc<FabushiMemoryService>,
     bot_policies: Arc<BotPolicyStore>,
     workflow_service: Arc<FabushiWorkflowService>,
     workflow_scheduler_started: AtomicBool,
     feed_service: Arc<FabushiFeedService>,
+    proactive_service: Arc<FabushiProactiveService>,
+    feed_proactive_started: AtomicBool,
     approvals: Arc<ApprovalLedger>,
     tool_catalog: Arc<RwLock<FabushiToolCatalog>>,
     mcp_hub: Arc<FabushiMcpHub>,
@@ -279,12 +386,20 @@ impl FabushiHarnessService {
             wf_service = wf_service.with_http_client(Arc::new(http));
         }
         let workflow_service = Arc::new(wf_service);
+        let proactive_service = Arc::new(FabushiProactiveService::new(
+            Arc::clone(&state_db),
+            Arc::clone(workflow_service.scheduler()),
+            Arc::clone(&bot_policies),
+            Some(Arc::clone(&feed_service)),
+            Some(Arc::clone(&memory_service)),
+        ));
 
         // Single source of truth: wire per-bot policy store & shared FabushiWorkflowService into
         // bot host and DB backend. FabushiBotHost::set_workflow_service automatically late-binds
         // WorkflowAiDriver, WorkflowComputerBackend, and ToolExecutor onto workflow_service.
         fabushi_bots.set_bot_policies(Arc::clone(&bot_policies));
         fabushi_bots.set_workflow_service(Arc::clone(&workflow_service));
+        fabushi_bots.set_proactive_service(Arc::clone(&proactive_service));
         db.set_workflow_service(Arc::clone(&workflow_service));
 
         let approvals = Arc::new(ApprovalLedger::new());
@@ -293,12 +408,15 @@ impl FabushiHarnessService {
 
         let service = Self {
             bootstrap,
+            server_db: db.clone(),
             state_db,
             memory_service,
             bot_policies,
             workflow_service,
             workflow_scheduler_started: AtomicBool::new(false),
             feed_service,
+            proactive_service,
+            feed_proactive_started: AtomicBool::new(false),
             approvals,
             tool_catalog,
             mcp_hub,
@@ -346,6 +464,9 @@ impl FabushiHarnessService {
     pub fn feed_service(&self) -> &Arc<FabushiFeedService> {
         &self.feed_service
     }
+    pub fn proactive_service(&self) -> &Arc<FabushiProactiveService> {
+        &self.proactive_service
+    }
 
     /// Synchronizes a renamed or re-styled Bot's authoritative identity across feeds:
     /// - When `owner_user_id` is `Some(owner)` (private user-owned bot), syncs ONLY that owner's
@@ -385,8 +506,132 @@ impl FabushiHarnessService {
         }
         updated
     }
+
+    /// Idempotently starts both the root autonomous editorial feed scheduler and the root
+    /// proactive butler scheduler on the shared `FabushiScheduler` (plus the Moment mirror).
+    pub fn start_feed_and_proactive_schedulers(&self) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .feed_proactive_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let shared_scheduler = Arc::clone(self.workflow_service.scheduler());
+        if let Err(err) = self
+            .feed_service
+            .start_autonomous_scheduler_on(Arc::clone(&shared_scheduler), &rt)
+        {
+            tracing::warn!(
+                phase = "root_feed_scheduler_startup",
+                error = %err,
+                "Failed to start root FabushiFeedService autonomous scheduler"
+            );
+        }
+        if let Err(err) = self.proactive_service.start_scheduler() {
+            tracing::warn!(
+                phase = "root_proactive_scheduler_startup",
+                error = %err,
+                "Failed to start root FabushiProactiveService scheduler"
+            );
+        }
+        spawn_proactive_moment_mirror_task(
+            &rt,
+            &self.proactive_service,
+            &self.feed_service,
+            self.server_db.clone(),
+            None,
+        );
+    }
+
+    /// Routes a live [`WorkflowRuntimeEvent`] through the owner user's isolated
+    /// [`FabushiProactiveService`] 4-way gate into Living Moments, audit logs, and events,
+    /// mirroring any published butler Moment immediately into `fabushi_moments_posts`.
+    pub fn ingest_workflow_event(&self, event: &WorkflowRuntimeEvent) {
+        let (owner_user_raw, owner_bot_raw, is_dry_run) = match event {
+            WorkflowRuntimeEvent::RunCompleted {
+                owner_user_id,
+                owner_bot_id,
+                report,
+                ..
+            }
+            | WorkflowRuntimeEvent::RunFailed {
+                owner_user_id,
+                owner_bot_id,
+                report,
+                ..
+            } => (
+                owner_user_id.as_deref(),
+                owner_bot_id.as_deref(),
+                report.dry_run,
+            ),
+            WorkflowRuntimeEvent::CheckpointRequired {
+                owner_user_id,
+                owner_bot_id,
+                ..
+            } => (owner_user_id.as_deref(), owner_bot_id.as_deref(), false),
+        };
+        if is_dry_run {
+            return;
+        }
+
+        let resolved_owner = resolve_workflow_event_owner_user_id(
+            &self.server_db,
+            owner_user_raw,
+            owner_bot_raw,
+        );
+
+        if let Some(uid) = resolved_owner {
+            if let Ok(ws) = self.try_workspace_for_user(uid, "", None) {
+                let mut rx = ws.proactive_service.subscribe();
+                if let Err(err) = ws.proactive_service.ingest_workflow_event(event) {
+                    tracing::warn!(
+                        user_id = uid.0,
+                        phase = "proactive_workflow_ingest",
+                        error = %err,
+                        "Failed ingesting workflow event into per-user FabushiProactiveService"
+                    );
+                    return;
+                }
+                while let Ok(ev) = rx.try_recv() {
+                    if let ProactiveEvent::MomentPublished {
+                        commitment_id,
+                        post_id,
+                        archetype,
+                        ..
+                    } = ev
+                    {
+                        if let Ok(Some(post)) = ws.feed.get_post(&post_id) {
+                            crate::routes::fabushi_moments::persist_harness_feed_post_to_server_moments_with_butler_meta(
+                                &self.server_db,
+                                Some(uid.0 as i64),
+                                Some(ws.feed.as_ref()),
+                                &post,
+                                Some(archetype.as_str()),
+                                commitment_id.as_deref(),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        if let Err(err) = self.proactive_service.ingest_workflow_event(event) {
+            tracing::warn!(
+                phase = "proactive_workflow_ingest_root",
+                error = %err,
+                "Failed ingesting unowned workflow event into root FabushiProactiveService"
+            );
+        }
+    }
+
     /// Idempotently performs workflow crash recovery and starts the reactive background
-    /// `FabushiScheduler` when running inside an active Tokio runtime.
+    /// `FabushiScheduler` (plus autonomous feed & proactive butler schedulers) when running
+    /// inside an active Tokio runtime.
     pub fn start_workflow_scheduler(&self) -> Result<Option<WorkflowBootRecoveryReport>, String> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Ok(None);
@@ -396,6 +641,7 @@ impl FabushiHarnessService {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            self.start_feed_and_proactive_schedulers();
             return Ok(None);
         }
         match self.workflow_service.start_scheduler_background() {
@@ -405,6 +651,7 @@ impl FabushiHarnessService {
                     rearmed_sleeps = report.paused_sleep_runs.len(),
                     "FabushiWorkflowService background scheduler started"
                 );
+                self.start_feed_and_proactive_schedulers();
                 Ok(Some(report))
             }
             Err(err) => {
@@ -643,6 +890,7 @@ impl FabushiHarnessService {
         self.sync_host_bridges_to_user_agent(&engine);
         let owner_feed_opt = if let Ok(ws) = self.try_workspace_for_user(user_id, "", None) {
             engine.set_feed_service(Arc::clone(&ws.feed));
+            engine.set_proactive_service(Arc::clone(&ws.proactive_service));
             if !ws.feed.has_driver() {
                 ws.feed.set_driver(
                     gpui_telegram_agent::FabushiFeedDriverImpl::new(Arc::clone(&engine))
@@ -696,6 +944,7 @@ impl FabushiHarnessService {
         let owner_feed_opt =
             if let Ok(ws) = self.try_workspace_for_user(user_id, public_base_url, None) {
                 engine.set_feed_service(Arc::clone(&ws.feed));
+                engine.set_proactive_service(Arc::clone(&ws.proactive_service));
                 if !ws.feed.has_driver() {
                     ws.feed.set_driver(
                         gpui_telegram_agent::FabushiFeedDriverImpl::new(Arc::clone(engine))
@@ -717,8 +966,9 @@ impl FabushiHarnessService {
     }
 
     /// Returns a strictly account-isolated [`FabushiUserWorkspace`] backed by one per-user
-    /// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps` + `FabushiFeedService`,
-    /// returning HTTP 500 on initialization failure instead of panicking or falling back to shared state.
+    /// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps` + `FabushiFeedService`
+    /// + `FabushiProactiveService`, returning HTTP 500 on initialization failure instead of
+    /// panicking or falling back to shared state.
     pub fn try_workspace_for_user(
         &self,
         user_id: UserId,
@@ -726,8 +976,9 @@ impl FabushiHarnessService {
         workspace_root_override: Option<&Path>,
     ) -> Result<Arc<FabushiUserWorkspace>, Response> {
         const MAX_CACHED_USER_WORKSPACES: usize = 128;
-        if let Some(existing) = self.user_workspaces.read().get(&user_id.0) {
-            return Ok(Arc::clone(existing));
+        if let Some(existing) = self.user_workspaces.read().get(&user_id.0).cloned() {
+            existing.ensure_schedulers_started(&self.server_db);
+            return Ok(existing);
         }
 
         let base_root = workspace_root_override.unwrap_or(&self.bootstrap.workspace_root);
@@ -739,6 +990,11 @@ impl FabushiHarnessService {
             FabushiStateDb::open(&user_root.join("fabushi_workspace.db"))
                 .map_err(|e| workspace_init_err(user_id, "state db", &e))?,
         );
+        let policy_store = Arc::new(BotPolicyStore::new(Arc::clone(&state_db)));
+        let scheduler = Arc::new(FabushiScheduler::new(
+            Arc::clone(&state_db),
+            SchedulerConfig::default(),
+        ));
         let memory = Arc::new(
             FabushiMemoryService::open(
                 user_root.join("memory"),
@@ -752,18 +1008,34 @@ impl FabushiHarnessService {
             Arc::clone(&state_db),
             Some(Arc::clone(&memory)),
         ));
+        let proactive_service = Arc::new(
+            FabushiProactiveService::new(
+                Arc::clone(&state_db),
+                Arc::clone(&scheduler),
+                Arc::clone(&policy_store),
+                Some(Arc::clone(&feed)),
+                Some(Arc::clone(&memory)),
+            )
+            .with_turn_executor(Arc::new(
+                gpui_telegram_agent::AgentProactiveTurnExecutor::new(Arc::clone(
+                    &self.fabushi_bots,
+                ))
+                .with_user_id(user_id.0.to_string()),
+            )),
+        );
         if let Some(engine) = self.user_agents.read().get(&user_id.0).cloned() {
             engine.set_feed_service(Arc::clone(&feed));
+            engine.set_proactive_service(Arc::clone(&proactive_service));
             feed.set_driver(
                 gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
                     .with_user_id(user_id.0.to_string())
                     .with_workflow_service(Arc::clone(&self.workflow_service))
-                    .with_scheduler(Arc::clone(self.workflow_service.scheduler()))
+                    .with_scheduler(Arc::clone(&scheduler))
                     .into_arc(),
             );
         }
         let ops = Arc::new(FabushiServerOps::new(
-            state_db,
+            Arc::clone(&state_db),
             Arc::clone(&memory),
             user_root.join("worktrees"),
         ));
@@ -771,27 +1043,46 @@ impl FabushiHarnessService {
             user_id,
             data_dir: user_root,
             webhook_base_url: public_base_url.to_string(),
+            state_db,
+            policy_store,
+            scheduler,
             memory,
             ops,
             feed,
+            proactive_service,
             im_links: Arc::new(RwLock::new(HashMap::new())),
+            schedulers_started: AtomicBool::new(false),
         });
 
-        let mut guard = self.user_workspaces.write();
-        if let Some(existing) = guard.get(&user_id.0) {
-            return Ok(Arc::clone(existing));
-        }
-        if guard.len() >= MAX_CACHED_USER_WORKSPACES {
-            if let Some(evict_key) = guard
-                .iter()
-                .find(|(_, v)| Arc::strong_count(v) == 1)
-                .map(|(k, _)| *k)
-                .or_else(|| guard.keys().next().copied())
-            {
-                guard.remove(&evict_key);
+        let evicted = {
+            let mut guard = self.user_workspaces.write();
+            if let Some(existing) = guard.get(&user_id.0).cloned() {
+                drop(guard);
+                existing.ensure_schedulers_started(&self.server_db);
+                return Ok(existing);
+            }
+            let evicted = if guard.len() >= MAX_CACHED_USER_WORKSPACES {
+                guard
+                    .iter()
+                    .find(|(_, v)| Arc::strong_count(v) == 1)
+                    .map(|(k, _)| *k)
+                    .or_else(|| guard.keys().next().copied())
+                    .and_then(|evict_key| guard.remove(&evict_key))
+            } else {
+                None
+            };
+            guard.insert(user_id.0, Arc::clone(&ws));
+            evicted
+        };
+        if let Some(old_ws) = evicted {
+            old_ws.proactive_service.set_turn_executor(None);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    old_ws.scheduler.stop().await;
+                });
             }
         }
-        guard.insert(user_id.0, Arc::clone(&ws));
+        ws.ensure_schedulers_started(&self.server_db);
         Ok(ws)
     }
 
@@ -839,11 +1130,22 @@ impl FabushiHarnessService {
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
+        let workspaces: Vec<Arc<FabushiUserWorkspace>> = self
+            .user_workspaces
+            .write()
+            .drain()
+            .map(|(_, ws)| ws)
+            .collect();
+        for ws in workspaces {
+            ws.proactive_service.set_turn_executor(None);
+            ws.scheduler.stop().await;
+        }
+        self.proactive_service.set_turn_executor(None);
         self.workflow_service.shutdown().await;
         self.workflow_scheduler_started
             .store(false, Ordering::SeqCst);
+        self.feed_proactive_started.store(false, Ordering::SeqCst);
         self.mcp_hub.shutdown().await;
-        self.user_workspaces.write().clear();
         self.user_agents.write().clear();
         Ok(())
     }
@@ -1009,6 +1311,7 @@ impl FabushiHarnessService {
                 "unified_rpc_v3",
                 "personal_editorial_feed",
                 "social_moments",
+                "proactive_butler",
             ]
             .into_iter()
             .map(str::to_string)
@@ -1016,6 +1319,56 @@ impl FabushiHarnessService {
             deprecated_routes,
         }
     }
+}
+
+fn parse_workflow_owner_uid_str(raw: &str) -> Option<UserId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("user_").unwrap_or(trimmed);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if after.is_empty() || after.starts_with('_') || after.starts_with(':') {
+        digits.parse::<u64>().ok().filter(|&id| id > 0).map(UserId)
+    } else {
+        None
+    }
+}
+
+fn resolve_workflow_event_owner_user_id(
+    db: &crate::db::ServerDatabase,
+    owner_user_id: Option<&str>,
+    owner_bot_id: Option<&str>,
+) -> Option<UserId> {
+    if let Some(uid) = owner_user_id.and_then(parse_workflow_owner_uid_str) {
+        return Some(uid);
+    }
+    if let Some(raw_bot) = owner_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(uid) = parse_workflow_owner_uid_str(raw_bot) {
+            return Some(uid);
+        }
+        if let Some(pos) = raw_bot.find(":user_") {
+            if let Some(uid) = parse_workflow_owner_uid_str(&raw_bot[pos + 1..]) {
+                return Some(uid);
+            }
+        }
+        let base = raw_bot.split(':').next().unwrap_or(raw_bot);
+        let digits = base.strip_prefix("bot:").unwrap_or(base);
+        if let Ok(bot_i64) = digits.parse::<i64>() {
+            if bot_i64 > 0 {
+                if let Ok(Some(bot_rec)) = db.get_bot_by_user_id(bot_i64) {
+                    if !bot_rec.is_official && bot_rec.owner_user_id > 0 {
+                        return Some(UserId(bot_rec.owner_user_id as u64));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Builds a server-side callback for `HermesEngine::set_moment_published_callback` that
@@ -1096,6 +1449,7 @@ fn build_initial_tool_catalog() -> FabushiToolCatalog {
     }
     let _ = fabushi_harness::register_moment_tools_into_catalog(&mut catalog);
     let _ = fabushi_harness::register_scene_tools_into_catalog(&mut catalog);
+    let _ = register_proactive_tools_into_catalog(&mut catalog);
     catalog
 }
 
@@ -1291,6 +1645,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: Some(600_042),
                 limit: 10,
+                ..Default::default()
             })
             .expect("list persisted bot moment for owner");
         assert_eq!(listed_owner.posts.len(), 1);
@@ -1302,11 +1657,38 @@ mod tests {
                 author_id: None,
                 author_bot_id: Some(600_042),
                 limit: 10,
+                ..Default::default()
             })
             .expect("list persisted bot moment for unrelated viewer");
         assert!(
             listed_other.posts.is_empty(),
             "unrelated user 1002 must not see user 1001's private BotAutonomous insight"
+        );
+
+        // Verify per-user FabushiProactiveService isolation on FabushiUserWorkspace.
+        let cmt = u1
+            .proactive_service
+            .create_commitment(fabushi_harness::CreateCommitmentInput {
+                bot_id: "777000".to_string(),
+                title: "Verify release pipeline".to_string(),
+                goal: "Check release build completion".to_string(),
+                ..Default::default()
+            })
+            .expect("create proactive commitment on u1");
+        assert_eq!(
+            u1.proactive_service
+                .list_commitments(Some("777000"), false, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            u2.proactive_service
+                .list_commitments(Some("777000"), false, 10)
+                .unwrap()
+                .is_empty(),
+            "user 1002 workspace must not see user 1001's proactive commitment {}",
+            cmt.id
         );
 
         // Verify warm-profile callback evaluates against owner's live UserInterestProfile

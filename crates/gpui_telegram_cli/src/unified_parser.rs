@@ -780,13 +780,15 @@ pub fn parse_unified_command(
         "harness" | "rpc" | "orca" | "hermes" | "orchestration" | "workspace" | "workspaces"
         | "webhooks" | "webhook" | "automations" | "automation" | "worktree" | "worktrees"
         | "ide" | "computer" | "artifacts" | "artifact" | "plugin" | "plugins"
-        | "serve" | "profile" => crate::fabushi_harness_cmd::parse_harness_command(
-            head,
-            args,
-            idx,
-            opts,
-            help_requested,
-        )?,
+        | "serve" | "profile" | "proactive" | "moments" | "moment" => {
+            crate::fabushi_harness_cmd::parse_harness_command(
+                head,
+                args,
+                idx,
+                opts,
+                help_requested,
+            )?
+        }
         _ => return Ok(None),
     };
 

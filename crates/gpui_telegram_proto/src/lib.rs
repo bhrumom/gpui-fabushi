@@ -86,6 +86,9 @@ pub use miniapp_repo_contracts::*;
 pub mod fabushi_moments_contracts;
 pub use fabushi_moments_contracts::*;
 
+pub mod fabushi_proactive_contracts;
+pub use fabushi_proactive_contracts::*;
+
 pub mod fabushi_shop_contracts;
 pub use fabushi_shop_contracts::*;
 

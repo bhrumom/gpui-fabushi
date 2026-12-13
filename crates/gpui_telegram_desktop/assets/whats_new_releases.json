@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.62.0",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出 Fabushi 主动管家引擎（Proactive Butler Engine）：支持持久化自主日程与跟进承诺（`SQLite v12`）以及零 Token Tier-0 被动状态探针（监听运行中任务与浏览器标签页），并在 Bot 侧栏提供主动策略/静默时段/每日配额控制，在全局任务工作区新增「主动日程 / 跟进计划」实时管理面板（支持一键立即检查、延后 1 小时与取消）。",
+            "新增基于期望效用（Horvitz / GUM）的四路智能路由引擎（私聊提醒 / 动态卡片 / 需要介入 / 静默跳过）：全面贯彻静默时段降级、每日对话与动态/Token 预算上限以及前台活跃会话防打扰；当检测到登录失效、重新授权或人工确认节点时，安全发送 `WaitingUser` 介入卡片与一键内联按钮（重新授权并继续 / 立即查看 / 延后 1 小时 / 取消跟进），绝不盲目重启任务。",
+            "全栈对齐服务端与命令行能力：服务端新增 10 个租户隔离的 `/api/v1/fabushi/proactive/*` 接口与动态表 V70 管家元数据/过滤支持；CLI 新增 `fabushi proactive <status|agenda|schedule|snooze|cancel|trigger|dreaming|budget|policy>` 与 `fabushi moments <list|generate>`，同时支持远端服务与本地 `~/.fabushi/fabushi_state.db` 零配置操作。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "端到端彻底焕活「动态（Living Moments）」体验：修复多 Bot 信号聚合漏采、登录启动阶段自主调度器与事件监听未拉起、单工具成果与实质性总结在反思阶段被过度过滤，以及服务端冷启动双门禁误拦截已验证管家卡片的四大根因；新增 24 小时同类进展原位合并（`coalesce_key` 保留点赞与评论）、五类管家动态徽章（进展里程碑 / 顺手留意 / 离线笔记 / 轻量提案 / 需要介入）、一键反馈闭环（聊聊这个 / 去执行 / 以后少发这类），以及顶部栏「立即整理动态」与页内即时触发「让该 Bot 总结发动态」。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched the Fabushi Proactive Butler Engine with persistent self-scheduled commitments (`SQLite v12`) and zero-token Tier-0 passive probes (observing active background tasks and browser tabs), alongside Butler Proactivity policy/quiet-hours/daily-budget controls in the Bot Inspector and a live Proactive Agenda & Watchers panel in the Tasks Workspace (with one-click Inspect Now, Snooze 1h, and Cancel).",
+            "Introduced Horvitz/GUM expected-utility 4-way routing (`ChatMessage` / `MomentCard` / `WaitingUser` / `Silent`) with quiet-hours clamping, daily chat/Moments/token budgets, and foreground-focus suppression; on login expiry, re-auth prompts, or human approval checkpoints, delivers safe `WaitingUser` intervention cards with inline actions (`Re-auth & Resume` / `Inspect Now` / `Snooze 1h` / `Cancel Watch`) instead of blindly restarting tasks.",
+            "Delivered full Server and CLI parity: 10 tenant-isolated `AuthBearer` endpoints under `/api/v1/fabushi/proactive/*` with additive V70 Moments butler metadata/filters, plus `fabushi proactive <status|agenda|schedule|snooze|cancel|trigger|dreaming|budget|policy>` and `fabushi moments <list|generate>` working seamlessly against both remote servers and local `~/.fabushi/fabushi_state.db`."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Revived Living Moments end to end by fixing all four root causes — multi-bot signal harvesting, login-boot scheduler and event-listener startup, over-strict post-turn reflection eligibility for single-tool deliverables and substantive synthesis, and server cold-start double-gate rejections of owner-verified butler cards — while adding 24h in-place coalescing (`coalesce_key` preserving likes/comments), color-coded Butler Archetype badges, a 1-tap feedback loop (`Discuss` / `Act on this` / `Show less like this`), and instant in-Moments **Organize Now** and **Ask Bot to Publish Moment** execution."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.61.3",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.3",

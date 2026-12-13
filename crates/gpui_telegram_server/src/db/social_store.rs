@@ -839,6 +839,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .expect("publish moment");
 

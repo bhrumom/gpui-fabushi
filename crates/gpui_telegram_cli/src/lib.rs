@@ -14,6 +14,7 @@ pub mod http_client;
 pub mod ipc_client;
 pub mod mcp_config;
 pub mod moderation_cmd;
+pub mod proactive_cmd;
 pub mod registry;
 pub mod session_store;
 pub mod ui_eval;

@@ -100,6 +100,7 @@ pub struct CommunityWorkspace {
     pub client: Arc<TelegramClient>,
     pub facade: CommunityClientFacade,
     pub feed_service: Option<Arc<FabushiFeedService>>,
+    pub proactive_service: Option<Arc<fabushi_harness::FabushiProactiveService>>,
     feed_event_sub_gen: u64,
     pub media_base_url: String,
     pub palette: TdesktopThemePalette,
@@ -136,6 +137,7 @@ impl CommunityWorkspace {
             client,
             facade,
             feed_service: None,
+            proactive_service: None,
             feed_event_sub_gen: 0,
             media_base_url,
             palette: super::shared_widgets::community_openbot_palette(palette),
@@ -5791,8 +5793,77 @@ impl CommunityWorkspace {
                 .collect();
             changed = true;
         }
+        if self.refresh_butler_status_fields() {
+            changed = true;
+        }
         if changed {
             cx.notify();
+        }
+    }
+
+    /// Attaches the Layer-1 [`fabushi_harness::FabushiProactiveService`] so the Moments header,
+    /// empty state, and 1-tap butler feedback buttons stay synced with live agenda & budget state.
+    pub fn attach_proactive_service(
+        &mut self,
+        service: Arc<fabushi_harness::FabushiProactiveService>,
+        cx: &mut Context<Self>,
+    ) {
+        self.proactive_service = Some(service);
+        self.refresh_butler_status(cx);
+    }
+
+    pub fn refresh_butler_status(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_butler_status_fields() {
+            cx.notify();
+        }
+    }
+
+    fn refresh_butler_status_fields(&mut self) -> bool {
+        let Some(ref proactive) = self.proactive_service else {
+            return false;
+        };
+        let is_zh = self.language_id.starts_with("zh");
+        let active_id = self.state.moments.active_identity(is_zh);
+        let bot_key = active_id
+            .bot_id
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "777000".to_string());
+        let policy = proactive.get_policy(&bot_key);
+        let budget = proactive.get_budget_snapshot(&bot_key).ok();
+        let all_active = proactive.list_commitments(None, false, 64).unwrap_or_default();
+        let active_commitments = all_active.len().min(u32::MAX as usize) as u32;
+        let waiting_user_commitments = all_active
+            .iter()
+            .filter(|c| c.status == fabushi_harness::CommitmentStatus::WaitingUser)
+            .count()
+            .min(u32::MAX as usize) as u32;
+
+        let quiet_window_label = format!(
+            "{:02}:00–{:02}:00",
+            policy.quiet_hours_start_hour, policy.quiet_hours_end_hour
+        );
+        let prev_organizing = self.state.moments.butler_status.is_organizing;
+        let prev_note = self.state.moments.butler_status.last_status_note.clone();
+        let next = super::moments_state::MomentsButlerStatusSummary {
+            active_commitments,
+            waiting_user_commitments,
+            moments_today: budget.as_ref().map(|b| b.moments_used).unwrap_or(0),
+            moments_cap: budget
+                .as_ref()
+                .map(|b| b.moments_cap)
+                .unwrap_or(policy.daily_moment_cap),
+            quiet_hours_active: budget.as_ref().is_some_and(|b| b.quiet_hours_active),
+            quiet_window_label,
+            proactive_enabled: policy.proactive_enabled,
+            is_organizing: prev_organizing,
+            last_status_note: prev_note,
+        };
+        if self.state.moments.butler_status != next {
+            self.state.moments.butler_status = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -6793,6 +6864,11 @@ impl CommunityWorkspace {
         else {
             return;
         };
+        self.record_proactive_feedback_for_post(
+            &post_id,
+            fabushi_harness::ProactiveFeedbackKind::Accepted,
+            None,
+        );
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.mark_read(&post_id, true);
             let _ = svc.record_discussion(&post_id, Some(&title));
@@ -6900,6 +6976,11 @@ impl CommunityWorkspace {
         else {
             return;
         };
+        self.record_proactive_feedback_for_post(
+            &post_id,
+            fabushi_harness::ProactiveFeedbackKind::Accepted,
+            None,
+        );
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.mark_read(&post_id, true);
             let _ = svc.record_action(&post_id, Some(&title));

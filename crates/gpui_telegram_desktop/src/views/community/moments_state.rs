@@ -554,6 +554,80 @@ pub fn resolve_cover_preset(id: &str) -> &'static MomentCoverPreset {
         .unwrap_or(&MOMENT_COVER_PRESETS[0])
 }
 
+/// Live proactive butler agenda & Moments budget status surfaced in the Moments header & empty state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MomentsButlerStatusSummary {
+    pub active_commitments: u32,
+    pub waiting_user_commitments: u32,
+    pub moments_today: u32,
+    pub moments_cap: u32,
+    pub quiet_hours_active: bool,
+    pub quiet_window_label: String,
+    pub proactive_enabled: bool,
+    pub is_organizing: bool,
+    pub last_status_note: Option<String>,
+}
+
+/// Normalizes a raw butler archetype string to one of the 5 canonical snake_case archetypes.
+pub fn normalize_butler_archetype(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "milestone_artifact" | "milestone" => Some("milestone_artifact"),
+        "quiet_observation" | "observation" => Some("quiet_observation"),
+        "sleep_reflection" | "dreaming" | "reflection" => Some("sleep_reflection"),
+        "soft_proposal" | "proposal" => Some("soft_proposal"),
+        "intervention_notice" | "intervention" => Some("intervention_notice"),
+        _ => None,
+    }
+}
+
+/// Extracts the canonical butler archetype (`milestone_artifact`, `quiet_observation`,
+/// `sleep_reflection`, `soft_proposal`, `intervention_notice`) from a [`FeedPost`].
+pub fn infer_butler_archetype_from_post(post: &FeedPost) -> Option<String> {
+    if let Some(norm) = normalize_butler_archetype(&post.category) {
+        return Some(norm.to_string());
+    }
+    let why = post.why_shown.trim();
+    if let Some(rest) = why.strip_prefix("butler:") {
+        let token = rest
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
+            .next()
+            .unwrap_or("");
+        if let Some(norm) = normalize_butler_archetype(token) {
+            return Some(norm.to_string());
+        }
+    }
+    if post.source_origin.as_deref() == Some("butler_proactive") {
+        return Some("quiet_observation".to_string());
+    }
+    None
+}
+
+/// Extracts the linked `commitment_id` (e.g. `pcmt_...`) from a butler Moment's `why_shown` metadata.
+pub fn infer_commitment_id_from_post(post: &FeedPost) -> Option<String> {
+    let why = post.why_shown.trim();
+    let start = why.find('(')?;
+    let end = why[start + 1..].find(')')?;
+    let candidate = why[start + 1..start + 1 + end].trim();
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
+/// Maps a canonical butler archetype string to its localized badge label.
+pub fn butler_archetype_badge_label(archetype: &str, lang: &str) -> Option<&'static str> {
+    let is_zh = lang.starts_with("zh");
+    match normalize_butler_archetype(archetype)? {
+        "milestone_artifact" => Some(if is_zh { "进展里程碑" } else { "Milestone" }),
+        "quiet_observation" => Some(if is_zh { "顺手留意" } else { "Observation" }),
+        "sleep_reflection" => Some(if is_zh { "离线笔记" } else { "Reflection" }),
+        "soft_proposal" => Some(if is_zh { "轻量提案" } else { "Proposal" }),
+        "intervention_notice" => Some(if is_zh { "需要介入" } else { "Action Needed" }),
+        _ => None,
+    }
+}
+
 /// Complete client-side UI state for the X/Twitter-style `动态` surface.
 #[derive(Debug, Clone, Default)]
 pub struct MomentsUiState {
@@ -629,6 +703,8 @@ pub struct MomentsUiState {
     pub seen_impression_post_ids: HashSet<String>,
     pub expanded_opened_at_ms: HashMap<String, i64>,
     pub last_community_snapshot_fp: Option<u64>,
+    /// Live proactive butler status (active watches, daily Moments budget, quiet hours).
+    pub butler_status: MomentsButlerStatusSummary,
 }
 
 impl MomentsUiState {

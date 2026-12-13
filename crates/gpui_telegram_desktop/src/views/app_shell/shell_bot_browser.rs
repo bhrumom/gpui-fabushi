@@ -1014,6 +1014,10 @@ pub struct ShellBotBrowserState {
     pub feed_event_listener_generation: u64,
     /// Whether the `FabushiFeedService` broadcast listener task is currently active for this session.
     pub feed_event_listener_running: bool,
+    /// Generation guard for the `FabushiProactiveService::subscribe()` event delivery loop.
+    pub proactive_event_listener_generation: u64,
+    /// Whether the `FabushiProactiveService` broadcast listener task is currently active.
+    pub proactive_event_listener_running: bool,
     /// Live composite desktop feed driver unifying local providers with fail-closed server fallback.
     pub desktop_feed_driver: Option<Arc<super::desktop_feed_driver::DesktopCompositeFeedDriver>>,
     /// Shared Desktop MiniApp Studio & Official Local AI Review host bridge attached to `local_fabushi`.
@@ -1150,6 +1154,8 @@ impl ShellBotBrowserState {
             platform_im_event_listener_generation: 0,
             feed_event_listener_generation: 0,
             feed_event_listener_running: false,
+            proactive_event_listener_generation: 0,
+            proactive_event_listener_running: false,
             desktop_feed_driver: None,
             miniapp_studio_bridge: None,
             miniapp_studio_event_listener_generation: 0,
@@ -1198,6 +1204,9 @@ impl ShellBotBrowserState {
         self.feed_event_listener_generation =
             self.feed_event_listener_generation.wrapping_add(1);
         self.feed_event_listener_running = false;
+        self.proactive_event_listener_generation =
+            self.proactive_event_listener_generation.wrapping_add(1);
+        self.proactive_event_listener_running = false;
         self.desktop_feed_driver = None;
         if let Some(pending) = self.miniapp_studio_pending_consent.take() {
             pending.resolve(false);
@@ -3308,7 +3317,33 @@ impl AppShell {
         }
         *self.bot_browser.shared_local_fabushi.write() = Some(Arc::clone(&host));
         self.sync_browser_subagent_preferences_to_host(&host);
-        let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
+        let harness_for_proactive = self.ensure_fabushi_harness();
+        let feed_service = Arc::clone(harness_for_proactive.feed_service());
+        let proactive_service = Arc::clone(harness_for_proactive.proactive_service());
+        let probe_backend = Arc::new(
+            gpui_telegram_agent::proactive_driver::AgentProactiveProbeBackend::new(
+                host.watch_runtime(),
+            )
+            .with_browser_registry(Arc::clone(&self.bot_browser.browser_registry)),
+        );
+        let mut turn_executor_builder =
+            gpui_telegram_agent::proactive_driver::AgentProactiveTurnExecutor::new(Arc::clone(
+                &host,
+            ));
+        if let Some(uid) = self.session_sync.user_id {
+            turn_executor_builder = turn_executor_builder.with_user_id(uid.to_string());
+        }
+        let turn_executor = Arc::new(turn_executor_builder);
+        harness_for_proactive.set_proactive_probe_backend(probe_backend);
+        harness_for_proactive.set_proactive_turn_executor(turn_executor);
+        host.set_proactive_service(proactive_service);
+        if let Err(err) =
+            harness_for_proactive.start_proactive_scheduler(self.client.runtime().handle())
+        {
+            eprintln!(
+                "[FabushiProactive] Failed to start proactive butler scheduler during local host attach: {err}"
+            );
+        }
         host.attach_feed_service(Arc::clone(&feed_service));
         let moment_cb = self.build_bot_moment_published_callback(Arc::clone(&feed_service));
         host.set_moment_published_callback(Some(moment_cb));
@@ -3797,22 +3832,32 @@ impl AppShell {
                 let uploaded_local_media = post.media.clone();
                 let req =
                     crate::views::community::moments_sync::publish_request_from_feed_post(&post);
-                if let Ok(resp) = client_bg
+                match client_bg
                     .fabushi_moments_publish_with_id_with_active_token(Some(&local_id), &req)
                     .await
                 {
-                    let remote_post =
-                        crate::views::community::moments_sync::feed_post_from_moment_dto(resp.post);
-                    let remote_id = remote_post.id.clone();
-                    if !crate::views::community::moments_sync::reconcile_published_moment_in_store(
-                        &svc_bg,
-                        &local_id,
-                        &uploaded_local_media,
-                        remote_post,
-                    ) {
-                        let _ = client_bg
-                            .fabushi_moments_delete_with_active_token(&remote_id)
-                            .await;
+                    Ok(resp) => {
+                        let remote_post =
+                            crate::views::community::moments_sync::feed_post_from_moment_dto(
+                                resp.post,
+                            );
+                        let remote_id = remote_post.id.clone();
+                        if !crate::views::community::moments_sync::reconcile_published_moment_in_store(
+                            &svc_bg,
+                            &local_id,
+                            &uploaded_local_media,
+                            remote_post,
+                        ) {
+                            let _ = client_bg
+                                .fabushi_moments_delete_with_active_token(&remote_id)
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[FabushiMoments] Failed mirroring local bot moment {local_id} (archetype={:?}, coalesce_key={:?}) to /api/v1/fabushi/moments: {err}",
+                            req.butler_archetype, req.coalesce_key
+                        );
                     }
                 }
             });
@@ -4014,19 +4059,32 @@ impl AppShell {
         self.ensure_local_webmcp_bridge_listener(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
         self.ensure_feed_event_listener(cx);
+        self.ensure_proactive_event_listener(cx);
         self.ensure_cua_stream_event_subscription(cx);
         if let Some(cw) = self.community_workspace.clone() {
-            let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
+            let harness_cw = self.ensure_fabushi_harness();
+            let feed_service = Arc::clone(harness_cw.feed_service());
+            let proactive_service = Arc::clone(harness_cw.proactive_service());
             let needs_attach = cw
                 .read(cx)
                 .feed_service
                 .as_ref()
                 .is_none_or(|cur| !Arc::ptr_eq(cur, &feed_service));
+            let needs_proactive_attach = cw
+                .read(cx)
+                .proactive_service
+                .as_ref()
+                .is_none_or(|cur| !Arc::ptr_eq(cur, &proactive_service));
             cw.update(cx, |w, wcx| {
                 if needs_attach {
                     w.attach_feed_service(feed_service, wcx);
                 } else {
                     w.refresh_editorial_feed(wcx);
+                }
+                if needs_proactive_attach {
+                    w.attach_proactive_service(proactive_service, wcx);
+                } else {
+                    w.refresh_butler_status(wcx);
                 }
             });
         }
@@ -4189,6 +4247,646 @@ impl AppShell {
         Some(chat_id)
     }
 
+    /// Delivers a proactive butler chat message or actionable Intervention Card (with inline
+    /// `bot_keyboard` CTA buttons) directly into the bound bot chat, updating sidebar preview,
+    /// unread badge, and SQLite persistence.
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_proactive_message_to_chat(
+        &mut self,
+        bot_id: &str,
+        chat_id_hint: Option<&str>,
+        message_text: String,
+        bot_keyboard: Option<Vec<Vec<InlineKeyboardButton>>>,
+        bot_exec_state: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let trimmed_bot = bot_id.trim();
+        let parsed_bot_id = trimmed_bot
+            .strip_prefix("bot:")
+            .or_else(|| trimmed_bot.strip_prefix("b:"))
+            .unwrap_or(trimmed_bot)
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&id| id > 0);
+        let matched_bot = self
+            .miniapps
+            .fabushi_bots
+            .iter()
+            .find(|fb| {
+                parsed_bot_id == Some(fb.bot_user_id)
+                    || (!trimmed_bot.is_empty() && fb.agent_id.eq_ignore_ascii_case(trimmed_bot))
+            })
+            .cloned();
+
+        let parsed_hint_chat = chat_id_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| {
+                raw.strip_prefix("chat:")
+                    .or_else(|| raw.strip_prefix("c:"))
+                    .unwrap_or(raw)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .filter(|&cid| cid > 0);
+
+        let chat_id = parsed_hint_chat
+            .or_else(|| {
+                matched_bot
+                    .as_ref()
+                    .and_then(|fb| fb.companion_chat_id)
+                    .and_then(|cid| u64::try_from(cid).ok())
+                    .filter(|&cid| cid > 0)
+            })
+            .or_else(|| {
+                let target_uid = parsed_bot_id
+                    .or_else(|| matched_bot.as_ref().map(|b| b.bot_user_id))
+                    .map(|id| id as u64)?;
+                self.session_sync
+                    .chat_peer_user_ids
+                    .iter()
+                    .find(|(_, pid)| **pid == target_uid)
+                    .map(|(&cid, _)| cid)
+            })
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            })?;
+
+        let (bot_user_id, sender_name) = if let Some(ref fb) = matched_bot {
+            let name = if fb.display_name.trim().is_empty() {
+                "Fabushi".to_string()
+            } else {
+                fb.display_name.trim().to_string()
+            };
+            (fb.bot_user_id, name)
+        } else {
+            let effective_bid = parsed_bot_id.unwrap_or(OFFICIAL_DEFAULT_BOT_USER_ID);
+            let name = self
+                .sidebar
+                .read(cx)
+                .dialogs
+                .iter()
+                .find(|d| d.id == chat_id)
+                .map(|d| d.peer_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Fabushi".to_string());
+            (effective_bid, name)
+        };
+
+        let initials = {
+            let i = derive_initials(&sender_name);
+            if i.is_empty() { "FB".to_string() } else { i }
+        };
+        let color = peer_avatar_color(bot_user_id.max(1) as u64);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = format_authoritative_timestamp(Some(now_ms));
+        let local_id = self.bot_browser.next_ephemeral_local_msg_id();
+        let is_viewing_chat = self.stage.read(cx).active_chat_id == Some(chat_id);
+
+        self.sidebar.update(cx, |sb, sb_cx| {
+            sb.set_bot_execution_state(chat_id, bot_exec_state);
+            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                d.last_message = super::shell_pts_updates::format_sidebar_preview(&message_text);
+                d.timestamp = ts.clone();
+                d.delivery_status = DialogDeliveryStatus::Read;
+                if !is_viewing_chat {
+                    d.unread_count = d.unread_count.saturating_add(1);
+                }
+            }
+            sb_cx.notify();
+        });
+
+        let model = MessageItemModel {
+            id: local_id,
+            sender_id: bot_user_id.max(0) as u64,
+            sender_name,
+            avatar_initials: initials,
+            avatar_color: color,
+            direction: MessageDirection::Incoming,
+            timestamp: ts,
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: message_text,
+                is_edited: false,
+            },
+            bot_keyboard,
+            is_pinned: false,
+        };
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let (anchor, created_ms) = self.stage.update(cx, |st, st_cx| {
+            let anchor_pair =
+                st.record_local_message_anchor_if_absent(chat_id, local_id, fallback_anchor, now_ms);
+            st.message_meta.entry(local_id).or_default().timestamp_unix = now_ms / 1000;
+            st.insert_local_main_chat_message(chat_id, model.clone());
+            st_cx.notify();
+            anchor_pair
+        });
+        self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
+        Some(chat_id)
+    }
+
+    /// Subscribes idempotently to `FabushiProactiveService::subscribe()` from login boot so
+    /// proactive butler chat messages, Intervention Cards (with inline CTAs), Living Moments
+    /// updates, and commitment changes surface immediately without manually visiting Moments.
+    pub fn ensure_proactive_event_listener(&mut self, cx: &mut Context<Self>) {
+        if self.bot_browser.proactive_event_listener_running {
+            return;
+        }
+        let harness = self.ensure_fabushi_harness();
+        let proactive_service = Arc::clone(harness.proactive_service());
+        let feed_service = Arc::clone(harness.feed_service());
+        let mut rx = proactive_service.subscribe();
+
+        self.bot_browser.proactive_event_listener_generation = self
+            .bot_browser
+            .proactive_event_listener_generation
+            .wrapping_add(1)
+            .max(1);
+        self.bot_browser.proactive_event_listener_running = true;
+        let listener_gen = self.bot_browser.proactive_event_listener_generation;
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                let evt = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let keep = weak
+                            .update(app, |shell, cx| {
+                                if shell.bot_browser.proactive_event_listener_generation
+                                    != listener_gen
+                                {
+                                    return false;
+                                }
+                                shell.sync_local_workflows_to_tasks_workspace(cx);
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.refresh_editorial_feed(wcx);
+                                        w.refresh_butler_status(wcx);
+                                    });
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.bot_browser.proactive_event_listener_generation != listener_gen {
+                            return false;
+                        }
+                        let is_zh = shell.active_lang_id().starts_with("zh");
+                        match evt {
+                            fabushi_harness::ProactiveEvent::ChatMessage {
+                                commitment_id: _,
+                                bot_id,
+                                chat_id,
+                                title,
+                                body,
+                                recommendation,
+                                urgency: _,
+                                created_at_ms: _,
+                            } => {
+                                let mut parts = Vec::new();
+                                let clean_title = title.trim();
+                                let clean_body = body.trim();
+                                if !clean_title.is_empty() {
+                                    parts.push(format!("✨ {clean_title}"));
+                                }
+                                if !clean_body.is_empty() {
+                                    parts.push(clean_body.to_string());
+                                }
+                                if let Some(rec) = recommendation
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    parts.push(if is_zh {
+                                        format!("建议：{rec}")
+                                    } else {
+                                        format!("Recommendation: {rec}")
+                                    });
+                                }
+                                let text = parts.join("\n\n");
+                                if !text.is_empty() {
+                                    shell.deliver_proactive_message_to_chat(
+                                        &bot_id,
+                                        chat_id.as_deref(),
+                                        text,
+                                        None,
+                                        "idle",
+                                        cx,
+                                    );
+                                }
+                                shell.sync_local_workflows_to_tasks_workspace(cx);
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                                }
+                            }
+                            fabushi_harness::ProactiveEvent::InterventionCard {
+                                commitment_id,
+                                bot_id,
+                                chat_id,
+                                title,
+                                last_verified_state,
+                                reason,
+                                recommendation,
+                                actions,
+                                created_at_ms: _,
+                            } => {
+                                let mut lines = vec![if is_zh {
+                                    format!("⏸️ 需要你确认：{title}")
+                                } else {
+                                    format!("⏸️ Action needed: {title}")
+                                }];
+                                if !last_verified_state.trim().is_empty() {
+                                    lines.push(if is_zh {
+                                        format!("最后确认状态：{}", last_verified_state.trim())
+                                    } else {
+                                        format!("Last verified state: {}", last_verified_state.trim())
+                                    });
+                                }
+                                if !reason.trim().is_empty()
+                                    && reason.trim() != last_verified_state.trim()
+                                {
+                                    lines.push(if is_zh {
+                                        format!("暂停原因：{}", reason.trim())
+                                    } else {
+                                        format!("Reason: {}", reason.trim())
+                                    });
+                                }
+                                if !recommendation.trim().is_empty() {
+                                    lines.push(if is_zh {
+                                        format!("建议操作：{}", recommendation.trim())
+                                    } else {
+                                        format!("Recommendation: {}", recommendation.trim())
+                                    });
+                                }
+
+                                let effective_actions = if actions.is_empty() {
+                                    fabushi_harness::InterventionAction::default_reauth_actions(
+                                        &commitment_id,
+                                    )
+                                } else {
+                                    actions
+                                };
+                                let mut kb_rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+                                for chunk in effective_actions.chunks(2) {
+                                    let row = chunk
+                                        .iter()
+                                        .map(|act| {
+                                            let label = match act.action_kind.as_str() {
+                                                "reauth_resume" => if is_zh {
+                                                    "重新授权并继续".to_string()
+                                                } else {
+                                                    "Re-authorize & Resume".to_string()
+                                                },
+                                                "inspect_now" => if is_zh {
+                                                    "立即查看".to_string()
+                                                } else {
+                                                    "Inspect Now".to_string()
+                                                },
+                                                "snooze_1h" => if is_zh {
+                                                    "稍后提醒 1h".to_string()
+                                                } else {
+                                                    "Snooze 1h".to_string()
+                                                },
+                                                "cancel_watch" => if is_zh {
+                                                    "取消跟进".to_string()
+                                                } else {
+                                                    "Cancel Watch".to_string()
+                                                },
+                                                _ => act.label.clone(),
+                                            };
+                                            InlineKeyboardButton {
+                                                text: label,
+                                                button_type: InlineButtonType::Callback(format!(
+                                                    "fabushi_proactive:{}:{}",
+                                                    act.action_kind, commitment_id
+                                                )),
+                                            }
+                                        })
+                                        .collect();
+                                    kb_rows.push(row);
+                                }
+
+                                let delivered_cid = shell.deliver_proactive_message_to_chat(
+                                    &bot_id,
+                                    chat_id.as_deref(),
+                                    lines.join("\n"),
+                                    (!kb_rows.is_empty()).then_some(kb_rows),
+                                    "waiting",
+                                    cx,
+                                );
+                                if delivered_cid
+                                    .is_none_or(|cid| shell.stage.read(cx).active_chat_id != Some(cid))
+                                {
+                                    let toast = if is_zh {
+                                        format!("管家提示：{title} 需要你确认")
+                                    } else {
+                                        format!("Butler notice: {title} needs your input")
+                                    };
+                                    shell.show_non_chat_toast(toast, 3400, cx);
+                                }
+                                shell.sync_local_workflows_to_tasks_workspace(cx);
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                                }
+                            }
+                            fabushi_harness::ProactiveEvent::MomentPublished {
+                                post_id,
+                                ..
+                            } => {
+                                if let Ok(Some(post)) = feed_service.get_post(&post_id) {
+                                    let cb = shell.build_bot_moment_published_callback(Arc::clone(
+                                        &feed_service,
+                                    ));
+                                    (cb)(post);
+                                }
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| {
+                                        w.refresh_editorial_feed(wcx);
+                                        w.refresh_butler_status(wcx);
+                                    });
+                                }
+                                if let Ok(snap) = feed_service.snapshot(1) {
+                                    shell.set_community_unread_badge(
+                                        snap.unread_count.min(u32::MAX as usize) as u32,
+                                        cx,
+                                    );
+                                }
+                            }
+                            fabushi_harness::ProactiveEvent::CommitmentChanged { .. } => {
+                                shell.sync_local_workflows_to_tasks_workspace(cx);
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                                }
+                            }
+                            fabushi_harness::ProactiveEvent::BudgetExhausted {
+                                bot_id,
+                                day_key,
+                                reason,
+                            } => {
+                                eprintln!(
+                                    "[FabushiProactive] Daily budget ceiling reached (bot_id={bot_id}, day={day_key}): {reason}"
+                                );
+                                shell.sync_local_workflows_to_tasks_workspace(cx);
+                                if let Some(cw) = shell.community_workspace.clone() {
+                                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                                }
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = weak.update(app, |shell, _| {
+                if shell.bot_browser.proactive_event_listener_generation == listener_gen {
+                    shell.bot_browser.proactive_event_listener_running = false;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Dispatches inline `bot_keyboard` CTA presses emitted by Proactive Intervention Cards
+    /// (`fabushi_proactive:<action_kind>:<commitment_id>`).
+    pub fn handle_proactive_callback_button(
+        &mut self,
+        cid: u64,
+        msg_id: u64,
+        payload: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((action_kind, raw_id)) = payload.split_once(':') else {
+            return;
+        };
+        let action_kind = action_kind.trim().to_string();
+        let commitment_id = raw_id.trim().to_string();
+        if commitment_id.is_empty() {
+            return;
+        }
+        let lang = self.active_lang_id().to_string();
+        let is_zh = lang.starts_with("zh");
+        let proactive_svc = Arc::clone(self.ensure_fabushi_harness().proactive_service());
+
+        let clear_card_buttons = |shell: &mut Self, cx: &mut Context<Self>| {
+            shell.stage.update(cx, |st, st_cx| {
+                if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                    m.bot_keyboard = None;
+                }
+                if let Some(hist) = st.chat_histories.get_mut(&cid) {
+                    if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                        m.bot_keyboard = None;
+                    }
+                }
+                st.row_heights_probe.borrow_mut().remove(&msg_id);
+                st.row_height_cache.measured_heights.remove(&msg_id);
+                st.row_height_cache.mark_dirty();
+                st_cx.notify();
+            });
+        };
+
+        match action_kind.as_str() {
+            "snooze_1h" => {
+                match proactive_svc.snooze_commitment(&commitment_id, 3_600) {
+                    Ok(cmt) => {
+                        let _ = proactive_svc.record_feedback(
+                            &cmt.bot_id,
+                            Some(&cmt.id),
+                            None,
+                            cmt.coalesce_key.as_deref(),
+                            fabushi_harness::ProactiveFeedbackKind::Snoozed,
+                            None,
+                        );
+                        clear_card_buttons(self, cx);
+                        let msg = if is_zh {
+                            format!("好的，已将「{}」延后 1 小时再提醒", cmt.title)
+                        } else {
+                            format!("Snoozed \"{}\" for 1 hour", cmt.title)
+                        };
+                        self.show_chat_toast(cid, msg, 2600, cx);
+                    }
+                    Err(err) => {
+                        let msg = if is_zh {
+                            format!("延后提醒失败：{err}")
+                        } else {
+                            format!("Failed to snooze: {err}")
+                        };
+                        self.show_chat_toast(cid, msg, 2600, cx);
+                    }
+                }
+                self.sync_local_workflows_to_tasks_workspace(cx);
+                if let Some(cw) = self.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                }
+            }
+            "cancel_watch" => {
+                match proactive_svc.cancel_commitment(&commitment_id) {
+                    Ok(cmt) => {
+                        let _ = proactive_svc.record_feedback(
+                            &cmt.bot_id,
+                            Some(&cmt.id),
+                            None,
+                            cmt.coalesce_key.as_deref(),
+                            fabushi_harness::ProactiveFeedbackKind::Dismissed,
+                            None,
+                        );
+                        clear_card_buttons(self, cx);
+                        let msg = if is_zh {
+                            format!("已取消跟进「{}」", cmt.title)
+                        } else {
+                            format!("Cancelled watch for \"{}\"", cmt.title)
+                        };
+                        self.show_chat_toast(cid, msg, 2600, cx);
+                    }
+                    Err(err) => {
+                        let msg = if is_zh {
+                            format!("取消跟进失败：{err}")
+                        } else {
+                            format!("Failed to cancel watch: {err}")
+                        };
+                        self.show_chat_toast(cid, msg, 2600, cx);
+                    }
+                }
+                self.sync_local_workflows_to_tasks_workspace(cx);
+                if let Some(cw) = self.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                }
+            }
+            "reauth_resume" | "inspect_now" => {
+                if action_kind == "inspect_now" && self.stage.read(cx).active_chat_id != Some(cid) {
+                    self.open_or_select_chat(cid, None, true, cx);
+                }
+                let commitment_exists = proactive_svc
+                    .get_commitment(&commitment_id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !commitment_exists {
+                    // May correspond to a workflow checkpoint card emitted by `ingest_workflow_event`.
+                    let wf_svc = self.ensure_fabushi_harness().workflow_service();
+                    if let Ok(runs) = wf_svc.list_runs(Some(&commitment_id), 4) {
+                        if let Some(paused) = runs.into_iter().find(|r| {
+                            matches!(
+                                r.status,
+                                fabushi_harness::WorkflowRunStatus::PausedForTakeover
+                                    | fabushi_harness::WorkflowRunStatus::PausedForApproval
+                                    | fabushi_harness::WorkflowRunStatus::PausedForEvent
+                            )
+                        }) {
+                            clear_card_buttons(self, cx);
+                            self.spawn_local_workflow_checkpoint_resume(
+                                paused.run_id,
+                                commitment_id,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                    let msg = if is_zh {
+                        "该跟进项已关闭或已处理完毕".to_string()
+                    } else {
+                        "This commitment is already resolved or closed".to_string()
+                    };
+                    self.show_chat_toast(cid, msg, 2400, cx);
+                    return;
+                }
+
+                let start_toast = if action_kind == "reauth_resume" {
+                    tr_str(&lang, "正在重新检测授权状态并恢复跟进…", "Checking auth and resuming watch…")
+                } else {
+                    tr_str(&lang, "正在立即检查最新状态…", "Inspecting latest status…")
+                };
+                self.show_chat_toast(cid, start_toast.to_string(), 2200, cx);
+                let rt_handle = self.client.runtime().handle().clone();
+                let cid_eval = commitment_id.clone();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    rt_handle.spawn(async move {
+                        let res = proactive_svc.evaluate_commitment_now(&cid_eval).await;
+                        let _ = tx.send(res);
+                    });
+                    let Ok(eval_res) = rx.await else {
+                        return;
+                    };
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.sync_local_workflows_to_tasks_workspace(cx);
+                        if let Some(cw) = shell.community_workspace.clone() {
+                            cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                        }
+                        match eval_res {
+                            Ok(report) => {
+                                if report.commitment.status
+                                    != fabushi_harness::CommitmentStatus::WaitingUser
+                                {
+                                    shell.stage.update(cx, |st, st_cx| {
+                                        if let Some(m) =
+                                            st.messages.iter_mut().find(|m| m.id == msg_id)
+                                        {
+                                            m.bot_keyboard = None;
+                                        }
+                                        if let Some(hist) = st.chat_histories.get_mut(&cid) {
+                                            if let Some(m) =
+                                                hist.iter_mut().find(|m| m.id == msg_id)
+                                            {
+                                                m.bot_keyboard = None;
+                                            }
+                                        }
+                                        st.row_heights_probe.borrow_mut().remove(&msg_id);
+                                        st.row_height_cache.measured_heights.remove(&msg_id);
+                                        st.row_height_cache.mark_dirty();
+                                        st_cx.notify();
+                                    });
+                                }
+                                let summary = report
+                                    .commitment
+                                    .last_summary
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&report.outcome_kind);
+                                let toast = if is_zh {
+                                    format!("检查完成（{}）：{summary}", report.commitment.status.as_str())
+                                } else {
+                                    format!("Checked ({}): {summary}", report.commitment.status.as_str())
+                                };
+                                shell.show_chat_toast(cid, toast, 3000, cx);
+                            }
+                            Err(err) => {
+                                let toast = if is_zh {
+                                    format!("重新检查失败：{err}")
+                                } else {
+                                    format!("Re-check failed: {err}")
+                                };
+                                shell.show_chat_toast(cid, toast, 3000, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            _ => {}
+        }
+    }
+
     /// Binds a live Desktop [`fabushi_harness::workflows::WorkflowEventSink`] onto
     /// `FabushiLocalHarness` and starts the background reactive `FabushiScheduler` idempotently.
     pub fn ensure_workflow_event_sink_and_scheduler(&mut self, cx: &mut Context<Self>) {
@@ -4211,6 +4909,18 @@ impl AppShell {
                     let keep_going = weak
                         .update(app, |shell, cx| {
                             let is_zh = shell.active_lang_id().starts_with("zh");
+                            let proactive_channel = shell
+                                .ensure_fabushi_harness()
+                                .proactive_service()
+                                .ingest_workflow_event(&event)
+                                .ok();
+                            let proactive_handled_chat = matches!(
+                                proactive_channel,
+                                Some(
+                                    fabushi_harness::DeliveryChannel::ProactiveChat
+                                        | fabushi_harness::DeliveryChannel::InterventionCard
+                                )
+                            );
                             match event {
                                 fabushi_harness::WorkflowRuntimeEvent::RunCompleted {
                                     workflow_id,
@@ -4283,7 +4993,7 @@ impl AppShell {
                                             format!("{header}\n\n{clean_output}")
                                         }
                                     };
-                                    if !report.dry_run {
+                                    if !report.dry_run && !proactive_handled_chat {
                                         shell.deliver_workflow_event_to_chat(
                                             owner_bot_id.as_deref(),
                                             owner_user_id.as_deref(),
@@ -4375,7 +5085,7 @@ impl AppShell {
                                             "⚠️ Scheduled workflow \"{workflow_name}\" failed\n\n{err_txt}"
                                         )
                                     };
-                                    if !report.dry_run {
+                                    if !report.dry_run && !proactive_handled_chat {
                                         shell.deliver_workflow_event_to_chat(
                                             owner_bot_id.as_deref(),
                                             owner_user_id.as_deref(),
@@ -4484,16 +5194,18 @@ impl AppShell {
                                             "Open Tasks -> Cron & Heartbeat and click Resume to continue (run={run_id})."
                                         )
                                     });
-                                    shell.deliver_workflow_event_to_chat(
-                                        owner_bot_id.as_deref(),
-                                        owner_user_id.as_deref(),
-                                        target_chat_id,
-                                        deliver_to_chat,
-                                        &trigger_source,
-                                        chat_lines.join("\n"),
-                                        "waiting",
-                                        cx,
-                                    );
+                                    if !proactive_handled_chat {
+                                        shell.deliver_workflow_event_to_chat(
+                                            owner_bot_id.as_deref(),
+                                            owner_user_id.as_deref(),
+                                            target_chat_id,
+                                            deliver_to_chat,
+                                            &trigger_source,
+                                            chat_lines.join("\n"),
+                                            "waiting",
+                                            cx,
+                                        );
+                                    }
 
                                     shell.tasks_workspace.update(cx, |w, w_cx| {
                                         w.record_cron_history(
@@ -9571,11 +10283,31 @@ impl AppShell {
                 } else {
                     (None, None)
                 };
-            let feed_service_bg = Arc::clone(self.ensure_fabushi_harness().feed_service());
+            let harness_bg = self.ensure_fabushi_harness();
+            let feed_service_bg = Arc::clone(harness_bg.feed_service());
+            let proactive_service_bg = Arc::clone(harness_bg.proactive_service());
             let moment_cb_bg = self.build_bot_moment_published_callback(feed_service_bg);
             let bot_runtime_policy_bg = self.resolve_effective_bot_runtime_policy(bot_user_id);
             let turn_key_bg = turn_key.clone();
+            let proactive_fg_bot_key = (!is_reactive_wakeup).then(|| bot_user_id.to_string());
+            struct ProactiveForegroundChatGuard {
+                service: Arc<fabushi_harness::FabushiProactiveService>,
+                bot_key: String,
+            }
+            impl Drop for ProactiveForegroundChatGuard {
+                fn drop(&mut self) {
+                    self.service.set_foreground_chat_active(&self.bot_key, false);
+                }
+            }
+            let proactive_fg_guard = proactive_fg_bot_key.map(|bot_key| {
+                proactive_service_bg.set_foreground_chat_active(&bot_key, true);
+                ProactiveForegroundChatGuard {
+                    service: proactive_service_bg,
+                    bot_key,
+                }
+            });
             runtime_bg.spawn(async move {
+                let _proactive_fg_guard = proactive_fg_guard;
                 let uid_str = user_id.to_string();
                 let core = host.core_engine();
                 if !has_usable_local_fabushi_provider_for_user(&host, Some(&uid_str))

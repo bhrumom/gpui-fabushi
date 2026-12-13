@@ -67,6 +67,7 @@ pub fn parse_harness_command(
         "automation" => "automations".to_string(),
         "artifact" => "artifacts".to_string(),
         "plugin" => "plugins".to_string(),
+        "moment" => "moments".to_string(),
         other => other.to_string(),
     };
 
@@ -201,6 +202,24 @@ pub async fn execute_harness_command(
     if cmd.namespace == "computer" {
         return crate::computer_cmd::execute_computer_diagnostic(
             opts,
+            cmd.subcommand.as_str(),
+            &cmd.args,
+        )
+        .await;
+    }
+    if cmd.namespace == "proactive" {
+        return crate::proactive_cmd::execute_proactive_command(
+            opts,
+            backend,
+            cmd.subcommand.as_str(),
+            &cmd.args,
+        )
+        .await;
+    }
+    if cmd.namespace == "moments" {
+        return crate::proactive_cmd::execute_moments_command(
+            opts,
+            backend,
             cmd.subcommand.as_str(),
             &cmd.args,
         )

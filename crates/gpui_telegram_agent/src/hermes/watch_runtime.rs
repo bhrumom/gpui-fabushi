@@ -564,6 +564,130 @@ impl WatchRuntime {
             .collect()
     }
 
+    /// Returns the most recent active watch task optionally filtered by `bot_id` and `kind_filter`.
+    pub fn latest_active_task_for_bot(
+        &self,
+        bot_id: Option<i64>,
+        kind_filter: Option<WatchTaskKind>,
+    ) -> Option<BackgroundWatchTask> {
+        let guard = self.inner.lock().ok()?;
+        let kind_matches = |t: &BackgroundWatchTask| {
+            kind_filter.is_none_or(|k| t.kind == k || t.kind == WatchTaskKind::Composite)
+        };
+        if let Some(bid) = bot_id {
+            if let Some(task) = guard
+                .order
+                .iter()
+                .rev()
+                .filter_map(|id| guard.tasks.get(id))
+                .find(|t| t.is_active() && t.bot_id == Some(bid) && kind_matches(t))
+            {
+                return Some(task.clone());
+            }
+        }
+        guard
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| guard.tasks.get(id))
+            .find(|t| t.is_active() && kind_matches(t))
+            .cloned()
+    }
+
+    /// Resolves a tracked [`BackgroundWatchTask`] for a Tier-0 proactive probe by exact
+    /// `watch_id`/`process_id`/`browser_session_id` match first, then by bot-scoped wildcard
+    /// (`"*"` / `"latest"`) or target substring match across URL/command/title/summary.
+    pub fn find_task_for_probe(
+        &self,
+        kind_filter: Option<WatchTaskKind>,
+        target: &str,
+        bot_id: Option<i64>,
+    ) -> Option<BackgroundWatchTask> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "*" || trimmed.eq_ignore_ascii_case("latest") {
+            return self.latest_active_task_for_bot(bot_id, kind_filter);
+        }
+
+        let guard = self.inner.lock().ok()?;
+        if let Some(exact) = guard.tasks.get(trimmed) {
+            return Some(exact.clone());
+        }
+        if let Some(mapped_watch_id) = guard.process_to_watch.get(trimmed) {
+            if let Some(task) = guard.tasks.get(mapped_watch_id) {
+                return Some(task.clone());
+            }
+        }
+
+        let kind_matches = |t: &BackgroundWatchTask| {
+            kind_filter.is_none_or(|k| t.kind == k || t.kind == WatchTaskKind::Composite)
+        };
+
+        // Pass 1: exact process_id or browser_session_id match (newest first).
+        if let Some(found) = guard
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| guard.tasks.get(id))
+            .find(|t| {
+                t.process_id.as_deref() == Some(trimmed)
+                    || t.browser_session_id.as_deref() == Some(trimmed)
+            })
+        {
+            return Some(found.clone());
+        }
+
+        // Pass 2: case-insensitive substring match against browser_url, command, title, or target_summary
+        // preferring tasks owned by `bot_id` first when provided.
+        let lower = trimmed.to_ascii_lowercase();
+        let matches_target = |t: &BackgroundWatchTask| -> bool {
+            kind_matches(t)
+                && (t
+                    .browser_url
+                    .as_deref()
+                    .is_some_and(|u| u.to_ascii_lowercase().contains(&lower))
+                    || t.command
+                        .as_deref()
+                        .is_some_and(|c| c.to_ascii_lowercase().contains(&lower))
+                    || t.title.to_ascii_lowercase().contains(&lower)
+                    || t.target_summary.to_ascii_lowercase().contains(&lower))
+        };
+
+        if let Some(bid) = bot_id {
+            if let Some(found) = guard
+                .order
+                .iter()
+                .rev()
+                .filter_map(|id| guard.tasks.get(id))
+                .find(|t| t.bot_id == Some(bid) && matches_target(t))
+            {
+                return Some(found.clone());
+            }
+        }
+
+        guard
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| guard.tasks.get(id))
+            .find(|t| matches_target(t))
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_task_snapshot_for_test(&self, task: BackgroundWatchTask) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(ref pid) = task.process_id {
+                guard
+                    .process_to_watch
+                    .insert(pid.clone(), task.watch_id.clone());
+            }
+            Self::insert_task_locked(&mut guard, task);
+        }
+    }
+
     /// Registers a newly spawned background terminal process so it immediately appears in the
     /// Antigravity-style Background Tasks UI and streams numbered output lines in real time.
     pub fn register_background_process(

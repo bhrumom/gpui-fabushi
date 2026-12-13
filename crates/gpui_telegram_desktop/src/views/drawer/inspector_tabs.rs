@@ -607,6 +607,18 @@ pub enum OpenBotInspectorAction {
     SetChatBubbleColor(Option<String>),
     SetBotBusyMode(String),
     SetBotAllowAutonomousMoments(bool),
+    UpdateBotProactivePolicy {
+        proactive_enabled: bool,
+        proactive_idle_only: bool,
+        quiet_hours_enabled: bool,
+        quiet_hours_start_hour: u8,
+        quiet_hours_end_hour: u8,
+        daily_proactive_token_cap: u64,
+        daily_chat_nudge_cap: u32,
+        daily_moment_cap: u32,
+        dreaming_enabled: bool,
+    },
+    OrganizeBotMomentsNow,
     SetBotPermissions {
         access: String,
         computer_use: bool,

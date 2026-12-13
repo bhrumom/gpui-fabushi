@@ -283,6 +283,16 @@ pub struct ContextInspector {
     pub bot_computer_use: bool,
     pub bot_allow_automation: bool,
     pub bot_allow_autonomous_moments: bool,
+    pub bot_proactive_enabled: bool,
+    pub bot_proactive_idle_only: bool,
+    pub bot_quiet_hours_enabled: bool,
+    pub bot_quiet_hours_start_hour: u8,
+    pub bot_quiet_hours_end_hour: u8,
+    pub bot_quiet_hours_tz: String,
+    pub bot_daily_proactive_token_cap: u64,
+    pub bot_daily_chat_nudge_cap: u32,
+    pub bot_daily_moment_cap: u32,
+    pub bot_dreaming_enabled: bool,
     pub bot_additional_folders: Vec<String>,
     pub bot_excluded_folders: Vec<String>,
     pub bot_folder_draft: String,
@@ -440,6 +450,16 @@ impl ContextInspector {
             bot_computer_use: true,
             bot_allow_automation: true,
             bot_allow_autonomous_moments: true,
+            bot_proactive_enabled: true,
+            bot_proactive_idle_only: true,
+            bot_quiet_hours_enabled: true,
+            bot_quiet_hours_start_hour: 23,
+            bot_quiet_hours_end_hour: 8,
+            bot_quiet_hours_tz: "UTC".to_string(),
+            bot_daily_proactive_token_cap: 30_000,
+            bot_daily_chat_nudge_cap: 4,
+            bot_daily_moment_cap: 3,
+            bot_dreaming_enabled: true,
             bot_additional_folders: Vec::new(),
             bot_excluded_folders: Vec::new(),
             bot_folder_draft: String::new(),
@@ -762,6 +782,16 @@ impl ContextInspector {
         self.bot_computer_use = true;
         self.bot_allow_automation = true;
         self.bot_allow_autonomous_moments = true;
+        self.bot_proactive_enabled = true;
+        self.bot_proactive_idle_only = true;
+        self.bot_quiet_hours_enabled = true;
+        self.bot_quiet_hours_start_hour = 23;
+        self.bot_quiet_hours_end_hour = 8;
+        self.bot_quiet_hours_tz = "UTC".to_string();
+        self.bot_daily_proactive_token_cap = 30_000;
+        self.bot_daily_chat_nudge_cap = 4;
+        self.bot_daily_moment_cap = 3;
+        self.bot_dreaming_enabled = true;
         self.bot_additional_folders.clear();
         self.bot_excluded_folders.clear();
         self.bot_folder_draft.clear();
@@ -1412,6 +1442,16 @@ impl ContextInspector {
         self.bot_computer_use = policy.computer_use;
         self.bot_allow_automation = policy.allow_local_scripts;
         self.bot_allow_autonomous_moments = policy.allow_autonomous_moments;
+        self.bot_proactive_enabled = policy.proactive_enabled;
+        self.bot_proactive_idle_only = policy.proactive_idle_only;
+        self.bot_quiet_hours_enabled = policy.quiet_hours_enabled;
+        self.bot_quiet_hours_start_hour = policy.quiet_hours_start_hour;
+        self.bot_quiet_hours_end_hour = policy.quiet_hours_end_hour;
+        self.bot_quiet_hours_tz = policy.quiet_hours_tz.clone();
+        self.bot_daily_proactive_token_cap = policy.daily_proactive_token_cap;
+        self.bot_daily_chat_nudge_cap = policy.daily_chat_nudge_cap;
+        self.bot_daily_moment_cap = policy.daily_moment_cap;
+        self.bot_dreaming_enabled = policy.dreaming_enabled;
         self.bot_backup_models_auto = policy.backup_models_auto;
         self.bot_backup_models = policy.backup_models.clone();
         self.bot_additional_folders = policy.additional_folders.clone();
@@ -1423,6 +1463,20 @@ impl ContextInspector {
                 self.bot_draft_persona = trimmed.to_string();
             }
         }
+    }
+
+    pub fn emit_bot_proactive_policy_action(&mut self) {
+        self.pending_openbot_action = Some(OpenBotInspectorAction::UpdateBotProactivePolicy {
+            proactive_enabled: self.bot_proactive_enabled,
+            proactive_idle_only: self.bot_proactive_idle_only,
+            quiet_hours_enabled: self.bot_quiet_hours_enabled,
+            quiet_hours_start_hour: self.bot_quiet_hours_start_hour,
+            quiet_hours_end_hour: self.bot_quiet_hours_end_hour,
+            daily_proactive_token_cap: self.bot_daily_proactive_token_cap,
+            daily_chat_nudge_cap: self.bot_daily_chat_nudge_cap,
+            daily_moment_cap: self.bot_daily_moment_cap,
+            dreaming_enabled: self.bot_dreaming_enabled,
+        });
     }
 
     pub fn add_bot_backup_model_from_draft(&mut self) -> bool {

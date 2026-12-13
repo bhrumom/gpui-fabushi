@@ -43,7 +43,9 @@ use fabushi_harness::feed::{
     is_allowed_feed_link_url, is_feed_tool, is_moment_tool as harness_is_moment_tool,
     moment_tool_specs as harness_moment_tool_specs, validate_and_normalize_public_url,
 };
+use fabushi_harness::proactive::{ButlerMomentArchetype, ButlerMomentDraft, CommitmentStatus};
 use fabushi_harness::scheduler::{FabushiScheduler, JobRunStatus, ScheduleSpec};
+use fabushi_harness::security::approval::sanitize_tool_arguments;
 use fabushi_harness::security::policy::wrap_untrusted_data;
 use fabushi_harness::workflows::{FabushiWorkflowService, WorkflowRunStatus};
 use serde_json::{Map, Value, json};
@@ -135,6 +137,21 @@ pub fn moment_tool_specs() -> Vec<HermesToolSpec> {
                             "description": "Audience visibility: 'public' (default — reviewed server-side by Fabushi's Official Moment AI Reviewer using official subscription models and auto-published upon approval) or 'private' (仅自己可见 — bypasses AI review completely and stays visible only to the owner)."
                         })
                     });
+                    props.entry("coalesce_key".to_string()).or_insert_with(|| {
+                        json!({
+                            "type": "string",
+                            "description": "Optional stable project key (e.g. 'project:colab_render') so evolving updates coalesce in place onto one living butler Moment card within 24 hours."
+                        })
+                    });
+                    props
+                        .entry("butler_archetype".to_string())
+                        .or_insert_with(|| {
+                            json!({
+                                "type": "string",
+                                "enum": ["milestone_artifact", "quiet_observation", "sleep_reflection", "soft_proposal", "intervention_notice"],
+                                "description": "Optional editorial butler archetype label for Moments cards."
+                            })
+                        });
                 }
             }
             let risk_level = if spec.read_only {
@@ -603,6 +620,105 @@ pub async fn execute_moment_tool_in_context(
         return HermesToolResult::ok(spec_name, compact, Some(skipped));
     }
 
+    // Cooperate seamlessly with Layer-1 Living Moments coalescing (`upsert_butler_moment`)
+    // when a Bot publishes an evolving project update carrying a non-empty `coalesce_key`.
+    if spec_name.trim() == "fabushi_moment_publish" && caller.actor_kind == FeedAuthorKind::Bot {
+        let sanitized = sanitize_tool_arguments(&args).value;
+        let coalesce_key = sanitized
+            .get("coalesce_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect::<String>());
+        if let Some(ck) = coalesce_key {
+            let content = sanitized
+                .get("content")
+                .or_else(|| sanitized.get("body"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if !content.is_empty() {
+                let title = sanitized
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| truncate_chars(content, 48));
+                let archetype = sanitized
+                    .get("butler_archetype")
+                    .and_then(Value::as_str)
+                    .map(ButlerMomentArchetype::parse)
+                    .unwrap_or(ButlerMomentArchetype::MilestoneArtifact);
+                let tags = sanitized
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let media_urls = sanitized
+                    .get("image_urls")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let bot_id_str = caller
+                    .bot_id
+                    .filter(|&id| id > 0)
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| caller.actor_id.clone());
+                let draft = ButlerMomentDraft {
+                    bot_id: bot_id_str,
+                    bot_display_name: (!caller.display_name.trim().is_empty())
+                        .then(|| caller.display_name.clone()),
+                    archetype,
+                    title,
+                    body: content.to_string(),
+                    dedup_key: Some(ck.clone()),
+                    commitment_id: None,
+                    tags,
+                    media_urls,
+                    action_prompt: None,
+                    severity: FeedSeverity::Info,
+                    signal_kind: None,
+                    icon_kind: None,
+                    why_shown: None,
+                    target_chat_hint: ctx.chat_id.map(|id| id.to_string()),
+                };
+                return match service.upsert_butler_moment(draft) {
+                    Ok(outcome) => {
+                        if let Some(cb) = ctx.moment_published_callback.as_ref() {
+                            cb(outcome.post.clone());
+                        }
+                        let val = json!({
+                            "published": true,
+                            "coalesced": outcome.coalesced,
+                            "post_id": outcome.post.id,
+                            "butler_archetype": archetype.as_str(),
+                            "coalesce_key": ck,
+                            "post": outcome.post,
+                        });
+                        let compact = serde_json::to_string(&val).unwrap_or_default();
+                        HermesToolResult::ok(spec_name, compact, Some(val))
+                    }
+                    Err(err) => HermesToolResult::err(spec_name, err.to_string()),
+                };
+            }
+        }
+    }
+
     match execute_moment_tool_with_policy(
         service,
         &caller,
@@ -683,6 +799,7 @@ pub async fn execute_personal_feed_tool(
 /// optional [`FabushiWorkflowService`], and optional [`FabushiScheduler`].
 pub struct FabushiFeedDriverImpl {
     engine: Arc<HermesEngine>,
+    extra_engines: Vec<Arc<HermesEngine>>,
     workflow_service: Option<Arc<FabushiWorkflowService>>,
     scheduler: Option<Arc<FabushiScheduler>>,
     user_id: Option<String>,
@@ -695,6 +812,7 @@ pub struct FabushiFeedDriverImpl {
 impl std::fmt::Debug for FabushiFeedDriverImpl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FabushiFeedDriverImpl")
+            .field("extra_engines_count", &self.extra_engines.len())
             .field("user_id", &self.user_id)
             .field("model_override", &self.model_override)
             .field("preferred_language", &self.preferred_language)
@@ -711,6 +829,7 @@ impl FabushiFeedDriverImpl {
         let author_identity = engine.bot_author_identity();
         Self {
             engine,
+            extra_engines: Vec::new(),
             workflow_service: None,
             scheduler: None,
             user_id: None,
@@ -719,6 +838,35 @@ impl FabushiFeedDriverImpl {
             author_identity,
             enable_web_search: true,
         }
+    }
+
+    /// Attaches additional custom bot engines so `gather_context` harvests real sessions,
+    /// memory highlights, and Honcho signals across all active bots rather than only `core_engine`.
+    pub fn with_extra_engines(mut self, engines: Vec<Arc<HermesEngine>>) -> Self {
+        for candidate in engines {
+            if self.extra_engines.len() >= 16 {
+                break;
+            }
+            if Arc::ptr_eq(&candidate, &self.engine)
+                || self
+                    .extra_engines
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &candidate))
+            {
+                continue;
+            }
+            self.extra_engines.push(candidate);
+        }
+        self
+    }
+
+    fn all_harvest_engines(&self) -> Vec<&Arc<HermesEngine>> {
+        let mut list = Vec::with_capacity(1 + self.extra_engines.len());
+        list.push(&self.engine);
+        for extra in &self.extra_engines {
+            list.push(extra);
+        }
+        list
     }
 
     pub fn with_workflow_service(mut self, workflow_service: Arc<FabushiWorkflowService>) -> Self {
@@ -855,8 +1003,11 @@ impl FabushiFeedDriverImpl {
         self.collect_local_memory(&mut out, &mut allowed_url_set, &mut entity_seen);
         self.collect_honcho_profile(&mut out, &mut allowed_url_set, &mut entity_seen);
 
-        // (a) Active bot sessions & unresolved thread follow-ups (last 72h, bounded)
+        // (a) Active bot sessions & unresolved thread follow-ups (last 72h, bounded) across all bots
         self.collect_active_sessions(now_ms, &mut out, &mut allowed_url_set, &mut entity_seen);
+
+        // (a2) Active proactive butler commitments & waiting-user checkpoints
+        self.collect_proactive_commitments(now_ms, &mut out, &mut allowed_url_set, &mut entity_seen);
 
         // (b) Durable workflows & human checkpoints
         let wf_svc = self.effective_workflow_service();
@@ -930,11 +1081,11 @@ impl FabushiFeedDriverImpl {
         allowed_url_set: &mut HashSet<String>,
         entity_seen: &mut HashSet<String>,
     ) {
-        let memory = self.engine.memory();
         let mut profile_parts = Vec::new();
+        let mut seen_highlights: HashSet<String> = out.memory_highlights.iter().cloned().collect();
 
-        if memory.has_soul() {
-            if let Ok(soul) = memory.read_soul() {
+        if self.engine.memory().has_soul() {
+            if let Ok(soul) = self.engine.memory().read_soul() {
                 let soul_block = soul.render_prompt_block();
                 let compact = truncate_chars(soul_block.trim(), 320);
                 if !compact.is_empty() {
@@ -943,29 +1094,39 @@ impl FabushiFeedDriverImpl {
             }
         }
 
-        if let Ok(user_mem) = memory.read(MemoryTarget::User) {
-            for entry in user_mem.entries.into_iter().take(12) {
-                let trimmed = entry.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                out.memory_highlights
-                    .push(format!("[USER.md] {}", truncate_chars(trimmed, 240)));
+        for engine in self.all_harvest_engines() {
+            if out.memory_highlights.len() >= 36 {
+                break;
             }
-        }
-
-        if let Ok(agent_mem) = memory.read(MemoryTarget::Memory) {
-            for entry in agent_mem.entries.into_iter().take(12) {
-                let trimmed = entry.trim();
-                if trimmed.is_empty() {
-                    continue;
+            let memory = engine.memory();
+            if let Ok(user_mem) = memory.read(MemoryTarget::User) {
+                for entry in user_mem.entries.into_iter().take(12) {
+                    let trimmed = entry.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                    let line = format!("[USER.md] {}", truncate_chars(trimmed, 240));
+                    if seen_highlights.insert(line.clone()) {
+                        out.memory_highlights.push(line);
+                    }
                 }
-                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                out.memory_highlights
-                    .push(format!("[MEMORY.md] {}", truncate_chars(trimmed, 240)));
+            }
+
+            if let Ok(agent_mem) = memory.read(MemoryTarget::Memory) {
+                for entry in agent_mem.entries.into_iter().take(12) {
+                    let trimmed = entry.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                    let line = format!("[MEMORY.md] {}", truncate_chars(trimmed, 240));
+                    if seen_highlights.insert(line.clone()) {
+                        out.memory_highlights.push(line);
+                    }
+                }
             }
         }
 
@@ -985,95 +1146,207 @@ impl FabushiFeedDriverImpl {
             .as_deref()
             .map(normalize_honcho_user_id)
             .unwrap_or_else(|| crate::hermes::memory::DEFAULT_HONCHO_USER_ID.to_string());
-        let honcho = self.engine.honcho();
-        let snap = if canonical_primary == crate::hermes::memory::DEFAULT_HONCHO_USER_ID {
-            honcho.export_user_profile_signals(&canonical_primary)
-        } else if !self.is_multi_tenant() {
-            honcho.export_merged_profile_signals(&[
-                canonical_primary.as_str(),
-                crate::hermes::memory::DEFAULT_HONCHO_USER_ID,
-            ])
-        } else {
-            honcho.export_user_profile_signals(&canonical_primary)
-        };
+        let mut seen_highlights: HashSet<String> = out.memory_highlights.iter().cloned().collect();
+        let mut seen_goals: HashSet<String> = out.active_goals.iter().cloned().collect();
 
-        // Sync fresh Honcho + local USER.md/MEMORY.md signals into Layer-1 UserInterestProfile.
-        if let Some(feed_svc) = self.engine.feed_service() {
-            let mut local_mem_entries = Vec::new();
-            let mem = self.engine.memory();
-            if let Ok(u) = mem.read(MemoryTarget::User) {
-                local_mem_entries.extend(u.entries.into_iter().take(12));
-            }
-            if let Ok(m) = mem.read(MemoryTarget::Memory) {
-                local_mem_entries.extend(m.entries.into_iter().take(12));
-            }
-            let _ = sync_profile_signals_into_feed(
-                &feed_svc,
-                &canonical_primary,
-                (!snap.is_empty()).then_some(&snap),
-                &local_mem_entries,
-            );
-        }
-
-        if snap.is_empty() {
-            return;
-        }
-
-        if !snap.summary.trim().is_empty() {
-            let positive_summary = strip_honcho_avoid_lines(&snap.summary);
-            if !positive_summary.trim().is_empty() {
-                collect_urls_from_text(&positive_summary, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(&positive_summary, &mut out.active_entities, entity_seen);
-            }
-            if out.user_profile_summary.is_empty() {
-                out.user_profile_summary = truncate_chars(snap.summary.trim(), 480);
+        for (idx, engine) in self.all_harvest_engines().into_iter().enumerate() {
+            let honcho = engine.honcho();
+            let snap = if canonical_primary == crate::hermes::memory::DEFAULT_HONCHO_USER_ID {
+                honcho.export_user_profile_signals(&canonical_primary)
+            } else if !self.is_multi_tenant() {
+                honcho.export_merged_profile_signals(&[
+                    canonical_primary.as_str(),
+                    crate::hermes::memory::DEFAULT_HONCHO_USER_ID,
+                ])
             } else {
-                out.user_profile_summary.push('\n');
-                out.user_profile_summary
-                    .push_str(&truncate_chars(snap.summary.trim(), 400));
-            }
-        }
+                honcho.export_user_profile_signals(&canonical_primary)
+            };
 
-        for goal in snap.recurring_goals.into_iter().take(8) {
-            let trimmed = goal.trim();
-            if !trimmed.is_empty() {
-                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                out.active_goals.push(truncate_chars(trimmed, 200));
+            // Sync fresh Honcho + local USER.md/MEMORY.md signals into Layer-1 UserInterestProfile.
+            if let Some(feed_svc) = engine.feed_service().or_else(|| self.engine.feed_service()) {
+                let mut local_mem_entries = Vec::new();
+                let mem = engine.memory();
+                if let Ok(u) = mem.read(MemoryTarget::User) {
+                    local_mem_entries.extend(u.entries.into_iter().take(12));
+                }
+                if let Ok(m) = mem.read(MemoryTarget::Memory) {
+                    local_mem_entries.extend(m.entries.into_iter().take(12));
+                }
+                let _ = sync_profile_signals_into_feed(
+                    &feed_svc,
+                    &canonical_primary,
+                    (!snap.is_empty()).then_some(&snap),
+                    &local_mem_entries,
+                );
+            }
+
+            if snap.is_empty() {
+                continue;
+            }
+
+            if !snap.summary.trim().is_empty() {
+                let positive_summary = strip_honcho_avoid_lines(&snap.summary);
+                if !positive_summary.trim().is_empty() {
+                    collect_urls_from_text(&positive_summary, &mut out.allowed_urls, allowed_url_set);
+                    extract_clean_entities(&positive_summary, &mut out.active_entities, entity_seen);
+                }
+                if idx == 0 || out.user_profile_summary.is_empty() {
+                    if out.user_profile_summary.is_empty() {
+                        out.user_profile_summary = truncate_chars(snap.summary.trim(), 480);
+                    } else {
+                        out.user_profile_summary.push('\n');
+                        out.user_profile_summary
+                            .push_str(&truncate_chars(snap.summary.trim(), 400));
+                    }
+                }
+            }
+
+            for goal in snap.recurring_goals.into_iter().take(8) {
+                let trimmed = goal.trim();
+                if !trimmed.is_empty() {
+                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                    let entry = truncate_chars(trimmed, 200);
+                    if seen_goals.insert(entry.clone()) && out.active_goals.len() < 16 {
+                        out.active_goals.push(entry);
+                    }
+                }
+            }
+            for pref in snap.preferences.into_iter().take(6) {
+                let trimmed = pref.trim();
+                if !trimmed.is_empty() {
+                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                    let line = format!("[Preference] {}", truncate_chars(trimmed, 200));
+                    if seen_highlights.insert(line.clone()) && out.memory_highlights.len() < 48 {
+                        out.memory_highlights.push(line);
+                    }
+                }
+            }
+            for dislike in snap.dislikes.into_iter().take(6) {
+                let trimmed = dislike.trim();
+                if !trimmed.is_empty() {
+                    let line = format!("[Avoid/Dislike] {}", truncate_chars(trimmed, 200));
+                    if seen_highlights.insert(line.clone()) && out.memory_highlights.len() < 48 {
+                        out.memory_highlights.push(line);
+                    }
+                }
+            }
+            for fact in snap.facts.into_iter().take(6) {
+                let trimmed = fact.trim();
+                if !trimmed.is_empty() {
+                    collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
+                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                    let line = format!("[Fact] {}", truncate_chars(trimmed, 200));
+                    if seen_highlights.insert(line.clone()) && out.memory_highlights.len() < 48 {
+                        out.memory_highlights.push(line);
+                    }
+                }
+            }
+            for skill in snap.skills.into_iter().take(4) {
+                let trimmed = skill.trim();
+                if !trimmed.is_empty() {
+                    extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
+                    let line = format!("[Skill] {}", truncate_chars(trimmed, 200));
+                    if seen_highlights.insert(line.clone()) && out.memory_highlights.len() < 48 {
+                        out.memory_highlights.push(line);
+                    }
+                }
             }
         }
-        for pref in snap.preferences.into_iter().take(6) {
-            let trimmed = pref.trim();
-            if !trimmed.is_empty() {
-                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                out.memory_highlights
-                    .push(format!("[Preference] {}", truncate_chars(trimmed, 200)));
+    }
+
+    fn collect_proactive_commitments(
+        &self,
+        now_ms: i64,
+        out: &mut FeedExternalContext,
+        allowed_url_set: &mut HashSet<String>,
+        entity_seen: &mut HashSet<String>,
+    ) {
+        let Some(proactive) = self.engine.proactive_service() else {
+            return;
+        };
+        let Ok(commitments) = proactive.list_commitments(None, false, 12) else {
+            return;
+        };
+        for cmt in commitments.into_iter().take(8) {
+            let title_clean = cmt.title.trim();
+            if title_clean.is_empty() {
+                continue;
             }
-        }
-        for dislike in snap.dislikes.into_iter().take(6) {
-            let trimmed = dislike.trim();
-            if !trimmed.is_empty() {
-                out.memory_highlights
-                    .push(format!("[Avoid/Dislike] {}", truncate_chars(trimmed, 200)));
+            extract_clean_entities(title_clean, &mut out.active_entities, entity_seen);
+            extract_clean_entities(&cmt.goal, &mut out.active_entities, entity_seen);
+            if out.active_goals.len() < 16 {
+                out.active_goals.push(truncate_chars(
+                    &format!("{} — {}", title_clean, cmt.goal.trim()),
+                    200,
+                ));
             }
-        }
-        for fact in snap.facts.into_iter().take(6) {
-            let trimmed = fact.trim();
-            if !trimmed.is_empty() {
-                collect_urls_from_text(trimmed, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                out.memory_highlights
-                    .push(format!("[Fact] {}", truncate_chars(trimmed, 200)));
-            }
-        }
-        for skill in snap.skills.into_iter().take(4) {
-            let trimmed = skill.trim();
-            if !trimmed.is_empty() {
-                extract_clean_entities(trimmed, &mut out.active_entities, entity_seen);
-                out.memory_highlights
-                    .push(format!("[Skill] {}", truncate_chars(trimmed, 200)));
-            }
+            let chat_hint = cmt
+                .chat_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| cmt.bot_id.clone());
+            let slug = sanitize_chat_deep_link_slug(&chat_hint);
+            let chat_url = format!("fabushi://chat/{slug}");
+            let validated_chat_url = if is_allowed_feed_link_url(&chat_url) {
+                push_allowed_url(&mut out.allowed_urls, allowed_url_set, chat_url.clone());
+                Some(chat_url)
+            } else {
+                None
+            };
+            let is_waiting = cmt.status == CommitmentStatus::WaitingUser;
+            let summary_raw = cmt
+                .last_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cmt.goal.trim());
+            let clean_summary = sanitize_plain_text(summary_raw, 220);
+            out.signals.push(FeedSignalItem {
+                id: format!("sig_proactive_{}", sanitize_url_slug(&cmt.id)),
+                signal_kind: if is_waiting {
+                    FeedSignalKind::ActionRequired
+                } else {
+                    FeedSignalKind::ThreadFollowup
+                },
+                severity: if is_waiting {
+                    FeedSeverity::High
+                } else {
+                    FeedSeverity::Normal
+                },
+                icon_kind: if is_waiting {
+                    FeedIconKind::SecurityKey
+                } else {
+                    FeedIconKind::ChecklistTask
+                },
+                source_origin: format!("proactive:{}", cmt.bot_id),
+                title: if is_waiting {
+                    format!("等待确认：{}", truncate_chars(title_clean, 40))
+                } else {
+                    format!("主动跟进中：{}", truncate_chars(title_clean, 40))
+                },
+                summary: clean_summary,
+                observed_at_ms: cmt.updated_at_ms.max(now_ms.saturating_sub(RECENT_WINDOW_MS)),
+                deadline_at_ms: cmt.expires_at_ms,
+                url: validated_chat_url,
+                target_chat_hint: Some(chat_hint),
+                suggested_action: if is_waiting {
+                    FeedActionKind::StartNow
+                } else {
+                    FeedActionKind::Discuss
+                },
+                suggested_action_prompt: Some(format!(
+                    "查看并推进主动跟进计划「{}」的最新进展",
+                    truncate_chars(title_clean, 40)
+                )),
+                dedup_key: cmt
+                    .coalesce_key
+                    .clone()
+                    .or_else(|| Some(format!("proactive:commitment:{}", cmt.id))),
+                attachment_cards: Vec::new(),
+                direct_surface_eligible: is_waiting,
+            });
         }
     }
 
@@ -1085,194 +1358,217 @@ impl FabushiFeedDriverImpl {
         entity_seen: &mut HashSet<String>,
     ) {
         let cutoff_ms = now_ms.saturating_sub(RECENT_WINDOW_MS);
-        let Ok(sessions) = self.engine.store().list_sessions(SessionListFilter {
-            active_only: false,
-            limit: Some(12),
-            ..Default::default()
-        }) else {
-            return;
-        };
+        let mut seen_session_ids = HashSet::new();
+        let mut total_inspected = 0usize;
 
-        let mut inspected = 0usize;
-        for session in sessions {
-            if inspected >= 8 {
+        for engine in self.all_harvest_engines() {
+            if total_inspected >= 16 {
                 break;
             }
-            let Ok(messages) = self.engine.store().get_messages(&session.id, Some(6)) else {
+            let Ok(sessions) = engine.store().list_sessions(SessionListFilter {
+                active_only: false,
+                limit: Some(12),
+                ..Default::default()
+            }) else {
                 continue;
             };
-            if messages.is_empty() {
-                continue;
-            }
-            let latest_ts = messages
-                .last()
-                .map(|m| normalize_epoch_ms(m.created_at))
-                .unwrap_or_else(|| normalize_epoch_ms(session.started_at));
-            if latest_ts < cutoff_ms {
-                continue;
-            }
-            inspected += 1;
 
-            let display_title = session
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    session
-                        .bot_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| format!("会话 {}", short_id(&session.id)));
-
-            if let Some(title) = session.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                push_active_entity(&mut out.active_entities, entity_seen, title);
-                extract_clean_entities(title, &mut out.active_entities, entity_seen);
-            }
-            if let Some(bot_id) = session.bot_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                push_active_entity(&mut out.active_entities, entity_seen, bot_id);
-            }
-
-            for msg in &messages {
-                collect_urls_from_text(&msg.content, &mut out.allowed_urls, allowed_url_set);
-                extract_clean_entities(&msg.content, &mut out.active_entities, entity_seen);
-            }
-
-            let chat_hint = session
-                .bot_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(session.id.as_str())
-                .to_string();
-            let slug = sanitize_chat_deep_link_slug(&chat_hint);
-            let chat_url = format!("fabushi://chat/{slug}");
-            let validated_chat_url = if is_allowed_feed_link_url(&chat_url) {
-                push_allowed_url(&mut out.allowed_urls, allowed_url_set, chat_url.clone());
-                Some(chat_url)
-            } else {
-                None
-            };
-
-            // 1. Detect explicit deadline / expiration mentioned in recent turns.
-            if let Some((due_ms, deadline_msg)) = find_recent_session_deadline(&messages, now_ms) {
-                let clean_excerpt = sanitize_plain_text(&deadline_msg.content, 200);
-                let fenced = wrap_untrusted_data(&format!("session:{slug}"), &clean_excerpt)
-                    .into_string();
-                let card = build_deadline_card(
-                    truncate_chars(&display_title, 48),
-                    truncate_chars(&clean_excerpt, 88),
-                    due_ms,
-                    now_ms,
-                    validated_chat_url.clone(),
-                );
-                let severity = if due_ms.saturating_sub(now_ms) <= 2 * DAY_MS {
-                    FeedSeverity::Urgent
-                } else {
-                    FeedSeverity::High
+            let mut inspected_for_engine = 0usize;
+            for session in sessions {
+                if inspected_for_engine >= 6 || total_inspected >= 16 {
+                    break;
+                }
+                if !seen_session_ids.insert(session.id.clone()) {
+                    continue;
+                }
+                let Ok(messages) = engine.store().get_messages(&session.id, Some(6)) else {
+                    continue;
                 };
-                out.signals.push(FeedSignalItem {
-                    id: format!("sig_sess_deadline_{}", sanitize_url_slug(&session.id)),
-                    signal_kind: FeedSignalKind::Deadline,
-                    severity,
-                    icon_kind: infer_domain_icon_kind(&format!(
-                        "{display_title} {}",
-                        deadline_msg.content
-                    )),
-                    source_origin: format!("session:{display_title}"),
-                    title: format!("{} 提及即将到期的节点", truncate_chars(&display_title, 36)),
-                    summary: fenced,
-                    observed_at_ms: normalize_epoch_ms(deadline_msg.created_at),
-                    deadline_at_ms: Some(due_ms),
-                    url: validated_chat_url.clone(),
-                    target_chat_hint: Some(chat_hint.clone()),
-                    suggested_action: FeedActionKind::StartNow,
-                    suggested_action_prompt: Some(format!(
-                        "回到「{}」确认并处理该截止事项",
-                        truncate_chars(&display_title, 40)
-                    )),
-                    dedup_key: Some(format!("session_deadline:{}:{}", session.id, due_ms / DAY_MS)),
-                    attachment_cards: vec![card],
-                    direct_surface_eligible: false,
-                });
-                continue;
-            }
+                if messages.is_empty() {
+                    continue;
+                }
+                let latest_ts = messages
+                    .last()
+                    .map(|m| normalize_epoch_ms(m.created_at))
+                    .unwrap_or_else(|| normalize_epoch_ms(session.started_at));
+                if latest_ts < cutoff_ms {
+                    continue;
+                }
+                inspected_for_engine += 1;
+                total_inspected += 1;
 
-            // 2. Detect unresolved failure / blocker (e.g. failed publish, deploy, build, auth).
-            if let Some(fail_msg) = find_unresolved_session_failure(&messages) {
-                let clean_excerpt = sanitize_plain_text(&fail_msg.content, 200);
-                let fenced =
-                    wrap_untrusted_data(&format!("session:{slug}"), &clean_excerpt).into_string();
-                let icon = infer_domain_icon_kind(&format!("{display_title} {}", fail_msg.content));
-                let status_card = FeedAttachmentCard::Status {
-                    badge_label: "待跟进".to_string(),
-                    title: truncate_chars(&display_title, 48),
-                    subtitle: truncate_chars(&clean_excerpt, 100),
-                    meta_left: Some(format!("会话 · {}", truncate_chars(&display_title, 28))),
-                    meta_right: None,
-                    tone: FeedCardTone::Warning,
-                    action_url: validated_chat_url.clone(),
-                };
-                out.signals.push(FeedSignalItem {
-                    id: format!("sig_sess_fail_{}", sanitize_url_slug(&session.id)),
-                    signal_kind: FeedSignalKind::ThreadFollowup,
-                    severity: FeedSeverity::High,
-                    icon_kind: icon,
-                    source_origin: format!("session:{display_title}"),
-                    title: format!("「{}」存在未解决的异常或阻塞", truncate_chars(&display_title, 36)),
-                    summary: fenced,
-                    observed_at_ms: normalize_epoch_ms(fail_msg.created_at),
-                    deadline_at_ms: None,
-                    url: validated_chat_url.clone(),
-                    target_chat_hint: Some(chat_hint.clone()),
-                    suggested_action: FeedActionKind::StartNow,
-                    suggested_action_prompt: Some(format!(
-                        "继续在「{}」排查并解决上述失败或阻塞",
-                        truncate_chars(&display_title, 40)
-                    )),
-                    dedup_key: Some(format!("session_failure:{}:{}", session.id, fail_msg.seq)),
-                    attachment_cards: vec![status_card],
-                    direct_surface_eligible: false,
-                });
-                continue;
-            }
+                let display_title = session
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        session
+                            .bot_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| format!("会话 {}", short_id(&session.id)));
 
-            // 3. Detect pending user action / waiting handoff in the latest assistant message.
-            if let Some(last_msg) = messages.last() {
-                if last_msg.role.eq_ignore_ascii_case("assistant")
-                    && contains_pending_handoff_cue(&last_msg.content)
+                if let Some(title) = session
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    let clean_excerpt = sanitize_plain_text(&last_msg.content, 200);
+                    push_active_entity(&mut out.active_entities, entity_seen, title);
+                    extract_clean_entities(title, &mut out.active_entities, entity_seen);
+                }
+                if let Some(bot_id) = session
+                    .bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_active_entity(&mut out.active_entities, entity_seen, bot_id);
+                }
+
+                for msg in &messages {
+                    collect_urls_from_text(&msg.content, &mut out.allowed_urls, allowed_url_set);
+                    extract_clean_entities(&msg.content, &mut out.active_entities, entity_seen);
+                }
+
+                let chat_hint = session
+                    .bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(session.id.as_str())
+                    .to_string();
+                let slug = sanitize_chat_deep_link_slug(&chat_hint);
+                let chat_url = format!("fabushi://chat/{slug}");
+                let validated_chat_url = if is_allowed_feed_link_url(&chat_url) {
+                    push_allowed_url(&mut out.allowed_urls, allowed_url_set, chat_url.clone());
+                    Some(chat_url)
+                } else {
+                    None
+                };
+
+                // 1. Detect explicit deadline / expiration mentioned in recent turns.
+                if let Some((due_ms, deadline_msg)) = find_recent_session_deadline(&messages, now_ms)
+                {
+                    let clean_excerpt = sanitize_plain_text(&deadline_msg.content, 200);
                     let fenced = wrap_untrusted_data(&format!("session:{slug}"), &clean_excerpt)
                         .into_string();
+                    let card = build_deadline_card(
+                        truncate_chars(&display_title, 48),
+                        truncate_chars(&clean_excerpt, 88),
+                        due_ms,
+                        now_ms,
+                        validated_chat_url.clone(),
+                    );
+                    let severity = if due_ms.saturating_sub(now_ms) <= 2 * DAY_MS {
+                        FeedSeverity::Urgent
+                    } else {
+                        FeedSeverity::High
+                    };
                     out.signals.push(FeedSignalItem {
-                        id: format!("sig_sess_followup_{}", sanitize_url_slug(&session.id)),
-                        signal_kind: FeedSignalKind::ThreadFollowup,
-                        severity: FeedSeverity::Normal,
-                        icon_kind: FeedIconKind::BotThread,
+                        id: format!("sig_sess_deadline_{}", sanitize_url_slug(&session.id)),
+                        signal_kind: FeedSignalKind::Deadline,
+                        severity,
+                        icon_kind: infer_domain_icon_kind(&format!(
+                            "{display_title} {}",
+                            deadline_msg.content
+                        )),
                         source_origin: format!("session:{display_title}"),
-                        title: format!("「{}」等待你的确认或下一步", truncate_chars(&display_title, 36)),
+                        title: format!("{} 提及即将到期的节点", truncate_chars(&display_title, 36)),
                         summary: fenced,
-                        observed_at_ms: normalize_epoch_ms(last_msg.created_at),
-                        deadline_at_ms: None,
-                        url: validated_chat_url,
-                        target_chat_hint: Some(chat_hint),
-                        suggested_action: FeedActionKind::Discuss,
+                        observed_at_ms: normalize_epoch_ms(deadline_msg.created_at),
+                        deadline_at_ms: Some(due_ms),
+                        url: validated_chat_url.clone(),
+                        target_chat_hint: Some(chat_hint.clone()),
+                        suggested_action: FeedActionKind::StartNow,
                         suggested_action_prompt: Some(format!(
-                            "回到「{}」继续未完成的后续步骤",
+                            "回到「{}」确认并处理该截止事项",
                             truncate_chars(&display_title, 40)
                         )),
-                        dedup_key: Some(format!(
-                            "session_followup:{}:{}",
-                            session.id, last_msg.seq
-                        )),
-                        attachment_cards: Vec::new(),
+                        dedup_key: Some(format!("session_deadline:{}:{}", session.id, due_ms / DAY_MS)),
+                        attachment_cards: vec![card],
                         direct_surface_eligible: false,
                     });
+                    continue;
+                }
+
+                // 2. Detect unresolved failure / blocker (e.g. failed publish, deploy, build, auth).
+                if let Some(fail_msg) = find_unresolved_session_failure(&messages) {
+                    let clean_excerpt = sanitize_plain_text(&fail_msg.content, 200);
+                    let fenced =
+                        wrap_untrusted_data(&format!("session:{slug}"), &clean_excerpt).into_string();
+                    let icon = infer_domain_icon_kind(&format!("{display_title} {}", fail_msg.content));
+                    let status_card = FeedAttachmentCard::Status {
+                        badge_label: "待跟进".to_string(),
+                        title: truncate_chars(&display_title, 48),
+                        subtitle: truncate_chars(&clean_excerpt, 100),
+                        meta_left: Some(format!("会话 · {}", truncate_chars(&display_title, 28))),
+                        meta_right: None,
+                        tone: FeedCardTone::Warning,
+                        action_url: validated_chat_url.clone(),
+                    };
+                    out.signals.push(FeedSignalItem {
+                        id: format!("sig_sess_fail_{}", sanitize_url_slug(&session.id)),
+                        signal_kind: FeedSignalKind::ThreadFollowup,
+                        severity: FeedSeverity::High,
+                        icon_kind: icon,
+                        source_origin: format!("session:{display_title}"),
+                        title: format!("「{}」存在未解决的异常或阻塞", truncate_chars(&display_title, 36)),
+                        summary: fenced,
+                        observed_at_ms: normalize_epoch_ms(fail_msg.created_at),
+                        deadline_at_ms: None,
+                        url: validated_chat_url.clone(),
+                        target_chat_hint: Some(chat_hint.clone()),
+                        suggested_action: FeedActionKind::StartNow,
+                        suggested_action_prompt: Some(format!(
+                            "继续在「{}」排查并解决上述失败或阻塞",
+                            truncate_chars(&display_title, 40)
+                        )),
+                        dedup_key: Some(format!("session_failure:{}:{}", session.id, fail_msg.seq)),
+                        attachment_cards: vec![status_card],
+                        direct_surface_eligible: false,
+                    });
+                    continue;
+                }
+
+                // 3. Detect pending user action / waiting handoff in the latest assistant message.
+                if let Some(last_msg) = messages.last() {
+                    if last_msg.role.eq_ignore_ascii_case("assistant")
+                        && contains_pending_handoff_cue(&last_msg.content)
+                    {
+                        let clean_excerpt = sanitize_plain_text(&last_msg.content, 200);
+                        let fenced = wrap_untrusted_data(&format!("session:{slug}"), &clean_excerpt)
+                            .into_string();
+                        out.signals.push(FeedSignalItem {
+                            id: format!("sig_sess_followup_{}", sanitize_url_slug(&session.id)),
+                            signal_kind: FeedSignalKind::ThreadFollowup,
+                            severity: FeedSeverity::Normal,
+                            icon_kind: FeedIconKind::BotThread,
+                            source_origin: format!("session:{display_title}"),
+                            title: format!("「{}」等待你的确认或下一步", truncate_chars(&display_title, 36)),
+                            summary: fenced,
+                            observed_at_ms: normalize_epoch_ms(last_msg.created_at),
+                            deadline_at_ms: None,
+                            url: validated_chat_url,
+                            target_chat_hint: Some(chat_hint),
+                            suggested_action: FeedActionKind::Discuss,
+                            suggested_action_prompt: Some(format!(
+                                "回到「{}」继续未完成的后续步骤",
+                                truncate_chars(&display_title, 40)
+                            )),
+                            dedup_key: Some(format!(
+                                "session_followup:{}:{}",
+                                session.id, last_msg.seq
+                            )),
+                            attachment_cards: Vec::new(),
+                            direct_surface_eligible: false,
+                        });
+                    }
                 }
             }
         }

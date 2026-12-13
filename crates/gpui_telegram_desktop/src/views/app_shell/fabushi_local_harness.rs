@@ -21,6 +21,9 @@ use fabushi_harness::computer_use::{
 use fabushi_harness::feed::FabushiFeedService;
 use fabushi_harness::mcp::StdioMcpPool;
 use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
+use fabushi_harness::proactive::{
+    FabushiProactiveService, ProactiveError, ProactiveProbeBackend, ProactiveTurnExecutor,
+};
 use fabushi_harness::scheduler::FabushiScheduler;
 use fabushi_harness::BotActivityStore;
 use fabushi_harness::security::approval::ApprovalLedger;
@@ -242,6 +245,8 @@ pub struct FabushiLocalHarness {
     scheduler: Arc<FabushiScheduler>,
     feed_service: Arc<FabushiFeedService>,
     feed_scheduler_started: AtomicBool,
+    proactive_service: Arc<FabushiProactiveService>,
+    proactive_scheduler_started: AtomicBool,
     approvals: Arc<ApprovalLedger>,
     bot_policies: Arc<fabushi_harness::security::BotPolicyStore>,
     activity_store: Arc<BotActivityStore>,
@@ -253,8 +258,8 @@ pub struct FabushiLocalHarness {
     storage_root: PathBuf,
     account_scope_slug: Option<String>,
     ephemeral_state_db: bool,
-    // Declared LAST so `workflow_service`, `feed_service`, `scheduler`, `memory_service`, and
-    // `state_db` drop and release SQLite/WAL handles before temp dir removal.
+    // Declared LAST so `workflow_service`, `feed_service`, `proactive_service`, `scheduler`,
+    // `memory_service`, and `state_db` drop and release SQLite/WAL handles before temp dir removal.
     _ephemeral_dir_guard: Option<EphemeralHarnessDir>,
 }
 
@@ -277,6 +282,10 @@ impl std::fmt::Debug for FabushiLocalHarness {
             .field(
                 "feed_scheduler_started",
                 &self.feed_scheduler_started.load(Ordering::Relaxed),
+            )
+            .field(
+                "proactive_scheduler_started",
+                &self.proactive_scheduler_started.load(Ordering::Relaxed),
             )
             .field("active_cua_backend", &self.computer_use.active_backend_label())
             .field("ephemeral_state_db", &self.ephemeral_state_db)
@@ -426,6 +435,13 @@ impl FabushiLocalHarness {
         let bot_policies = Arc::new(fabushi_harness::security::BotPolicyStore::new(Arc::clone(
             &state_db,
         )));
+        let proactive_service = Arc::new(FabushiProactiveService::new(
+            Arc::clone(&state_db),
+            Arc::clone(&scheduler),
+            Arc::clone(&bot_policies),
+            Some(Arc::clone(&feed_service)),
+            memory_service.clone(),
+        ));
         let activity_store = Arc::new(BotActivityStore::new(Arc::clone(&state_db)));
         let native_caps = shared_remote_engine().cua_runtime.get_capabilities();
         let sidecar_cfg = CuaDriverSidecarConfig::default();
@@ -466,6 +482,8 @@ impl FabushiLocalHarness {
             scheduler,
             feed_service,
             feed_scheduler_started: AtomicBool::new(false),
+            proactive_service,
+            proactive_scheduler_started: AtomicBool::new(false),
             approvals,
             bot_policies,
             activity_store,
@@ -774,6 +792,49 @@ impl FabushiLocalHarness {
 
     pub fn feed_service(&self) -> &Arc<FabushiFeedService> {
         &self.feed_service
+    }
+
+    /// Returns the single Layer-1 [`FabushiProactiveService`] managing durable prospective
+    /// commitments, zero-token Tier-0 watchers, Horvitz/PRISM/GUM delivery gating, and
+    /// sleep-time dreaming consolidation on top of the shared `FabushiScheduler`.
+    pub fn proactive_service(&self) -> &Arc<FabushiProactiveService> {
+        &self.proactive_service
+    }
+
+    /// Late-binds a live [`ProactiveProbeBackend`] (e.g. `AgentProactiveProbeBackend`) into
+    /// [`FabushiProactiveService`] once `FabushiBotHost` finishes bootstrapping.
+    pub fn set_proactive_probe_backend(&self, backend: Arc<dyn ProactiveProbeBackend>) {
+        self.proactive_service.set_probe_backend(Some(backend));
+    }
+
+    /// Late-binds a live [`ProactiveTurnExecutor`] (e.g. `AgentProactiveTurnExecutor`) into
+    /// [`FabushiProactiveService`] once `FabushiBotHost` finishes bootstrapping.
+    pub fn set_proactive_turn_executor(&self, executor: Arc<dyn ProactiveTurnExecutor>) {
+        self.proactive_service.set_turn_executor(Some(executor));
+    }
+
+    /// Idempotently registers `proactive:` jobs on the shared `FabushiScheduler` and starts the
+    /// proactive timing wheel on `runtime` (safe to call from GPUI's main OS thread).
+    pub fn start_proactive_scheduler(
+        &self,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), ProactiveError> {
+        if self
+            .proactive_scheduler_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let _guard = runtime.enter();
+        match self.proactive_service.start_scheduler() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.proactive_scheduler_started
+                    .store(false, Ordering::Release);
+                Err(err)
+            }
+        }
     }
 
     /// Binds this local harness's [`FabushiWorkflowService`], [`FabushiScheduler`],
@@ -1466,5 +1527,45 @@ mod tests {
             .expect("list bot activity");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].event_id, rec.event_id);
+    }
+
+    #[tokio::test]
+    async fn fabushi_local_harness_mounts_proactive_service_with_commitment_lifecycle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open ephemeral FabushiLocalHarness");
+        let proactive = harness.proactive_service();
+
+        let created = proactive
+            .create_commitment(fabushi_harness::CreateCommitmentInput {
+                bot_id: "777000".to_string(),
+                chat_id: Some("1001".to_string()),
+                title: "Watch release build".to_string(),
+                goal: "Notify once CI finishes".to_string(),
+                kind: fabushi_harness::CommitmentKind::WatchJob,
+                ..Default::default()
+            })
+            .expect("create proactive commitment");
+
+        let active = proactive
+            .list_commitments(Some("777000"), false, 10)
+            .expect("list active commitments");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, created.id);
+
+        let snoozed = proactive
+            .snooze_commitment(&created.id, 3_600)
+            .expect("snooze commitment");
+        assert_eq!(snoozed.status, fabushi_harness::CommitmentStatus::Snoozed);
+
+        let cancelled = proactive
+            .cancel_commitment(&created.id)
+            .expect("cancel commitment");
+        assert_eq!(cancelled.status, fabushi_harness::CommitmentStatus::Cancelled);
+
+        let remaining = proactive
+            .list_commitments(Some("777000"), false, 10)
+            .expect("list remaining active commitments");
+        assert!(remaining.is_empty());
     }
 }

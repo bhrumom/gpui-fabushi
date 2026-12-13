@@ -13,14 +13,17 @@ use fabushi_harness::feed::{
 };
 use gpui_telegram_client::TelegramClient;
 use gpui_telegram_proto::fabushi_moments_contracts::{
-    FabushiMomentAddCommentRequest, FabushiMomentAuthorKindDto, FabushiMomentCommentDto,
-    FabushiMomentFeedbackKindDto, FabushiMomentFeedbackRequest, FabushiMomentLikeDto,
-    FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto, FabushiMomentProfileDto,
-    FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest, FabushiMomentRankModeDto,
-    FabushiMomentToggleLikeRequest,
+    FabushiMomentAddCommentRequest, FabushiMomentAuthorKindDto, FabushiMomentCandidateHintsDto,
+    FabushiMomentCommentDto, FabushiMomentFeedbackKindDto, FabushiMomentFeedbackRequest,
+    FabushiMomentLikeDto, FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto,
+    FabushiMomentProfileDto, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
+    FabushiMomentRankModeDto, FabushiMomentToggleLikeRequest,
 };
 
-use super::moments_state::guess_image_mime;
+use super::moments_state::{
+    guess_image_mime, infer_butler_archetype_from_post, infer_commitment_id_from_post,
+    normalize_butler_archetype,
+};
 
 pub fn rank_mode_to_dto(mode: MomentRankMode) -> FabushiMomentRankModeDto {
     match mode {
@@ -202,13 +205,33 @@ pub fn feed_post_from_moment_dto(dto: FabushiMomentPostDto) -> FeedPost {
     let comments: Vec<FeedMomentComment> = dto.comments.into_iter().map(comment_from_dto).collect();
     let like_count = likes.len().min(u32::MAX as usize) as u32;
     let reply_count = comments.len().min(u32::MAX as usize) as u32;
+    let normalized_archetype = dto
+        .butler_archetype
+        .as_deref()
+        .and_then(normalize_butler_archetype);
+    let category = if dto.category.trim().is_empty() {
+        normalized_archetype.unwrap_or_default().to_string()
+    } else {
+        dto.category
+    };
+    let why_shown = if dto.why_shown.trim().is_empty() {
+        match (normalized_archetype, dto.commitment_id.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+            (Some(arch), Some(cid)) => format!("butler:{arch} ({cid})"),
+            (Some(arch), None) => format!("butler:{arch}"),
+            (None, Some(cid)) => format!("butler:quiet_observation ({cid})"),
+            (None, None) => String::new(),
+        }
+    } else {
+        dto.why_shown
+    };
+    let source_origin = normalized_archetype.map(|_| "butler_proactive".to_string());
     FeedPost {
         id: dto.id,
         title: dto.title,
         body: dto.body,
         icon: dto.icon,
-        category: dto.category,
-        why_shown: dto.why_shown,
+        category,
+        why_shown,
         source_links: dto
             .source_links
             .into_iter()
@@ -258,6 +281,8 @@ pub fn feed_post_from_moment_dto(dto: FabushiMomentPostDto) -> FeedPost {
         moment_origin: origin_from_dto(dto.source_origin),
         likes,
         comments,
+        source_origin,
+        dedup_key: dto.coalesce_key,
         ..Default::default()
     }
 }
@@ -274,6 +299,64 @@ pub fn publish_request_from_feed_post_with_visibility(
     visibility: gpui_telegram_proto::moderation_contracts::ContentVisibility,
 ) -> FabushiMomentPublishRequest {
     let title = post.title.trim();
+    let butler_archetype = infer_butler_archetype_from_post(post);
+    let commitment_id = infer_commitment_id_from_post(post);
+    let coalesce_key = post
+        .dedup_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let action_prompt = post
+        .action_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let is_bot_or_butler = post.author_kind != FeedAuthorKind::Human
+        || post.moment_origin != FeedPostOrigin::Manual
+        || butler_archetype.is_some();
+    let candidate_hints = if is_bot_or_butler {
+        let evidence_summary = {
+            let w = post.why_shown.trim();
+            if !w.is_empty() {
+                Some(w.to_string())
+            } else if !title.is_empty() {
+                Some(title.to_string())
+            } else {
+                None
+            }
+        };
+        let origin_kind = post
+            .source_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                if butler_archetype.is_some() {
+                    Some("butler_proactive".to_string())
+                } else {
+                    Some(match post.moment_origin {
+                        FeedPostOrigin::Manual => "manual".to_string(),
+                        FeedPostOrigin::BotAutonomous => "bot_autonomous".to_string(),
+                        FeedPostOrigin::BotUserRequested => "bot_user_requested".to_string(),
+                        FeedPostOrigin::EditorialCurated => "editorial_curated".to_string(),
+                    })
+                }
+            });
+        Some(FabushiMomentCandidateHintsDto {
+            topic_tags: post.tags.clone(),
+            user_relevance_score: Some(0.85),
+            anti_noise_score: Some(0.90),
+            evidence_summary,
+            local_gate_verified: true,
+            origin_kind,
+        })
+    } else {
+        None
+    };
+
     FabushiMomentPublishRequest {
         author_kind: author_kind_to_dto(post.author_kind),
         author_bot_id: post.author_bot_id,
@@ -292,6 +375,11 @@ pub fn publish_request_from_feed_post_with_visibility(
         tags: post.tags.clone(),
         source_origin: origin_to_dto(post.moment_origin),
         visibility,
+        butler_archetype,
+        commitment_id,
+        coalesce_key,
+        action_prompt,
+        candidate_hints,
     }
 }
 
@@ -1602,21 +1690,28 @@ impl super::workspace::CommunityWorkspace {
                             &post_for_remote,
                             composer_visibility,
                         );
-                        if let Ok(resp) = client
+                        match client
                             .fabushi_moments_publish_with_id_with_active_token(Some(&local_id), &req)
                             .await
                         {
-                            let remote_post = feed_post_from_moment_dto(resp.post);
-                            let remote_id = remote_post.id.clone();
-                            if !reconcile_published_moment_in_store(
-                                &svc_bg,
-                                &local_id,
-                                &uploaded_local_media,
-                                remote_post,
-                            ) {
-                                let _ = client
-                                    .fabushi_moments_delete_with_active_token(&remote_id)
-                                    .await;
+                            Ok(resp) => {
+                                let remote_post = feed_post_from_moment_dto(resp.post);
+                                let remote_id = remote_post.id.clone();
+                                if !reconcile_published_moment_in_store(
+                                    &svc_bg,
+                                    &local_id,
+                                    &uploaded_local_media,
+                                    remote_post,
+                                ) {
+                                    let _ = client
+                                        .fabushi_moments_delete_with_active_token(&remote_id)
+                                        .await;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[MomentsSync] Failed syncing locally composed moment {local_id} to /api/v1/fabushi/moments: {err}"
+                                );
                             }
                         }
                     });
@@ -1976,6 +2071,117 @@ impl super::workspace::CommunityWorkspace {
                     .await;
             });
         }
+    }
+
+    pub(super) fn record_proactive_feedback_for_post(
+        &self,
+        post_id: &str,
+        feedback: fabushi_harness::ProactiveFeedbackKind,
+        suppress_days: Option<u32>,
+    ) {
+        let Some(ref proactive) = self.proactive_service else {
+            return;
+        };
+        let owned_fallback;
+        let post: &FeedPost = if let Some(found) = self
+            .state
+            .moments
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+        {
+            found
+        } else if let Some(found) = self
+            .feed_service
+            .as_ref()
+            .and_then(|svc| svc.get_post(post_id).ok().flatten())
+        {
+            owned_fallback = found;
+            &owned_fallback
+        } else {
+            return;
+        };
+        let bot_id = post
+            .author_bot_id
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
+            .or_else(|| {
+                post.author_id
+                    .as_deref()
+                    .and_then(super::moments_state::parse_bot_id_from_actor_id)
+                    .map(|id| id.to_string())
+            })
+            .unwrap_or_else(|| "777000".to_string());
+        let commitment_id = infer_commitment_id_from_post(post);
+        let category_key = post
+            .dedup_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| infer_butler_archetype_from_post(post))
+            .or_else(|| {
+                post.tags
+                    .first()
+                    .map(|t| t.trim().trim_start_matches('#').to_string())
+                    .filter(|t| !t.is_empty())
+            });
+        let _ = proactive.record_feedback(
+            &bot_id,
+            commitment_id.as_deref(),
+            post.dedup_key.as_deref(),
+            category_key.as_deref(),
+            feedback,
+            suppress_days,
+        );
+    }
+
+    /// 1-tap `[以后少发这类]` butler feedback: suppresses this category in `FabushiProactiveService`,
+    /// records a negative signal in `UserInterestProfile`, and immediately dismisses the card.
+    pub(super) fn submit_butler_moment_less_like_this(
+        &mut self,
+        post_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.record_proactive_feedback_for_post(
+            &post_id,
+            fabushi_harness::ProactiveFeedbackKind::MutedTopic,
+            Some(7),
+        );
+        let primary_tag = self
+            .state
+            .moments
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .and_then(|p| p.tags.first())
+            .map(|t| t.trim().trim_start_matches('#').to_string())
+            .filter(|t| !t.is_empty());
+        if let (Some(svc), Some(tag)) = (self.feed_service.clone(), primary_tag) {
+            let _ = svc.record_moment_feedback(
+                &post_id,
+                MomentFeedbackKind::MuteTopic { topic: tag },
+                Some("butler_less_like_this"),
+            );
+        }
+        self.submit_moment_feedback(
+            post_id,
+            MomentFeedbackKind::NotInterested,
+            Some("butler_less_like_this".to_string()),
+            cx,
+        );
+    }
+
+    pub(super) fn trigger_organize_living_moments_now(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.state.moments.butler_status.is_organizing || self.state.editorial.is_generating {
+            return;
+        }
+        self.state.moments.butler_status.is_organizing = true;
+        self.state.moments.close_transient_popovers();
+        self.emit_action(
+            super::state::CommunityWorkspaceAction::OrganizeLivingMomentsNow,
+            cx,
+        );
     }
 
     pub(super) fn unmute_moment_topic(&mut self, topic: String, cx: &mut gpui::Context<Self>) {
@@ -2974,6 +3180,56 @@ mod tests {
         assert_eq!(req.source_origin, FabushiMomentOriginDto::BotAutonomous);
         assert_eq!(req.media.len(), 1);
         assert_eq!(req.tags, vec!["rust"]);
+        assert!(
+            req.candidate_hints
+                .as_ref()
+                .is_some_and(|h| h.local_gate_verified),
+            "bot moments must populate local_gate_verified candidate hints for server sync"
+        );
+    }
+
+    #[test]
+    fn butler_moment_archetype_commitment_and_coalesce_roundtrip() {
+        let dto = FabushiMomentPostDto {
+            id: "fpost_butler_1".into(),
+            title: "CI 构建已通过".into(),
+            body: "Release workflow finished cleanly in 42s.".into(),
+            author_id: Some("bot:777000".into()),
+            author_name: "Fabushi".into(),
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(777_000),
+            tags: vec!["ci".into()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            action_prompt: Some("帮我核对发布包并准备发版".into()),
+            butler_archetype: Some("milestone_artifact".into()),
+            commitment_id: Some("pcmt_42".into()),
+            coalesce_key: Some("ci:release-main".into()),
+            ..Default::default()
+        };
+        let post = feed_post_from_moment_dto(dto);
+        assert_eq!(post.category, "milestone_artifact");
+        assert_eq!(post.dedup_key.as_deref(), Some("ci:release-main"));
+        assert_eq!(post.source_origin.as_deref(), Some("butler_proactive"));
+        assert_eq!(
+            infer_butler_archetype_from_post(&post).as_deref(),
+            Some("milestone_artifact")
+        );
+        assert_eq!(
+            infer_commitment_id_from_post(&post).as_deref(),
+            Some("pcmt_42")
+        );
+
+        let req = publish_request_from_feed_post(&post);
+        assert_eq!(req.butler_archetype.as_deref(), Some("milestone_artifact"));
+        assert_eq!(req.commitment_id.as_deref(), Some("pcmt_42"));
+        assert_eq!(req.coalesce_key.as_deref(), Some("ci:release-main"));
+        assert_eq!(
+            req.action_prompt.as_deref(),
+            Some("帮我核对发布包并准备发版")
+        );
+        assert!(req.candidate_hints.as_ref().is_some_and(|h| {
+            h.local_gate_verified && h.origin_kind.as_deref() == Some("butler_proactive")
+        }));
     }
 
     #[test]

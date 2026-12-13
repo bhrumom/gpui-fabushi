@@ -287,7 +287,14 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let trimmed = data.trim().to_string();
-        if trimmed.is_empty() || self.session_sync.session_token.is_none() {
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(rest) = trimmed.strip_prefix("fabushi_proactive:") {
+            self.handle_proactive_callback_button(cid, msg_id, rest.to_string(), cx);
+            return;
+        }
+        if self.session_sync.session_token.is_none() {
             return;
         }
         // Server's `/callback` handler unconditionally runs cloud `handle_ai_bot_reply` for any

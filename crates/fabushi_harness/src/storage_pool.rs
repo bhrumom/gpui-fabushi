@@ -233,6 +233,16 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> 
         tx.pragma_update(None, "user_version", 11u32)?;
         tx.commit()?;
     }
+    if current < 12 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::proactive::schema::migrate_v12(&tx)?;
+        tx.pragma_update(None, "user_version", 12u32)?;
+        tx.commit()?;
+    }
+    crate::proactive::schema::recover_stale_evaluating_on_conn(
+        conn,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
     Ok(())
 }
 

@@ -54,6 +54,7 @@ pub struct FabushiScheduler {
     concurrency: Arc<Semaphore>,
     executor: Arc<Mutex<Option<Arc<dyn JobExecutor>>>>,
     job_executors: Arc<Mutex<HashMap<String, Arc<dyn JobExecutor>>>>,
+    prefix_executors: Arc<Mutex<Vec<(String, Arc<dyn JobExecutor>)>>>,
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
     cancel: Mutex<CancellationToken>,
     loop_handle: Mutex<Option<JoinHandle<()>>>,
@@ -71,6 +72,7 @@ impl FabushiScheduler {
             concurrency,
             executor: Arc::new(Mutex::new(None)),
             job_executors: Arc::new(Mutex::new(HashMap::new())),
+            prefix_executors: Arc::new(Mutex::new(Vec::new())),
             watchers: Mutex::new(HashMap::new()),
             cancel: Mutex::new(CancellationToken::new()),
             loop_handle: Mutex::new(None),
@@ -87,8 +89,7 @@ impl FabushiScheduler {
     }
 
     /// Registers a job-specific [`JobExecutor`] routed strictly to `job_id`, taking precedence
-    /// over the default executor so independent subsystems (e.g. workflows + autonomous feed)
-    /// can share a single `FabushiScheduler` without stealing each other's jobs.
+    /// over prefix and default executors so independent subsystems share one `FabushiScheduler`.
     pub fn register_job_executor(
         &self,
         job_id: impl Into<String>,
@@ -97,11 +98,33 @@ impl FabushiScheduler {
         self.job_executors.lock().insert(job_id.into(), executor);
     }
 
-    fn resolve_executor_for_job(&self, job_id: &str) -> Option<Arc<dyn JobExecutor>> {
-        if let Some(specific) = self.job_executors.lock().get(job_id).cloned() {
-            return Some(specific);
+    /// Registers a prefix-matched [`JobExecutor`] invoked for any `job_id` starting with `prefix`
+    /// when no exact `job_id` executor matches (longest registered prefix wins).
+    pub fn register_job_executor_prefix(
+        &self,
+        prefix: impl Into<String>,
+        executor: Arc<dyn JobExecutor>,
+    ) {
+        let prefix = prefix.into();
+        if prefix.is_empty() {
+            return;
         }
-        self.executor.lock().clone()
+        let mut guard = self.prefix_executors.lock();
+        if let Some(existing) = guard.iter_mut().find(|(p, _)| p == &prefix) {
+            existing.1 = executor;
+        } else {
+            guard.push((prefix, executor));
+            guard.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        }
+    }
+
+    fn resolve_executor_for_job(&self, job_id: &str) -> Option<Arc<dyn JobExecutor>> {
+        resolve_executor_from_maps(
+            job_id,
+            &self.job_executors,
+            &self.prefix_executors,
+            &self.executor,
+        )
     }
 
     /// Persists or updates a scheduled job and wakes the timing wheel immediately.
@@ -399,6 +422,7 @@ impl FabushiScheduler {
         let sem = Arc::clone(&self.concurrency);
         let default_executor = Arc::clone(&self.executor);
         let job_executors = Arc::clone(&self.job_executors);
+        let prefix_executors = Arc::clone(&self.prefix_executors);
 
         let task = tokio::spawn(async move {
             let mut consecutive_db_errors: u32 = 0;
@@ -477,11 +501,12 @@ impl FabushiScheduler {
                                 break;
                             };
                             let db_c = Arc::clone(&state_db);
-                            let exec_opt = job_executors
-                                .lock()
-                                .get(&job.job_id)
-                                .cloned()
-                                .or_else(|| default_executor.lock().clone());
+                            let exec_opt = resolve_executor_from_maps(
+                                &job.job_id,
+                                &job_executors,
+                                &prefix_executors,
+                                &default_executor,
+                            );
                             let wake_c = Arc::clone(&wake);
                             tokio::spawn(async move {
                                 let _guard = PermitWakeGuard {
@@ -638,6 +663,25 @@ impl FabushiScheduler {
             }
         }
     }
+}
+
+fn resolve_executor_from_maps(
+    job_id: &str,
+    exact: &Mutex<HashMap<String, Arc<dyn JobExecutor>>>,
+    prefixes: &Mutex<Vec<(String, Arc<dyn JobExecutor>)>>,
+    default_exec: &Mutex<Option<Arc<dyn JobExecutor>>>,
+) -> Option<Arc<dyn JobExecutor>> {
+    if let Some(specific) = exact.lock().get(job_id).cloned() {
+        return Some(specific);
+    }
+    if let Some((_, matched)) = prefixes
+        .lock()
+        .iter()
+        .find(|(prefix, _)| job_id.starts_with(prefix.as_str()))
+    {
+        return Some(Arc::clone(matched));
+    }
+    default_exec.lock().clone()
 }
 
 fn validate_job_identity(job_id: &str, name: &str) -> Result<(), SchedulerError> {

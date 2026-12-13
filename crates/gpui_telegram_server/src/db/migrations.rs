@@ -152,6 +152,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             69,
             crate::db::scenes_store::MIGRATION_V69_SCENES_BOT_BINDING_AND_CLEANUP,
         ),
+        (
+            70,
+            crate::db::moments_store::MIGRATION_V70_MOMENTS_PROACTIVE_BUTLER,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

@@ -2,37 +2,33 @@
 //! parity in `AppShell::send_rich_text_options`.
 
 #[test]
-fn test_ask_bot_publish_moment_prefills_composer_instead_of_auto_sending() {
+fn test_ask_bot_publish_moment_executes_living_reflection_directly_in_moments() {
     let src = include_str!("../src/views/app_shell/shell_community.rs");
     let start = src
         .find("CommunityWorkspaceAction::AskBotPublishMoment")
         .expect("AskBotPublishMoment handler must exist in shell_community.rs");
     let end = src[start..]
-        .find("pub fn handle_feed_internal_deep_link")
+        .find("CommunityWorkspaceAction::PlayMomentsMusic")
         .map(|offset| start + offset)
-        .expect("handle_feed_internal_deep_link must follow AskBotPublishMoment");
+        .expect("PlayMomentsMusic must follow AskBotPublishMoment");
     let handler = &src[start..end];
 
     assert!(
-        !handler.contains("send_rich_text_options("),
-        "AskBotPublishMoment must NOT auto-send via send_rich_text_options; it must let the user review and click Send"
+        !handler.contains("send_rich_text_options(")
+            && !handler.contains("append_outgoing_text(")
+            && !handler.contains("leave_community_panel_if_active("),
+        "AskBotPublishMoment must stay in Moments and never kick the user back to chat or send chat spam"
     );
     assert!(
-        !handler.contains("append_outgoing_text(")
-            && !handler.contains("append_non_composer_outgoing_text("),
-        "AskBotPublishMoment must NOT auto-dispatch outgoing chat messages"
+        handler.contains("self.run_living_moments_organize_pass(Some((bot_user_id, bot_name)), cx)"),
+        "AskBotPublishMoment must execute immediate living Moments reflection for the selected bot"
     );
     assert!(
-        handler.contains("c.set_text(prompt)"),
-        "AskBotPublishMoment must prefill the preset summary prompt into self.composer"
-    );
-    assert!(
-        handler.contains("self.set_composer_focused(true, cx)"),
-        "AskBotPublishMoment must focus the chat composer so the user can edit or send immediately"
-    );
-    assert!(
-        handler.contains("bump_draft_op_gen_and_clear_in_flight(cid)"),
-        "AskBotPublishMoment must bump draft op gen so async draft hydration cannot clobber the prefilled prompt"
+        src.contains("proactive_service.run_due_commitments()")
+            && src.contains("proactive_service")
+            && src.contains("run_dreaming_now(")
+            && src.contains("feed_service_bg.generate_now("),
+        "run_living_moments_organize_pass must run real proactive commitments, dreaming consolidation, and feed generation"
     );
 }
 
@@ -54,11 +50,13 @@ fn test_send_rich_text_options_respects_local_fabushi_bot_mode() {
         "send_rich_text_options must resolve local Fabushi Bot targets just like append_outgoing_text"
     );
     assert!(
-        body.contains("let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;"),
+        body.contains("let skip_server_bot_reply =")
+            && body.contains("|| local_bot_target.is_some()")
+            && body.contains("|| run_local_group;"),
         "send_rich_text_options must set skip_server_bot_reply when a local Fabushi Bot target is active"
     );
     assert!(
-        body.contains("s.spawn_local_fabushi_turn_in_thread("),
+        body.contains("s.spawn_local_fabushi_turn_or_wait_bootstrap_in_thread("),
         "send_rich_text_options must dispatch the local Fabushi Bot turn instead of falling through to server reply"
     );
 }

@@ -330,6 +330,26 @@ CREATE INDEX IF NOT EXISTS idx_fabushi_moments_feedback_viewer
     ON fabushi_moments_viewer_feedback(viewer_user_id, hidden, not_interested);
 "#;
 
+/// Additive SQLite migration V70 adding proactive butler metadata, commitment linkage,
+/// 24h coalescing keys, and action prompts onto `fabushi_moments_posts`.
+pub const MIGRATION_V70_MOMENTS_PROACTIVE_BUTLER: &str = r#"
+ALTER TABLE fabushi_moments_posts ADD COLUMN butler_archetype TEXT;
+ALTER TABLE fabushi_moments_posts ADD COLUMN commitment_id TEXT;
+ALTER TABLE fabushi_moments_posts ADD COLUMN coalesce_key TEXT;
+ALTER TABLE fabushi_moments_posts ADD COLUMN action_prompt TEXT;
+CREATE INDEX IF NOT EXISTS idx_fabushi_moments_posts_coalesce
+    ON fabushi_moments_posts(owner_user_id, author_id, coalesce_key, created_at_ms DESC)
+    WHERE deleted_at_ms IS NULL AND coalesce_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_fabushi_moments_posts_archetype
+    ON fabushi_moments_posts(butler_archetype, created_at_ms DESC)
+    WHERE deleted_at_ms IS NULL AND butler_archetype IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_fabushi_moments_posts_commitment
+    ON fabushi_moments_posts(commitment_id, created_at_ms DESC)
+    WHERE deleted_at_ms IS NULL AND commitment_id IS NOT NULL;
+"#;
+
+const SERVER_MOMENTS_COALESCE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+
 /// Persisted per-viewer feedback state for a server Moment post.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerMomentViewerFeedback {
@@ -358,7 +378,7 @@ pub struct ServerMomentActor {
 }
 
 /// Sanitized input for creating or idempotently upserting a server Moment post.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ServerMomentPostInput {
     pub id: Option<String>,
     pub owner_user_id: i64,
@@ -380,6 +400,10 @@ pub struct ServerMomentPostInput {
     pub moderation_summary: Option<String>,
     pub moderation_model: Option<String>,
     pub moderation_sha256: Option<String>,
+    pub butler_archetype: Option<String>,
+    pub commitment_id: Option<String>,
+    pub coalesce_key: Option<String>,
+    pub action_prompt: Option<String>,
 }
 
 /// Sanitized input for adding an inline Moment comment or reply.
@@ -393,11 +417,13 @@ pub struct ServerMomentCommentInput {
 }
 
 /// Query filter for listing Moments visible to a viewer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ServerMomentListQuery {
     pub viewer_user_id: i64,
     pub author_id: Option<String>,
     pub author_bot_id: Option<i64>,
+    pub butler_archetype: Option<String>,
+    pub commitment_id: Option<String>,
     pub limit: usize,
 }
 
@@ -479,6 +505,10 @@ fn row_to_post_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMomentPos
     let vis_raw: String = row.get(15)?;
     let moderation_status: Option<String> = row.get(16)?;
     let moderation_summary: Option<String> = row.get(17)?;
+    let butler_archetype: Option<String> = row.get(18)?;
+    let commitment_id: Option<String> = row.get(19)?;
+    let coalesce_key: Option<String> = row.get(20)?;
+    let action_prompt: Option<String> = row.get(21)?;
 
     let author_kind = parse_author_kind(&author_kind_raw);
     let source_origin = parse_origin(&source_origin_raw);
@@ -491,12 +521,15 @@ fn row_to_post_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMomentPos
         FabushiMomentAuthorKindDto::SystemEditorial => "✨",
     }
     .to_string();
-    let category = match source_origin {
-        FabushiMomentOriginDto::BotAutonomous => "insight",
-        FabushiMomentOriginDto::BotUserRequested | FabushiMomentOriginDto::Manual => "moment",
-        FabushiMomentOriginDto::EditorialCurated => "general",
-    }
-    .to_string();
+    let category = match butler_archetype.as_deref() {
+        Some(arch) if !arch.trim().is_empty() => arch.trim().to_string(),
+        _ => match source_origin {
+            FabushiMomentOriginDto::BotAutonomous => "insight",
+            FabushiMomentOriginDto::BotUserRequested | FabushiMomentOriginDto::Manual => "moment",
+            FabushiMomentOriginDto::EditorialCurated => "general",
+        }
+        .to_string(),
+    };
     let trigger_kind = match source_origin {
         FabushiMomentOriginDto::Manual => "user_created",
         FabushiMomentOriginDto::BotAutonomous | FabushiMomentOriginDto::BotUserRequested => {
@@ -517,7 +550,7 @@ fn row_to_post_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMomentPos
         preview_cards: Vec::new(),
         action_kind: "discuss".to_string(),
         action_label: "讨论".to_string(),
-        action_prompt: None,
+        action_prompt,
         deadline_at_ms: None,
         is_read: true,
         is_liked: false,
@@ -546,6 +579,10 @@ fn row_to_post_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMomentPos
             .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
         moderation_status,
         moderation_summary,
+        butler_archetype,
+        commitment_id,
+        coalesce_key,
+        candidate_hints: None,
     })
 }
 
@@ -631,7 +668,8 @@ fn row_to_profile_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<FabushiMoment
 const POST_SELECT_COLS: &str = "id, author_id, author_kind, author_name, author_bot_id, \
     author_avatar_shape, author_avatar_color, author_avatar_url, title, body, \
     media_json, tags_json, source_origin, created_at_ms, updated_at_ms, \
-    visibility, moderation_status, moderation_summary";
+    visibility, moderation_status, moderation_summary, \
+    butler_archetype, commitment_id, coalesce_key, action_prompt";
 
 fn build_placeholders(count: usize) -> String {
     (1..=count)
@@ -884,6 +922,24 @@ impl ServerDatabase {
         if let Some(bot_id) = query.author_bot_id {
             filter_bound.push(SqlValue::Integer(bot_id));
             clauses.push(format!("author_bot_id = ?{}", filter_bound.len()));
+        }
+        if let Some(arch) = query
+            .butler_archetype
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            filter_bound.push(SqlValue::Text(arch.to_string()));
+            clauses.push(format!("butler_archetype = ?{}", filter_bound.len()));
+        }
+        if let Some(cid) = query
+            .commitment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            filter_bound.push(SqlValue::Text(cid.to_string()));
+            clauses.push(format!("commitment_id = ?{}", filter_bound.len()));
         }
         if query.viewer_user_id > 0 {
             filter_bound.push(SqlValue::Integer(query.viewer_user_id));
@@ -1172,6 +1228,30 @@ impl ServerDatabase {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let butler_archetype = input
+            .butler_archetype
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>());
+        let commitment_id = input
+            .commitment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect::<String>());
+        let coalesce_key = input
+            .coalesce_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(160).collect::<String>());
+        let action_prompt = input
+            .action_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(400).collect::<String>());
         let viewer_actor_id = format!("user:{}", input.owner_user_id);
 
         self.pool.with_transaction(|tx| {
@@ -1212,7 +1292,11 @@ impl ServerDatabase {
                              moderation_summary = COALESCE(?12, moderation_summary),
                              moderation_model = COALESCE(?13, moderation_model),
                              moderation_sha256 = COALESCE(?14, moderation_sha256),
-                             updated_at_ms = ?15
+                             updated_at_ms = ?15,
+                             butler_archetype = COALESCE(?16, butler_archetype),
+                             commitment_id = COALESCE(?17, commitment_id),
+                             coalesce_key = COALESCE(?18, coalesce_key),
+                             action_prompt = COALESCE(?19, action_prompt)
                          WHERE id = ?1",
                         params![
                             post_id,
@@ -1230,12 +1314,86 @@ impl ServerDatabase {
                             input.moderation_model,
                             input.moderation_sha256,
                             now_ms,
+                            butler_archetype,
+                            commitment_id,
+                            coalesce_key,
+                            action_prompt,
                         ],
                     )
                     .map_db()?;
                     return fetch_single_post_conn(tx, post_id, Some(&viewer_actor_id))?.ok_or_else(
                         || TelegramError::Database("Failed to reload upserted Moment".to_string()),
                     );
+                }
+            }
+
+            // 24h in-place coalescing on `(owner_user_id, author_id, coalesce_key)` for living
+            // butler milestone/status cards (preserves post id, created_at_ms, likes, and comments).
+            if let Some(ref ck) = coalesce_key {
+                let coalesce_since_ms = now_ms.saturating_sub(SERVER_MOMENTS_COALESCE_WINDOW_MS);
+                let existing_coalesce_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id
+                         FROM fabushi_moments_posts
+                         WHERE owner_user_id = ?1
+                           AND author_id = ?2
+                           AND coalesce_key = ?3
+                           AND deleted_at_ms IS NULL
+                           AND created_at_ms >= ?4
+                         ORDER BY created_at_ms DESC, id DESC
+                         LIMIT 1",
+                        params![input.owner_user_id, input.author_id, ck, coalesce_since_ms],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_db()?;
+                if let Some(target_id) = existing_coalesce_id {
+                    tx.execute(
+                        "UPDATE fabushi_moments_posts
+                         SET author_name = ?2,
+                             author_avatar_shape = ?3,
+                             author_avatar_color = ?4,
+                             author_avatar_url = ?5,
+                             title = ?6,
+                             body = ?7,
+                             media_json = ?8,
+                             tags_json = ?9,
+                             visibility = ?10,
+                             moderation_status = ?11,
+                             moderation_summary = COALESCE(?12, moderation_summary),
+                             moderation_model = COALESCE(?13, moderation_model),
+                             moderation_sha256 = COALESCE(?14, moderation_sha256),
+                             updated_at_ms = ?15,
+                             butler_archetype = COALESCE(?16, butler_archetype),
+                             commitment_id = COALESCE(?17, commitment_id),
+                             action_prompt = COALESCE(?18, action_prompt)
+                         WHERE id = ?1",
+                        params![
+                            target_id,
+                            input.author_name,
+                            input.author_avatar_shape,
+                            input.author_avatar_color,
+                            input.author_avatar_url,
+                            input.title,
+                            input.body,
+                            media_json,
+                            tags_json,
+                            input.visibility.as_str(),
+                            input.moderation_status,
+                            input.moderation_summary,
+                            input.moderation_model,
+                            input.moderation_sha256,
+                            now_ms,
+                            butler_archetype,
+                            commitment_id,
+                            action_prompt,
+                        ],
+                    )
+                    .map_db()?;
+                    return fetch_single_post_conn(tx, &target_id, Some(&viewer_actor_id))?
+                        .ok_or_else(|| {
+                            TelegramError::Database("Failed to reload coalesced Moment".to_string())
+                        });
                 }
             }
 
@@ -1321,13 +1479,15 @@ impl ServerDatabase {
                     author_avatar_shape, author_avatar_color, author_avatar_url,
                     title, body, media_json, tags_json, source_origin,
                     created_at_ms, updated_at_ms, deleted_at_ms,
-                    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256
+                    visibility, moderation_status, moderation_summary, moderation_model, moderation_sha256,
+                    butler_archetype, commitment_id, coalesce_key, action_prompt
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13, ?14,
                     ?15, ?16, NULL,
-                    ?17, ?18, ?19, ?20, ?21
+                    ?17, ?18, ?19, ?20, ?21,
+                    ?22, ?23, ?24, ?25
                  )",
                 params![
                     post_id,
@@ -1351,6 +1511,10 @@ impl ServerDatabase {
                     input.moderation_summary,
                     input.moderation_model,
                     input.moderation_sha256,
+                    butler_archetype,
+                    commitment_id,
+                    coalesce_key,
+                    action_prompt,
                 ],
             )
             .map_db()?;
@@ -1911,6 +2075,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .expect("insert alice post");
 
@@ -1936,6 +2101,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .expect("insert bob bot post");
 
@@ -1974,6 +2140,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: None,
                 limit: 60,
+                ..Default::default()
             })
             .expect("list for viewer 303");
         assert_eq!(all_for_303.total, 2);
@@ -1997,6 +2164,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: Some(600_001),
                 limit: 60,
+                ..Default::default()
             })
             .expect("filter by bot");
         assert_eq!(bot_only.total, 1);
@@ -2029,6 +2197,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .expect("insert fixed id");
         assert_eq!(p1.id, "fpost_fixed_1");
@@ -2056,6 +2225,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .expect("idempotent update by owner");
         assert_eq!(p2.body, "Updated body");
@@ -2084,6 +2254,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .expect_err("must reject foreign overwrite");
         assert!(matches!(err, TelegramError::PermissionDenied(_)));
@@ -2124,6 +2295,7 @@ mod tests {
             moderation_summary: None,
             moderation_model: None,
             moderation_sha256: None,
+            ..Default::default()
         };
         let first = db.upsert_moment_post(&bot_input).expect("first bot post");
         let second = db.upsert_moment_post(&bot_input).expect("dedup bot post");
@@ -2215,6 +2387,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .expect("insert 777 post");
 
@@ -2277,6 +2450,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: None,
                 limit: 20,
+                ..Default::default()
             })
             .expect("list for 101");
         let prof_101 = list_101
@@ -2293,6 +2467,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: None,
                 limit: 20,
+                ..Default::default()
             })
             .expect("list for 202");
         let prof_202 = list_202
@@ -2329,6 +2504,7 @@ mod tests {
             moderation_summary: None,
             moderation_model: None,
             moderation_sha256: None,
+            ..Default::default()
         };
 
         // 1. Brand-new explicit `?id=` MUST NOT bypass 7-day BotAutonomous dedup!
@@ -2374,6 +2550,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: None,
                 limit: 20,
+                ..Default::default()
             })
             .unwrap();
         assert!(list_101.posts.iter().any(|p| p.id == p1.id));
@@ -2384,6 +2561,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: None,
                 limit: 20,
+                ..Default::default()
             })
             .unwrap();
         assert!(
@@ -2414,6 +2592,7 @@ mod tests {
                 moderation_summary: None,
                 moderation_model: None,
                 moderation_sha256: None,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2437,6 +2616,7 @@ mod tests {
                 author_id: None,
                 author_bot_id: None,
                 limit: 20,
+                ..Default::default()
             })
             .unwrap();
         assert!(!after_202.posts.iter().any(|p| p.id == pub_post.id));
@@ -2447,8 +2627,125 @@ mod tests {
                 author_id: None,
                 author_bot_id: None,
                 limit: 20,
+                ..Default::default()
             })
             .unwrap();
         assert!(after_101.posts.iter().any(|p| p.id == pub_post.id));
+    }
+
+    #[test]
+    fn v70_moments_butler_fields_coalescing_and_filtering() {
+        let db = ServerDatabase::open_in_memory().expect("open in-memory db");
+
+        let v70_applied: bool = db
+            .pool()
+            .with_reader(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _schema_migrations WHERE version = 70)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_db()
+            })
+            .expect("query v70 migration");
+        assert!(v70_applied);
+
+        let first = db
+            .upsert_moment_post(&ServerMomentPostInput {
+                owner_user_id: 101,
+                author_id: OFFICIAL_DEFAULT_BOT_ACTOR_ID.to_string(),
+                author_kind: FabushiMomentAuthorKindDto::Bot,
+                author_name: "Fabushi Butler".to_string(),
+                author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                title: "Release v2.62.0: Step 1".to_string(),
+                body: "macOS artifact signed and verified.".to_string(),
+                tags: vec!["release".to_string()],
+                source_origin: FabushiMomentOriginDto::BotAutonomous,
+                visibility: gpui_telegram_proto::ContentVisibility::Private,
+                moderation_status: "private_exempt".to_string(),
+                butler_archetype: Some("milestone_artifact".to_string()),
+                commitment_id: Some("pcmt_rel_262".to_string()),
+                coalesce_key: Some("release:v2.62.0".to_string()),
+                action_prompt: Some("Inspect release checklist".to_string()),
+                ..Default::default()
+            })
+            .expect("insert first coalesced moment");
+        assert_eq!(first.butler_archetype.as_deref(), Some("milestone_artifact"));
+        assert_eq!(first.commitment_id.as_deref(), Some("pcmt_rel_262"));
+        assert_eq!(first.coalesce_key.as_deref(), Some("release:v2.62.0"));
+        assert_eq!(first.action_prompt.as_deref(), Some("Inspect release checklist"));
+
+        // Second publish with same `(owner_user_id, author_id, coalesce_key)` within 24h coalesces in-place.
+        let second = db
+            .upsert_moment_post(&ServerMomentPostInput {
+                owner_user_id: 101,
+                author_id: OFFICIAL_DEFAULT_BOT_ACTOR_ID.to_string(),
+                author_kind: FabushiMomentAuthorKindDto::Bot,
+                author_name: "Fabushi Butler".to_string(),
+                author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                title: "Release v2.62.0: All Platforms Ready".to_string(),
+                body: "macOS, Linux, and Windows bundles passed verification.".to_string(),
+                tags: vec!["release".to_string()],
+                source_origin: FabushiMomentOriginDto::BotAutonomous,
+                visibility: gpui_telegram_proto::ContentVisibility::Private,
+                moderation_status: "private_exempt".to_string(),
+                butler_archetype: Some("milestone_artifact".to_string()),
+                commitment_id: Some("pcmt_rel_262".to_string()),
+                coalesce_key: Some("release:v2.62.0".to_string()),
+                action_prompt: Some("Trigger publish".to_string()),
+                ..Default::default()
+            })
+            .expect("coalesce second moment");
+        assert_eq!(second.id, first.id, "must coalesce onto existing card id");
+        assert_eq!(second.title, "Release v2.62.0: All Platforms Ready");
+        assert_eq!(
+            second.body,
+            "macOS, Linux, and Windows bundles passed verification."
+        );
+        assert_eq!(second.action_prompt.as_deref(), Some("Trigger publish"));
+
+        // Different owner using the same coalesce_key must get a separate isolated card.
+        let other_owner = db
+            .upsert_moment_post(&ServerMomentPostInput {
+                owner_user_id: 202,
+                author_id: OFFICIAL_DEFAULT_BOT_ACTOR_ID.to_string(),
+                author_kind: FabushiMomentAuthorKindDto::Bot,
+                author_name: "Fabushi Butler".to_string(),
+                author_bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                title: "User 202 Release".to_string(),
+                body: "Isolated card for user 202.".to_string(),
+                source_origin: FabushiMomentOriginDto::BotAutonomous,
+                visibility: gpui_telegram_proto::ContentVisibility::Private,
+                moderation_status: "private_exempt".to_string(),
+                butler_archetype: Some("sleep_reflection".to_string()),
+                commitment_id: Some("pcmt_other".to_string()),
+                coalesce_key: Some("release:v2.62.0".to_string()),
+                ..Default::default()
+            })
+            .expect("insert isolated owner 202 moment");
+        assert_ne!(other_owner.id, first.id);
+
+        // Filter by butler_archetype and commitment_id.
+        let filtered_milestone = db
+            .list_moments(&ServerMomentListQuery {
+                viewer_user_id: 101,
+                butler_archetype: Some("milestone_artifact".to_string()),
+                commitment_id: Some("pcmt_rel_262".to_string()),
+                limit: 20,
+                ..Default::default()
+            })
+            .expect("filter by archetype + commitment");
+        assert_eq!(filtered_milestone.total, 1);
+        assert_eq!(filtered_milestone.posts[0].id, first.id);
+
+        let filtered_empty = db
+            .list_moments(&ServerMomentListQuery {
+                viewer_user_id: 101,
+                butler_archetype: Some("sleep_reflection".to_string()),
+                limit: 20,
+                ..Default::default()
+            })
+            .expect("filter by unmatched archetype");
+        assert_eq!(filtered_empty.total, 0);
     }
 }

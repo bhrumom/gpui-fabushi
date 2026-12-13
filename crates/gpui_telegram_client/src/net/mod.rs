@@ -24,6 +24,7 @@ pub mod integrations_client;
 pub mod m2_dtos;
 pub mod moments_client;
 pub mod orca_client;
+pub mod proactive_client;
 pub mod proxy;
 pub mod scenes_client;
 pub mod shop_client;
@@ -262,11 +263,23 @@ pub use fabushi_client::{FabushiClient, FabushiClientError};
 pub use moments_client::MomentsClient;
 pub use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentAddCommentRequest, FabushiMomentAddCommentResponse, FabushiMomentAuthorKindDto,
-    FabushiMomentCommentDto, FabushiMomentDeleteResponse, FabushiMomentLikeDto,
-    FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto, FabushiMomentProfileDto,
-    FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
-    FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
+    FabushiMomentCandidateHintsDto, FabushiMomentCommentDto, FabushiMomentDeleteResponse,
+    FabushiMomentFeedbackKindDto, FabushiMomentFeedbackRequest, FabushiMomentFeedbackResponse,
+    FabushiMomentLikeDto, FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto,
+    FabushiMomentProfileDto, FabushiMomentProfileResponse, FabushiMomentProfileSummaryDto,
+    FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest, FabushiMomentPublishResponse,
+    FabushiMomentRankModeDto, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
     FabushiMomentsListResponse,
+};
+pub use proactive_client::ProactiveClient;
+pub use gpui_telegram_proto::fabushi_proactive_contracts::{
+    FABUSHI_PROACTIVE_API_PREFIX, FabushiProactiveBudgetDto, FabushiProactiveCheckRunDto,
+    FabushiProactiveCommitmentDto, FabushiProactiveCommitmentResponse,
+    FabushiProactiveCreateRequest, FabushiProactiveDreamingResponse,
+    FabushiProactiveFeedbackRequest, FabushiProactiveFeedbackResponse,
+    FabushiProactiveListResponse, FabushiProactivePolicyDto, FabushiProactivePolicyResponse,
+    FabushiProactiveProbeDto, FabushiProactiveSnoozeRequest, FabushiProactiveStatusResponse,
+    FabushiProactiveTriggerResponse,
 };
 pub use scenes_client::ScenesClient;
 pub use gpui_telegram_proto::fabushi_scenes_contracts::{

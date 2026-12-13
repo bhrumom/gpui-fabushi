@@ -2682,15 +2682,20 @@ async fn feed_generate_post(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     match ws.feed.generate_now(topic, FeedTriggerKind::OnDemand).await {
-        Ok(FeedGenerationOutcome::Created { post }) => created_json(FabushiFeedGenerateResponse {
-            outcome: "created".to_string(),
-            post: Some(feed_post_to_dto(hydrate_feed_post_with_live_bot(
-                &state,
-                auth.user_id,
-                post,
-            ))),
-            reason: None,
-        }),
+        Ok(FeedGenerationOutcome::Created { post }) => {
+            let hydrated = hydrate_feed_post_with_live_bot(&state, auth.user_id, post);
+            crate::routes::fabushi_moments::persist_harness_feed_post_to_server_moments_with_feed(
+                &state.db,
+                Some(auth.user_id.0 as i64),
+                Some(ws.feed.as_ref()),
+                &hydrated,
+            );
+            created_json(FabushiFeedGenerateResponse {
+                outcome: "created".to_string(),
+                post: Some(feed_post_to_dto(hydrated)),
+                reason: None,
+            })
+        }
         Ok(FeedGenerationOutcome::SkippedDuplicate { reason }) => {
             ok_json(FabushiFeedGenerateResponse {
                 outcome: "skipped_duplicate".to_string(),

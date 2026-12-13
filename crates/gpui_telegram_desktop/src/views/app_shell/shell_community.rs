@@ -72,6 +72,7 @@ impl AppShell {
             harness.bind_desktop_feed_driver(driver);
         }
         let feed_service = Arc::clone(harness.feed_service());
+        let proactive_service = Arc::clone(harness.proactive_service());
 
         let is_auth = self.is_authenticated;
         let cw = if let Some(existing) = self.community_workspace.clone() {
@@ -80,6 +81,11 @@ impl AppShell {
                 .feed_service
                 .as_ref()
                 .is_none_or(|cur| !Arc::ptr_eq(cur, &feed_service));
+            let needs_proactive_attach = existing
+                .read(cx)
+                .proactive_service
+                .as_ref()
+                .is_none_or(|cur| !Arc::ptr_eq(cur, &proactive_service));
             existing.update(cx, |w, wcx| {
                 w.set_host_authenticated(is_auth);
                 w.set_host_sidebar_width(sidebar_w);
@@ -88,11 +94,15 @@ impl AppShell {
                 if needs_attach {
                     w.attach_feed_service(Arc::clone(&feed_service), wcx);
                 }
+                if needs_proactive_attach {
+                    w.attach_proactive_service(Arc::clone(&proactive_service), wcx);
+                }
             });
             existing
         } else {
             let client = Arc::clone(&self.client);
             let feed_for_init = Arc::clone(&feed_service);
+            let proactive_for_init = Arc::clone(&proactive_service);
             let created = cx.new(|wcx| {
                 let mut w = CommunityWorkspace::new(client, pal, lang, wcx);
                 w.set_host_authenticated(is_auth);
@@ -100,6 +110,7 @@ impl AppShell {
                 w.set_known_owned_actor_ids(owned_actor_ids);
                 w.set_editorial_bot_profiles(editorial_bots, wcx);
                 w.attach_feed_service(feed_for_init, wcx);
+                w.attach_proactive_service(proactive_for_init, wcx);
                 w
             });
             let mut last_input_gen = created.read(cx).active_input_generation();
@@ -209,7 +220,253 @@ impl AppShell {
         };
 
         self.ensure_feed_event_listener(cx);
+        self.ensure_proactive_event_listener(cx);
         cw
+    }
+
+    /// Runs an immediate living-Moments organize pass (due proactive commitments + sleep-time
+    /// dreaming consolidation + real multi-bot feed generation + server sync) without leaving
+    /// the Moments surface. When `target_bot` is `Some((bot_user_id, bot_name))`, focuses the
+    /// reflection directly on that specific Bot and publishes under its identity.
+    pub(crate) fn run_living_moments_organize_pass(
+        &mut self,
+        target_bot: Option<(i64, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id().to_string();
+        let is_zh = lang.starts_with("zh");
+        let harness = self.ensure_fabushi_harness();
+        let feed_service = Arc::clone(harness.feed_service());
+        let proactive_service = Arc::clone(harness.proactive_service());
+        let driver_opt = self.bot_browser.desktop_feed_driver.clone();
+        if let Some(ref drv) = driver_opt {
+            harness.bind_desktop_feed_driver(drv);
+        }
+
+        if let Some(cw) = self.community_workspace.clone() {
+            cw.update(cx, |w, wcx| {
+                w.state.moments.butler_status.is_organizing = true;
+                w.state.editorial.provider_unavailable_reason = None;
+                wcx.notify();
+            });
+        }
+
+        let loading_toast = match &target_bot {
+            Some((_, name)) if !name.trim().is_empty() => {
+                if is_zh {
+                    format!("正在让「{}」整理近期进展并发布动态…", name.trim())
+                } else {
+                    format!("Asking {} to reflect and publish a Moment…", name.trim())
+                }
+            }
+            _ => tr_str(
+                &lang,
+                "正在检查跟进计划并整理最新动态…",
+                "Checking active watches and organizing Living Moments…",
+            )
+            .to_string(),
+        };
+        self.show_non_chat_toast(loading_toast, 2400, cx);
+
+        let target_bot_identity = target_bot.as_ref().and_then(|(bid, bname)| {
+            (*bid > 0).then(|| {
+                let matched = self
+                    .miniapps
+                    .fabushi_bots
+                    .iter()
+                    .find(|b| b.bot_user_id == *bid);
+                let display_name = if !bname.trim().is_empty() {
+                    bname.trim().to_string()
+                } else {
+                    matched
+                        .map(|b| b.display_name.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Fabushi".to_string())
+                };
+                FeedAuthorIdentity {
+                    bot_id: Some(*bid),
+                    agent_id: matched.map(|b| b.agent_id.clone()),
+                    display_name,
+                    handle: matched.and_then(|b| {
+                        let u = b.username.trim();
+                        (!u.is_empty()).then(|| u.to_string())
+                    }),
+                    avatar_shape: matched.and_then(|b| {
+                        let s = b.avatar_shape.trim();
+                        (!s.is_empty()).then(|| s.to_string())
+                    }),
+                    avatar_color: matched.and_then(|b| {
+                        let c = b.avatar_color.trim();
+                        (!c.is_empty()).then(|| c.to_string())
+                    }),
+                    avatar_url: None,
+                }
+            })
+        });
+
+        let bot_key_opt = target_bot
+            .as_ref()
+            .and_then(|(bid, _)| (*bid > 0).then(|| bid.to_string()));
+        let target_bot_name = target_bot.as_ref().map(|(_, n)| n.clone());
+        let topic_prompt = target_bot.as_ref().map(|_| {
+            if is_zh {
+                "请基于该助手最近与用户的真实协作进展、攻克的问题、沉淀的经验或待跟进事项，整理发布一条简洁高价值的管家动态（不编造事实、不输出调试日志）。".to_string()
+            } else {
+                "Summarize a genuinely useful recent milestone, solved problem, or actionable observation from this assistant's real collaboration history into a concise butler Moment (no fabricated facts or raw logs).".to_string()
+            }
+        });
+        let trigger = if target_bot.is_some() {
+            fabushi_harness::feed::FeedTriggerKind::UserCreated
+        } else {
+            fabushi_harness::feed::FeedTriggerKind::OnDemand
+        };
+
+        let moment_sync_cb = self.build_bot_moment_published_callback(Arc::clone(&feed_service));
+        let rt_handle = self.client.runtime().handle().clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            struct AuthorIdentityRestoreGuard {
+                driver: Option<Arc<super::desktop_feed_driver::DesktopCompositeFeedDriver>>,
+                previous: Option<FeedAuthorIdentity>,
+            }
+            impl Drop for AuthorIdentityRestoreGuard {
+                fn drop(&mut self) {
+                    if let Some(ref drv) = self.driver {
+                        drv.set_author_identity(self.previous.clone());
+                    }
+                }
+            }
+
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let feed_service_bg = Arc::clone(&feed_service);
+            rt_handle.spawn(async move {
+                let _restore_guard = if let (Some(drv), Some(override_id)) =
+                    (driver_opt.clone(), target_bot_identity)
+                {
+                    let prev = drv.get_author_identity();
+                    drv.set_author_identity(Some(override_id));
+                    Some(AuthorIdentityRestoreGuard {
+                        driver: Some(drv),
+                        previous: prev,
+                    })
+                } else {
+                    None
+                };
+
+                let due_reports = proactive_service.run_due_commitments().await.unwrap_or_default();
+                let dreaming_report = proactive_service
+                    .run_dreaming_now(bot_key_opt.as_deref())
+                    .await
+                    .ok();
+                if let Some(ref dr) = dreaming_report {
+                    if let Some(ref post_id) = dr.published_moment_id {
+                        if let Ok(Some(post)) = feed_service_bg.get_post(post_id) {
+                            (moment_sync_cb)(post);
+                        }
+                    }
+                }
+
+                let gen_res = feed_service_bg.generate_now(topic_prompt, trigger).await;
+                let created_post = match &gen_res {
+                    Ok(fabushi_harness::feed::FeedGenerationOutcome::Created { post }) => {
+                        (moment_sync_cb)(post.clone());
+                        Some(post.title.clone())
+                    }
+                    _ => None,
+                };
+                let _ = tx.send((due_reports.len(), dreaming_report, gen_res, created_post));
+            });
+
+            let Ok((checked_count, dreaming_opt, gen_res, created_title)) = rx.await else {
+                let _ = weak.update(app, |shell, cx| {
+                    if let Some(cw) = shell.community_workspace.clone() {
+                        cw.update(cx, |w, wcx| {
+                            w.state.moments.butler_status.is_organizing = false;
+                            wcx.notify();
+                        });
+                    }
+                });
+                return;
+            };
+
+            let _ = weak.update(app, |shell, cx| {
+                let unread_opt = feed_service
+                    .snapshot(1)
+                    .ok()
+                    .map(|s| s.unread_count.min(u32::MAX as usize) as u32);
+                if let Some(cw) = shell.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| {
+                        w.state.moments.butler_status.is_organizing = false;
+                        if let Err(fabushi_harness::feed::FeedDriverError::Unavailable(ref msg)) =
+                            gen_res
+                        {
+                            w.state.editorial.provider_unavailable_reason = Some(msg.clone());
+                        }
+                        w.refresh_editorial_feed(wcx);
+                        w.refresh_butler_status(wcx);
+                        w.sync_moments_from_server(wcx);
+                    });
+                }
+                if let Some(unread) = unread_opt {
+                    shell.set_community_unread_badge(unread, cx);
+                }
+                shell.sync_local_workflows_to_tasks_workspace(cx);
+
+                let dreaming_published = dreaming_opt
+                    .as_ref()
+                    .and_then(|d| d.published_moment_id.as_ref())
+                    .is_some();
+                let toast = if let Some(title) = created_title {
+                    let bot_prefix = target_bot_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (is_zh, bot_prefix) {
+                        (true, Some(name)) => format!("「{name}」已发布新动态：{title}"),
+                        (true, None) => format!("已整理并发布新动态：{title}"),
+                        (false, Some(name)) => format!("{name} published a Moment: {title}"),
+                        (false, None) => format!("Published a fresh Moment: {title}"),
+                    }
+                } else if dreaming_published {
+                    if is_zh {
+                        "已完成复盘整理，并在动态中发布了离线笔记".to_string()
+                    } else {
+                        "Consolidated recent progress into a new Reflection Moment".to_string()
+                    }
+                } else {
+                    match gen_res {
+                        Err(fabushi_harness::feed::FeedDriverError::Unavailable(msg)) => msg,
+                        Err(fabushi_harness::feed::FeedDriverError::Failed(msg)) => msg,
+                        Ok(fabushi_harness::feed::FeedGenerationOutcome::SkippedDuplicate {
+                            reason,
+                        }) => {
+                            let clean = reason.trim();
+                            if is_zh {
+                                if checked_count > 0 {
+                                    format!("已检查 {checked_count} 项跟进计划，暂无需新增重复动态")
+                                } else if !clean.is_empty() {
+                                    format!("暂未发现需要新增的新动态：{clean}")
+                                } else {
+                                    "当前一切平稳，暂无需要新增的动态".to_string()
+                                }
+                            } else if checked_count > 0 {
+                                format!("Checked {checked_count} active watches; no new Moment needed")
+                            } else if !clean.is_empty() {
+                                format!("No fresh Moment added: {clean}")
+                            } else {
+                                "All quiet — no new Moment needed right now".to_string()
+                            }
+                        }
+                        Ok(fabushi_harness::feed::FeedGenerationOutcome::Created { .. }) => {
+                            tr_str(&lang, "已发布一条新动态", "Published a new Moment").to_string()
+                        }
+                    }
+                };
+                shell.show_non_chat_toast(toast, 3000, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Subscribes to `FabushiFeedService::subscribe_events()` once per authenticated session so
@@ -3090,96 +3347,14 @@ impl AppShell {
             }
             CommunityWorkspaceAction::AskBotPublishMoment {
                 bot_user_id,
-                chat_id,
+                chat_id: _,
                 bot_name,
             } => {
-                let target_cid = chat_id
-                    .filter(|&c| c > 0)
-                    .or_else(|| {
-                        self.miniapps
-                            .fabushi_bots
-                            .iter()
-                            .find(|b| b.bot_user_id == bot_user_id)
-                            .and_then(|b| b.companion_chat_id)
-                            .filter(|&c| c > 0)
-                            .map(|c| c as u64)
-                    })
-                    .or_else(|| {
-                        let uid = bot_user_id.max(0) as u64;
-                        self.session_sync
-                            .chat_peer_user_ids
-                            .iter()
-                            .find(|(_, pid)| **pid == uid)
-                            .map(|(&cid, _)| cid)
-                    })
-                    .or_else(|| {
-                        let uid = bot_user_id.max(0) as u64;
-                        self.session_sync
-                            .rich_chats_by_id
-                            .iter()
-                            .find(|(_, rc)| !rc.is_group && !rc.is_channel && rc.peer_user_id == Some(uid))
-                            .map(|(&cid, _)| cid)
-                    })
-                    .or_else(|| {
-                        self.resolve_primary_fabushi_bot_chat_target(
-                            (bot_user_id > 0).then_some(bot_user_id),
-                            cx,
-                        )
-                        .map(|(c, _, _)| c)
-                    });
-
-                self.leave_community_panel_if_active(cx);
-                let prompt = if lang.starts_with("zh") {
-                    "请深度复盘你最近帮我完成的高价值工作、攻克的棘手问题或可复用的实战经验，按「背景与反直觉现象 → 底层根因/关键机制 → 经验证的解法与关键细节 → 可复用的检查清单/结论」写成一条结构清晰、有真实含金量的动态，并调用 fabushi_moment_publish（trigger_reason=\"user_requested\"）发布；如果近期只是常规状态核对或琐碎问答、没有真正值得沉淀的高质量干货，请直接告诉我暂无可发布内容，不要勉强发水帖。".to_string()
-                } else {
-                    "Please distill a genuinely high-value engineering, research, or workflow lesson from our recent substantive work—structured clearly as Context & Symptom -> Root Cause / Mechanism -> Verified Fix & Concrete Specifics -> Reusable Checklist—and call fabushi_moment_publish (trigger_reason=\"user_requested\") to publish it. If recent turns were only routine checks or trivial Q&A with no lasting insight, tell me honestly instead of publishing filler.".to_string()
-                };
-
-                if let Some(cid) = target_cid {
-                    let title_hint = (!bot_name.trim().is_empty()).then_some(bot_name);
-                    if self.active_panel != ActiveWorkspacePanel::Chats
-                        || self.stage.read(cx).active_chat_id != Some(cid)
-                    {
-                        self.open_or_select_chat(cid, title_hint, true, cx);
-                    }
-                    self.sync_apple_sidebar_to_active_panel(cx);
-                    self.open_unified_side_panel_pane(SidePanelPaneKind::Feed, cx);
-                    self.sync_moments_context_for_active_chat(Some(cid), cx);
-                    if let Some(cw) = self.community_workspace.clone() {
-                        cw.update(cx, |w, wcx| w.blur_active_input(wcx));
-                        self.community_ime_preedit_input_gen = None;
-                    }
-                    self.session_sync.bump_draft_op_gen_and_clear_in_flight(cid);
-                    self.session_sync
-                        .last_draft_text_by_chat
-                        .insert(cid, prompt.clone());
-                    self.composer.update(cx, |c, ccx| {
-                        c.set_text(prompt);
-                        c.sync_autocomplete();
-                        ccx.notify();
-                    });
-                    self.set_composer_focused(true, cx);
-                    self.show_chat_toast(
-                        cid,
-                        tr_str(
-                            lang,
-                            "已填入总结发动态提示词，确认无误后点击发送",
-                            "Summary prompt filled in chat input — review and click Send",
-                        ),
-                        2600,
-                        cx,
-                    );
-                } else {
-                    self.show_non_chat_toast(
-                        tr_str(
-                            lang,
-                            "未找到该 Bot 的对话窗口，请先打开与该 Bot 的会话",
-                            "Could not find a chat for this Bot; open its chat first",
-                        ),
-                        2800,
-                        cx,
-                    );
-                }
+                self.run_living_moments_organize_pass(Some((bot_user_id, bot_name)), cx);
+                cx.notify();
+            }
+            CommunityWorkspaceAction::OrganizeLivingMomentsNow => {
+                self.run_living_moments_organize_pass(None, cx);
                 cx.notify();
             }
             CommunityWorkspaceAction::PlayMomentsMusic {

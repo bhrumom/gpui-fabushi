@@ -193,6 +193,14 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
+        "  proactive status|agenda|schedule|snooze|cancel|trigger|dreaming|budget|policy  Manage Fabushi Proactive Butler commitments, policies & budgets"
+    );
+    let _ = writeln!(
+        out,
+        "  moments list|generate                         Browse living Fabushi Moments and trigger on-demand generation"
+    );
+    let _ = writeln!(
+        out,
         "  webhook list|create|...                       Signed webhook triggers (alias: webhooks)"
     );
     let _ = writeln!(
@@ -568,6 +576,52 @@ DATA DIRECTORY DISCOVERY:\n\
   2. --desktop-account <SLUG> (~/.config/gpui_telegram/accounts/<SLUG>)\n\
   3. FABUSHI_DATA_DIR environment variable\n\
   4. ~/.fabushi/ (if fabushi_state.db exists) or ~/.fabushi/last_desktop_data_dir.txt (active Desktop store)\n"
+        )),
+        "proactive" => Some(format!(
+            "Usage: {p} proactive <SUBCOMMAND> [OPTIONS]\n\
+Manage Fabushi Proactive Butler commitments, quiet hours, budgets, and offline consolidation.\n\
+Uses remote server APIs (`/api/v1/fabushi/proactive/*`) when `--server`/`--token` or\n\
+`FABUSHI_SERVER_URL`/`FABUSHI_TOKEN` is configured, or falls back to local `~/.fabushi/fabushi_state.db`\n\
+when `--local` / `--data-dir` is passed or no remote session is active.\n\
+\n\
+SUBCOMMANDS:\n\
+  {p} proactive status [--bot <ID>] [--data-dir <DIR>] [--json]\n\
+      Show proactive butler policy, daily budget snapshot, active commitments, and recent check runs.\n\
+  {p} proactive agenda [--bot <ID>] [--all] [--limit <N>] [--data-dir <DIR>] [--json]\n\
+      List scheduled/active proactive commitments (pass `--all` to include resolved/cancelled items).\n\
+  {p} proactive schedule --title <TITLE> --goal <GOAL> [--bot <ID>]\n\
+                         [--kind watch_job|follow_up|reminder|routine|ambient_goal]\n\
+                         [--occurrence once|recurring] [--priority 1..5] [--in-secs <N>]\n\
+                         [--expires-in-secs <N>] [--probe-kind none|file_path|http_endpoint|workflow_run|activity_topic]\n\
+                         [--probe-target <TARGET>] [--probe-pattern <PAT>] [--probe-interval <SECS>]\n\
+                         [--coalesce-key <KEY>] [--max-checks <N>] [--data-dir <DIR>] [--json]\n\
+      Schedule a durable prospective commitment with optional deterministic Tier-0 watcher probe.\n\
+  {p} proactive snooze <ID> [--secs <N>] [--reason <TEXT>] [--data-dir <DIR>] [--json]\n\
+      Snooze an active commitment (default: 3600s).\n\
+  {p} proactive cancel <ID> [--data-dir <DIR>] [--json]\n\
+      Cancel an active commitment.\n\
+  {p} proactive trigger <ID> [--data-dir <DIR>] [--json]\n\
+      Evaluate a commitment immediately through the Tier-0 -> Tier-1 -> Tier-2 pipeline.\n\
+  {p} proactive dreaming [--bot <ID>] [--data-dir <DIR>] [--json]\n\
+      Run one zero-token offline sleep-time consolidation pass (prunes expired items and reflects milestones).\n\
+  {p} proactive budget [--bot <ID>] [--data-dir <DIR>] [--json]\n\
+      Inspect today's proactive token, chat-nudge, Moment, and Tier-0 check budget usage.\n\
+  {p} proactive policy [--bot <ID>] [--enable|--disable] [--quiet-start <0-23>] [--quiet-end <0-23>]\n\
+                       [--quiet-tz <IANA_TZ>] [--token-cap <N>] [--chat-cap <N>] [--moment-cap <N>]\n\
+                       [--cooldown-secs <N>] [--data-dir <DIR>] [--json]\n\
+      Inspect or update per-bot proactive butler policy and quiet hours.\n"
+        )),
+        "moments" | "moment" => Some(format!(
+            "Usage: {p} moments <SUBCOMMAND> [OPTIONS]\n\
+Browse Fabushi Living Moments and trigger on-demand editorial generation.\n\
+\n\
+SUBCOMMANDS:\n\
+  {p} moments list [--limit <N>] [--archetype <ARCHETYPE>] [--commitment-id <ID>]\n\
+                   [--sort recommended|latest] [--bot <ID>] [--data-dir <DIR>] [--json]\n\
+      List Moments from `/api/v1/fabushi/moments` (or local `~/.fabushi/fabushi_state.db` in `--local` mode).\n\
+      Archetypes: milestone_artifact, quiet_observation, sleep_reflection, soft_proposal, intervention_notice.\n\
+  {p} moments generate [--bot <ID>] [--topic <TEXT>] [--json]\n\
+      Trigger on-demand Moment generation via `POST /api/v1/fabushi/feed/generate`.\n"
         )),
         "webhook" | "webhooks" => Some(format!(
             "Usage: {p} webhook <list|create|...>\nManage signed Fabushi webhook triggers (zero-leak output).\n"

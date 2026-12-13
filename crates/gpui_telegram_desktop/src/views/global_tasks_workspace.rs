@@ -111,6 +111,23 @@ pub struct ScheduledWorkflowItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProactiveCommitmentItem {
+    pub id: String,
+    pub bot_id: String,
+    pub title: String,
+    pub goal: String,
+    pub kind_label: String,
+    pub status: String,
+    pub probe_kind: String,
+    pub probe_target: String,
+    pub next_check_label: String,
+    pub last_summary: Option<String>,
+    pub check_count: u32,
+    pub max_checks: u32,
+    pub priority: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TasksWorkspaceAction {
     RefreshAll,
     CreateTask(String),
@@ -199,6 +216,12 @@ pub enum TasksWorkspaceAction {
         run_id: String,
         workflow_id: String,
     },
+    CheckProactiveCommitmentNow(String),
+    SnoozeProactiveCommitment {
+        id: String,
+        duration_secs: u64,
+    },
+    CancelProactiveCommitment(String),
     OpenAutomationsStudio {
         workflow_id: Option<String>,
     },
@@ -305,6 +328,8 @@ pub struct GlobalTasksWorkspace {
     pub terminal_processes: Vec<HermesTerminalProcessDto>,
     pub cron_jobs: Vec<HermesCronJobDto>,
     pub scheduled_workflows: Vec<ScheduledWorkflowItem>,
+    pub proactive_commitments: Vec<ProactiveCommitmentItem>,
+    pub proactive_budget_summary: Option<String>,
     pub cron_history: Vec<CronHistoryEntry>,
     pub cron_name_draft: String,
     pub cron_mode_draft: String,
@@ -384,6 +409,8 @@ impl GlobalTasksWorkspace {
             terminal_processes: Vec::new(),
             cron_jobs: Vec::new(),
             scheduled_workflows: Vec::new(),
+            proactive_commitments: Vec::new(),
+            proactive_budget_summary: None,
             cron_history: Vec::new(),
             cron_name_draft: String::new(),
             cron_mode_draft: "ai_prompt".to_string(),
@@ -444,6 +471,15 @@ impl GlobalTasksWorkspace {
     pub fn sync_tasks(&mut self, tasks: Vec<AcpTaskEntry>) {
         self.tasks = tasks;
         self.is_loading = false;
+    }
+
+    pub fn sync_proactive_commitments(
+        &mut self,
+        items: Vec<ProactiveCommitmentItem>,
+        budget_summary: Option<String>,
+    ) {
+        self.proactive_commitments = items;
+        self.proactive_budget_summary = budget_summary;
     }
 
     pub fn sync_mcp_servers(&mut self, servers: Vec<McpServerEntry>) {
@@ -1456,6 +1492,260 @@ impl Render for GlobalTasksWorkspace {
                             ),
                     );
                 rows.push(create_card.into_any_element());
+
+                // ── Proactive Agenda & Watchers (`主动日程 / 跟进计划`) ──
+                let mut agenda_header = div()
+                    .pt(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(
+                                        &lang,
+                                        "主动日程 / 跟进计划",
+                                        "Proactive Agenda & Watchers",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded(px(999.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.16))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.accent))
+                                    .child(format!("{}", self.proactive_commitments.len())),
+                            ),
+                    );
+                if let Some(ref budget_txt) = self.proactive_budget_summary {
+                    agenda_header = agenda_header.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(pal.text_secondary))
+                            .child(budget_txt.clone()),
+                    );
+                }
+                rows.push(agenda_header.into_any_element());
+
+                if self.proactive_commitments.is_empty() {
+                    rows.push(summary_row(
+                        tr_str(&lang, "暂无活跃的主动跟进计划", "No Active Proactive Commitments")
+                            .to_string(),
+                        tr_str(
+                            &lang,
+                            "当你把长耗时任务、构建监控或待办跟进委托给管家时，会自动出现在这里并零成本静默盯守进度。",
+                            "When you delegate long-running watches, follow-ups, or reminders to your assistant, they appear here and run silently at zero token cost.",
+                        )
+                        .to_string(),
+                    ));
+                } else {
+                    for cmt in self.proactive_commitments.iter().take(24) {
+                        let id_check = cmt.id.clone();
+                        let id_snooze = cmt.id.clone();
+                        let id_cancel = cmt.id.clone();
+                        let (status_color, status_label) = match cmt.status.as_str() {
+                            "watching" => (pal.accent, tr_str(&lang, "盯守中", "Watching")),
+                            "scheduled" => (teal_zero_token, tr_str(&lang, "已排程", "Scheduled")),
+                            "waiting_user" => (amber, tr_str(&lang, "待你处理", "Needs Action")),
+                            "snoozed" => (pal.text_secondary, tr_str(&lang, "已延后", "Snoozed")),
+                            "evaluating" => (0x7C3AED, tr_str(&lang, "检查中", "Checking")),
+                            _ => (pal.text_secondary, cmt.status.as_str()),
+                        };
+                        let mut meta_bits = vec![if is_zh {
+                            format!("下次检查: {}", cmt.next_check_label)
+                        } else {
+                            format!("Next check: {}", cmt.next_check_label)
+                        }];
+                        if !cmt.probe_target.trim().is_empty() {
+                            meta_bits.push(format!("{}: {}", cmt.probe_kind, cmt.probe_target));
+                        }
+                        meta_bits.push(if is_zh {
+                            format!("已检 {}/{}", cmt.check_count, cmt.max_checks)
+                        } else {
+                            format!("Checks {}/{}", cmt.check_count, cmt.max_checks)
+                        });
+
+                        let mut card = div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(pal.card_bg))
+                            .border_1()
+                            .border_color(rgb(if cmt.status == "waiting_user" {
+                                amber
+                            } else {
+                                pal.border_fg
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.text_primary))
+                                            .child(cmt.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                status_color,
+                                                0.16,
+                                            ))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(status_color))
+                                            .child(status_label.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(pal.input_bg))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(cmt.kind_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(meta_bits.join(" · ")),
+                            );
+
+                        if let Some(ref last) = cmt.last_summary {
+                            let clean = last.trim();
+                            if !clean.is_empty() {
+                                card = card.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(pal.text_primary))
+                                        .child(clean.to_string()),
+                                );
+                            }
+                        } else if !cmt.goal.trim().is_empty() {
+                            card = card.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(cmt.goal.clone()),
+                            );
+                        }
+
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .pt(px(2.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "proactive-check-now-{}",
+                                            cmt.id
+                                        )))
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.accent))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.active_button_fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_action = Some(
+                                                    TasksWorkspaceAction::CheckProactiveCommitmentNow(
+                                                        id_check.clone(),
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(&lang, "立即检查", "Check Now")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "proactive-snooze-1h-{}",
+                                            cmt.id
+                                        )))
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.input_bg))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_action = Some(
+                                                    TasksWorkspaceAction::SnoozeProactiveCommitment {
+                                                        id: id_snooze.clone(),
+                                                        duration_secs: 3_600,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(&lang, "延后 1h", "Snooze 1h")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "proactive-cancel-{}",
+                                            cmt.id
+                                        )))
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.14))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.danger))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_action = Some(
+                                                    TasksWorkspaceAction::CancelProactiveCommitment(
+                                                        id_cancel.clone(),
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(&lang, "取消", "Cancel")),
+                                ),
+                        );
+                        rows.push(card.into_any_element());
+                    }
+                }
 
                 if combined.is_empty() {
                     rows.push(summary_row(

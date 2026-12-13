@@ -40,16 +40,17 @@ use super::moments_books_tab::render_moments_books_tab;
 use super::moments_composer::render_moments_composer;
 use super::moments_games_tab::render_moments_games_tab;
 use super::moments_header::{
-    XUnderlineTabItem, render_moment_actor_avatar, render_moments_reco_profile_panel,
-    render_x_identity_switcher_if_open, render_x_profile_header, render_x_sticky_top_bar,
-    render_x_underline_tabs_bar, resolve_moment_image_source,
+    XUnderlineTabItem, render_moment_actor_avatar, render_moments_butler_status_bar,
+    render_moments_reco_profile_panel, render_x_identity_switcher_if_open, render_x_profile_header,
+    render_x_sticky_top_bar, render_x_underline_tabs_bar, resolve_moment_image_source,
 };
 use super::moments_music_tab::render_moments_music_tab;
 use super::moments_scenes_tab::render_moments_scenes_tab;
 use super::moments_shop_tab::render_moments_shop_tab;
 use super::moments_state::{
-    MomentsEntryContext, MomentsFeedTab, MomentsSubView, clean_moment_handle,
-    effective_post_author_id, is_actor_post,
+    MomentsButlerStatusSummary, MomentsEntryContext, MomentsFeedTab, MomentsSubView,
+    butler_archetype_badge_label, clean_moment_handle, effective_post_author_id,
+    infer_butler_archetype_from_post, is_actor_post,
 };
 use super::shared_widgets::resolve_community_media_url;
 use super::state::{ActiveCommunityInput, CommunityWorkspaceAction};
@@ -257,6 +258,9 @@ pub fn render_moments_surface(
                     })
                     .collect();
 
+                // Living Butler live agenda/budget status strip + 1-click Organize button
+                feed_col = feed_col.child(render_moments_butler_status_bar(ws, mode, cx));
+
                 // Inline X "有什么新鲜事？" Composer for post-stream tabs
                 feed_col = feed_col.child(render_moments_composer(ws, mode, true, cx));
 
@@ -420,6 +424,8 @@ pub fn render_moments_surface(
                         filtered_out,
                         active_feed_tab,
                         active_identity.is_bot(),
+                        &moments.butler_status,
+                        ed.is_generating,
                         &pal,
                         lang,
                         cx,
@@ -604,14 +610,49 @@ pub(super) fn render_moment_feed_card(
     let can_delete = moments.can_delete_post(post);
     let rel_time = format_editorial_relative_time(post.created_at_ms, now_ms, is_zh);
 
-    // Subtle origin badge matching `editorial_feed.rs` X-style cards
-    let origin_badge: Option<(&str, bool)> = match (post.moment_origin, effective_kind) {
-        (FeedPostOrigin::BotAutonomous, _) => Some((tr_str(lang, "自主总结", "Auto Insight"), true)),
-        (_, FeedAuthorKind::Bot) => Some(("BOT", true)),
-        (FeedPostOrigin::EditorialCurated, FeedAuthorKind::SystemEditorial) => {
-            Some((tr_str(lang, "精选", "Briefing"), false))
+    // Butler archetype badge (`进展里程碑` / `顺手留意` / `离线笔记` / `轻量提案` / `需要介入`)
+    // takes priority over generic origin badges when present.
+    let butler_archetype = infer_butler_archetype_from_post(post);
+    let butler_archetype_pill: Option<(&str, Rgba, Rgba)> = butler_archetype
+        .as_deref()
+        .and_then(|arch| {
+            let label = butler_archetype_badge_label(arch, lang)?;
+            let (bg, fg) = match arch {
+                "milestone_artifact" => (
+                    TdesktopThemePalette::rgba_with_alpha(0x10B981, 0.16),
+                    rgb(0x10B981),
+                ),
+                "sleep_reflection" => (
+                    TdesktopThemePalette::rgba_with_alpha(0x8B5CF6, 0.15),
+                    rgb(0x8B5CF6),
+                ),
+                "soft_proposal" => (
+                    TdesktopThemePalette::rgba_with_alpha(0x0EA5E9, 0.15),
+                    rgb(0x0284C7),
+                ),
+                "intervention_notice" => (
+                    TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.18),
+                    rgb(0xD97706),
+                ),
+                _ => (ob.accent_soft(), ob.accent_text()),
+            };
+            Some((label, bg, fg))
+        });
+
+    // Subtle origin badge matching `editorial_feed.rs` X-style cards (shown when no butler archetype pill)
+    let origin_badge: Option<(&str, bool)> = if butler_archetype_pill.is_some() {
+        None
+    } else {
+        match (post.moment_origin, effective_kind) {
+            (FeedPostOrigin::BotAutonomous, _) => {
+                Some((tr_str(lang, "自主总结", "Auto Insight"), true))
+            }
+            (_, FeedAuthorKind::Bot) => Some(("BOT", true)),
+            (FeedPostOrigin::EditorialCurated, FeedAuthorKind::SystemEditorial) => {
+                Some((tr_str(lang, "精选", "Briefing"), false))
+            }
+            _ => None,
         }
-        _ => None,
     };
 
     // Body prose with clickable inline links + long-text "显示更多/收起"
@@ -706,6 +747,9 @@ pub(super) fn render_moment_feed_card(
     let post_id_discuss_menu = post.id.clone();
     let post_id_start_menu = post.id.clone();
     let post_id_start_bar = post.id.clone();
+    let post_id_butler_discuss = post.id.clone();
+    let post_id_butler_act = post.id.clone();
+    let post_id_butler_less = post.id.clone();
     let author_id_mute = author_id.clone();
     let post_id_not_interested = post.id.clone();
     let post_id_hide_menu = post.id.clone();
@@ -717,6 +761,9 @@ pub(super) fn render_moment_feed_card(
         .map(|t| t.trim().trim_start_matches('#').to_string())
         .filter(|t| !t.is_empty());
     let is_bot_autonomous = post.moment_origin == FeedPostOrigin::BotAutonomous;
+    let is_bot_or_butler_card = effective_kind != FeedAuthorKind::Human
+        || post.moment_origin != FeedPostOrigin::Manual
+        || butler_archetype.is_some();
     let is_start_now =
         post.action_kind == FeedActionKind::StartNow || post.action_prompt.is_some();
     let reco_reason_text = if moments.rank_mode == MomentRankMode::Recommended {
@@ -726,13 +773,13 @@ pub(super) fn render_moment_feed_card(
             .cloned()
             .or_else(|| {
                 let w = post.why_shown.trim();
-                (!w.is_empty()).then(|| w.to_string())
+                (!w.is_empty() && !w.starts_with("butler:")).then(|| w.to_string())
             })
     } else {
         None
     };
 
-    // 1. Single-line X Author Header: Bold Name + BOT badge + @handle + · rel_time | unread dot + ···
+    // 1. Single-line X Author Header: Bold Name + Archetype/BOT badge + @handle + · rel_time | unread dot + ···
     let author_header = div()
         .w_full()
         .min_w(px(0.0))
@@ -771,6 +818,21 @@ pub(super) fn render_moment_feed_card(
                         )
                         .child(author_name),
                 )
+                .when_some(butler_archetype_pill, |row, (label, bg, fg)| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(bg)
+                            .text_size(px(9.5))
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(label),
+                    )
+                })
                 .when_some(origin_badge, |row, (label, is_bot_tone)| {
                     row.child(
                         div()
@@ -1548,6 +1610,93 @@ pub(super) fn render_moment_feed_card(
 
     right_col = right_col.child(action_bar);
 
+    if is_bot_or_butler_card {
+        right_col = right_col.child(
+            div()
+                .id(SharedString::from(format!(
+                    "moment-butler-feedback-row-{id_prefix}-{idx}"
+                )))
+                .w_full()
+                .pt(px(2.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-butler-discuss-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.discuss_editorial_post(post_id_butler_discuss.clone(), cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "聊聊这个", "Discuss")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-butler-act-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(ob.accent_soft())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.accent_text())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.start_editorial_post_action(post_id_butler_act.clone(), cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "去执行", "Take Action")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-butler-less-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .text_size(px(11.0))
+                        .text_color(ob.text_dim())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.submit_butler_moment_less_like_this(
+                                    post_id_butler_less.clone(),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(tr_str(lang, "以后少发这类", "Less Like This")),
+                ),
+        );
+    }
+
     // 3. Inline X-Style Threaded Replies (clean 2px spine, circular 24px avatars, CJK IME reply box)
     if !post.comments.is_empty() || is_commenting {
         right_col = right_col.child(render_x_threaded_replies(
@@ -2210,15 +2359,20 @@ fn render_x_threaded_replies(
     thread_col.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_moments_empty_state(
     filtered_out: bool,
     active_tab: MomentsFeedTab,
     active_is_bot: bool,
+    butler_status: &MomentsButlerStatusSummary,
+    is_generating: bool,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
+    let is_zh = lang.starts_with("zh");
+    let busy = butler_status.is_organizing || is_generating;
     let (title, subtitle) = if filtered_out {
         match active_tab {
             MomentsFeedTab::ActorPosts => (
@@ -2261,13 +2415,37 @@ fn render_moments_empty_state(
         }
     } else {
         (
-            tr_str(lang, "还没有动态内容", "No posts yet"),
+            tr_str(lang, "动态桌台已就绪", "Living Moments Ready"),
             tr_str(
                 lang,
-                "在上方输入框分享你的工作经验或图文动态，也可以让 AI Bot 自动总结最新进展发布到这里。",
-                "Share your thoughts or photos above, or ask your AI Bot to publish a work insight here.",
+                "你可以直接分享图文动态，或点击「立即整理动态」让 Fabushi 管家汇总正在跟进的任务进展与值得留意的观察。",
+                "Share an update above, or tap Organize Feed to let your Fabushi butler surface watched milestones and quiet observations.",
             ),
         )
+    };
+
+    let butler_pill_text = if is_zh {
+        let mut s = format!(
+            "管家跟进 {} 项 · 今日动态 {}/{}",
+            butler_status.active_commitments,
+            butler_status.moments_today,
+            butler_status.moments_cap.max(1)
+        );
+        if butler_status.quiet_hours_active {
+            s.push_str(&format!(" · 勿扰 {}", butler_status.quiet_window_label));
+        }
+        s
+    } else {
+        let mut s = format!(
+            "Watching {} · Moments {}/{}",
+            butler_status.active_commitments,
+            butler_status.moments_today,
+            butler_status.moments_cap.max(1)
+        );
+        if butler_status.quiet_hours_active {
+            s.push_str(&format!(" · Quiet {}", butler_status.quiet_window_label));
+        }
+        s
     };
 
     div()
@@ -2286,6 +2464,18 @@ fn render_moments_empty_state(
                 .font_weight(FontWeight::BOLD)
                 .text_color(ob.text_primary())
                 .child(title),
+        )
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(3.5))
+                .rounded_full()
+                .bg(ob.bg_surface())
+                .border_1()
+                .border_color(ob.border_hairline())
+                .text_size(px(11.0))
+                .text_color(ob.text_secondary())
+                .child(butler_pill_text),
         )
         .child(
             div()
@@ -2331,16 +2521,52 @@ fn render_moments_empty_state(
                 .when(!filtered_out || active_tab == MomentsFeedTab::ActorPosts, |row| {
                     row.child(
                         div()
-                            .id("moments-empty-compose-btn")
+                            .id("moments-empty-organize-btn")
                             .cursor_pointer()
-                            .px(px(15.0))
+                            .px(px(14.0))
                             .py(px(6.0))
                             .rounded_full()
                             .bg(ob.accent())
                             .hover(|s| s.bg(ob.accent_hover()))
+                            .when(busy, |el| el.opacity(0.65))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.trigger_organize_living_moments_now(cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Sparkles,
+                                12.0,
+                                rgb(0xFFFFFF),
+                            ))
+                            .child(if busy {
+                                tr_str(lang, "正在整理动态…", "Organizing…")
+                            } else {
+                                tr_str(lang, "立即整理动态", "Organize Feed Now")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("moments-empty-compose-btn")
+                            .cursor_pointer()
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .bg(ob.bg_surface())
+                            .border_1()
+                            .border_color(ob.border_strong_hairline())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {

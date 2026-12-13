@@ -761,6 +761,63 @@ pub(super) fn render_x_sticky_top_bar(
         .child(
             div()
                 .id(if docked {
+                    "moments-organize-btn-docked"
+                } else {
+                    "moments-organize-btn-standalone"
+                })
+                .cursor_pointer()
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded_full()
+                .bg(if moments.butler_status.is_organizing || ws.state.editorial.is_generating {
+                    ob.accent_soft()
+                } else {
+                    ob.bg_surface()
+                })
+                .border_1()
+                .border_color(if moments.butler_status.is_organizing || ws.state.editorial.is_generating {
+                    ob.accent()
+                } else {
+                    ob.border_strong_hairline()
+                })
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .when(
+                    moments.butler_status.is_organizing || ws.state.editorial.is_generating,
+                    |el| el.opacity(0.72),
+                )
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if moments.butler_status.is_organizing || ws.state.editorial.is_generating {
+                    ob.accent_text()
+                } else {
+                    ob.text_primary()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.trigger_organize_living_moments_now(cx);
+                    }),
+                )
+                .child(openbot_stage_icon(
+                    OpenBotStageIcon::Sparkles,
+                    11.5,
+                    ob.accent_text(),
+                ))
+                .child(if moments.butler_status.is_organizing || ws.state.editorial.is_generating {
+                    tr_str(lang, "整理中…", "Organizing…")
+                } else if docked {
+                    tr_str(lang, "整理动态", "Organize")
+                } else {
+                    tr_str(lang, "立即整理动态", "Organize Feed")
+                }),
+        )
+        .child(
+            div()
+                .id(if docked {
                     "moments-refresh-btn-docked"
                 } else {
                     "moments-refresh-btn-standalone"
@@ -845,6 +902,163 @@ pub(super) fn render_x_sticky_top_bar(
         .gap(px(8.0))
         .child(left_nav)
         .child(right_controls)
+        .into_any_element()
+}
+
+/// Renders the calm, compact Living Butler status strip at the top of the Moments timeline,
+/// showing live watched commitments, today's Moments cadence budget, quiet-hours indicator,
+/// and a 1-click "立即整理动态" action.
+pub(super) fn render_moments_butler_status_bar(
+    ws: &CommunityWorkspace,
+    mode: EditorialFeedDisplayMode,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let ob = pal.openbot_palette();
+    let lang = ws.language_id.as_str();
+    let is_zh = lang.starts_with("zh");
+    let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
+    let status = &ws.state.moments.butler_status;
+    let busy = status.is_organizing || ws.state.editorial.is_generating;
+    let side_pad = if docked { 12.0 } else { 16.0 };
+
+    let dot_color: Rgba = if !status.proactive_enabled {
+        ob.text_dim()
+    } else if status.waiting_user_commitments > 0 {
+        rgb(0xF59E0B)
+    } else if status.quiet_hours_active {
+        rgb(0x8B5CF6)
+    } else {
+        rgb(0x22C55E)
+    };
+
+    let cap = status.moments_cap.max(1);
+    let summary_text = if !status.proactive_enabled {
+        tr_str(
+            lang,
+            "主动管家已暂停 · 仍可手动整理动态",
+            "Proactive butler paused · Manual organize ready",
+        )
+        .to_string()
+    } else if is_zh {
+        format!(
+            "主动跟进中 {} 项 · 今日动态 {}/{}",
+            status.active_commitments, status.moments_today, cap
+        )
+    } else {
+        format!(
+            "Watching {} items · Moments today {}/{}",
+            status.active_commitments, status.moments_today, cap
+        )
+    };
+
+    let waiting_badge = (status.waiting_user_commitments > 0).then(|| {
+        if is_zh {
+            format!("待你处理 {}", status.waiting_user_commitments)
+        } else {
+            format!("{} need action", status.waiting_user_commitments)
+        }
+    });
+
+    let quiet_badge = status.quiet_hours_active.then(|| {
+        if is_zh {
+            format!("勿扰中 {}", status.quiet_window_label)
+        } else {
+            format!("Quiet {}", status.quiet_window_label)
+        }
+    });
+
+    div()
+        .id(if docked {
+            "moments-butler-status-bar-docked"
+        } else {
+            "moments-butler-status-bar-standalone"
+        })
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(side_pad))
+        .py(px(7.0))
+        .bg(ob.bg_surface())
+        .border_b_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_secondary())
+                        .child(summary_text),
+                )
+                .when_some(waiting_badge, |row, badge| {
+                    row.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.16))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xD97706))
+                            .child(badge),
+                    )
+                })
+                .when_some(quiet_badge, |row, badge| {
+                    row.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x8B5CF6, 0.14))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x8B5CF6))
+                            .child(badge),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id(if docked {
+                    "moments-butler-bar-organize-docked"
+                } else {
+                    "moments-butler-bar-organize-standalone"
+                })
+                .flex_shrink_0()
+                .cursor_pointer()
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(ob.accent_soft())
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .when(busy, |el| el.opacity(0.65))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ob.accent_text())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.trigger_organize_living_moments_now(cx);
+                    }),
+                )
+                .child(if busy {
+                    tr_str(lang, "正在整理…", "Organizing…")
+                } else {
+                    tr_str(lang, "立即整理动态", "Organize Now")
+                }),
+        )
         .into_any_element()
 }
 

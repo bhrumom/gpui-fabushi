@@ -1,5 +1,7 @@
 //! Hermes Studio, ACP Tasks, MCP tools, Cron, Memory, and Provider state synchronization.
 
+use std::sync::Arc;
+
 use gpui::{AppContext, AsyncApp, Context, WeakEntity};
 use gpui_telegram_client::net::hermes_client::{
     HermesApprovalDecisionRequest, HermesCommandRequest, HermesCreateKanbanBoardRequest,
@@ -18,7 +20,7 @@ use crate::views::app_shell::shell_actions::{
 use crate::views::app_shell::shell_panels::{parse_acp_tasks, parse_mcp_servers, parse_mcp_tools};
 use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::global_tasks_workspace::{
-    CronHistoryEntry, ScheduledWorkflowItem, TasksWorkspaceAction,
+    CronHistoryEntry, ProactiveCommitmentItem, ScheduledWorkflowItem, TasksWorkspaceAction,
 };
 use crate::views::shell::AppShell;
 
@@ -553,8 +555,87 @@ impl AppShell {
             })
             .collect();
 
+        let proactive_svc = Arc::clone(self.ensure_fabushi_harness().proactive_service());
+        let active_commitments = proactive_svc
+            .list_commitments(None, false, 50)
+            .unwrap_or_default();
+        let proactive_items: Vec<ProactiveCommitmentItem> = active_commitments
+            .into_iter()
+            .map(|c| {
+                let kind_label = match c.kind {
+                    fabushi_harness::CommitmentKind::WatchJob => {
+                        if is_zh { "长任务盯守" } else { "Watch Job" }
+                    }
+                    fabushi_harness::CommitmentKind::FollowUp => {
+                        if is_zh { "事项跟进" } else { "Follow-Up" }
+                    }
+                    fabushi_harness::CommitmentKind::Reminder => {
+                        if is_zh { "定时提醒" } else { "Reminder" }
+                    }
+                    fabushi_harness::CommitmentKind::Routine => {
+                        if is_zh { "周期例行" } else { "Routine" }
+                    }
+                    fabushi_harness::CommitmentKind::AmbientGoal => {
+                        if is_zh { "长期关注" } else { "Ambient Goal" }
+                    }
+                }
+                .to_string();
+                let next_check_label =
+                    fabushi_harness::format_schedule_timestamp(c.next_check_at_ms, None)
+                        .unwrap_or_else(|_| format!("{}ms", c.next_check_at_ms));
+                ProactiveCommitmentItem {
+                    id: c.id,
+                    bot_id: c.bot_id,
+                    title: c.title,
+                    goal: c.goal,
+                    kind_label,
+                    status: c.status.as_str().to_string(),
+                    probe_kind: c.probe.kind.as_str().to_string(),
+                    probe_target: c.probe.target,
+                    next_check_label,
+                    last_summary: c.last_summary,
+                    check_count: c.check_count,
+                    max_checks: c.max_checks,
+                    priority: c.priority,
+                }
+            })
+            .collect();
+        let budget_bot_key = self
+            .active_chat_bot_id(cx)
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "777000".to_string());
+        let budget_summary = proactive_svc.get_budget_snapshot(&budget_bot_key).ok().map(|b| {
+            if is_zh {
+                let quiet_tag = if b.quiet_hours_active { " · 勿扰中" } else { "" };
+                format!(
+                    "今日预算：Token {}/{} · 主动对话 {}/{} · 动态 {}/{}{}",
+                    b.tokens_used,
+                    b.tokens_cap,
+                    b.chat_nudges_used,
+                    b.chat_nudges_cap,
+                    b.moments_used,
+                    b.moments_cap,
+                    quiet_tag
+                )
+            } else {
+                let quiet_tag = if b.quiet_hours_active { " · Quiet Hours" } else { "" };
+                format!(
+                    "Today: Tokens {}/{} · Chat {}/{} · Moments {}/{}{}",
+                    b.tokens_used,
+                    b.tokens_cap,
+                    b.chat_nudges_used,
+                    b.chat_nudges_cap,
+                    b.moments_used,
+                    b.moments_cap,
+                    quiet_tag
+                )
+            }
+        });
+
         self.tasks_workspace.update(cx, |w, w_cx| {
             w.sync_scheduled_workflows(items);
+            w.sync_proactive_commitments(proactive_items, budget_summary);
             if !history.is_empty() {
                 w.sync_cron_history(history);
             }
@@ -928,6 +1009,126 @@ impl AppShell {
                 self.spawn_local_workflow_checkpoint_resume(run_id, workflow_id, cx);
                 return;
             }
+            TasksWorkspaceAction::CheckProactiveCommitmentNow(id) => {
+                let is_zh = self.active_lang_id().starts_with("zh");
+                let proactive_svc = Arc::clone(self.ensure_fabushi_harness().proactive_service());
+                let rt_handle = self.client.runtime().handle().clone();
+                self.show_non_chat_toast(
+                    tr_str(
+                        self.active_lang_id(),
+                        "正在立即检查跟进状态…",
+                        "Checking proactive commitment…",
+                    ),
+                    2000,
+                    cx,
+                );
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    rt_handle.spawn(async move {
+                        let res = proactive_svc.evaluate_commitment_now(&id).await;
+                        let _ = tx.send(res);
+                    });
+                    let Ok(res) = rx.await else {
+                        return;
+                    };
+                    let _ = weak.update(app, |s, cx| {
+                        s.sync_local_workflows_to_tasks_workspace(cx);
+                        if let Some(cw) = s.community_workspace.clone() {
+                            cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                        }
+                        let msg = match res {
+                            Ok(report) => {
+                                if is_zh {
+                                    format!(
+                                        "「{}」检查完成（{} · Tier {}）",
+                                        report.commitment.title,
+                                        report.outcome_kind,
+                                        report.tier_reached
+                                    )
+                                } else {
+                                    format!(
+                                        "Checked \"{}\" ({} · Tier {})",
+                                        report.commitment.title,
+                                        report.outcome_kind,
+                                        report.tier_reached
+                                    )
+                                }
+                            }
+                            Err(err) => {
+                                if is_zh {
+                                    format!("检查失败：{err}")
+                                } else {
+                                    format!("Check failed: {err}")
+                                }
+                            }
+                        };
+                        s.show_non_chat_toast(msg, 2800, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+            TasksWorkspaceAction::SnoozeProactiveCommitment { id, duration_secs } => {
+                let is_zh = self.active_lang_id().starts_with("zh");
+                let proactive_svc = Arc::clone(self.ensure_fabushi_harness().proactive_service());
+                match proactive_svc.snooze_commitment(&id, duration_secs) {
+                    Ok(cmt) => {
+                        let _ = proactive_svc.record_feedback(
+                            &cmt.bot_id,
+                            Some(&cmt.id),
+                            None,
+                            cmt.coalesce_key.as_deref(),
+                            fabushi_harness::ProactiveFeedbackKind::Snoozed,
+                            None,
+                        );
+                        let msg = if is_zh {
+                            format!("已将「{}」延后 1 小时再检查", cmt.title)
+                        } else {
+                            format!("Snoozed \"{}\" for 1 hour", cmt.title)
+                        };
+                        self.show_non_chat_toast(msg, 2400, cx);
+                    }
+                    Err(err) => {
+                        self.show_non_chat_toast(format!("Snooze failed: {err}"), 2800, cx);
+                    }
+                }
+                self.sync_local_workflows_to_tasks_workspace(cx);
+                if let Some(cw) = self.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                }
+                return;
+            }
+            TasksWorkspaceAction::CancelProactiveCommitment(id) => {
+                let is_zh = self.active_lang_id().starts_with("zh");
+                let proactive_svc = Arc::clone(self.ensure_fabushi_harness().proactive_service());
+                match proactive_svc.cancel_commitment(&id) {
+                    Ok(cmt) => {
+                        let _ = proactive_svc.record_feedback(
+                            &cmt.bot_id,
+                            Some(&cmt.id),
+                            None,
+                            cmt.coalesce_key.as_deref(),
+                            fabushi_harness::ProactiveFeedbackKind::Dismissed,
+                            None,
+                        );
+                        let msg = if is_zh {
+                            format!("已取消跟进计划「{}」", cmt.title)
+                        } else {
+                            format!("Cancelled proactive commitment \"{}\"", cmt.title)
+                        };
+                        self.show_non_chat_toast(msg, 2400, cx);
+                    }
+                    Err(err) => {
+                        self.show_non_chat_toast(format!("Cancel failed: {err}"), 2800, cx);
+                    }
+                }
+                self.sync_local_workflows_to_tasks_workspace(cx);
+                if let Some(cw) = self.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| w.refresh_butler_status(wcx));
+                }
+                return;
+            }
             TasksWorkspaceAction::OpenAutomationsStudio { workflow_id: _ } => {
                 self.open_marketplace_tab(
                     crate::views::content_hub::MarketplaceNavTab::Plugins,
@@ -1214,7 +1415,7 @@ impl AppShell {
         .detach();
     }
 
-    fn spawn_local_workflow_checkpoint_resume(
+    pub(crate) fn spawn_local_workflow_checkpoint_resume(
         &mut self,
         run_id: String,
         workflow_id: String,
@@ -1930,6 +2131,9 @@ impl AppShell {
                 ..
             }
             | TasksWorkspaceAction::ResumeWorkflowCheckpoint { .. }
+            | TasksWorkspaceAction::CheckProactiveCommitmentNow(_)
+            | TasksWorkspaceAction::SnoozeProactiveCommitment { .. }
+            | TasksWorkspaceAction::CancelProactiveCommitment(_)
             | TasksWorkspaceAction::CreateLocalScheduledWorkflow { .. }
             | TasksWorkspaceAction::OpenAutomationsStudio { .. }
             | TasksWorkspaceAction::OpenPluginApp(_) => {}

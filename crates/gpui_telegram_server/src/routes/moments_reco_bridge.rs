@@ -18,9 +18,9 @@ use atproto_core::lexicon::app_bsky::feed::{Interaction, SendInteractionsInput};
 use atproto_core::syntax::{AtUri, Did};
 use chrono::Utc;
 use fabushi_harness::feed::{
-    AutonomousPostCandidate, AutonomousValueDecision, MomentRankMode, UserContentSignal,
-    UserContentSignalKind, UserInterestProfile, assess_internal_plumbing,
-    evaluate_autonomous_value_gate, rank_moments_for_user,
+    AutonomousPostCandidate, AutonomousValueBreakdown, AutonomousValueDecision, MomentRankMode,
+    UserContentSignal, UserContentSignalKind, UserInterestProfile, assess_internal_plumbing,
+    evaluate_autonomous_value_gate, normalize_topic_key, rank_moments_for_user,
 };
 use fabushi_harness::{
     FabushiFeedService, FeedAuthorKind, FeedPost, FeedPostOrigin,
@@ -30,8 +30,9 @@ use gpui_telegram_community::store::ops as community_ops;
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::community_contracts::{EngagementSignalKind, RecordSignalRequest};
 use gpui_telegram_proto::fabushi_moments_contracts::{
-    FabushiMomentAuthorKindDto, FabushiMomentOriginDto, FabushiMomentPostDto,
-    FabushiMomentProfileSummaryDto, FabushiMomentRankModeDto, FabushiMomentsListResponse,
+    FabushiMomentAuthorKindDto, FabushiMomentCandidateHintsDto, FabushiMomentOriginDto,
+    FabushiMomentPostDto, FabushiMomentProfileSummaryDto, FabushiMomentRankModeDto,
+    FabushiMomentsListResponse,
 };
 use parking_lot::Mutex;
 use rusqlite::{OptionalExtension, params};
@@ -480,6 +481,162 @@ pub fn evaluate_server_autonomous_moment_gate_with_feed(
     evaluate_autonomous_value_gate(&candidate, &profile, &recent_posts, now_ms)
 }
 
+/// Evaluates the server autonomous Moment gate while resolving the Desktop→Server double-gate
+/// mismatch (Root Cause #3):
+/// - When `owner_verified` is true AND either `candidate_hints.local_gate_verified` is true or
+///   `butler_archetype` is present, honors the owner bot's verified local/butler signal without
+///   failing against a cold-start server profile, while STILL strictly enforcing
+///   `assess_internal_plumbing` and explicit user muted topics / muted authors.
+/// - Otherwise delegates to the full Layer-1 `evaluate_autonomous_value_gate` enriched with any
+///   optional `candidate_hints` metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_server_autonomous_moment_gate_with_hints(
+    state_opt: Option<&AppState>,
+    owner_feed_opt: Option<&FabushiFeedService>,
+    db: &ServerDatabase,
+    owner_user_id: i64,
+    author_id: &str,
+    author_bot_id: Option<i64>,
+    title: &str,
+    body: &str,
+    tags: &[String],
+    butler_archetype: Option<&str>,
+    candidate_hints: Option<&FabushiMomentCandidateHintsDto>,
+    owner_verified: bool,
+) -> AutonomousValueDecision {
+    let now_ms = Utc::now().timestamp_millis();
+    let archetype_clean = butler_archetype.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut merged_tags: Vec<String> = tags.to_vec();
+    if let Some(hints) = candidate_hints {
+        for tag in &hints.topic_tags {
+            let clean = tag.trim();
+            if !clean.is_empty()
+                && !merged_tags.iter().any(|t| t.eq_ignore_ascii_case(clean))
+            {
+                merged_tags.push(clean.to_string());
+            }
+        }
+    }
+
+    let profile = match (
+        state_opt,
+        owner_feed_opt,
+        u64::try_from(owner_user_id).ok().filter(|&u| u > 0),
+    ) {
+        (Some(state), _, Some(uid)) => sync_cross_surface_profile_signals(state, UserId(uid))
+            .unwrap_or_else(|| UserInterestProfile::new(now_ms)),
+        (None, Some(feed), _) => feed
+            .get_user_interest_profile()
+            .unwrap_or_else(|_| UserInterestProfile::new(now_ms)),
+        _ => UserInterestProfile::new(now_ms),
+    };
+
+    let plumbing = assess_internal_plumbing(title, body, &merged_tags, archetype_clean);
+    let trusted_local_or_butler = owner_verified
+        && (candidate_hints.is_some_and(|h| h.local_gate_verified) || archetype_clean.is_some());
+
+    if trusted_local_or_butler {
+        let inferred_archetype = archetype_clean
+            .map(str::to_string)
+            .unwrap_or_else(|| plumbing.inferred_archetype.clone());
+        let breakdown = AutonomousValueBreakdown {
+            plumbing_penalty: plumbing.score,
+            utility_score: candidate_hints
+                .and_then(|h| h.user_relevance_score)
+                .unwrap_or(0.85)
+                .clamp(0.0, 1.0),
+            inferred_archetype: inferred_archetype.clone(),
+            plumbing_signals: plumbing.matched_signals.clone(),
+            ..Default::default()
+        };
+        if plumbing.is_plumbing {
+            return AutonomousValueDecision {
+                accepted: false,
+                expected_value: 0.0,
+                threshold: 0.65,
+                reject_reason: Some(format!(
+                    "internal_operational_plumbing: {}",
+                    plumbing.matched_signals.join(",")
+                )),
+                breakdown,
+                matched_interests: Vec::new(),
+                recommendation_reason: "Rejected internal operational plumbing".to_string(),
+            };
+        }
+        if profile
+            .muted_authors
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(author_id))
+        {
+            return AutonomousValueDecision {
+                accepted: false,
+                expected_value: 0.0,
+                threshold: 0.50,
+                reject_reason: Some(format!("muted_author:{author_id}")),
+                breakdown,
+                matched_interests: Vec::new(),
+                recommendation_reason: "Author muted by user".to_string(),
+            };
+        }
+        for tag in &merged_tags {
+            if let Some(norm) = normalize_topic_key(tag) {
+                if profile.muted_topics.iter().any(|m| m == &norm) {
+                    return AutonomousValueDecision {
+                        accepted: false,
+                        expected_value: 0.0,
+                        threshold: 0.50,
+                        reject_reason: Some(format!("muted_topic:{norm}")),
+                        breakdown,
+                        matched_interests: Vec::new(),
+                        recommendation_reason: format!("Topic '{norm}' muted by user"),
+                    };
+                }
+            }
+        }
+        let expected_value = candidate_hints
+            .and_then(|h| h.user_relevance_score)
+            .unwrap_or(0.85)
+            .clamp(0.55, 1.0);
+        return AutonomousValueDecision {
+            accepted: true,
+            expected_value,
+            threshold: 0.50,
+            reject_reason: None,
+            breakdown,
+            matched_interests: merged_tags.into_iter().take(4).collect(),
+            recommendation_reason: match archetype_clean {
+                Some(arch) => format!("butler:{arch}"),
+                None => "local_gate_verified".to_string(),
+            },
+        };
+    }
+
+    let candidate = AutonomousPostCandidate {
+        author_id: author_id.to_string(),
+        bot_id: author_bot_id,
+        title: title.to_string(),
+        body: body.to_string(),
+        tags: merged_tags,
+        archetype_hint: archetype_clean
+            .map(str::to_string)
+            .or_else(|| candidate_hints.and_then(|h| h.origin_kind.clone())),
+        llm_value_score: candidate_hints.and_then(|h| h.anti_noise_score),
+        llm_info_gain: None,
+        llm_user_relevance: candidate_hints.and_then(|h| h.user_relevance_score),
+    };
+
+    let recent_posts = db
+        .list_recent_owner_autonomous_moments(
+            owner_user_id,
+            now_ms.saturating_sub(FOURTEEN_DAYS_MS),
+            80,
+        )
+        .unwrap_or_default();
+
+    evaluate_autonomous_value_gate(&candidate, &profile, &recent_posts, now_ms)
+}
+
 /// Converts a server [`FabushiMomentPostDto`] into a Layer-1 [`FeedPost`] for personalized MMR ranking.
 pub fn moment_dto_to_feed_post(dto: &FabushiMomentPostDto) -> FeedPost {
     let author_kind = match dto.author_kind {
@@ -500,6 +657,7 @@ pub fn moment_dto_to_feed_post(dto: &FabushiMomentPostDto) -> FeedPost {
         icon: dto.icon.clone(),
         category: dto.category.clone(),
         why_shown: dto.why_shown.clone(),
+        action_prompt: dto.action_prompt.clone(),
         is_read: dto.is_read,
         is_liked: dto.is_liked,
         is_bookmarked: dto.is_bookmarked,
@@ -514,6 +672,7 @@ pub fn moment_dto_to_feed_post(dto: &FabushiMomentPostDto) -> FeedPost {
         author_bot_id: dto.author_bot_id,
         tags: dto.tags.clone(),
         moment_origin,
+        dedup_key: dto.coalesce_key.clone(),
         dismissed: dto.dismissed,
         created_at_ms: dto.created_at_ms,
         updated_at_ms: dto.updated_at_ms,

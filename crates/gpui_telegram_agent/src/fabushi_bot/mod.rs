@@ -463,6 +463,7 @@ pub struct FabushiBotHost {
     workflow_service: RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>,
     workflow_scheduler_started: std::sync::atomic::AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
+    proactive_service: RwLock<Option<Arc<fabushi_harness::FabushiProactiveService>>>,
     moment_published_callback:
         RwLock<Option<Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>>,
     miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
@@ -531,6 +532,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            proactive_service: RwLock::new(None),
             moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: Arc::new(RwLock::new(HashMap::new())),
@@ -592,6 +594,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            proactive_service: RwLock::new(None),
             moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: Arc::new(RwLock::new(HashMap::new())),
@@ -642,6 +645,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            proactive_service: RwLock::new(None),
             moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: Arc::new(RwLock::new(HashMap::new())),
@@ -820,6 +824,15 @@ impl FabushiBotHost {
             .or_else(|| self.core_engine.feed_service())
         {
             engine.set_feed_service(feed);
+        }
+        if let Some(proactive) = self
+            .proactive_service
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.proactive_service())
+        {
+            engine.set_proactive_service(proactive);
         }
         if engine.moment_published_callback().is_none() {
             if let Some(cb) = self
@@ -1722,6 +1735,49 @@ impl FabushiBotHost {
         self.feed_service.read().ok().and_then(|g| g.clone())
     }
 
+    /// Attaches the Layer-1 [`fabushi_harness::FabushiProactiveService`] to the host,
+    /// propagating immediately into `core_engine`, all already-created per-bot engines,
+    /// and any future engines spawned via `wire_host_bridges_to_engine`.
+    pub fn set_proactive_service(&self, service: Arc<fabushi_harness::FabushiProactiveService>) {
+        if let Ok(mut guard) = self.proactive_service.write() {
+            *guard = Some(Arc::clone(&service));
+        }
+        self.core_engine
+            .set_proactive_service(Arc::clone(&service));
+        self.for_each_non_core_engine(|engine| {
+            engine.set_proactive_service(Arc::clone(&service));
+        });
+    }
+
+    pub fn proactive_service(&self) -> Option<Arc<fabushi_harness::FabushiProactiveService>> {
+        self.proactive_service
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.proactive_service())
+    }
+
+    /// Returns sorted, deduplicated positive bot IDs for all active/registered bot engines
+    /// currently managed by this host (`instances` and per-user cached `user_bot_engines`).
+    pub fn list_active_bot_ids(&self) -> Vec<u64> {
+        let mut ids = BTreeSet::new();
+        if let Ok(instances) = self.instances.read() {
+            for &bot_id in instances.keys() {
+                if bot_id > 0 {
+                    ids.insert(bot_id as u64);
+                }
+            }
+        }
+        if let Ok(user_engines) = self.user_bot_engines.read() {
+            for &(_, bot_id) in user_engines.keys() {
+                if bot_id > 0 {
+                    ids.insert(bot_id as u64);
+                }
+            }
+        }
+        ids.into_iter().collect()
+    }
+
     /// Registers an optional host callback fired whenever any managed bot engine publishes a
     /// Fabushi Moment ("动态"), propagating immediately to the core engine and all provisioned bots.
     pub fn set_moment_published_callback(
@@ -1778,15 +1834,26 @@ impl FabushiBotHost {
     }
 
     /// Constructs a real [`fabushi_harness::feed::FeedGenerationDriver`] backed by the specified
-    /// bot's [`HermesEngine`] (or the official core engine when `bot_user_id` is `None`),
-    /// optionally scoped to `user_id`'s isolated `ProviderRouter`.
+    /// bot's [`HermesEngine`] (or the official core engine plus all active custom bots when
+    /// `bot_user_id` is `None`), optionally scoped to `user_id`'s isolated `ProviderRouter`.
     pub fn build_feed_driver(
         &self,
         bot_user_id: Option<i64>,
         user_id: Option<String>,
     ) -> Arc<dyn fabushi_harness::feed::FeedGenerationDriver> {
         let engine = self.engine_for_bot(bot_user_id);
-        let mut driver = crate::feed_tools::FabushiFeedDriverImpl::new(engine);
+        let mut driver = crate::feed_tools::FabushiFeedDriverImpl::new(Arc::clone(&engine));
+        if bot_user_id.is_none() {
+            let extra_engines: Vec<Arc<HermesEngine>> = self
+                .all_engines()
+                .into_iter()
+                .map(|(_, eng)| eng)
+                .filter(|eng| !Arc::ptr_eq(eng, &engine))
+                .collect();
+            if !extra_engines.is_empty() {
+                driver = driver.with_extra_engines(extra_engines);
+            }
+        }
         if let Some(uid) = user_id {
             driver = driver.with_user_id(uid);
         }

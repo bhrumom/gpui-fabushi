@@ -620,7 +620,7 @@ mod tests {
         }
         let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade to v11"));
         assert_eq!(db.schema_version().expect("version"), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 12);
 
         let (has_table, has_index, has_topics): (i64, i64, i64) = db
             .with_reader(|conn| {

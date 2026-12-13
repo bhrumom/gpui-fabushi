@@ -1114,6 +1114,7 @@ fn test_bot_profile_inspector_hydrates_policy_and_emits_real_backup_and_folder_a
         allow_autonomous_moments: false,
         persona_override: Some("Always verify locally.".to_string()),
         updated_at_ms: 12345,
+        ..Default::default()
     };
     insp.apply_bot_runtime_policy(&policy);
     assert_eq!(insp.bot_access_level, "workspace");
@@ -1150,6 +1151,55 @@ fn test_bot_profile_inspector_hydrates_policy_and_emits_real_backup_and_folder_a
                 "/tmp/secrets".to_string(),
                 "/tmp/no-access".to_string()
             ],
+        })
+    );
+}
+
+#[test]
+fn test_bot_profile_inspector_hydrates_and_emits_proactive_butler_policy() {
+    use fabushi_harness::security::BotRuntimePolicy;
+    use gpui_telegram_desktop::views::context_inspector::ContextInspector;
+    use gpui_telegram_desktop::views::drawer::inspector_tabs::OpenBotInspectorAction;
+
+    let mut insp = ContextInspector::new();
+    let policy = BotRuntimePolicy {
+        proactive_enabled: false,
+        proactive_idle_only: false,
+        quiet_hours_enabled: true,
+        quiet_hours_start_hour: 22,
+        quiet_hours_end_hour: 7,
+        daily_proactive_token_cap: 60_000,
+        daily_chat_nudge_cap: 6,
+        daily_moment_cap: 5,
+        dreaming_enabled: false,
+        ..Default::default()
+    };
+    insp.apply_bot_runtime_policy(&policy);
+    assert!(!insp.bot_proactive_enabled);
+    assert!(!insp.bot_proactive_idle_only);
+    assert!(insp.bot_quiet_hours_enabled);
+    assert_eq!(insp.bot_quiet_hours_start_hour, 22);
+    assert_eq!(insp.bot_quiet_hours_end_hour, 7);
+    assert_eq!(insp.bot_daily_proactive_token_cap, 60_000);
+    assert_eq!(insp.bot_daily_chat_nudge_cap, 6);
+    assert_eq!(insp.bot_daily_moment_cap, 5);
+    assert!(!insp.bot_dreaming_enabled);
+
+    insp.bot_proactive_enabled = true;
+    insp.bot_daily_moment_cap = 3;
+    insp.emit_bot_proactive_policy_action();
+    assert_eq!(
+        insp.pending_openbot_action,
+        Some(OpenBotInspectorAction::UpdateBotProactivePolicy {
+            proactive_enabled: true,
+            proactive_idle_only: false,
+            quiet_hours_enabled: true,
+            quiet_hours_start_hour: 22,
+            quiet_hours_end_hour: 7,
+            daily_proactive_token_cap: 60_000,
+            daily_chat_nudge_cap: 6,
+            daily_moment_cap: 3,
+            dreaming_enabled: false,
         })
     );
 }

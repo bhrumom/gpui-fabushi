@@ -6682,7 +6682,10 @@ pub fn render_openbot_bot_settings_root(
                                 ),
                         )
                         .child(ob_switch_pill(inspector.bot_allow_autonomous_moments, &ob)),
-                );
+                )
+                .child(render_compact_butler_proactivity_controls(
+                    inspector, &ob, lang, "muse", cx,
+                ));
 
             // OpenBot Core / Brain + Folders + Advanced
             let active_model = format_bot_effective_model_label(inspector, lang);
@@ -8646,6 +8649,19 @@ pub fn render_openbot_bot_subpage(
                             .into_any_element(),
                     ],
                 ))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .child(render_compact_butler_proactivity_controls(
+                            inspector, &ob, lang, "openbot", cx,
+                        )),
+                )
                 .child(render_local_cua_status_compact_ob(&ob, lang))
                 .into_any_element()
         }
@@ -9191,6 +9207,293 @@ pub fn render_openbot_bot_subpage(
         }
         _ => render_openbot_bot_settings_root(inspector, pal, lang, cx),
     }
+}
+
+/// Compact Butler Proactivity controls mounted beside `Allow Auto Insights` inside the Bot
+/// Profile / Permissions Inspector (fits cleanly inside the R5-locked 320px drawer width).
+fn render_compact_butler_proactivity_controls(
+    inspector: &ContextInspector,
+    ob: &OpenBotPalette,
+    lang: &str,
+    id_prefix: &'static str,
+    cx: &mut Context<ContextInspector>,
+) -> AnyElement {
+    let is_zh = lang.starts_with("zh");
+    let proactive_on = inspector.bot_proactive_enabled;
+    let quiet_on = inspector.bot_quiet_hours_enabled;
+    let quiet_window = format!(
+        "{:02}:00–{:02}:00",
+        inspector.bot_quiet_hours_start_hour, inspector.bot_quiet_hours_end_hour
+    );
+    let token_k = (inspector.bot_daily_proactive_token_cap / 1_000).max(1);
+    let chat_cap = inspector.bot_daily_chat_nudge_cap;
+    let moment_cap = inspector.bot_daily_moment_cap;
+
+    let cap_pill = |id: String, label: String| {
+        div()
+            .id(SharedString::from(id))
+            .cursor_pointer()
+            .px(px(7.0))
+            .py(px(2.5))
+            .rounded_full()
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .hover(|s| s.bg(ob.bg_control_hover()))
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ob.text_secondary())
+            .child(label)
+    };
+
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .pt(px(8.0))
+        .mt(px(4.0))
+        .border_t_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-proactive-toggle")))
+                .cursor_pointer()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.bot_proactive_enabled = !this.bot_proactive_enabled;
+                        this.emit_bot_proactive_policy_action();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(tr_str(lang, "主动管家跟进", "Proactive Butler")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(ob.text_muted())
+                                .child(tr_str(
+                                    lang,
+                                    "静默盯进度并在重要节点适度提醒或发动态",
+                                    "Watch long tasks quietly and surface verified deltas",
+                                )),
+                        ),
+                )
+                .child(ob_switch_pill(proactive_on, ob)),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-quiet-hours-toggle")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bot_quiet_hours_enabled = !this.bot_quiet_hours_enabled;
+                                this.emit_bot_proactive_policy_action();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(tr_str(lang, "勿扰时段", "Quiet Hours")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-quiet-window-cycle")))
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(if quiet_on {
+                                    ob.accent_soft()
+                                } else {
+                                    ob.bg_control()
+                                })
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if quiet_on {
+                                    ob.accent_text()
+                                } else {
+                                    ob.text_dim()
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let (next_start, next_end) = match (
+                                            this.bot_quiet_hours_start_hour,
+                                            this.bot_quiet_hours_end_hour,
+                                        ) {
+                                            (23, 8) => (22, 7),
+                                            (22, 7) => (0, 8),
+                                            _ => (23, 8),
+                                        };
+                                        this.bot_quiet_hours_enabled = true;
+                                        this.bot_quiet_hours_start_hour = next_start;
+                                        this.bot_quiet_hours_end_hour = next_end;
+                                        this.emit_bot_proactive_policy_action();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(quiet_window),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-quiet-pill-hit")))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bot_quiet_hours_enabled = !this.bot_quiet_hours_enabled;
+                                this.emit_bot_proactive_policy_action();
+                                cx.notify();
+                            }),
+                        )
+                        .child(ob_switch_pill(quiet_on, ob)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    cap_pill(
+                        format!("{id_prefix}-cap-chat-cycle"),
+                        if is_zh {
+                            format!("对话 {chat_cap}/天")
+                        } else {
+                            format!("Chat {chat_cap}/d")
+                        },
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bot_daily_chat_nudge_cap = match this.bot_daily_chat_nudge_cap {
+                                0..=2 => 4,
+                                3..=4 => 6,
+                                5..=6 => 10,
+                                _ => 2,
+                            };
+                            this.emit_bot_proactive_policy_action();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    cap_pill(
+                        format!("{id_prefix}-cap-moment-cycle"),
+                        if is_zh {
+                            format!("动态 {moment_cap}/天")
+                        } else {
+                            format!("Moments {moment_cap}/d")
+                        },
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bot_daily_moment_cap = match this.bot_daily_moment_cap {
+                                0..=1 => 3,
+                                2..=3 => 5,
+                                4..=5 => 8,
+                                _ => 1,
+                            };
+                            this.emit_bot_proactive_policy_action();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    cap_pill(
+                        format!("{id_prefix}-cap-token-cycle"),
+                        format!("{token_k}k tok/d"),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bot_daily_proactive_token_cap =
+                                match this.bot_daily_proactive_token_cap {
+                                    0..=15_000 => 30_000,
+                                    15_001..=30_000 => 60_000,
+                                    30_001..=60_000 => 100_000,
+                                    _ => 15_000,
+                                };
+                            this.emit_bot_proactive_policy_action();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-organize-now-btn")))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded_full()
+                        .bg(ob.accent_soft())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.accent_text())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.pending_openbot_action =
+                                    Some(OpenBotInspectorAction::OrganizeBotMomentsNow);
+                                cx.notify();
+                            }),
+                        )
+                        .child(tr_str(lang, "立即整理", "Organize Now")),
+                ),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

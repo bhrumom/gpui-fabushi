@@ -988,11 +988,188 @@ async function runResilienceChecks() {
 }
 
 // ---------------------------------------------------------------------------
+// 7. Scenario D: Real WebMCP Bridge Boot (`registerResource`) + `fabushi_send_dharma` + Boot Timeout
+// ---------------------------------------------------------------------------
+async function runWebMcpBootAndToolRegression() {
+  const sdkRsPath = path.join(repoRoot, 'crates/fabushi_harness/src/miniapp/sdk_js.rs');
+  const sdkRs = fs.readFileSync(sdkRsPath, 'utf8');
+  const mSdk = sdkRs.match(/pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"([\s\S]*?)"#;/);
+  assert.ok(mSdk, 'must extract FABUSHI_WEBMCP_BRIDGE_JS from crates/fabushi_harness/src/miniapp/sdk_js.rs');
+  const webMcpBridgeJs = mSdk[1];
+
+  const clock = new VirtualClock();
+  const bridge = createHostBridgeSimulator();
+  const counters = {
+    mainFillCalls: 0, mainStrokeCalls: 0, mainArcCalls: 0, mainDrawImageCalls: 0,
+    mainMeasureTextCalls: 0, mainFillTextCalls: 0, putImageDataCalls: 0,
+    domMutationWrites: 0, trackDomMutations: false, byId: new Map(),
+  };
+  const wasmStats = {
+    tickSeq: 0, tickLiteCalls: 0, tickLiteWithScene: 0, fullDispatchCalls: 0,
+    dispatchLiteCalls: 0, dispatchLiteWithScene: 0, dispatchLiteWithoutScene: 0,
+  };
+  const mockWasm = createMockWasm(wasmStats);
+
+  const bodyEl = createMockElement('body', counters);
+  const headEl = createMockElement('head', counters);
+  createMockElement('div', counters, 'app');
+  createMockElement('canvas', counters, 'scene');
+  const hudEl = createMockElement('div', counters, 'hud');
+  const bootLoaderEl = createMockElement('div', counters, 'boot-loader');
+  bootLoaderEl.textContent = '正在启动全球法布施...';
+  hudEl.children.push(bootLoaderEl);
+  // Mirror real DOM removal of #boot-loader when #hud.innerHTML is cleared
+  const origInnerDesc = Object.getOwnPropertyDescriptor(hudEl, 'innerHTML');
+  Object.defineProperty(hudEl, 'innerHTML', {
+    get() { return origInnerDesc.get.call(this); },
+    set(v) {
+      origInnerDesc.set.call(this, v);
+      if (v === '') counters.byId.delete('boot-loader');
+    },
+    configurable: true,
+  });
+  createMockElement('nav', counters, 'tabs');
+  createMockElement('div', counters, 'sheet');
+  createMockElement('div', counters, 'toast');
+  createMockElement('input', counters, 'file-picker');
+
+  const registeredTools = [];
+  const registeredResources = [];
+  let notifyReadyCount = 0;
+
+  const doc = {
+    hidden: false,
+    readyState: 'complete',
+    head: headEl,
+    body: bodyEl,
+    documentElement: bodyEl,
+    activeElement: bodyEl,
+    hasFocus: () => true,
+    getElementById: (id) => counters.byId.get(id) || null,
+    createElement: (tag) => createMockElement(tag, counters),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelectorAll: () => [],
+  };
+
+  let healthProbeAborted = false;
+  const sandbox = {
+    console, Math, JSON, Number, String, Boolean, Array, Object, Map, Set, WeakMap,
+    Promise, Error, TypeError, ReferenceError, RegExp,
+    Uint8Array, Uint16Array, Uint32Array, Uint8ClampedArray, Int32Array, Float32Array, Float64Array,
+    ArrayBuffer, DataView, TextEncoder, TextDecoder, URL, URLSearchParams, AbortController,
+    CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+    MessageEvent: class MessageEvent { constructor(t, o) { this.type = t; this.data = o?.data; } },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    Date: Object.assign(function MockDate(...a) { return a.length ? new Date(...a) : new Date(clock.nowMs); }, {
+      now: () => clock.nowMs, parse: Date.parse, UTC: Date.UTC,
+    }),
+    performance: { now: () => clock.perfMs },
+    setTimeout: (fn, ms) => clock.setTimeout(fn, ms),
+    clearTimeout: (id) => clock.clearTimeout(id),
+    document: doc,
+    Image: class MockImage { constructor() { this.complete = true; this.naturalWidth = 512; this.naturalHeight = 256; } },
+    navigator: { onLine: true, userAgent: 'Safari/605.1.15' },
+    localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    location: { protocol: 'fabushi-app:', host: 'com.fabushi.global-dharma', origin: 'fabushi-app://com.fabushi.global-dharma', href: 'fabushi-app://com.fabushi.global-dharma/ui/web/index.html', pathname: '/ui/web/index.html', search: '', hash: '' },
+    devicePixelRatio: 2, innerWidth: 420, innerHeight: 780,
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    WebAssembly: {
+      instantiate: async () => ({ instance: { exports: mockWasm } }),
+      instantiateStreaming: async () => ({ instance: { exports: mockWasm } }),
+    },
+    // Simulate a blackholed remote server on /health while WASM loads cleanly from fabushi-app://
+    fetch: (url, opts) => {
+      if (String(url).includes('/health')) {
+        return new Promise((_resolve, reject) => {
+          if (opts && opts.signal) {
+            opts.signal.addEventListener('abort', () => {
+              healthProbeAborted = true;
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            }, { once: true });
+          }
+        });
+      }
+      return Promise.resolve({ ok: true, arrayBuffer: async () => new ArrayBuffer(16), json: async () => ({}) });
+    },
+    __FABUSHI_HOST_STATE__: { visible: true, focused: false, windowActive: true, occluded: false, powerMode: 'active' },
+    __FABUSHI_HOST_BRIDGE__: (req) => {
+      if (req.method === 'host.getContext') {
+        return { ok: true, result: { platform: 'desktop', offlineMode: true, serverBaseUrl: 'https://unreachable.example.invalid' } };
+      }
+      return bridge.handler(req);
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.top = sandbox;
+  sandbox.parent = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  // 1. Inject real Desktop WKWebView WebMCP bridge BEFORE app.js (defines navigator.modelContext.registerResource)
+  vm.runInContext(webMcpBridgeJs, ctx, { filename: 'sdk_js.rs:FABUSHI_WEBMCP_BRIDGE_JS' });
+  const mc = sandbox.navigator.modelContext;
+  assert.ok(mc && typeof mc.registerTool === 'function' && typeof mc.registerResource === 'function',
+    'real FABUSHI_WEBMCP_BRIDGE_JS must expose registerTool + registerResource');
+  const origRegTool = mc.registerTool;
+  const origRegRes = mc.registerResource;
+  const origNotifyReady = mc.notifyReady;
+  mc.registerTool = (t) => { registeredTools.push(t.name); return origRegTool(t); };
+  mc.registerResource = (r) => { registeredResources.push(r.uri); return origRegRes(r); };
+  mc.notifyReady = () => { notifyReadyCount += 1; return origNotifyReady(); };
+
+  // 2. Execute host_shell.html app.js — previously threw `ReferenceError: sutrasDesc is not defined` before boot()!
+  vm.runInContext(appJs, ctx, { filename: 'host_shell.html' });
+  await clock.advance(60);
+  await clock.flushMicrotasks(40);
+
+  // Even while /health is blackholed, WASM init must already have replaced #boot-loader!
+  assert.equal(counters.byId.get('boot-loader') || null, null, '#boot-loader must be cleared immediately after WASM init');
+  assert.ok(registeredResources.includes('miniapp://fabushi/sutras'), 'must register miniapp://fabushi/sutras resource');
+  assert.ok(registeredResources.includes('miniapp://fabushi/state'), 'must register miniapp://fabushi/state resource');
+  assert.ok(registeredTools.includes('fabushi_send_dharma'), 'must register fabushi_send_dharma');
+  assert.ok(registeredTools.includes('fabushi_start_zen_practice'), 'must register fabushi_start_zen_practice');
+
+  // Advance past 5000ms boot health probe timeout -> boot must settle cleanly!
+  await clock.advance(5_200);
+  await clock.flushMicrotasks(40);
+  assert.equal(healthProbeAborted, true, 'blackholed /health boot probe must abort on 5s timeout');
+  assert.ok(notifyReadyCount >= 1, 'mc.notifyReady() must fire once boot settles');
+
+  // 3. Exercise fabushi_send_dharma tool — previously threw `ReferenceError: targetCodes is not defined`!
+  const sendP = sandbox.__FABUSHI_TEST_HOOK__.invokeTool('fabushi_send_dharma', {
+    sutra: '心经',
+    target_country: 'ALL',
+    speed_preset: 'turbo',
+    looping: false,
+  });
+  await clock.advance(1500);
+  await clock.flushMicrotasks(40);
+  const sendRes = await sendP;
+  assert.equal(sendRes.ok, true, `fabushi_send_dharma must succeed cleanly: ${JSON.stringify(sendRes)}`);
+  assert.equal(sendRes.dispatched, true, 'fabushi_send_dharma must report dispatched: true');
+  assert.equal(sendRes.target_country, 'ALL', 'fabushi_send_dharma must preserve resolved targetCodes');
+
+  return {
+    registeredToolCount: registeredTools.length,
+    registeredResources,
+    healthProbeAborted,
+    notifyReadyCount,
+    sendDharmaOk: sendRes.ok,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Run all benchmarks
 // ---------------------------------------------------------------------------
 const dual = await runDualTabBenchmark();
 const canvas249 = await run249CountryCanvasBenchmark();
 const resilience = await runResilienceChecks();
+const webmcpBoot = await runWebMcpBootAndToolRegression();
 
 console.log('PASS scripts/test_fabushi_miniapp_perf.mjs');
-console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience }, null, 2));
+console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience, webmcpBoot }, null, 2));

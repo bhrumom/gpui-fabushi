@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.6";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.7";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -813,6 +813,7 @@ mod tests {
             "name: 'fabushi_send_dharma'",
             "name: 'fabushi_configure_broadcast'",
             "name: 'fabushi_stop_dharma'",
+            "name: 'fabushi_start_zen_practice'",
             "name: 'fabushi_record_practice'",
             "name: 'fabushi_switch_tab'",
             "name: 'fabushi_open_sheet'",
@@ -823,6 +824,30 @@ mod tests {
                 "flagship ui/web/app.js must define `{tool_name}` exactly once (no duplicate shadowed tool schemas)"
             );
         }
+
+        // 7. v1.6.7 boot & tool-scope regression guards:
+        //    - `sutrasDesc` must be defined before `miniapp://fabushi/sutras` resource registration
+        //      (otherwise Desktop WebMCP bridge with `registerResource` throws ReferenceError before `boot()`).
+        //    - `executeSendDharma` must declare `targetCodes`/`explicitField`/`explicitLoopback`
+        //      outside its `try { ... } finally { ... }` block.
+        //    - Boot health/nodes probes must carry a bounded timeout and `#boot-loader` must clear
+        //      on first WASM snapshot even if initially hidden.
+        assert!(
+            app_js.contains("const sutrasDesc = CANONICAL_SUTRAS.join('、');"),
+            "registerFabushiWebMcpTools must define `sutrasDesc` before registering resources"
+        );
+        assert!(
+            app_js.contains("let explicitField = false;\n    let explicitLoopback = false;\n    let targetCodes = ['ALL'];"),
+            "executeSendDharma must declare explicitField/explicitLoopback/targetCodes outside try/finally"
+        );
+        assert!(
+            app_js.contains("isTabHiddenOrBackground() && !document.getElementById('boot-loader')"),
+            "applyResult must clear initial #boot-loader even if tab boots hidden"
+        );
+        assert!(
+            app_js.contains("timeoutMs: 5000"),
+            "boot server health/nodes probes must enforce bounded timeoutMs"
+        );
     }
 }
 

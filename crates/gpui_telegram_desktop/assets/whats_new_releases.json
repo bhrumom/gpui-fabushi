@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.61.2",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复「全球法布施 / 禅房」小程序（`com.fabushi.global-dharma` 升级至 `v1.6.7`）在桌面端打开后一直停留在「正在启动全球法布施...」界面的启动阻塞问题：根因为 `v1.6.6` 清理重复工具定义时误删了 `registerFabushiWebMcpTools()` 中注册 `miniapp://fabushi/sutras` 资源所依赖的 `sutrasDesc` 局部变量，导致桌面端注入 WebMCP 桥接后在 `boot()` 执行前抛出 `ReferenceError` 中断启动；现已修复变量定义并对预启动工具注册增加异常隔离。",
+            "修复 AI 调用 `fabushi_send_dharma` 发起全球法布施时的块级作用域 `ReferenceError`（`targetCodes` / `explicitField` / `explicitLoopback` 被误声明在 `try/finally` 内部），同步恢复端到端 AI 工具发起直发与循环布施能力。",
+            "加固小程序首帧启动与离线鲁棒性：为启动期服务器健康/节点探测补充 5 秒超时保护（避免远端服务器无响应时阻塞启动就绪），并确保隐藏后台标签首次 WASM 初始化即可清除 `#boot-loader` 占位，同时继续保持稳态隐藏标签 0 DOM 写入与 0 Canvas 绘制。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed \"Global Dharma & Zen Room\" (`com.fabushi.global-dharma` upgraded to `v1.6.7`) staying stuck forever on \"正在启动全球法布施...\" (Starting Global Dharma...) on Desktop: `v1.6.6` tool deduplication inadvertently removed the `sutrasDesc` variable referenced while registering the `miniapp://fabushi/sutras` WebMCP resource, causing a top-level `ReferenceError` before `boot()` ran whenever the Desktop WebMCP bridge was injected; restored the definition and isolated pre-boot WebMCP registration errors.",
+            "Fixed a block-scoping `ReferenceError` in `executeSendDharma()` (`targetCodes`, `explicitField`, `explicitLoopback` declared inside the `try/finally` block) that broke AI `fabushi_send_dharma` invocations.",
+            "Hardened mini-app startup resilience with a 5s timeout guard on boot `/health` and `/nodes` probes and guaranteed initial `#boot-loader` dismissal on first WASM render even for background-booted tabs while preserving zero steady-state hidden DOM writes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.61.1",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.1",

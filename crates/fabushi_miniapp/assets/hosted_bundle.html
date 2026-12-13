@@ -974,8 +974,33 @@
     if (opts.body != null && typeof opts.body === 'string' && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
+    const timeoutMs = (typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0)
+      ? opts.timeoutMs
+      : 0;
+    let timeoutAc = null;
+    let timeoutTimer = null;
+    let timedOut = false;
+    let onOuterAbort = null;
+    const fetchOpts = Object.assign({}, opts, { headers });
+    delete fetchOpts.timeoutMs;
+    if (timeoutMs > 0 && typeof AbortController === 'function') {
+      timeoutAc = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          timeoutAc.abort();
+        } else {
+          onOuterAbort = () => timeoutAc.abort();
+          opts.signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+      }
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        try { timeoutAc.abort(); } catch (_) {}
+      }, timeoutMs);
+      fetchOpts.signal = timeoutAc.signal;
+    }
     try {
-      const resp = await fetch(url, Object.assign({}, opts, { headers }));
+      const resp = await fetch(url, fetchOpts);
       const data = await resp.json().catch(() => null);
       serverReachable = true;
       if (resp.status === 401 && authState.sessionToken && !opts.skipAuthReset) {
@@ -987,11 +1012,20 @@
       }
       return { ok: true, status: resp.status, data, error: '' };
     } catch (err) {
+      if (timedOut) {
+        serverReachable = false;
+        return { ok: false, status: 0, data: null, error: '连接服务器超时' };
+      }
       if (err && err.name === 'AbortError') {
         return { ok: false, status: 0, data: null, error: '已取消请求', aborted: true };
       }
       serverReachable = false;
       return { ok: false, status: 0, data: null, error: (err && err.message) ? `网络不可达: ${err.message}` : '无法连接服务器' };
+    } finally {
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+      if (opts.signal && onOuterAbort) {
+        try { opts.signal.removeEventListener('abort', onOuterAbort); } catch (_) {}
+      }
     }
   }
 
@@ -1002,14 +1036,14 @@
       activeNodes = [];
       return false;
     }
-    const health = await apiFetchJson('/api/v1/fabushi-miniapp/health', { method: 'GET', skipAuthReset: true });
+    const health = await apiFetchJson('/api/v1/fabushi-miniapp/health', { method: 'GET', skipAuthReset: true, timeoutMs: 5000 });
     if (!health.ok) {
       serverReachable = false;
       activeNodes = [];
       return false;
     }
     serverReachable = true;
-    const nodesRes = await apiFetchJson('/api/v1/fabushi-miniapp/nodes', { method: 'GET', skipAuthReset: true });
+    const nodesRes = await apiFetchJson('/api/v1/fabushi-miniapp/nodes', { method: 'GET', skipAuthReset: true, timeoutMs: 5000 });
     if (nodesRes.ok && nodesRes.data && Array.isArray(nodesRes.data.nodes)) {
       activeNodes = nodesRes.data.nodes;
       if (wasm && lastVm) {
@@ -6282,7 +6316,7 @@
     }
     if (revChanged) {
       lastUiRev = res.ui_revision;
-      if (isTabHiddenOrBackground()) {
+      if (isTabHiddenOrBackground() && !document.getElementById('boot-loader')) {
         hudFullRebuildDirtyWhileHidden = true;
         hudDirtyWhileHidden = true;
       } else {
@@ -6913,6 +6947,9 @@
     let contentLabel = '';
     let contentKind = '佛典经文';
     let mimeType = 'text/plain; charset=utf-8';
+    let explicitField = false;
+    let explicitLoopback = false;
+    let targetCodes = ['ALL'];
     suppressHudRenderDepth += 1;
     hudRenderDirtyWhileSuppressed = false;
     try {
@@ -6963,13 +7000,13 @@
         dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
       }
 
-      const explicitField = typeof (rawArgs?.fieldEnergy ?? rawArgs?.field_energy) === 'boolean'
+      explicitField = typeof (rawArgs?.fieldEnergy ?? rawArgs?.field_energy) === 'boolean'
         ? !!(rawArgs?.fieldEnergy ?? rawArgs?.field_energy)
         : !!(lastVm && lastVm.is_field_energy_mode);
-      const explicitLoopback = typeof (rawArgs?.localLoopback ?? rawArgs?.local_loopback) === 'boolean'
+      explicitLoopback = typeof (rawArgs?.localLoopback ?? rawArgs?.local_loopback) === 'boolean'
         ? !!(rawArgs?.localLoopback ?? rawArgs?.local_loopback)
         : !!(lastVm && lastVm.is_local_loopback_enabled);
-      const targetCodes = targetRes.codes
+      targetCodes = targetRes.codes
         ? targetRes.codes
         : ((lastVm.country_list && lastVm.country_list.length)
             ? lastVm.country_list.slice()
@@ -7644,6 +7681,7 @@
     }
 
     if (typeof mc.registerResource === 'function') {
+      const sutrasDesc = CANONICAL_SUTRAS.join('、');
       const resources = [
         {
           uri: 'miniapp://fabushi/sutras',
@@ -8094,7 +8132,11 @@
     flushStorage: () => flushStorageWrites(),
   };
 
-  registerFabushiWebMcpTools();
+  try {
+    registerFabushiWebMcpTools();
+  } catch (err) {
+    try { console.error('[fabushi-miniapp] pre-boot registerFabushiWebMcpTools failed:', err); } catch (_) {}
+  }
 
   function xhrArrayBuffer(url) {
     return new Promise((resolve, reject) => {
@@ -8170,7 +8212,7 @@
     bindTelegramChromeEvents();
     if (hostBridge.isAvailable()) {
       hostBridge.call('ui.setChrome', { title: '全球法布施 / 禅房', headerColor: '#0B0E14', backgroundColor: '#0B0E14' }, 2000).catch(() => {});
-      registerFabushiWebMcpTools();
+      try { registerFabushiWebMcpTools(); } catch (_) {}
     }
     await loadAuthSession();
     await loadLocalStore({ preferLocal: isPackagedFappBundle() });
@@ -8205,7 +8247,7 @@
     }
     bootSettled = true;
     resolveBootReady();
-    registerFabushiWebMcpTools();
+    try { registerFabushiWebMcpTools(); } catch (_) {}
     forceHudRefresh();
     syncBodyPerfClasses();
     const mc = getModelContext();

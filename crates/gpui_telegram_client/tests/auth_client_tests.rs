@@ -495,3 +495,168 @@ async fn test_email_send_code_handles_server_epoch_ms_fields_without_overflow() 
     assert_eq!(res.expires_in_seconds, 600);
     assert_eq!(res.debug_code.as_deref(), Some("654321"));
 }
+
+#[test]
+fn test_alipay_poll_response_failed_and_cancelled_states() {
+    let failed_json = r#"{
+        "status": "failed",
+        "error": "alipay_auth_failed",
+        "message": "支付宝身份验证未完成，请刷新二维码重试"
+    }"#;
+    let poll_failed: AlipayPollResponse = serde_json::from_str(failed_json).unwrap();
+    assert!(poll_failed.is_failed());
+    assert!(poll_failed.is_terminal_failure());
+    assert!(!poll_failed.is_cancelled());
+    assert!(!poll_failed.is_expired());
+    assert!(!poll_failed.is_pending());
+    assert_eq!(
+        poll_failed.message.as_deref(),
+        Some("支付宝身份验证未完成，请刷新二维码重试")
+    );
+    assert_eq!(poll_failed.error.as_deref(), Some("alipay_auth_failed"));
+
+    for cancelled_raw in [
+        r#"{"status":"cancelled","message":"已取消支付宝授权"}"#,
+        r#"{"status":"canceled","message":"Authorization canceled"}"#,
+    ] {
+        let poll_cancelled: AlipayPollResponse = serde_json::from_str(cancelled_raw).unwrap();
+        assert!(poll_cancelled.is_cancelled());
+        assert!(poll_cancelled.is_terminal_failure());
+        assert!(!poll_cancelled.is_failed());
+        assert!(!poll_cancelled.is_expired());
+    }
+}
+
+#[tokio::test]
+async fn test_alipay_start_fallback_uses_oauth_callback_and_poll_preserves_terminal_statuses() {
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let start_counter = Arc::new(AtomicUsize::new(0));
+    let start_counter_srv = start_counter.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let start_counter_srv = start_counter_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+
+                let (status_line, body) = if first_line.starts_with("POST /api/auth/oauth/start") {
+                    let idx = start_counter_srv.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"attemptId":"up_fail_1","authorizationUrl":"https://api.ombhrum.com/api/internal/auth-provider/alipay/authorize?state=fbs_11112222333344445555666677778888","expiresAt":1899999999000}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"attemptId":"up_cancel_2","authorizationUrl":"https://api.ombhrum.com/api/internal/auth-provider/alipay/authorize?state=fbs_aaaa2222333344445555666677778888","expiresAt":1899999999000}"#.to_string(),
+                        )
+                    }
+                } else if first_line.starts_with("GET /api/auth/oauth/attempts/up_fail_1") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"status":"failed","message":"支付宝授权未完成，请重试"}"#.to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/auth/oauth/attempts/up_cancel_2") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"status":"cancelled","message":"用户取消了支付宝授权"}"#.to_string(),
+                    )
+                } else {
+                    ("HTTP/1.1 404 Not Found", r#"{"error":"not_found"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let gateway_base = format!("http://{}", addr);
+    // Point fallback gateway at our local mock server and use an unreachable non-127.0.0.1 primary
+    // address so primary alipay_start fails fast and falls back to the canonical OAuth gateway.
+    unsafe {
+        std::env::set_var("FABUSHI_CLOUD_GATEWAY_URL", &gateway_base);
+    }
+    let client = HttpClient::new("http://127.0.0.2:1".to_string());
+
+    let start_fail = client
+        .alipay_start()
+        .await
+        .expect("fallback alipay_start should succeed");
+    assert_eq!(start_fail.attempt_id, "fbs_direct_up_fail_1");
+    assert!(
+        start_fail.login_url.contains("api%2Fauth%2Foauth%2Fcallback"),
+        "fallback login_url must target /api/auth/oauth/callback, got: {}",
+        start_fail.login_url
+    );
+    assert!(
+        !start_fail.login_url.contains("api%2Fauth%2Falipay%2Fcallback")
+            && !start_fail.login_url.contains("workers.dev"),
+        "fallback login_url must never use /api/auth/alipay/callback or workers.dev: {}",
+        start_fail.login_url
+    );
+    let state_idx = start_fail
+        .login_url
+        .find("state=fbs_11112222333344445555666677778888")
+        .expect("state must appear in fallback login_url");
+    let redirect_idx = start_fail
+        .login_url
+        .find("redirect_uri=")
+        .expect("redirect_uri must appear in fallback login_url");
+    assert!(
+        state_idx < redirect_idx,
+        "state must precede redirect_uri: {}",
+        start_fail.login_url
+    );
+
+    let poll_fail = client
+        .alipay_poll(&start_fail.attempt_id)
+        .await
+        .expect("fallback alipay_poll on failed attempt should return failed status");
+    assert!(
+        poll_fail.is_failed(),
+        "expected failed status, got: {}",
+        poll_fail.status
+    );
+    assert_eq!(
+        poll_fail.message.as_deref(),
+        Some("支付宝授权未完成，请重试")
+    );
+
+    let start_cancel = client
+        .alipay_start()
+        .await
+        .expect("second fallback alipay_start should succeed");
+    assert_eq!(start_cancel.attempt_id, "fbs_direct_up_cancel_2");
+    let poll_cancel = client
+        .alipay_poll(&start_cancel.attempt_id)
+        .await
+        .expect("fallback alipay_poll on cancelled attempt should return cancelled status");
+    unsafe {
+        std::env::remove_var("FABUSHI_CLOUD_GATEWAY_URL");
+    }
+    assert!(
+        poll_cancel.is_cancelled(),
+        "expected cancelled status, got: {}",
+        poll_cancel.status
+    );
+    assert_eq!(
+        poll_cancel.message.as_deref(),
+        Some("用户取消了支付宝授权")
+    );
+}
+

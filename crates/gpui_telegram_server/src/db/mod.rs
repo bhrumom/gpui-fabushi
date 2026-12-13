@@ -587,6 +587,74 @@ impl ServerDatabase {
         })
     }
 
+    pub fn update_oauth_attempt_status_if_pending(
+        &self,
+        attempt_id: &str,
+        status: &str,
+    ) -> Result<bool> {
+        self.pool.with_conn(|conn| {
+            let rows = conn
+                .execute(
+                    "UPDATE account_oauth_attempts SET status = ?1 WHERE attempt_id = ?2 AND status = 'pending'",
+                    params![status, attempt_id],
+                )
+                .map_db()?;
+            Ok(rows > 0)
+        })
+    }
+
+    pub fn save_oauth_upstream_link(
+        &self,
+        attempt_id: &str,
+        state: &str,
+        upstream_attempt_id: &str,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO account_oauth_upstream_links (
+                    attempt_id, state, upstream_attempt_id, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(attempt_id) DO UPDATE SET
+                    state = excluded.state,
+                    upstream_attempt_id = excluded.upstream_attempt_id,
+                    created_at_ms = excluded.created_at_ms
+                "#,
+                params![attempt_id, state, upstream_attempt_id, created_at_ms],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
+    pub fn get_oauth_upstream_attempt_id(
+        &self,
+        attempt_id: &str,
+        state: &str,
+    ) -> Result<Option<String>> {
+        self.pool.with_reader(|conn| {
+            let by_attempt: Option<String> = conn
+                .query_row(
+                    "SELECT upstream_attempt_id FROM account_oauth_upstream_links WHERE attempt_id = ?1 LIMIT 1",
+                    params![attempt_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_db()?;
+            if by_attempt.is_some() {
+                return Ok(by_attempt);
+            }
+            conn.query_row(
+                "SELECT upstream_attempt_id FROM account_oauth_upstream_links WHERE state = ?1 LIMIT 1",
+                params![state],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
     pub fn complete_oauth_attempt(&self, attempt_id: &str, session_json: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
             let rows = conn.execute(

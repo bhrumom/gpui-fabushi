@@ -214,9 +214,14 @@ impl AuthWizardView {
         status.contains("失效")
             || status.contains("过期")
             || status.contains("失败")
+            || status.contains("未完成")
+            || status.contains("取消")
             || status.contains("无法")
             || status.contains("expired")
             || status.contains("Failed")
+            || status.contains("failed")
+            || status.contains("cancelled")
+            || status.contains("canceled")
     }
 
     pub(super) fn render_qr_left_column(&self, cx: &mut Context<Self>) -> Div {

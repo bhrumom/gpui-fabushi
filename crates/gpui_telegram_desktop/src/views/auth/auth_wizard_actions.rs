@@ -836,6 +836,25 @@ impl AuthWizardView {
                                         wizard.emit_authenticated(auth, cx);
                                         return true;
                                     }
+                                } else if poll.is_cancelled() {
+                                    wizard.alipay_status_text = wizard.loc(
+                                        "已取消支付宝授权，点击刷新重试",
+                                        "Alipay sign-in cancelled — click to refresh",
+                                    );
+                                    cx.notify();
+                                    return true;
+                                } else if poll.is_failed() {
+                                    wizard.alipay_status_text = poll
+                                        .message
+                                        .filter(|m| !m.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            wizard.loc(
+                                                "支付宝授权未完成，点击刷新重试",
+                                                "Alipay sign-in failed — click to refresh",
+                                            )
+                                        });
+                                    cx.notify();
+                                    return true;
                                 } else if poll.is_expired() {
                                     wizard.alipay_status_text = wizard.loc(
                                         "二维码已失效，点击刷新",

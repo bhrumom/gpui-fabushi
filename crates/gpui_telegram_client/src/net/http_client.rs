@@ -126,6 +126,10 @@ pub struct AlipayPollResponse {
     pub user_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl AlipayPollResponse {
@@ -139,6 +143,18 @@ impl AlipayPollResponse {
 
     pub fn is_expired(&self) -> bool {
         self.status == "expired"
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.status == "failed"
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.status == "cancelled" || self.status == "canceled"
+    }
+
+    pub fn is_terminal_failure(&self) -> bool {
+        self.is_expired() || self.is_failed() || self.is_cancelled()
     }
 }
 
@@ -832,6 +848,8 @@ fn build_fallback_poll_response(
         session: Some(session),
         user_id: Some(uid),
         username: Some(username),
+        message: None,
+        error: None,
     }
 }
 
@@ -1366,7 +1384,11 @@ impl HttpClient {
             let explicit_cli_base = Self::resolve_explicit_cli_bridge_base();
             let canonical_gw_opt = Self::resolve_canonical_oauth_gateway(&base_url);
 
-            let primary_res = client.post(&url).timeout(Duration::from_secs(5)).json(&serde_json::json!({})).send()
+            let primary_res = client
+                .post(&url)
+                .timeout(Duration::from_secs(15))
+                .json(&serde_json::json!({}))
+                .send()
                 .await;
 
             match primary_res {
@@ -1383,18 +1405,26 @@ impl HttpClient {
                                     "{}/api/auth/alipay/login-url?platform=cli",
                                     fabushi_base
                                 );
-                                if let Ok(fb_resp) = client.get(&fabushi_login_endpoint)
-                                    .timeout(Duration::from_secs(5)).send().await
+                                if let Ok(fb_resp) = client
+                                    .get(&fabushi_login_endpoint)
+                                    .timeout(Duration::from_secs(8))
+                                    .send()
+                                    .await
                                 {
                                     if fb_resp.status().is_success() {
                                         if let Ok(fb_json) = fb_resp.json::<serde_json::Value>().await {
-                                            let auth_url = fb_json.get("authUrl").and_then(|v| v.as_str())
+                                            let auth_url = fb_json
+                                                .get("authUrl")
+                                                .and_then(|v| v.as_str())
                                                 .unwrap_or_default();
-                                            let state = fb_json.get("state").and_then(|v| v.as_str())
+                                            let state = fb_json
+                                                .get("state")
+                                                .and_then(|v| v.as_str())
                                                 .unwrap_or_default();
                                             if !auth_url.is_empty() && !state.is_empty() {
                                                 data.login_url = auth_url.to_string();
-                                                fabushi_states.lock()
+                                                fabushi_states
+                                                    .lock()
                                                     .insert(data.attempt_id.clone(), state.to_string());
                                             }
                                         }
@@ -1405,11 +1435,16 @@ impl HttpClient {
                         Ok(data)
                     } else {
                         let body = resp.text().await.unwrap_or_default();
-                        Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                        Err(HttpClientError::Api {
+                            status: status.as_u16(),
+                            message: body,
+                        })
                     }
                 }
                 Err(primary_err) => {
-                    // Fallback to canonical Mahayana OAuth (`state=fbs_...`, zero flutter.ombhrum.com redirect)
+                    // Fallback to canonical Mahayana OAuth (`state=fbs_...`) using direct
+                    // `/api/auth/oauth/callback` on `api.ombhrum.com` (never `/api/auth/alipay/callback`,
+                    // which 302-redirects to GFW-blocked `*.workers.dev`).
                     if let Some(gw_base) = canonical_gw_opt {
                         let start_url = format!("{}/api/auth/oauth/start", gw_base);
                         let payload = serde_json::json!({
@@ -1417,29 +1452,62 @@ impl HttpClient {
                             "platform": "macos",
                             "deviceId": "gpui-telegram-google-cloud"
                         });
-                        if let Ok(gw_resp) = client.post(&start_url).timeout(Duration::from_secs(6)).json(&payload)
-                            .send().await
+                        if let Ok(gw_resp) = client
+                            .post(&start_url)
+                            .timeout(Duration::from_secs(10))
+                            .json(&payload)
+                            .send()
+                            .await
                         {
                             if gw_resp.status().is_success() {
                                 if let Ok(val) = gw_resp.json::<serde_json::Value>().await {
-                                    let upstream_id = val.get("attemptId").and_then(|v| v.as_str())
+                                    let upstream_id = val
+                                        .get("attemptId")
+                                        .and_then(|v| v.as_str())
                                         .unwrap_or_default();
-                                    let auth_raw = val.get("authorizationUrl").and_then(|v| v.as_str())
+                                    let auth_raw = val
+                                        .get("authorizationUrl")
+                                        .and_then(|v| v.as_str())
                                         .unwrap_or_default();
-                                    let state_param = auth_raw.split("state=").nth(1)
-                                        .and_then(|s| s.split('&').next()).unwrap_or_default();
+                                    let state_param = reqwest::Url::parse(auth_raw)
+                                        .ok()
+                                        .and_then(|u| {
+                                            u.query_pairs()
+                                                .find(|(k, _)| k == "state")
+                                                .map(|(_, v)| v.into_owned())
+                                        })
+                                        .unwrap_or_else(|| {
+                                            auth_raw
+                                                .split("state=")
+                                                .nth(1)
+                                                .and_then(|s| s.split('&').next())
+                                                .unwrap_or_default()
+                                                .to_string()
+                                        });
                                     if !upstream_id.is_empty() && state_param.starts_with("fbs_") {
-                                        let openauth_url = format!(
-                                            "https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?app_id=2021005193647715&scope=auth_user&redirect_uri=https%3A%2F%2Fapi.ombhrum.com%2Fapi%2Fauth%2Falipay%2Fcallback&state={}",
-                                            state_param
+                                        let redirect_uri = format!(
+                                            "{}/api/auth/oauth/callback",
+                                            gw_base.trim_end_matches('/')
                                         );
+                                        let mut openauth_url = reqwest::Url::parse(
+                                            "https://openauth.alipay.com/oauth2/publicAppAuthorize.htm",
+                                        )
+                                        .expect("static Alipay openauth URL must be valid");
+                                        openauth_url
+                                            .query_pairs_mut()
+                                            .append_pair("app_id", "2021005193647715")
+                                            .append_pair("scope", "auth_user")
+                                            .append_pair("state", &state_param)
+                                            .append_pair("redirect_uri", &redirect_uri);
                                         let attempt_id = format!("fbs_direct_{}", upstream_id);
-                                        fabushi_states.lock()
+                                        fabushi_states
+                                            .lock()
                                             .insert(attempt_id.clone(), format!("oauth:{}", upstream_id));
-                                        let expires_at_ms = chrono::Utc::now().timestamp_millis() + 600_000;
+                                        let expires_at_ms =
+                                            chrono::Utc::now().timestamp_millis() + 600_000;
                                         return Ok(AlipayStartResponse {
                                             attempt_id,
-                                            login_url: openauth_url,
+                                            login_url: openauth_url.into(),
                                             expires_at_ms,
                                         });
                                     }
@@ -1450,7 +1518,8 @@ impl HttpClient {
                     Err(HttpClientError::from(primary_err))
                 }
             }
-        }).await
+        })
+        .await
     }
 
     /// Polls Alipay QR OAuth login status via GET /api/v1/auth/alipay/poll/{attempt_id}.
@@ -1474,7 +1543,7 @@ impl HttpClient {
                     let poll_url = format!("{}/api/auth/oauth/attempts/{}", gw_base, upstream_id);
                     if let Ok(gw_resp) = client
                         .get(&poll_url)
-                        .timeout(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(8))
                         .send()
                         .await
                     {
@@ -1495,11 +1564,14 @@ impl HttpClient {
                                 .or_else(|| val.get("user"));
                             let alipay_uid = user_obj
                                 .and_then(|u| {
-                                    u.get("alipayUserId").or_else(|| u.get("id")).and_then(|v| {
-                                        v.as_str()
-                                            .map(str::to_string)
-                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
-                                    })
+                                    u.get("alipayProviderSubject")
+                                        .or_else(|| u.get("alipayUserId"))
+                                        .or_else(|| u.get("id"))
+                                        .and_then(|v| {
+                                            v.as_str()
+                                                .map(str::to_string)
+                                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                        })
                                 })
                                 .unwrap_or_else(|| {
                                     let prefix: String = upstream_id.chars().take(12).collect();
@@ -1527,15 +1599,35 @@ impl HttpClient {
                             || st == "expired"
                             || st == "failed"
                             || st == "cancelled"
+                            || st == "canceled"
                         {
                             fabushi_states.lock().remove(&attempt_owned);
+                            let terminal_status = if gw_status == StatusCode::NOT_FOUND
+                                || st.is_empty()
+                                || st == "expired"
+                            {
+                                "expired"
+                            } else if st == "canceled" {
+                                "cancelled"
+                            } else {
+                                st
+                            };
+                            let msg = val
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
                             return Ok(AlipayPollResponse {
-                                status: "expired".to_string(),
+                                status: terminal_status.to_string(),
                                 token: None,
                                 user: None,
                                 session: None,
                                 user_id: None,
                                 username: None,
+                                message: msg,
+                                error: val
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
                             });
                         } else {
                             direct_pending = true;
@@ -1553,7 +1645,7 @@ impl HttpClient {
                     );
                     if let Ok(fb_resp) = client
                         .get(&cli_session_url)
-                        .timeout(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(8))
                         .send()
                         .await
                     {
@@ -1574,7 +1666,11 @@ impl HttpClient {
                             fabushi_states.lock().remove(&attempt_owned);
                             let user_obj = fb_json.get("user");
                             let alipay_uid = user_obj
-                                .and_then(|u| u.get("alipayUserId").and_then(|v| v.as_str()))
+                                .and_then(|u| {
+                                    u.get("alipayProviderSubject")
+                                        .or_else(|| u.get("alipayUserId"))
+                                        .and_then(|v| v.as_str())
+                                })
                                 .map(str::to_string)
                                 .or_else(|| {
                                     user_obj.and_then(|u| {
@@ -1624,16 +1720,36 @@ impl HttpClient {
                         } else if fb_status == StatusCode::NOT_FOUND
                             || state_status == "expired"
                             || state_status == "failed"
+                            || state_status == "cancelled"
+                            || state_status == "canceled"
                         {
                             fabushi_states.lock().remove(&attempt_owned);
                             if !completed_identities.lock().contains_key(&attempt_owned) {
+                                let terminal_status = if fb_status == StatusCode::NOT_FOUND
+                                    || state_status.is_empty()
+                                    || state_status == "expired"
+                                {
+                                    "expired"
+                                } else if state_status == "canceled" {
+                                    "cancelled"
+                                } else {
+                                    state_status
+                                };
                                 return Ok(AlipayPollResponse {
-                                    status: "expired".to_string(),
+                                    status: terminal_status.to_string(),
                                     token: None,
                                     user: None,
                                     session: None,
                                     user_id: None,
                                     username: None,
+                                    message: fb_json
+                                        .get("message")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string),
+                                    error: fb_json
+                                        .get("error")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string),
                                 });
                             }
                         }
@@ -1653,6 +1769,8 @@ impl HttpClient {
                     session: None,
                     user_id: None,
                     username: None,
+                    message: None,
+                    error: None,
                 });
             }
 

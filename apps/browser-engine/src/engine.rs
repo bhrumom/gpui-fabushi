@@ -655,22 +655,42 @@ impl EngineManager {
             }
             HostMsg::EditCmd { tab_id, cmd } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::run_edit_cmd(t, &cmd); }
             HostMsg::CopySelection { tab_id, cut } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::start_copy_selection(t, &self.next_cdp_id, cut); }
-            HostMsg::PasteText { tab_id, text } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::paste_host_text(t, &text); }
-            HostMsg::Ime { tab_id, commit, preedit } => {
+            HostMsg::PasteText { tab_id, text } => {
+                if !text.is_empty() {
+                    self.focused_tab = Some(tab_id);
+                    self.ensure_tab_awake_for_interaction(tab_id);
+                    self.set_user_reclaimed(tab_id, true);
+                    if let Some(t) = self.tabs.get(&tab_id) {
+                        t.host.set_focus(1);
+                        t.prompts.popup_credit.store(true, Ordering::Release);
+                        t.prompts.menu_suppressed.store(false, Ordering::Release);
+                        crate::menu_extras::paste_host_text(t, &text);
+                    }
+                }
+            }
+            HostMsg::Ime { tab_id, commit, preedit, selection_start, selection_end } => {
+                let is_active_input = commit.is_some()
+                    || preedit.as_deref().is_some_and(|p| !p.is_empty());
+                if is_active_input {
+                    self.focused_tab = Some(tab_id);
+                    self.ensure_tab_awake_for_interaction(tab_id);
+                    self.set_user_reclaimed(tab_id, true);
+                }
                 if let Some(t) = self.tabs.get(&tab_id) {
+                    if is_active_input {
+                        t.host.set_focus(1);
+                        t.prompts.popup_credit.store(true, Ordering::Release);
+                        t.prompts.menu_suppressed.store(false, Ordering::Release);
+                    }
                     if let Some(c) = commit {
-                        t.host.ime_commit_text(Some(&CefString::from(c.as_str())), None, 0);
+                        crate::keys::send_ime_commit(&t.host, &c);
                     } else if let Some(p) = preedit {
-                        if p.is_empty() {
-                            t.host.ime_cancel_composition();
-                        } else {
-                            t.host.ime_set_composition(
-                                Some(&CefString::from(p.as_str())),
-                                None,
-                                None,
-                                None,
-                            );
-                        }
+                        let sel = match (selection_start, selection_end) {
+                            (Some(s), Some(e)) => Some((s, e)),
+                            (Some(s), None) => Some((s, s)),
+                            _ => None,
+                        };
+                        crate::keys::send_ime_composition(&t.host, &p, sel);
                     }
                 }
             }

@@ -559,7 +559,15 @@ pub enum HostMsg {
     EditCmd { tab_id: u64, cmd: String },
     CopySelection { tab_id: u64, cut: bool },
     PasteText { tab_id: u64, text: String },
-    Ime { tab_id: u64, commit: Option<String>, preedit: Option<String> },
+    Ime {
+        tab_id: u64,
+        commit: Option<String>,
+        preedit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_start: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_end: Option<u32>,
+    },
     SetInspect { tab_id: u64, enabled: bool },
     HighlightNode { tab_id: u64, backend_node_id: Option<i64> },
     CdpCall { tab_id: u64, request_id: u64, method: String, params: Value, session_id: Option<String> },

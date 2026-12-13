@@ -5764,3 +5764,32 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants untouched).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, max `fabushi_harness` file `<= 799` lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` missing inherited/target paths or symbols, `0` Cargo/import/coverage violations; `inherited/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+### Fabushi v2.60.1 Built-In Browser CEF 156 (Rev 13) CJK IME & Host Paste Fix + Browser Surface IME Hardening (2026-12-13, Append-Only)
+
+- **Root Cause Fixed**:
+  - In [`apps/browser-engine/src/engine.rs`](apps/browser-engine/src/engine.rs) and [`apps/browser-engine/src/menu_extras.rs`](apps/browser-engine/src/menu_extras.rs), CEF OSR called `ime_commit_text(..., None, 0)` and `ime_set_composition(..., None, None, None)`. Upstream CEF (`cef_browser.h` / `browser_host_cpptoc.cc`) marks only `text` and `underlines` as optional and enforces non-NULL `const CefRange&` pointers for `replacement_range` and `selection_range` (`DCHECK` + immediate early `return;`), silently dropping 100% of CJK/IME preedits, IME commits, and host `PasteText` calls while single-character ASCII letters still succeeded via `HostMsg::Key` (`send_key_event`).
+- **Key Implementation Changes**:
+  - **CEF 156 Sidecar (`apps/browser-engine`, bumped `2.60.0` -> `2.60.1`, `ENGINE_REVISION` `12` -> `13`)**:
+    - Added [`cef_invalid_range`](apps/browser-engine/src/keys.rs), [`ime_composition_selection_range`](apps/browser-engine/src/keys.rs), [`send_ime_commit`](apps/browser-engine/src/keys.rs), and [`send_ime_composition`](apps/browser-engine/src/keys.rs) passing valid non-NULL `Range { from: u32::MAX, to: u32::MAX }` (`CefRange::InvalidRange()`) and clamped UTF-16 `selection_range` across `HostMsg::Ime` and `paste_host_text` (`HostMsg::PasteText`), verified identically against `cef-rs` `export-cef-dir-v156.4.0+156.0.26` bindings for macOS arm64, Linux x64, and Windows x64.
+    - Extended `HostMsg::Ime` in [`apps/browser-engine/src/wire.rs`](apps/browser-engine/src/wire.rs) and [`crates/bot-browser/src/engine/protocol.rs`](crates/bot-browser/src/engine/protocol.rs) with backward-compatible optional `selection_start`/`selection_end` UTF-16 offsets; updated [`apps/browser-engine/src/engine.rs`](apps/browser-engine/src/engine.rs) so active `HostMsg::Ime` and non-empty `HostMsg::PasteText` wake hibernated tabs, assert Blink focus, set user reclaim, and trigger immediate message-loop pumping in [`apps/browser-engine/src/lib.rs`](apps/browser-engine/src/lib.rs) while empty composition cancellations never steal focus or reclaim agent-driven tabs.
+  - **Runtime Bridge (`crates/bot-browser`)**:
+    - Bumped [`ENGINE_REVISION`](crates/bot-browser/src/engine/installer.rs) from `12` to `13` (`156.0.26.13`) so desktop clients auto-download the fixed CEF 156 sidecar; added `CefEngineHost::send_ime_with_selection` in [`crates/bot-browser/src/engine/host.rs`](crates/bot-browser/src/engine/host.rs).
+  - **Desktop Browser Surfaces (`crates/gpui_telegram_desktop`)**:
+    - Hardened [`CefEngineSurface`](crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs) and [`CdpViewportSurface`](crates/gpui_telegram_desktop/src/views/browser/cdp_surface.rs): preserved mid-preedit UTF-16 `ime_selected_range`, anchored `bounds_for_range` near the last pointer-down input position clamped inside the viewport (`clamp_browser_ime_anchor`), suppressed stray unmatched `KeyUp` events while composing or within 120ms of an IME commit, and cancelled lingering compositions on tab switch or switching to non-interactive mode.
+    - Bumped lockstep version `2.60.0` -> `2.60.1` across `Cargo.toml`, `Cargo.lock` (17 workspace crates), `apps/browser-engine/{Cargo.toml,Cargo.lock}`, macOS/Windows installers (`FabushiInstaller.swift`, `generate_dmg_background.py`, `FabushiSetup.iss`), and bilingual `whats_new_releases.json` (strictly `Fabushi` branding).
+- **Automated Verification Executed (`v2.60.1`, `--offline`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p bot-browser --lib engine:: -- --test-threads=2`: **16 / 16 PASS** (incl. `test_ime_wire_protocol_and_host_send_ime_with_selection`).
+  - `cargo test --offline -p bot-browser --test fingerprint_profiles_tests -- --test-threads=2`: **6 / 6 PASS** (verifying `ENGINE_REVISION == 13`).
+  - `cargo test --offline -p gpui_telegram_desktop --lib views::browser::engine_surface:: -- --test-threads=2`: **5 / 5 PASS** (incl. `test_browser_ime_anchor_and_utf16_selection_clamping`).
+  - `cargo test --offline -p gpui_telegram_desktop --lib views::browser::cdp_surface:: -- --test-threads=2`: **2 / 2 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test desktop_text_input_ime_tests -- --test-threads=2`: **14 / 14 PASS** (incl. new headless `test_cef_surface_cjk_ime_preedit_commit_and_anchor`).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_sync_and_paste_tests -- --test-threads=2`: **7 / 7 PASS**.
+  - `rustfmt --edition 2024 --emit stdout` syntax check across all 5 modified `apps/browser-engine/src/*.rs` files + 3-OS (`aarch64_apple_darwin`, `x86_64_unknown_linux_gnu`, `x86_64_pc_windows_msvc`) `cef-rs 156.4.0` binding signature check: **PASS (0 defects)**.
+  - Total automated tests passed: **50 / 50 PASS (`0` failures)**.
+- **Mandatory Delivery Guardrails (`v2.60.1`)**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants untouched).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` missing inherited/target paths or symbols, `0` non-`dist/` Gate 6.7 violations; `inherited/` untouched; `crates/browser-policy/Cargo.toml` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions).

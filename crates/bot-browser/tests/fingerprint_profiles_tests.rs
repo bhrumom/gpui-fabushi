@@ -480,7 +480,7 @@ async fn proxy_bridge_policy_rejection_loopback_tunnel_and_socks5_atyp_0x03() {
 
 #[test]
 fn wire_protocol_serde_redaction_and_cdp_fingerprint_bundle() {
-    assert_eq!(ENGINE_REVISION, 12);
+    assert_eq!(ENGINE_REVISION, 13);
 
     let tmp = tempfile::tempdir().unwrap();
     let mgr = open_test_manager(tmp.path());

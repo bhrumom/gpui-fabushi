@@ -494,6 +494,9 @@ pub struct CefEngineSurface {
     last_user_input_at: Instant,
     dismissed_download_banner: Option<(String, DownloadState)>,
     ime_preedit: Option<String>,
+    ime_selected_range: Option<std::ops::Range<usize>>,
+    last_ime_commit_at: Option<Instant>,
+    last_pointer_down_pos: Option<Point<Pixels>>,
     last_plain_key_mods: u8,
 }
 
@@ -557,6 +560,9 @@ impl CefEngineSurface {
             last_user_input_at: Instant::now() - Duration::from_secs(10),
             dismissed_download_banner: None,
             ime_preedit: None,
+            ime_selected_range: None,
+            last_ime_commit_at: None,
+            last_pointer_down_pos: None,
             last_plain_key_mods: 0,
         };
         this.attach_host_waker(cx);
@@ -824,6 +830,13 @@ impl CefEngineSurface {
             }
             return;
         }
+        let prev_tab_id = self.tab_id;
+        if self.ime_preedit.take().is_some_and(|p| !p.is_empty()) && self.interactive_enabled {
+            self.host.send_ime(prev_tab_id, None, Some(String::new()));
+        }
+        self.ime_selected_range = None;
+        self.last_ime_commit_at = None;
+        self.last_pointer_down_pos = None;
         self.tab_id = tab_id;
         self.surface_frame = self.host.tab_surface(tab_id);
         self.rendered_generation = 0;
@@ -892,6 +905,11 @@ impl CefEngineSurface {
         self.interactive_enabled = enabled;
         if !enabled {
             self.pressed_buttons_mask = 0;
+            if self.ime_preedit.take().is_some_and(|p| !p.is_empty()) {
+                self.host.send_ime(self.tab_id, None, Some(String::new()));
+            }
+            self.ime_selected_range = None;
+            self.last_ime_commit_at = None;
         }
     }
 
@@ -2638,6 +2656,158 @@ fn slice_utf16_range(s: &str, range_utf16: std::ops::Range<usize>) -> String {
     s.get(start_b..end_b).unwrap_or("").to_string()
 }
 
+pub(crate) fn clamp_browser_ime_anchor(
+    last_click: Option<Point<Pixels>>,
+    element_bounds: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let fallback_x = element_bounds.origin.x + px(48.0).min(element_bounds.size.width / 2.0);
+    let fallback_y = element_bounds.origin.y + px(48.0).min(element_bounds.size.height / 2.0);
+    let (x, y) = if let Some(click) = last_click {
+        let min_x = element_bounds.origin.x + px(8.0).min(element_bounds.size.width / 2.0);
+        let max_x = (element_bounds.origin.x + element_bounds.size.width - px(24.0)).max(min_x);
+        let min_y = element_bounds.origin.y + px(8.0).min(element_bounds.size.height / 2.0);
+        let max_y = (element_bounds.origin.y + element_bounds.size.height - px(28.0)).max(min_y);
+        (
+            click.x.max(min_x).min(max_x),
+            (click.y - px(10.0)).max(min_y).min(max_y),
+        )
+    } else {
+        (fallback_x, fallback_y)
+    };
+    Bounds::new(point(x, y), size(px(2.0), px(20.0)))
+}
+
+fn clamp_ime_utf16_selection(
+    utf16_len: usize,
+    requested: Option<std::ops::Range<usize>>,
+) -> std::ops::Range<usize> {
+    match requested {
+        Some(r) => {
+            let start = r.start.min(utf16_len);
+            let end = r.end.min(utf16_len).max(start);
+            start..end
+        }
+        None => utf16_len..utf16_len,
+    }
+}
+
+impl CefEngineSurface {
+    /// Returns the UTF-16 slice of active IME preedit text (delegated to by `EntityInputHandler`).
+    pub fn ime_text_for_range(&self, range_utf16: std::ops::Range<usize>) -> Option<String> {
+        let pre = self.ime_preedit.as_deref().unwrap_or("");
+        Some(slice_utf16_range(pre, range_utf16))
+    }
+
+    /// Returns the active UTF-16 selection range inside the IME preedit string.
+    pub fn ime_selected_text_range(&self) -> Option<UTF16Selection> {
+        let len = self
+            .ime_preedit
+            .as_deref()
+            .map_or(0, |s| s.encode_utf16().count());
+        let range = clamp_ime_utf16_selection(len, self.ime_selected_range.clone());
+        Some(UTF16Selection {
+            range,
+            reversed: false,
+        })
+    }
+
+    /// Returns the UTF-16 marked range while IME composition is active.
+    pub fn ime_marked_text_range(&self) -> Option<std::ops::Range<usize>> {
+        self.ime_preedit
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| 0..s.encode_utf16().count())
+    }
+
+    /// Commits and clears any active IME preedit text when OS IME unmarks composition.
+    pub fn ime_unmark_text(&mut self, cx: &mut Context<Self>) {
+        self.ime_selected_range = None;
+        if let Some(p) = self.ime_preedit.take().filter(|s| !s.is_empty()) {
+            if self.interactive_enabled {
+                let now = Instant::now();
+                self.last_user_input_at = now;
+                self.last_ime_commit_at = Some(now);
+                self.host.send_ime(self.tab_id, Some(p), None);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Commits IME/text input (or cancels an active composition on empty commit) into CEF.
+    pub fn ime_replace_text_in_range(&mut self, text: &str, cx: &mut Context<Self>) {
+        let was_composing = self.ime_preedit.take().is_some_and(|p| !p.is_empty());
+        self.ime_selected_range = None;
+        if !self.interactive_enabled {
+            return;
+        }
+        let now = Instant::now();
+        self.last_user_input_at = now;
+        if text.is_empty() {
+            if was_composing {
+                self.last_ime_commit_at = Some(now);
+                self.host.send_ime(self.tab_id, None, Some(String::new()));
+                cx.notify();
+            }
+            return;
+        }
+        if was_composing || text.chars().count() > 1 || !text.is_ascii() {
+            self.last_ime_commit_at = Some(now);
+            self.host
+                .send_ime(self.tab_id, Some(text.to_string()), None);
+        } else {
+            self.last_ime_commit_at = None;
+            let mods = self.last_plain_key_mods;
+            self.last_plain_key_mods = 0;
+            self.host
+                .send_key(self.tab_id, true, Some(text.to_string()), None, mods);
+        }
+        cx.notify();
+    }
+
+    /// Updates or cancels active IME marked preedit text and forwards UTF-16 selection range to CEF.
+    pub fn ime_replace_and_mark_text_in_range(
+        &mut self,
+        new_text: &str,
+        new_selected_range_utf16: Option<std::ops::Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.interactive_enabled {
+            self.ime_preedit = None;
+            self.ime_selected_range = None;
+            return;
+        }
+        let now = Instant::now();
+        self.last_user_input_at = now;
+        if new_text.is_empty() {
+            self.ime_preedit = None;
+            self.ime_selected_range = None;
+            self.last_ime_commit_at = Some(now);
+            self.host.send_ime(self.tab_id, None, Some(String::new()));
+        } else {
+            let utf16_len = new_text.encode_utf16().count();
+            let sel = clamp_ime_utf16_selection(utf16_len, new_selected_range_utf16);
+            self.ime_preedit = Some(new_text.to_string());
+            self.ime_selected_range = Some(sel.clone());
+            self.last_ime_commit_at = None;
+            self.host.send_ime_with_selection(
+                self.tab_id,
+                None,
+                Some(new_text.to_string()),
+                Some((
+                    sel.start.min(u32::MAX as usize) as u32,
+                    sel.end.min(u32::MAX as usize) as u32,
+                )),
+            );
+        }
+        cx.notify();
+    }
+
+    /// Computes the viewport-clamped OS IME candidate anchor rectangle for this browser surface.
+    pub fn ime_bounds_for_range(&self, element_bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        clamp_browser_ime_anchor(self.last_pointer_down_pos, element_bounds)
+    }
+}
+
 impl EntityInputHandler for CefEngineSurface {
     fn text_for_range(
         &mut self,
@@ -2646,8 +2816,7 @@ impl EntityInputHandler for CefEngineSurface {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let pre = self.ime_preedit.as_deref().unwrap_or("");
-        Some(slice_utf16_range(pre, range_utf16))
+        self.ime_text_for_range(range_utf16)
     }
 
     fn selected_text_range(
@@ -2656,14 +2825,7 @@ impl EntityInputHandler for CefEngineSurface {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let len = self
-            .ime_preedit
-            .as_deref()
-            .map_or(0, |s| s.encode_utf16().count());
-        Some(UTF16Selection {
-            range: len..len,
-            reversed: false,
-        })
+        self.ime_selected_text_range()
     }
 
     fn marked_text_range(
@@ -2671,20 +2833,11 @@ impl EntityInputHandler for CefEngineSurface {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
-        self.ime_preedit
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| 0..s.encode_utf16().count())
+        self.ime_marked_text_range()
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.ime_preedit.take().filter(|s| !s.is_empty()) {
-            if self.interactive_enabled {
-                self.last_user_input_at = Instant::now();
-                self.host.send_ime(self.tab_id, Some(p), None);
-            }
-            cx.notify();
-        }
+        self.ime_unmark_text(cx);
     }
 
     fn replace_text_in_range(
@@ -2694,52 +2847,18 @@ impl EntityInputHandler for CefEngineSurface {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_composing = self.ime_preedit.take().is_some_and(|p| !p.is_empty());
-        if !self.interactive_enabled {
-            return;
-        }
-        self.last_user_input_at = Instant::now();
-        if text.is_empty() {
-            if was_composing {
-                self.host.send_ime(self.tab_id, None, Some(String::new()));
-                cx.notify();
-            }
-            return;
-        }
-        if was_composing || text.chars().count() > 1 || !text.is_ascii() {
-            self.host
-                .send_ime(self.tab_id, Some(text.to_string()), None);
-        } else {
-            let mods = self.last_plain_key_mods;
-            self.last_plain_key_mods = 0;
-            self.host
-                .send_key(self.tab_id, true, Some(text.to_string()), None, mods);
-        }
-        cx.notify();
+        self.ime_replace_text_in_range(text, cx);
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<std::ops::Range<usize>>,
         new_text: &str,
-        _: Option<std::ops::Range<usize>>,
+        new_selected_range_utf16: Option<std::ops::Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.interactive_enabled {
-            self.ime_preedit = None;
-            return;
-        }
-        self.last_user_input_at = Instant::now();
-        if new_text.is_empty() {
-            self.ime_preedit = None;
-            self.host.send_ime(self.tab_id, None, Some(String::new()));
-        } else {
-            self.ime_preedit = Some(new_text.to_string());
-            self.host
-                .send_ime(self.tab_id, None, Some(new_text.to_string()));
-        }
-        cx.notify();
+        self.ime_replace_and_mark_text_in_range(new_text, new_selected_range_utf16, cx);
     }
 
     fn bounds_for_range(
@@ -2749,9 +2868,7 @@ impl EntityInputHandler for CefEngineSurface {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let x = element_bounds.origin.x + px(48.0).min(element_bounds.size.width / 2.0);
-        let y = element_bounds.origin.y + px(48.0).min(element_bounds.size.height / 2.0);
-        Some(Bounds::new(point(x, y), size(px(2.0), px(20.0))))
+        Some(self.ime_bounds_for_range(element_bounds))
     }
 
     fn character_index_for_point(
@@ -3329,6 +3446,7 @@ impl Render for CefEngineSurface {
                 if !this.interactive_enabled {
                     return;
                 }
+                this.last_pointer_down_pos = Some(ev.position);
                 this.focus_handle.focus(window);
                 let Some(btn) = gpui_button_to_cef(ev.button) else {
                     return;
@@ -3557,6 +3675,7 @@ impl Render for CefEngineSurface {
                         } else {
                             named
                         };
+                        this.last_ime_commit_at = None;
                         this.host
                             .send_key(this.tab_id, true, text, fallback_named, mods);
                         cx.stop_propagation();
@@ -3567,8 +3686,20 @@ impl Render for CefEngineSurface {
                 if !this.interactive_enabled {
                     return;
                 }
+                let m = ev.keystroke.modifiers;
+                if !m.platform
+                    && !m.control
+                    && !m.alt
+                    && (this.ime_preedit.is_some()
+                        || this
+                            .last_ime_commit_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(120)))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 let key = ev.keystroke.key.as_str();
-                let mods = gpui_modifiers_to_cef_bits(ev.keystroke.modifiers);
+                let mods = gpui_modifiers_to_cef_bits(m);
                 let named = gpui_key_to_named(key)
                     .map(str::to_string)
                     .or_else(|| Some(key.to_string()));
@@ -3837,6 +3968,39 @@ mod download_ui_helper_tests {
             classify_cef_shortcut("space", none, Some(" "), true),
             CefShortcutAction::DeferToIme
         );
+    }
+
+    #[std::prelude::v1::test]
+    fn test_browser_ime_anchor_and_utf16_selection_clamping() {
+        use super::{clamp_browser_ime_anchor, clamp_ime_utf16_selection};
+        use gpui::{point, px, size, Bounds};
+
+        let bounds = Bounds::new(point(px(600.0), px(80.0)), size(px(400.0), px(700.0)));
+        // No click recorded -> deterministic safe fallback inside viewport.
+        let fallback = clamp_browser_ime_anchor(None, bounds);
+        assert_eq!(f32::from(fallback.origin.x), 648.0);
+        assert_eq!(f32::from(fallback.origin.y), 128.0);
+
+        // Clicking ChatGPT's bottom input box anchors the candidate bar near the clicked input.
+        let bottom_click = point(px(760.0), px(720.0));
+        let anchored = clamp_browser_ime_anchor(Some(bottom_click), bounds);
+        assert_eq!(f32::from(anchored.origin.x), 760.0);
+        assert_eq!(f32::from(anchored.origin.y), 710.0);
+
+        // Extreme coordinates clamp safely within the viewport rect.
+        let clamped_low = clamp_browser_ime_anchor(Some(point(px(0.0), px(0.0))), bounds);
+        assert_eq!(f32::from(clamped_low.origin.x), 608.0);
+        assert_eq!(f32::from(clamped_low.origin.y), 88.0);
+
+        let clamped_high = clamp_browser_ime_anchor(Some(point(px(9999.0), px(9999.0))), bounds);
+        assert_eq!(f32::from(clamped_high.origin.x), 976.0);
+        assert_eq!(f32::from(clamped_high.origin.y), 752.0);
+
+        // UTF-16 selection clamping preserves mid-preedit caret and bounds out-of-range values.
+        assert_eq!(clamp_ime_utf16_selection(5, None), 5..5);
+        assert_eq!(clamp_ime_utf16_selection(5, Some(2..2)), 2..2);
+        assert_eq!(clamp_ime_utf16_selection(5, Some(1..99)), 1..5);
+        assert_eq!(clamp_ime_utf16_selection(0, Some(3..6)), 0..0);
     }
 }
 

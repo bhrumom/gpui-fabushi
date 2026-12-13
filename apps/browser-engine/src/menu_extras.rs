@@ -350,5 +350,5 @@ pub(crate) fn paste_host_text(t: &crate::engine::ManagedTab, text: &str) {
     } else {
         bounded
     };
-    t.host.ime_commit_text(Some(&CefString::from(normalized.as_str())), None, 0);
+    crate::keys::send_ime_commit(&t.host, &normalized);
 }

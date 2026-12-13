@@ -84,6 +84,9 @@ fn dispatch_headless_target(target: &str, from_exit_handler: bool) -> ! {
                         "test_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_preserves_page" => {
                             body_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_preserves_page(cx);
                         }
+                        "test_cef_surface_cjk_ime_preedit_commit_and_anchor" => {
+                            body_cef_surface_cjk_ime_preedit_commit_and_anchor(cx);
+                        }
                         other => panic!("unknown headless test target: {other}"),
                     }
                 }));
@@ -1626,5 +1629,101 @@ fn body_chat_link_opens_in_side_panel_browser_reuses_tab_and_return_to_chat_pres
         );
     });
 }
+
+#[test]
+fn test_cef_surface_cjk_ime_preedit_commit_and_anchor() {
+    run_in_headless_subprocess("test_cef_surface_cjk_ime_preedit_commit_and_anchor");
+}
+
+fn body_cef_surface_cjk_ime_preedit_commit_and_anchor(cx: &mut App) {
+    use bot_browser::CefEngineHost;
+    use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
+    use gpui_telegram_desktop::views::browser::engine_surface::CefEngineSurface;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let host = CefEngineHost::new(tmp.path());
+    let tab_a = host.open_tab("https://chatgpt.com/", false, false);
+    let tab_b = host.open_tab("https://example.com/", false, false);
+    let palette = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10);
+
+    let surface = cx.new(|scx| {
+        CefEngineSurface::new(
+            Arc::clone(&host),
+            tab_a,
+            None,
+            palette,
+            "zh-CN".to_string(),
+            scx,
+        )
+    });
+
+    surface.update(cx, |surface, cx| {
+        // 1. Pinyin composition with mid-preedit UTF-16 selection
+        surface.ime_replace_and_mark_text_in_range("ni'hao", Some(2..2), cx);
+        assert_eq!(surface.ime_marked_text_range(), Some(0..6));
+        assert_eq!(
+            surface.ime_selected_text_range().map(|s| s.range),
+            Some(2..2),
+            "mid-preedit caret selection must be preserved for OS IME"
+        );
+        assert_eq!(
+            surface.ime_text_for_range(0..6).as_deref(),
+            Some("ni'hao")
+        );
+
+        // 2. Confirm Chinese candidate -> clears marked range & selection
+        surface.ime_replace_text_in_range("你好", cx);
+        assert_eq!(surface.ime_marked_text_range(), None);
+        assert_eq!(
+            surface.ime_selected_text_range().map(|s| s.range),
+            Some(0..0)
+        );
+
+        // 3. Direct CJK punctuation without prior preedit & plain ASCII typing both leave clean state
+        surface.ime_replace_text_in_range("，", cx);
+        assert_eq!(surface.ime_marked_text_range(), None);
+        surface.ime_replace_text_in_range("a", cx);
+        assert_eq!(surface.ime_marked_text_range(), None);
+
+        // 4. Empty marked text cancels ongoing composition
+        surface.ime_replace_and_mark_text_in_range("zhongwen", None, cx);
+        assert_eq!(surface.ime_marked_text_range(), Some(0..8));
+        surface.ime_replace_and_mark_text_in_range("", None, cx);
+        assert_eq!(surface.ime_marked_text_range(), None);
+
+        // 5. unmark_text commits active preedit and clears marked range
+        surface.ime_replace_and_mark_text_in_range("测试", None, cx);
+        assert_eq!(surface.ime_marked_text_range(), Some(0..2));
+        surface.ime_unmark_text(cx);
+        assert_eq!(surface.ime_marked_text_range(), None);
+
+        // 6. Switching tabs clears lingering preedit so stale composition cannot bleed across tabs
+        surface.ime_replace_and_mark_text_in_range("fanyi", Some(3..3), cx);
+        assert_eq!(surface.ime_marked_text_range(), Some(0..5));
+        surface.set_tab_id(tab_b, cx);
+        assert_eq!(surface.ime_marked_text_range(), None);
+        assert_eq!(
+            surface.ime_selected_text_range().map(|s| s.range),
+            Some(0..0)
+        );
+
+        // 7. Switching to non-interactive AI-watching mode clears active IME composition
+        surface.ime_replace_and_mark_text_in_range("shuru", Some(2..5), cx);
+        assert_eq!(surface.ime_marked_text_range(), Some(0..5));
+        surface.set_interactive_enabled(false);
+        assert_eq!(surface.ime_marked_text_range(), None);
+        assert_eq!(
+            surface.ime_selected_text_range().map(|s| s.range),
+            Some(0..0)
+        );
+
+        // 8. Candidate anchor stays clamped inside the browser viewport rect
+        let viewport = Bounds::new(point(px(600.0), px(80.0)), size(px(400.0), px(700.0)));
+        let anchor = surface.ime_bounds_for_range(viewport);
+        assert!(f32::from(anchor.origin.x) >= 608.0 && f32::from(anchor.origin.x) <= 976.0);
+        assert!(f32::from(anchor.origin.y) >= 88.0 && f32::from(anchor.origin.y) <= 752.0);
+    });
+}
+
 
 

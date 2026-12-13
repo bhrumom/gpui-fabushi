@@ -5529,11 +5529,23 @@ impl CefEngineHost {
     }
 
     pub fn send_ime(&self, tab_id: u64, commit: Option<String>, preedit: Option<String>) {
+        self.send_ime_with_selection(tab_id, commit, preedit, None);
+    }
+
+    pub fn send_ime_with_selection(
+        &self,
+        tab_id: u64,
+        commit: Option<String>,
+        preedit: Option<String>,
+        selection: Option<(u32, u32)>,
+    ) {
         self.touch_tab_user_activity(tab_id);
         self.send(HostMsg::Ime {
             tab_id,
             commit,
             preedit,
+            selection_start: selection.map(|(s, _)| s),
+            selection_end: selection.map(|(_, e)| e),
         });
     }
 
@@ -8619,6 +8631,87 @@ mod download_path_tests {
             )),
             "respawn_tab must restore remembered non-blank URL, got: {msgs:?}"
         );
+    }
+
+    #[test]
+    fn test_ime_wire_protocol_and_host_send_ime_with_selection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+        let tid = host.open_tab("https://chatgpt.com/", false, false);
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+        // 1. Preedit with explicit UTF-16 selection (e.g. cursor moved inside Pinyin)
+        host.send_ime_with_selection(tid, None, Some("ni'hao".into()), Some((2, 2)));
+        // 2. CJK commit via send_ime (omits selection fields on wire)
+        host.send_ime(tid, Some("你好世界".into()), None);
+        // 3. Cancel composition via empty preedit
+        host.send_ime(tid, None, Some(String::new()));
+
+        let msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(msgs.len(), 3, "expected 3 IME messages, got {msgs:?}");
+        assert!(matches!(
+            &msgs[0],
+            HostMsg::Ime {
+                tab_id,
+                commit: None,
+                preedit: Some(p),
+                selection_start: Some(2),
+                selection_end: Some(2),
+            } if *tab_id == tid && p == "ni'hao"
+        ));
+        assert!(matches!(
+            &msgs[1],
+            HostMsg::Ime {
+                tab_id,
+                commit: Some(c),
+                preedit: None,
+                selection_start: None,
+                selection_end: None,
+            } if *tab_id == tid && c == "你好世界"
+        ));
+        assert!(matches!(
+            &msgs[2],
+            HostMsg::Ime {
+                tab_id,
+                commit: None,
+                preedit: Some(p),
+                selection_start: None,
+                selection_end: None,
+            } if *tab_id == tid && p.is_empty()
+        ));
+
+        // Wire JSON round-trip & backward compatibility with legacy 3-field HostMsg::Ime payloads.
+        let commit_json = serde_json::to_string(&msgs[1]).expect("serialize commit");
+        assert!(
+            !commit_json.contains("selection_start") && !commit_json.contains("selection_end"),
+            "None selection fields should be omitted from wire JSON: {commit_json}"
+        );
+        let preedit_json = serde_json::to_string(&msgs[0]).expect("serialize preedit");
+        let parsed_preedit: HostMsg =
+            serde_json::from_str(&preedit_json).expect("deserialize preedit");
+        assert!(matches!(
+            parsed_preedit,
+            HostMsg::Ime {
+                selection_start: Some(2),
+                selection_end: Some(2),
+                ..
+            }
+        ));
+        let legacy_json =
+            r#"{"type":"ime","tab_id":42,"commit":"中文测试","preedit":null}"#;
+        let parsed_legacy: HostMsg =
+            serde_json::from_str(legacy_json).expect("legacy 3-field HostMsg::Ime must deserialize");
+        assert!(matches!(
+            parsed_legacy,
+            HostMsg::Ime {
+                tab_id: 42,
+                commit: Some(ref c),
+                preedit: None,
+                selection_start: None,
+                selection_end: None,
+            } if c == "中文测试"
+        ));
     }
 }
 

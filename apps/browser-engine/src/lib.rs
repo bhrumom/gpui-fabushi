@@ -507,6 +507,9 @@ pub fn run_browser(
                             | HostMsg::MouseMove { .. }
                             | HostMsg::MouseButton { .. }
                             | HostMsg::Key { .. }
+                            | HostMsg::Ime { .. }
+                            | HostMsg::PasteText { .. }
+                            | HostMsg::EditCmd { .. }
                             | HostMsg::CdpCall { .. }
                             | HostMsg::TypedCdpCall { .. }
                             | HostMsg::UploadFiles { .. }

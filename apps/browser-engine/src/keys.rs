@@ -1,10 +1,67 @@
-//! Keys from the app as CEF key events.
+//! Keys and IME composition/commit events from the app as CEF browser host calls.
 
-use cef::{BrowserHost, ImplBrowserHost, KeyEvent, KeyEventType, sys};
+use cef::{BrowserHost, CefString, ImplBrowserHost, KeyEvent, KeyEventType, Range, sys};
 
 use crate::handlers::{
     ascii_vk, event_flag, mac_key_code, named_codes, named_control_codes, native_key_code,
 };
+
+/// Returns CEF's sentinel invalid range (`CefRange::InvalidRange()` / `gfx::Range::InvalidRange()`).
+///
+/// CEF's C-to-C++ wrapper (`browser_host_cpptoc.cc`) enforces non-NULL pointers for `const CefRange&`
+/// parameters (`replacement_range` and `selection_range`) on `ime_commit_text` and
+/// `ime_set_composition`: passing `None` (`NULL`) triggers an immediate silent early `return;` before
+/// reaching Chromium/Blink. Passing `Some(&cef_invalid_range())` instructs Blink to replace the
+/// active composition or insert at the current caret.
+pub(crate) fn cef_invalid_range() -> Range {
+    Range { from: u32::MAX, to: u32::MAX }
+}
+
+/// Computes the UTF-16 selection range inside an IME composition string for `ime_set_composition`.
+///
+/// When `selection` is omitted, places the collapsed caret at the end of `preedit` in UTF-16 code
+/// units; otherwise clamps both endpoints to `0..=utf16_len`.
+pub(crate) fn ime_composition_selection_range(
+    preedit: &str,
+    selection: Option<(u32, u32)>,
+) -> Range {
+    let utf16_len = preedit.encode_utf16().count().min(u32::MAX as usize) as u32;
+    match selection {
+        Some((start, end)) => Range { from: start.min(utf16_len), to: end.min(utf16_len) },
+        None => Range { from: utf16_len, to: utf16_len },
+    }
+}
+
+/// Commits IME text (or host-pasted plain text) into the focused Blink widget with a valid non-NULL
+/// `CefRange::InvalidRange()` replacement range and `relative_cursor_pos = 0` (caret after text).
+pub(crate) fn send_ime_commit(host: &BrowserHost, text: &str) {
+    let replacement = cef_invalid_range();
+    host.ime_commit_text(Some(&CefString::from(text)), Some(&replacement), 0);
+}
+
+/// Updates or cancels the active IME preedit composition in Blink with valid non-NULL
+/// `replacement_range` (`InvalidRange`) and UTF-16 `selection_range`.
+pub(crate) fn send_ime_composition(
+    host: &BrowserHost,
+    preedit: &str,
+    selection: Option<(u32, u32)>,
+) {
+    if preedit.is_empty() {
+        host.ime_cancel_composition();
+        return;
+    }
+    let replacement = cef_invalid_range();
+    let selection_range = ime_composition_selection_range(preedit, selection);
+    // `underlines = None` is explicitly optional in `cef_browser.h`; Blink automatically applies a
+    // theme-aware composition underline (`Color::kTransparent`) that remains legible on both light
+    // and dark pages.
+    host.ime_set_composition(
+        Some(&CefString::from(preedit)),
+        None,
+        Some(&replacement),
+        Some(&selection_range),
+    );
+}
 
 fn suppresses_char_event(modifiers: u32) -> bool {
     let shortcut_mask = event_flag(sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN)
@@ -252,5 +309,32 @@ mod tests {
         assert_eq!(evs[0].windows_key_code, 'E' as i32);
         assert_eq!(evs[2].windows_key_code, 'N' as i32);
         assert_eq!(evs[4].windows_key_code, 'D' as i32);
+    }
+
+    #[test]
+    fn cef_ime_invalid_range_matches_chromium_sentinel() {
+        let r = cef_invalid_range();
+        assert_eq!(r.from, u32::MAX);
+        assert_eq!(r.to, u32::MAX);
+    }
+
+    #[test]
+    fn ime_composition_selection_range_tracks_utf16_length_and_clamps_explicit_selection() {
+        let pinyin = ime_composition_selection_range("ni'hao", None);
+        assert_eq!((pinyin.from, pinyin.to), (6, 6));
+
+        let cjk = ime_composition_selection_range("你好世界", None);
+        assert_eq!((cjk.from, cjk.to), (4, 4));
+
+        // Surrogate-pair emoji takes 2 UTF-16 code units.
+        let emoji = ime_composition_selection_range("你😀好", None);
+        assert_eq!((emoji.from, emoji.to), (4, 4));
+
+        // Mid-preedit caret and range selection preserve exact UTF-16 offsets and clamp overflow.
+        let mid = ime_composition_selection_range("nihao", Some((2, 2)));
+        assert_eq!((mid.from, mid.to), (2, 2));
+
+        let clamped = ime_composition_selection_range("你好", Some((1, 99)));
+        assert_eq!((clamped.from, clamped.to), (1, 2));
     }
 }

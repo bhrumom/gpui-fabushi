@@ -351,6 +351,9 @@ pub struct CdpViewportSurface {
     palette: TdesktopThemePalette,
     language_id: String,
     ime_preedit: Option<String>,
+    ime_selected_range: Option<std::ops::Range<usize>>,
+    last_ime_commit_at: Option<Instant>,
+    last_pointer_down_pos: Option<Point<Pixels>>,
 }
 
 impl CdpViewportSurface {
@@ -413,6 +416,9 @@ impl CdpViewportSurface {
             palette: TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10),
             language_id: "en".to_string(),
             ime_preedit: None,
+            ime_selected_range: None,
+            last_ime_commit_at: None,
+            last_pointer_down_pos: None,
         }
     }
 
@@ -633,6 +639,9 @@ impl CdpViewportSurface {
         if !enabled {
             self.scroll_coalescer.clear_pending();
             self.scroll_refresh_dirty = false;
+            self.ime_preedit = None;
+            self.ime_selected_range = None;
+            self.last_ime_commit_at = None;
         }
     }
 
@@ -1638,8 +1647,16 @@ impl EntityInputHandler for CdpViewportSurface {
             .ime_preedit
             .as_deref()
             .map_or(0, |s| s.encode_utf16().count());
+        let range = match self.ime_selected_range.clone() {
+            Some(r) => {
+                let start = r.start.min(len);
+                let end = r.end.min(len).max(start);
+                start..end
+            }
+            None => len..len,
+        };
         Some(UTF16Selection {
-            range: len..len,
+            range,
             reversed: false,
         })
     }
@@ -1656,8 +1673,10 @@ impl EntityInputHandler for CdpViewportSurface {
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.ime_selected_range = None;
         if let Some(p) = self.ime_preedit.take().filter(|s| !s.is_empty()) {
             if self.interactive_enabled {
+                self.last_ime_commit_at = Some(Instant::now());
                 self.send_text_input(p, cx);
             }
             cx.notify();
@@ -1671,9 +1690,18 @@ impl EntityInputHandler for CdpViewportSurface {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ime_preedit = None;
+        let was_composing = self.ime_preedit.take().is_some_and(|p| !p.is_empty());
+        self.ime_selected_range = None;
         if !self.interactive_enabled || text.is_empty() {
+            if was_composing {
+                self.last_ime_commit_at = Some(Instant::now());
+            }
             return;
+        }
+        if was_composing || text.chars().count() > 1 || !text.is_ascii() {
+            self.last_ime_commit_at = Some(Instant::now());
+        } else {
+            self.last_ime_commit_at = None;
         }
         self.send_text_input(text.to_string(), cx);
     }
@@ -1682,11 +1710,28 @@ impl EntityInputHandler for CdpViewportSurface {
         &mut self,
         _: Option<std::ops::Range<usize>>,
         new_text: &str,
-        _: Option<std::ops::Range<usize>>,
+        new_selected_range_utf16: Option<std::ops::Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ime_preedit = (!new_text.is_empty()).then(|| new_text.to_string());
+        if new_text.is_empty() {
+            self.ime_preedit = None;
+            self.ime_selected_range = None;
+            self.last_ime_commit_at = Some(Instant::now());
+        } else {
+            let len = new_text.encode_utf16().count();
+            let sel = match new_selected_range_utf16 {
+                Some(r) => {
+                    let start = r.start.min(len);
+                    let end = r.end.min(len).max(start);
+                    start..end
+                }
+                None => len..len,
+            };
+            self.ime_preedit = Some(new_text.to_string());
+            self.ime_selected_range = Some(sel);
+            self.last_ime_commit_at = None;
+        }
         cx.notify();
     }
 
@@ -1697,9 +1742,12 @@ impl EntityInputHandler for CdpViewportSurface {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let x = element_bounds.origin.x + px(48.0).min(element_bounds.size.width / 2.0);
-        let y = element_bounds.origin.y + px(48.0).min(element_bounds.size.height / 2.0);
-        Some(Bounds::new(point(x, y), size(px(2.0), px(20.0))))
+        Some(
+            crate::views::browser::engine_surface::clamp_browser_ime_anchor(
+                self.last_pointer_down_pos,
+                element_bounds,
+            ),
+        )
     }
 
     fn character_index_for_point(
@@ -1793,6 +1841,7 @@ impl Render for CdpViewportSurface {
         if self.interactive_enabled {
             root = root
                 .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.last_pointer_down_pos = Some(ev.position);
                     this.focus_handle.focus(window);
                     let Some(button) = gpui_button_to_pointer(ev.button) else {
                         return;
@@ -1939,6 +1988,7 @@ impl Render for CdpViewportSurface {
                     } else {
                         ev.keystroke.key_char.clone()
                     };
+                    this.last_ime_commit_at = None;
                     this.handle_key_down(
                         ev.keystroke.key.clone(),
                         None,
@@ -1950,7 +2000,19 @@ impl Render for CdpViewportSurface {
                     cx.stop_propagation();
                 }))
                 .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
-                    let modifiers = gpui_modifiers_to_cdp(ev.keystroke.modifiers);
+                    let m = ev.keystroke.modifiers;
+                    if !m.platform
+                        && !m.control
+                        && !m.alt
+                        && (this.ime_preedit.is_some()
+                            || this
+                                .last_ime_commit_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(120)))
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let modifiers = gpui_modifiers_to_cdp(m);
                     this.handle_key_up(ev.keystroke.key.clone(), None, None, modifiers, cx);
                     cx.stop_propagation();
                 }));

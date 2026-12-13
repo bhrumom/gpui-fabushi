@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.60.1",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复内置浏览器网页输入框无法输入中文及其他东亚语言（CJK）输入法的问题（内置 CEF 156 引擎升级至 Revision 13）：此前 CEF 离屏渲染（OSR）在调用 `ime_set_composition` 与 `ime_commit_text` 时传入了空替换范围与空选区范围，被 CEF C-API 边界直接静默丢弃（导致仅英文单键有效、中文确认上屏后输入框无任何变化）；现已为组合态预编辑与最终上屏传递规范的 `CefRange::InvalidRange()`（`(u32::MAX, u32::MAX)`）与 UTF-16 选区范围，网页输入框、富文本编辑器与 AI 对话框均可实时显示拼音预编辑并稳定上屏。",
+            "同步修复内置浏览器宿主文本粘贴链路（`PasteText`）：此前该链路同样因空替换范围被 CEF 丢弃，现与 IME 上屏复用同一规范提交路径，确保中英文粘贴稳定生效。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面加固桌面端浏览器视图（CEF / CDP）的输入法体验：补全 IME 组合态及上屏瞬间的标签页唤醒、焦点保障与即时消息循环响应；保留 UTF-16 预编辑内部光标选区，并将输入法候选词浮窗智能锚定在用户点击的网页输入框附近（不再固定飘在左上角）；同时拦截输入法上屏瞬间残留的孤立 `KeyUp` 事件并在切换标签页或切入 AI 观战模式时自动清理未完成组合态。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Chinese and CJK IME text input failing to appear in built-in browser input boxes (bundled CEF 156 engine upgraded to Revision 13): CEF OSR previously passed null `replacement_range` and `selection_range` pointers to `ime_set_composition` and `ime_commit_text`, causing CEF's C-API wrapper to silently drop every composition and commit while single-key ASCII input still worked. Both paths now pass valid non-null `CefRange::InvalidRange()` sentinels and UTF-16 composition selection ranges so live preedit and confirmed text commit reliably across web forms, rich editors, and chat boxes.",
+            "Fixed host-bridged clipboard text paste (`PasteText`) inside the built-in browser, which shared the same null `replacement_range` drop in `ime_commit_text`."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Hardened desktop browser surface IME handling (CEF and CDP): ensured active IME and paste events wake hibernated tabs, assert Blink focus, and trigger immediate message-loop pumping; preserved UTF-16 mid-preedit caret selection; anchored OS IME candidate popups near the clicked webpage input instead of a fixed top-left corner; suppressed stray `KeyUp` events during or right after IME commits; and cleanly cancelled lingering compositions on tab switch or non-interactive mode changes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.60.0",
     "date": "2026-12-12",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.0",

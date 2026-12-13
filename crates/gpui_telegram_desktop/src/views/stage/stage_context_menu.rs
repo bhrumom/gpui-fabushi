@@ -25,6 +25,9 @@ pub enum ReactionOverlayMode {
 pub enum ContextMenuAction {
     React(u64, String),
     ToggleExpandReactions,
+    OpenLinkInBuiltinBrowser(String),
+    OpenLinkInSystemBrowser(String),
+    CopyLink(String),
     Reply(u64),
     Edit(u64),
     TogglePin(u64),
@@ -625,14 +628,92 @@ pub fn render_message_context_menu_ext<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ContextMenuAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_message_context_menu_with_link(
+        msg_id,
+        pos,
+        stage_size,
+        is_outgoing,
+        is_pinned,
+        can_edit,
+        is_translated,
+        has_selected_text,
+        reactions_expanded,
+        chosen_emojis,
+        no_forwards,
+        has_reactions,
+        is_saved_messages,
+        saved_tag_on_msg,
+        None,
+        false,
+        palette,
+        lang_id,
+        cx,
+        on_action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_message_context_menu_with_link<V: 'static>(
+    msg_id: u64,
+    pos: Point<Pixels>,
+    stage_size: Option<Size<Pixels>>,
+    is_outgoing: bool,
+    is_pinned: bool,
+    can_edit: bool,
+    is_translated: bool,
+    has_selected_text: bool,
+    reactions_expanded: bool,
+    chosen_emojis: &[String],
+    no_forwards: bool,
+    has_reactions: bool,
+    is_saved_messages: bool,
+    saved_tag_on_msg: Option<&str>,
+    link_url: Option<&str>,
+    is_local_only: bool,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, ContextMenuAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let act_bg_left = on_action.clone();
     let act_bg_right = on_action.clone();
     let act_react = on_action.clone();
-    let menu_w = if reactions_expanded { 286.0 } else { 248.0 };
-    let est_menu_h = if reactions_expanded { 468.0 } else { 320.0 }
+    let clean_link = link_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && !u.chars().any(char::is_control));
+    let link_is_http = clean_link.is_some_and(|u| {
+        let lower = u.to_ascii_lowercase();
+        lower.starts_with("http://") || lower.starts_with("https://")
+    });
+    let link_rows_h = if clean_link.is_some() {
+        let count = if link_is_http {
+            2 + usize::from(!no_forwards)
+        } else {
+            1 + usize::from(!no_forwards)
+        };
+        (count as f32) * 32.0 + 10.0
+    } else {
+        0.0
+    };
+    let menu_w = if reactions_expanded && !is_local_only {
+        286.0
+    } else if clean_link.is_some() {
+        268.0
+    } else {
+        248.0
+    };
+    let base_h = if is_local_only {
+        168.0
+    } else if reactions_expanded {
+        468.0
+    } else {
+        320.0
+    };
+    let est_menu_h = base_h
+        + link_rows_h
         + if has_selected_text && !no_forwards { 34.0 } else { 0.0 }
-        + if has_reactions { 32.0 } else { 0.0 }
-        + if is_saved_messages { 32.0 } else { 0.0 };
+        + if !is_local_only && has_reactions { 32.0 } else { 0.0 }
+        + if !is_local_only && is_saved_messages { 32.0 } else { 0.0 };
     let stage_w = stage_size
         .map(|s| f32::from(s.width))
         .filter(|&w| w > 10.0)
@@ -690,119 +771,30 @@ pub fn render_message_context_menu_ext<V: 'static>(
         menu_box.shadow_lg()
     };
 
-    // Quick-reactions top strip + expand toggle (`+` / `▾`)
-    let mut rx_row = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .px(px(2.0))
-        .py(px(4.0))
-        .when(!reactions_expanded, |el| {
-            el.mb(px(4.0))
-                .border_b_1()
-                .border_color(border_col)
-        });
-
-    for (idx, &emoji) in quick_list.iter().enumerate() {
-        let em = emoji.to_string();
-        let is_chosen = chosen_emojis.iter().any(|c| c == emoji);
-        let a = act_react.clone();
-        rx_row = rx_row.child(
-            div()
-                .id(SharedString::from(format!("ctx-rx-{}-{}", msg_id, idx)))
-                .w(px(if is_apple { 28.0 } else { 26.0 }))
-                .h(px(if is_apple { 28.0 } else { 26.0 }))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(is_chosen, |el| {
-                    el.bg(chosen_bg)
-                        .when(!is_apple, |b| b.border_1().border_color(rgb(palette.accent)))
-                })
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        a(this, ContextMenuAction::React(msg_id, em.clone()), cx);
-                    }),
-                )
-                .text_size(px(15.5))
-                .child(emoji),
-        );
-    }
-
-    let act_toggle_exp = on_action.clone();
-    rx_row = rx_row.child(
-        div()
-            .id(SharedString::from(format!("ctx-rx-expand-{}", msg_id)))
-            .w(px(24.0))
-            .h(px(24.0))
-            .rounded_full()
-            .flex_shrink_0()
+    // Quick-reactions top strip + expand toggle (`+` / `▾`) for synced server messages
+    if !is_local_only {
+        let mut rx_row = div()
             .flex()
             .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .bg(if is_apple {
-                TdesktopThemePalette::rgba_with_alpha(palette.text_secondary, 0.14)
-            } else {
-                TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.35)
-            })
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    act_toggle_exp(this, ContextMenuAction::ToggleExpandReactions, cx);
-                }),
-            )
-            .when(is_apple && !reactions_expanded, |el| {
-                el.text_size(px(14.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_secondary))
-                    .child("+")
-            })
-            .when(!is_apple || reactions_expanded, |el| {
-                el.child(tg_icon(
-                    if reactions_expanded {
-                        IconName::Close
-                    } else {
-                        IconName::ChevronDown
-                    },
-                    11.0,
-                    palette.icon_fg,
-                ))
-            }),
-    );
-
-    menu_box = menu_box.child(rx_row);
-
-    if reactions_expanded {
-        let mut grid = div()
-            .w_full()
+            .justify_between()
             .px(px(2.0))
-            .pb(px(6.0))
-            .mb(px(4.0))
-            .border_b_1()
-            .border_color(border_col)
-            .flex()
-            .flex_wrap()
-            .gap(px(4.0));
+            .py(px(4.0))
+            .when(!reactions_expanded, |el| {
+                el.mb(px(4.0))
+                    .border_b_1()
+                    .border_color(border_col)
+            });
 
-        for (idx, &emoji) in EXTENDED_REACTIONS.iter().enumerate() {
+        for (idx, &emoji) in quick_list.iter().enumerate() {
             let em = emoji.to_string();
             let is_chosen = chosen_emojis.iter().any(|c| c == emoji);
-            let a = on_action.clone();
-            grid = grid.child(
+            let a = act_react.clone();
+            rx_row = rx_row.child(
                 div()
-                    .id(SharedString::from(format!("ctx-rx-grid-{}-{}", msg_id, idx)))
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(8.0))
-                    .flex_shrink_0()
+                    .id(SharedString::from(format!("ctx-rx-{}-{}", msg_id, idx)))
+                    .w(px(if is_apple { 28.0 } else { 26.0 }))
+                    .h(px(if is_apple { 28.0 } else { 26.0 }))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -811,7 +803,7 @@ pub fn render_message_context_menu_ext<V: 'static>(
                         el.bg(chosen_bg)
                             .when(!is_apple, |b| b.border_1().border_color(rgb(palette.accent)))
                     })
-                    .hover(move |s| s.bg(hover_bg).text_size(px(18.0)))
+                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -819,11 +811,190 @@ pub fn render_message_context_menu_ext<V: 'static>(
                             a(this, ContextMenuAction::React(msg_id, em.clone()), cx);
                         }),
                     )
-                    .text_size(px(16.0))
+                    .text_size(px(15.5))
                     .child(emoji),
             );
         }
-        menu_box = menu_box.child(grid);
+
+        let act_toggle_exp = on_action.clone();
+        rx_row = rx_row.child(
+            div()
+                .id(SharedString::from(format!("ctx-rx-expand-{}", msg_id)))
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(if is_apple {
+                    TdesktopThemePalette::rgba_with_alpha(palette.text_secondary, 0.14)
+                } else {
+                    TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.35)
+                })
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        act_toggle_exp(this, ContextMenuAction::ToggleExpandReactions, cx);
+                    }),
+                )
+                .when(is_apple && !reactions_expanded, |el| {
+                    el.text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.text_secondary))
+                        .child("+")
+                })
+                .when(!is_apple || reactions_expanded, |el| {
+                    el.child(tg_icon(
+                        if reactions_expanded {
+                            IconName::Close
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        11.0,
+                        palette.icon_fg,
+                    ))
+                }),
+        );
+
+        menu_box = menu_box.child(rx_row);
+
+        if reactions_expanded {
+            let mut grid = div()
+                .w_full()
+                .px(px(2.0))
+                .pb(px(6.0))
+                .mb(px(4.0))
+                .border_b_1()
+                .border_color(border_col)
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0));
+
+            for (idx, &emoji) in EXTENDED_REACTIONS.iter().enumerate() {
+                let em = emoji.to_string();
+                let is_chosen = chosen_emojis.iter().any(|c| c == emoji);
+                let a = on_action.clone();
+                grid = grid.child(
+                    div()
+                        .id(SharedString::from(format!("ctx-rx-grid-{}-{}", msg_id, idx)))
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(is_chosen, |el| {
+                            el.bg(chosen_bg)
+                                .when(!is_apple, |b| b.border_1().border_color(rgb(palette.accent)))
+                        })
+                        .hover(move |s| s.bg(hover_bg).text_size(px(18.0)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a(this, ContextMenuAction::React(msg_id, em.clone()), cx);
+                            }),
+                        )
+                        .text_size(px(16.0))
+                        .child(emoji),
+                );
+            }
+            menu_box = menu_box.child(grid);
+        }
+    }
+
+    // Dedicated hyperlink actions when right-clicking a URL / Markdown link / preview card / URL button
+    if let Some(target_url) = clean_link {
+        let u_builtin = target_url.to_string();
+        let u_sys = target_url.to_string();
+        let u_copy = target_url.to_string();
+        if link_is_http {
+            menu_box = menu_box
+                .child(ctx_menu_item(
+                    "ctx-open-link-builtin",
+                    IconName::CommunityGlobe,
+                    crate::i18n::tr_str(
+                        lang_id,
+                        "在内置浏览器中打开链接",
+                        "Open Link in Built-in Browser",
+                    ),
+                    false,
+                    palette,
+                    cx,
+                    {
+                        let a = on_action.clone();
+                        move |this, cx| {
+                            a(
+                                this,
+                                ContextMenuAction::OpenLinkInBuiltinBrowser(u_builtin.clone()),
+                                cx,
+                            )
+                        }
+                    },
+                ))
+                .child(ctx_menu_item_browser_icon(
+                    "ctx-open-link-system",
+                    crate::views::browser::OpenBotBrowserIcon::ExternalLink,
+                    crate::i18n::tr_str(
+                        lang_id,
+                        "在系统浏览器中打开链接",
+                        "Open Link in System Browser",
+                    ),
+                    false,
+                    palette,
+                    cx,
+                    {
+                        let a = on_action.clone();
+                        move |this, cx| {
+                            a(
+                                this,
+                                ContextMenuAction::OpenLinkInSystemBrowser(u_sys.clone()),
+                                cx,
+                            )
+                        }
+                    },
+                ));
+        } else {
+            menu_box = menu_box.child(ctx_menu_item(
+                "ctx-open-link-other",
+                IconName::CommunityGlobe,
+                crate::i18n::tr_str(lang_id, "打开链接", "Open Link"),
+                false,
+                palette,
+                cx,
+                {
+                    let a = on_action.clone();
+                    move |this, cx| {
+                        a(
+                            this,
+                            ContextMenuAction::OpenLinkInSystemBrowser(u_sys.clone()),
+                            cx,
+                        )
+                    }
+                },
+            ));
+        }
+        if !no_forwards {
+            menu_box = menu_box.child(ctx_menu_item(
+                "ctx-copy-link",
+                IconName::Copy,
+                crate::i18n::tr_str(lang_id, "复制链接", "Copy Link"),
+                false,
+                palette,
+                cx,
+                {
+                    let a = on_action.clone();
+                    move |this, cx| a(this, ContextMenuAction::CopyLink(u_copy.clone()), cx)
+                },
+            ));
+        }
+        menu_box = menu_box.child(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col));
     }
 
     menu_box = menu_box
@@ -831,28 +1002,30 @@ pub fn render_message_context_menu_ext<V: 'static>(
             let a = on_action.clone();
             move |this, cx| a(this, ContextMenuAction::Reply(msg_id), cx)
         }))
-        .when(is_outgoing && can_edit, |el| {
+        .when(!is_local_only && is_outgoing && can_edit, |el| {
             let a = on_action.clone();
             el.child(ctx_menu_item("ctx-edit", IconName::Edit, tr_key_or(lang_id, "lng_context_edit_msg", "Edit"), false, palette, cx, move |this, cx| {
                 a(this, ContextMenuAction::Edit(msg_id), cx)
             }))
         })
-        .child(ctx_menu_item(
-            "ctx-pin",
-            IconName::Pin,
-            if is_pinned {
-                tr_key_or(lang_id, "lng_context_unpin_msg", "Unpin")
-            } else {
-                tr_key_or(lang_id, "lng_context_pin_msg", "Pin")
-            },
-            false,
-            palette,
-            cx,
-            {
-                let a = on_action.clone();
-                move |this, cx| a(this, ContextMenuAction::TogglePin(msg_id), cx)
-            },
-        ))
+        .when(!is_local_only, |el| {
+            el.child(ctx_menu_item(
+                "ctx-pin",
+                IconName::Pin,
+                if is_pinned {
+                    tr_key_or(lang_id, "lng_context_unpin_msg", "Unpin")
+                } else {
+                    tr_key_or(lang_id, "lng_context_pin_msg", "Pin")
+                },
+                false,
+                palette,
+                cx,
+                {
+                    let a = on_action.clone();
+                    move |this, cx| a(this, ContextMenuAction::TogglePin(msg_id), cx)
+                },
+            ))
+        })
         .when(has_selected_text && !no_forwards, |el| {
             let a = on_action.clone();
             el.child(ctx_menu_item(
@@ -877,7 +1050,7 @@ pub fn render_message_context_menu_ext<V: 'static>(
                 move |this, cx| a(this, ContextMenuAction::CopyText(msg_id), cx),
             ))
         })
-        .when(!no_forwards, |el| {
+        .when(!is_local_only && !no_forwards, |el| {
             let a = on_action.clone();
             el.child(ctx_menu_item(
                 "ctx-forward",
@@ -889,7 +1062,7 @@ pub fn render_message_context_menu_ext<V: 'static>(
                 move |this, cx| a(this, ContextMenuAction::Forward(msg_id), cx),
             ))
         })
-        .when(has_reactions, |el| {
+        .when(!is_local_only && has_reactions, |el| {
             let a = on_action.clone();
             el.child(ctx_menu_item(
                 "ctx-who-reacted",
@@ -901,7 +1074,7 @@ pub fn render_message_context_menu_ext<V: 'static>(
                 move |this, cx| a(this, ContextMenuAction::ViewReactionVoters(msg_id), cx),
             ))
         })
-        .when(is_saved_messages, |el| {
+        .when(!is_local_only && is_saved_messages, |el| {
             let a_add = on_action.clone();
             let el = el.child(ctx_menu_item(
                 "ctx-add-saved-tag",
@@ -935,26 +1108,28 @@ pub fn render_message_context_menu_ext<V: 'static>(
                 el
             }
         })
-        .child(ctx_menu_item(
-            "ctx-translate",
-            IconName::Translate,
-            if is_translated {
-                crate::i18n::tr_str(lang_id, "显示原文", "Show Original")
-            } else {
-                tr_key_or(lang_id, "lng_context_translate", "Translate")
-            },
-            false,
-            palette,
-            cx,
-            {
+        .when(!is_local_only, |el| {
+            el.child(ctx_menu_item(
+                "ctx-translate",
+                IconName::Translate,
+                if is_translated {
+                    crate::i18n::tr_str(lang_id, "显示原文", "Show Original")
+                } else {
+                    tr_key_or(lang_id, "lng_context_translate", "Translate")
+                },
+                false,
+                palette,
+                cx,
+                {
+                    let a = on_action.clone();
+                    move |this, cx| a(this, ContextMenuAction::Translate(msg_id), cx)
+                },
+            ))
+            .child(ctx_menu_item("ctx-select", IconName::SelectCheck, tr_key_or(lang_id, "lng_context_select_msg", "Select"), false, palette, cx, {
                 let a = on_action.clone();
-                move |this, cx| a(this, ContextMenuAction::Translate(msg_id), cx)
-            },
-        ))
-        .child(ctx_menu_item("ctx-select", IconName::SelectCheck, tr_key_or(lang_id, "lng_context_select_msg", "Select"), false, palette, cx, {
-            let a = on_action.clone();
-            move |this, cx| a(this, ContextMenuAction::Select(msg_id), cx)
-        }))
+                move |this, cx| a(this, ContextMenuAction::Select(msg_id), cx)
+            }))
+        })
         .child(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col))
         .child(ctx_menu_item("ctx-delete", IconName::DeleteTrash, tr_key_or(lang_id, "lng_context_delete_msg", "Delete"), true, palette, cx, {
             let a = on_action.clone();
@@ -1001,5 +1176,37 @@ fn ctx_menu_item<V: 'static>(
         .hover(move |s| s.bg(rgb(hover_bg)))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .child(tg_icon(icon, 15.0, icon_fg))
+        .child(div().text_size(px(13.0)).text_color(rgb(fg)).child(label.to_string()))
+}
+
+fn ctx_menu_item_browser_icon<V: 'static>(
+    id: &'static str,
+    icon: crate::views::browser::OpenBotBrowserIcon,
+    label: &str,
+    danger: bool,
+    palette: &TdesktopThemePalette,
+    cx: &mut Context<V>,
+    on_click: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
+    let fg = if danger { palette.danger } else { palette.text_primary };
+    let icon_fg = if danger { palette.danger } else { palette.icon_fg };
+    let hover_bg = palette.menu_hover_bg;
+    let is_apple = palette.is_apple_style();
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(if is_apple { 6.5 } else { 6.0 }))
+        .rounded(px(if is_apple { 8.0 } else { 6.0 }))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+        .child(crate::views::browser::openbot_browser_icon(
+            icon,
+            14.5,
+            rgb(icon_fg).into(),
+        ))
         .child(div().text_size(px(13.0)).text_color(rgb(fg)).child(label.to_string()))
 }

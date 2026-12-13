@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.62.4",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面修复 Fabushi 内置浏览器（侧边分栏、最大化侧栏、全屏浏览器及多账号指纹隔离标签页）中右键点击网页链接无菜单响应的问题：将完整浏览器右键菜单统一下沉至核心渲染面 `CefEngineSurface`，现右键网页链接即可使用「在新标签页中打开链接」「在后台标签页中打开链接」「在系统浏览器中打开链接」「复制链接地址」，并同步补齐图片另存为/复制图片与图片地址、拼写检查、剪切/复制/粘贴/纯文本粘贴/全选、划词搜索、后退/前进/重新加载/强制重新加载、复制页面地址、系统浏览器打开页面及扩展右键菜单等全套标准浏览器操作。",
+            "修复聊天消息内链接右键无法复制或选择打开方式的问题：现右键聊天消息中的普通 URL、Markdown 链接、网页预览卡片或内联链接按钮，均可在顶部直接选择「在内置浏览器中打开链接」「在系统浏览器中打开链接」「复制链接」（仍严格遵守会话防转发/防复制限制），并同步修复本地 AI 助手回复消息无法弹出右键菜单的限制。",
+            "修复内置浏览器右键菜单在窄分栏与大屏下的定位偏移（支持按视口边缘智能翻转与超长菜单滚动）、修复 `Escape` 键与左键点击空白关闭菜单的即时刷新唤醒、接通右键「复制图片」回写系统剪贴板，并补齐 macOS `WKWebView` 右键自动焦点切换支持。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed missing right-click context menus on links across Fabushi's built-in browser (side-panel split view, maximized side panel, full-view browser, and isolated fingerprint profile tabs): unified canonical page context menu rendering inside `CefEngineSurface` with full browser actions — Open link in new tab, Open link in background tab (preserving active tab focus and profile isolation), Open link in system browser, Copy link address, image actions (Open/Save/Copy image/Copy image address), spellcheck suggestions, Cut/Copy/Paste/Paste as plain text/Select all, Search web for selection, Back/Forward/Reload/Hard reload, Copy/Open page address, and browser extension menu items.",
+            "Fixed right-clicking links inside Fabushi chat messages (plain URLs, Markdown links, webpage preview cards, and inline URL buttons): added dedicated Open Link in Built-in Browser, Open Link in System Browser, and Copy Link menu actions (strictly respecting `no_forwards` restrictions) and enabled context menus on local AI assistant text/media replies.",
+            "Fixed context menu positioning in both narrow side panels and wide viewports with automatic edge flipping and scrollable overflow, ensured `Escape` and outside clicks wake and dismiss the menu immediately, wired `Copy image` PNG output to the system clipboard, and added macOS `WKWebView` `rightMouseDown:` focus claiming."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.62.3",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.3",

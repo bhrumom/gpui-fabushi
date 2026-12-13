@@ -1113,6 +1113,17 @@ impl BrowserWorkspace {
                     let _ = this.open_new_tab(Some(&url), None, false, None, cx);
                 }
             }
+            CefEngineSurfaceEvent::OpenUrlInNewTab { url, background } => {
+                let after_id = this.session.active_tab_id.clone();
+                if *background {
+                    let _ = this.open_new_background_tab(url, after_id, cx);
+                } else {
+                    let _ = this.open_new_tab(Some(url), after_id, false, None, cx);
+                }
+            }
+            CefEngineSurfaceEvent::StatusToast { zh, en } => {
+                cx.emit(BrowserWorkspaceEvent::StatusToast { zh: *zh, en: *en });
+            }
         })
         .detach();
 
@@ -4883,8 +4894,13 @@ impl BrowserWorkspace {
                 CefHostUiEvent::UnsupportedVideoDetected { .. } => {
                     fields_changed = true;
                 }
-                CefHostUiEvent::CopiedImage { .. }
-                | CefHostUiEvent::DownloadSaveRequested { .. } => {}
+                CefHostUiEvent::CopiedImage { png_bytes, .. } => {
+                    if !png_bytes.is_empty() {
+                        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes);
+                        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                    }
+                }
+                CefHostUiEvent::DownloadSaveRequested { .. } => {}
             }
         }
         if fields_changed {
@@ -6426,6 +6442,113 @@ impl BrowserWorkspace {
         } else {
             self.is_loading = !resolved_url.eq_ignore_ascii_case("about:blank");
             self.last_error = None;
+        }
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+            kind: BrowserDataMutationKind::Tabs,
+        });
+        cx.notify();
+        Ok(tab_id)
+    }
+
+    /// Opens a link in a new background browser tab without stealing focus from the active tab,
+    /// preserving the active tab's isolated fingerprint profile when applicable.
+    pub fn open_new_background_tab(
+        &mut self,
+        raw_url: &str,
+        after_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let prev_active = self.session.active_tab_id.clone();
+        let owner_id = Some(self.dock.active_agent.agent_id.clone());
+        let profile = self.active_profile_id.clone();
+        let tab_is_fingerprint = Self::is_fingerprint_profile_id(&profile);
+        let tab_id = self.session.open_tab(
+            raw_url,
+            owner_id,
+            None,
+            &profile,
+            TabPlacement {
+                after_id,
+                index: None,
+            },
+            false,
+        )?;
+        self.session.active_tab_id = prev_active;
+        self.sync_tab_profile_metadata(&tab_id, &profile);
+        if tab_is_fingerprint {
+            self.session_registry.set_tab_profile(&tab_id, &profile);
+            if let Some(ref orch) = self.orchestrator {
+                let _ = orch.bind_session_profile(&tab_id, &profile);
+            }
+        }
+        let resolved_url = self
+            .session
+            .tab_by_id(&tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_else(|| raw_url.to_string());
+        self.task_spaces.register_user_tab(&tab_id, false);
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            let mut opened_on_pool: Option<(Arc<CefEngineHost>, u64)> = None;
+            if tab_is_fingerprint {
+                if let (Some(mgr), Some(pool)) =
+                    (self.fingerprint_manager.as_ref(), self.cef_host_pool.as_ref())
+                {
+                    if let Ok(record) = mgr.get_profile(&profile) {
+                        if let Ok(pooled_host) =
+                            pool.get_or_create_host(&profile, &record.spec.locale_geo.locale)
+                        {
+                            let is_dark = self.palette.openbot_palette().scheme.is_dark();
+                            pooled_host.set_color_scheme(is_dark);
+                            let remote_proxy = if record.spec.proxy.is_proxied() {
+                                self.proxy_bridges.get_remote_proxy_config(&profile)
+                            } else {
+                                None
+                            };
+                            let accept_language =
+                                (!record.spec.locale_geo.accept_language.trim().is_empty())
+                                    .then(|| record.spec.locale_geo.accept_language.clone());
+                            let open_url =
+                                if record.spec.proxy.is_proxied() && remote_proxy.is_none() {
+                                    "about:blank"
+                                } else {
+                                    resolved_url.as_str()
+                                };
+                            let ctx = bot_browser::engine::ContextKind::FingerprintProfile {
+                                profile_id: profile.clone(),
+                                proxy: remote_proxy,
+                                accept_language,
+                            };
+                            let opts = bot_browser::engine::OpenTabOptions::default()
+                                .with_background(true)
+                                .with_context(ctx)
+                                .with_profile_id(&profile)
+                                .with_fingerprint(record.spec.clone());
+                            let created = pooled_host.open_tab_with_options(open_url, opts);
+                            pooled_host.set_tab_ui_attached(created, true);
+                            self.tab_cef_ids.insert(tab_id.clone(), created);
+                            self.tab_cef_hosts
+                                .insert(tab_id.clone(), Arc::clone(&pooled_host));
+                            if !Self::is_headless_or_offline_env()
+                                && pooled_host.is_installed()
+                                && !pooled_host.is_connected()
+                            {
+                                pooled_host.connect_async();
+                            }
+                            opened_on_pool = Some((pooled_host, created));
+                        }
+                    }
+                }
+            }
+            if opened_on_pool.is_none() && !tab_is_fingerprint {
+                let created = self.cef_host.open_tab_with_options(
+                    &resolved_url,
+                    bot_browser::engine::OpenTabOptions::default().with_background(true),
+                );
+                self.cef_host.set_tab_ui_attached(created, true);
+                self.tab_cef_ids.insert(tab_id.clone(), created);
+                self.tab_cef_hosts.remove(&tab_id);
+            }
         }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {

@@ -16,7 +16,7 @@ use crate::views::stage::history_view_highlight_manager::SelectedQuote;
 use crate::views::stage::stage_bars::TopBarUiAction;
 use crate::views::stage::stage_bubble::BubbleUiAction;
 use crate::views::stage::stage_context_menu::{
-    render_message_context_menu_ext, ContextMenuAction, ReactionOverlayMode,
+    render_message_context_menu_with_link, ContextMenuAction, ReactionOverlayMode,
 };
 
 pub const K_REACTION_HOVER_GRACE_MS: u64 = 180;
@@ -1448,46 +1448,10 @@ impl ConversationStage {
                 self.toggle_select_message(msg_id);
             }
             BubbleUiAction::OpenContextMenu(msg_id, pos) => {
-                if self
-                    .messages
-                    .iter()
-                    .find(|m| m.id == msg_id)
-                    .is_some_and(MessageItemModel::is_local_only)
-                {
-                    cx.notify();
-                    return;
-                }
-                self.reaction_picker_msg_id = None;
-                self.hovered_reaction_bar_id = None;
-                self.hovered_reaction_bridge_id = None;
-                self.quick_strip_msg_id = None;
-                self.clear_hover_grace();
-                let local_pos = if let Some(b) = self.resolved_stage_bounds() {
-                    Point::new(pos.x - b.origin.x, pos.y - b.origin.y)
-                } else {
-                    pos
-                };
-                let (is_outgoing, is_pinned, text_snippet) = self
-                    .messages
-                    .iter()
-                    .find(|m| m.id == msg_id)
-                    .map(|m| {
-                        let snippet = match &m.content {
-                            MessageContent::Text { text, .. } => Some(text.clone()),
-                            MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => caption.clone(),
-                            _ => None,
-                        };
-                        (m.is_outgoing(), m.is_pinned, snippet)
-                    })
-                    .unwrap_or((false, false, None));
-                self.context_menu_reactions_expanded = false;
-                self.active_context_menu = Some(MessageContextMenuState {
-                    message_id: msg_id,
-                    position: local_pos,
-                    is_outgoing,
-                    is_pinned,
-                    text_snippet,
-                });
+                self.open_message_context_menu(msg_id, pos, None, cx);
+            }
+            BubbleUiAction::OpenLinkContextMenu(msg_id, url, pos) => {
+                self.open_message_context_menu(msg_id, pos, Some(url), cx);
             }
             BubbleUiAction::Media(ma) => match ma {
                 MediaCardAction::OpenViewer { msg_id, url, is_video, album_index } => {
@@ -1836,6 +1800,9 @@ impl ConversationStage {
                         self.pending_bot_assist_action = Some(ba);
                     }
                 },
+                InteractiveCardAction::OpenLinkContextMenu(msg_id, url, pos) => {
+                    self.open_message_context_menu(msg_id, pos, Some(url), cx);
+                }
             },
             BubbleUiAction::Context(ca) => {
                 self.handle_context_action(ca, cx);
@@ -1849,6 +1816,7 @@ impl ConversationStage {
             BubbleUiAction::OpenWebUrl(url) => {
                 self.pending_open_url = Some(url);
                 self.pending_open_url_external = false;
+                self.pending_open_url_force_builtin = false;
             }
             BubbleUiAction::OpenInstantView(url, title) => self.pending_iv_url = Some((url, title)),
             BubbleUiAction::ToggleErrorDetails(msg_id) => {
@@ -2018,11 +1986,13 @@ impl ConversationStage {
             RichTextAction::OpenUrl(url) => {
                 self.pending_open_url = Some(url);
                 self.pending_open_url_external = false;
+                self.pending_open_url_force_builtin = false;
                 cx.notify();
             }
             RichTextAction::OpenUrlExternal(url) => {
                 self.pending_open_url = Some(url);
                 self.pending_open_url_external = true;
+                self.pending_open_url_force_builtin = false;
                 cx.notify();
             }
             RichTextAction::ClickHashtag(tag) => {
@@ -2040,6 +2010,80 @@ impl ConversationStage {
         }
     }
 
+    pub(crate) fn open_message_context_menu(
+        &mut self,
+        msg_id: u64,
+        pos: Point<Pixels>,
+        explicit_link: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (is_system_local_card, webpage_fallback_url, is_outgoing, is_pinned, text_snippet, is_local_only) =
+            self.messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .map(|m| {
+                    let is_sys_card = matches!(
+                        m.content,
+                        MessageContent::LocalBotAssistCard(_)
+                            | MessageContent::AgentPlanCard(_)
+                            | MessageContent::ContextCompactionMarker(_)
+                    );
+                    let webpage_url = match &m.content {
+                        MessageContent::WebPage { url, .. } if !url.trim().is_empty() => {
+                            Some(url.trim().to_string())
+                        }
+                        _ => None,
+                    };
+                    let snippet = match &m.content {
+                        MessageContent::Text { text, .. } => Some(text.clone()),
+                        MessageContent::Media { caption, .. }
+                        | MessageContent::Album { caption, .. } => caption.clone(),
+                        MessageContent::WebPage { url, .. } => Some(url.clone()),
+                        _ => None,
+                    };
+                    (
+                        is_sys_card,
+                        webpage_url,
+                        m.is_outgoing(),
+                        m.is_pinned,
+                        snippet,
+                        m.is_local_only(),
+                    )
+                })
+                .unwrap_or((false, None, false, false, None, false));
+        let resolved_link = explicit_link
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .or_else(|| self.link_url_at_position(msg_id, pos))
+            .or(webpage_fallback_url);
+        // Pure local system cards (vault prompts, plan checklists, compaction dividers) do not open
+        // a generic message menu unless the user specifically right-clicked a hyperlink on them.
+        if is_system_local_card && resolved_link.is_none() {
+            cx.notify();
+            return;
+        }
+        self.reaction_picker_msg_id = None;
+        self.hovered_reaction_bar_id = None;
+        self.hovered_reaction_bridge_id = None;
+        self.quick_strip_msg_id = None;
+        self.clear_hover_grace();
+        let local_pos = if let Some(b) = self.resolved_stage_bounds() {
+            Point::new(pos.x - b.origin.x, pos.y - b.origin.y)
+        } else {
+            pos
+        };
+        self.context_menu_reactions_expanded = false;
+        self.active_context_menu = Some(MessageContextMenuState {
+            message_id: msg_id,
+            position: local_pos,
+            is_outgoing,
+            is_pinned,
+            text_snippet,
+            link_url: resolved_link,
+            is_local_only,
+        });
+    }
+
     pub fn handle_context_action(&mut self, action: ContextMenuAction, cx: &mut Context<Self>) {
         match action {
             ContextMenuAction::ToggleExpandReactions => {
@@ -2048,6 +2092,39 @@ impl ConversationStage {
                 }
                 cx.notify();
                 return;
+            }
+            ContextMenuAction::OpenLinkInBuiltinBrowser(url) => {
+                self.pending_open_url = Some(url);
+                self.pending_open_url_external = false;
+                self.pending_open_url_force_builtin = true;
+            }
+            ContextMenuAction::OpenLinkInSystemBrowser(url) => {
+                self.pending_open_url = Some(url);
+                self.pending_open_url_external = true;
+                self.pending_open_url_force_builtin = false;
+            }
+            ContextMenuAction::CopyLink(url) => {
+                if self.no_forwards {
+                    let toast = crate::i18n::tr_str(
+                        &self.lang_id,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    )
+                    .to_string();
+                    self.show_toast_banner(toast, cx);
+                } else {
+                    let clean = url.trim().to_string();
+                    if !clean.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clean));
+                        let msg = crate::i18n::tr_str(
+                            &self.lang_id,
+                            "已复制链接",
+                            "Link copied",
+                        )
+                        .to_string();
+                        self.show_toast_banner(msg, cx);
+                    }
+                }
             }
             ContextMenuAction::React(msg_id, emoji) => {
                 self.toggle_reaction(msg_id, &emoji);
@@ -2397,7 +2474,7 @@ impl ConversationStage {
             None
         };
         let stage_size = self.resolved_stage_bounds().map(|b| b.size);
-        render_message_context_menu_ext(
+        render_message_context_menu_with_link(
             menu.message_id,
             menu.position,
             stage_size,
@@ -2412,6 +2489,8 @@ impl ConversationStage {
             has_reactions,
             self.is_saved_messages,
             saved_tag_on_msg,
+            menu.link_url.as_deref(),
+            menu.is_local_only,
             &self.palette,
             &self.lang_id,
             cx,

@@ -3316,6 +3316,7 @@ impl AppShell {
                 media_single,
                 open_url_req,
                 open_url_external,
+                open_url_force_builtin,
                 media_gal_items,
                 media_gal_legacy,
                 iv_url,
@@ -3343,6 +3344,7 @@ impl AppShell {
                     st.pending_media_url.take(),
                     st.pending_open_url.take(),
                     mem::take(&mut st.pending_open_url_external),
+                    mem::take(&mut st.pending_open_url_force_builtin),
                     st.pending_media_viewer_items.take(),
                     st.pending_media_viewer.take(),
                     st.pending_iv_url.take(),
@@ -3387,6 +3389,7 @@ impl AppShell {
             || media_single.is_some()
             || open_url_req.is_some()
             || open_url_external
+            || open_url_force_builtin
             || media_gal_items.is_some()
             || media_gal_legacy.is_some()
             || iv_url.is_some()
@@ -3469,7 +3472,8 @@ impl AppShell {
                         trimmed,
                     ) {
                         Ok(validated_url) => {
-                            if self.preferences.browser.open_links_in_builtin_browser
+                            if (open_url_force_builtin
+                                || self.preferences.browser.open_links_in_builtin_browser)
                                 && !open_url_external
                             {
                                 self.open_url_in_builtin_browser(&validated_url, cx);

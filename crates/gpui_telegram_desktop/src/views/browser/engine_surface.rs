@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use bot_browser::backend::BrowserHealthState;
 use bot_browser::engine::{
-    BgraFrame, CefEngineHost, CursorKind, Device, DownloadFile, DownloadState, EngineStatus,
-    PasskeyRefusedInfo, PendingDownloadSave, PointerBtn, TabSurfaceFrame, UnsupportedVideoInfo,
-    ENGINE_DOWNLOAD_MB,
+    BgraFrame, CefEngineHost, ContextMenuCommand, CursorKind, Device, DownloadFile, DownloadState,
+    EngineStatus, ExtensionMenuItem, ExtensionMenuItemKind, PageContextMenu, PasskeyRefusedInfo,
+    PendingDownloadSave, PointerBtn, TabSurfaceFrame, UnsupportedVideoInfo, ENGINE_DOWNLOAD_MB,
 };
 use futures::channel::mpsc;
 use futures::StreamExt;
@@ -27,6 +27,7 @@ use crate::theme::TdesktopThemePalette;
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::app_shell::shell_stage_actions::open_path_with_os;
 use crate::views::browser::openbot_browser_chrome::{openbot_browser_icon, OpenBotBrowserIcon};
+use crate::views::browser::openbot_session::browser_search_url;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
 
 fn validate_bgra_frame_len(width: u32, height: u32, len: usize) -> Result<(), String> {
@@ -177,6 +178,181 @@ pub fn map_point_cef_surface_with_frame(
         0.0
     };
     (nx * css_w, ny * css_h)
+}
+
+/// Standard width (in GPUI logical pixels) for the built-in browser page right-click context menu.
+pub const CEF_PAGE_CONTEXT_MENU_WIDTH_PX: f32 = 236.0;
+
+/// Returns `true` when `url` is a trimmed HTTP(S) URL suitable for opening in a browser tab or OS browser.
+pub fn is_http_or_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Formats the browser context-menu "Search web for …" label with single-line collapsed preview.
+pub fn format_selection_search_label(selection: &str, is_zh: bool) -> String {
+    let collapsed: String = selection.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = collapsed.chars().count();
+    let preview = if char_count > 18 {
+        let head: String = collapsed.chars().take(18).collect();
+        format!("{head}…")
+    } else {
+        collapsed
+    };
+    if is_zh {
+        format!("搜索“{preview}”")
+    } else {
+        format!("Search web for “{preview}”")
+    }
+}
+
+/// Estimates the height (in logical pixels) of the rendered [`PageContextMenu`] card for smart
+/// viewport edge flipping and clamping.
+pub fn estimate_cef_context_menu_height(info: &PageContextMenu, page_url: &str) -> f32 {
+    const ROW_H: f32 = 28.0;
+    const DIVIDER_H: f32 = 9.0;
+    let mut rows: usize = 0;
+    let mut dividers: usize = 0;
+    let mut has_prev_section = false;
+
+    if info.link_url.is_some() {
+        rows += 4;
+        has_prev_section = true;
+    }
+    if info.is_image && info.src_url.is_some() {
+        if has_prev_section {
+            dividers += 1;
+        }
+        rows += 4;
+        has_prev_section = true;
+    }
+    if info.is_editable && (!info.suggestions.is_empty() || info.misspelled_word.is_some()) {
+        if has_prev_section {
+            dividers += 1;
+        }
+        rows += info.suggestions.len().min(5) + usize::from(info.misspelled_word.is_some());
+        has_prev_section = true;
+    }
+    if info.is_editable {
+        if has_prev_section {
+            dividers += 1;
+        }
+        rows += 5;
+        has_prev_section = true;
+    } else if !info.selection_text.trim().is_empty() {
+        if has_prev_section {
+            dividers += 1;
+        }
+        rows += 2;
+        has_prev_section = true;
+    }
+    if has_prev_section {
+        dividers += 1;
+    }
+    rows += 4; // Back, Forward, Reload, Hard reload
+    if is_http_or_https_url(page_url) {
+        dividers += 1;
+        rows += 2; // Copy page address, Open page in system browser
+    }
+    for group in &info.extensions {
+        if !group.items.is_empty() {
+            dividers += 1;
+            rows += group.items.len().min(8);
+        }
+    }
+    12.0 + (rows as f32) * ROW_H + (dividers as f32) * DIVIDER_H
+}
+
+/// Projects CEF viewport CSS coordinates `(cef_x, cef_y)` into `CefEngineSurface`-local coordinates
+/// `(left_px, top_px, max_height_px)`, mirroring `map_point_cef_surface_with_frame` and flipping /
+/// clamping against `surface_size` so the context menu stays completely inside narrow split panels
+/// and tall/wide viewports alike.
+pub fn project_cef_context_menu_position(
+    cef_x: f32,
+    cef_y: f32,
+    surface_size: (f32, f32),
+    device: Option<&Device>,
+    frame_pixel_size: Option<(u32, u32)>,
+    tab_viewport_pt: Option<(f32, f32)>,
+    menu_w: f32,
+    menu_h: f32,
+) -> (f32, f32, f32) {
+    let bw = if surface_size.0.is_finite() {
+        surface_size.0.max(120.0)
+    } else {
+        480.0
+    };
+    let bh = if surface_size.1.is_finite() {
+        surface_size.1.max(120.0)
+    } else {
+        480.0
+    };
+    let (x_off, y_off, draw_w, draw_h, css_w, css_h) = if device.is_some() {
+        compute_surface_draw_rect(bw, bh, device)
+    } else {
+        let (css_w, css_h) = tab_viewport_pt
+            .filter(|(w, h)| w.is_finite() && h.is_finite() && *w >= 1.0 && *h >= 1.0)
+            .unwrap_or((bw, bh));
+        if let Some((fw, fh)) = frame_pixel_size.filter(|(w, h)| *w > 0 && *h > 0) {
+            let frame_aspect = fw as f32 / fh as f32;
+            let bounds_aspect = bw / bh;
+            let aspect_matches =
+                ((frame_aspect - bounds_aspect).abs() / bounds_aspect.max(0.01)) <= 0.06;
+            if !aspect_matches {
+                let (draw_w, draw_h) = if frame_aspect > bounds_aspect {
+                    (bw, (bw / frame_aspect).max(1.0))
+                } else {
+                    ((bh * frame_aspect).max(1.0), bh)
+                };
+                let x_off = ((bw - draw_w) * 0.5).max(0.0);
+                let y_off = ((bh - draw_h) * 0.5).max(0.0);
+                (x_off, y_off, draw_w, draw_h, css_w, css_h)
+            } else {
+                (0.0, 0.0, bw, bh, css_w, css_h)
+            }
+        } else {
+            (0.0, 0.0, bw, bh, css_w, css_h)
+        }
+    };
+
+    let nx = if cef_x.is_finite() {
+        (cef_x / css_w.max(1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ny = if cef_y.is_finite() {
+        (cef_y / css_h.max(1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw_x = x_off + nx * draw_w;
+    let raw_y = y_off + ny * draw_h;
+
+    let margin = 8.0_f32;
+    let max_h = (bh - 2.0 * margin).max(120.0);
+    let effective_h = menu_h.min(max_h);
+    let max_left = (bw - menu_w - margin).max(margin);
+    let max_top = (bh - effective_h - margin).max(margin);
+
+    let left_px = if raw_x + menu_w <= bw - margin {
+        raw_x.max(margin)
+    } else if raw_x - menu_w >= margin {
+        (raw_x - menu_w).min(max_left)
+    } else {
+        raw_x.clamp(margin, max_left)
+    };
+    let top_px = if raw_y + effective_h <= bh - margin {
+        raw_y.max(margin)
+    } else if raw_y - effective_h >= margin {
+        (raw_y - effective_h).min(max_top)
+    } else {
+        raw_y.clamp(margin, max_top)
+    };
+    (left_px, top_px, max_h)
 }
 
 fn pointer_btn_bit(btn: PointerBtn) -> u8 {
@@ -385,6 +561,8 @@ pub enum CefEngineSurfaceEvent {
     ReloadRequested { hard: bool },
     ImportBrowserSignIn,
     OpenBlockedPopup { tab_id: u64 },
+    OpenUrlInNewTab { url: String, background: bool },
+    StatusToast { zh: &'static str, en: &'static str },
 }
 
 pub(crate) fn format_download_bytes(bytes: u64) -> String {
@@ -2711,6 +2889,859 @@ impl CefEngineSurface {
             })
             .into_any_element()
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_page_context_menu(
+        &self,
+        info: &PageContextMenu,
+        can_back: bool,
+        can_fwd: bool,
+        page_url: &str,
+        bounds: Option<Bounds<Pixels>>,
+        device: Option<&Device>,
+        tab_viewport_pt: Option<(f32, f32)>,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = self.palette.openbot_palette();
+        let tab_id = self.tab_id;
+        let menu_id = info.id;
+        let can_open_page = is_http_or_https_url(page_url);
+        let mut has_prev_section = false;
+
+        let mut card = div()
+            .id("browser-page-context-menu")
+            .w(px(CEF_PAGE_CONTEXT_MENU_WIDTH_PX))
+            .p(px(4.0))
+            .rounded(px(9.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.border_strong_hairline())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+
+        // 1. Link actions (top priority whenever right-clicking a hyperlink, matching Chrome/Safari)
+        if let Some(link) = info.link_url.clone() {
+            let link_is_http = is_http_or_https_url(&link);
+            let l_fg = link.clone();
+            let l_bg = link.clone();
+            let l_ext = link.clone();
+            let l_copy = link;
+            card = card
+                .child(cef_ctx_menu_row(
+                    "ctx-open-link",
+                    if is_zh {
+                        "在新标签页中打开链接"
+                    } else {
+                        "Open link in new tab"
+                    },
+                    Some(OpenBotBrowserIcon::Plus),
+                    link_is_http,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(tab_id, menu_id, None);
+                        cx.emit(CefEngineSurfaceEvent::OpenUrlInNewTab {
+                            url: l_fg.clone(),
+                            background: false,
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-open-link-bg",
+                    if is_zh {
+                        "在后台标签页中打开链接"
+                    } else {
+                        "Open link in background tab"
+                    },
+                    Some(OpenBotBrowserIcon::Ungroup),
+                    link_is_http,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(tab_id, menu_id, None);
+                        cx.emit(CefEngineSurfaceEvent::OpenUrlInNewTab {
+                            url: l_bg.clone(),
+                            background: true,
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-ext-link",
+                    if is_zh {
+                        "在系统浏览器中打开链接"
+                    } else {
+                        "Open link in system browser"
+                    },
+                    Some(OpenBotBrowserIcon::ExternalLink),
+                    link_is_http,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(tab_id, menu_id, None);
+                        let _ = open_external_url_in_system_browser(&l_ext);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-copy-link",
+                    if is_zh {
+                        "复制链接地址"
+                    } else {
+                        "Copy link address"
+                    },
+                    Some(OpenBotBrowserIcon::Copy),
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(tab_id, menu_id, None);
+                        cx.write_to_clipboard(ClipboardItem::new_string(l_copy.clone()));
+                        cx.emit(CefEngineSurfaceEvent::StatusToast {
+                            zh: "已复制链接",
+                            en: "Link copied",
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ));
+            has_prev_section = true;
+        }
+
+        // 2. Image actions
+        if info.is_image {
+            if let Some(src) = info.src_url.clone() {
+                if has_prev_section {
+                    card = card.child(cef_ctx_menu_divider(&ob));
+                }
+                let src_is_http = is_http_or_https_url(&src);
+                let s_open = src.clone();
+                let s_save = src.clone();
+                let s_copy = src;
+                card = card
+                    .child(cef_ctx_menu_row(
+                        "ctx-open-img",
+                        if is_zh {
+                            "在新标签页中打开图片"
+                        } else {
+                            "Open image in new tab"
+                        },
+                        Some(OpenBotBrowserIcon::Plus),
+                        src_is_http,
+                        false,
+                        &ob,
+                        cx.listener(move |this, _, _, cx| {
+                            this.host.run_context_menu_action(tab_id, menu_id, None);
+                            cx.emit(CefEngineSurfaceEvent::OpenUrlInNewTab {
+                                url: s_open.clone(),
+                                background: false,
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(cef_ctx_menu_row(
+                        "ctx-save-img",
+                        if is_zh {
+                            "图片另存为…"
+                        } else {
+                            "Save image as…"
+                        },
+                        Some(OpenBotBrowserIcon::Download),
+                        src_is_http,
+                        false,
+                        &ob,
+                        cx.listener(move |this, _, _, cx| {
+                            this.host.run_context_menu_action(
+                                tab_id,
+                                menu_id,
+                                Some(ContextMenuCommand::SaveImage {
+                                    url: s_save.clone(),
+                                }),
+                            );
+                            cx.emit(CefEngineSurfaceEvent::StatusToast {
+                                zh: "正在保存图片…",
+                                en: "Saving image…",
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(cef_ctx_menu_row(
+                        "ctx-copy-img",
+                        if is_zh { "复制图片" } else { "Copy image" },
+                        Some(OpenBotBrowserIcon::Copy),
+                        info.has_image_contents,
+                        false,
+                        &ob,
+                        cx.listener(move |this, _, _, cx| {
+                            this.host.run_context_menu_action(
+                                tab_id,
+                                menu_id,
+                                Some(ContextMenuCommand::CopyImage),
+                            );
+                            cx.emit(CefEngineSurfaceEvent::StatusToast {
+                                zh: "已复制图片",
+                                en: "Image copied",
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(cef_ctx_menu_row(
+                        "ctx-copy-img-url",
+                        if is_zh {
+                            "复制图片地址"
+                        } else {
+                            "Copy image address"
+                        },
+                        Some(OpenBotBrowserIcon::ExternalLink),
+                        true,
+                        false,
+                        &ob,
+                        cx.listener(move |this, _, _, cx| {
+                            this.host.run_context_menu_action(tab_id, menu_id, None);
+                            cx.write_to_clipboard(ClipboardItem::new_string(s_copy.clone()));
+                            cx.emit(CefEngineSurfaceEvent::StatusToast {
+                                zh: "已复制图片链接",
+                                en: "Image link copied",
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ));
+                has_prev_section = true;
+            }
+        }
+
+        // 3. Spellcheck suggestions (editable fields)
+        if info.is_editable && (!info.suggestions.is_empty() || info.misspelled_word.is_some()) {
+            if has_prev_section {
+                card = card.child(cef_ctx_menu_divider(&ob));
+            }
+            for (idx, word) in info.suggestions.iter().take(5).enumerate() {
+                let w = word.clone();
+                card = card.child(cef_ctx_menu_row(
+                    SharedString::from(format!("ctx-spell-{idx}")),
+                    word.as_str(),
+                    None,
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(
+                            tab_id,
+                            menu_id,
+                            Some(ContextMenuCommand::ReplaceMisspelling { word: w.clone() }),
+                        );
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+            if let Some(word) = info.misspelled_word.clone() {
+                let add_label = if is_zh {
+                    "添加到词典"
+                } else {
+                    "Add to dictionary"
+                };
+                card = card.child(cef_ctx_menu_row(
+                    "ctx-spell-add",
+                    add_label,
+                    Some(OpenBotBrowserIcon::Plus),
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(
+                            tab_id,
+                            menu_id,
+                            Some(ContextMenuCommand::AddToDictionary { word: word.clone() }),
+                        );
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+            has_prev_section = true;
+        }
+
+        // 4. Editable or text selection actions
+        if info.is_editable {
+            if has_prev_section {
+                card = card.child(cef_ctx_menu_divider(&ob));
+            }
+            card = card
+                .child(cef_ctx_menu_row(
+                    "ctx-cut",
+                    if is_zh { "剪切" } else { "Cut" },
+                    None,
+                    info.can_cut,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(
+                            tab_id,
+                            menu_id,
+                            Some(ContextMenuCommand::CutToHost),
+                        );
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-copy",
+                    if is_zh { "复制" } else { "Copy" },
+                    Some(OpenBotBrowserIcon::Copy),
+                    info.can_copy,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(
+                            tab_id,
+                            menu_id,
+                            Some(ContextMenuCommand::CopyToHost),
+                        );
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-paste",
+                    if is_zh { "粘贴" } else { "Paste" },
+                    None,
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                            this.host.run_context_menu_action(tab_id, menu_id, None);
+                            this.host.paste_text(tab_id, clip);
+                        } else {
+                            this.host.run_context_menu_action(
+                                tab_id,
+                                menu_id,
+                                Some(ContextMenuCommand::Paste),
+                            );
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-paste-plain",
+                    if is_zh {
+                        "粘贴为纯文本"
+                    } else {
+                        "Paste as plain text"
+                    },
+                    None,
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                            this.host.run_context_menu_action(tab_id, menu_id, None);
+                            this.host.paste_text(tab_id, clip);
+                        } else {
+                            this.host.run_context_menu_action(
+                                tab_id,
+                                menu_id,
+                                Some(ContextMenuCommand::PastePlain),
+                            );
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-select-all",
+                    if is_zh { "全选" } else { "Select all" },
+                    None,
+                    info.can_select_all,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(
+                            tab_id,
+                            menu_id,
+                            Some(ContextMenuCommand::SelectAll),
+                        );
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ));
+            has_prev_section = true;
+        } else if !info.selection_text.trim().is_empty() {
+            if has_prev_section {
+                card = card.child(cef_ctx_menu_divider(&ob));
+            }
+            let sel_copy = info.selection_text.clone();
+            let use_host_copy = info.can_copy && sel_copy.chars().count() >= 512;
+            let sel_search = info.selection_text.trim().to_string();
+            let search_label = format_selection_search_label(&sel_search, is_zh);
+            card = card
+                .child(cef_ctx_menu_row(
+                    "ctx-copy-sel",
+                    if is_zh { "复制" } else { "Copy" },
+                    Some(OpenBotBrowserIcon::Copy),
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sel_copy.clone()));
+                        let cmd = use_host_copy.then_some(ContextMenuCommand::CopyToHost);
+                        this.host.run_context_menu_action(tab_id, menu_id, cmd);
+                        cx.emit(CefEngineSurfaceEvent::StatusToast {
+                            zh: "已复制内容",
+                            en: "Copied",
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-search-sel",
+                    &search_label,
+                    Some(OpenBotBrowserIcon::Search),
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(tab_id, menu_id, None);
+                        let search_url = browser_search_url(&sel_search);
+                        cx.emit(CefEngineSurfaceEvent::OpenUrlInNewTab {
+                            url: search_url,
+                            background: false,
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ));
+            has_prev_section = true;
+        }
+
+        // 5. Navigation & Page actions
+        if has_prev_section {
+            card = card.child(cef_ctx_menu_divider(&ob));
+        }
+        card = card
+            .child(cef_ctx_menu_row(
+                "ctx-back",
+                if is_zh { "后退" } else { "Back" },
+                Some(OpenBotBrowserIcon::ChevronLeft),
+                can_back,
+                false,
+                &ob,
+                cx.listener(move |this, _, _, cx| {
+                    this.host.run_context_menu_action(
+                        tab_id,
+                        menu_id,
+                        Some(ContextMenuCommand::Back),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(cef_ctx_menu_row(
+                "ctx-forward",
+                if is_zh { "前进" } else { "Forward" },
+                Some(OpenBotBrowserIcon::ChevronRight),
+                can_fwd,
+                false,
+                &ob,
+                cx.listener(move |this, _, _, cx| {
+                    this.host.run_context_menu_action(
+                        tab_id,
+                        menu_id,
+                        Some(ContextMenuCommand::Forward),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(cef_ctx_menu_row(
+                "ctx-reload",
+                if is_zh { "重新加载" } else { "Reload" },
+                Some(OpenBotBrowserIcon::Reload),
+                true,
+                false,
+                &ob,
+                cx.listener(move |this, _, _, cx| {
+                    this.host.run_context_menu_action(tab_id, menu_id, None);
+                    cx.emit(CefEngineSurfaceEvent::ReloadRequested { hard: false });
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(cef_ctx_menu_row(
+                "ctx-hard-reload",
+                if is_zh {
+                    "强制重新加载"
+                } else {
+                    "Hard reload"
+                },
+                Some(OpenBotBrowserIcon::RotateCw),
+                true,
+                false,
+                &ob,
+                cx.listener(move |this, _, _, cx| {
+                    this.host.run_context_menu_action(tab_id, menu_id, None);
+                    cx.emit(CefEngineSurfaceEvent::ReloadRequested { hard: true });
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ));
+
+        if can_open_page {
+            let page_copy = page_url.to_string();
+            let page_ext = page_url.to_string();
+            card = card
+                .child(cef_ctx_menu_divider(&ob))
+                .child(cef_ctx_menu_row(
+                    "ctx-copy-page-url",
+                    if is_zh {
+                        "复制页面地址"
+                    } else {
+                        "Copy page address"
+                    },
+                    Some(OpenBotBrowserIcon::Copy),
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(tab_id, menu_id, None);
+                        cx.write_to_clipboard(ClipboardItem::new_string(page_copy.clone()));
+                        cx.emit(CefEngineSurfaceEvent::StatusToast {
+                            zh: "已复制页面链接",
+                            en: "Page link copied",
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(cef_ctx_menu_row(
+                    "ctx-open-page",
+                    if is_zh {
+                        "在系统浏览器中打开页面"
+                    } else {
+                        "Open page in system browser"
+                    },
+                    Some(OpenBotBrowserIcon::ExternalLink),
+                    true,
+                    false,
+                    &ob,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.run_context_menu_action(tab_id, menu_id, None);
+                        let _ = open_external_url_in_system_browser(&page_ext);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ));
+        }
+
+        // 6. Extension context menu items
+        for (g_idx, group) in info.extensions.iter().enumerate() {
+            if group.items.is_empty() {
+                continue;
+            }
+            card = card.child(cef_ctx_menu_divider(&ob));
+            let mut flat_idx = 0usize;
+            card = append_extension_menu_items(
+                card,
+                &group.ext_id,
+                &group.items,
+                g_idx,
+                &mut flat_idx,
+                tab_id,
+                menu_id,
+                &ob,
+                cx,
+            );
+        }
+
+        let surface_size = bounds
+            .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+            .unwrap_or((480.0, 560.0));
+        let est_h = estimate_cef_context_menu_height(info, page_url);
+        let (left_px, top_px, max_h) = project_cef_context_menu_position(
+            info.x as f32,
+            info.y as f32,
+            surface_size,
+            device,
+            self.frame_pixel_size,
+            tab_viewport_pt,
+            CEF_PAGE_CONTEXT_MENU_WIDTH_PX,
+            est_h,
+        );
+
+        let dev_for_rdown = device.cloned();
+        let dev_for_rup = device.cloned();
+
+        div()
+            .id("browser-page-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.host.run_context_menu_action(tab_id, menu_id, None);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    this.host.run_context_menu_action(tab_id, menu_id, None);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.host.run_context_menu_action(tab_id, menu_id, None);
+                    if this.interactive_enabled {
+                        this.last_pointer_down_pos = Some(ev.position);
+                        this.focus_handle.focus(window);
+                        if let Some(b) = *this.viewport_bounds.lock() {
+                            let (x, y) = map_point_cef_surface_with_frame(
+                                ev.position,
+                                b,
+                                dev_for_rdown.as_ref(),
+                                this.frame_pixel_size,
+                                tab_viewport_pt,
+                            );
+                            let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
+                            let bit = pointer_btn_bit(PointerBtn::Secondary);
+                            if (this.pressed_buttons_mask & bit) != 0 {
+                                this.host.send_mouse_button(
+                                    tab_id,
+                                    x,
+                                    y,
+                                    PointerBtn::Secondary,
+                                    true,
+                                    1,
+                                    mods,
+                                );
+                            }
+                            this.pressed_buttons_mask |= bit;
+                            this.host.send_mouse_button(
+                                tab_id,
+                                x,
+                                y,
+                                PointerBtn::Secondary,
+                                false,
+                                ev.click_count.max(1) as u32,
+                                mods,
+                            );
+                        }
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                    let bit = pointer_btn_bit(PointerBtn::Secondary);
+                    if (this.pressed_buttons_mask & bit) != 0 {
+                        this.pressed_buttons_mask &= !bit;
+                        if this.interactive_enabled {
+                            if let Some(b) = *this.viewport_bounds.lock() {
+                                let (x, y) = map_point_cef_surface_with_frame(
+                                    ev.position,
+                                    b,
+                                    dev_for_rup.as_ref(),
+                                    this.frame_pixel_size,
+                                    tab_viewport_pt,
+                                );
+                                let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
+                                this.host.send_mouse_button(
+                                    tab_id,
+                                    x,
+                                    y,
+                                    PointerBtn::Secondary,
+                                    true,
+                                    ev.click_count.max(1) as u32,
+                                    mods,
+                                );
+                            }
+                        }
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .max_h(px(max_h))
+                    .child(card.max_h(px(max_h)).overflow_y_scroll()),
+            )
+            .into_any_element()
+    }
+}
+
+fn cef_ctx_menu_divider(ob: &crate::theme::openbot_palette::OpenBotPalette) -> Div {
+    div()
+        .w_full()
+        .h(px(1.0))
+        .my(px(4.0))
+        .bg(ob.border_hairline())
+}
+
+fn cef_ctx_menu_row(
+    id: impl Into<ElementId>,
+    label: &str,
+    icon: Option<OpenBotBrowserIcon>,
+    enabled: bool,
+    checked: bool,
+    ob: &crate::theme::openbot_palette::OpenBotPalette,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let fg = if !enabled {
+        ob.text_dim()
+    } else {
+        ob.text_primary()
+    };
+    let icon_fg = if !enabled {
+        ob.text_dim()
+    } else {
+        ob.text_muted()
+    };
+    let hover_bg = if enabled {
+        ob.hover()
+    } else {
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
+    };
+    let mut row = div()
+        .id(id)
+        .w_full()
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .text_size(px(12.5))
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .when_some(icon, |el, ic| {
+                    el.child(openbot_browser_icon(ic, 13.0, icon_fg))
+                })
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label.to_string())),
+        );
+    if checked {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(ob.accent_text())
+                .child("✓"),
+        );
+    }
+    if enabled {
+        row = row
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_click)
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    row
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_extension_menu_items(
+    mut card: Stateful<Div>,
+    ext_id: &str,
+    items: &[ExtensionMenuItem],
+    group_idx: usize,
+    flat_idx: &mut usize,
+    tab_id: u64,
+    menu_id: u64,
+    ob: &crate::theme::openbot_palette::OpenBotPalette,
+    cx: &mut Context<CefEngineSurface>,
+) -> Stateful<Div> {
+    for item in items {
+        if *flat_idx >= 12 {
+            break;
+        }
+        if item.kind == ExtensionMenuItemKind::Separator {
+            card = card.child(cef_ctx_menu_divider(ob));
+            continue;
+        }
+        if !item.children.is_empty() {
+            card = append_extension_menu_items(
+                card,
+                ext_id,
+                &item.children,
+                group_idx,
+                flat_idx,
+                tab_id,
+                menu_id,
+                ob,
+                cx,
+            );
+            continue;
+        }
+        let idx = *flat_idx;
+        *flat_idx += 1;
+        let eid = ext_id.to_string();
+        let iid = item.id.clone();
+        let checked = matches!(
+            item.kind,
+            ExtensionMenuItemKind::Checkbox | ExtensionMenuItemKind::Radio
+        ) && item.checked;
+        card = card.child(cef_ctx_menu_row(
+            SharedString::from(format!("ctx-ext-{group_idx}-{idx}")),
+            item.title.as_str(),
+            None,
+            item.enabled,
+            checked,
+            ob,
+            cx.listener(move |this, _, _, cx| {
+                this.host.run_context_menu_action(
+                    tab_id,
+                    menu_id,
+                    Some(ContextMenuCommand::ExtensionItem {
+                        ext_id: eid.clone(),
+                        item_id: iid.clone(),
+                    }),
+                );
+                cx.notify();
+                cx.stop_propagation();
+            }),
+        ));
+    }
+    card
 }
 
 impl Focusable for CefEngineSurface {
@@ -3199,11 +4230,30 @@ impl Render for CefEngineSurface {
         let dev_for_move = device.clone();
         let dev_for_down = device.clone();
         let dev_for_up = device.clone();
+        let dev_for_ctx = device.clone();
         let dev_for_wheel = device;
 
         let health_report = self.host.tab_health(self.tab_id);
         let tab_missing = tab_snap.is_none() && status.is_ready();
         let tab_viewport_pt = tab_snap.as_ref().map(|t| t.viewport_pt);
+        let page_context_menu_el: Option<AnyElement> = tab_snap.as_ref().and_then(|t| {
+            let menu = t.context_menu.as_ref()?;
+            if self.direct_game_input {
+                self.host.run_context_menu_action(self.tab_id, menu.id, None);
+                return None;
+            }
+            Some(self.render_page_context_menu(
+                menu,
+                t.can_go_back,
+                t.can_go_forward,
+                &t.url,
+                last_bounds,
+                dev_for_ctx.as_ref(),
+                tab_viewport_pt,
+                is_zh,
+                cx,
+            ))
+        });
         let active_dialog = tab_snap
             .as_ref()
             .and_then(|t| t.prompts.dialog.open())
@@ -3926,6 +4976,7 @@ impl Render for CefEngineSurface {
             .when_some(top_overlays_el, |root, bar| root.child(bar))
             .when_some(crash_overlay_el, |root, overlay| root.child(overlay))
             .when_some(stalled_pill_el, |root, pill| root.child(pill))
+            .when_some(page_context_menu_el, |root, menu| root.child(menu))
             .into_any_element()
     }
 }
@@ -4236,6 +5287,160 @@ mod download_ui_helper_tests {
         assert_eq!(clamp_ime_utf16_selection(5, Some(1..99)), 1..5);
         assert_eq!(clamp_ime_utf16_selection(0, Some(3..6)), 0..0);
     }
+
+    #[std::prelude::v1::test]
+    fn test_cef_page_context_menu_positioning_and_helpers() {
+        use super::{
+            estimate_cef_context_menu_height, format_selection_search_label, is_http_or_https_url,
+            project_cef_context_menu_position, CEF_PAGE_CONTEXT_MENU_WIDTH_PX,
+        };
+        use bot_browser::engine::{
+            Device, ExtensionMenuGroup, ExtensionMenuItem, ExtensionMenuItemKind, PageContextMenu,
+        };
+
+        // 1. URL validation strictly accepts http/https without control characters.
+        assert!(is_http_or_https_url("https://accounts.google.com/o/oauth2/auth"));
+        assert!(is_http_or_https_url("HTTP://example.com/path"));
+        assert!(!is_http_or_https_url("javascript:alert(1)"));
+        assert!(!is_http_or_https_url("file:///etc/passwd"));
+        assert!(!is_http_or_https_url(""));
+        assert!(!is_http_or_https_url("https://example.com/\nblocked"));
+
+        // 2. Selection search label collapses whitespace and truncates cleanly for zh and en.
+        assert_eq!(
+            format_selection_search_label("  hello   world \n test ", false),
+            "Search web for “hello world test”"
+        );
+        let long_zh = format_selection_search_label("这是一段非常长的中文测试文本用于验证搜索菜单截断逻辑", true);
+        assert!(long_zh.starts_with("搜索“"));
+        assert!(long_zh.ends_with("…”"));
+
+        // 3. Height estimation scales monotonically as sections (link/image/selection/extensions) appear.
+        let base_menu = PageContextMenu {
+            id: 1,
+            x: 100,
+            y: 100,
+            page_url: "https://chatgpt.com/".to_string(),
+            frame_url: "https://chatgpt.com/".to_string(),
+            link_url: None,
+            src_url: None,
+            selection_text: String::new(),
+            is_editable: false,
+            is_image: false,
+            has_image_contents: false,
+            can_cut: false,
+            can_copy: false,
+            can_paste: false,
+            can_select_all: true,
+            misspelled_word: None,
+            suggestions: Vec::new(),
+            spellcheck: false,
+            languages: Vec::new(),
+            dictionaries: Vec::new(),
+            extensions: Vec::new(),
+        };
+        let mut link_menu = base_menu.clone();
+        link_menu.link_url = Some("https://accounts.google.com/o/oauth2/auth".to_string());
+        let mut full_menu = link_menu.clone();
+        full_menu.is_image = true;
+        full_menu.src_url = Some("https://cdn.example.com/a.png".to_string());
+        full_menu.selection_text = "Google 授权窗口".to_string();
+        full_menu.extensions.push(ExtensionMenuGroup {
+            ext_id: "ext-1".to_string(),
+            title: "Translator".to_string(),
+            items: vec![ExtensionMenuItem {
+                id: "item-1".to_string(),
+                title: "Translate".to_string(),
+                kind: ExtensionMenuItemKind::Normal,
+                checked: false,
+                enabled: true,
+                children: Vec::new(),
+            }],
+        });
+
+        let h_base = estimate_cef_context_menu_height(&base_menu, "https://chatgpt.com/");
+        let h_link = estimate_cef_context_menu_height(&link_menu, "https://chatgpt.com/");
+        let h_full = estimate_cef_context_menu_height(&full_menu, "https://chatgpt.com/");
+        assert!(h_link > h_base + 90.0, "link section must increase estimated height");
+        assert!(h_full > h_link + 120.0, "image + selection + extension must increase height");
+
+        // 4. Narrow Side Panel (380x600): right-clicking near bottom-right flips left & up inside viewport.
+        let (left_sp, top_sp, max_h_sp) = project_cef_context_menu_position(
+            340.0,
+            540.0,
+            (380.0, 600.0),
+            None,
+            None,
+            Some((380.0, 600.0)),
+            CEF_PAGE_CONTEXT_MENU_WIDTH_PX,
+            h_link,
+        );
+        assert!(left_sp >= 8.0 && left_sp + CEF_PAGE_CONTEXT_MENU_WIDTH_PX <= 380.0 - 8.0 + 0.5);
+        assert!(top_sp >= 8.0 && top_sp + h_link.min(max_h_sp) <= 600.0 - 8.0 + 0.5);
+        assert!(left_sp < 340.0, "right-edge click in side panel must flip menu left");
+        assert!(top_sp < 540.0, "bottom-edge click in side panel must flip menu up");
+
+        // 5. Wide Full-View Browser (1600x900): clicking at (1100, 620) stays near cursor (no legacy 680/460 clamp!).
+        let (left_wide, top_wide, _max_h_wide) = project_cef_context_menu_position(
+            1100.0,
+            620.0,
+            (1600.0, 900.0),
+            None,
+            None,
+            Some((1600.0, 900.0)),
+            CEF_PAGE_CONTEXT_MENU_WIDTH_PX,
+            h_link,
+        );
+        assert!(
+            left_wide >= 1098.0 && left_wide <= 1110.0,
+            "wide viewport menu must anchor near 1100px, got {left_wide}"
+        );
+        assert!(
+            top_wide >= 250.0 && top_wide <= 626.0,
+            "wide viewport menu must anchor near click/flipped-up position, got {top_wide}"
+        );
+
+        // 6. Short split pane (360x260) clamps max_h so overflow_y_scroll keeps menu fully reachable.
+        let (left_short, top_short, max_h_short) = project_cef_context_menu_position(
+            120.0,
+            130.0,
+            (360.0, 260.0),
+            None,
+            None,
+            Some((360.0, 260.0)),
+            CEF_PAGE_CONTEXT_MENU_WIDTH_PX,
+            h_full,
+        );
+        assert!(left_short >= 8.0);
+        assert!(top_short >= 8.0);
+        assert!(max_h_short <= 260.0 - 16.0 + 0.5);
+
+        // 7. Device emulation letterbox offset projects CEF device coords into centered frame rect.
+        let dev = Device {
+            width: 390,
+            height: 844,
+            preset: Some("iphone-18-pro".to_string()),
+            profile: bot_browser::engine::Profile::Phone,
+            scale: None,
+        };
+        let (left_dev, top_dev, _) = project_cef_context_menu_position(
+            100.0,
+            200.0,
+            (1000.0, 900.0),
+            Some(&dev),
+            None,
+            Some((390.0, 844.0)),
+            CEF_PAGE_CONTEXT_MENU_WIDTH_PX,
+            h_base,
+        );
+        // Centered 390x844 inside 1000x900 starts at x ≈ 305, so CEF x=100 projects near 405..410.
+        assert!(
+            left_dev > 390.0 && left_dev < 430.0,
+            "device emulation menu must offset by letterbox x origin, got {left_dev}"
+        );
+        assert!(top_dev > 190.0 && top_dev < 250.0);
+    }
 }
+
 
 

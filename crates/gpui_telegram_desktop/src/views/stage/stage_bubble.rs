@@ -417,6 +417,7 @@ pub enum BubbleUiAction {
     ToggleReactionPicker(u64),
     ToggleSelect(u64),
     OpenContextMenu(u64, Point<Pixels>),
+    OpenLinkContextMenu(u64, String, Point<Pixels>),
     SetHover(Option<u64>),
     SetBubbleHover(u64, bool),
     SetBubbleGutterHover(u64, bool),
@@ -3419,15 +3420,39 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 if let Some(ref wp) = m.webpage {
                     let a_url = on_action.clone();
                     let a_iv = on_action.clone();
-                    col = col.child(render_webpage_preview_card(
-                        msg_id,
-                        wp,
-                        palette,
-                        lang_id,
-                        cx,
-                        move |this, u, cx| a_url(this, BubbleUiAction::OpenWebUrl(u), cx),
-                        move |this, u, t, cx| a_iv(this, BubbleUiAction::OpenInstantView(u, t), cx),
-                    ));
+                    let a_rc = on_action.clone();
+                    let wp_url_rc = wp.url.clone();
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    a_rc(
+                                        this,
+                                        BubbleUiAction::OpenLinkContextMenu(
+                                            msg_id,
+                                            wp_url_rc.clone(),
+                                            ev.position,
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(render_webpage_preview_card(
+                                msg_id,
+                                wp,
+                                palette,
+                                lang_id,
+                                cx,
+                                move |this, u, cx| a_url(this, BubbleUiAction::OpenWebUrl(u), cx),
+                                move |this, u, t, cx| {
+                                    a_iv(this, BubbleUiAction::OpenInstantView(u, t), cx)
+                                },
+                            )),
+                    );
                 }
             }
             col.into_any_element()
@@ -3943,15 +3968,36 @@ fn render_bubble_inner_content_ext<V: 'static>(
             };
             let a_url = on_action.clone();
             let a_iv = on_action.clone();
-            render_webpage_preview_card(
-                msg_id,
-                &wp_meta,
-                palette,
-                lang_id,
-                cx,
-                move |this, u, cx| a_url(this, BubbleUiAction::OpenWebUrl(u), cx),
-                move |this, u, t, cx| a_iv(this, BubbleUiAction::OpenInstantView(u, t), cx),
-            )
+            let a_rc = on_action.clone();
+            let wp_url_rc = wp_meta.url.clone();
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        a_rc(
+                            this,
+                            BubbleUiAction::OpenLinkContextMenu(
+                                msg_id,
+                                wp_url_rc.clone(),
+                                ev.position,
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .child(render_webpage_preview_card(
+                    msg_id,
+                    &wp_meta,
+                    palette,
+                    lang_id,
+                    cx,
+                    move |this, u, cx| a_url(this, BubbleUiAction::OpenWebUrl(u), cx),
+                    move |this, u, t, cx| a_iv(this, BubbleUiAction::OpenInstantView(u, t), cx),
+                ))
+                .into_any_element()
         }
         MessageContent::Dice { emoji, value } => render_dice_card(emoji, *value, palette, lang_id),
         MessageContent::Todo(todo) => {

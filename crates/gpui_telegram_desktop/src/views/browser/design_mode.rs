@@ -85,6 +85,11 @@ pub enum BrowserWorkspaceEvent {
     },
     /// User clicked the sync shortcut inside browser UI to view/manage account browser sync settings.
     OpenSyncSettings,
+    /// Short localized toast notice emitted by browser surface actions (e.g. "Link copied").
+    StatusToast {
+        zh: &'static str,
+        en: &'static str,
+    },
 }
 
 /// Projected element rectangle in overlay-local pixels relative to `browser-cdp-viewport-host`.

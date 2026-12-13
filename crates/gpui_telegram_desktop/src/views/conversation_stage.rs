@@ -650,6 +650,8 @@ pub struct MessageContextMenuState {
     pub is_outgoing: bool,
     pub is_pinned: bool,
     pub text_snippet: Option<String>,
+    pub link_url: Option<String>,
+    pub is_local_only: bool,
 }
 
 pub const DEFAULT_ROOM_AGENT_STALE_AFTER_MS: u64 = 25_000;
@@ -1029,6 +1031,7 @@ pub struct ConversationStage {
     pub pending_media_url: Option<(String, bool)>,
     pub pending_open_url: Option<String>,
     pub pending_open_url_external: bool,
+    pub pending_open_url_force_builtin: bool,
     pub pending_open_html_widget: Option<(u64, String, Option<u64>)>,
     pub pending_media_viewer: Option<(Vec<(String, bool, Option<String>)>, usize)>,
     pub pending_media_viewer_items:
@@ -1335,6 +1338,7 @@ impl ConversationStage {
             pending_media_url: None,
             pending_open_url: None,
             pending_open_url_external: false,
+            pending_open_url_force_builtin: false,
             pending_open_html_widget: None,
             pending_media_viewer: None,
             pending_media_viewer_items: None,
@@ -4912,6 +4916,14 @@ impl ConversationStage {
         let mut snaps: Vec<_> = runs.iter().map(MeasuredTextRun::snapshot).collect();
         snaps.sort_by_key(|s| s.run_index);
         snaps
+    }
+
+    /// Hit-tests `position` (window coordinates) against a message's measured text runs to find
+    /// the exact hyperlink URL under the cursor for right-click link actions.
+    pub fn link_url_at_position(&self, msg_id: u64, position: Point<Pixels>) -> Option<String> {
+        let guard = self.measured_text_runs.borrow();
+        let runs = guard.get(&msg_id)?;
+        crate::views::stage::selectable_text::hit_test_link_url_in_runs(runs, position)
     }
 
     pub(crate) fn build_text_selection_context(

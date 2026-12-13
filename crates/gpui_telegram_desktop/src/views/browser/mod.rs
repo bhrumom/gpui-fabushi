@@ -45,8 +45,10 @@ pub use design_mode::{
     OverlayBoxPx,
 };
 pub use engine_surface::{
-    bgra_frame_to_render_image, compute_surface_draw_rect, map_point_cef_surface,
-    map_point_cef_surface_with_frame, CefEngineSurface, CefEngineSurfaceEvent,
+    bgra_frame_to_render_image, compute_surface_draw_rect, estimate_cef_context_menu_height,
+    format_selection_search_label, is_http_or_https_url, map_point_cef_surface,
+    map_point_cef_surface_with_frame, project_cef_context_menu_position, CefEngineSurface,
+    CefEngineSurfaceEvent, CEF_PAGE_CONTEXT_MENU_WIDTH_PX,
 };
 pub use fingerprint_panel::render_fingerprint_or_session_tab;
 pub use fingerprint_state::{

@@ -245,7 +245,6 @@ impl BrowserWorkspace {
         let login_import_overlay = self.render_login_import_popover(&ob, is_zh, cx);
         let fingerprint_switcher_overlay = self.render_fingerprint_switcher_popover(&ob, is_zh, cx);
         let device_popover_overlay = self.render_opencode_device_popovers(&ob, is_zh, cx);
-        let page_context_menu_overlay = self.render_opencode_page_context_menu(&ob, is_zh, cx);
         let suggestions_overlay = self.render_opencode_address_suggestions(&ob, is_zh, cx);
 
         let is_teach_recording = self.teach.is_recording();
@@ -629,7 +628,6 @@ impl BrowserWorkspace {
             .when_some(page_menu_overlay, |root, ov| root.child(ov))
             .when_some(device_popover_overlay, |root, ov| root.child(ov))
             .when_some(tab_menu_overlay, |root, ov| root.child(ov))
-            .when_some(page_context_menu_overlay, |root, ov| root.child(ov))
             .into_any_element()
     }
 

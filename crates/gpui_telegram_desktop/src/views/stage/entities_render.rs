@@ -1054,11 +1054,22 @@ fn render_inline_text_run<V: 'static>(
         } else {
             StyledText::new(raw_text.clone()).with_highlights(merged_highlights)
         };
-        let bounds_cell = sel_ctx.register_run(
+        let link_ranges: Vec<(std::ops::Range<usize>, String)> = clickable_ranges
+            .iter()
+            .zip(clickable_actions.iter())
+            .filter_map(|(range, action)| match action {
+                RichTextAction::OpenUrl(url) | RichTextAction::OpenUrlExternal(url) => {
+                    Some((range.clone(), url.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let bounds_cell = sel_ctx.register_run_with_links(
             run_index,
             raw_text.clone(),
             prefix_sep,
             styled.layout().clone(),
+            link_ranges,
         );
         let on_click_range: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>> =
             if clickable_ranges.is_empty() {

@@ -66,9 +66,10 @@ pub use prompts::{
 };
 pub use protocol::{
     AuthChallenge, ContextKind, ContextMenuCommand, CookieSameSite, CursorKind, DialogKind,
-    DownloadFile, DownloadState, EngineCapabilities, EngineMsg, HostMsg, MOD_ALT, MOD_CMD,
-    MOD_CTRL, MOD_SHIFT, PageContextMenu, PageDialog, PermissionKind, PermissionPrompt,
-    PickedElement, PointerBtn, RemoteProxyConfig, SitePermissionEntry, TabSnapshot, WireCookie,
+    DownloadFile, DownloadState, EngineCapabilities, EngineMsg, ExtensionMenuGroup,
+    ExtensionMenuItem, ExtensionMenuItemKind, HostMsg, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT,
+    PageContextMenu, PageDialog, PermissionKind, PermissionPrompt, PickedElement, PointerBtn,
+    RemoteProxyConfig, SitePermissionEntry, TabSnapshot, WireCookie,
 };
 pub use residency::{ResidencyEffects, ResidencyEvent, TabResidency, step_residency};
 pub use site::{SiteConnectionKind, SiteInfoEffect, SiteInfoEvent, SiteInfoState, SiteInfoStatus};

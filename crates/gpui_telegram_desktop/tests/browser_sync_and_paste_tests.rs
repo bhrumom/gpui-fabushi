@@ -1169,6 +1169,310 @@ fn run_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation(cx: &mut App) {
     std::process::exit(0);
 }
 
+#[cfg(unix)]
+fn run_context_menu_link_copy_open_and_background_tab_isolation(cx: &mut App) {
+    use bot_browser::engine::{CefEngineBackend, CefEngineHost, ContextKind, OpenTabOptions};
+    use bot_browser::{CefEngineHostPool, FingerprintProfileManager, ProxyBridgeManager};
+    use gpui::{point, px};
+    use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
+    use gpui_telegram_desktop::views::browser::{
+        BrowserWorkspace, BrowserWorkspaceConfig,
+    };
+    use gpui_telegram_desktop::views::stage::cards::models::{
+        DeliveryStatus, MessageDirection, MessageItemModel, BOT_ASSIST_LOCAL_MSG_ID_BASE,
+    };
+    use gpui_telegram_desktop::views::stage::stage_bubble::BubbleUiAction;
+    use gpui_telegram_desktop::views::stage::stage_context_menu::ContextMenuAction;
+    use gpui_telegram_desktop::views::tdesktop_theme::{TdesktopThemeMode, TdesktopThemePalette};
+    use gpui_telegram_desktop::views::ConversationStage;
+
+    // ------------------------------------------------------------------------
+    // Part A: Chat message link right-click (local AI bot + WebPage + no_forwards)
+    // ------------------------------------------------------------------------
+    let stage = cx.new(|_scx| {
+        let mut st = ConversationStage::new();
+        st.lang_id = "zh-CN".to_string();
+        st.messages.push(MessageItemModel {
+            id: BOT_ASSIST_LOCAL_MSG_ID_BASE + 101,
+            sender_id: 42,
+            sender_name: "openai".to_string(),
+            avatar_initials: "AI".to_string(),
+            avatar_color: 0x3b82f6,
+            direction: MessageDirection::Incoming,
+            timestamp: "10:12".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: "请点开 [Google 授权窗口](https://accounts.google.com/o/oauth2/auth) 完成登录".to_string(),
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        });
+        st.messages.push(MessageItemModel {
+            id: BOT_ASSIST_LOCAL_MSG_ID_BASE + 102,
+            sender_id: 42,
+            sender_name: "openai".to_string(),
+            avatar_initials: "AI".to_string(),
+            avatar_color: 0x3b82f6,
+            direction: MessageDirection::Incoming,
+            timestamp: "10:13".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::LocalBotAssistCard(BotAssistCardModel::new(
+                AssistCardPayload::BrowserLivePreview {
+                    card_id: "card_local_sys".to_string(),
+                    task_id: "task_local_sys".to_string(),
+                    session_id: "sess_local_sys".to_string(),
+                    chat_id: Some(42),
+                    origin: "https://example.com".to_string(),
+                    target_url: "https://example.com/app".to_string(),
+                    page_title: "Example".to_string(),
+                    status_label: "Ready".to_string(),
+                    reason: None,
+                    png_bytes: Vec::new(),
+                    status: AssistCardStatus::AwaitingUser,
+                    status_note: None,
+                    created_at_ms: 1_700_000_000_000,
+                },
+            )),
+            bot_keyboard: None,
+            is_pinned: false,
+        });
+        st.messages.push(MessageItemModel {
+            id: 505,
+            sender_id: 7,
+            sender_name: "Alice".to_string(),
+            avatar_initials: "A".to_string(),
+            avatar_color: 0x22c55e,
+            direction: MessageDirection::Incoming,
+            timestamp: "10:14".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::WebPage {
+                url: "https://fabushi.app/docs".to_string(),
+                display_url: Some("fabushi.app/docs".to_string()),
+                site_name: Some("Fabushi".to_string()),
+                title: Some("Fabushi Docs".to_string()),
+                description: Some("Unified docs".to_string()),
+                image_file_id: None,
+                has_instant_view: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        });
+        st
+    });
+
+    stage.update(cx, |st, scx| {
+        // 1. Local AI bot reply text message MUST open context menu with is_local_only = true & resolved link_url.
+        st.handle_bubble_action(
+            BubbleUiAction::OpenLinkContextMenu(
+                BOT_ASSIST_LOCAL_MSG_ID_BASE + 101,
+                "https://accounts.google.com/o/oauth2/auth".to_string(),
+                point(px(240.0), px(310.0)),
+            ),
+            scx,
+        );
+        let menu = st
+            .active_context_menu
+            .clone()
+            .expect("local AI bot text message must open context menu");
+        assert!(menu.is_local_only);
+        assert_eq!(
+            menu.link_url.as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth")
+        );
+
+        // 2. CopyLink writes link to clipboard, shows localized toast, and closes context menu.
+        st.handle_context_action(
+            ContextMenuAction::CopyLink("https://accounts.google.com/o/oauth2/auth".to_string()),
+            scx,
+        );
+        assert!(st.active_context_menu.is_none());
+        assert_eq!(st.toast_banner.as_deref(), Some("已复制链接"));
+        if let Some(clip) = scx.read_from_clipboard().and_then(|item| item.text()) {
+            assert_eq!(clip, "https://accounts.google.com/o/oauth2/auth");
+        }
+
+        // 3. CopyLink MUST refuse copying and surface restriction toast when no_forwards is true.
+        st.no_forwards = true;
+        st.handle_context_action(
+            ContextMenuAction::CopyLink("https://secret.example.com/private".to_string()),
+            scx,
+        );
+        assert_eq!(
+            st.toast_banner.as_deref(),
+            Some("此会话禁止转发和复制内容")
+        );
+        if let Some(clip) = scx.read_from_clipboard().and_then(|item| item.text()) {
+            assert_eq!(
+                clip, "https://accounts.google.com/o/oauth2/auth",
+                "no_forwards must prevent CopyLink from overwriting clipboard"
+            );
+        }
+        st.no_forwards = false;
+
+        // 4. OpenLinkInBuiltinBrowser sets force_builtin=true & external=false;
+        //    OpenLinkInSystemBrowser sets external=true & force_builtin=false.
+        st.handle_context_action(
+            ContextMenuAction::OpenLinkInBuiltinBrowser("https://fabushi.app/a".to_string()),
+            scx,
+        );
+        assert_eq!(st.pending_open_url.as_deref(), Some("https://fabushi.app/a"));
+        assert!(st.pending_open_url_force_builtin);
+        assert!(!st.pending_open_url_external);
+
+        st.handle_context_action(
+            ContextMenuAction::OpenLinkInSystemBrowser("https://fabushi.app/b".to_string()),
+            scx,
+        );
+        assert_eq!(st.pending_open_url.as_deref(), Some("https://fabushi.app/b"));
+        assert!(!st.pending_open_url_force_builtin);
+        assert!(st.pending_open_url_external);
+
+        // 5. Pure local system card without explicit link stays closed.
+        st.handle_bubble_action(
+            BubbleUiAction::OpenContextMenu(
+                BOT_ASSIST_LOCAL_MSG_ID_BASE + 102,
+                point(px(120.0), px(180.0)),
+            ),
+            scx,
+        );
+        assert!(
+            st.active_context_menu.is_none(),
+            "LocalBotAssistCard without explicit link must not open generic message context menu"
+        );
+
+        // 6. Standard WebPage message automatically resolves link_url on OpenContextMenu.
+        st.handle_bubble_action(
+            BubbleUiAction::OpenContextMenu(505, point(px(180.0), px(220.0))),
+            scx,
+        );
+        let wp_menu = st
+            .active_context_menu
+            .clone()
+            .expect("WebPage message must open context menu");
+        assert!(!wp_menu.is_local_only);
+        assert_eq!(wp_menu.link_url.as_deref(), Some("https://fabushi.app/docs"));
+    });
+
+    // ------------------------------------------------------------------------
+    // Part B: BrowserWorkspace::open_new_background_tab preserves active tab & fingerprint isolation
+    // ------------------------------------------------------------------------
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("bot_browser_bg");
+    let engine_root = tmp.path().join("shared_engine_bg");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+    std::fs::create_dir_all(&engine_root).expect("mkdir engine_root");
+
+    let default_host = CefEngineHost::new_with_engine_root(data_dir.join("cef_engine"), &engine_root);
+    let mgr = Arc::new(FingerprintProfileManager::open_default(&data_dir).expect("open fp mgr"));
+    let rec = mgr
+        .create_profile(bot_browser::CreateFingerprintProfileInput {
+            name: Some("Isolated Profile".to_string()),
+            bot_accessible: Some(true),
+            ..Default::default()
+        })
+        .expect("create fp profile");
+    let pid = rec.spec.profile_id.clone();
+
+    let pool = Arc::new(CefEngineHostPool::new(&data_dir, &engine_root));
+    let bridges = Arc::new(ProxyBridgeManager::new());
+    let pooled_host = pool
+        .get_or_create_host(&pid, &rec.spec.locale_geo.locale)
+        .expect("create pooled host");
+    let registry = Arc::new(BrowserSessionRegistry::new());
+    let palette = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10);
+
+    let workspace = cx.new(|wcx| {
+        let mut w = BrowserWorkspace::new(
+            BrowserWorkspaceConfig {
+                data_dir: data_dir.clone(),
+                account_scope_slug: None,
+                client: None,
+                session_registry: Arc::clone(&registry),
+                orchestrator: None,
+                cef_host: Some(Arc::clone(&default_host)),
+                local_fabushi: None,
+                unlocked_vault_key: None,
+                tokio_handle: None,
+                palette,
+                language_id: "zh-CN".to_string(),
+                preferred_engine: "cef".to_string(),
+            },
+            wcx,
+        );
+        w.set_fingerprint_runtime(Arc::clone(&mgr), Arc::clone(&bridges), Arc::clone(&pool));
+        w
+    });
+
+    let fp_tid = pooled_host.open_tab_with_options(
+        "https://chatgpt.com/c/isolated",
+        OpenTabOptions::default()
+            .with_agent_driven(false)
+            .with_profile_id(&pid)
+            .with_context(ContextKind::FingerprintProfile {
+                profile_id: pid.clone(),
+                proxy: None,
+                accept_language: Some("en-US,en;q=0.9".to_string()),
+            }),
+    );
+    let fp_backend: Arc<dyn bot_browser::BrowserSessionBackend> =
+        Arc::new(CefEngineBackend::new(Arc::clone(&pooled_host), fp_tid));
+    registry.set_tab_profile("btab_fp_bg_src", &pid);
+    let fp_sess = registry.register_active_backend("btab_fp_bg_src", Arc::clone(&fp_backend));
+
+    workspace.update(cx, |w, wcx| {
+        // 1. Default profile tab: open_new_background_tab keeps current active tab focused.
+        w.navigate("https://chatgpt.com/", wcx);
+        let first_tab_id = w.session.active_tab_id.clone().expect("default active tab");
+        let bg_default_id = w
+            .open_new_background_tab("https://accounts.google.com/o/oauth2/auth", None, wcx)
+            .expect("background tab should open on default profile");
+        assert_eq!(
+            w.session.active_tab_id.as_deref(),
+            Some(first_tab_id.as_str()),
+            "opening a background tab must preserve active tab focus"
+        );
+        assert_ne!(bg_default_id, first_tab_id);
+        assert!(!w.is_tab_isolated_fingerprint(&bg_default_id));
+
+        // 2. Isolated fingerprint tab: background tab MUST stay on the same pooled fingerprint host.
+        w.sync_live_bot_session(
+            "btab_fp_bg_src".to_string(),
+            Arc::clone(&fp_backend),
+            Arc::clone(&fp_sess),
+            Some("https://chatgpt.com/c/isolated".to_string()),
+            Some("ChatGPT Isolated".to_string()),
+            None,
+            None,
+            true,
+            wcx,
+        );
+        assert_eq!(w.session.active_tab_id.as_deref(), Some("btab_fp_bg_src"));
+        let bg_fp_id = w
+            .open_new_background_tab("https://accounts.google.com/signin", None, wcx)
+            .expect("background tab should open on pooled fingerprint host");
+        assert_eq!(
+            w.session.active_tab_id.as_deref(),
+            Some("btab_fp_bg_src"),
+            "background tab from fingerprint tab must preserve active tab focus"
+        );
+        assert_eq!(w.tab_profile_id(&bg_fp_id), pid);
+        assert!(w.is_tab_isolated_fingerprint(&bg_fp_id));
+        assert!(
+            Arc::ptr_eq(&w.cef_host_for_tab(&bg_fp_id), &pooled_host),
+            "background tab from fingerprint tab must NEVER leak onto default CEF host"
+        );
+    });
+
+    std::process::exit(0);
+}
+
 fn dispatch_headless_target(target: &str) -> ! {
     let target_owned = target.to_string();
     let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -1188,6 +1492,10 @@ fn dispatch_headless_target(target: &str) -> ! {
                         #[cfg(unix)]
                         "test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation" => {
                             run_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation(cx);
+                        }
+                        #[cfg(unix)]
+                        "test_context_menu_link_copy_open_and_background_tab_isolation" => {
+                            run_context_menu_link_copy_open_and_background_tab_isolation(cx);
                         }
                         _ => panic!("unknown headless sync/paste test target: {target_owned}"),
                     }
@@ -1271,6 +1579,12 @@ fn test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_pane
 #[test]
 fn test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation() {
     run_headless_subprocess("test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_context_menu_link_copy_open_and_background_tab_isolation() {
+    run_headless_subprocess("test_context_menu_link_copy_open_and_background_tab_isolation");
 }
 
 #[test]

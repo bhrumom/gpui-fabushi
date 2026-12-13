@@ -2529,6 +2529,66 @@ extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Ob
     }
 }
 
+extern "C" fn gpui_wkwebview_right_mouse_down(this: &Object, _cmd: Sel, event: *mut Object) {
+    unsafe {
+        let shared = get_shared_from_ivar(this);
+        let allow_fr = shared
+            .map(|s| {
+                let can_claim = s.allow_first_responder.load(Ordering::Acquire)
+                    || s.auto_claim_on_click.load(Ordering::Acquire);
+                s.alive.load(Ordering::Acquire)
+                    && can_claim
+                    && !s.ignore_hit_test.load(Ordering::Acquire)
+                    && !s.drag_passthrough.load(Ordering::Acquire)
+                    && !s.popover_passthrough.load(Ordering::Acquire)
+            })
+            .unwrap_or(true);
+        if allow_fr {
+            if let Some(s) = shared {
+                s.allow_first_responder.store(true, Ordering::Release);
+                s.in_user_mouse_down.store(true, Ordering::Release);
+                s.keyboard_focus_granted.store(true, Ordering::Release);
+            }
+            let this_ptr = this as *const Object as *mut Object;
+            let win: *mut Object = msg_send![this, window];
+            if !win.is_null() {
+                let fr: *mut Object = msg_send![win, firstResponder];
+                let already_owns = if fr == this_ptr {
+                    true
+                } else if !fr.is_null() {
+                    let is_view: BOOL = msg_send![fr, isKindOfClass: class!(NSView)];
+                    if is_view != NO {
+                        let is_desc: BOOL = msg_send![fr, isDescendantOf: this_ptr];
+                        is_desc != NO
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !already_owns {
+                    let _: BOOL = msg_send![win, makeFirstResponder: this_ptr];
+                }
+            }
+        }
+        if let Some(wk_cls) = Class::get("WKWebView") {
+            let _: () = msg_send![super(this, wk_cls), rightMouseDown: event];
+        }
+        if let Some(s) = shared {
+            s.in_user_mouse_down.store(false, Ordering::Release);
+        }
+        if !allow_fr {
+            restore_superview_first_responder_for_webview(this as *const Object as *mut Object);
+        } else if let Some(shared) = shared {
+            if shared.alive.load(Ordering::Acquire)
+                && !shared.became_first_responder.swap(true, Ordering::AcqRel)
+            {
+                shared.push_event(WkWebViewEvent::BecameFirstResponder);
+            }
+        }
+    }
+}
+
 extern "C" fn gpui_wkwebview_perform_key_equivalent(
     this: &Object,
     _cmd: Sel,
@@ -2656,6 +2716,10 @@ fn get_or_register_wkwebview_class() -> Option<&'static Class> {
             decl.add_method(
                 sel!(mouseDown:),
                 gpui_wkwebview_mouse_down as extern "C" fn(&Object, Sel, *mut Object),
+            );
+            decl.add_method(
+                sel!(rightMouseDown:),
+                gpui_wkwebview_right_mouse_down as extern "C" fn(&Object, Sel, *mut Object),
             );
             decl.add_method(
                 sel!(performKeyEquivalent:),

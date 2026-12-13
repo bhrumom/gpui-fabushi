@@ -129,6 +129,9 @@ pub struct MeasuredTextRun {
     pub prefix_sep: &'static str,
     pub layout: TextLayout,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Byte ranges of hyperlinks (`OpenUrl` / `OpenUrlExternal`) within `text`, used for
+    /// right-click link hit-testing (Copy Link / Open Link in Built-in or System Browser).
+    pub link_ranges: Vec<(Range<usize>, String)>,
 }
 
 impl MeasuredTextRun {
@@ -139,6 +142,42 @@ impl MeasuredTextRun {
             prefix_sep: self.prefix_sep,
         }
     }
+}
+
+/// Looks up the first link URL whose UTF-8 byte range contains `byte_offset`.
+pub fn lookup_link_in_ranges(
+    ranges: &[(Range<usize>, String)],
+    byte_offset: usize,
+) -> Option<&str> {
+    ranges
+        .iter()
+        .find(|(r, _)| r.contains(&byte_offset))
+        .map(|(_, url)| url.as_str())
+}
+
+/// Hit-tests `position` (window coordinates) against a message's measured text runs and returns
+/// the exact hyperlink URL under the cursor, if any.
+pub fn hit_test_link_url_in_runs(
+    runs: &[MeasuredTextRun],
+    position: Point<Pixels>,
+) -> Option<String> {
+    for run in runs {
+        if run.link_ranges.is_empty() {
+            continue;
+        }
+        let Some(bounds) = run.bounds.get() else {
+            continue;
+        };
+        if !bounds.contains(&position) {
+            continue;
+        }
+        if let Ok(ix) = run.layout.index_for_position(position) {
+            if let Some(url) = lookup_link_in_ranges(&run.link_ranges, ix) {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Deferred link / mention / spoiler click captured on mouse-down and fired on mouse-up
@@ -216,6 +255,17 @@ impl RichTextSelectionContext {
         prefix_sep: &'static str,
         layout: TextLayout,
     ) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.register_run_with_links(run_index, text, prefix_sep, layout, Vec::new())
+    }
+
+    pub fn register_run_with_links(
+        &self,
+        run_index: usize,
+        text: SharedString,
+        prefix_sep: &'static str,
+        layout: TextLayout,
+        link_ranges: Vec<(Range<usize>, String)>,
+    ) -> Rc<Cell<Option<Bounds<Pixels>>>> {
         let bounds = Rc::new(Cell::new(None));
         self.measured_runs
             .borrow_mut()
@@ -227,6 +277,7 @@ impl RichTextSelectionContext {
                 prefix_sep,
                 layout,
                 bounds: bounds.clone(),
+                link_ranges,
             });
         bounds
     }
@@ -820,3 +871,41 @@ impl IntoElement for TextSelectionDragObserver {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_link_in_ranges;
+
+    #[test]
+    fn test_lookup_link_in_ranges_multi_links_and_bounds() {
+        let text = "请打开 Google 授权窗口 或访问 https://fabushi.app 完成设置";
+        let first_start = text.find("Google 授权窗口").unwrap();
+        let first_end = first_start + "Google 授权窗口".len();
+        let second_start = text.find("https://fabushi.app").unwrap();
+        let second_end = second_start + "https://fabushi.app".len();
+
+        let ranges = vec![
+            (first_start..first_end, "https://accounts.google.com/o/oauth2/auth".to_string()),
+            (second_start..second_end, "https://fabushi.app".to_string()),
+        ];
+
+        assert_eq!(lookup_link_in_ranges(&ranges, 0), None);
+        assert_eq!(lookup_link_in_ranges(&ranges, first_start.saturating_sub(1)), None);
+        assert_eq!(
+            lookup_link_in_ranges(&ranges, first_start),
+            Some("https://accounts.google.com/o/oauth2/auth")
+        );
+        assert_eq!(
+            lookup_link_in_ranges(&ranges, first_end - 1),
+            Some("https://accounts.google.com/o/oauth2/auth")
+        );
+        assert_eq!(lookup_link_in_ranges(&ranges, first_end), None);
+        assert_eq!(
+            lookup_link_in_ranges(&ranges, second_start + 5),
+            Some("https://fabushi.app")
+        );
+        assert_eq!(lookup_link_in_ranges(&ranges, second_end), None);
+        assert_eq!(lookup_link_in_ranges(&[], first_start), None);
+    }
+}
+

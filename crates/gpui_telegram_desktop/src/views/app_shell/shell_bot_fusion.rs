@@ -9579,32 +9579,49 @@ impl AppShell {
         if !allowed_panel {
             return;
         }
-        let Some(active_tid) = self
-            .browser_workspace
-            .as_ref()
-            .and_then(|bw| bw.read(cx).session.active_tab_id.clone())
+        let Some((active_tid, all_tab_ids)) =
+            self.browser_workspace.as_ref().map(|bw| {
+                let r = bw.read(cx);
+                (
+                    r.session.active_tab_id.clone(),
+                    r.session.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                )
+            })
         else {
             return;
         };
-        if self.is_browser_tab_owned_anywhere(&active_tid) {
+        let active_cid_opt = self
+            .stage
+            .read(cx)
+            .active_chat_id
+            .or_else(|| self.sidebar.read(cx).active_chat_id);
+        let mut unowned_to_claim: Vec<(String, bool)> = Vec::new();
+        for tid in all_tab_ids {
+            if self.is_browser_tab_owned_anywhere(&tid) {
+                continue;
+            }
+            if let Some(reg_owner) = self
+                .bot_browser
+                .browser_registry
+                .tab_owner_chat_id(&tid)
+            {
+                if active_cid_opt.is_some_and(|c| c as i64 != reg_owner) {
+                    continue;
+                }
+            }
+            let make_active = active_tid.as_deref() == Some(tid.as_str());
+            unowned_to_claim.push((tid, make_active));
+        }
+        if unowned_to_claim.is_empty() {
             return;
         }
-        if let Some(reg_owner) = self
-            .bot_browser
-            .browser_registry
-            .tab_owner_chat_id(&active_tid)
-        {
-            let active_cid = self
-                .stage
-                .read(cx)
-                .active_chat_id
-                .or_else(|| self.sidebar.read(cx).active_chat_id);
-            if active_cid.is_some_and(|c| c as i64 != reg_owner) {
-                return;
-            }
-        }
         let cid = self.ensure_active_side_panel_chat_bound(cx);
-        self.register_browser_tab_for_chat(cid, active_tid, true, false, cx);
+        for (tid, make_active) in unowned_to_claim {
+            self.register_browser_tab_for_chat(cid, tid, make_active, false, cx);
+        }
+        if self.bot_fusion.side_panel.browser_tab_ids.len() > 1 {
+            self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+        }
     }
 
     /// Navigates to the side-panel New Tab / Launcher page **non-destructively**, preserving all

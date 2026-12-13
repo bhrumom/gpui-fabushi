@@ -273,6 +273,10 @@ impl AppShell {
                 );
                 self.refresh_browser_settings_async(cx);
             }
+            BrowserWorkspaceEvent::StatusToast { zh, en } => {
+                self.enqueue_localized_toast(zh, en, 1600, cx);
+                cx.notify();
+            }
         }
     }
 }

@@ -72,6 +72,7 @@ impl ConversationStage {
         self.pending_media_url = None;
         self.pending_open_url = None;
         self.pending_open_url_external = false;
+        self.pending_open_url_force_builtin = false;
         self.pending_open_html_widget = None;
         self.pending_media_viewer = None;
         self.pending_media_viewer_items = None;

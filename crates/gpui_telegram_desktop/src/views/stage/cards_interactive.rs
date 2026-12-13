@@ -37,6 +37,7 @@ pub enum InteractiveCardAction {
     BotButton(u64, InlineButtonType),
     GenerativeButton(u64, String, String),
     BotAssist(BotAssistCardAction),
+    OpenLinkContextMenu(u64, String, Point<Pixels>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -700,6 +701,12 @@ pub fn render_inline_bot_keyboard<V: 'static>(
                 }
             };
             let act = on_action.clone();
+            let right_click_url: Option<String> = match &btype {
+                InlineButtonType::Url(u) => Some(u.clone()),
+                InlineButtonType::LoginUrl { url, .. } => Some(url.clone()),
+                _ => None,
+            };
+            let act_rclick = on_action.clone();
             row_el = row_el.child(
                 div()
                     .id(SharedString::from(format!("bot-btn-{}-{}-{}", msg_id, r_idx, c_idx)))
@@ -716,6 +723,23 @@ pub fn render_inline_bot_keyboard<V: 'static>(
                     .on_click(cx.listener(move |this, _, _, cx| {
                         act(this, InteractiveCardAction::BotButton(msg_id, btype.clone()), cx);
                     }))
+                    .when_some(right_click_url, |el, url_rc| {
+                        el.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                act_rclick(
+                                    this,
+                                    InteractiveCardAction::OpenLinkContextMenu(
+                                        msg_id,
+                                        url_rc.clone(),
+                                        ev.position,
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                    })
                     .flex()
                     .items_center()
                     .justify_center()

@@ -5654,6 +5654,7 @@ impl CefEngineHost {
                 id: menu_id,
                 action: None,
             });
+            self.wake();
         }
     }
 
@@ -8982,6 +8983,108 @@ mod download_path_tests {
             HostMsg::SetTabUnthrottled { tab_id, active: false } if *tab_id == next_tid
         )));
     }
+
+    #[test]
+    fn test_context_menu_cancel_orphaned_wakes_and_clears_state() {
+        use crate::engine::protocol::{PageContextMenu, PointerBtn};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let wh = Arc::clone(&wake_hits);
+        host.register_waker(42, Arc::new(move || {
+            wh.fetch_add(1, AtomicOrdering::SeqCst);
+        }));
+
+        let tid = host.open_tab("https://chatgpt.com/", false, false);
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        let make_menu = |id: u64| PageContextMenu {
+            id,
+            x: 180,
+            y: 260,
+            page_url: "https://chatgpt.com/".to_string(),
+            frame_url: "https://chatgpt.com/".to_string(),
+            link_url: Some("https://accounts.google.com/o/oauth2/auth".to_string()),
+            src_url: None,
+            selection_text: String::new(),
+            is_editable: false,
+            is_image: false,
+            has_image_contents: false,
+            can_cut: false,
+            can_copy: false,
+            can_paste: false,
+            can_select_all: true,
+            misspelled_word: None,
+            suggestions: Vec::new(),
+            spellcheck: false,
+            languages: Vec::new(),
+            dictionaries: Vec::new(),
+            extensions: Vec::new(),
+        };
+
+        // 1. Receiving EngineMsg::ContextMenu stores menu, bumps state_generation, and fires waker.
+        let gen_before = host.state_generation();
+        let hits_before = wake_hits.load(AtomicOrdering::SeqCst);
+        host.handle_engine_msg(EngineMsg::ContextMenu {
+            tab_id: tid,
+            menu: make_menu(7),
+        });
+        assert!(host.state_generation() > gen_before);
+        assert!(wake_hits.load(AtomicOrdering::SeqCst) > hits_before);
+        assert_eq!(
+            host.tab(tid)
+                .and_then(|t| t.context_menu)
+                .and_then(|m| m.link_url),
+            Some("https://accounts.google.com/o/oauth2/auth".to_string())
+        );
+
+        // 2. Right mouse-up (macOS button release right after menu opens) must NOT cancel menu.
+        host.send_mouse_button(tid, 180.0, 260.0, PointerBtn::Secondary, true, 1, 0);
+        assert!(
+            host.tab(tid).and_then(|t| t.context_menu).is_some(),
+            "releasing Secondary mouse button must not dismiss a freshly opened context menu"
+        );
+
+        // 3. Pressing Escape cancels orphaned context menu, sends Cancel to CEF, bumps generation & wakes UI.
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+        let gen_before_esc = host.state_generation();
+        let hits_before_esc = wake_hits.load(AtomicOrdering::SeqCst);
+        host.send_key(tid, true, None, Some("Escape".to_string()), 0);
+        assert!(
+            host.tab(tid).and_then(|t| t.context_menu).is_none(),
+            "Escape must clear tab.context_menu immediately"
+        );
+        assert!(
+            host.state_generation() > gen_before_esc,
+            "cancel_orphaned_context_menu must bump state_generation"
+        );
+        assert!(
+            wake_hits.load(AtomicOrdering::SeqCst) > hits_before_esc,
+            "cancel_orphaned_context_menu must invoke host.wake() so UI dismisses menu immediately"
+        );
+        let esc_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            esc_msgs.iter().any(|m| matches!(
+                m,
+                HostMsg::ContextMenuAction { tab_id, id: 7, action: None } if *tab_id == tid
+            )),
+            "expected ContextMenuAction(None) cancel on Escape, got: {esc_msgs:?}"
+        );
+
+        // 4. Left mouse-down outside also cancels orphaned context menu and wakes UI.
+        host.handle_engine_msg(EngineMsg::ContextMenu {
+            tab_id: tid,
+            menu: make_menu(8),
+        });
+        let hits_before_click = wake_hits.load(AtomicOrdering::SeqCst);
+        host.send_mouse_button(tid, 20.0, 20.0, PointerBtn::Primary, false, 1, 0);
+        assert!(host.tab(tid).and_then(|t| t.context_menu).is_none());
+        assert!(wake_hits.load(AtomicOrdering::SeqCst) > hits_before_click);
+    }
 }
+
 
 

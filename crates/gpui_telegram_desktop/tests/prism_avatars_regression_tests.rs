@@ -537,3 +537,181 @@ fn candy_vinyl_all_16_shapes_16_colorways_obsidian_eyes_swatches_and_live_lru() 
         ResolvedFabushiAvatarStyle::Prism(_, _)
     ));
 }
+
+#[test]
+fn legacy_avatar_elimination_locks_all_surfaces_to_prism_and_candy_3d() {
+    use fabushi_ui_specs::avatar::head_cases::HeadCaseId;
+    use fabushi_ui_specs::avatar::{CandyColorId, PrismColorId, PrismShapeId};
+    use fabushi_ui_specs::contracts::avatar::{AvatarHue, BloubShape};
+    use gpui_telegram_desktop::components::avatar::{
+        ResolvedFabushiAvatarStyle, render_canonical_bot_avatar,
+        render_head_case_bot_avatar_interactive, render_plush_bot_avatar,
+        resolve_plush_args_to_3d_style,
+    };
+    use gpui_telegram_desktop::components::bloub_avatar::plush_felt::render_plush_seed_avatar;
+    use gpui_telegram_desktop::components::bloub_avatar::{
+        AvatarMotionMode, PlushCharacterId, render_agent_avatar,
+    };
+    use gpui_telegram_desktop::components::bots::bot_dock_overlay::{
+        rasterize_fallback_plush_bgra, rasterize_group_plush_row_bgra,
+    };
+
+    // 1. Legacy plush args (seed-only, BloubShape, PlushCharacterId, AvatarHue, Candy colorway)
+    //    always resolve cleanly onto Prism 3D or Candy Vinyl 3D.
+    assert_eq!(
+        resolve_plush_args_to_3d_style(
+            "account-user",
+            None,
+            None,
+            None,
+            None
+        ),
+        ResolvedFabushiAvatarStyle::Prism(
+            PrismShapeId::from_seed("account-user"),
+            PrismColorId::resolve(None, PrismShapeId::from_seed("account-user"), "account-user")
+        )
+    );
+    assert_eq!(
+        resolve_plush_args_to_3d_style(
+            "bot-paper",
+            Some(BloubShape::Triangle),
+            None,
+            Some(AvatarHue::Violet),
+            None
+        ),
+        ResolvedFabushiAvatarStyle::Prism(PrismShapeId::Paperplane, PrismColorId::UltraViolet)
+    );
+    assert_eq!(
+        resolve_plush_args_to_3d_style(
+            "bot-candy",
+            Some(BloubShape::Cercle),
+            None,
+            None,
+            Some("wisteria_lavender")
+        ),
+        ResolvedFabushiAvatarStyle::Candy(PrismShapeId::Bell, CandyColorId::WisteriaLavender)
+    );
+    assert!(matches!(
+        resolve_plush_args_to_3d_style("bot-ch", None, Some(PlushCharacterId::Nexo), None, None),
+        ResolvedFabushiAvatarStyle::Prism(_, _)
+    ));
+
+    // 2. All legacy entrypoints execute cleanly and route to 3D without panicking.
+    let _ = render_plush_bot_avatar("account-rail", None, None, None, 28.0, AvatarMood::Idle, None);
+    let _ = render_plush_seed_avatar("fabushi_bot", None, None, AvatarMood::Idle, 0.0, true, 40.0);
+    let _ = render_head_case_bot_avatar_interactive(
+        "legacy-hc-compat",
+        None,
+        "sutra:shakya",
+        HeadCaseId::Shakya,
+        40.0,
+        AvatarMood::Idle,
+        None,
+        false,
+        AvatarMotionMode::Idle,
+        false,
+        None,
+        true,
+    );
+    let _ = render_canonical_bot_avatar(
+        "fabushi_bot",
+        Some("prism:paperplane"),
+        Some("shock_magenta"),
+        40.0,
+        AvatarMood::Idle,
+        None,
+        true,
+    );
+    let mut fallback_props = AgentAvatarProps::new("workflow-agent").with_size(24.0);
+    fallback_props.reduced_motion = true;
+    let _ = render_agent_avatar(&fallback_props, None, 0.0);
+
+    // 3. Native macOS WKWebView dock overlay fallback & group row rasterizers now produce
+    //    sculpted 3D Prism/Candy sprites (transparent corners & sculpted fill ratio <= 0.72),
+    //    never full-bleed circular 2.5D Head Cases medallions (~0.785 fill).
+    let (fb_bgra, fw, fh, _) =
+        rasterize_fallback_plush_bgra("fabushi_bot", None, Some("prism_rainbow"), AvatarMood::Idle, 64);
+    assert_eq!((fw, fh), (64, 64));
+    assert_eq!(fb_bgra[3], 0, "top-left corner must remain transparent");
+    let fb_opaque = fb_bgra.chunks_exact(4).filter(|p| p[3] > 180).count() as f64;
+    let fb_ratio = fb_opaque / f64::from(fw * fh);
+    assert!(
+        (0.14..=0.72).contains(&fb_ratio),
+        "dock fallback must render sculpted 3D silhouette (ratio {fb_ratio:.3} outside [0.14, 0.72])"
+    );
+
+    let (grp_bgra, gw, gh, _) = rasterize_group_plush_row_bgra(
+        &[
+            ("bot_a".to_string(), None, Some("butter_lemon".to_string())),
+            ("bot_b".to_string(), None, Some("prism_rainbow".to_string())),
+        ],
+        AvatarMood::Idle,
+        48,
+    );
+    assert!(gw > gh);
+    assert_eq!(grp_bgra[3], 0, "group row corner must remain transparent");
+    assert!(grp_bgra.chunks_exact(4).any(|p| p[3] > 200));
+
+    // 4. Architecture guard: key UI surfaces and core renderers never reference legacy
+    //    Head Cases / Shanhaijing live rendering paths.
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let read_src = |rel: &str| {
+        std::fs::read_to_string(manifest.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+    };
+
+    let codex_plugins = read_src("src/views/content_hub/codex_plugins_view.rs");
+    assert!(
+        !codex_plugins.contains("render_plush_seed_avatar"),
+        "Plugins Hub must use render_canonical_bot_avatar instead of legacy render_plush_seed_avatar"
+    );
+    assert!(
+        codex_plugins.contains("render_canonical_bot_avatar")
+            && codex_plugins.contains(".fabushi_agent_id")
+            && codex_plugins.contains("bot.avatar_shape"),
+        "Plugins Hub -> Assistants must render canonical 3D avatars matching Chat Sidebar"
+    );
+
+    let marketplace = read_src("src/views/content_hub/marketplace_view.rs");
+    assert!(
+        !marketplace.contains("render_plush_seed_avatar"),
+        "Marketplace detail/group views must not call legacy render_plush_seed_avatar"
+    );
+
+    let apple_sidebar = read_src("src/views/apple_sidebar.rs");
+    assert!(
+        !apple_sidebar.contains("render_plush_bot_avatar"),
+        "AppleAppSidebar account button must not call legacy render_plush_bot_avatar"
+    );
+    assert!(
+        apple_sidebar.contains("render_canonical_bot_avatar")
+            && apple_sidebar.contains("account_avatar_path"),
+        "AppleAppSidebar must support custom photo or canonical Prism 3D account avatar"
+    );
+
+    let settings_plugins = read_src("src/views/settings/sections/settings_plugins.rs");
+    assert!(
+        settings_plugins.contains("render_canonical_bot_avatar")
+            && settings_plugins.contains("item.avatar_shape"),
+        "Settings -> Plugins -> Assistants must render canonical 3D avatars"
+    );
+
+    let dock_overlay = read_src("src/components/bots/bot_dock_overlay.rs");
+    assert!(
+        !dock_overlay.contains("composite_plush_rgba"),
+        "bot_dock_overlay must composite Prism/Candy 3D sprites instead of legacy composite_plush_rgba"
+    );
+
+    let crew_pile = read_src("src/components/bloub_avatar/crew_pile.rs");
+    assert!(
+        !crew_pile.contains("shanhaijing_avatars") && !crew_pile.contains("openbot_plush/bloub"),
+        "crew_pile must render Prism 3D avatars instead of legacy Shanhaijing/plush bitmaps"
+    );
+
+    let clusters_editor = read_src("src/components/bloub_avatar/clusters_and_editor.rs");
+    assert!(
+        !clusters_editor.contains("cached_static_head_case_render_image")
+            && !clusters_editor.contains("composite_head_case_live"),
+        "render_agent_avatar must not fall back to legacy Head Cases"
+    );
+}

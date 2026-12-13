@@ -1391,14 +1391,21 @@ pub fn render_grok_bot_avatar(props: GrokBotAvatarProps) -> gpui::Div {
             );
     }
 
-    let explicit_hex = (!props.color.trim().is_empty()).then(|| {
-        let resolved = resolve_body_colors(&props.source_id, &props.color, props.surface_bg_rgb);
-        format!("#{:06x}", resolved.swatch_rgb & 0xFF_FFFF)
-    });
+    let trimmed_color = props.color.trim();
+    let explicit_color = if trimmed_color.is_empty() {
+        None
+    } else if fabushi_ui_specs::avatar::PrismColorId::parse(trimmed_color).is_some()
+        || fabushi_ui_specs::avatar::CandyColorId::parse(trimmed_color).is_some()
+    {
+        Some(trimmed_color.to_string())
+    } else {
+        let resolved = resolve_body_colors(&props.source_id, trimmed_color, props.surface_bg_rgb);
+        Some(format!("#{:06x}", resolved.swatch_rgb & 0xFF_FFFF))
+    };
     let paper_hex = format!("#{:06x}", props.surface_bg_rgb & 0xFF_FFFF);
     crate::components::avatar::render_openbot_bot_plush_or_flat(
         trimmed_shape,
-        explicit_hex,
+        explicit_color,
         &props.source_id,
         props.state,
         size_px,

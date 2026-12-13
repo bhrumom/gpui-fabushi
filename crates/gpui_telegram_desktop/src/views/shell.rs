@@ -5943,6 +5943,18 @@ impl Render for AppShell {
 
         {
             let is_authed = self.is_authenticated;
+            let my_avatar_local_path = is_authed
+                .then(|| {
+                    self.session_sync
+                        .my_avatar_media_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(crate::views::stage::rich_meta::lookup_local_media_path)
+                        .filter(|p| p.is_file())
+                        .map(|p| p.display().to_string())
+                })
+                .flatten();
             let apple_sb_dirty = {
                 let r = self.nav_rail.read(cx);
                 let sb = self.apple_sidebar.read(cx);
@@ -5951,6 +5963,7 @@ impl Render for AppShell {
                 let effective_conn = is_authed && r.is_connected;
                 sb.account_name != r.account_name
                     || sb.account_initials != r.account_initials
+                    || sb.account_avatar_path != my_avatar_local_path
                     || sb.is_connected != effective_conn
                     || sb.is_authenticated != is_authed
                     || sb.narrow_hidden != is_narrow_viewport
@@ -5971,6 +5984,9 @@ impl Render for AppShell {
                         || sb.is_connected != is_conn
                     {
                         sb.set_account_info(acc_name, acc_initials, is_conn);
+                    }
+                    if sb.account_avatar_path != my_avatar_local_path {
+                        sb.set_account_avatar_path(my_avatar_local_path.clone());
                     }
                     if sb.is_authenticated != is_authed {
                         sb.set_authenticated(is_authed, scx);

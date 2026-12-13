@@ -15,7 +15,7 @@ use gpui::*;
 use gpui_telegram_proto::creations::CreationKind;
 use serde::{Deserialize, Serialize};
 
-use crate::components::avatar::render_plush_bot_avatar;
+use crate::components::avatar::render_canonical_bot_avatar;
 use crate::components::openbot_model_picker::render_provider_icon;
 use crate::i18n::tr_str;
 use crate::theme::{
@@ -469,6 +469,7 @@ pub struct AppleAppSidebar {
     pub pending_review_count: usize,
     pub account_name: String,
     pub account_initials: String,
+    pub account_avatar_path: Option<String>,
     pub is_authenticated: bool,
     pub is_connected: bool,
     pub palette: TdesktopThemePalette,
@@ -519,6 +520,7 @@ impl AppleAppSidebar {
             pending_review_count: 0,
             account_name: String::new(),
             account_initials: String::new(),
+            account_avatar_path: None,
             is_authenticated: false,
             is_connected: false,
             palette,
@@ -583,6 +585,7 @@ impl AppleAppSidebar {
         self.pending_review_count = 0;
         self.account_name.clear();
         self.account_initials.clear();
+        self.account_avatar_path = None;
         self.is_authenticated = false;
         self.is_connected = false;
         self.highlighted_destination = Some(AppleSidebarSection::Chats);
@@ -841,6 +844,10 @@ impl AppleAppSidebar {
         self.account_name = name.into();
         self.account_initials = initials.into();
         self.is_connected = is_connected;
+    }
+
+    pub fn set_account_avatar_path(&mut self, path: Option<String>) {
+        self.account_avatar_path = path.filter(|p| !p.trim().is_empty());
     }
 
     pub fn set_collapsed(&mut self, collapsed: bool) {
@@ -1745,6 +1752,44 @@ impl Render for AppleAppSidebar {
                         }),
                     )
                     .child(if self.is_authenticated {
+                        let custom_avatar_file = self
+                            .account_avatar_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+                            .map(std::path::PathBuf::from);
+                        let avatar_visual: AnyElement = if let Some(photo_path) = custom_avatar_file
+                        {
+                            div()
+                                .w(px(account_logo_tile_px))
+                                .h(px(account_logo_tile_px))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .child(
+                                    img(photo_path)
+                                        .w(px(account_logo_tile_px))
+                                        .h(px(account_logo_tile_px))
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(account_logo_tile_px))
+                                .h(px(account_logo_tile_px))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(render_canonical_bot_avatar(
+                                    &account_seed,
+                                    None,
+                                    None,
+                                    account_logo_tile_px,
+                                    fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                                    None,
+                                    self.palette.mode.is_dark(),
+                                ))
+                                .into_any_element()
+                        };
                         div()
                             .relative()
                             .w(px(account_logo_tile_px))
@@ -1753,22 +1798,7 @@ impl Render for AppleAppSidebar {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                div()
-                                    .w(px(account_logo_tile_px))
-                                    .h(px(account_logo_tile_px))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .child(render_plush_bot_avatar(
-                                        &account_seed,
-                                        None,
-                                        None,
-                                        None,
-                                        account_logo_tile_px,
-                                        fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
-                                        None,
-                                    )),
-                            )
+                            .child(avatar_visual)
                             .child(
                                 div()
                                     .absolute()

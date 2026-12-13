@@ -1784,45 +1784,57 @@ pub fn cached_animated_plush_render_image(
     (img, evicted)
 }
 
-fn cached_plush_render_image(sample: &PlushFrameSample, pixel_size: u32) -> Arc<gpui::RenderImage> {
-    static FRAME_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> = OnceLock::new();
-    let cache = FRAME_CACHE.get_or_init(|| Mutex::new(BoundedCache::new(MAX_FRAME_CACHE_ENTRIES)));
-    let t_bucket = (sample.time_sec * 30.0).round() as i64;
-    let tr_bucket = (sample.transition_elapsed_sec * 60.0).round() as i64;
-    let key = format!(
-        "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:.2}|{}",
-        sample.character,
-        sample.shape,
-        sample.state,
-        sample.expression,
-        sample.ink_hex,
-        t_bucket,
-        tr_bucket,
-        sample.eye_scale,
-        pixel_size
-    );
-    if let Some(hit) = cache.lock().get(&key) {
-        return hit;
+fn engine_shape_to_prism_shape(shape: EngineShapeId) -> fabushi_ui_specs::avatar::PrismShapeId {
+    use fabushi_ui_specs::avatar::PrismShapeId;
+    match shape {
+        EngineShapeId::Cercle => PrismShapeId::Bell,
+        EngineShapeId::Squircle => PrismShapeId::Camera,
+        EngineShapeId::Galet => PrismShapeId::Teacup,
+        EngineShapeId::Capsule => PrismShapeId::Rocket,
+        EngineShapeId::Hexagone => PrismShapeId::Prism,
+        EngineShapeId::Nuage => PrismShapeId::Balloon,
+        EngineShapeId::Triangle => PrismShapeId::Paperplane,
+        EngineShapeId::Losange => PrismShapeId::Kite,
+        EngineShapeId::Pentagone => PrismShapeId::Crown,
+        EngineShapeId::Carre => PrismShapeId::Lantern,
+        EngineShapeId::Fantome => PrismShapeId::Umbrella,
+        EngineShapeId::Meduse => PrismShapeId::Mushroom,
+        EngineShapeId::Poulpe => PrismShapeId::Earphone,
+        EngineShapeId::Goutte => PrismShapeId::Boat,
     }
-    let rgba = composite_plush_rgba(sample, pixel_size);
-    let rendered = rgba_to_gpui_render_image(rgba);
-    let evicted = cache
-        .lock()
-        .insert_returning_evicted(key, rendered.clone());
-    crate::ui::enqueue_evicted_render_images(evicted);
-    rendered
 }
 
-/// Renders a `PlushFrameSample` into a GPUI `Div` as a full-bleed `safe_size × safe_size`
-/// circular 2.5D Head Cases medallion.
+/// Renders a `PlushFrameSample` into a GPUI `Div` using the active Fabushi Prism 3D-SDF renderer
+/// so legacy callers never leak retired 2.5D Head Cases medallions onto desktop surfaces.
 pub fn render_plush_avatar_element(sample: &PlushFrameSample, size_px: f32) -> gpui::Div {
+    use fabushi_ui_specs::avatar::{PrismColorId, PrismFinish, PrismShapeId};
     let safe_size = if size_px.is_finite() && size_px > 0.0 {
         size_px
     } else {
         32.0
     };
     let target_pixels = plush_pixels(safe_size, 2.0);
-    let render_img = cached_plush_render_image(sample, target_pixels);
+    let shape = sample
+        .character
+        .map(|ch| PrismShapeId::from_seed(ch.as_str()))
+        .unwrap_or_else(|| engine_shape_to_prism_shape(sample.shape));
+    let color_hint = (!sample.ink_hex.trim().is_empty()).then_some(sample.ink_hex.as_str());
+    let seed_hint = sample.character.map(|ch| ch.as_str()).unwrap_or("");
+    let color = PrismColorId::resolve(color_hint, shape, seed_hint);
+    let mood = match sample.state {
+        PlushState::Asleep => AvatarMood::Asleep,
+        PlushState::Failed => AvatarMood::Failed,
+        PlushState::Notify => AvatarMood::Waiting,
+        PlushState::Thinking => AvatarMood::Working,
+        _ => AvatarMood::Idle,
+    };
+    let render_img = super::prism_renderer::cached_static_prism_render_image(
+        shape,
+        color,
+        PrismFinish::SilkyHolo,
+        mood,
+        target_pixels,
+    );
 
     div()
         .relative()
@@ -1840,19 +1852,69 @@ pub fn render_plush_avatar_element(sample: &PlushFrameSample, size_px: f32) -> g
         )
 }
 
+/// Renders a deterministic Fabushi Prism 3D (or Candy Vinyl 3D when a Candy colorway is passed)
+/// avatar for `(seed, hue, color, mood)` across catalog, marketplace, and assistant lists.
 pub fn render_plush_seed_avatar(
     seed: &str,
     hue: Option<AvatarHue>,
     color: Option<&str>,
     mood: AvatarMood,
-    now_sec: f64,
-    reduced_motion: bool,
+    _now_sec: f64,
+    _reduced_motion: bool,
     size_px: f32,
 ) -> gpui::Div {
-    let mut renderer = PlushFeltRenderer::for_seed(seed, hue, color, mood);
-    renderer.set_eye_scale(small_size_eye_scale(size_px));
-    let sample = renderer.sample_plush_frame(now_sec, reduced_motion);
-    render_plush_avatar_element(&sample, size_px)
+    use fabushi_ui_specs::avatar::{
+        CandyColorId, CandyFinish, PrismColorId, PrismFinish, PrismShapeId,
+    };
+    let safe_size = if size_px.is_finite() && size_px > 0.0 {
+        size_px
+    } else {
+        32.0
+    };
+    let clean_seed = if seed.trim().is_empty() {
+        "agent"
+    } else {
+        seed.trim()
+    };
+    let target_pixels = plush_pixels(safe_size, 2.0);
+    let shape = PrismShapeId::from_seed(clean_seed);
+    let color_hint = color
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| hue.map(AvatarHue::label));
+    let render_img = if let Some(candy_col) = color_hint.and_then(CandyColorId::parse) {
+        super::prism_renderer::cached_static_candy_render_image(
+            shape,
+            candy_col,
+            CandyFinish::Vinyl,
+            mood,
+            target_pixels,
+        )
+    } else {
+        let prism_col = PrismColorId::resolve(color_hint, shape, clean_seed);
+        super::prism_renderer::cached_static_prism_render_image(
+            shape,
+            prism_col,
+            PrismFinish::SilkyHolo,
+            mood,
+            target_pixels,
+        )
+    };
+
+    div()
+        .relative()
+        .w(px(safe_size))
+        .h(px(safe_size))
+        .flex_shrink_0()
+        .child(
+            img(render_img)
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(safe_size))
+                .h(px(safe_size))
+                .object_fit(ObjectFit::Contain),
+        )
 }
 
 #[cfg(test)]

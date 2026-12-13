@@ -5821,3 +5821,38 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 code/symbol/shim violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/`, `crates/bot-browser/src/engine/installer.rs` untouched vs `origin/main`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+### v2.60.3 — Complete Legacy Avatar Elimination onto Fabushi Prism 3D & Candy Vinyl 3D Across All Desktop Surfaces (2026-12-13, Append-Only)
+- **Scope**: Rebased cleanly atop `v2.60.2` (`938bb75b`, keeping `inherited/`, `crates/browser-policy/`, `apps/browser-engine/`, and `crates/bot-browser/src/engine/installer.rs` 100% untouched):
+  - **Core 3D Avatar Fallback Unification (`crates/gpui_telegram_desktop/src/components/{avatar.rs,grok_bot_avatar.rs,bloub_avatar/{live_avatar.rs,clusters_and_editor.rs,plush_felt.rs}}`)**:
+    - Added `Live3dTarget` (`Prism` / `Candy`) and `resolve_agent_props_3d_target` / `resolve_live_3d_target` in `live_avatar.rs`, removing legacy `PaintPlan::HeadCase`, `PaintPlan::Flat`, and `PaintPlan::Empty` fallback paths so every non-custom-image live avatar renders via Prism 3D or Candy Vinyl 3D while preserving `#[cfg(test)]` legacy regression harnesses (`head_cases_avatars_regression_tests`, `shanhaijing_avatars_regression_tests`).
+    - Upgraded `render_agent_avatar` (`clusters_and_editor.rs`), `render_plush_avatar_element` / `render_plush_seed_avatar` (`plush_felt.rs`), `render_plush_bot_avatar*` & `render_head_case_bot_avatar_interactive` (`avatar.rs` via `resolve_plush_args_to_3d_style`), and preserved `PrismColorId` / `CandyColorId` verbatim in `render_grok_bot_avatar` (`grok_bot_avatar.rs`).
+  - **Plugins Hub, Marketplace, Settings & Left Navigation Rail Account Avatar Parity (`crates/gpui_telegram_desktop/src/views/{apple_sidebar.rs,shell.rs,content_hub/{codex_plugins_view.rs,marketplace_view.rs},settings/sections/settings_plugins.rs,app_shell/shell_content_hub.rs}`)**:
+    - Replaced `render_plush_seed_avatar` in `codex_plugins_view.rs` (`render_my_bot_row`, `render_catalog_agent_row`) and `marketplace_view.rs` with `render_canonical_bot_avatar`, resolving assistants with canonical seed priority (`fabushi_agent_id` -> `username` -> `openbot_agent_id`) plus saved `avatar_shape` and `avatar_color` for 1:1 parity with the Chat Sidebar.
+    - Added `avatar_shape` to `SettingsAssistantItem` and upgraded `Settings -> Integrations -> Plugins -> Assistants` (`settings_plugins.rs` + `shell_content_hub.rs`) to render canonical 3D Prism/Candy avatars.
+    - Synced `session_sync.my_avatar_media_id` local file path into `AppleAppSidebar::account_avatar_path` (`shell.rs` + `apple_sidebar.rs`): bottom-left rail account button now renders the user's uploaded profile photo when available, or a crisp Prism 3D avatar via `render_canonical_bot_avatar` instead of a legacy 2.5D Head Cases cartoon face.
+  - **Dock Overlay, CrewPile, Compose Picker, Managed Bot Creation & Studio Branding (`crates/gpui_telegram_desktop/src/{components/{bots/bot_dock_overlay.rs,bloub_avatar/crew_pile.rs},views/{boxes/peers/create_managed_bot_box.rs,app_shell/shell_overlays_render.rs,community/bot_studio_view.rs}}`)**:
+    - Upgraded native macOS WKWebView dock overlay rasterizers (`rasterize_group_plush_row_bgra`, `rasterize_fallback_plush_bgra`) to composite sculpted Prism 3D / Candy Vinyl 3D sprites via `composite_prism_live` / `composite_candy_live` instead of `composite_plush_rgba`.
+    - Replaced legacy `shanhaijing_avatars/` and `openbot_plush/bloub/` bitmap assets in `crew_pile.rs` with `cached_static_prism_render_image`; upgraded Compose Recipient Picker bot chips/rows (`shell_overlays_render.rs`) to `render_canonical_bot_avatar`; switched `create_managed_bot_box.rs` starter templates to store canonical `prism:*` wire tokens; updated `bot_studio_view.rs` user-facing copy to `Fabushi 3D`.
+- **Verified Automated Suites (`v2.60.3`)**:
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test prism_avatars_regression_tests -- --test-threads=2`: **6 / 6 PASS** (incl. new `legacy_avatar_elimination_locks_all_surfaces_to_prism_and_candy_3d` architecture & 3D rasterization guard).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test head_cases_avatars_regression_tests -- --test-threads=2`: **3 / 3 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test shanhaijing_avatars_regression_tests -- --test-threads=2`: **2 / 2 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test openbot_avatar_theme_tests -- --skip throttled_window_frame_animation_loop_does_not_panic_and_repaints --test-threads=2`: **11 / 11 headless PASS** (`1` X11/Vulkan window spawn test skipped on headless Linux).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **12 / 12 PASS** (`whats_new_releases.json` top entry `2.60.3` == `CARGO_PKG_VERSION` & strict `Fabushi` brand verified).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test muse_apple_ui_alignment_tests -- --test-threads=2`: **20 / 20 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test native_bot_fusion_tests -- --test-threads=2`: **7 / 7 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test openbot_marketplace_alignment_tests -- --test-threads=2`: **5 / 5 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test milestone_3_settings_regression_tests -- --test-threads=2`: **10 / 10 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_text_input_ime_tests -- --test-threads=2`: **14 / 14 PASS**.
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop`: **EXIT 0**.
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (17 files).
+  - **Total Verified: 90 / 90 targeted headless tests PASS (`0` failures)**.
+- **Mandatory Delivery Guardrails (`v2.60.3`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 code/symbol/shim violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/` untouched vs `origin/main`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

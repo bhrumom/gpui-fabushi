@@ -1581,8 +1581,8 @@ fn render_grok_avatar_customizer(
                                 .text_color(rgb(pal.text_primary))
                                 .child(tr_str(
                                     lang,
-                                    "Grok 动态形象定制器 (8 形态 × 11 色系)",
-                                    "Grok Dynamic Avatar Customizer (8 Shapes × 11 Hues)",
+                                    "Fabushi 3D 动态形象定制器",
+                                    "Fabushi 3D Avatar Customizer",
                                 )),
                         )
                         .child(
@@ -1775,8 +1775,8 @@ pub fn render_bot_studio_view(
         ),
         BotStudioPanelTab::AiBotStudio => tr_str(
             lang,
-            "Bot 与人类同等一等公民 · DID/密钥对、Grok 形象、API 令牌与实战测试",
-            "First-class Bot citizenship · DID/Keypair, Grok avatar, API token & live playground",
+            "Bot 与人类同等一等公民 · DID/密钥对、Fabushi 3D 形象、API 令牌与实战测试",
+            "First-class Bot citizenship · DID/Keypair, Fabushi 3D avatar, API token & live playground",
         ),
     };
 

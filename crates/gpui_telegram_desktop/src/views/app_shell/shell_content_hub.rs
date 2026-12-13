@@ -1524,6 +1524,7 @@ impl AppShell {
                 companion_chat_id,
                 has_main_app,
                 skills_count: fb.skills_count as u32,
+                avatar_shape: fb.avatar_shape.clone(),
                 avatar_color: fb.avatar_color.clone(),
             });
         }
@@ -1578,6 +1579,7 @@ impl AppShell {
                 companion_chat_id,
                 has_main_app: bot.has_main_app,
                 skills_count,
+                avatar_shape: bot.avatar_shape.clone(),
                 avatar_color: bot.avatar_color.clone(),
             });
         }

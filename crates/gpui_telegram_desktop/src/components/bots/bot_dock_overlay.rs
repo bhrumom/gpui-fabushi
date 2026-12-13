@@ -14,14 +14,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
+use fabushi_ui_specs::avatar::{
+    CandyColorId, CandyFinish, PrismColorId, PrismFinish, PrismMotionInput, PrismShapeId,
+};
 use fabushi_ui_specs::contracts::avatar::{AvatarHue, AvatarMood};
 use gpui::{Bounds, Pixels, RenderImage};
 use parking_lot::Mutex;
 
 use crate::components::bloub_avatar::bot_engine::BloubFrameSample;
-use crate::components::bloub_avatar::plush_felt::{
-    PlushFeltRenderer, composite_plush_rgba, rgba_to_gpui_render_image, small_size_eye_scale,
-};
+use crate::components::bloub_avatar::plush_felt::rgba_to_gpui_render_image;
+use crate::components::bloub_avatar::prism_renderer::{composite_candy_live, composite_prism_live};
 use crate::components::bloub_avatar::silhouettes::{RAYON, VIEW_BOX, radius_at_angle};
 use crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode;
 use crate::views::app_shell::webview_occlusion::WindowRectPx;
@@ -507,8 +509,38 @@ pub fn rasterize_peer_gradient_circle_bgra(
     (out, sz, sz, sig)
 }
 
-/// Composites up to 3 overlapping mini plush avatars in a horizontal row (premultiplied BGRA8)
-/// for group-chat fullscreen dock fallback over native `WKWebView`.
+fn composite_dock_3d_sprite(
+    seed: &str,
+    hue: Option<AvatarHue>,
+    color: Option<&str>,
+    mood: AvatarMood,
+    pixel_size: u32,
+) -> image::RgbaImage {
+    let clean_seed = if seed.trim().is_empty() {
+        "agent"
+    } else {
+        seed.trim()
+    };
+    let shape = PrismShapeId::from_seed(clean_seed);
+    let color_hint = color
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| hue.map(AvatarHue::label));
+    if let Some(candy_col) = color_hint.and_then(CandyColorId::parse) {
+        let mut inp = PrismMotionInput::calm(shape, PrismColorId::PrismRainbow, 0.0).with_mood(mood);
+        inp.reduced_motion = true;
+        composite_candy_live(&inp, candy_col, CandyFinish::Vinyl, pixel_size)
+    } else {
+        let prism_col = PrismColorId::resolve(color_hint, shape, clean_seed);
+        let mut inp = PrismMotionInput::calm(shape, prism_col, 0.0).with_mood(mood);
+        inp.finish = PrismFinish::SilkyHolo;
+        inp.reduced_motion = true;
+        composite_prism_live(&inp, pixel_size)
+    }
+}
+
+/// Composites up to 3 overlapping mini 3D Prism/Candy avatars in a horizontal row (premultiplied
+/// BGRA8) for group-chat fullscreen dock fallback over native `WKWebView`.
 pub fn rasterize_group_plush_row_bgra(
     seeds: &[(String, Option<AvatarHue>, Option<String>)],
     mood: AvatarMood,
@@ -520,7 +552,7 @@ pub fn rasterize_group_plush_row_bgra(
     let w_px = h_px + step.saturating_mul((count - 1) as u32);
 
     let mut hasher = DefaultHasher::new();
-    "group_plush_row_v1".hash(&mut hasher);
+    "group_prism_row_v2".hash(&mut hasher);
     std::mem::discriminant(&mood).hash(&mut hasher);
     h_px.hash(&mut hasher);
     for (seed, hue, color) in seeds.iter().take(count) {
@@ -532,10 +564,7 @@ pub fn rasterize_group_plush_row_bgra(
 
     let mut canvas = vec![0u8; (w_px as usize) * (h_px as usize) * 4];
     for (idx, (seed, hue, color)) in seeds.iter().take(count).enumerate() {
-        let mut renderer = PlushFeltRenderer::for_seed(seed, *hue, color.as_deref(), mood);
-        renderer.set_eye_scale(small_size_eye_scale((h_px as f32) * 0.5));
-        let sample = renderer.sample_plush_frame(0.0, true);
-        let sprite = composite_plush_rgba(&sample, h_px);
+        let sprite = composite_dock_3d_sprite(seed, *hue, color.as_deref(), mood, h_px);
         let ox = step.saturating_mul(idx as u32);
         for sy in 0..h_px {
             for sx in 0..h_px {
@@ -567,8 +596,8 @@ pub fn rasterize_group_plush_row_bgra(
     (canvas, w_px, h_px, sig)
 }
 
-/// Renders a static fallback plush bot avatar into premultiplied BGRA8 when the live GPUI avatar
-/// slot has not yet painted (e.g. first frame of switching onto a MiniApp tab).
+/// Renders a static fallback 3D Prism/Candy bot avatar into premultiplied BGRA8 when the live GPUI
+/// avatar slot has not yet painted (e.g. first frame of switching onto a MiniApp tab).
 pub fn rasterize_fallback_plush_bgra(
     seed: &str,
     hue: Option<AvatarHue>,
@@ -578,7 +607,7 @@ pub fn rasterize_fallback_plush_bgra(
 ) -> (Vec<u8>, u32, u32, u64) {
     let sz = pixel_size.clamp(32, 256);
     let mut hasher = DefaultHasher::new();
-    "fallback_plush_v1".hash(&mut hasher);
+    "fallback_prism_v2".hash(&mut hasher);
     seed.hash(&mut hasher);
     hue.as_ref().map(std::mem::discriminant).hash(&mut hasher);
     color.hash(&mut hasher);
@@ -586,10 +615,7 @@ pub fn rasterize_fallback_plush_bgra(
     sz.hash(&mut hasher);
     let sig = hasher.finish() | (1u64 << 61);
 
-    let mut renderer = PlushFeltRenderer::for_seed(seed, hue, color, mood);
-    renderer.set_eye_scale(small_size_eye_scale(44.0));
-    let sample = renderer.sample_plush_frame(0.0, true);
-    let rgba = composite_plush_rgba(&sample, sz);
+    let rgba = composite_dock_3d_sprite(seed, hue, color, mood, sz);
     let mut bgra = Vec::with_capacity((sz as usize) * (sz as usize) * 4);
     for px in rgba.as_raw().chunks_exact(4) {
         let a = f32::from(px[3]) / 255.0;

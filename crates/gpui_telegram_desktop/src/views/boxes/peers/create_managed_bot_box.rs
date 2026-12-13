@@ -2302,7 +2302,9 @@ impl CreateManagedBotBoxPeers {
                     None,
                 );
                 let sug_id = sug.id;
-                let sug_shape = format!("plush:{}", sug.shape.as_str());
+                let sug_shape = fabushi_ui_specs::avatar::PrismShapeId::from_bloub_shape(sug.shape)
+                    .wire_id()
+                    .to_string();
                 let sug_color = sug.color_hex;
                 cards.push(
                     div()

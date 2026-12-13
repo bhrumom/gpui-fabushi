@@ -64,6 +64,7 @@ pub struct SettingsAssistantItem {
     pub companion_chat_id: Option<i64>,
     pub has_main_app: bool,
     pub skills_count: u32,
+    pub avatar_shape: String,
     pub avatar_color: String,
 }
 
@@ -1461,14 +1462,33 @@ impl SettingsPluginsSections {
             }
             let row_key = format!("assistant:{}", item.bot_user_id);
             let is_expanded = self.expanded_row_key.as_deref() == Some(row_key.as_str());
-            let tint = parse_hex_color(&item.avatar_color)
-                .unwrap_or_else(|| stable_accent_for_key(&item.username));
-            let initial = item
-                .display_name
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string());
-            let icon_tile = self.render_icon_tile(IconName::BotRobot, tint, initial);
+            let fallback_bot_seed = format!("bot-{}", item.bot_user_id);
+            let seed = if !item.agent_id.trim().is_empty() {
+                item.agent_id.as_str()
+            } else if !item.username.trim().is_empty() {
+                item.username.as_str()
+            } else {
+                fallback_bot_seed.as_str()
+            };
+            let shape_opt = (!item.avatar_shape.trim().is_empty()).then_some(item.avatar_shape.as_str());
+            let color_opt = (!item.avatar_color.trim().is_empty()).then_some(item.avatar_color.as_str());
+            let icon_tile = div()
+                .w(px(34.0))
+                .h(px(34.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::components::avatar::render_canonical_bot_avatar(
+                    seed,
+                    shape_opt,
+                    color_opt,
+                    34.0,
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                    None,
+                    self.palette.mode.is_dark(),
+                ))
+                .into_any_element();
             let subtitle = if !item.description.trim().is_empty() {
                 item.description.clone()
             } else {
@@ -2118,19 +2138,6 @@ fn stable_accent_for_key(key: &str) -> u32 {
         hash = hash.wrapping_mul(16777619);
     }
     PALETTE[(hash as usize) % PALETTE.len()]
-}
-
-fn parse_hex_color(raw: &str) -> Option<u32> {
-    let clean = raw
-        .trim()
-        .trim_start_matches('#')
-        .trim_start_matches("0x")
-        .trim_start_matches("0X");
-    if clean.len() == 6 {
-        u32::from_str_radix(clean, 16).ok()
-    } else {
-        None
-    }
 }
 
 fn truncate_label(raw: &str, max_chars: usize) -> String {

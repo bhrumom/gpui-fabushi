@@ -904,41 +904,6 @@ pub fn render_agent_avatar(
             );
     }
 
-    let optical_box = props.optical_box_px() * breathe_scale;
-    let optical_offset_y = props.optical_offset_px();
-    let box_left = (base_size - optical_box) * 0.5;
-    let box_top = (base_size - optical_box) * 0.5 + optical_offset_y;
-    let sample_t = resolved
-        .frozen_at
-        .unwrap_or(now_sec + resolved.initial_phase);
-    let eng_shape = bloub_to_engine_shape(resolved.shape);
-
-    if resolved.style == AvatarStyle::Flat
-        && props.head_case_override.is_none()
-        && props.prism_override.is_none()
-        && props.candy_override.is_none()
-    {
-        let eng_state = resolved.flat_state.to_parametric();
-        let sample = BloubBotEngine::new(eng_shape, resolved.expression, eng_state)
-            .sample(sample_t, props.reduced_motion || !resolved.animated);
-        let flat_el =
-            render_flat_bloub_element(&sample, &resolved.color, DEFAULT_PAPER, optical_box);
-        return div()
-            .relative()
-            .w(px(base_size))
-            .h(px(base_size))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .absolute()
-                    .left(px(box_left))
-                    .top(px(box_top))
-                    .w(px(optical_box))
-                    .h(px(optical_box))
-                    .child(flat_el),
-            );
-    }
-
     let plush_size = base_size * breathe_scale;
     let ring_spec = props.cutout_ring.map(SidebarPlushRingKind::spec);
     let dark_scheme = props.dark_scheme;
@@ -948,131 +913,86 @@ pub fn render_agent_avatar(
         0.0
     };
     let inner_size = (plush_size - 2.0 * border_px).max(8.0);
+    let target_pixels = plush_pixels(inner_size, 2.0);
+    let sample_t = resolved
+        .frozen_at
+        .unwrap_or(now_sec + resolved.initial_phase);
 
-    let inner_el = if let Some((c_shape, c_color)) = props.candy_override {
-        let target_pixels = plush_pixels(inner_size, 2.0);
-        let render_img = if props.reduced_motion || !resolved.animated {
-            super::prism_renderer::cached_static_candy_render_image(
-                c_shape,
-                c_color,
-                fabushi_ui_specs::avatar::CandyFinish::Vinyl,
-                props.mood,
-                target_pixels,
-            )
-        } else {
-            let p_in = fabushi_ui_specs::avatar::PrismMotionInput::calm(
-                c_shape,
-                fabushi_ui_specs::avatar::PrismColorId::PrismRainbow,
-                sample_t,
-            )
-            .with_mood(props.mood)
-            .with_activity(props.activity);
-            rgba_to_gpui_render_image(super::prism_renderer::composite_candy_live(
-                &p_in,
-                c_color,
-                fabushi_ui_specs::avatar::CandyFinish::Vinyl,
-                target_pixels,
-            ))
-        };
-        div()
-            .relative()
-            .w(px(inner_size))
-            .h(px(inner_size))
-            .flex_shrink_0()
-            .child(
-                img(render_img)
-                    .w(px(inner_size))
-                    .h(px(inner_size))
-                    .object_fit(ObjectFit::Contain),
-            )
-    } else if let Some((p_shape, p_color)) = props.prism_override {
-        let target_pixels = plush_pixels(inner_size, 2.0);
-        let render_img = if props.reduced_motion || !resolved.animated {
-            super::prism_renderer::cached_static_prism_render_image(
-                p_shape,
-                p_color,
-                fabushi_ui_specs::avatar::PrismFinish::SilkyHolo,
-                props.mood,
-                target_pixels,
-            )
-        } else {
-            let p_in = fabushi_ui_specs::avatar::PrismMotionInput::calm(p_shape, p_color, sample_t)
+    let resolved_target = super::live_avatar::resolve_agent_props_3d_target(
+        props,
+        None,
+        props.head_case_override,
+        resolved.style,
+    );
+
+    let inner_el = match resolved_target {
+        super::live_avatar::Live3dTarget::Candy(c_shape, c_color) => {
+            let render_img = if props.reduced_motion || !resolved.animated {
+                super::prism_renderer::cached_static_candy_render_image(
+                    c_shape,
+                    c_color,
+                    fabushi_ui_specs::avatar::CandyFinish::Vinyl,
+                    props.mood,
+                    target_pixels,
+                )
+            } else {
+                let p_in = fabushi_ui_specs::avatar::PrismMotionInput::calm(
+                    c_shape,
+                    fabushi_ui_specs::avatar::PrismColorId::PrismRainbow,
+                    sample_t,
+                )
                 .with_mood(props.mood)
                 .with_activity(props.activity);
-            rgba_to_gpui_render_image(super::prism_renderer::composite_prism_live(
-                &p_in,
-                target_pixels,
-            ))
-        };
-        div()
-            .relative()
-            .w(px(inner_size))
-            .h(px(inner_size))
-            .flex_shrink_0()
-            .child(
-                img(render_img)
-                    .w(px(inner_size))
-                    .h(px(inner_size))
-                    .object_fit(ObjectFit::Contain),
-            )
-    } else if let Some(hc) = props.head_case_override {
-        let target_pixels = plush_pixels(inner_size, 2.0);
-        let asleep = props.mood == AvatarMood::Asleep || resolved.plush_state == PlushState::Asleep;
-        let failed = props.mood == AvatarMood::Failed || resolved.plush_state == PlushState::Failed;
-        let waiting = props.mood == AvatarMood::Waiting || resolved.plush_state == PlushState::Notify;
-        let responded = props.mood == AvatarMood::Responded;
-        let render_img = if props.reduced_motion || !resolved.animated {
-            cached_static_head_case_render_image(
-                hc,
-                asleep,
-                waiting,
-                failed,
-                responded,
-                target_pixels,
-            )
-        } else {
-            let hc_in = fabushi_ui_specs::avatar::head_cases::HeadCaseMotionInput::calm(
-                hc,
-                sample_t,
-                inner_size >= 64.0,
-            )
-            .with_mood(props.mood);
-            rgba_to_gpui_render_image(super::head_cases_renderer::composite_head_case_live(
-                &hc_in,
-                target_pixels,
-                1.0,
-                true,
-            ))
-        };
-        div()
-            .relative()
-            .w(px(inner_size))
-            .h(px(inner_size))
-            .flex_shrink_0()
-            .child(
-                img(render_img)
-                    .w(px(inner_size))
-                    .h(px(inner_size))
-                    .object_fit(ObjectFit::Contain),
-            )
-    } else {
-        let mut renderer = PlushFeltRenderer::new(
-            eng_shape,
-            &resolved.color,
-            resolved.expression,
-            resolved.plush_state,
-        );
-        let eff_eye_scale = small_size_eye_scale(base_size).max(
-            if props.eye_scale.is_finite() && props.eye_scale > 0.0 {
-                props.eye_scale
+                rgba_to_gpui_render_image(super::prism_renderer::composite_candy_live(
+                    &p_in,
+                    c_color,
+                    fabushi_ui_specs::avatar::CandyFinish::Vinyl,
+                    target_pixels,
+                ))
+            };
+            div()
+                .relative()
+                .w(px(inner_size))
+                .h(px(inner_size))
+                .flex_shrink_0()
+                .child(
+                    img(render_img)
+                        .w(px(inner_size))
+                        .h(px(inner_size))
+                        .object_fit(ObjectFit::Contain),
+                )
+        }
+        super::live_avatar::Live3dTarget::Prism(p_shape, p_color) => {
+            let render_img = if props.reduced_motion || !resolved.animated {
+                super::prism_renderer::cached_static_prism_render_image(
+                    p_shape,
+                    p_color,
+                    fabushi_ui_specs::avatar::PrismFinish::SilkyHolo,
+                    props.mood,
+                    target_pixels,
+                )
             } else {
-                1.0
-            },
-        );
-        renderer.set_eye_scale(eff_eye_scale);
-        let plush_sample =
-            renderer.sample_plush_frame(sample_t, props.reduced_motion || !resolved.animated);
-        render_plush_avatar_element(&plush_sample, inner_size)
+                let p_in =
+                    fabushi_ui_specs::avatar::PrismMotionInput::calm(p_shape, p_color, sample_t)
+                        .with_mood(props.mood)
+                        .with_activity(props.activity);
+                rgba_to_gpui_render_image(super::prism_renderer::composite_prism_live(
+                    &p_in,
+                    target_pixels,
+                ))
+            };
+            div()
+                .relative()
+                .w(px(inner_size))
+                .h(px(inner_size))
+                .flex_shrink_0()
+                .child(
+                    img(render_img)
+                        .w(px(inner_size))
+                        .h(px(inner_size))
+                        .object_fit(ObjectFit::Contain),
+                )
+        }
     };
 
     div()
@@ -1080,8 +1000,6 @@ pub fn render_agent_avatar(
         .w(px(base_size))
         .h(px(base_size))
         .flex_shrink_0()
-        .rounded_full()
-        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
@@ -1091,7 +1009,9 @@ pub fn render_agent_avatar(
             } else {
                 ring.light_fallback_rgb
             };
-            el.bg(rgb(ring_rgb))
+            el.rounded_full()
+                .overflow_hidden()
+                .bg(rgb(ring_rgb))
                 .border(px(border_px))
                 .border_color(rgb(ring_rgb))
         })

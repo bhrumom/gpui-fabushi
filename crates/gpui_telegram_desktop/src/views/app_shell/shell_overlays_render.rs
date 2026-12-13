@@ -5368,44 +5368,22 @@ impl AppShell {
         let render_chip_avatar = |chip: &ComposeRecipientChip| -> AnyElement {
             let sz = pal.scaled_px(16.0);
             if chip.is_bot {
-                if let Some(ref shape) = chip.avatar_shape {
-                    if !shape.trim().is_empty() && !shape.eq_ignore_ascii_case("classic") {
-                        return render_grok_bot_avatar(
-                            GrokBotAvatarProps::new(
-                                chip.bot_id
-                                    .as_deref()
-                                    .or(chip.username.as_deref())
-                                    .unwrap_or(&chip.display_name),
-                                shape,
-                                format!("#{:06X}", chip.avatar_color & 0xFF_FFFF),
-                                sz,
-                            )
-                            .with_state(GrokPersonaState::Idle)
-                            .with_surface_bg(pal.input_bg)
-                            .with_paused(true)
-                            .with_follow_pointer(false),
-                        )
-                        .into_any_element();
-                    }
-                }
-                return div()
-                    .w(px(sz))
-                    .h(px(sz))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(TdesktopThemePalette::rgba_with_alpha(
-                        chip.avatar_color,
-                        0.22,
-                    ))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(tg_icon(
-                        IconName::BotRobot,
-                        pal.scaled_px(10.0),
-                        chip.avatar_color,
-                    ))
-                    .into_any_element();
+                let seed = chip
+                    .bot_id
+                    .as_deref()
+                    .or(chip.username.as_deref())
+                    .unwrap_or(&chip.display_name);
+                let color_hex = format!("#{:06x}", chip.avatar_color & 0xFF_FFFF);
+                return crate::components::avatar::render_canonical_bot_avatar(
+                    seed,
+                    chip.avatar_shape.as_deref(),
+                    Some(&color_hex),
+                    sz,
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                    None,
+                    pal.mode.is_dark(),
+                )
+                .into_any_element();
             }
             div()
                 .w(px(sz))
@@ -5426,44 +5404,22 @@ impl AppShell {
         let render_row_avatar = |rec: &AppleComposeRecipient| -> AnyElement {
             let sz = pal.scaled_px(26.0);
             if rec.is_bot {
-                if let Some(ref shape) = rec.avatar_shape {
-                    if !shape.trim().is_empty() && !shape.eq_ignore_ascii_case("classic") {
-                        return render_grok_bot_avatar(
-                            GrokBotAvatarProps::new(
-                                rec.bot_id
-                                    .as_deref()
-                                    .or(rec.username.as_deref())
-                                    .unwrap_or(&rec.name),
-                                shape,
-                                format!("#{:06X}", rec.avatar_color & 0xFF_FFFF),
-                                sz,
-                            )
-                            .with_state(GrokPersonaState::Idle)
-                            .with_surface_bg(pal.menu_bg)
-                            .with_paused(true)
-                            .with_follow_pointer(false),
-                        )
-                        .into_any_element();
-                    }
-                }
-                return div()
-                    .w(px(sz))
-                    .h(px(sz))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(TdesktopThemePalette::rgba_with_alpha(
-                        rec.avatar_color,
-                        0.20,
-                    ))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(tg_icon(
-                        IconName::BotRobot,
-                        pal.scaled_px(14.0),
-                        rec.avatar_color,
-                    ))
-                    .into_any_element();
+                let seed = rec
+                    .bot_id
+                    .as_deref()
+                    .or(rec.username.as_deref())
+                    .unwrap_or(&rec.name);
+                let color_hex = format!("#{:06x}", rec.avatar_color & 0xFF_FFFF);
+                return crate::components::avatar::render_canonical_bot_avatar(
+                    seed,
+                    rec.avatar_shape.as_deref(),
+                    Some(&color_hex),
+                    sz,
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                    None,
+                    pal.mode.is_dark(),
+                )
+                .into_any_element();
             }
             div()
                 .w(px(sz))

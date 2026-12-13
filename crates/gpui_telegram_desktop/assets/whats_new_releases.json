@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.60.3",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面消除桌面端残留的旧版 2.5D 卡通与山海经头像：将所有默认与兜底头像渲染路径（实时互动头像、静帧头像、插件目录与原生全屏悬浮 Dock 叠加层）彻底切换至新一代 Fabushi Prism 3D 与 Candy Vinyl 3D 引擎，不再回退至旧版圆底卡通头像。",
+            "修复「插件 → 助手（我的助手）」及「市场」详情中助手仍显示旧头像且与聊天侧边栏不一致的问题：现统一按规范助手 ID、保存形态与色系渲染，实现插件中心、设置页与聊天列表 1:1 头像同步。",
+            "修复左侧导航栏左下角账号头像仍显示旧版卡通脸的问题：已上传个人头像时优先展示真实头像，未上传时渲染全新 Fabushi Prism 3D 立体形象。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "同步升级「设置 → 集成 → 插件 → 助手」、发起新会话收件人选择器、新建托管助手模板卡与助手团队群像组件为规范 3D Prism / Candy Vinyl 头像，并完整保留已选定制颜色与形态。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated all remaining legacy 2.5D cartoon and retired fallback avatars across Fabushi Desktop: routed live interactive avatars, static seed avatars, canvas/editor renderers, crew piles, and native fullscreen WebView dock overlays exclusively onto the Fabushi Prism 3D and Candy Vinyl 3D engines.",
+            "Fixed legacy avatars in Plugins Hub -> Assistants (`My Assistants`) and Marketplace views so every assistant resolves via its canonical agent ID, saved shape, and colorway for 1:1 parity with the Chat Sidebar.",
+            "Fixed the bottom-left account avatar in the left navigation rail: displays the user's uploaded custom profile photo when available, and otherwise renders a crisp Fabushi Prism 3D avatar instead of a legacy cartoon face."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded Settings -> Integrations -> Plugins -> Assistants, the Compose Recipient Picker, Managed Assistant starter templates, and assistant crew piles to canonical 3D Prism / Candy Vinyl avatars while preserving custom colorways verbatim."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.60.2",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.2",

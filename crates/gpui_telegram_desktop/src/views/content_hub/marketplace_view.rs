@@ -15,7 +15,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::marketplace::{MarketplaceAppListingDto, MarketplaceToolSchemaDto};
 
-use crate::components::bloub_avatar::plush_felt::render_plush_seed_avatar;
+use crate::components::avatar::render_canonical_bot_avatar;
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::content_hub::apple_primitives::{
@@ -169,14 +169,14 @@ pub(super) fn render_no_match_plush_state(
         .items_center()
         .justify_center()
         .gap(px(12.0))
-        .child(render_plush_seed_avatar(
+        .child(render_canonical_bot_avatar(
             "fabushi-marketplace",
             None,
             None,
-            fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
-            0.0,
-            false,
             64.0,
+            AvatarMood::Idle,
+            None,
+            pal.mode.is_dark(),
         ))
         .child(
             div()
@@ -3358,14 +3358,14 @@ fn render_agent_row(
                 cx.notify();
             }),
         )
-        .child(render_plush_seed_avatar(
+        .child(render_canonical_bot_avatar(
             &agent.slug,
-            hue,
             None,
-            AvatarMood::Idle,
-            0.0,
-            true,
+            hue.map(AvatarHue::label),
             40.0,
+            AvatarMood::Idle,
+            None,
+            pal.mode.is_dark(),
         ))
         .child(
             div()
@@ -3518,14 +3518,14 @@ pub(super) fn render_agent_detail_page(
                     .flex()
                     .items_center()
                     .gap(px(14.0))
-                    .child(render_plush_seed_avatar(
+                    .child(render_canonical_bot_avatar(
                         &agent.slug,
-                        hue,
                         None,
-                        AvatarMood::Idle,
-                        0.0,
-                        true,
+                        hue.map(AvatarHue::label),
                         52.0,
+                        AvatarMood::Idle,
+                        None,
+                        pal.mode.is_dark(),
                     ))
                     .child(
                         div()

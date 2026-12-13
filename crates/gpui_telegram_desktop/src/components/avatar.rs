@@ -328,9 +328,40 @@ pub fn format_fabushi_avatar_shape_spec(
     }
 }
 
-/// Renders a live interactive 3D tactile felt OpenBot `PlushBot` (or flat `:flat:0`) avatar with
-/// optional explicit resting expression override, slot identity, enclosing hover group,
-/// working-face cycling, ambient motion mode, pointer gaze, and cutout ring.
+/// Resolves legacy `(seed, shape, character, hue, color)` inputs into an active Fabushi Prism 3D
+/// or Candy Vinyl 3D avatar style so no legacy caller ever renders retired 2.5D Head Cases.
+pub fn resolve_plush_args_to_3d_style(
+    seed: &str,
+    shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
+    character: Option<crate::components::bloub_avatar::PlushCharacterId>,
+    hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
+    color: Option<&str>,
+) -> ResolvedFabushiAvatarStyle {
+    use fabushi_ui_specs::avatar::{CandyColorId, PrismColorId, PrismShapeId};
+    let clean_seed = if seed.trim().is_empty() {
+        "agent"
+    } else {
+        seed.trim()
+    };
+    let prism_shape = shape
+        .map(PrismShapeId::from_bloub_shape)
+        .or_else(|| character.map(|ch| PrismShapeId::from_seed(ch.as_str())))
+        .unwrap_or_else(|| PrismShapeId::from_seed(clean_seed));
+    let color_hint = color
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .or_else(|| hue.map(fabushi_ui_specs::contracts::avatar::AvatarHue::label));
+    if let Some(cc) = color_hint.and_then(CandyColorId::parse) {
+        ResolvedFabushiAvatarStyle::Candy(prism_shape, cc)
+    } else {
+        let pc = PrismColorId::resolve(color_hint, prism_shape, clean_seed);
+        ResolvedFabushiAvatarStyle::Prism(prism_shape, pc)
+    }
+}
+
+/// Renders a live interactive Fabushi Prism 3D / Candy Vinyl 3D avatar for callers passing legacy
+/// plush parameters, preserving slot identity, enclosing hover group, working-face cycling,
+/// ambient motion mode, pointer gaze, and cutout ring.
 #[allow(clippy::too_many_arguments)]
 pub fn render_plush_bot_avatar_interactive_with_expression(
     instance_key: impl Into<String>,
@@ -367,6 +398,12 @@ pub fn render_plush_bot_avatar_interactive_with_expression(
         .map(|c| c.trim().to_ascii_lowercase())
         .filter(|c| fabushi_ui_specs::contracts::avatar::is_avatar_color(c));
 
+    let style_3d = resolve_plush_args_to_3d_style(clean_seed, shape, character, hue, color);
+    let (prism_opt, candy_opt) = match style_3d {
+        ResolvedFabushiAvatarStyle::Prism(s, c) => (Some((s, c)), None),
+        ResolvedFabushiAvatarStyle::Candy(s, c) => (None, Some((s, c))),
+    };
+
     let mut props = AgentAvatarProps::new(clean_seed)
         .with_size(safe_size)
         .with_hue_and_color(hue, normalized_color)
@@ -376,6 +413,8 @@ pub fn render_plush_bot_avatar_interactive_with_expression(
         .with_motion(motion)
         .with_follow_pointer(follow_pointer)
         .with_shape_override(shape)
+        .with_prism_override(prism_opt)
+        .with_candy_override(candy_opt)
         .with_allow_hover_face(true);
     props.expression_override = expression;
     props.cutout_ring = cutout_ring;
@@ -384,11 +423,13 @@ pub fn render_plush_bot_avatar_interactive_with_expression(
     render_live_agent_avatar(
         LiveAvatarSpec::new(instance_key, props)
             .with_optional_hover_group(hover_group_key.map(str::to_string))
-            .with_character(character),
+            .with_character(character)
+            .with_prism(prism_opt)
+            .with_candy(candy_opt),
     )
 }
 
-/// Renders a live interactive 3D tactile felt OpenBot `PlushBot` avatar with explicit slot identity,
+/// Renders a live interactive Fabushi Prism 3D / Candy Vinyl 3D avatar with explicit slot identity,
 /// enclosing hover group, working-face cycling, ambient motion mode, pointer gaze, and cutout ring.
 #[allow(clippy::too_many_arguments)]
 pub fn render_plush_bot_avatar_interactive(
@@ -428,9 +469,8 @@ pub fn render_plush_bot_avatar_interactive(
     )
 }
 
-/// Renders a 3D tactile felt OpenBot `PlushBot` avatar across all 10+3 silhouettes, 18 colors,
-/// 7 moods, and 8 tool activities (`PROJECT.md` M1 contract), now live-interactive on hover
-/// and while working.
+/// Renders a live interactive Fabushi Prism 3D / Candy Vinyl 3D avatar across all legacy shapes,
+/// colors, 7 moods, and 8 tool activities (`PROJECT.md` M1 contract).
 pub fn render_plush_bot_avatar(
     seed: &str,
     shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
@@ -471,8 +511,8 @@ pub fn render_plush_bot_avatar(
     )
 }
 
-/// Renders a live interactive 2.5D Head Cases avatar for an explicit [`HeadCaseId`] (any of the
-/// 12 Buddhist Sutra figures `sutra:*` or 18 Crew &《山海经》characters `headcase:*`).
+/// Compatibility shim that seamlessly upgrades any legacy [`HeadCaseId`] caller onto the active
+/// Fabushi Prism 3D-SDF avatar engine.
 #[allow(clippy::too_many_arguments)]
 pub fn render_head_case_bot_avatar_interactive(
     instance_key: impl Into<String>,
@@ -488,35 +528,28 @@ pub fn render_head_case_bot_avatar_interactive(
     cutout_ring: Option<crate::components::bloub_avatar::SidebarPlushRingKind>,
     dark_scheme: bool,
 ) -> Div {
-    use crate::components::bloub_avatar::{
-        AgentAvatarProps, LiveAvatarSpec, render_live_agent_avatar,
-    };
-    let safe_size = if size_px.is_finite() && size_px > 0.0 {
-        size_px
-    } else {
-        32.0
-    };
+    use fabushi_ui_specs::avatar::{PrismColorId, PrismShapeId};
     let clean_seed = if seed.trim().is_empty() {
         head_case.wire_id()
     } else {
         seed.trim()
     };
-    let mut props = AgentAvatarProps::new(clean_seed)
-        .with_size(safe_size)
-        .with_mood(mood)
-        .with_activity(activity)
-        .with_working_faces(working_faces)
-        .with_motion(motion)
-        .with_follow_pointer(follow_pointer)
-        .with_head_case_override(Some(head_case))
-        .with_allow_hover_face(true);
-    props.cutout_ring = cutout_ring;
-    props.dark_scheme = dark_scheme;
-
-    render_live_agent_avatar(
-        LiveAvatarSpec::new(instance_key, props)
-            .with_optional_hover_group(hover_group_key.map(str::to_string))
-            .with_head_case(Some(head_case)),
+    let shape = PrismShapeId::ALL[head_case.index() % PrismShapeId::ALL.len()];
+    let color = PrismColorId::resolve(None, shape, clean_seed);
+    render_prism_bot_avatar_interactive(
+        instance_key,
+        hover_group_key,
+        clean_seed,
+        shape,
+        color,
+        size_px,
+        mood,
+        activity,
+        working_faces,
+        motion,
+        follow_pointer,
+        cutout_ring,
+        dark_scheme,
     )
 }
 

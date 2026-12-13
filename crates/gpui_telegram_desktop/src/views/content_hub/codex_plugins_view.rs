@@ -15,7 +15,7 @@ use gpui::*;
 use gpui_telegram_proto::creations::AppStoreMiniAppEntry;
 use gpui_telegram_proto::miniapp_package_contracts::{AppCatalogItemDto, AppDistributionKind};
 
-use crate::components::bloub_avatar::plush_felt::render_plush_seed_avatar;
+use crate::components::avatar::render_canonical_bot_avatar;
 use crate::components::bots::fapp_host::is_fabushi_app_uri;
 use crate::components::bots::fapp_host_ui::FappManageAction;
 use crate::components::ui::{ImeAnchorKey, render_unified_single_line_input};
@@ -2224,28 +2224,28 @@ fn render_my_bot_row(
     cx: &mut Context<ContentHubWorkspace>,
 ) -> AnyElement {
     let seed = bot
-        .username
+        .fabushi_agent_id
         .as_deref()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| bot.username.as_deref().filter(|s| !s.trim().is_empty()))
         .unwrap_or(&bot.openbot_agent_id);
+    let shape_opt = (!bot.avatar_shape.trim().is_empty()).then_some(bot.avatar_shape.as_str());
     let color_opt = (!bot.avatar_color.trim().is_empty()).then_some(bot.avatar_color.as_str());
     let avatar = div()
         .w(px(40.0))
         .h(px(40.0))
         .flex_shrink_0()
-        .rounded(px(10.0))
-        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
-        .child(render_plush_seed_avatar(
+        .child(render_canonical_bot_avatar(
             seed,
-            None,
+            shape_opt,
             color_opt,
-            AvatarMood::Idle,
-            0.0,
-            true,
             40.0,
+            AvatarMood::Idle,
+            None,
+            pal.mode.is_dark(),
         ))
         .into_any_element();
 
@@ -2301,24 +2301,22 @@ fn render_catalog_agent_row(
     lang: &str,
     cx: &mut Context<ContentHubWorkspace>,
 ) -> AnyElement {
-    let hue = AvatarHue::from_degrees(agent.avatar_hue);
+    let hue_color = AvatarHue::from_degrees(agent.avatar_hue).map(AvatarHue::label);
     let avatar = div()
         .w(px(40.0))
         .h(px(40.0))
         .flex_shrink_0()
-        .rounded(px(10.0))
-        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
-        .child(render_plush_seed_avatar(
+        .child(render_canonical_bot_avatar(
             &agent.slug,
-            hue,
             None,
-            AvatarMood::Idle,
-            0.0,
-            true,
+            hue_color,
             40.0,
+            AvatarMood::Idle,
+            None,
+            pal.mode.is_dark(),
         ))
         .into_any_element();
 

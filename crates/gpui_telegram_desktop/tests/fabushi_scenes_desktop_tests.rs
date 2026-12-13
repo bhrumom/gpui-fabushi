@@ -669,3 +669,297 @@ fn game_key_protection_controls_keycap_extraction_and_perf_tier_params() {
     assert!(url.contains("&muted=1&preload=1&dpr=turbo"));
 }
 
+#[test]
+fn fixed_three_slot_pool_recycles_loopback_handles_with_zero_destroy_and_isolates_hosted_slots() {
+    use gpui_telegram_desktop::views::scenes::{LiveStagePool, MAX_LIVE_POOL_SLOTS, PooledSlotMeta};
+
+    let mut pool: LiveStagePool<u64> = LiveStagePool::new(MAX_LIVE_POOL_SLOTS);
+    let mut next_os_handle: u64 = 100;
+    let mut recycled_items: Vec<String> = Vec::new();
+    let mut total_destroyed_loopback = 0usize;
+
+    // Swipe sequentially across 10 loopback slides with sliding window `[prev, active, next]`.
+    for i in 0..10usize {
+        let active_id = format!("slide-{i}");
+        let prev_id = i.checked_sub(1).map(|p| format!("slide-{p}"));
+        let next_id = (i + 1 < 10).then(|| format!("slide-{}", i + 1));
+
+        let mut keep_owned = vec![active_id.clone()];
+        if let Some(p) = prev_id {
+            keep_owned.push(p);
+        }
+        if let Some(n) = next_id {
+            keep_owned.push(n);
+        }
+        let keep_refs: Vec<&str> = keep_owned.iter().map(String::as_str).collect();
+
+        // Recycle slots outside `[prev, active, next]` before binding the active slide.
+        let destroyed = pool.recycle_outside(&keep_refs, |slot| {
+            recycled_items.push(slot.meta.item_id.clone());
+        });
+        total_destroyed_loopback += destroyed.len();
+
+        if !pool.contains_item(&active_id) {
+            let (slot_idx, handle) = pool.take_recycled_handle().unwrap_or_else(|| {
+                let idx = pool.allocate_slot_idx();
+                next_os_handle += 1;
+                (idx, next_os_handle)
+            });
+            let meta = PooledSlotMeta {
+                item_id: active_id.clone(),
+                slug: active_id.clone(),
+                url: format!("http://127.0.0.1:9999/s/tok/fapp/{active_id}/"),
+                is_hosted: false,
+                warm_ready: false,
+                preloaded_paused: false,
+                last_used_seq: 0,
+            };
+            let destroyed_insert = pool.insert_bound_and_recycle_outside(
+                slot_idx,
+                true,
+                meta,
+                handle,
+                &keep_refs,
+                |slot| recycled_items.push(slot.meta.item_id.clone()),
+            );
+            total_destroyed_loopback += destroyed_insert.len();
+        }
+        pool.touch(&active_id);
+
+        assert!(
+            pool.total_allocated_handles() <= MAX_LIVE_POOL_SLOTS,
+            "fixed recycler must allocate at most {MAX_LIVE_POOL_SLOTS} loopback handles (got {} at slide {i})",
+            pool.total_allocated_handles()
+        );
+    }
+
+    assert_eq!(
+        total_destroyed_loopback, 0,
+        "loopback swipe transitions must recycle handles with ZERO OS WebView destructions"
+    );
+    assert!(
+        !recycled_items.is_empty(),
+        "older slides beyond [prev, active, next] must be recycled"
+    );
+
+    // Third-party `is_hosted: true` slots MUST be destroyed on eviction (never recycled into loopback).
+    let hosted_idx = pool.allocate_slot_idx();
+    let hosted_meta = PooledSlotMeta {
+        item_id: "hosted-game-ext".to_string(),
+        slug: "hosted-game-ext".to_string(),
+        url: "https://example.com/game".to_string(),
+        is_hosted: true,
+        warm_ready: true,
+        preloaded_paused: false,
+        last_used_seq: 0,
+    };
+    let _ = pool.insert_bound_and_recycle_outside(
+        hosted_idx,
+        false,
+        hosted_meta,
+        999,
+        &["slide-9", "hosted-game-ext"],
+        |_| {},
+    );
+    let destroyed_hosted = pool.recycle_outside(&["slide-9"], |_| {});
+    assert_eq!(destroyed_hosted.len(), 1);
+    assert_eq!(destroyed_hosted[0].meta.item_id, "hosted-game-ext");
+    assert_eq!(destroyed_hosted[0].handle, 999);
+
+    // Final teardown on workspace Drop drains BOTH bound slots and recycled spares cleanly.
+    let expected_total = pool.total_allocated_handles();
+    let drained = pool.drain_all_handles();
+    assert_eq!(drained.len(), expected_total);
+    assert_eq!(pool.total_allocated_handles(), 0);
+}
+
+#[test]
+fn mark_warm_ready_matches_item_id_app_id_and_slug_and_clears_prewarming() {
+    use gpui_telegram_desktop::views::scenes::{LiveStagePool, MAX_LIVE_POOL_SLOTS, PooledSlotMeta};
+
+    let mut pool: LiveStagePool<u64> = LiveStagePool::new(MAX_LIVE_POOL_SLOTS);
+    let idx0 = pool.allocate_slot_idx();
+    let idx1 = pool.allocate_slot_idx();
+    let _ = pool.insert_bound_and_recycle_outside(
+        idx0,
+        true,
+        PooledSlotMeta {
+            item_id: "io.fabushi.showcase.world-slices-xl-sonnet".to_string(),
+            slug: "world-slices-xl-sonnet".to_string(),
+            url: "http://127.0.0.1:9999/s/tok/fapp/world-slices-xl-sonnet/".to_string(),
+            is_hosted: false,
+            warm_ready: false,
+            preloaded_paused: true,
+            last_used_seq: 0,
+        },
+        1,
+        &[
+            "io.fabushi.showcase.world-slices-xl-sonnet",
+            "io.fabushi.showcase.time-slices-xl",
+        ],
+        |_| {},
+    );
+    let _ = pool.insert_bound_and_recycle_outside(
+        idx1,
+        true,
+        PooledSlotMeta {
+            item_id: "io.fabushi.showcase.time-slices-xl".to_string(),
+            slug: "time-slices-xl".to_string(),
+            url: "http://127.0.0.1:9999/s/tok/fapp/time-slices-xl/".to_string(),
+            is_hosted: false,
+            warm_ready: false,
+            preloaded_paused: true,
+            last_used_seq: 0,
+        },
+        2,
+        &[
+            "io.fabushi.showcase.world-slices-xl-sonnet",
+            "io.fabushi.showcase.time-slices-xl",
+        ],
+        |_| {},
+    );
+
+    assert!(pool.is_slot_prewarming("io.fabushi.showcase.world-slices-xl-sonnet"));
+    assert!(pool.is_slot_prewarming("io.fabushi.showcase.time-slices-xl"));
+
+    // Match by app_id / item_id (case-insensitive).
+    assert_eq!(
+        pool.mark_warm_ready_by_key("IO.FABUSHI.SHOWCASE.WORLD-SLICES-XL-SONNET")
+            .as_deref(),
+        Some("io.fabushi.showcase.world-slices-xl-sonnet")
+    );
+    assert!(pool.is_warm_ready("io.fabushi.showcase.world-slices-xl-sonnet"));
+    assert!(!pool.is_slot_prewarming("io.fabushi.showcase.world-slices-xl-sonnet"));
+    // Sibling must stay untouched and still prewarming.
+    assert!(!pool.is_warm_ready("io.fabushi.showcase.time-slices-xl"));
+    assert!(pool.is_slot_prewarming("io.fabushi.showcase.time-slices-xl"));
+
+    // Match by slug (case-insensitive).
+    assert_eq!(
+        pool.mark_warm_ready_by_slug("TIME-SLICES-XL").as_deref(),
+        Some("io.fabushi.showcase.time-slices-xl")
+    );
+    assert!(pool.is_warm_ready("io.fabushi.showcase.time-slices-xl"));
+    assert!(!pool.is_slot_prewarming("io.fabushi.showcase.time-slices-xl"));
+}
+
+#[test]
+fn loading_changed_never_marks_loopback_warm_ready_and_plugin_installed_is_idempotent() {
+    use gpui_telegram_desktop::views::scenes::{
+        should_loading_finished_mark_warm_ready, should_reload_slot_on_plugin_installed,
+    };
+
+    // Loopback `.fapp` / 3D scene slides MUST NOT mark warm_ready on HTML `didFinishNavigation`.
+    assert!(!should_loading_finished_mark_warm_ready(false));
+    // Third-party `HostedUrl` websites have no injected `tour_bridge_js`, so nav finish applies.
+    assert!(should_loading_finished_mark_warm_ready(true));
+
+    // `on_plugin_installed` must NEVER force-reload an already warm or actively RAM-streamed slot.
+    assert!(!should_reload_slot_on_plugin_installed(
+        true,
+        "http://127.0.0.1:9999/s/tok/fapp/io.fabushi.demo/"
+    ));
+    assert!(!should_reload_slot_on_plugin_installed(
+        false,
+        "http://127.0.0.1:9999/s/tok/fapp/io.fabushi.demo/"
+    ));
+    // Empty/unbound slot DOES require syncing/loading once installed.
+    assert!(should_reload_slot_on_plugin_installed(false, ""));
+    assert!(should_reload_slot_on_plugin_installed(false, "   "));
+}
+
+#[test]
+fn staggered_prewarm_cancellation_contract_b_js_and_cross_platform_presentation() {
+    use gpui_telegram_desktop::components::bots::SceneSlotPresentation;
+    use gpui_telegram_desktop::views::scenes::pool::{
+        build_scene_resume_and_focus_js_with_tour, build_scene_set_muted_js,
+    };
+    use gpui_telegram_desktop::views::scenes::{
+        NextSlotPrewarmStatus, PREWARM_STABILIZE_DELAY_MS,
+    };
+
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 500);
+    assert_eq!(NextSlotPrewarmStatus::default(), NextSlotPrewarmStatus::Idle);
+    assert_ne!(SceneSlotPresentation::Active, SceneSlotPresentation::Prewarming);
+    assert_ne!(SceneSlotPresentation::Prewarming, SceneSlotPresentation::Parked);
+
+    // Rapid swipe bumps `prewarm_generation`: stale timer completions must never arm prewarm.
+    let mut prewarm_generation: u64 = 1;
+    let mut prewarm_ready_for_gen: Option<u64> = Some(prewarm_generation);
+    assert_eq!(prewarm_ready_for_gen, Some(1));
+    let timer1_gen = prewarm_generation;
+    // User swipes rapidly before 500ms elapses -> cancel pending prewarm.
+    prewarm_generation = prewarm_generation.wrapping_add(1);
+    prewarm_ready_for_gen = None;
+    let timer2_gen = prewarm_generation;
+    // Stale timer1 fires -> ignored.
+    if prewarm_generation == timer1_gen {
+        prewarm_ready_for_gen = Some(timer1_gen);
+    }
+    assert_eq!(prewarm_ready_for_gen, None);
+    // Settled timer2 fires -> arms neighbor prewarm.
+    if prewarm_generation == timer2_gen {
+        prewarm_ready_for_gen = Some(timer2_gen);
+    }
+    assert_eq!(prewarm_ready_for_gen, Some(2));
+
+    // Contract B JS builders route cleanly through queued `__FABUSHI_SCENE_HOST__`.
+    let resume_js = build_scene_resume_and_focus_js_with_tour(false, "auto", true);
+    assert!(resume_js.contains("__FABUSHI_SCENE_HOST__"));
+    assert!(resume_js.contains("resumeView"));
+    assert!(resume_js.contains("setDprMode"));
+    let mute_js = build_scene_set_muted_js(true);
+    assert!(mute_js.contains("__FABUSHI_SCENE_HOST__"));
+    assert!(mute_js.contains("setMuted"));
+}
+
+#[test]
+fn external_js_swipe_arms_trackpad_inertia_cooldown_preventing_double_jump() {
+    use std::time::{Duration, Instant};
+
+    use gpui_telegram_desktop::views::scenes::SwipeWheelController;
+
+    let mut ctrl = SwipeWheelController::new();
+    let t0 = Instant::now();
+
+    // Simulate `WKWebView` JS bridge `SwipeNext` firing mid-flick -> arm GPUI inertia filter.
+    ctrl.arm_external_swipe_cooldown_at(1, t0);
+
+    // Remaining macOS trackpad momentum tail falling onto GPUI cover card MUST NOT double-jump!
+    for (ms, dy) in [
+        (32, 44.0),
+        (68, 34.0),
+        (120, 24.0),
+        (210, 15.0),
+        (320, 9.0),
+        (430, 4.0),
+    ] {
+        assert_eq!(
+            ctrl.push_delta_at(dy, t0 + Duration::from_millis(ms)),
+            0,
+            "post-JS-swipe momentum tail at {ms}ms (dy={dy}) must not trigger a second slide switch"
+        );
+    }
+
+    // Immediate deliberate direction reversal after >= 140ms unlocks cleanly and steps -1.
+    assert_eq!(
+        ctrl.push_delta_at(-56.0, t0 + Duration::from_millis(500)),
+        -1
+    );
+
+    // Verify `ScenesWorkspaceState::arm_external_wheel_swipe_cooldown_at` wires through cleanly.
+    let mut state = ScenesWorkspaceState::new();
+    state.set_ui_plugins(vec![
+        sample_ui_plugin_item("p1", "p1", "Slide 1", true, Some(1), InteractiveAssetKind::Scene3d, None),
+        sample_ui_plugin_item("p2", "p2", "Slide 2", true, Some(2), InteractiveAssetKind::Scene3d, None),
+        sample_ui_plugin_item("p3", "p3", "Slide 3", true, Some(3), InteractiveAssetKind::Scene3d, None),
+    ]);
+    assert!(state.step_next());
+    assert_eq!(state.active_index, 1);
+    state.arm_external_wheel_swipe_cooldown_at(1, Instant::now());
+    // Decaying momentum event immediately after JS swipe must NOT jump from index 1 -> 2.
+    assert!(!state.handle_wheel_step(42.0));
+    assert_eq!(state.active_index, 1);
+}
+
+

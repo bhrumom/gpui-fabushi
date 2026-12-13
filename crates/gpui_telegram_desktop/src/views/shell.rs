@@ -7291,7 +7291,11 @@ impl Render for AppShell {
             .track_focus(&self.focus_handle)
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 this.yield_embedded_miniapp_focus_to_host("host_mouse_down", cx);
-                this.restore_native_host_focus(window);
+                let keep_scenes_native_focus = this.active_panel == ActiveWorkspacePanel::Scenes
+                    && this.should_native_webview_own_keyboard(cx);
+                if !keep_scenes_native_focus {
+                    this.restore_native_host_focus(window);
+                }
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 let mut changed = false;

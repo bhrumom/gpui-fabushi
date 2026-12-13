@@ -288,7 +288,7 @@ pub fn prepare_scene_html_with_options(
 
     let head_insert_pos = find_head_open_end(html)
         .or_else(|| find_ascii_ignore_case(html, "</head>"))
-        .or_else(|| extra_head.and_then(|_| find_ascii_ignore_case(html, "<body")))
+        .or_else(|| find_ascii_ignore_case(html, "<body"))
         .or_else(|| extra_head.map(|_| 0usize));
 
     let host_bridge = build_scene_host_bridge_script(bridge_cfg);
@@ -513,5 +513,27 @@ mod tests {
         assert!(out.contains(r#"poster="https://example.com/poster.jpg""#));
         assert!(out.contains("Wave Garden &lt;4:5&gt;"));
         assert!(out.contains("window.__FABUSHI_SCENE_HOST__"));
+    }
+
+    #[test]
+    fn prepare_places_early_command_queue_before_body_even_without_head() {
+        let no_head = "<!doctype html><html><body><script>window.booted=true;</script></body></html>";
+        let out = prepare_scene_html_for_runtime_with_options(
+            no_head,
+            "/s/tok/vendor/three@0.180.0/three.module.js",
+            "/s/tok/events",
+            "no-head-scene",
+            true,
+            SceneInteractionMode::Browse,
+            true,
+            true,
+            SceneDprMode::Auto,
+        );
+        let shim_pos = out.find("window.__FABUSHI_CMD_QUEUE__").unwrap();
+        let body_script_pos = out.find("window.booted=true;").unwrap();
+        let full_bridge_pos = out.rfind("window.__FABUSHI_SCENE_HOST__ = hostApi").unwrap();
+        let body_close_pos = out.rfind("</body>").unwrap();
+        assert!(shim_pos < body_script_pos, "early shim must precede <body> scripts");
+        assert!(body_script_pos < full_bridge_pos && full_bridge_pos < body_close_pos);
     }
 }

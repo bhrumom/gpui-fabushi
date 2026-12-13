@@ -834,9 +834,16 @@ pub(super) fn render_douyin_bottom_caption_bar(
         super::pool::extract_keycap_chips(item.controls_hint(), is_keyboard_game, lang)
     };
 
-    let perf_badge_label = match live_fps {
-        Some(fps) if fps > 0 => format!("{} · {fps} FPS", perf_tier.localized_label(lang)),
-        _ => perf_tier.localized_label(lang).to_string(),
+    let perf_badge_label = if !ws.state.scene_ready {
+        format!(
+            "{} · {}",
+            perf_tier.localized_label(lang),
+            tr_str(lang, "加载中...", "Loading...")
+        )
+    } else if let Some(fps) = live_fps.filter(|&v| v > 0) {
+        format!("{} · {fps} FPS", perf_tier.localized_label(lang))
+    } else {
+        perf_tier.localized_label(lang).to_string()
     };
 
     let preview_line = if !item.description.trim().is_empty() {

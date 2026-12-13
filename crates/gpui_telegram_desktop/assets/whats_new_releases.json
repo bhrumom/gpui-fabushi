@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.63.0",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面重构 Fabushi「刷一刷」macOS 原生渲染管线为抖音级固定 3 槽零抖动合成器（`SceneSlotPresentation::Active / Prewarming / Parked`）：每槽绑定独立非持久化 `WKWebsiteDataStore` 实现真正 `WebContent` 进程隔离与零跨槽 GC 竞争，并启用 `WKInactiveSchedulingPolicyNone` 与零点击媒体播放许可；所有尺寸与显隐切换均在禁用隐式动画的 `CATransaction` 中延迟至 GPUI 绘制后（`window.defer`）执行，彻底消除滑屏时创建/销毁 `WKWebView`、`addSubview:` 重排与 `(0, 0, 1280, 800)` 错位闪跳。",
+            "升级多文件 `.fapp` 单次往返（Single-RTT）压缩包极速挂载与 `~/.fabushi/cache/scenes` 有界持久化本地磁盘缓存（256 MiB LRU、原子落盘、SHA-256 自愈校验与 `If-None-Match` / `304` 条件复用）：200 文件级 3D 世界（如 `lanternfall.fapp`）由 ~195 次串行请求降至 1 次拉取，并新增活跃/前后屏 RAM LRU 钉住保护、缓存先于全量扫描（`fapp_serve`）及服务端 SQLite/哈希 `spawn_blocking` 卸载。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复「刷一刷」滑屏出现 macOS 旋转等待光标、整窗抖动、触控板惯性二次连跳与「下屏已预热」虚假绿标问题：杜绝 `canvas::paint()` 内同步 AppKit 变更与主线程封面解码/磁盘安装阻塞；引入 500ms 稳态错峰预热与单活跃 GPU 不变量，仅在 `window.ready` / `window.READY` 完成、加载遮罩（如 `SHAPING EIGHT WORLDS`）真正淡出且连续渲染 3 帧真实画面后才上报 `first_frame_ready` 并静默停泊，同时移除加载阶段的虚假 `60 FPS` 显示。",
+            "彻底修复音频破音与必须点击后才开始自动漫游/播放的问题：在 `<head>` 预注入早期命令队列与抗破音 `AudioContext` 音频总线（强制 `latencyHint: 'playback'`、主增益 + 软限幅器 `DynamicsCompressorNode`、20–25ms 平滑淡入淡出、静音/停泊拦截 `AudioContext.prototype.resume()` 及原生非空完成块防 WebKit 空指针崩溃）；严格按停泊旧屏 → 尺寸激活 → 媒体状态 → 焦点 → `resumeView` 顺序切换，修复 `play_button` 双向开关二次误暂停与 `director_api` / `hotkey` 驱动识别，实现滑入即播、丝滑自动漫游。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Redesigned the Fabushi Swipe Feed macOS native compositor into a zero-jitter fixed 3-slot recycling pool (`SceneSlotPresentation::Active / Prewarming / Parked`): each slot gets an isolated non-persistent `WKWebsiteDataStore` for dedicated `WebContent` process & GC isolation, `WKInactiveSchedulingPolicyNone` on macOS 14+, and click-free media playback; all bounds and layer transitions run post-paint via `window.defer` inside disabled-actions `CATransaction`s with zero `WKWebView` recreate, zero `addSubview:` churn, and zero `(0, 0, 1280, 800)` frame flashes.",
+            "Accelerated multi-file `.fapp` loading with single-RTT ZIP bulk hydration (`<= 16 MiB` + singleflight upgrade) and a bounded `256 MiB` persistent local disk cache (`~/.fabushi/cache/scenes` with atomic writes, SHA-256 self-healing, and `If-None-Match` / `304` revalidation): reduces 200-file worlds (such as `lanternfall.fapp`) from ~195 sequential RTTs to 1 RTT, paired with active/neighbor RAM LRU pinning, cache-before-scan HTML serving, and `spawn_blocking` offload for multi-MB HTML rewriting and server SQLite/SHA-256 hot paths."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated macOS spinning wait cursors, whole-window swipe jitter, trackpad inertia double-jumps, and premature \"Next slide pre-warmed\" badges: moved cover decoding and flagship `.fapp` installation completely off the UI thread, armed momentum cooldowns on JS-bridge swipes, enforced a 500ms staggered prewarm stabilization window (single active WebGL/AudioContext invariant), gated `first_frame_ready` strictly on True Visual Ready (module settle + `window.ready`/`READY` + loading overlays such as `SHAPING EIGHT WORLDS` dismissed + 3 real post-ready frames), and removed fake `60 FPS` readings during loading screens.",
+            "Fixed WebAudio crackling/pops and scenes failing to auto-tour until manually clicked: added an early `<head>` host command queue so `resumeView` is never dropped on multi-MB pages, upgraded `AudioContext` `latencyHint` to `'playback'` with a master `GainNode` + `DynamicsCompressorNode` soft limiter, 20–25ms fade ramps, mute-safe `AudioContext.prototype.resume()` gating, parked interval pausing, and a non-null WebKit media completion block; enforced deterministic activation ordering and fixed toggle `#play` double-click pauses and `director_api` / `hotkey` driver detection for instant zero-click auto-tour playback."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.62.4",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.4",

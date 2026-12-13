@@ -13,8 +13,9 @@ pub mod state;
 pub mod workspace;
 
 pub use pool::{
-    LiveStagePool, MAX_LIVE_POOL_SLOTS, PooledSlotMeta, ScenePerfTier, StageSlot,
-    SwipeWheelController,
+    LiveStagePool, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus, PREWARM_STABILIZE_DELAY_MS,
+    PooledSlotMeta, ScenePerfTier, StageSlot, SwipeWheelController,
+    should_loading_finished_mark_warm_ready, should_reload_slot_on_plugin_installed,
 };
 pub use state::{
     DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS, ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem,

@@ -728,50 +728,6 @@ pub async fn apps_catalog_list(
     headers: HeaderMap,
     Query(query): Query<AppsCatalogQuery>,
 ) -> Response {
-    if let Err(err) = state.db.seed_flagship_fapp_if_absent() {
-        tracing::warn!(
-            phase = "fapp_catalog_seed",
-            error = %err,
-            "Lazy flagship .fapp seed failed"
-        );
-    }
-
-    let catalog_query_key = format!(
-        "q={}|cat={}|plat={}|tier={}|dist={}|ch={}|ui={:?}|swipe={:?}",
-        query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
-        query.category.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
-        query.platform.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
-        query.trust_tier.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
-        query
-            .distribution_kind
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase(),
-        query.channel.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
-        query.has_ui,
-        query.swipe_feed,
-    );
-    let catalog_state_fp = state.db.get_fapp_catalog_state_fingerprint().ok();
-    if let Some(ref db_fp) = catalog_state_fp {
-        let cache_key: CatalogCacheKey = (db_fp.clone(), catalog_query_key.clone());
-        if let Some((cached_json, cached_etag)) = server_catalog_cache().lock().get(&cache_key) {
-            if if_none_match_matches(&headers, &cached_etag) {
-                return with_etag_and_cache(
-                    StatusCode::NOT_MODIFIED.into_response(),
-                    &cached_etag,
-                    CATALOG_CACHE_CONTROL,
-                );
-            }
-            let mut resp = (StatusCode::OK, cached_json).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            return with_etag_and_cache(resp, &cached_etag, CATALOG_CACHE_CONTROL);
-        }
-    }
-
     let dist_filter = match query
         .distribution_kind
         .as_deref()
@@ -796,28 +752,6 @@ pub async fn apps_catalog_list(
         },
         None => None,
     };
-
-    let rows = match state.db.list_published_fapp_packages_meta(dist_filter) {
-        Ok(r) => r,
-        Err(err) => return map_store_err(err),
-    };
-
-    let mut grouped: BTreeMap<String, Vec<FappPackageMeta>> = BTreeMap::new();
-    for row in rows {
-        grouped.entry(row.app_id.clone()).or_default().push(row);
-    }
-
-    let q_filter = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let cat_filter = query
-        .category
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let platform_filter = match query
         .platform
         .as_deref()
@@ -867,168 +801,259 @@ pub async fn apps_catalog_list(
         None => None,
     };
 
-    let requested_channel = parse_catalog_channel(query.channel.as_deref());
-    let repo_meta_map = state
-        .db
-        .get_app_repo_catalog_metadata_map()
-        .unwrap_or_default();
-    let publisher_ids: Vec<i64> = grouped
-        .values()
-        .flat_map(|vs| vs.iter().map(|v| v.publisher_user_id))
-        .collect();
-    let publisher_profiles = state.db.lookup_publisher_profiles(&publisher_ids);
+    let catalog_query_key = format!(
+        "q={}|cat={}|plat={}|tier={}|dist={}|ch={}|ui={:?}|swipe={:?}",
+        query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        query
+            .category
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        query
+            .platform
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        query
+            .trust_tier
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        query
+            .distribution_kind
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        query
+            .channel
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        query.has_ui,
+        query.swipe_feed,
+    );
 
-    let mut ranked_items: Vec<(AppCatalogItemDto, i64)> = grouped
-        .into_iter()
-        .filter_map(|(app_id, versions)| {
-            let newest_pub_ms = versions
-                .iter()
-                .map(|v| v.published_at_ms)
-                .max()
-                .unwrap_or(0);
-            build_catalog_item(
-                versions,
-                false,
-                repo_meta_map.get(&app_id),
-                requested_channel,
-                &publisher_profiles,
-            )
-            .map(|item| (item, newest_pub_ms))
-        })
-        .filter(|(item, _)| {
-            if let Some(want_ui) = query.has_ui {
-                if item.has_ui != want_ui {
-                    return false;
-                }
-            }
-            if let Some(want_swipe) = query.swipe_feed {
-                if item.is_swipe_feed_eligible() != want_swipe {
-                    return false;
-                }
-            }
-            if let Some(cat) = cat_filter {
-                if !miniapp_category_matches_filter(&item.category, cat) {
-                    return false;
-                }
-            }
-            if let Some(plat) = platform_filter {
-                if !item.platforms.contains(&plat) {
-                    return false;
-                }
-            }
-            if let Some(tier) = tier_filter {
-                if item.trust_tier != tier {
-                    return false;
-                }
-            }
-            if let Some(ref q) = q_filter {
-                let hosted_extra = item
-                    .hosted_web
-                    .as_ref()
-                    .map(|hw| format!("{} {}", hw.canonical_origin, hw.launch_url))
-                    .unwrap_or_default();
-                let listing_extra = item
-                    .listing
-                    .as_ref()
-                    .map(|l| {
-                        format!(
-                            "{} {}",
-                            l.tagline.as_deref().unwrap_or(""),
-                            l.tags.join(" ")
-                        )
-                    })
-                    .unwrap_or_default();
-                let haystack = format!(
-                    "{} {} {} {} {} {} {}",
-                    item.id.to_ascii_lowercase(),
-                    item.slug.to_ascii_lowercase(),
-                    item.name.to_ascii_lowercase(),
-                    item.description.to_ascii_lowercase(),
-                    item.category.to_ascii_lowercase(),
-                    hosted_extra.to_ascii_lowercase(),
-                    listing_extra.to_ascii_lowercase(),
-                );
-                if !haystack.contains(q.as_str()) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-
-    ranked_items.sort_by(|(a, a_pub), (b, b_pub)| {
-        b.trust_tier
-            .trust_rank()
-            .cmp(&a.trust_tier.trust_rank())
-            .then_with(|| b.install_count.cmp(&a.install_count))
-            .then_with(|| b_pub.cmp(a_pub))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let items: Vec<AppCatalogItemDto> = ranked_items.into_iter().map(|(item, _)| item).collect();
-
-    let mut fp = String::new();
-    for item in &items {
-        fp.push_str(&item.id);
-        fp.push('@');
-        fp.push_str(&item.version);
-        fp.push(':');
-        fp.push_str(&item.sha256);
-        fp.push(':');
-        fp.push_str(&item.install_count.to_string());
-        fp.push(':');
-        fp.push_str(item.distribution_kind.as_str());
-        fp.push(':');
-        fp.push_str(&item.status);
-        fp.push(':');
-        fp.push_str(item.active_channel.as_deref().unwrap_or(""));
-        fp.push(':');
-        fp.push_str(item.beta_version.as_deref().unwrap_or(""));
-        fp.push(':');
-        fp.push_str(item.repository_url.as_deref().unwrap_or(""));
-        fp.push(':');
-        fp.push_str(if item.allow_remix { "1" } else { "0" });
-        fp.push(':');
-        fp.push_str(if item.domain_verified { "1" } else { "0" });
-        fp.push(':');
-        fp.push_str(item.verified_domain.as_deref().unwrap_or(""));
-        fp.push(':');
-        fp.push_str(item.publisher_username.as_deref().unwrap_or(""));
-        fp.push(':');
-        fp.push_str(if item.has_ui { "1" } else { "0" });
-        if let Some(ref interactive) = item.interactive {
-            fp.push(':');
-            fp.push_str(interactive.asset_kind.as_str());
+    let state_bg = Arc::clone(&state);
+    let loaded = tokio::task::spawn_blocking(move || {
+        if let Err(err) = state_bg.db.seed_flagship_fapp_if_absent() {
+            tracing::warn!(
+                phase = "fapp_catalog_seed",
+                error = %err,
+                "Lazy flagship .fapp seed failed"
+            );
         }
-        if let Some(ref badge) = item.review_badge {
-            fp.push(':');
-            fp.push_str(&badge.overall_score.to_string());
+
+        let catalog_state_fp = state_bg.db.get_fapp_catalog_state_fingerprint().ok();
+        if let Some(ref db_fp) = catalog_state_fp {
+            let cache_key: CatalogCacheKey = (db_fp.clone(), catalog_query_key.clone());
+            if let Some(cached) = server_catalog_cache().lock().get(&cache_key) {
+                return Ok::<(Bytes, String), Response>(cached);
+            }
         }
-        fp.push('\n');
-    }
-    let etag = format!("\"fapp-catalog-{}\"", &sha256_hex(fp.as_bytes())[..24]);
-    let resp_payload = AppCatalogResponse {
-        schema_version: 1,
-        etag: etag.clone(),
-        items,
-    };
-    let json_bytes = match serde_json::to_vec(&resp_payload) {
-        Ok(b) => Bytes::from(b),
+
+        let rows = state_bg
+            .db
+            .list_published_fapp_packages_meta(dist_filter)
+            .map_err(map_store_err)?;
+
+        let mut grouped: BTreeMap<String, Vec<FappPackageMeta>> = BTreeMap::new();
+        for row in rows {
+            grouped.entry(row.app_id.clone()).or_default().push(row);
+        }
+
+        let q_filter = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let cat_filter = query
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let requested_channel = parse_catalog_channel(query.channel.as_deref());
+        let repo_meta_map = state_bg
+            .db
+            .get_app_repo_catalog_metadata_map()
+            .unwrap_or_default();
+        let publisher_ids: Vec<i64> = grouped
+            .values()
+            .flat_map(|vs| vs.iter().map(|v| v.publisher_user_id))
+            .collect();
+        let publisher_profiles = state_bg.db.lookup_publisher_profiles(&publisher_ids);
+
+        let mut ranked_items: Vec<(AppCatalogItemDto, i64)> = grouped
+            .into_iter()
+            .filter_map(|(app_id, versions)| {
+                let newest_pub_ms = versions
+                    .iter()
+                    .map(|v| v.published_at_ms)
+                    .max()
+                    .unwrap_or(0);
+                build_catalog_item(
+                    versions,
+                    false,
+                    repo_meta_map.get(&app_id),
+                    requested_channel,
+                    &publisher_profiles,
+                )
+                .map(|item| (item, newest_pub_ms))
+            })
+            .filter(|(item, _)| {
+                if let Some(want_ui) = query.has_ui {
+                    if item.has_ui != want_ui {
+                        return false;
+                    }
+                }
+                if let Some(want_swipe) = query.swipe_feed {
+                    if item.is_swipe_feed_eligible() != want_swipe {
+                        return false;
+                    }
+                }
+                if let Some(cat) = cat_filter {
+                    if !miniapp_category_matches_filter(&item.category, cat) {
+                        return false;
+                    }
+                }
+                if let Some(plat) = platform_filter {
+                    if !item.platforms.contains(&plat) {
+                        return false;
+                    }
+                }
+                if let Some(tier) = tier_filter {
+                    if item.trust_tier != tier {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = q_filter {
+                    let hosted_extra = item
+                        .hosted_web
+                        .as_ref()
+                        .map(|hw| format!("{} {}", hw.canonical_origin, hw.launch_url))
+                        .unwrap_or_default();
+                    let listing_extra = item
+                        .listing
+                        .as_ref()
+                        .map(|l| {
+                            format!(
+                                "{} {}",
+                                l.tagline.as_deref().unwrap_or(""),
+                                l.tags.join(" ")
+                            )
+                        })
+                        .unwrap_or_default();
+                    let haystack = format!(
+                        "{} {} {} {} {} {} {}",
+                        item.id.to_ascii_lowercase(),
+                        item.slug.to_ascii_lowercase(),
+                        item.name.to_ascii_lowercase(),
+                        item.description.to_ascii_lowercase(),
+                        item.category.to_ascii_lowercase(),
+                        hosted_extra.to_ascii_lowercase(),
+                        listing_extra.to_ascii_lowercase(),
+                    );
+                    if !haystack.contains(q.as_str()) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        ranked_items.sort_by(|(a, a_pub), (b, b_pub)| {
+            b.trust_tier
+                .trust_rank()
+                .cmp(&a.trust_tier.trust_rank())
+                .then_with(|| b.install_count.cmp(&a.install_count))
+                .then_with(|| b_pub.cmp(a_pub))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let items: Vec<AppCatalogItemDto> = ranked_items.into_iter().map(|(item, _)| item).collect();
+
+        let mut fp = String::new();
+        for item in &items {
+            fp.push_str(&item.id);
+            fp.push('@');
+            fp.push_str(&item.version);
+            fp.push(':');
+            fp.push_str(&item.sha256);
+            fp.push(':');
+            fp.push_str(&item.install_count.to_string());
+            fp.push(':');
+            fp.push_str(item.distribution_kind.as_str());
+            fp.push(':');
+            fp.push_str(&item.status);
+            fp.push(':');
+            fp.push_str(item.active_channel.as_deref().unwrap_or(""));
+            fp.push(':');
+            fp.push_str(item.beta_version.as_deref().unwrap_or(""));
+            fp.push(':');
+            fp.push_str(item.repository_url.as_deref().unwrap_or(""));
+            fp.push(':');
+            fp.push_str(if item.allow_remix { "1" } else { "0" });
+            fp.push(':');
+            fp.push_str(if item.domain_verified { "1" } else { "0" });
+            fp.push(':');
+            fp.push_str(item.verified_domain.as_deref().unwrap_or(""));
+            fp.push(':');
+            fp.push_str(item.publisher_username.as_deref().unwrap_or(""));
+            fp.push(':');
+            fp.push_str(if item.has_ui { "1" } else { "0" });
+            if let Some(ref interactive) = item.interactive {
+                fp.push(':');
+                fp.push_str(interactive.asset_kind.as_str());
+            }
+            if let Some(ref badge) = item.review_badge {
+                fp.push(':');
+                fp.push_str(&badge.overall_score.to_string());
+            }
+            fp.push('\n');
+        }
+        let etag = format!("\"fapp-catalog-{}\"", &sha256_hex(fp.as_bytes())[..24]);
+        let resp_payload = AppCatalogResponse {
+            schema_version: 1,
+            etag: etag.clone(),
+            items,
+        };
+        let json_bytes = serde_json::to_vec(&resp_payload)
+            .map(Bytes::from)
+            .map_err(|err| {
+                err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "catalog_serialize_failed",
+                    &format!("Failed serializing catalog response: {err}"),
+                )
+            })?;
+        if let Some(db_fp) = catalog_state_fp {
+            let size = json_bytes.len();
+            server_catalog_cache().lock().insert(
+                (db_fp, catalog_query_key),
+                (json_bytes.clone(), etag.clone()),
+                size,
+            );
+        }
+        Ok((json_bytes, etag))
+    })
+    .await;
+
+    let (json_bytes, etag) = match loaded {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(resp)) => return resp,
         Err(_) => {
-            return with_etag_and_cache(
-                (StatusCode::OK, Json(resp_payload)).into_response(),
-                &etag,
-                CATALOG_CACHE_CONTROL,
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog_load_failed",
+                "Catalog query task failed",
             );
         }
     };
-    if let Some(db_fp) = catalog_state_fp {
-        let size = json_bytes.len();
-        server_catalog_cache().lock().insert(
-            (db_fp, catalog_query_key),
-            (json_bytes.clone(), etag.clone()),
-            size,
-        );
-    }
 
     if if_none_match_matches(&headers, &etag) {
         return with_etag_and_cache(
@@ -1064,54 +1089,73 @@ pub async fn apps_catalog_get(
             &format!("Invalid reverse-DNS app_id `{app_id}`"),
         );
     }
-    if app_id == FLAGSHIP_APP_ID {
-        let _ = state.db.seed_flagship_fapp_if_absent();
-    }
-    let all_versions = match state.db.list_fapp_package_versions_meta(&app_id) {
-        Ok(v) => v,
-        Err(err) => return map_store_err(err),
-    };
-    let owner_uid = all_versions
-        .iter()
-        .min_by_key(|v| v.published_at_ms)
-        .map(|v| v.publisher_user_id)
-        .unwrap_or(0);
-    let can_view_non_published = auth.as_ref().is_some_and(|caller| {
-        (owner_uid > 0 && caller.user_id.0 as i64 == owner_uid)
-            || caller_is_admin(&state, caller.user_id)
-    });
-    let versions: Vec<FappPackageMeta> = if can_view_non_published {
-        all_versions
-    } else {
-        all_versions
-            .into_iter()
-            .filter(|v| {
-                v.status == APP_STATUS_PUBLISHED
-                    && v.visibility != gpui_telegram_proto::ContentVisibility::Private
-                    && v.moderation_status.as_deref() != Some("taken_down")
-            })
-            .collect()
-    };
-
+    let caller_uid = auth.as_ref().map(|c| c.user_id);
     let requested_channel = parse_catalog_channel(query.channel.as_deref());
-    let repo_meta = state
-        .db
-        .get_app_repo_catalog_metadata(&app_id)
-        .unwrap_or_default();
-    let publisher_ids: Vec<i64> = versions.iter().map(|v| v.publisher_user_id).collect();
-    let publisher_profiles = state.db.lookup_publisher_profiles(&publisher_ids);
-    let Some(item) = build_catalog_item(
-        versions,
-        true,
-        Some(&repo_meta),
-        requested_channel,
-        &publisher_profiles,
-    ) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "app_not_found",
-            &format!("App `{app_id}` was not found in the Fabushi catalog"),
-        );
+    let state_bg = Arc::clone(&state);
+    let app_id_bg = app_id.clone();
+
+    let loaded = tokio::task::spawn_blocking(move || {
+        if app_id_bg == FLAGSHIP_APP_ID {
+            let _ = state_bg.db.seed_flagship_fapp_if_absent();
+        }
+        let all_versions = state_bg
+            .db
+            .list_fapp_package_versions_meta(&app_id_bg)
+            .map_err(map_store_err)?;
+        let owner_uid = all_versions
+            .iter()
+            .min_by_key(|v| v.published_at_ms)
+            .map(|v| v.publisher_user_id)
+            .unwrap_or(0);
+        let can_view_non_published = caller_uid.is_some_and(|uid| {
+            (owner_uid > 0 && uid.0 as i64 == owner_uid) || caller_is_admin(&state_bg, uid)
+        });
+        let versions: Vec<FappPackageMeta> = if can_view_non_published {
+            all_versions
+        } else {
+            all_versions
+                .into_iter()
+                .filter(|v| {
+                    v.status == APP_STATUS_PUBLISHED
+                        && v.visibility != gpui_telegram_proto::ContentVisibility::Private
+                        && v.moderation_status.as_deref() != Some("taken_down")
+                })
+                .collect()
+        };
+
+        let repo_meta = state_bg
+            .db
+            .get_app_repo_catalog_metadata(&app_id_bg)
+            .unwrap_or_default();
+        let publisher_ids: Vec<i64> = versions.iter().map(|v| v.publisher_user_id).collect();
+        let publisher_profiles = state_bg.db.lookup_publisher_profiles(&publisher_ids);
+        let Some(item) = build_catalog_item(
+            versions,
+            true,
+            Some(&repo_meta),
+            requested_channel,
+            &publisher_profiles,
+        ) else {
+            return Err(err_resp(
+                StatusCode::NOT_FOUND,
+                "app_not_found",
+                &format!("App `{app_id_bg}` was not found in the Fabushi catalog"),
+            ));
+        };
+        Ok::<AppCatalogItemDto, Response>(item)
+    })
+    .await;
+
+    let item = match loaded {
+        Ok(Ok(item)) => item,
+        Ok(Err(resp)) => return resp,
+        Err(_) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog_detail_failed",
+                "Catalog detail task failed",
+            );
+        }
     };
 
     let cache_control = if item.status == APP_STATUS_PUBLISHED
@@ -1166,6 +1210,13 @@ pub async fn apps_catalog_get(
 // 2b. GET /api/v1/fabushi/apps/packages/{app_id}/cover
 // ---------------------------------------------------------------------------
 
+struct ResolvedCoverTarget {
+    version: String,
+    sha256: String,
+    clean_rel: String,
+    cache_control: &'static str,
+}
+
 pub async fn apps_packages_cover(
     OptionalAuth(auth): OptionalAuth,
     State(state): State<Arc<AppState>>,
@@ -1179,158 +1230,179 @@ pub async fn apps_packages_cover(
             &format!("Invalid reverse-DNS app_id `{app_id}`"),
         );
     }
-    if app_id == FLAGSHIP_APP_ID {
-        let _ = state.db.seed_flagship_fapp_if_absent();
-    }
-    let all_versions = match state.db.list_fapp_package_versions_meta(&app_id) {
-        Ok(v) => v,
-        Err(err) => return map_store_err(err),
-    };
-    let owner_uid = all_versions
-        .iter()
-        .min_by_key(|v| v.published_at_ms)
-        .map(|v| v.publisher_user_id)
-        .unwrap_or(0);
-    let can_view_non_published = auth.as_ref().is_some_and(|caller| {
-        (owner_uid > 0 && caller.user_id.0 as i64 == owner_uid)
-            || caller_is_admin(&state, caller.user_id)
-    });
-    let mut versions: Vec<FappPackageMeta> = if can_view_non_published {
-        all_versions
-    } else {
-        all_versions
-            .into_iter()
-            .filter(|v| {
-                v.status == APP_STATUS_PUBLISHED
-                    && v.visibility != gpui_telegram_proto::ContentVisibility::Private
-                    && v.moderation_status.as_deref() != Some("taken_down")
-            })
-            .collect()
-    };
-    if versions.is_empty() {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "app_not_found",
-            &format!("App `{app_id}` was not found"),
-        );
-    }
-    sort_versions_desc(&mut versions);
-    let repo_meta = state
-        .db
-        .get_app_repo_catalog_metadata(&app_id)
-        .unwrap_or_default();
-    let selected = repo_meta
-        .active_stable_version
-        .as_deref()
-        .and_then(|sv| versions.iter().find(|v| v.version == sv))
-        .unwrap_or(&versions[0]);
-    if selected.distribution_kind == AppDistributionKind::HostedUrl {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "cover_not_found",
-            &format!("App `{app_id}` is a hostedUrl app without an embedded cover asset"),
-        );
-    }
-    if matches!(
-        selected.status.as_str(),
-        APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
-    ) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "app_unavailable",
-            &format!("App `{app_id}` is unavailable"),
-        );
-    }
+    let caller_uid = auth.as_ref().map(|c| c.user_id);
+    let state_meta = Arc::clone(&state);
+    let app_id_meta = app_id.clone();
 
-    // Parse manifest & validate cover_asset BEFORE reading multi-MB package BLOB from SQLite.
-    let manifest: FabushiAppManifestV1 = match serde_json::from_str(&selected.manifest_json) {
-        Ok(m) => m,
-        Err(_) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "invalid_manifest",
-                "Failed to parse package manifest",
-            );
+    let resolved_res = tokio::task::spawn_blocking(move || {
+        if app_id_meta == FLAGSHIP_APP_ID {
+            let _ = state_meta.db.seed_flagship_fapp_if_absent();
         }
-    };
-    let Some(raw_cover_rel) = manifest
-        .interactive
-        .as_ref()
-        .and_then(|i| i.cover_asset.as_deref())
-        .or(manifest.icon.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "cover_not_found",
-            &format!("App `{app_id}` does not declare a bundled cover asset"),
-        );
-    };
-    let clean_rel = match validate_safe_archive_rel_path(raw_cover_rel) {
-        Ok(p) => p,
-        Err(_) => {
-            return err_resp(
+        let all_versions = state_meta
+            .db
+            .list_fapp_package_versions_meta(&app_id_meta)
+            .map_err(map_store_err)?;
+        let owner_uid = all_versions
+            .iter()
+            .min_by_key(|v| v.published_at_ms)
+            .map(|v| v.publisher_user_id)
+            .unwrap_or(0);
+        let can_view_non_published = caller_uid.is_some_and(|uid| {
+            (owner_uid > 0 && uid.0 as i64 == owner_uid) || caller_is_admin(&state_meta, uid)
+        });
+        let mut versions: Vec<FappPackageMeta> = if can_view_non_published {
+            all_versions
+        } else {
+            all_versions
+                .into_iter()
+                .filter(|v| {
+                    v.status == APP_STATUS_PUBLISHED
+                        && v.visibility != gpui_telegram_proto::ContentVisibility::Private
+                        && v.moderation_status.as_deref() != Some("taken_down")
+                })
+                .collect()
+        };
+        if versions.is_empty() {
+            return Err(err_resp(
+                StatusCode::NOT_FOUND,
+                "app_not_found",
+                &format!("App `{app_id_meta}` was not found"),
+            ));
+        }
+        sort_versions_desc(&mut versions);
+        let repo_meta = state_meta
+            .db
+            .get_app_repo_catalog_metadata(&app_id_meta)
+            .unwrap_or_default();
+        let selected = repo_meta
+            .active_stable_version
+            .as_deref()
+            .and_then(|sv| versions.iter().find(|v| v.version == sv))
+            .unwrap_or(&versions[0]);
+        if selected.distribution_kind == AppDistributionKind::HostedUrl {
+            return Err(err_resp(
+                StatusCode::NOT_FOUND,
+                "cover_not_found",
+                &format!("App `{app_id_meta}` is a hostedUrl app without an embedded cover asset"),
+            ));
+        }
+        if matches!(
+            selected.status.as_str(),
+            APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
+        ) {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "app_unavailable",
+                &format!("App `{app_id_meta}` is unavailable"),
+            ));
+        }
+
+        // Parse manifest & validate cover_asset BEFORE reading multi-MB package BLOB from SQLite.
+        let manifest: FabushiAppManifestV1 = serde_json::from_str(&selected.manifest_json)
+            .map_err(|_| {
+                err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid_manifest",
+                    "Failed to parse package manifest",
+                )
+            })?;
+        let Some(raw_cover_rel) = manifest
+            .interactive
+            .as_ref()
+            .and_then(|i| i.cover_asset.as_deref())
+            .or(manifest.icon.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(err_resp(
+                StatusCode::NOT_FOUND,
+                "cover_not_found",
+                &format!("App `{app_id_meta}` does not declare a bundled cover asset"),
+            ));
+        };
+        let clean_rel = validate_safe_archive_rel_path(raw_cover_rel).map_err(|_| {
+            err_resp(
                 StatusCode::NOT_FOUND,
                 "cover_not_found",
                 "Declared cover asset path is invalid",
+            )
+        })?;
+        let cache_control =
+            if selected.status == APP_STATUS_PUBLISHED && !selected.visibility.is_private() {
+                COVER_CACHE_CONTROL
+            } else {
+                PRIVATE_NO_STORE_CACHE_CONTROL
+            };
+        Ok::<ResolvedCoverTarget, Response>(ResolvedCoverTarget {
+            version: selected.version.clone(),
+            sha256: selected.sha256.clone(),
+            clean_rel,
+            cache_control,
+        })
+    })
+    .await;
+
+    let target = match resolved_res {
+        Ok(Ok(t)) => t,
+        Ok(Err(resp)) => return resp,
+        Err(_) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cover_meta_failed",
+                "Cover metadata query task failed",
             );
         }
-    };
-
-    let cache_control = if selected.status == APP_STATUS_PUBLISHED
-        && !selected.visibility.is_private()
-    {
-        COVER_CACHE_CONTROL
-    } else {
-        PRIVATE_NO_STORE_CACHE_CONTROL
     };
 
     let cover_cache_key: CoverCacheKey = (
         app_id.clone(),
-        selected.version.clone(),
-        selected.sha256.clone(),
-        clean_rel.clone(),
+        target.version.clone(),
+        target.sha256.clone(),
+        target.clean_rel.clone(),
     );
     let cached = if let Some(hit) = server_cover_cache().lock().get(&cover_cache_key) {
         hit
     } else {
         let blob_cache_key: BlobCacheKey = (
             app_id.clone(),
-            selected.version.clone(),
-            selected.sha256.clone(),
+            target.version.clone(),
+            target.sha256.clone(),
         );
         let cached_pkg_bytes = server_package_blob_cache().lock().get(&blob_cache_key);
         let state_bg = Arc::clone(&state);
         let app_id_bg = app_id.clone();
-        let version_bg = selected.version.clone();
-        let rel_bg = clean_rel.clone();
+        let version_bg = target.version.clone();
+        let rel_bg = target.clean_rel.clone();
         let load_res = tokio::task::spawn_blocking(move || {
             let max_probe = (MAX_COVER_ASSET_BYTES as usize).saturating_add(1);
-            if let Some(pkg_bytes) = cached_pkg_bytes {
-                let extracted =
-                    extract_single_zip_entry_bounded(&pkg_bytes, &rel_bg, max_probe);
-                return Ok::<Option<Vec<u8>>, FappStoreError>(extracted);
-            }
-            let blob = state_bg
-                .db
-                .get_fapp_package_blob(&app_id_bg, &version_bg)?
-                .ok_or_else(|| {
-                    FappStoreError::NotFound(format!("Package `{app_id_bg}@{version_bg}` not found"))
-                })?;
-            let extracted =
-                extract_single_zip_entry_bounded(&blob.package_bytes, &rel_bg, max_probe);
-            Ok::<Option<Vec<u8>>, FappStoreError>(extracted)
+            let extracted = if let Some(pkg_bytes) = cached_pkg_bytes {
+                extract_single_zip_entry_bounded(&pkg_bytes, &rel_bg, max_probe)
+            } else {
+                let blob = state_bg
+                    .db
+                    .get_fapp_package_blob(&app_id_bg, &version_bg)?
+                    .ok_or_else(|| {
+                        FappStoreError::NotFound(format!(
+                            "Package `{app_id_bg}@{version_bg}` not found"
+                        ))
+                    })?;
+                extract_single_zip_entry_bounded(&blob.package_bytes, &rel_bg, max_probe)
+            };
+            let hashed = extracted.map(|bytes| {
+                let etag = format!("\"fapp-cover-{}\"", &sha256_hex(&bytes)[..24]);
+                (bytes, etag)
+            });
+            Ok::<Option<(Vec<u8>, String)>, FappStoreError>(hashed)
         })
         .await;
 
-        let cover_bytes = match load_res {
-            Ok(Ok(Some(bytes))) => bytes,
+        let (cover_bytes, etag) = match load_res {
+            Ok(Ok(Some(pair))) => pair,
             Ok(Ok(None)) => {
                 return err_resp(
                     StatusCode::NOT_FOUND,
                     "cover_not_found",
-                    &format!("Cover asset `{clean_rel}` not found inside package"),
+                    &format!("Cover asset `{}` not found inside package", target.clean_rel),
                 );
             }
             Ok(Err(FappStoreError::NotFound(msg))) => {
@@ -1352,8 +1424,7 @@ pub async fn apps_packages_cover(
                 "Cover asset exceeds maximum allowed size",
             );
         }
-        let etag = format!("\"fapp-cover-{}\"", &sha256_hex(&cover_bytes)[..24]);
-        let mime = infer_mime_type(&clean_rel);
+        let mime = infer_mime_type(&target.clean_rel);
         let entry = CachedCoverEntry {
             bytes: Bytes::from(cover_bytes),
             mime,
@@ -1370,7 +1441,7 @@ pub async fn apps_packages_cover(
         return with_etag_and_cache(
             StatusCode::NOT_MODIFIED.into_response(),
             &cached.etag,
-            cache_control,
+            target.cache_control,
         );
     }
 
@@ -1383,7 +1454,143 @@ pub async fn apps_packages_cover(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    with_etag_and_cache(resp, &cached.etag, cache_control)
+    with_etag_and_cache(resp, &cached.etag, target.cache_control)
+}
+
+/// Shared blocking-pool metadata, visibility, and entitlement check for hot package download
+/// and asset stream endpoints so concurrent Swipe Feed prefetches never stall Tokio workers.
+async fn load_verified_package_meta_offloaded(
+    state: Arc<AppState>,
+    caller_uid: Option<gpui_telegram_core::types::UserId>,
+    app_id: String,
+    version: String,
+    is_stream: bool,
+) -> Result<(FappPackageMeta, Option<FabushiAppManifestV1>, bool), Response> {
+    tokio::task::spawn_blocking(move || {
+        if app_id == FLAGSHIP_APP_ID {
+            let _ = state.db.seed_flagship_fapp_if_absent();
+        }
+        let meta = match state.db.get_fapp_package_meta(&app_id, &version) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                return Err(err_resp(
+                    StatusCode::NOT_FOUND,
+                    "package_not_found",
+                    &format!("Package `{app_id}@{version}` not found"),
+                ));
+            }
+            Err(err) => return Err(map_store_err(err)),
+        };
+
+        if meta.distribution_kind == AppDistributionKind::HostedUrl {
+            return Err(if is_stream {
+                err_resp(
+                    StatusCode::NOT_FOUND,
+                    "stream_not_available",
+                    &format!(
+                        "App `{app_id}` is a hostedUrl app without streamable archive assets"
+                    ),
+                )
+            } else {
+                err_resp(
+                    StatusCode::NOT_FOUND,
+                    "hosted_url_no_package",
+                    &format!(
+                        "App `{app_id}` is a hostedUrl web app without a downloadable `.fapp` archive"
+                    ),
+                )
+            });
+        }
+        if matches!(
+            meta.status.as_str(),
+            APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
+        ) {
+            let verb = if is_stream { "streaming" } else { "download" };
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                if meta.status == APP_STATUS_REVOKED {
+                    "app_revoked"
+                } else if meta.status == APP_STATUS_SUSPENDED {
+                    "app_suspended"
+                } else {
+                    "app_quarantined"
+                },
+                &format!(
+                    "Package `{app_id}@{version}` is {} and unavailable for {verb}",
+                    meta.status
+                ),
+            ));
+        }
+        if meta.status != APP_STATUS_PUBLISHED
+            || meta.visibility == gpui_telegram_proto::ContentVisibility::Private
+        {
+            let allowed = caller_uid.is_some_and(|uid| {
+                (meta.publisher_user_id > 0 && uid.0 as i64 == meta.publisher_user_id)
+                    || caller_is_admin(&state, uid)
+            });
+            if !allowed {
+                return Err(err_resp(
+                    StatusCode::NOT_FOUND,
+                    "package_not_found",
+                    &format!("Package `{app_id}@{version}` not found"),
+                ));
+            }
+        }
+
+        let parsed_manifest = serde_json::from_str::<FabushiAppManifestV1>(&meta.manifest_json).ok();
+        let download_gated = parsed_manifest
+            .as_ref()
+            .and_then(|m| m.monetization.as_ref())
+            .is_some_and(|mon| {
+                mon.require_entitlement_for_download
+                    || matches!(
+                        mon.pricing_model,
+                        gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::OneTime
+                            | gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Subscription
+                    )
+            });
+        if download_gated {
+            let action = if is_stream { "stream" } else { "download" };
+            let Some(uid) = caller_uid else {
+                return Err(err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "auth_required",
+                    &format!("Authentication is required to {action} paid plugin `{app_id}`"),
+                ));
+            };
+            let is_owner_or_admin = (meta.publisher_user_id > 0
+                && uid.0 as i64 == meta.publisher_user_id)
+                || caller_is_admin(&state, uid);
+            if !is_owner_or_admin {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                match state.db.miniapp_get_active_entitlement(&app_id, uid, now_ms) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(err_resp(
+                            StatusCode::PAYMENT_REQUIRED,
+                            "entitlement_required",
+                            &format!(
+                                "An active purchase or subscription is required to {action} `{app_id}@{version}`"
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(crate::routes::miniapp_auth::map_miniapp_store_err(err));
+                    }
+                }
+            }
+        }
+
+        Ok((meta, parsed_manifest, download_gated))
+    })
+    .await
+    .map_err(|_| {
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "package_meta_failed",
+            "Package metadata query task failed",
+        )
+    })?
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,110 +1627,20 @@ pub async fn apps_packages_download(
             &format!("Invalid SemVer `{version}`"),
         );
     }
-    if app_id == FLAGSHIP_APP_ID {
-        let _ = state.db.seed_flagship_fapp_if_absent();
-    }
 
-    // Fetch metadata ONLY first (zero BLOB I/O until auth, entitlement, 304, and RAM cache miss).
-    let meta = match state.db.get_fapp_package_meta(&app_id, version) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "package_not_found",
-                &format!("Package `{app_id}@{version}` not found"),
-            );
-        }
-        Err(err) => return map_store_err(err),
-    };
-
-    if meta.distribution_kind == AppDistributionKind::HostedUrl {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "hosted_url_no_package",
-            &format!("App `{app_id}` is a hostedUrl web app without a downloadable `.fapp` archive"),
-        );
-    }
-    if matches!(
-        meta.status.as_str(),
-        APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
-    ) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            if meta.status == APP_STATUS_REVOKED {
-                "app_revoked"
-            } else if meta.status == APP_STATUS_SUSPENDED {
-                "app_suspended"
-            } else {
-                "app_quarantined"
-            },
-            &format!(
-                "Package `{app_id}@{version}` is {} and unavailable for download",
-                meta.status
-            ),
-        );
-    }
-    if meta.status != APP_STATUS_PUBLISHED
-        || meta.visibility == gpui_telegram_proto::ContentVisibility::Private
+    // Fetch metadata ONLY first off Tokio workers (zero BLOB I/O until auth, entitlement, 304, and RAM cache miss).
+    let (meta, _parsed_manifest, download_gated) = match load_verified_package_meta_offloaded(
+        Arc::clone(&state),
+        auth.as_ref().map(|c| c.user_id),
+        app_id.clone(),
+        version.to_string(),
+        false,
+    )
+    .await
     {
-        let allowed = auth.as_ref().is_some_and(|caller| {
-            (meta.publisher_user_id > 0 && caller.user_id.0 as i64 == meta.publisher_user_id)
-                || caller_is_admin(&state, caller.user_id)
-        });
-        if !allowed {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "package_not_found",
-                &format!("Package `{app_id}@{version}` not found"),
-            );
-        }
-    }
-
-    let parsed_manifest = serde_json::from_str::<FabushiAppManifestV1>(&meta.manifest_json).ok();
-    let download_gated = parsed_manifest
-        .as_ref()
-        .and_then(|m| m.monetization.as_ref())
-        .is_some_and(|mon| {
-            mon.require_entitlement_for_download
-                || matches!(
-                    mon.pricing_model,
-                    gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::OneTime
-                        | gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Subscription
-                )
-        });
-    if download_gated {
-        let Some(caller) = auth.as_ref() else {
-            return err_resp(
-                StatusCode::UNAUTHORIZED,
-                "auth_required",
-                &format!("Authentication is required to download paid plugin `{app_id}`"),
-            );
-        };
-        let is_owner_or_admin = (meta.publisher_user_id > 0
-            && caller.user_id.0 as i64 == meta.publisher_user_id)
-            || caller_is_admin(&state, caller.user_id);
-        if !is_owner_or_admin {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            match state
-                .db
-                .miniapp_get_active_entitlement(&app_id, caller.user_id, now_ms)
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return err_resp(
-                        StatusCode::PAYMENT_REQUIRED,
-                        "entitlement_required",
-                        &format!(
-                            "An active purchase or subscription is required to download `{app_id}@{version}`"
-                        ),
-                    );
-                }
-                Err(err) => {
-                    return crate::routes::miniapp_auth::map_miniapp_store_err(err);
-                }
-            }
-        }
-    }
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
 
     let download_cache_control = if !download_gated
         && meta.status == APP_STATUS_PUBLISHED
@@ -1684,112 +1801,19 @@ async fn serve_apps_stream_asset(
             &format!("Invalid package version `{clean_version}`"),
         );
     }
-    if clean_app_id == FLAGSHIP_APP_ID {
-        let _ = state.db.seed_flagship_fapp_if_absent();
-    }
 
-    let meta = match state
-        .db
-        .get_fapp_package_meta(&clean_app_id, &clean_version)
+    let (meta, parsed_manifest, download_gated) = match load_verified_package_meta_offloaded(
+        Arc::clone(&state),
+        auth.as_ref().map(|c| c.user_id),
+        clean_app_id.clone(),
+        clean_version.clone(),
+        true,
+    )
+    .await
     {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "package_not_found",
-                &format!("Package `{clean_app_id}@{clean_version}` not found"),
-            );
-        }
-        Err(err) => return map_store_err(err),
+        Ok(res) => res,
+        Err(resp) => return resp,
     };
-
-    if meta.distribution_kind == AppDistributionKind::HostedUrl {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "stream_not_available",
-            &format!("App `{clean_app_id}` is a hostedUrl app without streamable archive assets"),
-        );
-    }
-    if matches!(
-        meta.status.as_str(),
-        APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
-    ) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            if meta.status == APP_STATUS_REVOKED {
-                "app_revoked"
-            } else if meta.status == APP_STATUS_SUSPENDED {
-                "app_suspended"
-            } else {
-                "app_quarantined"
-            },
-            &format!(
-                "Package `{clean_app_id}@{clean_version}` is {} and unavailable for streaming",
-                meta.status
-            ),
-        );
-    }
-    if meta.status != APP_STATUS_PUBLISHED
-        || meta.visibility == gpui_telegram_proto::ContentVisibility::Private
-    {
-        let allowed = auth.as_ref().is_some_and(|caller| {
-            (meta.publisher_user_id > 0 && caller.user_id.0 as i64 == meta.publisher_user_id)
-                || caller_is_admin(&state, caller.user_id)
-        });
-        if !allowed {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "package_not_found",
-                &format!("Package `{clean_app_id}@{clean_version}` not found"),
-            );
-        }
-    }
-
-    let parsed_manifest = serde_json::from_str::<FabushiAppManifestV1>(&meta.manifest_json).ok();
-    let download_gated = parsed_manifest
-        .as_ref()
-        .and_then(|m| m.monetization.as_ref())
-        .is_some_and(|mon| {
-            mon.require_entitlement_for_download
-                || matches!(
-                    mon.pricing_model,
-                    gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::OneTime
-                        | gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Subscription
-                )
-        });
-    if download_gated {
-        let Some(caller) = auth.as_ref() else {
-            return err_resp(
-                StatusCode::UNAUTHORIZED,
-                "auth_required",
-                &format!("Authentication is required to stream paid plugin `{clean_app_id}`"),
-            );
-        };
-        let is_owner_or_admin = (meta.publisher_user_id > 0
-            && caller.user_id.0 as i64 == meta.publisher_user_id)
-            || caller_is_admin(&state, caller.user_id);
-        if !is_owner_or_admin {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            match state
-                .db
-                .miniapp_get_active_entitlement(&clean_app_id, caller.user_id, now_ms)
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return err_resp(
-                        StatusCode::PAYMENT_REQUIRED,
-                        "entitlement_required",
-                        &format!(
-                            "An active purchase or subscription is required to stream `{clean_app_id}@{clean_version}`"
-                        ),
-                    );
-                }
-                Err(err) => {
-                    return crate::routes::miniapp_auth::map_miniapp_store_err(err);
-                }
-            }
-        }
-    }
 
     let web_index_raw = parsed_manifest
         .as_ref()
@@ -1900,20 +1924,26 @@ async fn serve_apps_stream_asset(
                         FappStoreError::NotFound(format!("Package `{aid_bg}@{ver_bg}` not found"))
                     })?;
                 if !verify_bytes_sha256_ct(&blob.package_bytes, &expected_sha) {
-                    return Ok::<(Option<(String, Vec<u8>)>, Option<Bytes>, bool), FappStoreError>(
-                        (None, None, false),
-                    );
+                    return Ok::<
+                        (Option<(String, Vec<u8>, String)>, Option<Bytes>, bool),
+                        FappStoreError,
+                    >((None, None, false));
                 }
                 (Bytes::from(blob.package_bytes), true)
             };
-            let mut found: Option<(String, Vec<u8>)> = None;
+            let mut found: Option<(String, Vec<u8>, String)> = None;
             for cand in &cands_bg {
                 if let Some(bytes) = extract_single_zip_entry_bounded(&pkg_bytes, cand, max_probe) {
-                    found = Some((cand.clone(), bytes));
+                    let asset_sha = if bytes.len() <= MAX_STREAM_ASSET_BYTES {
+                        sha256_hex(&bytes)
+                    } else {
+                        String::new()
+                    };
+                    found = Some((cand.clone(), bytes, asset_sha));
                     break;
                 }
             }
-            Ok::<(Option<(String, Vec<u8>)>, Option<Bytes>, bool), FappStoreError>((
+            Ok::<(Option<(String, Vec<u8>, String)>, Option<Bytes>, bool), FappStoreError>((
                 found,
                 newly_loaded.then_some(pkg_bytes),
                 true,
@@ -1950,7 +1980,7 @@ async fn serve_apps_stream_asset(
                 .insert(blob_cache_key, pkg_bytes, sz);
         }
 
-        let Some((resolved_rel, asset_bytes)) = found_opt else {
+        let Some((resolved_rel, asset_bytes, asset_sha)) = found_opt else {
             return err_resp(
                 StatusCode::NOT_FOUND,
                 "asset_not_found",
@@ -1965,7 +1995,6 @@ async fn serve_apps_stream_asset(
             );
         }
 
-        let asset_sha = sha256_hex(&asset_bytes);
         let mime = infer_mime_type(&resolved_rel);
         let entry = CachedStreamAssetEntry {
             bytes: Bytes::from(asset_bytes),

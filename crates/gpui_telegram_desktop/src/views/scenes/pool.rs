@@ -6,11 +6,44 @@ use std::time::Instant;
 /// Maximum simultaneously warm live WebView / CEF tab slots (`N-1`, `N`, `N+1`).
 pub const MAX_LIVE_POOL_SLOTS: usize = 3;
 
+/// Stabilization window (ms) after active slide `N` reaches True Visual Ready before prewarming
+/// neighbor `N+1`, ensuring active WebGL + WebAudio gets 100% GPU/CPU during boot and swipes.
+pub const PREWARM_STABILIZE_DELAY_MS: u64 = 500;
+
 /// Cumulative vertical scroll threshold (in logical pixels) required to trigger one slide switch.
 pub const SWIPE_WHEEL_THRESHOLD_PX: f32 = 40.0;
 
 /// Minimum quiet gap (ms) after which a trackpad momentum gesture is considered finished.
 pub const SWIPE_INERTIA_GAP_RESET_MS: u128 = 150;
+
+/// Honest pre-warm lifecycle state of the upcoming (`N+1`) slide for top-bar UI telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NextSlotPrewarmStatus {
+    /// Stagger delay has not elapsed yet or `N+1` is not eligible for live prewarming.
+    #[default]
+    Idle,
+    /// `N+1` is actively rendering invisibly in `Prewarming` presentation toward True Visual Ready.
+    Prewarming,
+    /// `N+1` reached True Visual Ready (`FirstFrameReady`) and is parked at 0% GPU/audio.
+    Ready,
+}
+
+/// Returns `true` ONLY when `WkWebViewEvent::LoadingChanged { is_loading: false }` may mark a
+/// slot `warm_ready`. Third-party `HostedUrl` websites have no injected `tour_bridge_js` and rely
+/// on navigation finish; all loopback `.fapp`/scene slides MUST wait for True Visual Ready
+/// (`SceneBridgeEventKind::FirstFrameReady`) so `"下屏已预热"` never fires on loading bars.
+#[inline]
+pub const fn should_loading_finished_mark_warm_ready(is_hosted: bool) -> bool {
+    is_hosted
+}
+
+/// Returns `true` when `on_plugin_installed` should trigger a fresh stage sync/load. If the
+/// active pool slot is already warm or actively loading a valid URL (e.g., already streamed from
+/// RAM), returning `false` avoids a disruptive mid-playback reload storm.
+#[inline]
+pub fn should_reload_slot_on_plugin_installed(slot_warm_ready: bool, slot_url: &str) -> bool {
+    !slot_warm_ready && slot_url.trim().is_empty()
+}
 
 /// Performance / devicePixelRatio tier passed to the loopback scene runtime (`?dpr=auto|turbo|crisp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -69,18 +102,23 @@ pub struct PooledSlotMeta {
 /// One warm pooled live WebView / CEF tab slot.
 #[derive(Debug)]
 pub struct StageSlot<H> {
+    pub slot_idx: usize,
+    pub is_prewarming: bool,
     pub meta: PooledSlotMeta,
     pub handle: H,
 }
 
-/// Generic 3-slot (`prev / active / next`) LRU recycler pool for macOS `EmbeddedWkWebView`
+/// Generic 3-slot (`prev / active / next`) fixed-handle recycler pool for macOS `EmbeddedWkWebView`
 /// instances and Linux/Windows `CefEngineHost` tab IDs (`u64`).
 ///
-/// Keeping slots outside `[N-1, N, N+1]` evicted prevents WebGL VRAM exhaustion across 100+ swipes
-/// while ensuring `N -> N+1` and `N -> N-1` switches are instant `<16ms` visibility flips.
+/// Loopback handles evicted outside `[N-1, N, N+1]` are parked & recycled into `recycled` rather
+/// than destroyed/recreated on swipe, eliminating macOS `WKWebView` allocation stalls while keeping
+/// at most 3 OS views alive across 100+ swipes.
 #[derive(Debug)]
 pub struct LiveStagePool<H> {
     slots: Vec<StageSlot<H>>,
+    recycled: Vec<(usize, H)>,
+    next_slot_idx: usize,
     seq: u64,
     max_slots: usize,
 }
@@ -93,10 +131,13 @@ impl<H> Default for LiveStagePool<H> {
 
 impl<H> LiveStagePool<H> {
     pub fn new(max_slots: usize) -> Self {
+        let cap = max_slots.max(1);
         Self {
-            slots: Vec::with_capacity(max_slots.max(1)),
+            slots: Vec::with_capacity(cap),
+            recycled: Vec::with_capacity(cap),
+            next_slot_idx: 0,
             seq: 0,
-            max_slots: max_slots.max(1),
+            max_slots: cap,
         }
     }
 
@@ -113,6 +154,28 @@ impl<H> LiveStagePool<H> {
         self.slots.is_empty()
     }
 
+    pub fn recycled_count(&self) -> usize {
+        self.recycled.len()
+    }
+
+    pub fn total_allocated_handles(&self) -> usize {
+        self.slots.len() + self.recycled.len()
+    }
+
+    pub fn allocate_slot_idx(&mut self) -> usize {
+        let idx = self.next_slot_idx;
+        self.next_slot_idx = self.next_slot_idx.wrapping_add(1);
+        idx
+    }
+
+    pub fn take_recycled_handle(&mut self) -> Option<(usize, H)> {
+        self.recycled.pop()
+    }
+
+    pub fn push_recycled_handle(&mut self, slot_idx: usize, handle: H) {
+        self.recycled.push((slot_idx, handle));
+    }
+
     pub fn contains_item(&self, item_id: &str) -> bool {
         self.slots.iter().any(|s| s.meta.item_id == item_id)
     }
@@ -125,24 +188,57 @@ impl<H> LiveStagePool<H> {
         self.slots.iter_mut().find(|s| s.meta.item_id == item_id)
     }
 
+    pub fn get_by_slot_idx(&self, slot_idx: usize) -> Option<&StageSlot<H>> {
+        self.slots.iter().find(|s| s.slot_idx == slot_idx)
+    }
+
+    pub fn get_mut_by_slot_idx(&mut self, slot_idx: usize) -> Option<&mut StageSlot<H>> {
+        self.slots.iter_mut().find(|s| s.slot_idx == slot_idx)
+    }
+
+    pub fn get_recycled_mut_by_slot_idx(&mut self, slot_idx: usize) -> Option<&mut H> {
+        self.recycled
+            .iter_mut()
+            .find_map(|(idx, handle)| (*idx == slot_idx).then_some(handle))
+    }
+
+    pub fn is_slot_idx_alive(&self, slot_idx: usize) -> bool {
+        self.slots.iter().any(|s| s.slot_idx == slot_idx)
+            || self.recycled.iter().any(|(idx, _)| *idx == slot_idx)
+    }
+
     pub fn is_warm_ready(&self, item_id: &str) -> bool {
         self.get(item_id).is_some_and(|s| s.meta.warm_ready)
     }
 
-    /// Marks the pooled slot matching `slug` (case-insensitive) as `warm_ready = true`
-    /// and returns its `item_id` when found.
-    pub fn mark_warm_ready_by_slug(&mut self, slug: &str) -> Option<String> {
-        let needle = slug.trim();
+    pub fn is_slot_prewarming(&self, item_id: &str) -> bool {
+        self.get(item_id)
+            .is_some_and(|s| s.is_prewarming && !s.meta.warm_ready)
+    }
+
+    /// Marks the pooled slot matching `key` (`item_id`, `app_id`, or `slug`, case-insensitive)
+    /// as `warm_ready = true` and `is_prewarming = false`, returning its `item_id` when found.
+    pub fn mark_warm_ready_by_key(&mut self, key: &str) -> Option<String> {
+        let needle = key.trim();
         if needle.is_empty() {
             return None;
         }
         for slot in &mut self.slots {
-            if slot.meta.slug.eq_ignore_ascii_case(needle) {
+            if slot.meta.item_id.eq_ignore_ascii_case(needle)
+                || slot.meta.slug.eq_ignore_ascii_case(needle)
+            {
                 slot.meta.warm_ready = true;
+                slot.is_prewarming = false;
                 return Some(slot.meta.item_id.clone());
             }
         }
         None
+    }
+
+    /// Marks the pooled slot matching `slug` (or `item_id`/`app_id`, case-insensitive) as
+    /// `warm_ready = true` and returns its `item_id` when found.
+    pub fn mark_warm_ready_by_slug(&mut self, slug: &str) -> Option<String> {
+        self.mark_warm_ready_by_key(slug)
     }
 
     /// Updates `last_used_seq` for `item_id` so LRU eviction keeps recently visited slides.
@@ -176,9 +272,74 @@ impl<H> LiveStagePool<H> {
         if let Some(pos) = self.slots.iter().position(|s| s.meta.item_id == meta.item_id) {
             evicted.push(self.slots.remove(pos));
         }
-        self.slots.push(StageSlot { meta, handle });
+        let slot_idx = self.allocate_slot_idx();
+        let is_prewarming = meta.preloaded_paused && !meta.warm_ready;
+        self.slots.push(StageSlot {
+            slot_idx,
+            is_prewarming,
+            meta,
+            handle,
+        });
         evicted.extend(self.evict_outside(keep_ids));
         evicted
+    }
+
+    /// Recycles loopback slots outside `keep_ids` (and LRU overflow beyond `max_slots`) into
+    /// `self.recycled` by invoking `on_recycle` instead of destroying their OS handles.
+    /// Isolated third-party `is_hosted` slots are never recycled and are returned for teardown.
+    pub fn recycle_outside<F>(&mut self, keep_ids: &[&str], mut on_recycle: F) -> Vec<StageSlot<H>>
+    where
+        F: FnMut(&mut StageSlot<H>),
+    {
+        let evicted = self.evict_outside(keep_ids);
+        let mut to_destroy = Vec::new();
+        for mut slot in evicted {
+            if !slot.meta.is_hosted {
+                slot.is_prewarming = false;
+                on_recycle(&mut slot);
+                self.recycled.push((slot.slot_idx, slot.handle));
+            } else {
+                to_destroy.push(slot);
+            }
+        }
+        to_destroy
+    }
+
+    /// Inserts a bound slot carrying a fixed `slot_idx` (either newly allocated or popped via
+    /// [`Self::take_recycled_handle`]), recycling any non-hosted displaced slots outside `keep_ids`.
+    /// Returns any isolated `is_hosted` slots that must be destroyed.
+    pub fn insert_bound_and_recycle_outside<F>(
+        &mut self,
+        slot_idx: usize,
+        is_prewarming: bool,
+        mut meta: PooledSlotMeta,
+        handle: H,
+        keep_ids: &[&str],
+        mut on_recycle: F,
+    ) -> Vec<StageSlot<H>>
+    where
+        F: FnMut(&mut StageSlot<H>),
+    {
+        let mut to_destroy = Vec::new();
+        meta.last_used_seq = self.next_seq();
+        if let Some(pos) = self.slots.iter().position(|s| s.meta.item_id == meta.item_id) {
+            let mut old = self.slots.remove(pos);
+            if !old.meta.is_hosted {
+                old.is_prewarming = false;
+                on_recycle(&mut old);
+                self.recycled.push((old.slot_idx, old.handle));
+            } else {
+                to_destroy.push(old);
+            }
+        }
+        self.slots.push(StageSlot {
+            slot_idx,
+            is_prewarming,
+            meta,
+            handle,
+        });
+        to_destroy.extend(self.recycle_outside(keep_ids, on_recycle));
+        to_destroy
     }
 
     /// Evicts any slot whose `item_id` is not listed in `keep_ids`, then trims to `max_slots`
@@ -209,9 +370,23 @@ impl<H> LiveStagePool<H> {
         evicted
     }
 
-    /// Drains and returns all live slots (used when destroying or leaving workspace).
+    /// Drains and returns all active bound slots.
     pub fn evict_all(&mut self) -> Vec<StageSlot<H>> {
         std::mem::take(&mut self.slots)
+    }
+
+    /// Drains and returns EVERY handle owned by the pool (both bound slots and recycled spares)
+    /// for final teardown when the workspace is dropped.
+    pub fn drain_all_handles(&mut self) -> Vec<H> {
+        let mut out: Vec<H> = self.slots.drain(..).map(|s| s.handle).collect();
+        out.extend(self.recycled.drain(..).map(|(_, h)| h));
+        out
+    }
+
+    pub fn for_each_recycled_mut(&mut self, mut f: impl FnMut(usize, &mut H)) {
+        for (idx, handle) in &mut self.recycled {
+            f(*idx, handle);
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &StageSlot<H>> {
@@ -249,6 +424,24 @@ impl SwipeWheelController {
         self.last_event_at = None;
         self.awaiting_inertia_end = false;
         self.min_abs_since_switch = f32::MAX;
+    }
+
+    /// Arms the momentum-tail filter when an external surface (e.g. `WKWebView` JS bridge
+    /// `SwipeNext`/`SwipePrev`) switches slides mid-flick, preventing decaying macOS trackpad
+    /// inertia events falling onto GPUI chrome/loading overlays from triggering a second switch.
+    pub fn arm_external_swipe_cooldown(&mut self, dir: i8) {
+        self.arm_external_swipe_cooldown_at(dir, Instant::now());
+    }
+
+    /// Deterministic timestamped variant of [`Self::arm_external_swipe_cooldown`] for tests.
+    pub fn arm_external_swipe_cooldown_at(&mut self, dir: i8, now: Instant) {
+        let step = if dir >= 0 { 1 } else { -1 };
+        self.accum_dy = 0.0;
+        self.last_event_at = Some(now);
+        self.last_switch_at = Some(now);
+        self.last_switch_dir = step;
+        self.awaiting_inertia_end = true;
+        self.min_abs_since_switch = 48.0;
     }
 
     /// Feeds a vertical wheel delta (`dy > 0` = scroll down -> next item, `dy < 0` = prev item)
@@ -415,14 +608,22 @@ pub const SCENE_FOCUS_JS: &str = "try{if(window.__FABUSHI_SCENE_HOST__&&typeof w
 /// JavaScript command to explicitly release WebGL GPU contexts right before evicting a pooled slide.
 pub const SCENE_RELEASE_WEBGL_JS: &str = "try{if(window.__FABUSHI_SCENE_HOST__&&typeof window.__FABUSHI_SCENE_HOST__.suspend==='function'){window.__FABUSHI_SCENE_HOST__.suspend();}document.querySelectorAll('canvas').forEach(function(c){try{var g=c.getContext('webgl2')||c.getContext('webgl');var ext=g&&g.getExtension('WEBGL_lose_context');if(ext)ext.loseContext();}catch(_){}});}catch(_){}";
 
-/// Builds the JS command to resume a pre-warmed slide with current mute & DPR settings and focus.
-pub fn build_scene_resume_and_focus_js(muted: bool, dpr_mode: &str) -> String {
-    let muted_lit = if muted { "true" } else { "false" };
+/// Builds the JS command to resume a pre-warmed slide with current mute, auto-tour, DPR, and focus.
+pub fn build_scene_resume_and_focus_js_with_tour(
+    muted: bool,
+    dpr_mode: &str,
+    auto_tour: bool,
+) -> String {
+    let resume_stmt = fabushi_harness::scenes::scene_resume_view_js(muted, auto_tour);
     let dpr_lit = serde_json::to_string(dpr_mode).unwrap_or_else(|_| "\"auto\"".to_string());
     format!(
-        "try{{var h=window.__FABUSHI_SCENE_HOST__;if(h){{if(typeof h.setMuted==='function')h.setMuted({muted_lit});else h.command({mute_cmd});if(typeof h.setDprMode==='function')h.setDprMode({dpr_lit});if(typeof h.resumeView==='function')h.resumeView();else h.command('resume_view');if(typeof h.focus==='function')h.focus();}}else{{window.focus();}}}}catch(_){{}}",
-        mute_cmd = if muted { "'mute'" } else { "'unmute'" }
+        "try{{{resume_stmt};var h=window.__FABUSHI_SCENE_HOST__;if(h){{if(typeof h.setDprMode==='function')h.setDprMode({dpr_lit});if(typeof h.focus==='function')h.focus();}}else{{window.focus();}}}}catch(_){{}}"
     )
+}
+
+/// Builds the JS command to resume a pre-warmed slide with current mute & DPR settings and focus.
+pub fn build_scene_resume_and_focus_js(muted: bool, dpr_mode: &str) -> String {
+    build_scene_resume_and_focus_js_with_tour(muted, dpr_mode, true)
 }
 
 /// Builds the JS command to update adaptive DPR tier on the active slide.
@@ -433,13 +634,9 @@ pub fn build_scene_set_dpr_js(dpr_mode: &str) -> String {
     )
 }
 
-/// Builds the JS command to apply mute state on the active slide.
+/// Builds the JS command to apply mute state on the active slide via the Contract B queued bridge.
 pub fn build_scene_set_muted_js(muted: bool) -> String {
-    let muted_lit = if muted { "true" } else { "false" };
-    let cmd = if muted { "mute" } else { "unmute" };
-    format!(
-        "try{{var h=window.__FABUSHI_SCENE_HOST__;if(h){{if(typeof h.setMuted==='function')h.setMuted({muted_lit});else h.command('{cmd}');}}}}catch(_){{}}"
-    )
+    fabushi_harness::scenes::scene_set_muted_js(muted)
 }
 
 /// Appends runtime playback query params (`muted`, `preload`, `dpr`) to a loopback scene/.fapp URL.

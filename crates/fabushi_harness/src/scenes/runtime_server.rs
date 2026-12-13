@@ -23,17 +23,21 @@ use tokio::sync::{broadcast, oneshot};
 use crate::apps::installer::FabushiAppInstaller;
 use crate::apps::package::{FappVerificationPolicy, sha256_hex};
 
+use super::disk_cache::SceneDiskCache;
 use super::fapp_cache::{
     CachedPreparedHtml, HTML_CACHE_CONTROL, IMMUTABLE_ASSET_CACHE_CONTROL, PreparedHtmlCacheKey,
     PreparedResponseCache, if_none_match_matches, not_modified_response, parse_bool_query,
     security_headers_bytes_response, serve_local_video_file,
 };
 use super::fapp_serve::{
-    FappHostBinding, FappRpcHandler, handle_fapp_rpc, serve_fapp_asset, serve_fapp_cover,
-    serve_fapp_index,
+    FappHostBinding, FappRpcHandler, HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES, handle_fapp_rpc,
+    serve_fapp_asset, serve_fapp_cover, serve_fapp_index,
 };
 use super::fapp_serve_helpers::SceneRuntimeCapability;
-use super::ram_stream::{RamFappMountStore, RamMountedAppSummary, RamStreamMountSpec};
+use super::ram_stream::{
+    RamFappMountStore, RamMountedAppSummary, RamStreamMountSpec, RemoteFappArchiveFetcher,
+    RemoteFappMountRequest,
+};
 use super::runtime_html::{
     SceneInteractionMode, prepare_scene_html_for_runtime_with_options, render_video_stage_html,
 };
@@ -328,10 +332,28 @@ impl LocalSceneRuntimeServer {
         raw_fapp_bytes: &[u8],
         policy: &FappVerificationPolicy,
     ) -> Result<RamMountedAppSummary, String> {
-        self.state
-            .ram_store
-            .mount_ram_fapp_bytes_with_policy(expected_app_id, raw_fapp_bytes, policy)
+        self.state.ram_store.mount_ram_fapp_bytes_with_policy(expected_app_id, raw_fapp_bytes, policy)
     }
+
+    /// Offloads `.fapp` ZIP verification & unpacking into RAM onto `tokio::task::spawn_blocking`.
+    pub async fn mount_ram_fapp_bytes_async(
+        &self,
+        expected_app_id: Option<String>,
+        raw_fapp_bytes: Vec<u8>,
+        policy: FappVerificationPolicy,
+    ) -> Result<RamMountedAppSummary, String> {
+        self.state.ram_store.mount_ram_fapp_bytes_async(expected_app_id, raw_fapp_bytes, policy).await
+    }
+
+    /// Hydrates a remote `.fapp` using disk cache -> single-RTT multi-file ZIP -> stream fallback.
+    pub async fn hydrate_remote_fapp(&self, req: RemoteFappMountRequest) -> Result<RamMountedAppSummary, String> {
+        self.state.ram_store.hydrate_remote_fapp(req).await
+    }
+
+    pub fn set_ram_pinned_apps(&self, app_ids: &[&str]) { self.state.ram_store.set_pinned_apps(app_ids); }
+    pub fn set_remote_fapp_archive_fetcher(&self, fetcher: Option<RemoteFappArchiveFetcher>) { self.state.ram_store.set_archive_fetcher(fetcher); }
+    pub fn set_scene_disk_cache(&self, cache: Option<SceneDiskCache>) { self.state.ram_store.set_disk_cache(cache); }
+    pub fn set_ram_verification_policy(&self, policy: FappVerificationPolicy) { self.state.ram_store.set_verification_policy(policy); }
 
     pub fn has_ram_mounted_app(&self, app_id: &str) -> bool {
         self.state.ram_store.contains(app_id)
@@ -571,12 +593,16 @@ async fn serve_scene(
                 &events_url,
                 &clean,
             );
+            let video_etag = format!("\"scene-video-{}\"", &sha256_hex(html.as_bytes())[..16]);
+            if if_none_match_matches(&req_headers, &video_etag) {
+                return not_modified_response(&video_etag, HTML_CACHE_CONTROL);
+            }
             return security_headers_bytes_response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 Bytes::from(html.into_bytes()),
                 Some(SCENE_LOOPBACK_CSP),
-                None,
+                Some(&video_etag),
                 Some(HTML_CACHE_CONTROL),
             );
         }
@@ -610,17 +636,24 @@ async fn serve_scene(
         );
     }
 
-    let html = prepare_scene_html_for_runtime_with_options(
-        &reg.html_bundle,
-        &vendor_url,
-        &events_url,
-        &clean,
-        autoplay,
-        interaction,
-        muted,
-        preload,
-        dpr,
-    );
+    let html = if reg.html_bundle.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
+        let raw_bundle = reg.html_bundle;
+        let slug_bg = clean.clone();
+        match tokio::task::spawn_blocking(move || {
+            prepare_scene_html_for_runtime_with_options(
+                &raw_bundle, &vendor_url, &events_url, &slug_bg, autoplay, interaction, muted, preload, dpr,
+            )
+        })
+        .await
+        {
+            Ok(rendered) => rendered,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        prepare_scene_html_for_runtime_with_options(
+            &reg.html_bundle, &vendor_url, &events_url, &clean, autoplay, interaction, muted, preload, dpr,
+        )
+    };
     let etag = format!(
         "\"scene-html-{}-{}-{}-{}-{}-{}\"",
         &html_sha256[..html_sha256.len().min(16)],

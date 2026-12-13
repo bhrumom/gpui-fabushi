@@ -39,6 +39,18 @@ pub const MAX_FAPP_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum single directly streamed `.fapp` asset size (16 MiB).
 pub const MAX_FAPP_STREAM_ASSET_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum `.fapp` archive size eligible for single-RTT full package fetch in Swipe Feed (16 MiB).
+pub const MAX_FAPP_SINGLE_RTT_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Result of a conditional HTTP GET request sent with `If-None-Match`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalFetch<T> {
+    /// Server returned `304 Not Modified`; caller's locally cached entry remains valid.
+    NotModified { etag: Option<String> },
+    /// Server returned `200 OK` with a fresh payload.
+    Modified(T),
+}
+
 /// Optional query parameters for `GET /api/v1/fabushi/apps/catalog`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FappCatalogQuery {
@@ -312,7 +324,57 @@ fn is_retryable_fapp_download_reqwest_error(err: &reqwest::Error) -> bool {
         || (err.is_request() && !err.is_builder() && !err.is_redirect())
 }
 
+fn normalize_if_none_match(raw: Option<&str>) -> Result<Option<String>, HttpClientError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 512 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(HttpClientError::Api {
+            status: 400,
+            message: "Invalid If-None-Match ETag header value".to_string(),
+        });
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 impl HttpClient {
+    async fn request_json_if_modified<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<(T, Option<String>)>, HttpClientError> {
+        let inm = normalize_if_none_match(if_none_match)?;
+        let client = self.client.clone();
+        let url = self.endpoint_url(path);
+        let bearer = token.map(str::to_string);
+        self.run_on_tokio(async move {
+            let mut req = client.get(&url);
+            if let Some(ref tok) = bearer {
+                req = req.bearer_auth(tok);
+            }
+            if let Some(ref tag) = inm {
+                req = req.header(header::IF_NONE_MATCH, tag);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let etag = resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if status == reqwest::StatusCode::NOT_MODIFIED && inm.is_some() {
+                return Ok(ConditionalFetch::NotModified {
+                    etag: etag.or(inm),
+                });
+            }
+            let text = resp.text().await?;
+            let decoded: T = decode_json_response(status, text)?;
+            Ok(ConditionalFetch::Modified((decoded, etag)))
+        })
+        .await
+    }
+
     /// Lists installable `.fapp` catalog entries via `GET /api/v1/fabushi/apps/catalog`.
     pub async fn list_fapp_catalog(
         &self,
@@ -335,6 +397,20 @@ impl HttpClient {
             .await
     }
 
+    /// Revalidates `GET /api/v1/fabushi/apps/catalog` with an optional `If-None-Match` ETag,
+    /// returning [`ConditionalFetch::NotModified`] on HTTP `304`.
+    pub async fn list_fapp_catalog_if_modified(
+        &self,
+        token: Option<&str>,
+        query: &FappCatalogQuery,
+        distribution_kind: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<(AppCatalogResponse, Option<String>)>, HttpClientError> {
+        let path = build_fapp_catalog_path(query, distribution_kind);
+        self.request_json_if_modified(&path, token, if_none_match)
+            .await
+    }
+
     /// Fetches a single `.fapp` catalog detail (manifest + version list + sha256) via
     /// `GET /api/v1/fabushi/apps/catalog/{app_id}`.
     pub async fn get_fapp_catalog_item(
@@ -351,6 +427,23 @@ impl HttpClient {
             .await
     }
 
+    /// Revalidates `GET /api/v1/fabushi/apps/catalog/{app_id}` (manifest + versions + sha256)
+    /// using an optional `If-None-Match` ETag, returning [`ConditionalFetch::NotModified`] on `304`.
+    pub async fn get_fapp_catalog_item_if_modified(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<(AppCatalogItemDto, Option<String>)>, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/catalog/{}",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json_if_modified(&path, token, if_none_match)
+            .await
+    }
+
     /// Downloads a `.fapp` archive via `GET /api/v1/fabushi/apps/packages/{app_id}/{version}.fapp`,
     /// enforcing the 64 MiB hard cap via bounded chunked streaming and failing closed on
     /// malformed or mismatched `X-Fabushi-Package-Sha256` headers (constant-time comparison).
@@ -364,6 +457,44 @@ impl HttpClient {
             .await
     }
 
+    /// Downloads or revalidates a `.fapp` archive using `If-None-Match`, returning
+    /// [`ConditionalFetch::NotModified`] on HTTP `304 Not Modified` without transferring bytes.
+    pub async fn download_fapp_package_if_modified(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<DownloadedFappPackage>, HttpClientError> {
+        self.download_fapp_package_conditional_with_limit(
+            token,
+            app_id,
+            version,
+            MAX_FAPP_PACKAGE_BYTES,
+            if_none_match,
+        )
+        .await
+    }
+
+    /// Single-RTT multi-file `.fapp` package fetch bounded to [`MAX_FAPP_SINGLE_RTT_PACKAGE_BYTES`]
+    /// (`16 MiB`) with optional `If-None-Match` (`304 Not Modified`) revalidation.
+    pub async fn download_fapp_package_for_single_rtt(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<DownloadedFappPackage>, HttpClientError> {
+        self.download_fapp_package_conditional_with_limit(
+            token,
+            app_id,
+            version,
+            MAX_FAPP_SINGLE_RTT_PACKAGE_BYTES,
+            if_none_match,
+        )
+        .await
+    }
+
     async fn download_fapp_package_with_limit(
         &self,
         token: Option<&str>,
@@ -371,8 +502,29 @@ impl HttpClient {
         version: &str,
         max_bytes: usize,
     ) -> Result<DownloadedFappPackage, HttpClientError> {
+        match self
+            .download_fapp_package_conditional_with_limit(token, app_id, version, max_bytes, None)
+            .await?
+        {
+            ConditionalFetch::Modified(pkg) => Ok(pkg),
+            ConditionalFetch::NotModified { .. } => Err(HttpClientError::Api {
+                status: 502,
+                message: "Unexpected 304 Not Modified without If-None-Match header".to_string(),
+            }),
+        }
+    }
+
+    async fn download_fapp_package_conditional_with_limit(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        max_bytes: usize,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<DownloadedFappPackage>, HttpClientError> {
         let app_id = validate_fapp_app_id(app_id)?;
         let version = normalize_fapp_version(version)?;
+        let inm = normalize_if_none_match(if_none_match)?;
         let path = format!(
             "/api/v1/fabushi/apps/packages/{}/{}.zip",
             percent_encode_rfc3986(app_id),
@@ -393,6 +545,9 @@ impl HttpClient {
                 if let Some(ref tok) = bearer {
                     req = req.bearer_auth(tok);
                 }
+                if let Some(ref tag) = inm {
+                    req = req.header(header::IF_NONE_MATCH, tag);
+                }
                 let mut resp = match req.send().await {
                     Ok(resp) => resp,
                     Err(err) => {
@@ -408,6 +563,15 @@ impl HttpClient {
                     }
                 };
                 let status = resp.status();
+                if status == reqwest::StatusCode::NOT_MODIFIED && inm.is_some() {
+                    let etag = resp
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                        .or(inm);
+                    return Ok(ConditionalFetch::NotModified { etag });
+                }
                 if !status.is_success() {
                     const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
                     let mut err_buf = Vec::new();
@@ -505,12 +669,12 @@ impl HttpClient {
                         });
                     }
                 }
-                return Ok(DownloadedFappPackage {
+                return Ok(ConditionalFetch::Modified(DownloadedFappPackage {
                     bytes,
                     sha256: actual_sha,
                     etag,
                     content_type,
-                });
+                }));
             }
             unreachable!("FAPP_DOWNLOAD_MAX_ATTEMPTS >= 1 always returns inside loop")
         })
@@ -544,6 +708,29 @@ impl HttpClient {
         .await
     }
 
+    /// Revalidates a streamed `.fapp` asset with an optional `If-None-Match` ETag, returning:
+    /// - `Ok(Some(ConditionalFetch::NotModified { etag }))` on `304 Not Modified`
+    /// - `Ok(Some(ConditionalFetch::Modified(asset)))` on `200 OK`
+    /// - `Ok(None)` on `404`/`405`/`501` (graceful fallback on older servers)
+    pub async fn fetch_fapp_stream_asset_if_modified(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        rel_path: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ConditionalFetch<StreamedFappAsset>>, HttpClientError> {
+        self.fetch_fapp_stream_asset_conditional_with_limit(
+            token,
+            app_id,
+            version,
+            rel_path,
+            MAX_FAPP_STREAM_ASSET_BYTES,
+            if_none_match,
+        )
+        .await
+    }
+
     async fn fetch_fapp_stream_asset_with_limit(
         &self,
         token: Option<&str>,
@@ -552,8 +739,33 @@ impl HttpClient {
         rel_path: Option<&str>,
         max_bytes: usize,
     ) -> Result<Option<StreamedFappAsset>, HttpClientError> {
+        match self
+            .fetch_fapp_stream_asset_conditional_with_limit(
+                token, app_id, version, rel_path, max_bytes, None,
+            )
+            .await?
+        {
+            Some(ConditionalFetch::Modified(asset)) => Ok(Some(asset)),
+            None => Ok(None),
+            Some(ConditionalFetch::NotModified { .. }) => Err(HttpClientError::Api {
+                status: 502,
+                message: "Unexpected 304 Not Modified without If-None-Match header".to_string(),
+            }),
+        }
+    }
+
+    async fn fetch_fapp_stream_asset_conditional_with_limit(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        rel_path: Option<&str>,
+        max_bytes: usize,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ConditionalFetch<StreamedFappAsset>>, HttpClientError> {
         let app_id = validate_fapp_app_id(app_id)?;
         let version = normalize_fapp_version(version)?;
+        let inm = normalize_if_none_match(if_none_match)?;
         let normalized_rel = match rel_path.map(|s| s.trim().trim_start_matches('/')) {
             None | Some("") => None,
             Some(non_empty) => Some(normalize_stream_asset_rel_path(non_empty)?),
@@ -588,6 +800,9 @@ impl HttpClient {
                 if let Some(ref tok) = bearer {
                     req = req.bearer_auth(tok);
                 }
+                if let Some(ref tag) = inm {
+                    req = req.header(header::IF_NONE_MATCH, tag);
+                }
                 let mut resp = match req.send().await {
                     Ok(resp) => resp,
                     Err(err) => {
@@ -603,6 +818,15 @@ impl HttpClient {
                     }
                 };
                 let status = resp.status();
+                if status == reqwest::StatusCode::NOT_MODIFIED && inm.is_some() {
+                    let etag = resp
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                        .or(inm);
+                    return Ok(Some(ConditionalFetch::NotModified { etag }));
+                }
                 if matches!(status.as_u16(), 404 | 405 | 501) {
                     return Ok(None);
                 }
@@ -720,13 +944,13 @@ impl HttpClient {
                         });
                     }
                 }
-                return Ok(Some(StreamedFappAsset {
+                return Ok(Some(ConditionalFetch::Modified(StreamedFappAsset {
                     bytes,
                     content_type,
                     etag,
                     sha256: Some(actual_sha),
                     rel_path: resolved_rel_path,
-                }));
+                })));
             }
             unreachable!("FAPP_DOWNLOAD_MAX_ATTEMPTS >= 1 always returns inside loop")
         })
@@ -1205,6 +1429,18 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn list_fapp_catalog_if_modified(
+        &self,
+        query: &FappCatalogQuery,
+        distribution_kind: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<(AppCatalogResponse, Option<String>)>, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .list_fapp_catalog_if_modified(tok.as_deref(), query, distribution_kind, if_none_match)
+            .await
+    }
+
     pub async fn get_fapp_catalog_item(
         &self,
         app_id: &str,
@@ -1212,6 +1448,17 @@ impl TelegramClient {
         let tok = self.token();
         self.http_client
             .get_fapp_catalog_item(tok.as_deref(), app_id)
+            .await
+    }
+
+    pub async fn get_fapp_catalog_item_if_modified(
+        &self,
+        app_id: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<(AppCatalogItemDto, Option<String>)>, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .get_fapp_catalog_item_if_modified(tok.as_deref(), app_id, if_none_match)
             .await
     }
 
@@ -1226,6 +1473,30 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn download_fapp_package_if_modified(
+        &self,
+        app_id: &str,
+        version: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<DownloadedFappPackage>, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .download_fapp_package_if_modified(tok.as_deref(), app_id, version, if_none_match)
+            .await
+    }
+
+    pub async fn download_fapp_package_for_single_rtt(
+        &self,
+        app_id: &str,
+        version: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<DownloadedFappPackage>, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .download_fapp_package_for_single_rtt(tok.as_deref(), app_id, version, if_none_match)
+            .await
+    }
+
     pub async fn fetch_fapp_stream_asset(
         &self,
         app_id: &str,
@@ -1235,6 +1506,25 @@ impl TelegramClient {
         let tok = self.token();
         self.http_client
             .fetch_fapp_stream_asset(tok.as_deref(), app_id, version, rel_path)
+            .await
+    }
+
+    pub async fn fetch_fapp_stream_asset_if_modified(
+        &self,
+        app_id: &str,
+        version: &str,
+        rel_path: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ConditionalFetch<StreamedFappAsset>>, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .fetch_fapp_stream_asset_if_modified(
+                tok.as_deref(),
+                app_id,
+                version,
+                rel_path,
+                if_none_match,
+            )
             .await
     }
 
@@ -3024,5 +3314,280 @@ mod tests {
             Err(HttpClientError::Api { status: 400, .. }) => {}
             other => panic!("expected 400 on traversal rel_path, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn conditional_etag_304_revalidation_for_packages_streams_and_catalog() {
+        use axum::Json;
+        use axum::http::HeaderMap;
+
+        let pkg_bytes = b"PK\x03\x04single-rtt-fapp-archive".to_vec();
+        let pkg_sha = digest_to_hex_lower(&Sha256::digest(&pkg_bytes));
+        let pkg_etag = format!("\"{pkg_sha}\"");
+        let stream_bytes = b"<!doctype html><html><body>scene</body></html>".to_vec();
+        let stream_sha = digest_to_hex_lower(&Sha256::digest(&stream_bytes));
+        let stream_etag = format!("\"{pkg_sha}:ui/web/index.html\"");
+        let catalog_etag = "\"fapp-catalog-abc123\"".to_string();
+        let item_etag = "\"fapp-item-def456\"".to_string();
+
+        let pkg_bytes_srv = pkg_bytes.clone();
+        let pkg_sha_srv = pkg_sha.clone();
+        let pkg_etag_srv = pkg_etag.clone();
+        let stream_bytes_srv = stream_bytes.clone();
+        let stream_sha_srv = stream_sha.clone();
+        let stream_etag_srv = stream_etag.clone();
+        let catalog_etag_srv = catalog_etag.clone();
+        let item_etag_srv = item_etag.clone();
+
+        let router = Router::new()
+            .route(
+                "/api/v1/fabushi/apps/packages/com.example.lantern/1.0.0.zip",
+                get(move |headers: HeaderMap| {
+                    let bytes = pkg_bytes_srv.clone();
+                    let sha = pkg_sha_srv.clone();
+                    let etag = pkg_etag_srv.clone();
+                    async move {
+                        if headers
+                            .get(axum::http::header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some(etag.as_str())
+                        {
+                            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                            resp.headers_mut().insert(
+                                axum::http::header::ETAG,
+                                HeaderValue::from_str(&etag).unwrap(),
+                            );
+                            return resp;
+                        }
+                        let mut resp = (StatusCode::OK, bytes).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::ETAG,
+                            HeaderValue::from_str(&etag).unwrap(),
+                        );
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_PACKAGE_SHA256,
+                            HeaderValue::from_str(&sha).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.lantern/1.0.0",
+                get(move |headers: HeaderMap| {
+                    let bytes = stream_bytes_srv.clone();
+                    let sha = stream_sha_srv.clone();
+                    let etag = stream_etag_srv.clone();
+                    async move {
+                        if headers
+                            .get(axum::http::header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some(etag.as_str())
+                        {
+                            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                            resp.headers_mut().insert(
+                                axum::http::header::ETAG,
+                                HeaderValue::from_str(&etag).unwrap(),
+                            );
+                            return resp;
+                        }
+                        let mut resp = (StatusCode::OK, bytes).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/html; charset=utf-8"),
+                        );
+                        resp.headers_mut().insert(
+                            axum::http::header::ETAG,
+                            HeaderValue::from_str(&etag).unwrap(),
+                        );
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_ASSET_SHA256,
+                            HeaderValue::from_str(&sha).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/catalog",
+                get(move |headers: HeaderMap| {
+                    let etag = catalog_etag_srv.clone();
+                    async move {
+                        if headers
+                            .get(axum::http::header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some(etag.as_str())
+                        {
+                            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                            resp.headers_mut().insert(
+                                axum::http::header::ETAG,
+                                HeaderValue::from_str(&etag).unwrap(),
+                            );
+                            return resp;
+                        }
+                        let mut resp = Json(AppCatalogResponse {
+                            schema_version: 1,
+                            etag: etag.clone(),
+                            items: Vec::new(),
+                        })
+                        .into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::ETAG,
+                            HeaderValue::from_str(&etag).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/catalog/com.example.lantern",
+                get(move |headers: HeaderMap| {
+                    let etag = item_etag_srv.clone();
+                    async move {
+                        if headers
+                            .get(axum::http::header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some(etag.as_str())
+                        {
+                            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                            resp.headers_mut().insert(
+                                axum::http::header::ETAG,
+                                HeaderValue::from_str(&etag).unwrap(),
+                            );
+                            return resp;
+                        }
+                        let mut resp = Json(AppCatalogItemDto {
+                            id: "com.example.lantern".to_string(),
+                            slug: "lantern".to_string(),
+                            name: "Lantern".to_string(),
+                            version: "1.0.0".to_string(),
+                            status: "published".to_string(),
+                            ..AppCatalogItemDto::default()
+                        })
+                        .into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::ETAG,
+                            HeaderValue::from_str(&etag).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HttpClient::new(format!("http://{addr}"));
+
+        // 1. `.fapp` single-RTT download -> 200 Modified, then 304 NotModified on matching ETag.
+        let pkg_fresh = client
+            .download_fapp_package_for_single_rtt(None, "com.example.lantern", "1.0.0", None)
+            .await
+            .expect("initial single-rtt download");
+        let ConditionalFetch::Modified(pkg) = pkg_fresh else {
+            panic!("expected Modified on initial package fetch");
+        };
+        assert_eq!(pkg.bytes, pkg_bytes);
+        assert_eq!(pkg.etag.as_deref(), Some(pkg_etag.as_str()));
+
+        let pkg_revalidated = client
+            .download_fapp_package_if_modified(
+                None,
+                "com.example.lantern",
+                "1.0.0",
+                Some(pkg_etag.as_str()),
+            )
+            .await
+            .expect("304 revalidation");
+        assert_eq!(
+            pkg_revalidated,
+            ConditionalFetch::NotModified {
+                etag: Some(pkg_etag)
+            }
+        );
+
+        // 2. Streamed asset -> 200 Modified, then 304 NotModified on matching ETag.
+        let st_fresh = client
+            .fetch_fapp_stream_asset_if_modified(None, "com.example.lantern", "1.0.0", None, None)
+            .await
+            .expect("initial stream fetch")
+            .expect("Some stream");
+        let ConditionalFetch::Modified(st) = st_fresh else {
+            panic!("expected Modified on initial stream fetch");
+        };
+        assert_eq!(st.bytes, stream_bytes);
+        assert_eq!(st.etag.as_deref(), Some(stream_etag.as_str()));
+
+        let st_revalidated = client
+            .fetch_fapp_stream_asset_if_modified(
+                None,
+                "com.example.lantern",
+                "1.0.0",
+                None,
+                Some(stream_etag.as_str()),
+            )
+            .await
+            .expect("stream 304")
+            .expect("Some stream 304");
+        assert_eq!(
+            st_revalidated,
+            ConditionalFetch::NotModified {
+                etag: Some(stream_etag)
+            }
+        );
+
+        // 3. Catalog list & manifest item -> 200 Modified, then 304 NotModified.
+        let cat_fresh = client
+            .list_fapp_catalog_if_modified(None, &FappCatalogQuery::default(), None, None)
+            .await
+            .expect("catalog 200");
+        assert!(matches!(cat_fresh, ConditionalFetch::Modified((_, Some(ref t))) if t == &catalog_etag));
+        let cat_304 = client
+            .list_fapp_catalog_if_modified(
+                None,
+                &FappCatalogQuery::default(),
+                None,
+                Some(&catalog_etag),
+            )
+            .await
+            .expect("catalog 304");
+        assert_eq!(
+            cat_304,
+            ConditionalFetch::NotModified {
+                etag: Some(catalog_etag)
+            }
+        );
+
+        let item_fresh = client
+            .get_fapp_catalog_item_if_modified(None, "com.example.lantern", None)
+            .await
+            .expect("item 200");
+        assert!(matches!(item_fresh, ConditionalFetch::Modified((ref dto, Some(ref t))) if dto.id == "com.example.lantern" && t == &item_etag));
+        let item_304 = client
+            .get_fapp_catalog_item_if_modified(None, "com.example.lantern", Some(&item_etag))
+            .await
+            .expect("item 304");
+        assert_eq!(
+            item_304,
+            ConditionalFetch::NotModified {
+                etag: Some(item_etag)
+            }
+        );
+
+        // 4. Reject control characters in If-None-Match fail-closed (400).
+        assert!(matches!(
+            client
+                .download_fapp_package_if_modified(
+                    None,
+                    "com.example.lantern",
+                    "1.0.0",
+                    Some("\"bad\r\nX-Injected: 1\""),
+                )
+                .await,
+            Err(HttpClientError::Api { status: 400, .. })
+        ));
     }
 }

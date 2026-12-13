@@ -8,6 +8,7 @@ use std::time::Duration;
 use fabushi_harness::apps::{InstalledAppStatus, build_interactive_fapp_package, is_valid_app_id};
 use fabushi_harness::scenes::DynamicSceneRegistration;
 use gpui::*;
+use gpui_telegram_client::net::api_fapp_apps::ConditionalFetch;
 use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneFeedTab, CreateCodeSceneRequest, ScenesListQuery,
 };
@@ -55,6 +56,15 @@ fn cloud_cover_http_client() -> &'static reqwest::Client {
             Some(Duration::from_secs(10)),
         )
     })
+}
+
+/// Shared handle to the bounded (`256 MiB`) persistent Swipe Feed disk cache under
+/// `~/.fabushi/cache/scenes` (resolved strictly via `BrandConfigPaths`, all disk I/O offloaded).
+fn shared_scene_disk_cache() -> Option<fabushi_harness::scenes::SceneDiskCache> {
+    static CACHE: OnceLock<Option<fabushi_harness::scenes::SceneDiskCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(fabushi_harness::scenes::SceneDiskCache::open_default)
+        .clone()
 }
 
 fn installed_app_has_shell_contributions(rec: &fabushi_harness::apps::InstalledAppRecord) -> bool {
@@ -417,7 +427,7 @@ impl AppShell {
         self.leave_community_panel_if_active(cx);
         self.cleanup_settings_panel_if_active(cx);
 
-        let _ = self.ensure_flagship_fapp_ready(cx);
+        self.ensure_flagship_fapp_ready_async(cx);
         let sw = self.ensure_scenes_workspace(cx);
         self.active_panel = ActiveWorkspacePanel::Scenes;
         self.sync_nav_rail_destination_silent(NavDestination::Community, cx);
@@ -448,6 +458,44 @@ impl AppShell {
         self.refresh_scenes_feed_from_server(active_tab, cx);
         self.refresh_remote_fapp_catalog_for_swipe_feed(cx);
         cx.notify();
+    }
+
+    /// Runs bundled flagship `.fapp` verification/installation off the GPUI UI thread so opening
+    /// "刷一刷" never stalls the main thread on ZIP extraction, SHA-256 verification, or fsync.
+    fn ensure_flagship_fapp_ready_async(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_fapp_host();
+        if host.was_explicitly_uninstalled(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID) {
+            return;
+        }
+        let prev_sig = self
+            .miniapps
+            .fapp_installed_records
+            .iter()
+            .find(|r| r.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
+            .map(|r| (r.version.clone(), r.package_sha256.clone(), r.updated_at_ms));
+        let handle = resolve_browser_tokio_handle(None);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = handle
+                .spawn(async move {
+                    tokio::task::spawn_blocking(move || host.ensure_flagship_installed())
+                        .await
+                        .unwrap_or_else(|e| Err(format!("flagship install join error: {e}")))
+                })
+                .await;
+            if let Ok(Ok(rec)) = res {
+                let next_sig = Some((rec.version, rec.package_sha256, rec.updated_at_ms));
+                if next_sig != prev_sig {
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.sync_fapp_contributions(cx);
+                        if shell.scenes_workspace.is_some() {
+                            shell.push_moments_items_to_scenes_workspace(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// Refreshes the remote Plugin Market catalog in the background so newly published UI/3D/Game
@@ -520,33 +568,56 @@ impl AppShell {
             }
         }
         if app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID {
-            match host.install_flagship_package() {
-                Ok(DesktopFappInstallResult::Installed(_)) => {
-                    self.sync_fapp_contributions(cx);
-                    if let Some(sw) = self.scenes_workspace.clone() {
-                        sw.update(cx, |w, wcx| w.on_plugin_installed(&app_id, wcx));
+            let handle = resolve_browser_tokio_handle(None);
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                let res = handle
+                    .spawn(async move {
+                        tokio::task::spawn_blocking(move || host.install_flagship_package())
+                            .await
+                            .unwrap_or_else(|e| Err(format!("flagship install join error: {e}")))
+                    })
+                    .await;
+                let _ = weak.update(app, |shell, cx| match res {
+                    Ok(Ok(DesktopFappInstallResult::Installed(_))) => {
+                        shell.sync_fapp_contributions(cx);
+                        if let Some(sw) = shell.scenes_workspace.clone() {
+                            sw.update(cx, |w, wcx| w.on_plugin_installed(&app_id, wcx));
+                        }
                     }
-                }
-                Ok(DesktopFappInstallResult::PendingPermissionDiff(_)) => {
-                    if let Some(sw) = self.scenes_workspace.clone() {
-                        sw.update(cx, |w, wcx| {
-                            w.on_plugin_install_failed(
-                                &app_id,
-                                "需要确认插件权限变更".to_string(),
-                                prefetch_only,
-                                wcx,
-                            )
-                        });
+                    Ok(Ok(DesktopFappInstallResult::PendingPermissionDiff(_))) => {
+                        if let Some(sw) = shell.scenes_workspace.clone() {
+                            sw.update(cx, |w, wcx| {
+                                w.on_plugin_install_failed(
+                                    &app_id,
+                                    "需要确认插件权限变更".to_string(),
+                                    prefetch_only,
+                                    wcx,
+                                )
+                            });
+                        }
                     }
-                }
-                Err(err) => {
-                    if let Some(sw) = self.scenes_workspace.clone() {
-                        sw.update(cx, |w, wcx| {
-                            w.on_plugin_install_failed(&app_id, err, prefetch_only, wcx)
-                        });
+                    Ok(Err(err)) => {
+                        if let Some(sw) = shell.scenes_workspace.clone() {
+                            sw.update(cx, |w, wcx| {
+                                w.on_plugin_install_failed(&app_id, err, prefetch_only, wcx)
+                            });
+                        }
                     }
-                }
-            }
+                    Err(join_err) => {
+                        if let Some(sw) = shell.scenes_workspace.clone() {
+                            sw.update(cx, |w, wcx| {
+                                w.on_plugin_install_failed(
+                                    &app_id,
+                                    format!("flagship install task failed: {join_err}"),
+                                    prefetch_only,
+                                    wcx,
+                                )
+                            });
+                        }
+                    }
+                });
+            })
+            .detach();
             return;
         }
 
@@ -576,6 +647,14 @@ impl AppShell {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| app_id.clone());
         let catalog_category = catalog_item.as_ref().map(|c| c.category.clone());
+        let archive_size_bytes = catalog_item.as_ref().and_then(|c| {
+            c.versions
+                .iter()
+                .find(|v| version.trim().is_empty() || v.version == version)
+                .or_else(|| c.versions.first())
+                .map(|v| v.size_bytes)
+                .filter(|&sz| sz > 0)
+        });
         let catalog_manifest: Option<fabushi_harness::apps::FabushiAppManifestV1> = catalog_item
             .as_ref()
             .and_then(|c| c.manifest.as_ref())
@@ -627,82 +706,183 @@ impl AppShell {
                             None
                         };
 
-                        // Ephemeral zero-disk path for Swipe Feed cloud items (NOT already installed on disk):
+                        // Ephemeral RAM + bounded persistent disk cache (`~/.fabushi/cache/scenes`)
+                        // hydration path for Swipe Feed cloud items (NOT already installed in
+                        // `~/.fabushi/apps/`):
+                        // 1. Existing RAM mount (`0 ms`)
+                        // 2. Persistent `~/.fabushi/cache/scenes` disk cache (`< 2 ms`, zero RTT)
+                        // 3. Single-RTT `.fapp` ZIP fetch (`download_fapp_package_for_single_rtt`
+                        //    with `If-None-Match` / `304` revalidation + `spawn_blocking` unpack)
+                        //    so multi-file apps (`lanternfall` 200 files, `whopper` 42, `first-light`
+                        //    40) mount every asset in 1 RTT instead of ~195 sequential RTTs
+                        // 4. Graceful single-entry `/stream` fallback (+ singleflight bulk archive
+                        //    upgrade on first sub-asset miss)
                         if !is_installed_upgrade
                             && let Some(srv) = runtime_server
                         {
-                            // 1. Primary path: Zero-Unzip Direct Streaming (`GET /api/v1/fabushi/apps/stream/{app_id}/{ver}`)
-                            match client.fetch_fapp_stream_asset(&aid_bg, &ver_bg, None).await {
-                                Ok(Some(streamed)) => {
-                                    let fetcher_client = Arc::clone(&client);
-                                    let remote_fetcher: fabushi_harness::scenes::RemoteStreamAssetFetcher =
-                                        Arc::new(move |aid, ver, rel| {
-                                            let cli = Arc::clone(&fetcher_client);
-                                            Box::pin(async move {
-                                                match cli.fetch_fapp_stream_asset(&aid, &ver, Some(&rel)).await {
-                                                    Ok(Some(a)) => Ok(Some(
-                                                        fabushi_harness::scenes::RamStreamedAsset {
-                                                            bytes: a.bytes,
-                                                            content_type: (!a.content_type.trim().is_empty())
-                                                                .then_some(a.content_type),
-                                                            sha256: a.sha256,
+                            let disk_cache = shared_scene_disk_cache();
+
+                            let archive_client = Arc::clone(&client);
+                            let archive_cache = disk_cache.clone();
+                            let archive_fetcher: fabushi_harness::scenes::RemoteFappArchiveFetcher =
+                                Arc::new(move |aid, ver| {
+                                    let cli = Arc::clone(&archive_client);
+                                    let cache_opt = archive_cache.clone();
+                                    Box::pin(async move {
+                                        let cached_entry = match &cache_opt {
+                                            Some(cache) => cache
+                                                .get_by_app_version(aid.clone(), ver.clone(), None)
+                                                .await
+                                                .ok()
+                                                .flatten(),
+                                            None => None,
+                                        };
+                                        let cached_etag = cached_entry
+                                            .as_ref()
+                                            .and_then(|e| e.meta.etag.clone());
+                                        match cli
+                                            .download_fapp_package_for_single_rtt(
+                                                &aid,
+                                                &ver,
+                                                cached_etag.as_deref(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(ConditionalFetch::Modified(pkg)) => Ok(Some(
+                                                fabushi_harness::scenes::RamFetchedFappArchive {
+                                                    bytes: pkg.bytes,
+                                                    sha256: (!pkg.sha256.trim().is_empty())
+                                                        .then_some(pkg.sha256),
+                                                    etag: pkg.etag,
+                                                },
+                                            )),
+                                            Ok(ConditionalFetch::NotModified { etag }) => {
+                                                if let Some(entry) = cached_entry {
+                                                    Ok(Some(
+                                                        fabushi_harness::scenes::RamFetchedFappArchive {
+                                                            bytes: entry.bytes,
+                                                            sha256: (!entry
+                                                                .meta
+                                                                .sha256
+                                                                .trim()
+                                                                .is_empty())
+                                                            .then_some(entry.meta.sha256),
+                                                            etag: etag.or(entry.meta.etag),
                                                         },
-                                                    )),
-                                                    Ok(None) => Ok(None),
-                                                    Err(err) => Err(err.to_string()),
+                                                    ))
+                                                } else {
+                                                    match cli
+                                                        .download_fapp_package_for_single_rtt(
+                                                            &aid, &ver, None,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(ConditionalFetch::Modified(pkg)) => {
+                                                            Ok(Some(
+                                                                fabushi_harness::scenes::RamFetchedFappArchive {
+                                                                    bytes: pkg.bytes,
+                                                                    sha256: (!pkg
+                                                                        .sha256
+                                                                        .trim()
+                                                                        .is_empty())
+                                                                    .then_some(pkg.sha256),
+                                                                    etag: pkg.etag,
+                                                                },
+                                                            ))
+                                                        }
+                                                        Ok(ConditionalFetch::NotModified {
+                                                            ..
+                                                        }) => Ok(None),
+                                                        Err(err) => Err(err.to_string()),
+                                                    }
                                                 }
-                                            })
-                                        });
-                                    let entry_rel = if streamed.rel_path.trim().is_empty() {
-                                        "ui/web/index.html".to_string()
-                                    } else {
-                                        streamed.rel_path
+                                            }
+                                            Err(err) => Err(err.to_string()),
+                                        }
+                                    })
+                                });
+
+                            let stream_client = Arc::clone(&client);
+                            let stream_fetcher: fabushi_harness::scenes::RemoteStreamAssetFetcher =
+                                Arc::new(move |aid, ver, rel| {
+                                    let cli = Arc::clone(&stream_client);
+                                    Box::pin(async move {
+                                        let rel_trimmed = rel.trim();
+                                        let rel_opt =
+                                            (!rel_trimmed.is_empty()).then_some(rel_trimmed);
+                                        match cli
+                                            .fetch_fapp_stream_asset(&aid, &ver, rel_opt)
+                                            .await
+                                        {
+                                            Ok(Some(a)) => Ok(Some(
+                                                fabushi_harness::scenes::RamStreamedAsset {
+                                                    bytes: a.bytes,
+                                                    content_type: (!a
+                                                        .content_type
+                                                        .trim()
+                                                        .is_empty())
+                                                    .then_some(a.content_type),
+                                                    sha256: a.sha256,
+                                                },
+                                            )),
+                                            Ok(None) => Ok(None),
+                                            Err(err) => Err(err.to_string()),
+                                        }
+                                    })
+                                });
+
+                            srv.set_scene_disk_cache(disk_cache.clone());
+                            srv.set_remote_fapp_archive_fetcher(Some(Arc::clone(&archive_fetcher)));
+                            srv.set_ram_verification_policy(verification_policy.clone());
+
+                            let hydrate_res = srv
+                                .hydrate_remote_fapp(
+                                    fabushi_harness::scenes::RemoteFappMountRequest {
+                                        app_id: aid_bg.clone(),
+                                        version: ver_bg.clone(),
+                                        slug: catalog_slug,
+                                        package_sha256: expected_sha256.unwrap_or_default(),
+                                        file_count: None,
+                                        archive_size_bytes,
+                                        manifest: catalog_manifest,
+                                        interactive: catalog_interactive,
+                                        category: catalog_category,
+                                        verification_policy: verification_policy.clone(),
+                                        archive_fetcher: Some(archive_fetcher),
+                                        stream_fetcher: Some(stream_fetcher),
+                                        disk_cache,
+                                    },
+                                )
+                                .await;
+                            match hydrate_res {
+                                Ok(_) => return Ok(SwipeHydrateOutcome::RamMounted),
+                                Err(_) => {
+                                    // Final fallback for oversized (> 16 MiB) legacy packages when
+                                    // `/stream` is unavailable: conditional full download + async unpack.
+                                    let downloaded = match client
+                                        .download_fapp_package_if_modified(&aid_bg, &ver_bg, None)
+                                        .await
+                                        .map_err(|e| {
+                                            format!(
+                                                "download_fapp_package_if_modified({aid_bg}@{ver_bg}) failed: {e}"
+                                            )
+                                        })? {
+                                        ConditionalFetch::Modified(pkg) => pkg,
+                                        ConditionalFetch::NotModified { .. } => {
+                                            return Err(format!(
+                                                "unexpected 304 Not Modified without validator for {aid_bg}@{ver_bg}"
+                                            ));
+                                        }
                                     };
-                                    srv.mount_ram_stream_index(
-                                        fabushi_harness::scenes::RamStreamMountSpec {
-                                            app_id: aid_bg,
-                                            version: ver_bg,
-                                            slug: catalog_slug,
-                                            package_sha256: expected_sha256.unwrap_or_default(),
-                                            entry_rel_path: entry_rel,
-                                            html_bytes: streamed.bytes,
-                                            html_sha256: streamed.sha256,
-                                            manifest: catalog_manifest,
-                                            interactive: catalog_interactive,
-                                            category: catalog_category,
-                                            remote_fetcher: Some(remote_fetcher),
-                                        },
-                                    )?;
+                                    srv.mount_ram_fapp_bytes_async(
+                                        Some(aid_bg.clone()),
+                                        downloaded.bytes,
+                                        verification_policy,
+                                    )
+                                    .await?;
                                     return Ok(SwipeHydrateOutcome::RamMounted);
                                 }
-                                Ok(None) => {
-                                    // Older server (HTTP 404/405/501 on `/stream`): fall through to RAM-mounted `.fapp`.
-                                }
-                                Err(_err) => {
-                                    // Direct stream endpoint unavailable/errored; fall through to zero-disk RAM `.fapp` mount.
-                                }
                             }
-
-                            // 2. Fallback path: Download `.fapp` and verify/unpack directly into RAM
-                            //    (~0.8 ms, ZERO disk writes, ZERO fsync, ZERO registry.json pollution!).
-                            let downloaded = client
-                                .download_fapp_package(&aid_bg, &ver_bg)
-                                .await
-                                .map_err(|e| {
-                                    format!("download_fapp_package({aid_bg}@{ver_bg}) failed: {e}")
-                                })?;
-                            let aid_verify = aid_bg.clone();
-                            let bytes = downloaded.bytes;
-                            tokio::task::spawn_blocking(move || {
-                                srv.mount_ram_fapp_bytes_with_policy(
-                                    Some(&aid_verify),
-                                    &bytes,
-                                    &verification_policy,
-                                )
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("ram mount join error: {e}")))?;
-                            return Ok(SwipeHydrateOutcome::RamMounted);
                         }
 
                         // 3. Upgrade path for a plugin the user ALREADY installed persistently in `~/.fabushi/apps/`:

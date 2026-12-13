@@ -4,7 +4,7 @@
 #![cfg(target_os = "macos")]
 #![allow(unexpected_cfgs)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
 use std::future::Future;
@@ -135,6 +135,7 @@ const FABUSHI_HOST_HANDLER_NAME: &str = "fabushiHost";
 const FABUSHI_APP_SCHEME: &str = "fabushi-app";
 const BRIDGE_IVAR_NAME: &str = "bridgeState";
 const SHARED_IVAR_NAME: &str = "sharedState";
+const SCENE_INTERACTIVE_IVAR_NAME: &str = "sceneInteractive";
 const DOWNLOAD_IVAR_NAME: &str = "downloadState";
 const POPUP_IVAR_NAME: &str = "popupWindowId";
 const DESKTOP_SAFARI_UA_APP_NAME: &str = "Version/18.3 Safari/605.1.15";
@@ -521,6 +522,21 @@ pub fn is_headless_or_offline_test_env() -> bool {
         || std::env::var("GPUI_MINIAPP_HEADLESS_CHILD").is_ok()
 }
 
+/// Visual/lifecycle presentation mode for a pooled Swipe Feed scene `WKWebView` slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneSlotPresentation {
+    /// Visible, opaque (`alphaValue = 1.0`), `zPosition = 0.0` (above `Prewarming`/`Parked` slots
+    /// without eclipsing sibling floating MiniApp/Browser overlays), and interactive (`hitTest:` & focus enabled).
+    Active,
+    /// In-window and unhidden (`isHidden = NO`) so macOS `DisplayRefreshMonitor` drives `rAF` and
+    /// WebGL shader compilation invisibly (`alphaValue = 0.001`, `zPosition = -10.0`) with hit-testing
+    /// and `firstResponder` strictly disabled and media left suspended.
+    Prewarming,
+    /// Hidden (`isHidden = YES`), zero alpha, far-back z-order (`zPosition = -20.0`),
+    /// non-interactive, and explicitly media-suspended (`force_set_media_suspended(true)`).
+    Parked,
+}
+
 /// Configuration for attaching an [`EmbeddedWkWebView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WkWebViewConfig {
@@ -537,6 +553,9 @@ pub struct WkWebViewConfig {
     pub is_dark_mode: bool,
     pub downloads_dir: Option<PathBuf>,
     pub disable_navigation_gestures: bool,
+    pub non_persistent_data_store: bool,
+    pub disable_inactive_throttling: bool,
+    pub is_scene_slot: bool,
 }
 
 impl WkWebViewConfig {
@@ -555,6 +574,9 @@ impl WkWebViewConfig {
             is_dark_mode: true,
             downloads_dir: None,
             disable_navigation_gestures: false,
+            non_persistent_data_store: false,
+            disable_inactive_throttling: false,
+            is_scene_slot: false,
         }
     }
 
@@ -579,6 +601,9 @@ impl WkWebViewConfig {
             is_dark_mode: true,
             downloads_dir: None,
             disable_navigation_gestures: false,
+            non_persistent_data_store: false,
+            disable_inactive_throttling: false,
+            is_scene_slot: false,
         }
     }
 
@@ -618,6 +643,9 @@ impl WkWebViewConfig {
             is_dark_mode: true,
             downloads_dir: None,
             disable_navigation_gestures: false,
+            non_persistent_data_store: false,
+            disable_inactive_throttling: false,
+            is_scene_slot: false,
         }
     }
 
@@ -641,6 +669,9 @@ impl WkWebViewConfig {
             is_dark_mode: true,
             downloads_dir: None,
             disable_navigation_gestures: false,
+            non_persistent_data_store: false,
+            disable_inactive_throttling: false,
+            is_scene_slot: false,
         }
     }
 
@@ -665,6 +696,39 @@ impl WkWebViewConfig {
             is_dark_mode: true,
             downloads_dir: None,
             disable_navigation_gestures: true,
+            non_persistent_data_store: false,
+            disable_inactive_throttling: true,
+            is_scene_slot: true,
+        }
+    }
+
+    /// Per-slot isolated scene/game preset for the fixed 3-slot Swipe Feed recycler pool:
+    /// - Uses a fresh `[WKWebsiteDataStore nonPersistentDataStore]` (`non_persistent_data_store = true`)
+    ///   so each pooled slot gets its own isolated `WebContent` process with zero cross-slot JS/GC
+    ///   or cache-lock contention.
+    /// - Sets `disable_inactive_throttling = true` (`WKInactiveSchedulingPolicyNone` on macOS 14+)
+    ///   so prewarming slots are never throttled or suspended before visual readiness.
+    /// - Sets `is_scene_slot = true` while keeping `require_isolated_data_store = false` and
+    ///   `inject_telegram_proxy = false` so zero-click `claim_first_responder()` stays enabled and
+    ///   `set_hidden(false)` never silently unmutes audio.
+    pub fn scene_slot_isolated(slot_idx: usize) -> Self {
+        Self {
+            profile_id: Some(format!("fabushi:scenes-slot-{slot_idx}")),
+            ephemeral: true,
+            inject_telegram_proxy: false,
+            enable_fabushi_host_bridge: false,
+            inject_observer_scripts: false,
+            require_isolated_data_store: false,
+            allowed_nav_origins: Vec::new(),
+            enable_dom_recorder: false,
+            load_popups_in_same_tab: true,
+            allow_file_urls: false,
+            is_dark_mode: true,
+            downloads_dir: None,
+            disable_navigation_gestures: true,
+            non_persistent_data_store: true,
+            disable_inactive_throttling: true,
+            is_scene_slot: true,
         }
     }
 
@@ -1147,6 +1211,10 @@ pub struct SharedWebViewState {
     pub id: u64,
     pub alive: AtomicBool,
     pub is_miniapp_surface: bool,
+    pub is_scene_slot: bool,
+    pub scene_interactive: AtomicBool,
+    pub desired_media_suspended: AtomicBool,
+    pub media_suspended_applied: AtomicBool,
     pub ai_controlling: AtomicBool,
     pub current_url: RwLock<String>,
     pub page_title: RwLock<String>,
@@ -1188,12 +1256,17 @@ pub struct SharedWebViewState {
 
 impl SharedWebViewState {
     fn new(id: u64, config: &WkWebViewConfig, wakeup_tx: UnboundedSender<()>) -> Self {
-        let is_miniapp_surface = config.inject_telegram_proxy
-            || (config.require_isolated_data_store && !config.enable_dom_recorder);
+        let is_miniapp_surface = !config.is_scene_slot
+            && (config.inject_telegram_proxy
+                || (config.require_isolated_data_store && !config.enable_dom_recorder));
         Self {
             id,
             alive: AtomicBool::new(true),
             is_miniapp_surface,
+            is_scene_slot: config.is_scene_slot,
+            scene_interactive: AtomicBool::new(!config.is_scene_slot),
+            desired_media_suspended: AtomicBool::new(false),
+            media_suspended_applied: AtomicBool::new(false),
             ai_controlling: AtomicBool::new(false),
             current_url: RwLock::new(String::new()),
             page_title: RwLock::new(String::new()),
@@ -2367,11 +2440,19 @@ unsafe fn is_fresh_user_mouse_down_inside_view(
     }
 }
 
+unsafe fn is_scene_interactive_ivar(this: &Object) -> bool {
+    unsafe {
+        let flag: BOOL = *this.get_ivar(SCENE_INTERACTIVE_IVAR_NAME);
+        flag != NO
+    }
+}
+
 unsafe fn can_wkwebview_claim_first_responder(
     this: &Object,
     shared: &SharedWebViewState,
 ) -> bool {
-    let passthrough_blocked = shared.ignore_hit_test.load(Ordering::Acquire)
+    let passthrough_blocked = !shared.scene_interactive.load(Ordering::Acquire)
+        || shared.ignore_hit_test.load(Ordering::Acquire)
         || shared.drag_passthrough.load(Ordering::Acquire)
         || shared.popover_passthrough.load(Ordering::Acquire);
     let require_click = shared.require_user_click_for_focus.load(Ordering::Acquire);
@@ -2395,8 +2476,13 @@ unsafe fn can_wkwebview_claim_first_responder(
 
 extern "C" fn gpui_wkwebview_accepts_first_responder(this: &Object, _cmd: Sel) -> BOOL {
     unsafe {
+        if !is_scene_interactive_ivar(this) {
+            return NO;
+        }
         if let Some(shared) = get_shared_from_ivar(this) {
-            if !can_wkwebview_claim_first_responder(this, shared) {
+            if !shared.scene_interactive.load(Ordering::Acquire)
+                || !can_wkwebview_claim_first_responder(this, shared)
+            {
                 return NO;
             }
         }
@@ -2410,8 +2496,13 @@ extern "C" fn gpui_wkwebview_accepts_first_responder(this: &Object, _cmd: Sel) -
 
 extern "C" fn gpui_wkwebview_become_first_responder(this: &Object, _cmd: Sel) -> BOOL {
     unsafe {
+        if !is_scene_interactive_ivar(this) {
+            return NO;
+        }
         if let Some(shared) = get_shared_from_ivar(this) {
-            if !can_wkwebview_claim_first_responder(this, shared) {
+            if !shared.scene_interactive.load(Ordering::Acquire)
+                || !can_wkwebview_claim_first_responder(this, shared)
+            {
                 return NO;
             }
         }
@@ -2453,8 +2544,12 @@ extern "C" fn gpui_wkwebview_resign_first_responder(this: &Object, _cmd: Sel) ->
 
 extern "C" fn gpui_wkwebview_hit_test(this: &Object, _cmd: Sel, point: CgPoint) -> *mut Object {
     unsafe {
+        if !is_scene_interactive_ivar(this) {
+            return ptr::null_mut();
+        }
         if let Some(shared) = get_shared_from_ivar(this) {
-            if shared.ignore_hit_test.load(Ordering::Acquire)
+            if !shared.scene_interactive.load(Ordering::Acquire)
+                || shared.ignore_hit_test.load(Ordering::Acquire)
                 || shared.drag_passthrough.load(Ordering::Acquire)
                 || shared.popover_passthrough.load(Ordering::Acquire)
             {
@@ -2471,13 +2566,20 @@ extern "C" fn gpui_wkwebview_hit_test(this: &Object, _cmd: Sel, point: CgPoint) 
 
 extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Object) {
     unsafe {
+        if !is_scene_interactive_ivar(this) {
+            return;
+        }
         let shared = get_shared_from_ivar(this);
+        if shared.is_some_and(|s| !s.scene_interactive.load(Ordering::Acquire)) {
+            return;
+        }
         let allow_fr = shared
             .map(|s| {
                 let can_claim = s.allow_first_responder.load(Ordering::Acquire)
                     || s.auto_claim_on_click.load(Ordering::Acquire);
                 s.alive.load(Ordering::Acquire)
                     && can_claim
+                    && s.scene_interactive.load(Ordering::Acquire)
                     && !s.ignore_hit_test.load(Ordering::Acquire)
                     && !s.drag_passthrough.load(Ordering::Acquire)
                     && !s.popover_passthrough.load(Ordering::Acquire)
@@ -2531,13 +2633,20 @@ extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Ob
 
 extern "C" fn gpui_wkwebview_right_mouse_down(this: &Object, _cmd: Sel, event: *mut Object) {
     unsafe {
+        if !is_scene_interactive_ivar(this) {
+            return;
+        }
         let shared = get_shared_from_ivar(this);
+        if shared.is_some_and(|s| !s.scene_interactive.load(Ordering::Acquire)) {
+            return;
+        }
         let allow_fr = shared
             .map(|s| {
                 let can_claim = s.allow_first_responder.load(Ordering::Acquire)
                     || s.auto_claim_on_click.load(Ordering::Acquire);
                 s.alive.load(Ordering::Acquire)
                     && can_claim
+                    && s.scene_interactive.load(Ordering::Acquire)
                     && !s.ignore_hit_test.load(Ordering::Acquire)
                     && !s.drag_passthrough.load(Ordering::Acquire)
                     && !s.popover_passthrough.load(Ordering::Acquire)
@@ -2595,7 +2704,14 @@ extern "C" fn gpui_wkwebview_perform_key_equivalent(
     event: *mut Object,
 ) -> BOOL {
     unsafe {
-        let allow_fr = get_shared_from_ivar(this)
+        if !is_scene_interactive_ivar(this) {
+            return NO;
+        }
+        let shared = get_shared_from_ivar(this);
+        if shared.is_some_and(|s| !s.scene_interactive.load(Ordering::Acquire)) {
+            return NO;
+        }
+        let allow_fr = shared
             .map(|s| s.allow_first_responder.load(Ordering::Acquire))
             .unwrap_or(false);
         if allow_fr && !event.is_null() {
@@ -2696,6 +2812,7 @@ fn get_or_register_wkwebview_class() -> Option<&'static Class> {
             return;
         };
         decl.add_ivar::<*mut c_void>(SHARED_IVAR_NAME);
+        decl.add_ivar::<BOOL>(SCENE_INTERACTIVE_IVAR_NAME);
         unsafe {
             decl.add_method(
                 sel!(acceptsFirstResponder),
@@ -3364,6 +3481,60 @@ extern "C" fn nav_did_redirect(
     }
 }
 
+struct NoopVoidBlockState;
+impl CompletionBlockState for NoopVoidBlockState {}
+
+unsafe extern "C" fn noop_void_block_invoke(_blk: *mut c_void) {}
+
+unsafe fn send_wkwebview_media_playback_suspended(webview: *mut Object, suspended: bool) {
+    if webview.is_null() {
+        return;
+    }
+    unsafe {
+        let responds: BOOL = msg_send![
+            webview,
+            respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
+        ];
+        if responds != NO {
+            let flag: BOOL = if suspended { YES } else { NO };
+            // Pass a valid heap-copied no-op completion block instead of NULL to avoid a known
+            // WebKit `CallableWrapper::call()` SIGSEGV on macOS 14.7 / 15.3 builds.
+            with_heap_completion_block(
+                NoopVoidBlockState,
+                noop_void_block_invoke as *const c_void,
+                |blk| {
+                    let _: () = msg_send![
+                        webview,
+                        setAllMediaPlaybackSuspended: flag
+                        completionHandler: blk
+                    ];
+                },
+            );
+        }
+    }
+}
+
+unsafe fn reapply_media_suspension_on_nav_boundary(
+    shared: &SharedWebViewState,
+    webview: *mut Object,
+) {
+    if webview.is_null() {
+        return;
+    }
+    if shared.desired_media_suspended.load(Ordering::Acquire) {
+        unsafe {
+            send_wkwebview_media_playback_suspended(webview, true);
+        }
+        shared.media_suspended_applied.store(true, Ordering::Release);
+    } else if shared.is_scene_slot {
+        // Invalidate applied cache across document commits for scene slots so any subsequent
+        // `set_media_suspended(...)` call is guaranteed to reach the newly committed page.
+        shared
+            .media_suspended_applied
+            .store(false, Ordering::Release);
+    }
+}
+
 extern "C" fn nav_did_commit(
     this: &Object,
     _cmd: Sel,
@@ -3377,6 +3548,7 @@ extern "C" fn nav_did_commit(
             }
             *shared.last_nav_error.write() = None;
             sync_shared_nav_snapshot(shared, webview);
+            reapply_media_suspension_on_nav_boundary(shared, webview);
             let committed_url = shared.current_url.read().clone();
             if !committed_url.trim().is_empty()
                 && !committed_url.eq_ignore_ascii_case("about:blank")
@@ -3399,12 +3571,14 @@ extern "C" fn nav_did_finish(
             if !shared.alive.load(Ordering::Acquire) {
                 return;
             }
-            if !shared.allow_first_responder.load(Ordering::Acquire)
+            if !shared.scene_interactive.load(Ordering::Acquire)
+                || !shared.allow_first_responder.load(Ordering::Acquire)
                 || (shared.require_user_click_for_focus.load(Ordering::Acquire)
                     && !shared.keyboard_focus_granted.load(Ordering::Acquire))
             {
                 restore_superview_first_responder_for_webview(webview);
             }
+            reapply_media_suspension_on_nav_boundary(shared, webview);
             *shared.last_nav_error.write() = None;
             shared.is_loading.store(false, Ordering::Release);
             sync_shared_nav_snapshot(shared, webview);
@@ -5326,6 +5500,32 @@ async fn import_cookies_with_shared(
     Ok(count)
 }
 
+/// Executes `f` inside a Core Animation transaction with implicit actions disabled
+/// (`[CATransaction begin]; [CATransaction setDisableActions:YES]; ... [CATransaction commit];`).
+fn with_disabled_ca_actions<R>(f: impl FnOnce() -> R) -> R {
+    struct CaTransactionGuard {
+        cls: Option<&'static Class>,
+    }
+    impl Drop for CaTransactionGuard {
+        fn drop(&mut self) {
+            if let Some(cls) = self.cls {
+                unsafe {
+                    let _: () = msg_send![cls, commit];
+                }
+            }
+        }
+    }
+    let ca_cls = Class::get("CATransaction");
+    if let Some(cls) = ca_cls {
+        unsafe {
+            let _: () = msg_send![cls, begin];
+            let _: () = msg_send![cls, setDisableActions: YES];
+        }
+    }
+    let _guard = CaTransactionGuard { cls: ca_cls };
+    f()
+}
+
 /// Generalized native macOS `WKWebView` child view host supporting both Mini Apps and full browser workspaces.
 pub struct EmbeddedWkWebView {
     shared: Arc<SharedWebViewState>,
@@ -5336,11 +5536,14 @@ pub struct EmbeddedWkWebView {
     is_miniapp: bool,
     has_fabushi_host_bridge: bool,
     is_hosted_url_isolated: bool,
+    is_scene_slot: bool,
     profile_id: Option<String>,
     bring_to_front_on_show: bool,
-    is_hidden: bool,
-    last_frame: Option<(f64, f64, f64, f64)>,
-    last_alpha: Option<f64>,
+    is_hidden: Cell<bool>,
+    appkit_hidden: Cell<bool>,
+    last_frame: Cell<Option<(f64, f64, f64, f64)>>,
+    last_alpha: Cell<Option<f64>>,
+    last_scene_presentation: Cell<Option<SceneSlotPresentation>>,
     last_zoom: Option<f64>,
     media_suspended: AtomicBool,
     last_host_focused_notified: Option<bool>,
@@ -5417,13 +5620,14 @@ impl EmbeddedWkWebView {
                 }
             }
 
-            // Allow inline H.264/HEVC/AAC/HLS video playback and AirPlay without artificial blocks.
+            // Unconditionally allow inline audiovisual playback without requiring a click gesture
+            // (`WKAudiovisualMediaTypeNone = 0`) BEFORE `initWithFrame:configuration:`.
             let responds_media: BOOL = msg_send![
                 wk_config,
                 respondsToSelector: sel!(setMediaTypesRequiringUserActionForPlayback:)
             ];
             if responds_media != NO {
-                let none_mask: usize = 0; // WKAudiovisualMediaTypeNone
+                let none_mask: usize = 0; // WKAudiovisualMediaTypeNone (NSUInteger)
                 let _: () = msg_send![wk_config, setMediaTypesRequiringUserActionForPlayback: none_mask];
             }
             let responds_airplay: BOOL =
@@ -5432,7 +5636,8 @@ impl EmbeddedWkWebView {
                 let _: () = msg_send![wk_config, setAllowsAirPlayForMediaPlayback: YES];
             }
 
-            // Enable HTML5 fullscreen video & JS window.open popups (for OAuth sign-in flows).
+            // Enable HTML5 fullscreen video, JS window.open popups, and (when configured)
+            // macOS 14+ `WKInactiveSchedulingPolicyNone` so prewarming scenes never throttle.
             let prefs: *mut Object = msg_send![wk_config, preferences];
             if !prefs.is_null() {
                 let responds_fs: BOOL =
@@ -5447,12 +5652,26 @@ impl EmbeddedWkWebView {
                 if responds_pop != NO {
                     let _: () = msg_send![prefs, setJavaScriptCanOpenWindowsAutomatically: YES];
                 }
+                if config.disable_inactive_throttling {
+                    let responds_inactive: BOOL = msg_send![
+                        prefs,
+                        respondsToSelector: sel!(setInactiveSchedulingPolicy:)
+                    ];
+                    if responds_inactive != NO {
+                        // macOS 14+: WKInactiveSchedulingPolicyNone = 2 (Suspend = 0, Throttle = 1, None = 2).
+                        let policy_none: isize = 2;
+                        let _: () = msg_send![prefs, setInactiveSchedulingPolicy: policy_none];
+                    }
+                }
             }
 
-            // Configure profile-scoped or ephemeral WKWebsiteDataStore.
-            // When `require_isolated_data_store` is set (standalone `hostedUrl` websites), never fall
-            // back to `defaultDataStore` — use `nonPersistentDataStore` if `dataStoreForIdentifier:`
-            // is unavailable so cookies/localStorage never leak into Fabushi or other MiniApps.
+            // Configure profile-scoped or ephemeral/non-persistent WKWebsiteDataStore.
+            // - When `non_persistent_data_store` or `ephemeral` is set, allocate a fresh
+            //   `[WKWebsiteDataStore nonPersistentDataStore]` so each pooled scene slot gets its
+            //   own isolated `WebContent` process with zero JS/GC/cache-lock contention.
+            // - When `require_isolated_data_store` is set (standalone `hostedUrl` websites), never fall
+            //   back to `defaultDataStore` — use `nonPersistentDataStore` if `dataStoreForIdentifier:`
+            //   is unavailable so cookies/localStorage never leak into Fabushi or other MiniApps.
             if let Some(ds_cls) = Class::get("WKWebsiteDataStore") {
                 let fallback_store = || -> *mut Object {
                     if config.require_isolated_data_store {
@@ -5461,7 +5680,8 @@ impl EmbeddedWkWebView {
                         msg_send![ds_cls, defaultDataStore]
                     }
                 };
-                let data_store: *mut Object = if config.ephemeral {
+                let data_store: *mut Object = if config.non_persistent_data_store || config.ephemeral
+                {
                     msg_send![ds_cls, nonPersistentDataStore]
                 } else if let Some(ref pid) = config.profile_id {
                     let responds: BOOL =
@@ -5754,6 +5974,8 @@ impl EmbeddedWkWebView {
                         SHARED_IVAR_NAME,
                         Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
                     );
+                    let initial_interactive: BOOL = if config.is_scene_slot { NO } else { YES };
+                    (*webview).set_ivar(SCENE_INTERACTIVE_IVAR_NAME, initial_interactive);
                 }
             }
 
@@ -5840,9 +6062,29 @@ impl EmbeddedWkWebView {
             // paints stark default #FFFFFF behind or during dark Mini App loads.
             Self::apply_webview_background_appearance(webview, config.is_dark_mode);
 
-            let _: () = msg_send![webview, setHidden: YES];
-            let _: () = msg_send![parent_ns_view, addSubview: webview];
-            super::macos_bot_dock_overlay::raise_bot_dock_overlay_above_subviews(parent_ns_view);
+            if config.is_scene_slot {
+                with_disabled_ca_actions(|| {
+                    let _: () = msg_send![webview, setWantsLayer: YES];
+                    let layer: *mut Object = msg_send![webview, layer];
+                    if !layer.is_null() {
+                        let z: f64 = -20.0;
+                        let _: () = msg_send![layer, setZPosition: z];
+                    }
+                    let _: () = msg_send![webview, setAlphaValue: 0.0_f64];
+                    let _: () = msg_send![webview, setHidden: YES];
+                    let below: isize = -1; // NSWindowBelow
+                    let _: () = msg_send![
+                        parent_ns_view,
+                        addSubview: webview
+                        positioned: below
+                        relativeTo: ptr::null_mut::<Object>()
+                    ];
+                });
+            } else {
+                let _: () = msg_send![webview, setHidden: YES];
+                let _: () = msg_send![parent_ns_view, addSubview: webview];
+                super::macos_bot_dock_overlay::raise_bot_dock_overlay_above_subviews(parent_ns_view);
+            }
             restore_parent_first_responder_if_owned_by_webview(parent_ns_view, webview);
 
             WEBVIEW_REGISTRY.with(|reg| {
@@ -5875,6 +6117,7 @@ impl EmbeddedWkWebView {
                     is_miniapp: config.inject_telegram_proxy,
                     has_fabushi_host_bridge: config.enable_fabushi_host_bridge,
                     is_hosted_url_isolated: config.require_isolated_data_store,
+                    is_scene_slot: config.is_scene_slot,
                     profile_id: config
                         .profile_id
                         .as_deref()
@@ -5882,9 +6125,11 @@ impl EmbeddedWkWebView {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
                     bring_to_front_on_show: true,
-                    is_hidden: true,
-                    last_frame: None,
-                    last_alpha: Some(1.0),
+                    is_hidden: Cell::new(true),
+                    appkit_hidden: Cell::new(true),
+                    last_frame: Cell::new(None),
+                    last_alpha: Cell::new(Some(if config.is_scene_slot { 0.0 } else { 1.0 })),
+                    last_scene_presentation: Cell::new(None),
                     last_zoom: None,
                     media_suspended: AtomicBool::new(false),
                     last_host_focused_notified: None,
@@ -5943,6 +6188,18 @@ impl EmbeddedWkWebView {
 
     pub fn is_hosted_url_isolated(&self) -> bool {
         self.is_hosted_url_isolated
+    }
+
+    pub fn is_scene_slot(&self) -> bool {
+        self.is_scene_slot
+    }
+
+    pub fn scene_presentation(&self) -> Option<SceneSlotPresentation> {
+        self.last_scene_presentation.get()
+    }
+
+    pub fn is_media_suspended(&self) -> bool {
+        self.shared.desired_media_suspended.load(Ordering::Acquire)
     }
 
     pub fn profile_id(&self) -> Option<&str> {
@@ -6077,6 +6334,17 @@ impl EmbeddedWkWebView {
     }
 
     pub fn load_url(&mut self, url: &str) -> bool {
+        self.load_url_internal(url, false)
+    }
+
+    /// Loads `url` using `NSURLRequestUseProtocolCachePolicy` (respecting WebKit's HTTP cache
+    /// and strong `Cache-Control` / `ETag` headers) while clearing `loaded_url` so reloading a
+    /// recycled scene slot always initiates the request cleanly.
+    ///
+    /// Reserve [`Self::force_load_url`] for explicit user Reload actions that must bypass local
+    /// cache (`NSURLRequestReloadIgnoringLocalCacheData`).
+    pub fn load_url_cached(&mut self, url: &str) -> bool {
+        self.loaded_url.clear();
         self.load_url_internal(url, false)
     }
 
@@ -6280,7 +6548,7 @@ impl EmbeddedWkWebView {
     }
 
     pub fn is_hidden(&self) -> bool {
-        self.is_hidden
+        self.is_hidden.get()
     }
 
     pub fn restore_parent_first_responder(&self) {
@@ -6314,7 +6582,8 @@ impl EmbeddedWkWebView {
 
     pub fn has_keyboard_focus(&self) -> bool {
         self.shared.alive.load(Ordering::Acquire)
-            && !self.is_hidden
+            && !self.is_hidden.get()
+            && self.shared.scene_interactive.load(Ordering::Acquire)
             && self.shared.keyboard_focus_granted.load(Ordering::Acquire)
     }
 
@@ -6359,12 +6628,13 @@ impl EmbeddedWkWebView {
 
     /// Enables keyboard focus and immediately promotes this `WKWebView` to
     /// `NSWindow.firstResponder` on the macOS main thread (zero-click focus for Swipe Feed games
-    /// and interactive scenes), plus nudges inner `window`/`canvas` focus. Safe no-op if hidden
-    /// or detached.
+    /// and interactive scenes), plus nudges inner `window`/`canvas` focus. Safe no-op if hidden,
+    /// non-interactive (`Prewarming`/`Parked`), or detached.
     pub fn claim_first_responder(&self) {
         if self.webview.is_null()
             || !self.shared.alive.load(Ordering::Acquire)
-            || self.is_hidden
+            || self.is_hidden.get()
+            || !self.shared.scene_interactive.load(Ordering::Acquire)
         {
             return;
         }
@@ -6447,7 +6717,7 @@ impl EmbeddedWkWebView {
         let owns_fr =
             unsafe { is_webview_or_descendant_first_responder(self.parent_ns_view, self.webview) };
         if !self.webview.is_null()
-            && !self.is_hidden
+            && !self.is_hidden.get()
             && (was_granted
                 || was_pending
                 || owns_fr
@@ -6503,27 +6773,48 @@ impl EmbeddedWkWebView {
         self.evaluate_js(&js);
     }
 
-    /// Suspends or resumes WebKit media playback (`setAllMediaPlaybackSuspended:completionHandler:`,
-    /// macOS 12+) so hidden/idle pool WebViews release CoreAudio / VideoToolbox hardware immediately.
-    pub fn set_media_suspended(&self, suspended: bool) {
-        if self.webview.is_null() || self.media_suspended.load(Ordering::Acquire) == suspended {
+    /// Unconditionally sends `setAllMediaPlaybackSuspended:completionHandler:` (macOS 12+) to
+    /// WebKit, bypassing the cached state check, and updates both desired and applied flags.
+    pub fn force_set_media_suspended(&self, suspended: bool) {
+        self.shared
+            .desired_media_suspended
+            .store(suspended, Ordering::Release);
+        self.media_suspended.store(suspended, Ordering::Release);
+        if self.webview.is_null() {
+            self.shared
+                .media_suspended_applied
+                .store(false, Ordering::Release);
             return;
         }
         unsafe {
-            let responds: BOOL = msg_send![
-                self.webview,
-                respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
-            ];
-            if responds != NO {
-                let flag: BOOL = if suspended { YES } else { NO };
-                let _: () = msg_send![
-                    self.webview,
-                    setAllMediaPlaybackSuspended: flag
-                    completionHandler: ptr::null_mut::<c_void>()
-                ];
-            }
+            send_wkwebview_media_playback_suspended(self.webview, suspended);
+        }
+        self.shared
+            .media_suspended_applied
+            .store(true, Ordering::Release);
+    }
+
+    /// Suspends or resumes WebKit media playback (`setAllMediaPlaybackSuspended:completionHandler:`,
+    /// macOS 12+) so hidden/idle pool WebViews release CoreAudio / VideoToolbox hardware immediately.
+    pub fn set_media_suspended(&self, suspended: bool) {
+        self.shared
+            .desired_media_suspended
+            .store(suspended, Ordering::Release);
+        if self.webview.is_null() {
+            return;
+        }
+        if self.shared.media_suspended_applied.load(Ordering::Acquire)
+            && self.media_suspended.load(Ordering::Acquire) == suspended
+        {
+            return;
+        }
+        unsafe {
+            send_wkwebview_media_playback_suspended(self.webview, suspended);
         }
         self.media_suspended.store(suspended, Ordering::Release);
+        self.shared
+            .media_suspended_applied
+            .store(true, Ordering::Release);
     }
 
     /// Backward-compatible alias for [`Self::set_media_suspended`].
@@ -6531,26 +6822,216 @@ impl EmbeddedWkWebView {
         self.set_media_suspended(suspended);
     }
 
-    fn apply_host_visibility_state(&mut self, visible: bool) {
+    fn apply_host_visibility_state(&self, visible: bool) {
         if self.webview.is_null() {
             return;
         }
         // MiniApp surfaces delegate media-playback suspension and canonical visibility/power-mode
         // events exclusively to `BotAttachWebView::sync_host_lifecycle_state()`, which accounts for
         // `keep_awake_when_locked` and active background work (`loop_active`, `is_transferring`,
-        // `is_in_session`). Unconditionally calling `set_media_playback_suspended(true)` here on
-        // `set_hidden(true)` would suspend active background loops and leave media suspended when
-        // `sync_host_lifecycle_state()` already cached `BackgroundActive`.
-        if self.shared.is_miniapp_surface {
+        // `is_in_session`).
+        // Scene-pooled views (`is_scene_slot`) delegate media suspension exclusively to explicit
+        // `force_set_media_suspended(is_muted)` / `set_scene_presentation(Parked)` so unhiding a
+        // muted or prewarming slide NEVER triggers a transient unmuted audio pop.
+        if self.shared.is_miniapp_surface || self.shared.is_scene_slot {
             return;
         }
-        self.set_media_playback_suspended(!visible);
+        self.set_media_suspended(!visible);
+    }
+
+    fn set_scene_interactive_flag(&self, interactive: bool) {
+        self.shared
+            .scene_interactive
+            .store(interactive, Ordering::Release);
+        if self.webview.is_null() {
+            return;
+        }
+        unsafe {
+            if let Some(sub_cls) = Class::get("GPUIWKWebView") {
+                let is_sub: BOOL = msg_send![self.webview, isKindOfClass: sub_cls];
+                if is_sub != NO {
+                    let flag: BOOL = if interactive { YES } else { NO };
+                    (*self.webview).set_ivar(SCENE_INTERACTIVE_IVAR_NAME, flag);
+                }
+            }
+        }
+    }
+
+    /// Applies `presentation` transitions to `self.webview` using pure Core Animation layer /
+    /// visibility / interactivity updates (zero `addSubview:` / `removeFromSuperview` churn).
+    /// Caller MUST invoke inside [`with_disabled_ca_actions`] with non-null `self.webview`.
+    fn apply_scene_presentation_inner(&self, presentation: SceneSlotPresentation) {
+        match presentation {
+            SceneSlotPresentation::Active => {
+                self.set_scene_interactive_flag(true);
+                self.shared.ignore_hit_test.store(false, Ordering::Release);
+                self.is_hidden.set(false);
+                unsafe {
+                    if self.appkit_hidden.get() {
+                        let flag: BOOL = NO;
+                        let _: () = msg_send![self.webview, setHidden: flag];
+                        self.appkit_hidden.set(false);
+                    }
+                    let alpha: f64 = 1.0;
+                    if self.last_alpha.get() != Some(alpha) {
+                        let _: () = msg_send![self.webview, setAlphaValue: alpha];
+                        self.last_alpha.set(Some(alpha));
+                    }
+                    // zPosition 0.0 orders Active strictly above Prewarming (-10.0) and Parked
+                    // (-20.0) without eclipsing sibling floating MiniApp/Browser WKWebViews (0.0,
+                    // added above scene slots) or BotDockOverlay (10_000.0).
+                    let layer: *mut Object = msg_send![self.webview, layer];
+                    if !layer.is_null() {
+                        let z: f64 = 0.0;
+                        let _: () = msg_send![layer, setZPosition: z];
+                    }
+                }
+            }
+            SceneSlotPresentation::Prewarming => {
+                self.set_scene_interactive_flag(false);
+                self.shared.ignore_hit_test.store(true, Ordering::Release);
+                self.shared
+                    .allow_first_responder
+                    .store(false, Ordering::Release);
+                self.shared
+                    .keyboard_focus_granted
+                    .store(false, Ordering::Release);
+                self.clear_became_first_responder();
+                self.restore_parent_first_responder();
+                self.is_hidden.set(true);
+                unsafe {
+                    // Keep AppKit `isHidden == NO` so macOS `DisplayRefreshMonitor` continues
+                    // ticking `requestAnimationFrame` through WebGL shader compilation and loader
+                    // dismissal while completely non-interactive behind Active (`zPosition = -10.0`).
+                    if self.appkit_hidden.get() {
+                        let flag: BOOL = NO;
+                        let _: () = msg_send![self.webview, setHidden: flag];
+                        self.appkit_hidden.set(false);
+                    }
+                    let alpha: f64 = 0.001;
+                    if self.last_alpha.get() != Some(alpha) {
+                        let _: () = msg_send![self.webview, setAlphaValue: alpha];
+                        self.last_alpha.set(Some(alpha));
+                    }
+                    let layer: *mut Object = msg_send![self.webview, layer];
+                    if !layer.is_null() {
+                        let z: f64 = -10.0;
+                        let _: () = msg_send![layer, setZPosition: z];
+                    }
+                }
+                // Intentionally do NOT unsuspend media during Prewarming.
+            }
+            SceneSlotPresentation::Parked => {
+                self.set_scene_interactive_flag(false);
+                self.shared.ignore_hit_test.store(true, Ordering::Release);
+                self.shared
+                    .allow_first_responder
+                    .store(false, Ordering::Release);
+                self.shared
+                    .keyboard_focus_granted
+                    .store(false, Ordering::Release);
+                self.clear_became_first_responder();
+                self.restore_parent_first_responder();
+                self.is_hidden.set(true);
+                unsafe {
+                    if !self.appkit_hidden.get() {
+                        let flag: BOOL = YES;
+                        let _: () = msg_send![self.webview, setHidden: flag];
+                        self.appkit_hidden.set(true);
+                    }
+                    let alpha: f64 = 0.0;
+                    if self.last_alpha.get() != Some(alpha) {
+                        let _: () = msg_send![self.webview, setAlphaValue: alpha];
+                        self.last_alpha.set(Some(alpha));
+                    }
+                    let layer: *mut Object = msg_send![self.webview, layer];
+                    if !layer.is_null() {
+                        let z: f64 = -20.0;
+                        let _: () = msg_send![layer, setZPosition: z];
+                    }
+                }
+                self.force_set_media_suspended(true);
+            }
+        }
+        self.last_scene_presentation.set(Some(presentation));
+    }
+
+    /// Transitions this pooled scene `WKWebView` between `Active`, `Prewarming`, and `Parked`
+    /// inside a disabled-actions `CATransaction`. Repeated calls with the same presentation are
+    /// an O(1) no-op.
+    pub fn set_scene_presentation(&self, presentation: SceneSlotPresentation) {
+        if self.webview.is_null() || self.parent_ns_view.is_null() {
+            return;
+        }
+        if self.last_scene_presentation.get() == Some(presentation) {
+            return;
+        }
+        with_disabled_ca_actions(|| {
+            self.apply_scene_presentation_inner(presentation);
+        });
+    }
+
+    /// Synchronizes a pooled scene `WKWebView`'s AppKit frame and presentation state inside a
+    /// single disabled-actions `CATransaction`.
+    ///
+    /// Unlike [`Self::sync_bounds`], this ALWAYS updates `[webview setFrame:]` when `last_frame`
+    /// is `None` or differs by `>= 0.5pt` — even while `Prewarming` or `Parked` — so newly
+    /// attached or resized scene slots never flash at `(0, 0, 1280, 800)`. Does NOT call
+    /// `setNeedsLayout:YES` or `setNeedsDisplay:YES` redundantly when the frame is unchanged.
+    pub fn sync_scene_bounds(&self, bounds: Bounds<Pixels>, presentation: SceneSlotPresentation) {
+        if self.webview.is_null() || self.parent_ns_view.is_null() {
+            return;
+        }
+        let w = f64::from(f32::from(bounds.size.width));
+        let h = f64::from(f32::from(bounds.size.height));
+        if w < 2.0 || h < 2.0 {
+            self.set_scene_presentation(SceneSlotPresentation::Parked);
+            return;
+        }
+        let parent_bounds: CgRect = unsafe { msg_send![self.parent_ns_view, bounds] };
+        let x = parent_bounds.origin.x + f64::from(f32::from(bounds.origin.x));
+        let y = (parent_bounds.origin.y + parent_bounds.size.height
+            - f64::from(f32::from(bounds.origin.y))
+            - h)
+            .max(0.0);
+        let frame_changed = match self.last_frame.get() {
+            Some((px, py, pw, ph)) => {
+                (px - x).abs() >= 0.5
+                    || (py - y).abs() >= 0.5
+                    || (pw - w).abs() >= 0.5
+                    || (ph - h).abs() >= 0.5
+            }
+            None => true,
+        };
+        let presentation_changed = self.last_scene_presentation.get() != Some(presentation);
+        if !frame_changed && !presentation_changed {
+            return;
+        }
+        with_disabled_ca_actions(|| {
+            if frame_changed {
+                let rect = CgRect {
+                    origin: CgPoint { x, y },
+                    size: CgSize {
+                        width: w,
+                        height: h,
+                    },
+                };
+                unsafe {
+                    let _: () = msg_send![self.webview, setFrame: rect];
+                }
+                self.last_frame.set(Some((x, y, w, h)));
+            }
+            if presentation_changed {
+                self.apply_scene_presentation_inner(presentation);
+            }
+        });
     }
 
     pub fn set_hidden(&mut self, hidden: bool) {
         if self.webview.is_null() {
             return;
         }
+        self.last_scene_presentation.set(None);
         if hidden {
             let was_allowed = self
                 .shared
@@ -6562,6 +7043,12 @@ impl EmbeddedWkWebView {
                 .swap(false, Ordering::AcqRel);
             let had_pending_fr = self.take_became_first_responder();
             self.shared.ignore_hit_test.store(true, Ordering::Release);
+            if self.is_scene_slot {
+                self.set_scene_interactive_flag(false);
+            }
+            if had_pending_fr {
+                self.clear_became_first_responder();
+            }
             if was_allowed || was_granted {
                 let ai_ctrl = self.shared.ai_controlling.load(Ordering::Acquire);
                 if self.is_miniapp || should_blur_wkwebview_dom_on_focus_yield(ai_ctrl) {
@@ -6569,14 +7056,18 @@ impl EmbeddedWkWebView {
                 }
                 self.last_host_focused_notified = Some(false);
             }
-            if self.is_hidden {
-                if was_allowed || was_granted || had_pending_fr {
+            let was_logically_hidden = self.is_hidden.replace(true);
+            if self.appkit_hidden.get() {
+                if !was_logically_hidden || was_allowed || was_granted || had_pending_fr {
                     self.restore_parent_first_responder();
+                }
+                if !was_logically_hidden {
+                    self.apply_host_visibility_state(false);
                 }
                 return;
             }
             self.restore_parent_first_responder();
-            self.is_hidden = true;
+            self.appkit_hidden.set(true);
             unsafe {
                 let flag: BOOL = YES;
                 let _: () = msg_send![self.webview, setHidden: flag];
@@ -6586,17 +7077,38 @@ impl EmbeddedWkWebView {
             return;
         }
         self.shared.ignore_hit_test.store(false, Ordering::Release);
-        let was_hidden = self.is_hidden;
-        if was_hidden {
-            self.is_hidden = false;
+        let was_logically_hidden = self.is_hidden.replace(false);
+        if self.is_scene_slot {
+            self.set_scene_interactive_flag(true);
+            with_disabled_ca_actions(|| unsafe {
+                if self.appkit_hidden.get() {
+                    self.appkit_hidden.set(false);
+                    let flag: BOOL = NO;
+                    let _: () = msg_send![self.webview, setHidden: flag];
+                }
+                let alpha: f64 = 1.0;
+                if self.last_alpha.get() != Some(alpha) {
+                    let _: () = msg_send![self.webview, setAlphaValue: alpha];
+                    self.last_alpha.set(Some(alpha));
+                }
+                let layer: *mut Object = msg_send![self.webview, layer];
+                if !layer.is_null() {
+                    let z: f64 = 0.0;
+                    let _: () = msg_send![layer, setZPosition: z];
+                }
+            });
+        } else if self.appkit_hidden.get() {
+            self.appkit_hidden.set(false);
             unsafe {
                 let flag: BOOL = NO;
                 let _: () = msg_send![self.webview, setHidden: flag];
             }
+        }
+        if was_logically_hidden {
             self.apply_host_visibility_state(true);
         }
         if !self.shared.allow_first_responder.load(Ordering::Acquire)
-            && (was_hidden || self.has_pending_became_first_responder())
+            && (was_logically_hidden || self.has_pending_became_first_responder())
         {
             self.restore_parent_first_responder();
         }
@@ -6614,14 +7126,15 @@ impl EmbeddedWkWebView {
         if self.webview.is_null() || self.parent_ns_view.is_null() {
             return;
         }
+        self.last_scene_presentation.set(None);
         let w = f64::from(f32::from(bounds.size.width));
         let h = f64::from(f32::from(bounds.size.height));
         if !visible || w < 2.0 || h < 2.0 {
             self.set_hidden(true);
             return;
         }
-        let was_hidden_or_parked = self.is_hidden
-            || self.last_frame == Some((0.0, 0.0, 1.0, 1.0))
+        let was_hidden_or_parked = self.is_hidden.get()
+            || self.last_frame.get() == Some((0.0, 0.0, 1.0, 1.0))
             || self.shared.ignore_hit_test.load(Ordering::Acquire);
         self.shared.ignore_hit_test.store(false, Ordering::Release);
         unsafe {
@@ -6653,7 +7166,7 @@ impl EmbeddedWkWebView {
                 - h)
                 .max(0.0);
             let next_tuple = (x, y, w, h);
-            let frame_changed = self.last_frame != Some(next_tuple);
+            let frame_changed = self.last_frame.get() != Some(next_tuple);
             if frame_changed {
                 let rect = CgRect {
                     origin: CgPoint { x, y },
@@ -6663,12 +7176,12 @@ impl EmbeddedWkWebView {
                     },
                 };
                 let _: () = msg_send![self.webview, setFrame: rect];
-                self.last_frame = Some(next_tuple);
+                self.last_frame.set(Some(next_tuple));
             }
             let alpha: f64 = 1.0;
-            if self.last_alpha != Some(alpha) {
+            if self.last_alpha.get() != Some(alpha) {
                 let _: () = msg_send![self.webview, setAlphaValue: alpha];
-                self.last_alpha = Some(alpha);
+                self.last_alpha.set(Some(alpha));
             }
             if frame_changed || was_hidden_or_parked {
                 let _: () = msg_send![self.webview, setNeedsLayout: YES];
@@ -6695,12 +7208,12 @@ impl EmbeddedWkWebView {
     /// [`Self::take_pending_bgra_snapshot`] and signals `wakeup_tx`.
     pub fn request_bgra_snapshot(&self) -> bool {
         if self.webview.is_null()
-            || self.is_hidden
+            || self.is_hidden.get()
             || !self.shared.alive.load(Ordering::Acquire)
         {
             return false;
         }
-        let Some((_, _, w, h)) = self.last_frame else {
+        let Some((_, _, w, h)) = self.last_frame.get() else {
             return false;
         };
         if w < 16.0 || h < 16.0 {
@@ -6942,6 +7455,7 @@ impl EmbeddedWkWebView {
         *self.shared.pinned_fapp_origin_prefix.write() = None;
         self.shared.fapp_response_batch.clear();
         let _ = self.shared.drain_deferred_fapp_outcomes();
+        self.set_scene_interactive_flag(false);
         self.clear_became_first_responder();
         self.shared.nav_notify.notify_waiters();
         let pending_dialogs = {
@@ -7064,10 +7578,19 @@ impl EmbeddedWkWebView {
         self.webview = ptr::null_mut();
         self.parent_ns_view = ptr::null_mut();
         self.loaded_url.clear();
-        self.last_frame = None;
-        self.last_alpha = Some(1.0);
+        self.is_hidden.set(true);
+        self.appkit_hidden.set(true);
+        self.last_frame.set(None);
+        self.last_alpha.set(Some(1.0));
+        self.last_scene_presentation.set(None);
         self.last_zoom = None;
         self.media_suspended.store(false, Ordering::Release);
+        self.shared
+            .desired_media_suspended
+            .store(false, Ordering::Release);
+        self.shared
+            .media_suspended_applied
+            .store(false, Ordering::Release);
         self.last_host_focused_notified = None;
     }
 }
@@ -10312,5 +10835,43 @@ mod tests {
             "push after drain_queued_events must re-arm wakeup"
         );
         assert_eq!(state.drain_queued_events().len(), 1);
+    }
+
+    #[test]
+    fn scene_slot_isolated_config_and_shared_state_invariants() {
+        let cfg0 = WkWebViewConfig::scene_slot_isolated(0);
+        let cfg1 = WkWebViewConfig::scene_slot_isolated(1);
+        assert!(cfg0.non_persistent_data_store);
+        assert!(cfg0.ephemeral);
+        assert!(cfg0.disable_inactive_throttling);
+        assert!(cfg0.is_scene_slot);
+        assert!(!cfg0.require_isolated_data_store);
+        assert!(!cfg0.inject_telegram_proxy);
+        assert!(cfg0.disable_navigation_gestures);
+        assert_ne!(cfg0.profile_id, cfg1.profile_id);
+
+        let pooled = WkWebViewConfig::scene_loopback_pooled();
+        assert!(!pooled.non_persistent_data_store);
+        assert!(pooled.disable_inactive_throttling);
+        assert!(pooled.is_scene_slot);
+        assert!(!pooled.require_isolated_data_store);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let scene_state = SharedWebViewState::new(2001, &cfg0, tx);
+        assert!(scene_state.is_scene_slot);
+        assert!(!scene_state.is_miniapp_surface);
+        assert!(!scene_state.require_user_click_for_focus.load(Ordering::Acquire));
+        assert!(!scene_state.scene_interactive.load(Ordering::Acquire));
+        assert!(!scene_state.desired_media_suspended.load(Ordering::Acquire));
+        assert!(!scene_state.media_suspended_applied.load(Ordering::Acquire));
+
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let miniapp_state = SharedWebViewState::new(2002, &WkWebViewConfig::miniapp_default(), tx2);
+        assert!(!miniapp_state.is_scene_slot);
+        assert!(miniapp_state.is_miniapp_surface);
+        assert!(miniapp_state.scene_interactive.load(Ordering::Acquire));
+
+        assert_ne!(SceneSlotPresentation::Active, SceneSlotPresentation::Prewarming);
+        assert_ne!(SceneSlotPresentation::Prewarming, SceneSlotPresentation::Parked);
     }
 }

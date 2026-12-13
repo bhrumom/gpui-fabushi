@@ -10,10 +10,12 @@
 //!   Auto-Tour Detection & Seamless Interactive Takeover bridge, and JS/WebGL error telemetry
 //! - Host-verified `fabushi_scene_publish` Bot tool specification & argument validator
 
+pub mod disk_cache;
 mod fapp_cache;
 pub mod fapp_serve;
 mod fapp_serve_helpers;
 pub mod ram_stream;
+mod ram_stream_hydrate;
 pub mod runtime_html;
 pub mod runtime_server;
 pub mod tools;
@@ -22,15 +24,22 @@ mod tour_bridge_js;
 mod tour_bridge_shim_js;
 pub mod vendor;
 
+pub use disk_cache::{
+    DEFAULT_SCENE_DISK_CACHE_MAX_BYTES, DEFAULT_SCENE_DISK_CACHE_MAX_ENTRIES,
+    MAX_SCENE_DISK_CACHE_ENTRY_BYTES, SceneDiskCache, SceneDiskCacheEntry, SceneDiskCacheKey,
+    SceneDiskCacheMeta,
+};
 pub use fapp_serve::{
     FappRpcHandler, SceneRuntimeCapability, build_fapp_head_bridge_script,
     build_fapp_loopback_csp, detect_scene_runtime_capability, resolve_effective_fapp_playback,
     rewrite_fapp_html_root_paths, rewrite_fapp_html_root_paths_cow, tour_hint_from_manifest,
 };
 pub use ram_stream::{
-    MAX_RAM_FAPP_ENTRIES, MAX_RAM_FAPP_STORE_BYTES, MAX_RAM_STREAM_ASSET_BYTES, RamFappMountStore,
-    RamMountedApp, RamMountedAppSummary, RamMountedAsset, RamStreamMountSpec, RamStreamedAsset,
-    RemoteStreamAssetFetcher,
+    MAX_RAM_FAPP_ENTRIES, MAX_RAM_FAPP_STORE_BYTES, MAX_RAM_STREAM_ASSET_BYTES,
+    MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFappMountStore, RamFetchedFappArchive, RamMountedApp,
+    RamMountedAppSummary, RamMountedAsset, RamStreamMountSpec, RamStreamedAsset,
+    RemoteFappArchiveFetcher, RemoteFappMountRequest, RemoteStreamAssetFetcher,
+    should_prefer_single_rtt_archive,
 };
 pub use runtime_html::{
     SceneInteractionMode, prepare_scene_html_for_runtime,
@@ -53,7 +62,7 @@ pub use tools::{
 pub use tour_bridge::{
     SceneControlCommand, SceneDprMode, SceneHostBridgeConfig, SceneTourBridgeHint,
     build_runtime_preload_shim_script, build_runtime_preload_shim_script_with_options,
-    build_scene_host_bridge_script,
+    build_scene_host_bridge_script, scene_resume_view_js, scene_set_muted_js,
 };
 pub use vendor::{
     BUNDLED_THREE_R180_ADDON_PATHS, THREE_R180_ADDONS_PREFIX, THREE_R180_MIT_LICENSE,

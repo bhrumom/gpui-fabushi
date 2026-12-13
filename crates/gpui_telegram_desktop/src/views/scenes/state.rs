@@ -1503,9 +1503,10 @@ impl ScenesWorkspaceState {
         out
     }
 
-    /// Returns `(item_id, app_id)` pairs for `[N, N+1, ..., N+lookahead]` whose declared relative
-    /// `cover_asset` can be prefetched from `/api/v1/fabushi/apps/packages/{app_id}/cover`.
-    pub fn cover_prefetch_targets(&self, lookahead: usize) -> Vec<(String, String)> {
+    /// Returns `(item_id, app_id, cover_rel)` triples for `[N, N+1, ..., N+lookahead]` whose
+    /// declared relative `cover_asset` can be loaded off-thread (either from verified local
+    /// `~/.fabushi/apps/` or `/api/v1/fabushi/apps/packages/{app_id}/cover`).
+    pub fn cover_prefetch_targets_with_paths(&self, lookahead: usize) -> Vec<(String, String, String)> {
         let items = self.visible_items_arc();
         let len = items.len();
         if len == 0 {
@@ -1552,9 +1553,18 @@ impl ScenesWorkspaceState {
             {
                 continue;
             }
-            out.push((item.id.clone(), aid.to_string()));
+            out.push((item.id.clone(), aid.to_string(), cover_rel.to_string()));
         }
         out
+    }
+
+    /// Returns `(item_id, app_id)` pairs for `[N, N+1, ..., N+lookahead]` whose declared relative
+    /// `cover_asset` can be prefetched from `/api/v1/fabushi/apps/packages/{app_id}/cover`.
+    pub fn cover_prefetch_targets(&self, lookahead: usize) -> Vec<(String, String)> {
+        self.cover_prefetch_targets_with_paths(lookahead)
+            .into_iter()
+            .map(|(item_id, app_id, _)| (item_id, app_id))
+            .collect()
     }
 
     /// Returns the next uninstalled `FappBundle` plugin (`active_index + 1`) eligible for
@@ -1912,6 +1922,20 @@ impl ScenesWorkspaceState {
     /// Processes a momentum-aware vertical scroll gesture over the main stage (`Browse` mode only).
     pub fn handle_wheel_step(&mut self, delta_y: f32) -> bool {
         self.handle_wheel_step_with_mode(delta_y, false)
+    }
+
+    /// Arms trackpad momentum-tail suppression after an external `WKWebView` JS bridge swipe
+    /// (`SwipeNext`/`SwipePrev`) so decaying inertia events falling onto GPUI do not double-jump.
+    pub fn arm_external_wheel_swipe_cooldown(&mut self, dir: i8) {
+        self.wheel_controller.arm_external_swipe_cooldown(dir);
+        self.last_wheel_switch = Some(Instant::now());
+    }
+
+    /// Deterministic timestamped variant of [`Self::arm_external_wheel_swipe_cooldown`] for tests.
+    pub fn arm_external_wheel_swipe_cooldown_at(&mut self, dir: i8, now: Instant) {
+        self.wheel_controller
+            .arm_external_swipe_cooldown_at(dir, now);
+        self.last_wheel_switch = Some(now);
     }
 
     /// Buffers a fetched/published bundle while `LocalSceneRuntimeServer` is still starting so it

@@ -16,7 +16,7 @@ use super::tour_bridge_shim_js::RUNTIME_PRELOAD_SHIM_BODY;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneDprMode {
-    /// Caps DPR at `1.5` initially and auto-steps down to `1.0` if rolling FPS < 45 for > 1.5s.
+    /// Caps DPR at `1.25` non-destructively (no mid-playback `resize` churn on heavy WebGL targets).
     #[default]
     Auto,
     /// Preserves native display DPR (e.g. `2.0` on Retina).
@@ -41,6 +41,27 @@ impl SceneDprMode {
             _ => Self::Auto,
         }
     }
+}
+
+/// Builds an injection-safe JS snippet that activates/resumes a scene view via
+/// `window.__FABUSHI_SCENE_HOST__.resumeView({ muted, autoTour })`, falling back to
+/// `window.__FABUSHI_CMD_QUEUE__` if evaluated before the `<head>` shim installs its stub.
+pub fn scene_resume_view_js(muted: bool, auto_tour: bool) -> String {
+    let muted_lit = if muted { "true" } else { "false" };
+    let tour_lit = if auto_tour { "true" } else { "false" };
+    format!(
+        "try{{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.resumeView==='function'){{h.resumeView({{muted:{muted_lit},autoTour:{tour_lit}}});}}else{{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({{method:'resumeView',args:[{{muted:{muted_lit},autoTour:{tour_lit}}}]}});}}}}catch(_){{}}"
+    )
+}
+
+/// Builds an injection-safe JS snippet that updates scene mute state via
+/// `window.__FABUSHI_SCENE_HOST__.setMuted(muted)`, falling back to `window.__FABUSHI_CMD_QUEUE__`
+/// if evaluated before the `<head>` shim installs its stub.
+pub fn scene_set_muted_js(muted: bool) -> String {
+    let muted_lit = if muted { "true" } else { "false" };
+    format!(
+        "try{{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.setMuted==='function'){{h.setMuted({muted_lit});}}else{{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({{method:'setMuted',args:[{muted_lit}]}});}}}}catch(_){{}}"
+    )
 }
 
 /// Typed host-to-stage control commands dispatched to `window.__FABUSHI_SCENE_HOST__`.
@@ -198,29 +219,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preload_shim_instruments_audio_dpr_and_virtualized_raf() {
+    fn preload_shim_instruments_early_queue_audio_hygiene_timers_dpr_and_honest_fps() {
         let shim = build_runtime_preload_shim_script();
         for needle in [
             "window.__FABUSHI_RUNTIME_SHIM__",
+            "window.__FABUSHI_CMD_QUEUE__",
+            "window.__FABUSHI_SCENE_HOST__",
+            "__isEarlyStub",
+            "replayTour",
+            "releaseWebGl",
             "AudioContext",
             "webkitAudioContext",
+            "latencyHint",
+            "'playback'",
+            "createDynamicsCompressor",
+            "__fabushiMasterGain",
+            "__fabushiResumeWrapped",
+            "linearRampToValueAtTime",
             "suspendAllAudio",
+            "resumeAllAudio",
             "freezeRaf",
+            "setTimersFrozen",
+            "nativeSetTimeout",
+            "nativeSetInterval",
             "devicePixelRatio",
             "setDprMode",
+            "markVisualReady",
+            "rollingFps = null",
             "onFramesPainted",
             "performance.now",
         ] {
             assert!(shim.contains(needle), "shim missing `{needle}`");
         }
-        let configured = build_runtime_preload_shim_script_with_options(true, SceneDprMode::Turbo, true);
+        assert!(
+            !shim.contains("rollingFps = 60"),
+            "shim must not hardcode fake 60 FPS before post-ready frames"
+        );
+        let configured =
+            build_runtime_preload_shim_script_with_options(true, SceneDprMode::Turbo, true);
         assert!(configured.contains(r#""muted":true"#));
         assert!(configured.contains(r#""dprMode":"turbo""#));
         assert!(configured.contains(r#""preload":true"#));
     }
 
     #[test]
-    fn host_bridge_includes_all_tour_drivers_commands_takeover_and_preload() {
+    fn host_bridge_includes_visual_ready_queue_drain_all_tour_drivers_and_preload_safety() {
         let script = build_scene_host_bridge_script(&SceneHostBridgeConfig {
             scene_slug: "world-slices-xl",
             events_url: "/s/tok/events",
@@ -231,7 +274,7 @@ mod tests {
                 auto_play_on_feed: Some(true),
                 duration_secs: Some(100.0),
                 loops: Some(true),
-                mode: Some("hotkey".to_string()),
+                mode: Some("director_api".to_string()),
                 hotkey: Some("KeyT".to_string()),
                 trigger_selector: Some("#launch".to_string()),
                 pause_selector: Some("#bPause".to_string()),
@@ -245,9 +288,20 @@ mod tests {
         });
         for needle in [
             "window.__FABUSHI_SCENE_HOST__",
+            "window.__FABUSHI_CMD_QUEUE__",
+            "__isEarlyStub",
             "window.__FABUSHI_TOUR__",
             "window.director",
+            "window.__controls",
             "window.live",
+            "window.READY",
+            "visualReady: true",
+            "hasVisibleLoadingOverlay",
+            "isButtonActionable",
+            "isPlayButtonCurrentlyPlaying",
+            "playBtnActivated",
+            "scheduleTourDriverProbe",
+            "wakeSceneAudioHooks",
             "tour_state_changed",
             "interaction_auto_takeover",
             "first_frame_ready",
@@ -262,6 +316,8 @@ mod tests {
             "tour_restart",
             "resume_view",
             "resumeView",
+            "replayTour",
+            "releaseWebGl",
             "setDprMode",
             "suspend",
             "mute",
@@ -274,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn script_safe_json_neutralizes_closing_script_tags_and_builds_control_eval_js() {
+    fn script_safe_json_and_queue_safe_contract_b_helpers_format_cleanly() {
         let script = build_scene_host_bridge_script(&SceneHostBridgeConfig {
             scene_slug: "x</script><img onerror=1>",
             events_url: "/s/tok/events",
@@ -290,8 +346,34 @@ mod tests {
         assert!(!script.contains("x</script>"));
         assert!(script.contains(r#"x<\/script>"#));
         assert!(script.contains(r#""capability":"keyboard_game""#));
-        assert!(SceneControlCommand::SetDprMode("turbo".into()).to_host_eval_js().contains("setDprMode(\"turbo\")"));
-        assert!(SceneControlCommand::Restart.to_host_eval_js().contains("restart()"));
-        assert!(SceneControlCommand::ResumeView.to_host_eval_js().contains("resumeView()"));
+        assert!(
+            SceneControlCommand::SetDprMode("turbo".into())
+                .to_host_eval_js()
+                .contains("setDprMode(\"turbo\")")
+        );
+        assert!(
+            SceneControlCommand::Restart
+                .to_host_eval_js()
+                .contains("restart()")
+        );
+        assert!(
+            SceneControlCommand::ResumeView
+                .to_host_eval_js()
+                .contains("resumeView()")
+        );
+
+        let resume_unmuted = scene_resume_view_js(false, true);
+        assert!(resume_unmuted.contains("resumeView({muted:false,autoTour:true})"));
+        assert!(resume_unmuted.contains("__FABUSHI_CMD_QUEUE__"));
+
+        let resume_muted = scene_resume_view_js(true, false);
+        assert!(resume_muted.contains("resumeView({muted:true,autoTour:false})"));
+
+        let mute_on = scene_set_muted_js(true);
+        assert!(mute_on.contains("setMuted(true)"));
+        assert!(mute_on.contains("__FABUSHI_CMD_QUEUE__"));
+
+        let mute_off = scene_set_muted_js(false);
+        assert!(mute_off.contains("setMuted(false)"));
     }
 }

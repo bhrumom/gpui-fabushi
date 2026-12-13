@@ -5887,3 +5887,39 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 code/symbol/shim violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/` untouched vs `origin/main`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+### v2.60.5 — Root-Cause Fix for Built-In Fingerprint Browser Multi-Account Isolation (2026-12-13, Append-Only)
+- **Scope**: Rebased cleanly atop `v2.60.4` (`3297b29b`, keeping `inherited/`, `crates/browser-policy/`, `apps/browser-engine/`, and `crates/bot-browser/src/engine/installer.rs` 100% untouched so CEF 156 Rev 13 reuse stays intact):
+  - **Bot-Browser Engine & Health Observability (`crates/bot-browser/src/{backend.rs,orchestrator.rs,engine/{backend_bridge.rs,host.rs}}`)**:
+    - Extended `BrowserHealthReport` with `profile_id: Option<String>` and `isolated: Option<bool>`; populated real isolation state in `CefEngineHost::tab_health`.
+    - Exposed `CefEngineSessionFactory::shared_host()`, `PreferredBrowserSessionFactory::shared_cef_host()`, and `BotBrowserOrchestrator::shared_cef_host()`.
+    - Hardened `CefEngineSessionFactory::create_transport` and `PreferredBrowserSessionFactory::create_transport` to break early on terminal engine errors (`Failed`/`NotInstalled`/`Unsupported`) and fail closed (zero silent fallback to non-isolated default Chromium/WKWebView) whenever a fingerprint profile session lacks a ready isolated host, runtime, or profile application.
+  - **Agent WKWebView Bypass & Fail-Closed Profile Routing (`crates/gpui_telegram_agent/src/hermes/{browser_session.rs,browser_profile_tools.rs,browser_subagent.rs,tools_web_media.rs}`)**:
+    - Added authoritative `tab_profiles` tracking (`set_tab_profile`, `clear_tab_profile`, `tab_profile_id`, `effective_tab_profile_id`) and `profile_id` on `MergedBrowserTabEntry` in `BrowserSessionRegistry`.
+    - Fixed `resolve_session_for_chat` so macOS `native_backend_factory` (WKWebView) is ONLY invoked when `bound_profile.is_none()`; fingerprint-bound tabs route strictly through `BotBrowserOrchestrator` and fail closed if no orchestrator is available or if a WKWebView backend is ever returned.
+    - Unified `resolve_profiles_runtime` onto `orch.config().data_dir` + `orch.shared_cef_host().engine_root()`, syncing `FingerprintProfileManager` onto both `orchestrator` and `BrowserSessionRegistry`.
+    - Hardened `bind_bot_session_profile`, `browser_subagent::get_or_create_session_for_request_with_chat`, and `browser_tabs` (`create`, `create_space`, `list`, `close`) + `browser_health` to refuse binding fingerprint profiles onto WKWebView tabs or without an orchestrator when WKWebView is active, and to report actual `backend`, `profile_id`, and `isolated` truth.
+  - **Desktop Pooled CEF Host Wiring, WKWebView Guards, Auto-Upgrade & Cloud Sync Isolation (`crates/gpui_telegram_desktop/src/{components/bots/macos_wkwebview.rs,views/{browser/{engine_surface.rs,workspace.rs,fingerprint_panel.rs,opencode_chrome.rs,task_spaces.rs},app_shell/{shell_bot_browser.rs,shell_floating_tabs_render.rs}}}`)**:
+    - Added `CefEngineSurface::set_host_and_tab` and per-tab `tab_cef_hosts` tracking in `BrowserWorkspace` so pooled per-profile `CefEngineHost` instances render directly in the native CEF viewport instead of being rejected by `Arc::ptr_eq(&host, &self.cef_host)`.
+    - Added canonical per-account `AppShell::ensure_fingerprint_runtime()` sharing `(FingerprintProfileManager, ProxyBridgeManager, CefEngineHostPool)` across `AppShell`, `BrowserWorkspace`, `BrowserSessionRegistry`, and `BotBrowserOrchestrator`.
+    - Hardened macOS WKWebView paths (`WkWebViewConfig::with_require_isolated_data_store`, `ensure_wkwebview_tab_for_bot_session`, `sync_native_wkwebview`, `sync_native_wkwebview_for_floating_tab`, `maybe_migrate_cef_cookies_to_wkwebview_once`, `shell_floating_tabs_render.rs`, `set_engine_kind`, and `fingerprint_panel.rs`) so isolated fingerprint tabs never open on or downgrade to shared WKWebView.
+    - Added `cef_host.subscribe_state()` watcher in `sync_native_browser_backend_factory` so macOS `auto` engine mode automatically upgrades out of temporary WKWebView to CEF once background Chromium installation finishes.
+    - Excluded isolated fingerprint tabs and pooled CEF hosts from Cloud Browser Sync (`live_sync_backends`, `open_cef_http_tabs`, `apply_synced_cookies_and_storage`, `maybe_inject_synced_local_storage_for_url`).
+- **Verified Automated Suites (`v2.60.5`)**:
+  - `cargo test --offline --locked -p bot-browser --test fingerprint_profiles_tests -- --test-threads=2`: **8 / 8 PASS** (incl. new `preferred_session_factory_fails_closed_for_profile_without_runtime` & `cef_host_tab_health_reports_profile_id_and_isolated_status`).
+  - `cargo test --offline --locked -p gpui_telegram_agent --lib browser_profile_tools -- --test-threads=2`: **4 / 4 PASS** (incl. new `fingerprint_tabs_bypass_wkwebview_factory_fail_closed_and_report_isolation`).
+  - `cargo test --offline --locked -p gpui_telegram_agent --lib browser_session -- --test-threads=2`: **3 / 3 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_agent --lib browser_subagent -- --test-threads=2`: **2 / 2 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_agent --test watch_runtime_tests -- --test-threads=2`: **7 / 7 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test browser_sync_and_paste_tests -- --test-threads=2`: **8 / 8 PASS** (incl. new headless GPUI `test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **12 / 12 PASS** (`whats_new_releases.json` top entry `2.60.5` == `CARGO_PKG_VERSION` & strict `Fabushi` brand verified).
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (17 files).
+  - **Total Verified: 44 / 44 targeted automated tests PASS (`0` failures)**.
+- **Mandatory Delivery Guardrails (`v2.60.5`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 code/symbol/shim violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/` untouched vs `origin/main`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

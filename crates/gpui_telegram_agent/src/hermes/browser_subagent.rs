@@ -677,9 +677,36 @@ impl BrowserSubagentManager {
                             existing.browser_session_id
                         ));
                     }
-                    if let (Some(pid), Some(orch)) = (requested_profile_id, reg.orchestrator()) {
-                        orch.bind_session_profile(&existing.browser_session_id, pid)
-                            .map_err(|e| e.to_string())?;
+                    if let Some(pid) = requested_profile_id {
+                        if let Some(existing_sess) = reg.get_session(&existing.browser_session_id) {
+                            if existing_sess.backend().backend_kind()
+                                == bot_browser::BrowserBackendKind::WkWebView
+                            {
+                                return Err(format!(
+                                    "Subagent tab '{}' is running on WKWebView and cannot bind fingerprint profile '{pid}'.",
+                                    existing.browser_session_id
+                                ));
+                            }
+                        }
+                        if let Some(existing_pid) =
+                            reg.effective_tab_profile_id(&existing.browser_session_id, None)
+                        {
+                            if existing_pid != pid {
+                                return Err(format!(
+                                    "Subagent tab '{}' is already bound to fingerprint profile '{existing_pid}' and cannot switch to '{pid}'.",
+                                    existing.browser_session_id
+                                ));
+                            }
+                        }
+                        reg.set_tab_profile(&existing.browser_session_id, pid);
+                        if let Some(orch) = reg.orchestrator() {
+                            orch.bind_session_profile(&existing.browser_session_id, pid)
+                                .map_err(|e| e.to_string())?;
+                        } else if reg.has_native_backend_factory() {
+                            return Err(format!(
+                                "Fingerprint profile '{pid}' requires an attached BotBrowserOrchestrator (CEF 156 or isolated Chromium CDP); refusing fail-open fallback to WKWebView."
+                            ));
+                        }
                     }
                 }
                 existing.touch();
@@ -691,9 +718,24 @@ impl BrowserSubagentManager {
             let managed =
                 self.get_or_create_session_for_chat(cleaned_sub_id, caller_chat_id, registry)?;
             if let (Some(pid), Some(reg)) = (requested_profile_id, registry) {
+                if let Some(existing_sess) = reg.get_session(&managed.browser_session_id) {
+                    if existing_sess.backend().backend_kind()
+                        == bot_browser::BrowserBackendKind::WkWebView
+                    {
+                        return Err(format!(
+                            "Subagent tab '{}' is running on WKWebView and cannot bind fingerprint profile '{pid}'.",
+                            managed.browser_session_id
+                        ));
+                    }
+                }
+                reg.set_tab_profile(&managed.browser_session_id, pid);
                 if let Some(orch) = reg.orchestrator() {
                     orch.bind_session_profile(&managed.browser_session_id, pid)
                         .map_err(|e| e.to_string())?;
+                } else if reg.has_native_backend_factory() {
+                    return Err(format!(
+                        "Fingerprint profile '{pid}' requires an attached BotBrowserOrchestrator (CEF 156 or isolated Chromium CDP); refusing fail-open fallback to WKWebView."
+                    ));
                 }
             }
             return Ok(managed);
@@ -717,11 +759,29 @@ impl BrowserSubagentManager {
             );
             let host_facts = Arc::new(HostFactsCollector::new(&subagent_session_id, target_tab));
             if let Some(reg) = registry {
+                if let Some(pid) = requested_profile_id {
+                    if let Some(existing_sess) = reg.get_session(target_tab) {
+                        if existing_sess.backend().backend_kind()
+                            == bot_browser::BrowserBackendKind::WkWebView
+                        {
+                            return Err(format!(
+                                "Browser tab '{target_tab}' is running on WKWebView and cannot bind fingerprint profile '{pid}'."
+                            ));
+                        }
+                    }
+                    reg.set_tab_profile(target_tab, pid);
+                }
                 if let Some(orch) = reg.orchestrator() {
                     orch.bind_session_sandbox(target_tab, Arc::clone(&sandbox));
                     if let Some(pid) = requested_profile_id {
                         orch.bind_session_profile(target_tab, pid)
                             .map_err(|e| e.to_string())?;
+                    }
+                } else if let Some(pid) = requested_profile_id {
+                    if reg.has_native_backend_factory() {
+                        return Err(format!(
+                            "Fingerprint profile '{pid}' requires an attached BotBrowserOrchestrator (CEF 156 or isolated Chromium CDP); refusing fail-open fallback to WKWebView."
+                        ));
                     }
                 }
             }

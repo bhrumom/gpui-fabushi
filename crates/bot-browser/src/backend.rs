@@ -229,6 +229,10 @@ pub struct BrowserHealthReport {
     pub recent_diagnostics: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
     #[serde(default)]
     pub summary: String,
 }
@@ -250,6 +254,8 @@ impl BrowserHealthReport {
             consecutive_cdp_timeouts: 0,
             recent_diagnostics: Vec::new(),
             suggested_recovery: None,
+            profile_id: None,
+            isolated: None,
             summary: "Browser tab is healthy and responsive.".to_string(),
         }
     }

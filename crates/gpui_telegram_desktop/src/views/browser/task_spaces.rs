@@ -880,13 +880,16 @@ impl BrowserWorkspace {
         let mut seen_cef_ids = BTreeSet::new();
         for tid in tab_ids {
             if let Some(&cef_tid) = self.tab_cef_ids.get(tid) {
-                if seen_cef_ids.insert(cef_tid) {
-                    self.cef_host.set_agent_driven(cef_tid, agent_driven);
+                let host = self.cef_host_for_tab(tid);
+                let key = (std::sync::Arc::as_ptr(&host) as usize, cef_tid);
+                if seen_cef_ids.insert(key) {
+                    host.set_agent_driven(cef_tid, agent_driven);
                 }
             }
             if let Some(sess) = self.session_registry.get_session(tid) {
                 if let Some((host, cef_tid)) = sess.backend().cef_surface_target() {
-                    if seen_cef_ids.insert(cef_tid) {
+                    let key = (std::sync::Arc::as_ptr(&host) as usize, cef_tid);
+                    if seen_cef_ids.insert(key) {
                         host.set_agent_driven(cef_tid, agent_driven);
                     }
                 }

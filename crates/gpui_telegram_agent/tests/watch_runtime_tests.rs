@@ -197,6 +197,8 @@ impl BrowserSessionBackend for MockWatchBrowserBackend {
                 consecutive_cdp_timeouts: 0,
                 recent_diagnostics: vec!["renderer_terminated: crashed".to_string()],
                 suggested_recovery: Some("reload".to_string()),
+                profile_id: None,
+                isolated: None,
                 summary: "Renderer crashed on target page.".to_string(),
             }
         } else {

@@ -6618,6 +6618,8 @@ impl CefEngineHost {
                 consecutive_cdp_timeouts: 0,
                 recent_diagnostics: Vec::new(),
                 suggested_recovery: Some("restart_engine".to_owned()),
+                profile_id: None,
+                isolated: None,
                 summary: "Browser engine mutex is unavailable".to_owned(),
             };
         };
@@ -6643,6 +6645,8 @@ impl CefEngineHost {
                 consecutive_cdp_timeouts,
                 recent_diagnostics: Vec::new(),
                 suggested_recovery: Some("restart_tab".to_owned()),
+                profile_id: None,
+                isolated: None,
                 summary: format!("Browser tab {tab_id} no longer exists"),
             };
         };
@@ -6720,6 +6724,7 @@ impl CefEngineHost {
             )
         };
 
+        let is_isolated = tab.isolated || tab.context.is_isolated() || tab.profile_id.is_some();
         BrowserHealthReport {
             healthy: !state.is_anomaly(),
             state,
@@ -6735,6 +6740,8 @@ impl CefEngineHost {
             consecutive_cdp_timeouts,
             recent_diagnostics: tab.recent_diagnostics,
             suggested_recovery,
+            profile_id: tab.profile_id,
+            isolated: Some(is_isolated),
             summary,
         }
     }

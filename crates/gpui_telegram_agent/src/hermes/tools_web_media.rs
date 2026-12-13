@@ -8827,14 +8827,23 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     PageOrigin::Agent => "agent",
                     PageOrigin::Unknown => "user/protected",
                 };
+                let backend_tag = format!("{:?}", tab.backend_kind);
+                let prof_part = tab
+                    .profile_id
+                    .as_deref()
+                    .map(|p| format!(" [profile={p}]"))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "{marker} {lbl_part}{} ({orig_tag}) {} — {}",
+                    "{marker} {lbl_part}{} ({orig_tag}, {backend_tag}{prof_part}) {} — {}",
                     tab.tab_id,
                     title.as_deref().unwrap_or("(untitled)"),
                     url.as_deref().unwrap_or("about:blank"),
                 ));
                 entries.push(json!({
                     "tab_id": tab.tab_id,
+                    "backend": tab.backend_kind,
+                    "profile_id": tab.profile_id,
+                    "isolated": tab.profile_id.is_some(),
                     "ledger_label": ledger_label,
                     "space_id": space_id,
                     "origin": orig_tag,
@@ -8898,8 +8907,46 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 .await
             {
                 Ok(s) => s,
-                Err(e) => return HermesToolResult::err("browser_tabs", e.to_string()),
+                Err(e) => {
+                    if !existed_before && effective_profile_id.is_some() {
+                        registry.clear_tab_profile(&new_tab_id);
+                        if let Some(orch) = ctx
+                            .bot_browser
+                            .as_ref()
+                            .cloned()
+                            .or_else(|| registry.orchestrator())
+                        {
+                            let _ = orch.unbind_session_profile(&new_tab_id);
+                        }
+                    }
+                    return HermesToolResult::err("browser_tabs", e.to_string());
+                }
             };
+            let resolved_backend_kind = sess.backend().backend_kind();
+            if let Some(ref pid) = effective_profile_id {
+                if resolved_backend_kind == BrowserBackendKind::WkWebView {
+                    if !existed_before {
+                        let _ = sess.backend().close().await;
+                        let _ = registry.unregister_backend(&new_tab_id);
+                        if let Some(orch) = ctx
+                            .bot_browser
+                            .as_ref()
+                            .cloned()
+                            .or_else(|| registry.orchestrator())
+                        {
+                            let _ = orch.close_session(&new_tab_id).await;
+                            let _ = orch.unbind_session_profile(&new_tab_id);
+                        }
+                        registry.set_active_session_id(prev_active_sid);
+                    }
+                    return HermesToolResult::err(
+                        "browser_tabs",
+                        format!(
+                            "Refused to open fingerprint profile '{pid}' on non-isolated WKWebView backend. Install/enable the built-in CEF 156 browser engine (or local Chromium) for isolated fingerprint tabs."
+                        ),
+                    );
+                }
+            }
             registry.mark_tab_origin(&new_tab_id, PageOrigin::Agent);
             if ctx.chat_id.is_some() {
                 registry.set_tab_visibility(new_tab_id.clone(), ctx.chat_id, true);
@@ -8912,8 +8959,14 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     if !existed_before {
                         let _ = sess.backend().close().await;
                         let _ = registry.unregister_backend(&new_tab_id);
-                        if let Some(orch) = registry.orchestrator() {
+                        if let Some(orch) = ctx
+                            .bot_browser
+                            .as_ref()
+                            .cloned()
+                            .or_else(|| registry.orchestrator())
+                        {
                             let _ = orch.close_session(&new_tab_id).await;
+                            let _ = orch.unbind_session_profile(&new_tab_id);
                         }
                         registry.set_active_session_id(prev_active_sid);
                     }
@@ -8949,17 +9002,24 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             HermesToolResult::ok(
                 "browser_tabs",
                 format!(
-                    "Created agent-owned tab '{}'{}",
+                    "Created agent-owned tab '{}'{}{} (backend={:?})",
                     new_tab_id,
                     ledger_page
                         .as_ref()
                         .map(|p| format!(" (ledger label {})", p.label))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    effective_profile_id
+                        .as_deref()
+                        .map(|p| format!(" [isolated fingerprint profile={p}]"))
+                        .unwrap_or_default(),
+                    resolved_backend_kind,
                 ),
                 Some(json!({
                     "ok": true,
                     "action": "create",
                     "tab_id": new_tab_id,
+                    "backend": resolved_backend_kind,
+                    "isolated": effective_profile_id.is_some(),
                     "origin": "agent",
                     "profile_id": effective_profile_id,
                     "ledger_label": ledger_page.as_ref().map(|p| p.label.clone()),
@@ -9015,8 +9075,14 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             }
             registry.record_tab_closed_in_ledgers(&resolved);
             let _ = registry.unregister_backend(&resolved);
-            if let Some(orch) = registry.orchestrator() {
+            if let Some(orch) = ctx
+                .bot_browser
+                .as_ref()
+                .cloned()
+                .or_else(|| registry.orchestrator())
+            {
                 let _ = orch.close_session(&resolved).await;
+                let _ = orch.unbind_session_profile(&resolved);
             }
             HermesToolResult::ok(
                 "browser_tabs",
@@ -9142,7 +9208,48 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 None
             };
 
+            if let Some((_, ref pid)) = validated_profile_mgr {
+                let orch_opt = ctx
+                    .bot_browser
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| registry.orchestrator());
+                if orch_opt.is_none() && registry.has_native_backend_factory() {
+                    return HermesToolResult::err(
+                        "browser_tabs",
+                        format!(
+                            "Cannot create isolated fingerprint TaskSpace for profile '{pid}' because the native WKWebView backend is active and no CEF/Chromium browser orchestrator is attached (refused non-isolated WKWebView fallback)."
+                        ),
+                    );
+                }
+                if let Some(existing_tid) = raw_tab_id {
+                    if let Some(existing_sess) = registry.get_session(existing_tid) {
+                        if existing_sess.backend().backend_kind() == BrowserBackendKind::WkWebView {
+                            return HermesToolResult::err(
+                                "browser_tabs",
+                                format!(
+                                    "Cannot attach existing WKWebView tab '{existing_tid}' to isolated fingerprint TaskSpace for profile '{pid}'."
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(existing_pid) =
+                        registry.effective_tab_profile_id(existing_tid, orch_opt.as_ref())
+                    {
+                        if existing_pid != *pid {
+                            return HermesToolResult::err(
+                                "browser_tabs",
+                                format!(
+                                    "Cannot attach tab '{existing_tid}' (bound to profile '{existing_pid}') to fingerprint TaskSpace for profile '{pid}'."
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
             let mut initial_tab = raw_tab_id.map(ToString::to_string);
+            let mut initial_backend_kind: Option<BrowserBackendKind> = None;
             if let Some(u) = initial_url {
                 let origin_hint = match validate_browser_navigation_url(u, ctx).await {
                     Ok(orig) => orig,
@@ -9173,8 +9280,47 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     .await
                 {
                     Ok(s) => s,
-                    Err(e) => return HermesToolResult::err("browser_tabs", e.to_string()),
+                    Err(e) => {
+                        if !existed_before && validated_profile_mgr.is_some() {
+                            registry.clear_tab_profile(&tab_id);
+                            if let Some(orch) = ctx
+                                .bot_browser
+                                .as_ref()
+                                .cloned()
+                                .or_else(|| registry.orchestrator())
+                            {
+                                let _ = orch.unbind_session_profile(&tab_id);
+                            }
+                        }
+                        return HermesToolResult::err("browser_tabs", e.to_string());
+                    }
                 };
+                let resolved_backend_kind = sess.backend().backend_kind();
+                if let Some((_, ref pid)) = validated_profile_mgr {
+                    if resolved_backend_kind == BrowserBackendKind::WkWebView {
+                        if !existed_before {
+                            let _ = sess.backend().close().await;
+                            let _ = registry.unregister_backend(&tab_id);
+                            if let Some(orch) = ctx
+                                .bot_browser
+                                .as_ref()
+                                .cloned()
+                                .or_else(|| registry.orchestrator())
+                            {
+                                let _ = orch.close_session(&tab_id).await;
+                                let _ = orch.unbind_session_profile(&tab_id);
+                            }
+                            registry.set_active_session_id(prev_active_sid);
+                        }
+                        return HermesToolResult::err(
+                            "browser_tabs",
+                            format!(
+                                "Refused to create fingerprint TaskSpace for profile '{pid}' on non-isolated WKWebView backend. Install/enable the built-in CEF 156 browser engine (or local Chromium) for isolated fingerprint tabs."
+                            ),
+                        );
+                    }
+                }
+                initial_backend_kind = Some(resolved_backend_kind);
                 registry.mark_tab_origin(&tab_id, PageOrigin::Agent);
                 if ctx.chat_id.is_some() {
                     registry.set_tab_visibility(tab_id.clone(), ctx.chat_id, true);
@@ -9185,7 +9331,12 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     if !existed_before {
                         let _ = sess.backend().close().await;
                         let _ = registry.unregister_backend(&tab_id);
-                        if let Some(orch) = registry.orchestrator() {
+                        if let Some(orch) = ctx
+                            .bot_browser
+                            .as_ref()
+                            .cloned()
+                            .or_else(|| registry.orchestrator())
+                        {
                             let _ = orch.close_session(&tab_id).await;
                             let _ = orch.unbind_session_profile(&tab_id);
                         }
@@ -9231,15 +9382,24 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     HermesToolResult::ok(
                         "browser_tabs",
                         format!(
-                            "Created TaskSpace '{}' (id={}{})",
+                            "Created TaskSpace '{}' (id={}{}{})",
                             rec.name,
                             rec.space_id,
                             rec.profile_id
                                 .as_deref()
                                 .map(|p| format!(", profile_id={p}"))
-                                .unwrap_or_default()
+                                .unwrap_or_default(),
+                            initial_backend_kind
+                                .map(|b| format!(", backend={b:?}"))
+                                .unwrap_or_default(),
                         ),
-                        Some(json!({ "ok": true, "action": "create_space", "space": rec })),
+                        Some(json!({
+                            "ok": true,
+                            "action": "create_space",
+                            "space": rec,
+                            "backend": initial_backend_kind,
+                            "isolated": rec.profile_id.is_some(),
+                        })),
                     )
                 }
                 Err(e) => HermesToolResult::err("browser_tabs", e.to_string()),
@@ -10776,21 +10936,49 @@ async fn tool_browser_health(args: Value, ctx: &HermesToolContext) -> HermesTool
         None
     };
 
-    let report = sess.health_report().await;
-    let payload = json!({"session_id": target_sid, "action": action, "action_result": action_msg, "health": report, });
+    let mut report = sess.health_report().await;
+    let bound_profile = registry.effective_tab_profile_id(&target_sid, ctx.bot_browser.as_ref());
+    if report.profile_id.is_none() {
+        report.profile_id = bound_profile.clone();
+    }
+    if report.isolated.is_none() {
+        report.isolated = Some(
+            report.profile_id.is_some() && report.backend != BrowserBackendKind::WkWebView,
+        );
+    }
+    let payload = json!({
+        "session_id": target_sid,
+        "action": action,
+        "action_result": action_msg,
+        "backend": report.backend,
+        "profile_id": report.profile_id,
+        "isolated": report.isolated,
+        "health": report,
+    });
+    let profile_tag = report
+        .profile_id
+        .as_deref()
+        .map(|p| format!(" profile_id={p}"))
+        .unwrap_or_default();
+    let isolated_tag = report
+        .isolated
+        .map(|iso| format!(" isolated={iso}"))
+        .unwrap_or_default();
     let mut output = if let Some(ref msg) = action_msg {
         format!(
-            "[browser_health:{action}] {msg}\nstate={} healthy={} url={} frames={}",
+            "[browser_health:{action}] {msg}\nstate={} healthy={} backend={:?}{profile_tag}{isolated_tag} url={} frames={}",
             report.state.as_str(),
             report.healthy,
+            report.backend,
             report.url,
             report.frame_count
         )
     } else {
         format!(
-            "[browser_health:inspect] state={} healthy={} url={} loading={} frames={} summary={}",
+            "[browser_health:inspect] state={} healthy={} backend={:?}{profile_tag}{isolated_tag} url={} loading={} frames={} summary={}",
             report.state.as_str(),
             report.healthy,
+            report.backend,
             report.url,
             report.loading,
             report.frame_count,

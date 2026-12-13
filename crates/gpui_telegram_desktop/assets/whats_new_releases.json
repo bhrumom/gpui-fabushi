@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.60.5",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源修复 macOS 内置指纹浏览器未能隔离多账号登录会话的问题：指定指纹配置的标签页与独立工作区现强制绕过共享 WKWebView，路由至专属按配置隔离的 Fabushi Chromium (CEF 156) 进程与独立数据目录，并在隔离引擎不可用时严格 fail-closed 报错，不再静默回退并沿用原账号 Cookie。",
+            "修复桌面端标签页与助手工具未共享同一指纹宿主池、且默认 CEF 宿主在池化实例同步时被降级或丢失绑定的问题：桌面端 `AppShell`、`BrowserWorkspace` 与助手浏览器会话现共用单一权威 `FingerprintProfileManager` + `ProxyBridgeManager` + `CefEngineHostPool`，并直接将池化 CEF 视图绑定到画布渲染。",
+            "修复云端浏览器同步（Cookie / localStorage）与默认标签页迁移逻辑可能污染隔离指纹标签页的问题：云同步与默认 Cookie 导入现严格排除所有隔离指纹标签页及池化 CEF 宿主；同时禁止将隔离指纹标签页降级切换至 WKWebView。",
+            "修复 macOS 默认自动引擎模式在后台完成 Fabushi Chromium (CEF 156) 预安装后长期停留在临时 WKWebView 的问题：安装就绪后现自动无缝升级至内置 Chromium 引擎。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "增强浏览器诊断与标签页状态可观测性：`browser_tabs` 与 `browser_health` 现准确上报实际承载引擎（`backend`）、绑定指纹配置（`profile_id`）及真实隔离状态（`isolated`），杜绝「已创建配置但实际运行在未隔离环境」的误报。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause of multi-account session leakage in Fabushi's built-in Fingerprint Browser on macOS: tabs and task spaces bound to a fingerprint profile now strictly bypass shared WKWebView, route to their dedicated per-profile Fabushi Chromium (CEF 156) host process and isolated storage directory, and fail closed instead of silently falling back to an existing logged-in session.",
+            "Fixed desktop/assistant fingerprint runtime fragmentation and pooled CEF surface binding: `AppShell`, `BrowserWorkspace`, and assistant browser sessions now share one authoritative `FingerprintProfileManager`, `ProxyBridgeManager`, and `CefEngineHostPool`, attaching pooled per-profile CEF tabs directly to the live viewport.",
+            "Fixed Cloud Browser Sync (`cookies` and `localStorage`) and default profile cookie migration leaking into isolated fingerprint tabs: cloud sync and default cookie preload now strictly exclude isolated fingerprint tabs and pooled CEF hosts, and isolated tabs block downgrade to WKWebView.",
+            "Fixed macOS `auto` browser engine mode staying stuck on temporary WKWebView after background Fabushi Chromium (CEF 156) prefetch completes: the workspace and backend factory now upgrade cleanly to CEF automatically once installed."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Improved browser diagnostics and honesty: `browser_tabs` and `browser_health` now report the actual runtime engine (`backend`), bound `profile_id`, and verified isolation status (`isolated`) so assistants never misreport an unisolated session as isolated."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.60.4",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.4",

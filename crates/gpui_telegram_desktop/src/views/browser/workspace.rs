@@ -793,6 +793,7 @@ pub struct BrowserWorkspace {
     pub cef_host_pool: Option<Arc<CefEngineHostPool>>,
     pub(crate) cef_surface: Option<Entity<CefEngineSurface>>,
     pub(crate) tab_cef_ids: BTreeMap<String, u64>,
+    pub(crate) tab_cef_hosts: BTreeMap<String, Arc<CefEngineHost>>,
     _cef_surface_subscription: Option<gpui::Subscription>,
     _cef_focus_subscription: Option<(EntityId, WindowId, gpui::Subscription)>,
     pub opencode_ui: OpenCodeBrowserUiState,
@@ -887,6 +888,7 @@ pub struct BrowserWorkspace {
     pub language_id: String,
     nav_request_generation: u64,
     last_synced_cef_state_gen: u64,
+    last_synced_cef_host_ptr: usize,
     last_preview_sync_at: std::time::Instant,
     auto_opened_download_ids: std::collections::HashSet<String>,
     pub floating_visible_tab_ids: std::collections::HashSet<String>,
@@ -975,16 +977,35 @@ impl BrowserWorkspace {
         })
         .detach();
 
-        let fingerprint_manager = FingerprintProfileManager::open_default(&config.data_dir)
-            .ok()
-            .map(Arc::new);
-        let proxy_bridges = Arc::new(ProxyBridgeManager::new());
-        let cef_host_pool = Some(Arc::new(CefEngineHostPool::new(
-            &config.data_dir,
-            cef_host.engine_root(),
-        )));
+        let fingerprint_manager = config
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.fingerprint_profile_manager())
+            .or_else(|| {
+                FingerprintProfileManager::open_default(&config.data_dir)
+                    .ok()
+                    .map(Arc::new)
+            });
+        let proxy_bridges = config
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.proxy_bridge_manager())
+            .unwrap_or_else(|| Arc::new(ProxyBridgeManager::new()));
+        let cef_host_pool = config
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.cef_host_pool())
+            .or_else(|| {
+                Some(Arc::new(CefEngineHostPool::new(
+                    &config.data_dir,
+                    cef_host.engine_root(),
+                )))
+            });
         let mut fingerprint_state = FingerprintStudioState::new();
         if let Some(ref mgr) = fingerprint_manager {
+            config
+                .session_registry
+                .set_fingerprint_profile_manager(Arc::clone(mgr));
             let major = cef_host.engine_diagnostics().chromium_major;
             if (90..=300).contains(&major) {
                 mgr.set_runtime_chromium_major(major);
@@ -1078,7 +1099,7 @@ impl BrowserWorkspace {
                 this.import_external_browser_sign_in_cookies(cx);
             }
             CefEngineSurfaceEvent::OpenBlockedPopup { tab_id } => {
-                if let Some(url) = this.cef_host.take_blocked_popup_url(*tab_id) {
+                if let Some(url) = this.active_cef_host().take_blocked_popup_url(*tab_id) {
                     let _ = this.open_new_tab(Some(&url), None, false, None, cx);
                 }
             }
@@ -1102,6 +1123,7 @@ impl BrowserWorkspace {
             wkwebview_pending_urls.insert(initial_tab_key.clone(), initial_url.clone());
         }
 
+        let initial_cef_host_ptr = Arc::as_ptr(&cef_host) as usize;
         Self {
             active_engine: initial_engine,
             active_session_id: DEFAULT_BROWSER_SESSION_ID.to_string(),
@@ -1117,6 +1139,7 @@ impl BrowserWorkspace {
             cef_host_pool,
             cef_surface: Some(cef_surface),
             tab_cef_ids,
+            tab_cef_hosts: BTreeMap::new(),
             _cef_surface_subscription: Some(cef_sub),
             _cef_focus_subscription: None,
             opencode_ui: OpenCodeBrowserUiState::default(),
@@ -1205,6 +1228,7 @@ impl BrowserWorkspace {
             language_id: config.language_id,
             nav_request_generation: 0,
             last_synced_cef_state_gen: 0,
+            last_synced_cef_host_ptr: initial_cef_host_ptr,
             last_preview_sync_at: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or_else(std::time::Instant::now),
@@ -1601,10 +1625,135 @@ impl BrowserWorkspace {
         self.tab_cef_ids.contains_key(tab_key)
     }
 
+    pub fn is_fingerprint_profile_id(profile_id: &str) -> bool {
+        let trimmed = profile_id.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default")
+    }
+
+    pub fn tab_profile_id(&self, tab_key: &str) -> String {
+        if let Some(pid) = self
+            .session_registry
+            .effective_tab_profile_id(tab_key, self.orchestrator.as_ref())
+            .filter(|p| Self::is_fingerprint_profile_id(p))
+        {
+            return pid;
+        }
+        if let Some(tab) = self.session.tab_by_id(tab_key) {
+            let trimmed = tab.profile_id.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        "default".to_string()
+    }
+
+    pub fn is_tab_isolated_fingerprint(&self, tab_key: &str) -> bool {
+        Self::is_fingerprint_profile_id(&self.tab_profile_id(tab_key))
+            || self
+                .tab_cef_hosts
+                .get(tab_key)
+                .is_some_and(|h| !Arc::ptr_eq(h, &self.cef_host))
+    }
+
+    pub fn cef_host_for_tab(&self, tab_key: &str) -> Arc<CefEngineHost> {
+        self.tab_cef_hosts
+            .get(tab_key)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&self.cef_host))
+    }
+
+    pub fn active_cef_host(&self) -> Arc<CefEngineHost> {
+        let tab_key = self
+            .session
+            .active_tab_id
+            .as_deref()
+            .unwrap_or(&self.active_session_id);
+        self.cef_host_for_tab(tab_key)
+    }
+
+    pub fn active_cef_tab_target(&self) -> Option<(Arc<CefEngineHost>, u64)> {
+        let tab_key = self
+            .session
+            .active_tab_id
+            .as_deref()
+            .unwrap_or(&self.active_session_id);
+        if let Some(&tid) = self.tab_cef_ids.get(tab_key) {
+            return Some((self.cef_host_for_tab(tab_key), tid));
+        }
+        self.tab_cef_ids
+            .iter()
+            .next()
+            .map(|(k, &tid)| (self.cef_host_for_tab(k), tid))
+    }
+
+    pub(crate) fn sync_tab_profile_metadata(&mut self, tab_key: &str, profile_id: &str) {
+        let normalized = if Self::is_fingerprint_profile_id(profile_id) {
+            profile_id.trim().to_string()
+        } else {
+            "default".to_string()
+        };
+        let (hue, proxy_tag) = if Self::is_fingerprint_profile_id(&normalized) {
+            self.fingerprint_manager
+                .as_ref()
+                .and_then(|mgr| mgr.get_profile(&normalized).ok())
+                .map(|rec| {
+                    let proxy = if rec.spec.proxy.is_proxied() {
+                        rec.last_exit_geo
+                            .as_ref()
+                            .and_then(|g| g.country_code.clone())
+                            .or_else(|| Some(rec.spec.proxy.display_redacted()))
+                    } else {
+                        None
+                    };
+                    (Some(rec.color_hue % 360), proxy)
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        if let Some(tab) = self.session.tab_by_id_mut(tab_key) {
+            tab.profile_id = normalized;
+            tab.profile_hue = hue;
+            tab.proxy_name = proxy_tag;
+        }
+    }
+
+    pub fn set_fingerprint_runtime(
+        &mut self,
+        mgr: Arc<FingerprintProfileManager>,
+        bridges: Arc<ProxyBridgeManager>,
+        pool: Arc<CefEngineHostPool>,
+    ) {
+        let major = self.cef_host.engine_diagnostics().chromium_major;
+        if (90..=300).contains(&major) {
+            mgr.set_runtime_chromium_major(major);
+        }
+        let _ = self
+            .fingerprint
+            .sync_from_manager(&mgr, &self.active_profile_id);
+        self.session_registry
+            .set_fingerprint_profile_manager(Arc::clone(&mgr));
+        if let Some(ref orch) = self.orchestrator {
+            orch.attach_fingerprint_runtime(
+                Arc::clone(&mgr),
+                Arc::clone(&bridges),
+                Arc::clone(&pool),
+            );
+        }
+        self.fingerprint_manager = Some(mgr);
+        self.proxy_bridges = bridges;
+        self.cef_host_pool = Some(pool);
+    }
+
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
         self.palette = palette;
         let is_dark = palette.openbot_palette().scheme.is_dark();
         self.cef_host.set_color_scheme(is_dark);
+        for host in self.tab_cef_hosts.values() {
+            if !Arc::ptr_eq(host, &self.cef_host) {
+                host.set_color_scheme(is_dark);
+            }
+        }
         #[cfg(target_os = "macos")]
         for wv in self.wkwebviews.values() {
             wv.set_color_scheme(is_dark);
@@ -1626,6 +1775,11 @@ impl BrowserWorkspace {
         self.palette = palette;
         self.language_id = lang.clone();
         self.cef_host.set_color_scheme(is_dark);
+        for host in self.tab_cef_hosts.values() {
+            if !Arc::ptr_eq(host, &self.cef_host) {
+                host.set_color_scheme(is_dark);
+            }
+        }
         #[cfg(target_os = "macos")]
         for wv in self.wkwebviews.values() {
             wv.set_color_scheme(is_dark);
@@ -1641,12 +1795,27 @@ impl BrowserWorkspace {
     }
 
     pub fn set_orchestrator(&mut self, orchestrator: Arc<BotBrowserOrchestrator>) {
-        if let (Some(mgr), Some(pool)) = (&self.fingerprint_manager, &self.cef_host_pool) {
+        if let (Some(mgr), Some(bridges), Some(pool)) = (
+            orchestrator.fingerprint_profile_manager(),
+            orchestrator.proxy_bridge_manager(),
+            orchestrator.cef_host_pool(),
+        ) {
+            self.fingerprint_manager = Some(Arc::clone(&mgr));
+            self.proxy_bridges = bridges;
+            self.cef_host_pool = Some(pool);
+            self.session_registry
+                .set_fingerprint_profile_manager(Arc::clone(&mgr));
+            let _ = self
+                .fingerprint
+                .sync_from_manager(&mgr, &self.active_profile_id);
+        } else if let (Some(mgr), Some(pool)) = (&self.fingerprint_manager, &self.cef_host_pool) {
             orchestrator.attach_fingerprint_runtime(
                 Arc::clone(mgr),
                 Arc::clone(&self.proxy_bridges),
                 Arc::clone(pool),
             );
+            self.session_registry
+                .set_fingerprint_profile_manager(Arc::clone(mgr));
         }
         self.session_registry
             .set_orchestrator(Arc::clone(&orchestrator));
@@ -1694,6 +1863,19 @@ impl BrowserWorkspace {
         {
             Some(slug) => format!("acct:{slug}:{}", self.active_profile_id),
             None => self.active_profile_id.clone(),
+        }
+    }
+
+    pub fn wkwebview_profile_id_for_tab(&self, tab_key: &str) -> String {
+        let tab_profile = self.tab_profile_id(tab_key);
+        match self
+            .account_scope_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(slug) => format!("acct:{slug}:{tab_profile}"),
+            None => tab_profile,
         }
     }
 
@@ -1943,6 +2125,20 @@ impl BrowserWorkspace {
         let _ = hidden;
     }
 
+    pub(crate) fn destroy_wkwebview_for_tab(&mut self, tab_key: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mut wv) = self.wkwebviews.remove(tab_key) {
+                wv.destroy();
+            }
+            self.wkwebview_listeners.remove(tab_key);
+            self.wkwebview_pending_urls.remove(tab_key);
+            self.wkwebview_last_warm_snap_attempt.remove(tab_key);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = tab_key;
+    }
+
     /// Reconciles the set of Browser tab IDs currently mounted inside visible chat-bound floating
     /// windows and immediately hides any native `WKWebView` belonging to another chat or modal-occluded state.
     pub fn sync_floating_visible_tabs(
@@ -2073,20 +2269,22 @@ impl BrowserWorkspace {
         // computes `SetVisibleTabs` and frames begin arriving over Mach IOSurface!
         self.sync_cef_visibility(cx);
         if active && self.active_engine == BrowserEngineKind::CefEngine {
+            let active_host = self.active_cef_host();
             if !Self::is_headless_or_offline_env()
-                && self.cef_host.is_installed()
-                && !self.cef_host.is_connected()
+                && active_host.is_installed()
+                && !active_host.is_connected()
             {
-                self.cef_host.connect_async();
+                active_host.connect_async();
             }
-            if let Some(tid) = self.active_cef_tab_id() {
+            if let Some((host, tid)) = self.active_cef_tab_target() {
                 if let Some(ref surface) = self.cef_surface {
+                    let host_clone = Arc::clone(&host);
                     surface.update(cx, |s, scx| {
-                        s.set_tab_id(tid, scx);
+                        s.set_host_and_tab(host_clone, tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
-                self.cef_host.focus_tab(tid);
+                host.focus_tab(tid);
             }
         }
         if !changed {
@@ -2178,20 +2376,22 @@ impl BrowserWorkspace {
             && (host_container_changed || !was_cdp_visible)
             && self.active_engine == BrowserEngineKind::CefEngine
         {
+            let active_host = self.active_cef_host();
             if !Self::is_headless_or_offline_env()
-                && self.cef_host.is_installed()
-                && !self.cef_host.is_connected()
+                && active_host.is_installed()
+                && !active_host.is_connected()
             {
-                self.cef_host.connect_async();
+                active_host.connect_async();
             }
-            if let Some(tid) = self.active_cef_tab_id() {
+            if let Some((host, tid)) = self.active_cef_tab_target() {
                 if let Some(ref surface) = self.cef_surface {
+                    let host_clone = Arc::clone(&host);
                     surface.update(cx, |s, scx| {
-                        s.set_tab_id(tid, scx);
+                        s.set_host_and_tab(host_clone, tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
-                self.cef_host.focus_tab(tid);
+                host.focus_tab(tid);
             }
         }
 
@@ -2249,7 +2449,14 @@ impl BrowserWorkspace {
     pub(crate) fn sync_cef_visibility(&self, cx: &mut Context<Self>) {
         let is_shown =
             self.active_engine == BrowserEngineKind::CefEngine && self.is_cdp_surface_visible();
-        self.cef_host.set_ui_visible(is_shown);
+        let active_host = self.active_cef_host();
+        self.cef_host
+            .set_ui_visible(is_shown && Arc::ptr_eq(&active_host, &self.cef_host));
+        for host in self.tab_cef_hosts.values() {
+            if !Arc::ptr_eq(host, &self.cef_host) {
+                host.set_ui_visible(is_shown && Arc::ptr_eq(host, &active_host));
+            }
+        }
         if let Some(ref surface) = self.cef_surface {
             surface.update(cx, |s, scx| s.set_visible(is_shown, scx));
         }
@@ -2278,20 +2485,22 @@ impl BrowserWorkspace {
         self.workspace_visible = visible;
         self.sync_cef_visibility(cx);
         if visible && self.active_engine == BrowserEngineKind::CefEngine {
+            let active_host = self.active_cef_host();
             if !Self::is_headless_or_offline_env()
-                && self.cef_host.is_installed()
-                && !self.cef_host.is_connected()
+                && active_host.is_installed()
+                && !active_host.is_connected()
             {
-                self.cef_host.connect_async();
+                active_host.connect_async();
             }
-            if let Some(tid) = self.active_cef_tab_id() {
+            if let Some((host, tid)) = self.active_cef_tab_target() {
                 if let Some(ref surface) = self.cef_surface {
+                    let host_clone = Arc::clone(&host);
                     surface.update(cx, |s, scx| {
-                        s.set_tab_id(tid, scx);
+                        s.set_host_and_tab(host_clone, tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
-                self.cef_host.focus_tab(tid);
+                host.focus_tab(tid);
             }
         }
         if !self.is_wkwebview_surface_visible() {
@@ -2736,12 +2945,13 @@ impl BrowserWorkspace {
             }
             if let Some(tab) = self.active_cef_tab_state() {
                 if let Some(menu) = tab.context_menu {
-                    self.cef_host.run_context_menu_action(tab.id, menu.id, None);
+                    self.active_cef_host()
+                        .run_context_menu_action(tab.id, menu.id, None);
                     cx.notify();
                     return true;
                 }
                 if tab.inspecting {
-                    self.cef_host.set_inspect(tab.id, false);
+                    self.active_cef_host().set_inspect(tab.id, false);
                     cx.notify();
                     return true;
                 }
@@ -3009,7 +3219,7 @@ impl BrowserWorkspace {
         }
     }
 
-    fn register_current_backend_with_registry(
+    pub(crate) fn register_current_backend_with_registry(
         &mut self,
         backend: Arc<dyn BrowserSessionBackend>,
         cx: &mut Context<Self>,
@@ -3681,18 +3891,45 @@ impl BrowserWorkspace {
         let effective_activate =
             activate_ui || already_active_tab || self.session.active_tab_id.is_none();
 
+        let cef_target = backend.cef_surface_target();
+        let bound_profile_id = self
+            .session_registry
+            .effective_tab_profile_id(&trimmed_sid, self.orchestrator.as_ref())
+            .or_else(|| {
+                cef_target
+                    .as_ref()
+                    .and_then(|(h, tid)| h.tab(*tid))
+                    .and_then(|t| t.profile_id)
+                    .filter(|p| Self::is_fingerprint_profile_id(p))
+            })
+            .unwrap_or_else(|| "default".to_string());
+
         // Ensure the bot's session has a tab entry. Only replace the untouched default tab
         // when we are activating in the foreground; in background mode (e.g. fullscreen user
         // browsing `tab_1`), preserve the user's current tab untouched and append the bot's tab.
         if self.session.tab_by_id(&trimmed_sid).is_none() {
             if effective_activate && self.has_only_untouched_default_tab() {
+                let old_id = self.session.tabs[0].id.clone();
+                if let Some(old_cef_tid) = self.tab_cef_ids.remove(&old_id) {
+                    let old_host = self
+                        .tab_cef_hosts
+                        .remove(&old_id)
+                        .unwrap_or_else(|| Arc::clone(&self.cef_host));
+                    let same_target = cef_target.as_ref().is_some_and(|(h, tid)| {
+                        *tid == old_cef_tid && Arc::ptr_eq(h, &old_host)
+                    });
+                    if !same_target {
+                        old_host.set_tab_ui_attached(old_cef_tid, false);
+                        old_host.close_tab(old_cef_tid);
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 {
-                    let old_id = self.session.tabs[0].id.clone();
                     self.wkwebview_pending_urls.remove(&old_id);
                 }
                 let tab = &mut self.session.tabs[0];
                 tab.id = trimmed_sid.clone();
+                tab.profile_id = bound_profile_id.clone();
                 if let Some(ref u) = target_url {
                     tab.url = u.clone();
                     tab.nav_history = vec![u.clone()];
@@ -3715,7 +3952,7 @@ impl BrowserWorkspace {
                         .unwrap_or_else(|| "about:blank".to_string()),
                     Some(self.dock.active_agent.agent_id.clone()),
                     None,
-                    self.active_profile_id.clone(),
+                    bound_profile_id.clone(),
                 );
                 if target_url.is_none() {
                     entry.title.clear();
@@ -3733,6 +3970,7 @@ impl BrowserWorkspace {
         } else if effective_activate {
             self.session.active_tab_id = Some(trimmed_sid.clone());
         }
+        self.sync_tab_profile_metadata(&trimmed_sid, &bound_profile_id);
 
         let session_control_mode = control_mode.unwrap_or_else(|| session.control_mode());
         let is_zh = self.language_id.starts_with("zh");
@@ -3763,31 +4001,32 @@ impl BrowserWorkspace {
             .on_control_mode_changed(&trimmed_sid, &session_control_mode);
         if effective_activate {
             self.task_spaces.select_tab(&trimmed_sid);
+            self.active_profile_id = bound_profile_id.clone();
+            self.fingerprint.active_profile_id = bound_profile_id.clone();
         }
-        let shared_cef_tab = backend
-            .cef_surface_target()
-            .and_then(|(host, tid)| Arc::ptr_eq(&host, &self.cef_host).then_some(tid));
 
         if !effective_activate {
-            // Background-only sync: keep the bot's CEF tab mapped and UI-attached so it stays
-            // alive and renders in `AwakeBackground`, without stealing focus or disrupting the
-            // user's currently displayed tab.
-            if let Some(cef_tid) = shared_cef_tab {
+            // Background-only sync: keep the bot's CEF tab mapped (on either default or pooled
+            // per-profile host) and UI-attached so it stays alive in `AwakeBackground`, without
+            // stealing focus or disrupting the user's currently displayed tab.
+            if let Some((ref tab_host, cef_tid)) = cef_target {
                 self.tab_cef_ids.insert(trimmed_sid.clone(), cef_tid);
-                if !self.cef_host.is_tab_alive(cef_tid) {
-                    let _ = self.cef_host.respawn_tab(cef_tid, target_url.as_deref());
+                self.tab_cef_hosts
+                    .insert(trimmed_sid.clone(), Arc::clone(tab_host));
+                if !tab_host.is_tab_alive(cef_tid) {
+                    let _ = tab_host.respawn_tab(cef_tid, target_url.as_deref());
                 }
-                self.cef_host.set_tab_ui_attached(cef_tid, true);
+                tab_host.set_tab_ui_attached(cef_tid, true);
                 if !Self::is_headless_or_offline_env()
-                    && self.cef_host.is_installed()
-                    && !self.cef_host.is_connected()
+                    && tab_host.is_installed()
+                    && !tab_host.is_connected()
                 {
-                    self.cef_host.connect_async();
+                    tab_host.connect_async();
                 }
             }
 
-            let effective_tab_loading = if let Some(cef_tid) = shared_cef_tab {
-                self.cef_host.tab(cef_tid).is_some_and(|t| t.loading)
+            let effective_tab_loading = if let Some((ref tab_host, cef_tid)) = cef_target {
+                tab_host.tab(cef_tid).is_some_and(|t| t.loading)
             } else {
                 matches!(
                     session_control_mode,
@@ -3834,29 +4073,32 @@ impl BrowserWorkspace {
         self.active_session_id = trimmed_sid.clone();
         self.control_mode = session_control_mode;
 
-        if let Some(cef_tid) = shared_cef_tab {
+        if let Some((ref tab_host, cef_tid)) = cef_target {
             self.active_engine = BrowserEngineKind::CefEngine;
             self.tab_cef_ids.insert(trimmed_sid.clone(), cef_tid);
-            if !self.cef_host.is_tab_alive(cef_tid) {
-                let _ = self.cef_host.respawn_tab(cef_tid, target_url.as_deref());
+            self.tab_cef_hosts
+                .insert(trimmed_sid.clone(), Arc::clone(tab_host));
+            if !tab_host.is_tab_alive(cef_tid) {
+                let _ = tab_host.respawn_tab(cef_tid, target_url.as_deref());
             }
-            self.cef_host.set_tab_ui_attached(cef_tid, true);
+            tab_host.set_tab_ui_attached(cef_tid, true);
             self.sync_cef_visibility(cx);
-            let surface_already_on_tab = self
-                .cef_surface
-                .as_ref()
-                .is_some_and(|s| s.read(cx).tab_id() == cef_tid);
+            let surface_already_on_tab = self.cef_surface.as_ref().is_some_and(|s| {
+                let sr = s.read(cx);
+                sr.tab_id() == cef_tid && Arc::ptr_eq(sr.host(), tab_host)
+            });
             if !already_active_tab || !surface_already_on_tab {
                 if let Some(ref surface) = self.cef_surface {
-                    surface.update(cx, |s, scx| s.set_tab_id(cef_tid, scx));
+                    let host_clone = Arc::clone(tab_host);
+                    surface.update(cx, |s, scx| s.set_host_and_tab(host_clone, cef_tid, scx));
                 }
-                self.cef_host.focus_tab(cef_tid);
+                tab_host.focus_tab(cef_tid);
             }
             if !Self::is_headless_or_offline_env()
-                && self.cef_host.is_installed()
-                && !self.cef_host.is_connected()
+                && tab_host.is_installed()
+                && !tab_host.is_connected()
             {
-                self.cef_host.connect_async();
+                tab_host.connect_async();
             }
             self.attached_raw_backend = Some(Arc::clone(&backend));
             self.active_backend = Some(Arc::clone(&backend));
@@ -3961,8 +4203,8 @@ impl BrowserWorkspace {
         // For live native CEF/WKWebView tabs, reflect the real document loading state rather than
         // forcing `tab.loading = AiControlling` (which desynchronized the side-panel Stop/Reload
         // toolbar icon from the click handler).
-        let effective_tab_loading = if let Some(cef_tid) = shared_cef_tab {
-            let live_loading = self.cef_host.tab(cef_tid).is_some_and(|t| t.loading);
+        let effective_tab_loading = if let Some((ref tab_host, cef_tid)) = cef_target {
+            let live_loading = tab_host.tab(cef_tid).is_some_and(|t| t.loading);
             self.is_loading = live_loading;
             live_loading
         } else if is_wk_backend {
@@ -3985,7 +4227,7 @@ impl BrowserWorkspace {
             .and_then(|bytes| decode_png_to_render_image(bytes).ok());
 
         if let Some((render_img, (w, h))) = decoded_frame {
-            if shared_cef_tab.is_none() {
+            if cef_target.is_none() {
                 if let Some(ref surface) = self.cdp_surface {
                     let img_for_surf = Arc::clone(&render_img);
                     let u_opt = target_url.clone();
@@ -4027,7 +4269,7 @@ impl BrowserWorkspace {
             }
             tab.loading = effective_tab_loading;
             tab.user_control = matches!(self.control_mode, BrowserControlMode::UserTakeover { .. });
-            if shared_cef_tab.is_some() {
+            if cef_target.is_some() {
                 let cached = tab.preview.image.clone();
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| {
@@ -4040,7 +4282,7 @@ impl BrowserWorkspace {
         }
 
         self.sync_cdp_surface_interactivity(cx);
-        if shared_cef_tab.is_none() && self.is_cdp_surface_visible() {
+        if cef_target.is_none() && self.is_cdp_surface_visible() {
             if let Some(ref surface) = self.cdp_surface {
                 surface.update(cx, |s, scx| {
                     if !s.has_rendered_frame() && !s.is_refreshing() {
@@ -4062,33 +4304,101 @@ impl BrowserWorkspace {
         initial_url: &str,
         cx: &mut Context<Self>,
     ) -> u64 {
-        let tid = if let Some(&existing) = self.tab_cef_ids.get(tab_key) {
-            if !self.cef_host.is_tab_alive(existing) {
+        let (host, tid) = if let Some(&existing) = self.tab_cef_ids.get(tab_key) {
+            let host = self.cef_host_for_tab(tab_key);
+            if !host.is_tab_alive(existing) {
                 let url_opt = (!initial_url.trim().is_empty()
                     && !initial_url.eq_ignore_ascii_case("about:blank"))
                 .then_some(initial_url);
-                let _ = self.cef_host.respawn_tab(existing, url_opt);
+                let _ = host.respawn_tab(existing, url_opt);
             }
-            existing
+            (host, existing)
         } else {
-            let created = self.cef_host.open_tab(initial_url, false, false);
-            self.tab_cef_ids.insert(tab_key.to_string(), created);
-            created
+            let bound_pid = self.tab_profile_id(tab_key);
+            let mut opened_on_pool: Option<(Arc<CefEngineHost>, u64)> = None;
+            if Self::is_fingerprint_profile_id(&bound_pid) {
+                if let (Some(mgr), Some(pool)) =
+                    (self.fingerprint_manager.as_ref(), self.cef_host_pool.as_ref())
+                {
+                    if let Ok(record) = mgr.get_profile(&bound_pid) {
+                        if let Ok(pooled_host) =
+                            pool.get_or_create_host(&bound_pid, &record.spec.locale_geo.locale)
+                        {
+                            let is_dark = self.palette.openbot_palette().scheme.is_dark();
+                            pooled_host.set_color_scheme(is_dark);
+                            let remote_proxy = if record.spec.proxy.is_proxied() {
+                                self.proxy_bridges.get_remote_proxy_config(&bound_pid)
+                            } else {
+                                None
+                            };
+                            if let Some(ref cfg) = remote_proxy {
+                                pooled_host.set_profile_proxy(&bound_pid, Some(cfg.clone()));
+                            } else if record.spec.proxy.is_proxied() {
+                                // Fail-closed: proxy bridge is not running yet; keep the context
+                                // suspended on about:blank so zero unproxied traffic leaks.
+                                pooled_host.set_profile_proxy(&bound_pid, None);
+                            }
+                            let accept_language =
+                                (!record.spec.locale_geo.accept_language.trim().is_empty())
+                                    .then(|| record.spec.locale_geo.accept_language.clone());
+                            let open_url =
+                                if record.spec.proxy.is_proxied() && remote_proxy.is_none() {
+                                    "about:blank"
+                                } else {
+                                    initial_url
+                                };
+                            let ctx = bot_browser::engine::ContextKind::FingerprintProfile {
+                                profile_id: bound_pid.clone(),
+                                proxy: remote_proxy,
+                                accept_language,
+                            };
+                            let opts = bot_browser::engine::OpenTabOptions::default()
+                                .with_context(ctx)
+                                .with_profile_id(&bound_pid)
+                                .with_fingerprint(record.spec.clone());
+                            let created = pooled_host.open_tab_with_options(open_url, opts);
+                            self.tab_cef_ids.insert(tab_key.to_string(), created);
+                            self.tab_cef_hosts
+                                .insert(tab_key.to_string(), Arc::clone(&pooled_host));
+                            self.session_registry.set_tab_profile(tab_key, &bound_pid);
+                            if let Some(ref orch) = self.orchestrator {
+                                let _ = orch.bind_session_profile(tab_key, &bound_pid);
+                            }
+                            if !Self::is_headless_or_offline_env()
+                                && pooled_host.is_installed()
+                                && !pooled_host.is_connected()
+                            {
+                                pooled_host.connect_async();
+                            }
+                            opened_on_pool = Some((pooled_host, created));
+                        }
+                    }
+                }
+            }
+            if let Some(pair) = opened_on_pool {
+                pair
+            } else {
+                let created = self.cef_host.open_tab(initial_url, false, false);
+                self.tab_cef_ids.insert(tab_key.to_string(), created);
+                self.tab_cef_hosts.remove(tab_key);
+                (Arc::clone(&self.cef_host), created)
+            }
         };
-        self.cef_host.set_tab_ui_attached(tid, true);
+        host.set_tab_ui_attached(tid, true);
         let cached_preview = self
             .session
             .tab_by_id(tab_key)
             .and_then(|t| t.preview.image.clone());
         if let Some(ref surface) = self.cef_surface {
+            let host_clone = Arc::clone(&host);
             surface.update(cx, |s, scx| {
-                s.set_tab_id(tid, scx);
+                s.set_host_and_tab(host_clone, tid, scx);
                 if s.rendered_image().is_none() {
                     s.set_fallback_preview(cached_preview, scx);
                 }
             });
         }
-        self.cef_host.focus_tab(tid);
+        host.focus_tab(tid);
         tid
     }
 
@@ -4107,9 +4417,12 @@ impl BrowserWorkspace {
         if self.active_engine != BrowserEngineKind::CefEngine {
             return;
         }
-        let state_gen = self.cef_host.state_generation();
-        let meta_changed = state_gen != self.last_synced_cef_state_gen;
-        let ui_events = self.cef_host.drain_ui_events();
+        let surface_host = Arc::clone(surface.read(cx).host());
+        let state_gen = surface_host.state_generation();
+        let host_ptr = Arc::as_ptr(&surface_host) as usize;
+        let meta_changed =
+            state_gen != self.last_synced_cef_state_gen || host_ptr != self.last_synced_cef_host_ptr;
+        let ui_events = surface_host.drain_ui_events();
         let needs_initial_preview = self
             .session
             .active_tab()
@@ -4143,10 +4456,11 @@ impl BrowserWorkspace {
             return;
         }
         self.last_synced_cef_state_gen = state_gen;
+        self.last_synced_cef_host_ptr = host_ptr;
 
         let mut fields_changed = !ui_events.is_empty();
         let mut cef_finished_loading_url: Option<String> = None;
-        if let Some(tab) = self.cef_host.tab(tid) {
+        if let Some(tab) = surface_host.tab(tid) {
             if !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case("about:blank") {
                 if self.current_url != tab.url {
                     self.current_url = tab.url.clone();
@@ -4194,21 +4508,32 @@ impl BrowserWorkspace {
                 fields_changed = true;
             }
         }
+        let active_key_for_sync = self
+            .session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone());
+        let active_is_isolated_fp = self.is_tab_isolated_fingerprint(&active_key_for_sync);
         if let Some(done_url) = cef_finished_loading_url {
-            self.maybe_inject_synced_local_storage_for_url(&done_url, cx);
-            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
-                kind: BrowserDataMutationKind::SessionAndHistory,
-            });
+            if !active_is_isolated_fp {
+                self.maybe_inject_synced_local_storage_for_url(&done_url, cx);
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::SessionAndHistory,
+                });
+            }
         }
         let mut bg_tabs_changed = false;
-        let bg_pairs: Vec<(String, u64)> = self
+        let bg_pairs: Vec<(String, Arc<CefEngineHost>, u64)> = self
             .tab_cef_ids
             .iter()
-            .filter(|&(_, &tab_cef_id)| tab_cef_id != tid)
-            .map(|(k, &v)| (k.clone(), v))
+            .filter_map(|(k, &tab_cef_id)| {
+                let host = self.cef_host_for_tab(k);
+                let is_active_pair = tab_cef_id == tid && Arc::ptr_eq(&host, &surface_host);
+                (!is_active_pair).then(|| (k.clone(), host, tab_cef_id))
+            })
             .collect();
-        for (tab_key, bg_tid) in bg_pairs {
-            if let Some(ct) = self.cef_host.tab(bg_tid) {
+        for (tab_key, bg_host, bg_tid) in bg_pairs {
+            if let Some(ct) = bg_host.tab(bg_tid) {
                 if let Some(tab) = self.session.tab_by_id_mut(&tab_key) {
                     if !ct.url.is_empty()
                         && !ct.url.eq_ignore_ascii_case("about:blank")
@@ -4231,6 +4556,7 @@ impl BrowserWorkspace {
                 }
             }
         }
+        let surface_is_pooled = !Arc::ptr_eq(&surface_host, &self.cef_host);
         for ev in ui_events {
             match ev {
                 CefHostUiEvent::CopiedText { text, .. } => {
@@ -4244,33 +4570,41 @@ impl BrowserWorkspace {
                 } => {
                     let from_background_tab = background
                         || self
-                            .active_cef_tab_id()
-                            .is_some_and(|cur| cur != opener_tab_id && adopted_tab_id.is_none_or(|a| cur != a));
+                            .active_cef_tab_target()
+                            .is_some_and(|(cur_host, cur)| {
+                                !Arc::ptr_eq(&cur_host, &surface_host)
+                                    || (cur != opener_tab_id
+                                        && adopted_tab_id.is_none_or(|a| cur != a))
+                            });
+                    let opener_ui_id = self.tab_cef_ids.iter().find_map(|(k, &v)| {
+                        (v == opener_tab_id && Arc::ptr_eq(&self.cef_host_for_tab(k), &surface_host))
+                            .then(|| k.clone())
+                    });
+                    let opener_profile = opener_ui_id
+                        .as_deref()
+                        .map(|k| self.tab_profile_id(k))
+                        .unwrap_or_else(|| self.active_profile_id.clone());
                     if let Some(popup_tid) = adopted_tab_id {
                         // Adopted CEF OSR popup already owns a live browser with `window.opener`
-                        // intact: bind a UI tab directly to `popup_tid` without opening a second CEF tab.
-                        let existing_key = self
-                            .tab_cef_ids
-                            .iter()
-                            .find_map(|(k, &v)| (v == popup_tid).then(|| k.clone()));
+                        // intact on `surface_host`: bind a UI tab directly to `(surface_host, popup_tid)`.
+                        let existing_key = self.tab_cef_ids.iter().find_map(|(k, &v)| {
+                            (v == popup_tid
+                                && Arc::ptr_eq(&self.cef_host_for_tab(k), &surface_host))
+                            .then(|| k.clone())
+                        });
                         if let Some(ui_key) = existing_key {
                             if !from_background_tab {
                                 let _ = self.activate_tab(&ui_key, cx);
                             }
                         } else {
-                            let opener_ui_id = self
-                                .tab_cef_ids
-                                .iter()
-                                .find_map(|(k, &v)| (v == opener_tab_id).then(|| k.clone()));
                             let prev_active = self.session.active_tab_id.clone();
                             let owner_id = Some(self.dock.active_agent.agent_id.clone());
-                            let profile = self.active_profile_id.clone();
                             let activate = !from_background_tab;
                             if let Ok(ui_tab_id) = self.session.open_tab(
                                 &url,
                                 owner_id,
                                 None,
-                                &profile,
+                                &opener_profile,
                                 TabPlacement {
                                     after_id: opener_ui_id,
                                     index: None,
@@ -4278,13 +4612,28 @@ impl BrowserWorkspace {
                                 activate,
                             ) {
                                 self.tab_cef_ids.insert(ui_tab_id.clone(), popup_tid);
-                                self.cef_host.set_tab_ui_attached(popup_tid, true);
+                                if surface_is_pooled {
+                                    self.tab_cef_hosts
+                                        .insert(ui_tab_id.clone(), Arc::clone(&surface_host));
+                                }
+                                if Self::is_fingerprint_profile_id(&opener_profile) {
+                                    self.session_registry
+                                        .set_tab_profile(&ui_tab_id, &opener_profile);
+                                    if let Some(ref orch) = self.orchestrator {
+                                        let _ =
+                                            orch.bind_session_profile(&ui_tab_id, &opener_profile);
+                                    }
+                                }
+                                self.sync_tab_profile_metadata(&ui_tab_id, &opener_profile);
+                                surface_host.set_tab_ui_attached(popup_tid, true);
                                 if activate {
                                     self.event_listener_generation =
                                         self.event_listener_generation.wrapping_add(1);
                                     self.automation_session = None;
                                     self.control_mode = BrowserControlMode::Idle;
                                     self.active_session_id = ui_tab_id.clone();
+                                    self.active_profile_id = opener_profile.clone();
+                                    self.fingerprint.active_profile_id = opener_profile;
                                     self.url_input = url.clone();
                                     self.current_url = url.clone();
                                     self.page_title = self
@@ -4298,10 +4647,11 @@ impl BrowserWorkspace {
                                     self.last_error = None;
                                     self.sync_cef_visibility(cx);
                                     self.sync_cdp_surface_interactivity(cx);
-                                    self.cef_host.focus_tab(popup_tid);
+                                    surface_host.focus_tab(popup_tid);
                                     if let Some(ref surface) = self.cef_surface {
+                                        let host_clone = Arc::clone(&surface_host);
                                         surface.update(cx, |s, scx| {
-                                            s.set_tab_id(popup_tid, scx);
+                                            s.set_host_and_tab(host_clone, popup_tid, scx);
                                             s.sync_latest_frame(scx);
                                         });
                                     }
@@ -4315,12 +4665,11 @@ impl BrowserWorkspace {
                     } else if from_background_tab {
                         let prev_active = self.session.active_tab_id.clone();
                         let owner_id = Some(self.dock.active_agent.agent_id.clone());
-                        let profile = self.active_profile_id.clone();
                         if let Ok(bg_tab_id) = self.session.open_tab(
                             &url,
                             owner_id,
                             None,
-                            &profile,
+                            &opener_profile,
                             TabPlacement::default(),
                             false,
                         ) {
@@ -4330,9 +4679,51 @@ impl BrowserWorkspace {
                                 .tab_by_id(&bg_tab_id)
                                 .map(|t| t.url.clone())
                                 .unwrap_or_else(|| url.clone());
-                            let bg_cef_tid = self.cef_host.open_tab(&resolved_url, false, true);
-                            self.cef_host.set_tab_ui_attached(bg_cef_tid, true);
-                            self.tab_cef_ids.insert(bg_tab_id, bg_cef_tid);
+                            let bg_cef_tid = if Self::is_fingerprint_profile_id(&opener_profile) {
+                                if let Some(rec) = self
+                                    .fingerprint_manager
+                                    .as_ref()
+                                    .and_then(|m| m.get_profile(&opener_profile).ok())
+                                {
+                                    let remote_proxy = if rec.spec.proxy.is_proxied() {
+                                        self.proxy_bridges.get_remote_proxy_config(&opener_profile)
+                                    } else {
+                                        None
+                                    };
+                                    let accept_language =
+                                        (!rec.spec.locale_geo.accept_language.trim().is_empty())
+                                            .then(|| rec.spec.locale_geo.accept_language.clone());
+                                    let ctx = bot_browser::engine::ContextKind::FingerprintProfile {
+                                        profile_id: opener_profile.clone(),
+                                        proxy: remote_proxy,
+                                        accept_language,
+                                    };
+                                    let opts = bot_browser::engine::OpenTabOptions::default()
+                                        .with_agent_driven(true)
+                                        .with_context(ctx)
+                                        .with_profile_id(&opener_profile)
+                                        .with_fingerprint(rec.spec);
+                                    surface_host.open_tab_with_options(&resolved_url, opts)
+                                } else {
+                                    surface_host.open_tab(&resolved_url, false, true)
+                                }
+                            } else {
+                                surface_host.open_tab(&resolved_url, false, true)
+                            };
+                            surface_host.set_tab_ui_attached(bg_cef_tid, true);
+                            self.tab_cef_ids.insert(bg_tab_id.clone(), bg_cef_tid);
+                            if surface_is_pooled {
+                                self.tab_cef_hosts
+                                    .insert(bg_tab_id.clone(), Arc::clone(&surface_host));
+                            }
+                            if Self::is_fingerprint_profile_id(&opener_profile) {
+                                self.session_registry
+                                    .set_tab_profile(&bg_tab_id, &opener_profile);
+                                if let Some(ref orch) = self.orchestrator {
+                                    let _ = orch.bind_session_profile(&bg_tab_id, &opener_profile);
+                                }
+                            }
+                            self.sync_tab_profile_metadata(&bg_tab_id, &opener_profile);
                             bg_tabs_changed = true;
                         }
                     } else {
@@ -4343,14 +4734,23 @@ impl BrowserWorkspace {
                     tab_id: closed_cef_tid,
                     opener_tab_id,
                 } => {
-                    let closed_ui_key = self
-                        .tab_cef_ids
-                        .iter()
-                        .find_map(|(k, &v)| (v == closed_cef_tid).then(|| k.clone()));
+                    let closed_ui_key = self.tab_cef_ids.iter().find_map(|(k, &v)| {
+                        (v == closed_cef_tid
+                            && Arc::ptr_eq(&self.cef_host_for_tab(k), &surface_host))
+                        .then(|| k.clone())
+                    });
                     if let Some(ui_key) = closed_ui_key {
                         let was_active =
                             self.session.active_tab_id.as_deref() == Some(ui_key.as_str());
+                        let closed_profile = self.tab_profile_id(&ui_key);
                         self.tab_cef_ids.remove(&ui_key);
+                        self.tab_cef_hosts.remove(&ui_key);
+                        self.session_registry.unregister_backend(&ui_key);
+                        if Self::is_fingerprint_profile_id(&closed_profile) {
+                            if let Some(ref pool) = self.cef_host_pool {
+                                pool.schedule_idle_shutdown_if_empty(&closed_profile);
+                            }
+                        }
                         let mut closing_previews = Vec::new();
                         if let Some(tab) = self.session.tab_by_id_mut(&ui_key) {
                             if let Some(img) = tab.preview.image.take() {
@@ -4361,9 +4761,11 @@ impl BrowserWorkspace {
                         let _ = self.session.close_tabs(&[ui_key]);
                         if was_active {
                             let opener_ui_key = opener_tab_id.and_then(|oid| {
-                                self.tab_cef_ids
-                                    .iter()
-                                    .find_map(|(k, &v)| (v == oid).then(|| k.clone()))
+                                self.tab_cef_ids.iter().find_map(|(k, &v)| {
+                                    (v == oid
+                                        && Arc::ptr_eq(&self.cef_host_for_tab(k), &surface_host))
+                                    .then(|| k.clone())
+                                })
                             });
                             if let Some(target_key) =
                                 opener_ui_key.or_else(|| self.session.active_tab_id.clone())
@@ -4384,7 +4786,7 @@ impl BrowserWorkspace {
                     kind,
                     options_json,
                 } => {
-                    let host_reply = Arc::clone(&self.cef_host);
+                    let host_reply = Arc::clone(&surface_host);
                     #[cfg(target_os = "macos")]
                     {
                         crate::platform::mac::webauthn_mac::perform_macos_webauthn_async(
@@ -4610,6 +5012,26 @@ impl BrowserWorkspace {
             cx.notify();
             return;
         }
+        let active_key_for_guard = self
+            .session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone());
+        if engine == BrowserEngineKind::WkWebView
+            && self.is_tab_isolated_fingerprint(&active_key_for_guard)
+        {
+            self.active_engine = BrowserEngineKind::CefEngine;
+            self.status_banner = Some(
+                tr_str(
+                    &self.language_id,
+                    "当前标签页运行在隔离指纹环境中，需使用 Fabushi Chromium 引擎（已保持隔离模式）。",
+                    "This tab uses an isolated fingerprint profile and requires the Fabushi Chromium engine.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         if self.active_engine == engine {
             return;
         }
@@ -4629,14 +5051,12 @@ impl BrowserWorkspace {
                     self.url_input.clone()
                 };
                 let tid = self.ensure_cef_tab_for_key(&tab_key, &cur_url, cx);
-                if !Self::is_headless_or_offline_env() && self.cef_host.is_installed() {
-                    self.cef_host.connect_async();
+                let tab_host = self.cef_host_for_tab(&tab_key);
+                if !Self::is_headless_or_offline_env() && tab_host.is_installed() {
+                    tab_host.connect_async();
                 }
                 let backend: Arc<dyn BrowserSessionBackend> =
-                    Arc::new(bot_browser::engine::CefEngineBackend::new(
-                        Arc::clone(&self.cef_host),
-                        tid,
-                    ));
+                    Arc::new(bot_browser::engine::CefEngineBackend::new(tab_host, tid));
                 self.register_current_backend_with_registry(backend, cx);
             }
             BrowserEngineKind::RustCdp => {
@@ -4776,17 +5196,18 @@ impl BrowserWorkspace {
                 .clone()
                 .unwrap_or_else(|| self.active_session_id.clone());
             let tid = self.ensure_cef_tab_for_key(&tab_key, &target, cx);
-            match self.cef_host.navigate(tid, &target, true) {
+            let tab_host = self.cef_host_for_tab(&tab_key);
+            match tab_host.navigate(tid, &target, true) {
                 Ok(resolved) => {
                     self.current_url = resolved.clone();
                     if self.active_input != ActiveBrowserInput::AddressBar {
                         self.url_input = resolved;
                     }
                     if !Self::is_headless_or_offline_env()
-                        && self.cef_host.is_installed()
-                        && !self.cef_host.is_connected()
+                        && tab_host.is_installed()
+                        && !tab_host.is_connected()
                     {
-                        self.cef_host.connect_async();
+                        tab_host.connect_async();
                     }
                 }
                 Err(code) => {
@@ -4930,10 +5351,10 @@ impl BrowserWorkspace {
             }
         }
         if self.active_engine == BrowserEngineKind::CefEngine {
-            if let Some(tid) = self.active_cef_tab_id() {
+            if let Some((host, tid)) = self.active_cef_tab_target() {
                 self.is_loading = true;
                 self.last_error = None;
-                self.cef_host.back(tid);
+                host.back(tid);
             }
             cx.notify();
             return;
@@ -4972,10 +5393,10 @@ impl BrowserWorkspace {
             }
         }
         if self.active_engine == BrowserEngineKind::CefEngine {
-            if let Some(tid) = self.active_cef_tab_id() {
+            if let Some((host, tid)) = self.active_cef_tab_target() {
                 self.is_loading = true;
                 self.last_error = None;
-                self.cef_host.forward(tid);
+                host.forward(tid);
             }
             cx.notify();
             return;
@@ -5006,13 +5427,14 @@ impl BrowserWorkspace {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if self.active_engine == BrowserEngineKind::CefEngine {
             self.sync_cef_visibility(cx);
+            let active_host = self.active_cef_host();
             if !Self::is_headless_or_offline_env()
-                && self.cef_host.is_installed()
-                && !self.cef_host.is_connected()
+                && active_host.is_installed()
+                && !active_host.is_connected()
             {
-                self.cef_host.connect_async();
+                active_host.connect_async();
             }
-            if let Some(tid) = self.active_cef_tab_id() {
+            if let Some((host, tid)) = self.active_cef_tab_target() {
                 self.is_loading = true;
                 self.last_error = None;
                 if let Some(tab) = self.session.active_tab_mut() {
@@ -5028,7 +5450,7 @@ impl BrowserWorkspace {
                             && !self.current_url.eq_ignore_ascii_case("about:blank"))
                         .then(|| self.current_url.clone())
                     });
-                let had_controlled_refusal = self.cef_host.tab(tid).is_some_and(|t| {
+                let had_controlled_refusal = host.tab(tid).is_some_and(|t| {
                     t.prompts
                         .refusal
                         .as_ref()
@@ -5038,18 +5460,18 @@ impl BrowserWorkspace {
                             .is_some_and(|e| e.contains("controlled_permission_refused"))
                 });
                 if had_controlled_refusal {
-                    let _ = self.cef_host.set_agent_driven(tid, false);
+                    let _ = host.set_agent_driven(tid, false);
                 }
-                if !self.cef_host.is_tab_alive(tid) {
-                    let _ = self.cef_host.respawn_tab(tid, fallback_url.as_deref());
+                if !host.is_tab_alive(tid) {
+                    let _ = host.respawn_tab(tid, fallback_url.as_deref());
                 } else {
-                    self.cef_host
-                        .reload_with_fallback(tid, false, fallback_url.as_deref());
+                    host.reload_with_fallback(tid, false, fallback_url.as_deref());
                 }
                 if let Some(ref surface) = self.cef_surface {
+                    let host_clone = Arc::clone(&host);
                     surface.update(cx, |s, scx| {
                         s.request_repaint_resize();
-                        s.set_tab_id(tid, scx);
+                        s.set_host_and_tab(host_clone, tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
@@ -5106,8 +5528,8 @@ impl BrowserWorkspace {
         self.cdp_nav_in_flight = false;
         self.nav_request_generation = self.nav_request_generation.wrapping_add(1);
         if self.active_engine == BrowserEngineKind::CefEngine {
-            if let Some(tid) = self.active_cef_tab_id() {
-                self.cef_host.stop(tid);
+            if let Some((host, tid)) = self.active_cef_tab_target() {
+                host.stop(tid);
             }
         }
         #[cfg(target_os = "macos")]
@@ -5275,7 +5697,7 @@ impl BrowserWorkspace {
                 }
             }
             if let Some(&cef_tid) = self.tab_cef_ids.get(trimmed_sid) {
-                if let Some(ct) = self.cef_host.tab(cef_tid) {
+                if let Some(ct) = self.cef_host_for_tab(trimmed_sid).tab(cef_tid) {
                     let u = sanitize_url(&ct.url);
                     let t = sanitize_title(&ct.title);
                     if u.is_some() || t.is_some() {
@@ -5314,7 +5736,7 @@ impl BrowserWorkspace {
                 let live_ct = self
                     .tab_cef_ids
                     .get(&tab.id)
-                    .and_then(|&tid| self.cef_host.tab(tid));
+                    .and_then(|&tid| self.cef_host_for_tab(&tab.id).tab(tid));
                 let candidate_url = live_ct
                     .as_ref()
                     .and_then(|ct| sanitize_url(&ct.url))
@@ -5343,8 +5765,8 @@ impl BrowserWorkspace {
                 }
             }
         }
-        if let Some(tid) = self.active_cef_tab_id() {
-            if let Some(ct) = self.cef_host.tab(tid) {
+        if let Some((host, tid)) = self.active_cef_tab_target() {
+            if let Some(ct) = host.tab(tid) {
                 let u = sanitize_url(&ct.url);
                 let t = sanitize_title(&ct.title);
                 if u.is_some() || t.is_some() {
@@ -5417,6 +5839,8 @@ impl BrowserWorkspace {
         if trimmed_sid.is_empty() {
             return None;
         }
+        let requested_profile = self.tab_profile_id(trimmed_sid);
+        let requested_is_fingerprint = Self::is_fingerprint_profile_id(&requested_profile);
         let approval_pending = self.has_pending_domain_approval_for_session(trimmed_sid);
         let hint_url = if approval_pending {
             None
@@ -5430,17 +5854,22 @@ impl BrowserWorkspace {
             .map(|o| o.host().to_ascii_lowercase());
         // Only allow fuzzy tab rebinding (matching another tab by host or active tab) during
         // explicit user-takeover resume (`open_if_missing == false`) and NEVER while domain
-        // approval is pending, and NEVER onto a private user tab (`bot_visible == false`).
+        // approval is pending, NEVER onto a private user tab (`bot_visible == false`), and
+        // NEVER across different fingerprint isolation profiles.
         let allow_fuzzy_rebind = !open_if_missing && !approval_pending;
         let is_bot_visible_candidate = |tab_id: &str| -> bool {
             !self
                 .session_registry
                 .tab_visibility(tab_id)
                 .is_some_and(|scope| !scope.bot_visible)
+                && self.tab_profile_id(tab_id) == requested_profile
         };
 
         #[cfg(target_os = "macos")]
-        if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
+        if !requested_is_fingerprint
+            && !self.tab_cef_ids.contains_key(trimmed_sid)
+            && self.active_engine == BrowserEngineKind::WkWebView
+            && !Self::is_headless_or_offline_env()
         {
             let mut matched_key = self
                 .wkwebviews
@@ -5535,28 +5964,35 @@ impl BrowserWorkspace {
             return Some((sess, live_url, live_title));
         }
 
-        if self.active_engine != BrowserEngineKind::CefEngine {
+        if self.active_engine != BrowserEngineKind::CefEngine
+            && !requested_is_fingerprint
+            && !self.tab_cef_ids.contains_key(trimmed_sid)
+        {
             return None;
         }
 
-        let mut resolved_cef_tid = self.tab_cef_ids.get(trimmed_sid).copied();
+        let mut resolved_target: Option<(Arc<CefEngineHost>, u64)> = self
+            .tab_cef_ids
+            .get(trimmed_sid)
+            .copied()
+            .map(|tid| (self.cef_host_for_tab(trimmed_sid), tid));
 
-        if resolved_cef_tid.is_none() && allow_fuzzy_rebind {
+        if resolved_target.is_none() && allow_fuzzy_rebind {
             if let Some(ref host) = hint_host {
                 for tab in &self.session.tabs {
                     if !is_bot_visible_candidate(&tab.id) {
                         continue;
                     }
                     if let Some(&tid) = self.tab_cef_ids.get(&tab.id) {
-                        let candidate_url = self
-                            .cef_host
+                        let tab_host = self.cef_host_for_tab(&tab.id);
+                        let candidate_url = tab_host
                             .tab(tid)
                             .map(|ct| ct.url)
                             .filter(|u| !u.trim().is_empty())
                             .unwrap_or_else(|| tab.url.clone());
                         if let Ok(o) = bot_browser::NormalizedOrigin::parse(&candidate_url) {
                             if o.host().eq_ignore_ascii_case(host) {
-                                resolved_cef_tid = Some(tid);
+                                resolved_target = Some((tab_host, tid));
                                 break;
                             }
                         }
@@ -5565,49 +6001,57 @@ impl BrowserWorkspace {
             }
         }
 
-        if resolved_cef_tid.is_none() && allow_fuzzy_rebind {
+        if resolved_target.is_none() && allow_fuzzy_rebind {
             let active_tab_id = self.session.active_tab_id.clone();
             if active_tab_id
                 .as_deref()
                 .is_none_or(is_bot_visible_candidate)
             {
-                if let Some(active_tid) = self.active_cef_tab_id() {
-                    if let Some(ct) = self.cef_host.tab(active_tid) {
+                if let Some((active_host, active_tid)) = self.active_cef_tab_target() {
+                    if let Some(ct) = active_host.tab(active_tid) {
                         let u = ct.url.trim();
                         if !u.is_empty()
                             && !u.eq_ignore_ascii_case("about:blank")
                             && !u.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
                         {
-                            resolved_cef_tid = Some(active_tid);
+                            resolved_target = Some((active_host, active_tid));
                         }
                     }
                 }
             }
         }
 
-        if resolved_cef_tid.is_none() && open_if_missing && self.cef_host.is_installed() {
+        if resolved_target.is_none()
+            && open_if_missing
+            && !requested_is_fingerprint
+            && self.cef_host.is_installed()
+        {
             let initial_url = hint_url.unwrap_or("about:blank");
             let tid = self.ensure_cef_tab_for_key(trimmed_sid, initial_url, cx);
-            resolved_cef_tid = Some(tid);
+            resolved_target = Some((self.cef_host_for_tab(trimmed_sid), tid));
         }
 
-        let cef_tid = resolved_cef_tid?;
-        if !self.cef_host.is_tab_alive(cef_tid) {
-            if self.cef_host.is_installed() {
-                let _ = self.cef_host.respawn_tab(cef_tid, hint_url);
+        let (resolved_host, cef_tid) = resolved_target?;
+        if !resolved_host.is_tab_alive(cef_tid) {
+            if resolved_host.is_installed() {
+                let _ = resolved_host.respawn_tab(cef_tid, hint_url);
             } else {
                 return None;
             }
         }
-        self.cef_host.set_tab_ui_attached(cef_tid, true);
+        resolved_host.set_tab_ui_attached(cef_tid, true);
         self.tab_cef_ids.insert(trimmed_sid.to_string(), cef_tid);
+        if !Arc::ptr_eq(&resolved_host, &self.cef_host) {
+            self.tab_cef_hosts
+                .insert(trimmed_sid.to_string(), Arc::clone(&resolved_host));
+        }
         let backend: Arc<dyn BrowserSessionBackend> = Arc::new(
-            bot_browser::engine::CefEngineBackend::new(Arc::clone(&self.cef_host), cef_tid),
+            bot_browser::engine::CefEngineBackend::new(Arc::clone(&resolved_host), cef_tid),
         );
         let sess = self
             .session_registry
             .register_active_backend(trimmed_sid.to_string(), backend);
-        let live_tab = self.cef_host.tab(cef_tid);
+        let live_tab = resolved_host.tab(cef_tid);
         let live_url = live_tab
             .as_ref()
             .map(|t| t.url.trim().to_string())
@@ -5873,6 +6317,7 @@ impl BrowserWorkspace {
         let url = raw_url.unwrap_or(BROWSER_NEW_TAB_URL);
         let owner_id = Some(self.dock.active_agent.agent_id.clone());
         let profile = self.active_profile_id.clone();
+        let tab_is_fingerprint = Self::is_fingerprint_profile_id(&profile);
         let tab_id = self.session.open_tab(
             url,
             owner_id,
@@ -5884,6 +6329,13 @@ impl BrowserWorkspace {
             },
             true,
         )?;
+        self.sync_tab_profile_metadata(&tab_id, &profile);
+        if tab_is_fingerprint {
+            self.session_registry.set_tab_profile(&tab_id, &profile);
+            if let Some(ref orch) = self.orchestrator {
+                let _ = orch.bind_session_profile(&tab_id, &profile);
+            }
+        }
         let resolved_url = self
             .session
             .tab_by_id(&tab_id)
@@ -5907,6 +6359,14 @@ impl BrowserWorkspace {
         self.can_go_back = false;
         self.can_go_forward = false;
         self.sync_cdp_surface_interactivity(cx);
+        if tab_is_fingerprint
+            && self.active_engine == BrowserEngineKind::WkWebView
+            && self.cef_host.is_installed()
+        {
+            self.set_native_webview_hidden(true);
+            self.active_engine = BrowserEngineKind::CefEngine;
+            self.sync_cef_visibility(cx);
+        }
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView {
             // Hide previous tab's native WKWebView immediately so the newly opened tab attaches cleanly.
@@ -6000,6 +6460,10 @@ impl BrowserWorkspace {
         self.automation_session = None;
         self.control_mode = BrowserControlMode::Idle;
         self.active_session_id = tab_id.to_string();
+        let tab_profile = self.tab_profile_id(tab_id);
+        let tab_is_isolated_fp = self.is_tab_isolated_fingerprint(tab_id);
+        self.active_profile_id = tab_profile.clone();
+        self.fingerprint.active_profile_id = tab_profile;
         self.sync_cdp_surface_interactivity(cx);
         if let Some(tab) = self.session.tab_by_id(tab_id).cloned() {
             self.url_input = tab.url.clone();
@@ -6008,11 +6472,19 @@ impl BrowserWorkspace {
             self.can_go_back = tab.can_go_back;
             self.can_go_forward = tab.can_go_forward;
             self.is_loading = tab.loading;
+            let force_cef_for_tab =
+                tab_is_isolated_fp || self.tab_cef_ids.contains_key(tab_id);
+            if force_cef_for_tab && self.active_engine != BrowserEngineKind::CefEngine {
+                self.set_native_webview_hidden(true);
+                self.active_engine = BrowserEngineKind::CefEngine;
+            }
             if self.active_engine == BrowserEngineKind::CefEngine {
+                self.sync_cef_visibility(cx);
                 let had_live_cef = self.tab_cef_ids.contains_key(tab_id);
                 let tid = self.ensure_cef_tab_for_key(tab_id, &tab.url, cx);
+                let tab_host = self.cef_host_for_tab(tab_id);
                 if had_live_cef {
-                    if let Some(ct) = self.cef_host.tab(tid) {
+                    if let Some(ct) = tab_host.tab(tid) {
                         if !ct.url.is_empty() && !ct.url.eq_ignore_ascii_case("about:blank") {
                             self.current_url = ct.url.clone();
                             self.url_input = ct.url;
@@ -6146,9 +6618,21 @@ impl BrowserWorkspace {
         // Drop GPU images and close CEF / macOS WKWebView instances for closing tabs
         let mut closing_previews = Vec::new();
         for id in tab_ids {
+            let closing_profile = self.tab_profile_id(id);
             if let Some(cef_tid) = self.tab_cef_ids.remove(id) {
-                self.cef_host.set_tab_ui_attached(cef_tid, false);
-                self.cef_host.close_tab(cef_tid);
+                let host = self
+                    .tab_cef_hosts
+                    .remove(id)
+                    .unwrap_or_else(|| Arc::clone(&self.cef_host));
+                host.set_tab_ui_attached(cef_tid, false);
+                host.close_tab(cef_tid);
+            } else {
+                self.tab_cef_hosts.remove(id);
+            }
+            if Self::is_fingerprint_profile_id(&closing_profile) {
+                if let Some(ref pool) = self.cef_host_pool {
+                    pool.schedule_idle_shutdown_if_empty(&closing_profile);
+                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -6161,6 +6645,9 @@ impl BrowserWorkspace {
             }
             self.wkwebview_zooms.remove(id);
             self.session_registry.unregister_backend(id);
+            if let Some(ref orch) = self.orchestrator {
+                orch.unbind_session_profile(id);
+            }
             self.agent_overlay.clear_session(id);
             if let Some(tab) = self.session.tab_by_id_mut(id) {
                 if let Some(img) = tab.preview.image.take() {
@@ -6371,9 +6858,14 @@ impl BrowserWorkspace {
         self.active_backend = None;
         self.floating_visible_tab_ids.clear();
 
-        for (_id, cef_tid) in std::mem::take(&mut self.tab_cef_ids) {
-            self.cef_host.set_tab_ui_attached(cef_tid, false);
-            self.cef_host.close_tab(cef_tid);
+        let old_cef_hosts = std::mem::take(&mut self.tab_cef_hosts);
+        for (id, cef_tid) in std::mem::take(&mut self.tab_cef_ids) {
+            let host = old_cef_hosts
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(&self.cef_host));
+            host.set_tab_ui_attached(cef_tid, false);
+            host.close_tab(cef_tid);
         }
         #[cfg(target_os = "macos")]
         {
@@ -6475,7 +6967,7 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         {
             for tab in &self.session.tabs {
-                if !tab.url.trim().is_empty() {
+                if !tab.url.trim().is_empty() && !Self::is_fingerprint_profile_id(&tab.profile_id) {
                     self.wkwebview_pending_urls
                         .insert(tab.id.clone(), tab.url.clone());
                 }
@@ -6484,24 +6976,30 @@ impl BrowserWorkspace {
 
         if let Some(active) = self.session.active_tab().cloned() {
             self.active_session_id = active.id.clone();
+            let active_profile = if active.profile_id.trim().is_empty() {
+                "default".to_string()
+            } else {
+                active.profile_id.clone()
+            };
+            self.active_profile_id = active_profile.clone();
+            self.fingerprint.active_profile_id = active_profile.clone();
             self.url_input = active.url.clone();
             self.current_url = active.url.clone();
             self.page_title = active.title.clone();
             self.can_go_back = active.can_go_back;
             self.can_go_forward = active.can_go_forward;
             self.is_loading = false;
+            if Self::is_fingerprint_profile_id(&active_profile) && self.cef_host.is_installed() {
+                self.active_engine = BrowserEngineKind::CefEngine;
+            }
             if self.active_engine == BrowserEngineKind::CefEngine {
-                let tid = self.cef_host.open_tab(&active.url, false, false);
-                self.cef_host.set_tab_ui_attached(tid, true);
-                self.tab_cef_ids.insert(active.id, tid);
-                if let Some(ref surface) = self.cef_surface {
-                    surface.update(cx, |s, scx| s.set_tab_id(tid, scx));
-                }
+                let _ = self.ensure_cef_tab_for_key(&active.id, &active.url, cx);
+                let active_host = self.cef_host_for_tab(&active.id);
                 if !Self::is_headless_or_offline_env()
-                    && self.cef_host.is_installed()
-                    && !self.cef_host.is_connected()
+                    && active_host.is_installed()
+                    && !active_host.is_connected()
                 {
-                    self.cef_host.connect_async();
+                    active_host.connect_async();
                 }
             }
         } else {
@@ -7294,7 +7792,7 @@ impl BrowserWorkspace {
     pub fn import_external_browser_sign_in_cookies(&mut self, cx: &mut Context<Self>) {
         let cef_host = Arc::clone(&self.cef_host);
         let active_tid = self.active_cef_tab_id();
-        let opener_tid = active_tid.and_then(|tid| self.cef_host.tab(tid)?.opener_tab_id);
+        let opener_tid = active_tid.and_then(|tid| self.active_cef_host().tab(tid)?.opener_tab_id);
         let is_zh = self.language_id.starts_with("zh");
         let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
         self.status_banner = Some(if is_zh {
@@ -7963,11 +8461,13 @@ impl BrowserWorkspace {
     }
 
     #[cfg(target_os = "macos")]
-    fn build_wkwebview_config(&self) -> WkWebViewConfig {
-        let profile_id = self.wkwebview_profile_id();
+    fn build_wkwebview_config_for_tab(&self, tab_key: &str) -> WkWebViewConfig {
+        let profile_id = self.wkwebview_profile_id_for_tab(tab_key);
+        let is_fp = self.is_tab_isolated_fingerprint(tab_key);
         let is_dark = self.palette.openbot_palette().scheme.is_dark();
         WkWebViewConfig::browser_profile(&profile_id)
             .with_dark_mode(is_dark)
+            .with_require_isolated_data_store(is_fp)
             .with_downloads_dir(Some(self.cef_host.downloads_dir()))
     }
 
@@ -7978,7 +8478,10 @@ impl BrowserWorkspace {
         backend: Arc<dyn BrowserSessionBackend>,
         cx: &mut Context<Self>,
     ) {
-        if self.cef_cookie_migration_started || Self::is_headless_or_offline_env() {
+        if self.cef_cookie_migration_started
+            || Self::is_headless_or_offline_env()
+            || self.is_tab_isolated_fingerprint(tab_key)
+        {
             return;
         }
         self.cef_cookie_migration_started = true;
@@ -8309,6 +8812,12 @@ impl BrowserWorkspace {
         if trimmed_sid.is_empty() {
             return Err("empty browser session id".to_string());
         }
+        if self.is_tab_isolated_fingerprint(trimmed_sid) {
+            return Err(format!(
+                "session `{trimmed_sid}` is bound to isolated fingerprint profile `{}` and cannot run on macOS WKWebView; route through Fabushi Chromium (CEF) host pool instead",
+                self.tab_profile_id(trimmed_sid)
+            ));
+        }
         if let Some(wv) = self.wkwebviews.get(trimmed_sid) {
             return Ok(wv.backend() as Arc<dyn BrowserSessionBackend>);
         }
@@ -8316,7 +8825,7 @@ impl BrowserWorkspace {
             .wkwebview_host_ns_view
             .filter(|&a| a != 0)
             .ok_or_else(|| "macOS host window NSView not ready for WKWebView".to_string())?;
-        let cfg = self.build_wkwebview_config();
+        let cfg = self.build_wkwebview_config_for_tab(trimmed_sid);
         let (wv, wakeup_rx) = EmbeddedWkWebView::attach_to_parent_ns_view_addr(parent_addr, cfg)
             .ok_or_else(|| "failed to attach macOS WKWebView to host window".to_string())?;
         let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
@@ -8348,7 +8857,7 @@ impl BrowserWorkspace {
                     "about:blank".to_string(),
                     Some(self.dock.active_agent.agent_id.clone()),
                     None,
-                    self.active_profile_id.clone(),
+                    "default".to_string(),
                 );
                 entry.title.clear();
                 entry.nav_history.clear();
@@ -8402,15 +8911,21 @@ impl BrowserWorkspace {
         }
 
         // Always hide non-active tabs EXCEPT tabs currently rendered in active chat floating windows.
+        let active_is_isolated_fp = self.is_tab_isolated_fingerprint(&active_key);
         for (k, wv) in self.wkwebviews.iter_mut() {
-            if *k != active_key && !self.floating_visible_tab_ids.contains(k) {
+            if (*k != active_key || active_is_isolated_fp)
+                && !self.floating_visible_tab_ids.contains(k)
+            {
                 wv.set_allow_first_responder(false);
                 wv.set_hidden(true);
             }
         }
+        if active_is_isolated_fp {
+            return;
+        }
 
         if !self.wkwebviews.contains_key(&active_key) {
-            let cfg = self.build_wkwebview_config();
+            let cfg = self.build_wkwebview_config_for_tab(&active_key);
             if let Some((mut wv, wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg) {
                 let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
                 let backend_for_handoff = Arc::clone(&backend);
@@ -8424,13 +8939,14 @@ impl BrowserWorkspace {
                 self.register_current_backend_with_registry(backend, cx);
                 // Preload synced/profile cookies into `pending_wkwebview_cookies` so they are
                 // imported into WKHTTPCookieStore strictly BEFORE the first `wv.load_url(...)` call.
-                let should_preload_profile_cookies =
-                    self.pending_profile_cookie_restore || self.pending_wkwebview_cookies.is_none();
+                let should_preload_profile_cookies = !active_is_isolated_fp
+                    && (self.pending_profile_cookie_restore
+                        || self.pending_wkwebview_cookies.is_none());
                 self.pending_profile_cookie_restore = false;
                 if should_preload_profile_cookies {
                     let store = BrowserProfileStore::new(&self.data_dir);
                     if let Ok(profile_cookies) = store.load_active_cookies(
-                        &self.active_profile_id,
+                        &self.tab_profile_id(&active_key),
                         None,
                         Utc::now().timestamp(),
                     ) {
@@ -8585,7 +9101,10 @@ impl BrowserWorkspace {
     ) {
         #[cfg(target_os = "macos")]
         {
-            if Self::is_headless_or_offline_env() {
+            if Self::is_headless_or_offline_env()
+                || self.has_cef_tab(tab_id)
+                || self.is_tab_isolated_fingerprint(tab_id)
+            {
                 return;
             }
             if let Some(addr) = EmbeddedWkWebView::window_parent_ns_view_addr(window) {
@@ -8604,7 +9123,7 @@ impl BrowserWorkspace {
                 }
             }
             if !self.wkwebviews.contains_key(tab_id) {
-                let cfg = self.build_wkwebview_config();
+                let cfg = self.build_wkwebview_config_for_tab(tab_id);
                 if let Some((mut wv, wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg)
                 {
                     let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
@@ -9209,16 +9728,32 @@ impl BrowserWorkspace {
         restored_count
     }
 
-    /// Returns all currently active live `BrowserSessionBackend` instances (for exporting live
-    /// cookies and `localStorage` during cloud sync).
+    /// Returns all currently active live `BrowserSessionBackend` instances belonging to the
+    /// default browser profile (strictly excluding isolated fingerprint profile tabs so cloud
+    /// sync never cross-contaminates separate accounts).
     pub fn live_sync_backends(&self) -> Vec<Arc<dyn BrowserSessionBackend>> {
         let mut out: Vec<Arc<dyn BrowserSessionBackend>> = Vec::new();
-        if let Some(ref b) = self.active_backend {
-            out.push(Arc::clone(b));
+        let active_key = self
+            .session
+            .active_tab_id
+            .as_deref()
+            .unwrap_or(&self.active_session_id);
+        if !self.is_tab_isolated_fingerprint(active_key) {
+            if let Some(ref b) = self.active_backend {
+                let is_pooled_cef = b
+                    .cef_surface_target()
+                    .is_some_and(|(host, _)| !Arc::ptr_eq(&host, &self.cef_host));
+                if !is_pooled_cef {
+                    out.push(Arc::clone(b));
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         {
-            for wv in self.wkwebviews.values() {
+            for (tab_key, wv) in &self.wkwebviews {
+                if self.is_tab_isolated_fingerprint(tab_key) {
+                    continue;
+                }
                 let b: Arc<dyn BrowserSessionBackend> = wv.backend();
                 if !out.iter().any(|existing| Arc::ptr_eq(existing, &b)) {
                     out.push(b);
@@ -9228,12 +9763,26 @@ impl BrowserWorkspace {
         out
     }
 
-    /// Returns `(cef_tab_id, url)` pairs for currently open CEF HTTP(S) tabs so sync can export
-    /// live `localStorage` via `CefEngineHost::send_cdp_async`.
+    /// Returns `(cef_tab_id, url)` pairs for currently open default-profile CEF HTTP(S) tabs so
+    /// sync can export live `localStorage` via `CefEngineHost::send_cdp_async` without touching
+    /// isolated fingerprint profile tabs.
     pub fn open_cef_http_tabs(&self) -> Vec<(u64, String)> {
         let mut out = Vec::new();
-        for &cef_tid in self.tab_cef_ids.values() {
+        for (tab_key, &cef_tid) in &self.tab_cef_ids {
+            if self.is_tab_isolated_fingerprint(tab_key) {
+                continue;
+            }
+            if !Arc::ptr_eq(&self.cef_host_for_tab(tab_key), &self.cef_host) {
+                continue;
+            }
             if let Some(tab) = self.cef_host.tab(cef_tid) {
+                if tab
+                    .profile_id
+                    .as_deref()
+                    .is_some_and(Self::is_fingerprint_profile_id)
+                {
+                    continue;
+                }
                 let u = tab.url.trim();
                 if u.starts_with("http://") || u.starts_with("https://") {
                     out.push((cef_tid, u.to_string()));
@@ -9302,7 +9851,16 @@ impl BrowserWorkspace {
             .detach();
         }
 
-        // If an HTTP(S) page is already open and matches synced localStorage, inject immediately.
+        // If a default-profile HTTP(S) page is already open and matches synced localStorage,
+        // inject immediately (never inject default-profile storage into isolated fingerprint tabs).
+        let active_key = self
+            .session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone());
+        if self.is_tab_isolated_fingerprint(&active_key) {
+            return;
+        }
         let cur_url = if !self.current_url.is_empty() {
             self.current_url.clone()
         } else {
@@ -9326,8 +9884,17 @@ impl BrowserWorkspace {
     }
 
     /// Injects cached cloud-synced `localStorage` entries for `url`'s normalized origin once per
-    /// session when a page finishes loading (supports WKWebView, RustCDP, and CEF 156).
+    /// session when a default-profile page finishes loading (supports WKWebView, RustCDP, and
+    /// default-profile CEF 156; strictly skipped for isolated fingerprint profile tabs).
     fn maybe_inject_synced_local_storage_for_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let active_key = self
+            .session
+            .active_tab_id
+            .as_deref()
+            .unwrap_or(&self.active_session_id);
+        if self.is_tab_isolated_fingerprint(active_key) {
+            return;
+        }
         let Ok(origin) = NormalizedOrigin::parse(url) else {
             return;
         };
@@ -9346,11 +9913,14 @@ impl BrowserWorkspace {
 
         let mut single_origin_map = LocalStorageMap::new();
         single_origin_map.insert(origin_str.clone(), entries.clone());
-        let backend_opt = self.active_backend.clone();
+        let backend_opt = self.active_backend.clone().filter(|b| {
+            !b.cef_surface_target()
+                .is_some_and(|(host, _)| !Arc::ptr_eq(&host, &self.cef_host))
+        });
         let cef_target = (self.active_engine == BrowserEngineKind::CefEngine)
-            .then(|| self.active_cef_tab_id())
+            .then(|| self.active_cef_tab_target())
             .flatten()
-            .map(|tid| (Arc::clone(&self.cef_host), tid));
+            .filter(|(host, _)| Arc::ptr_eq(host, &self.cef_host));
         let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
 
         cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
@@ -9786,7 +10356,7 @@ impl Render for BrowserWorkspace {
 
         let viewport_element: AnyElement = if self.active_engine == BrowserEngineKind::CefEngine {
             let cef_tab = self.active_cef_tab_state();
-            let engine_status = self.cef_host.status();
+            let engine_status = self.active_cef_host().status();
             let modal_overlay = self.render_opencode_modals(&ob, is_zh, cx);
 
             let body: AnyElement = if let Some(ref tab) = cef_tab {

@@ -942,6 +942,8 @@ pub struct ShellBotBrowserState {
     pub browser_settings_busy: Option<String>,
     pub browser_poll_generation: u64,
     pub fingerprint_profile_manager: Option<Arc<bot_browser::FingerprintProfileManager>>,
+    pub proxy_bridge_manager: Arc<bot_browser::ProxyBridgeManager>,
+    pub cef_host_pool: Option<Arc<bot_browser::CefEngineHostPool>>,
     pub default_fingerprint_profile_id: Option<String>,
     pub group_orchestrator: super::shell_group_orchestrator::ShellGroupOrchestratorState,
     /// Active 1:1 local Fabushi bot turn handles keyed by `(chat_id, thread_id)` for immediate
@@ -1113,6 +1115,8 @@ impl ShellBotBrowserState {
             browser_settings_busy: None,
             browser_poll_generation: 0,
             fingerprint_profile_manager: None,
+            proxy_bridge_manager: Arc::new(bot_browser::ProxyBridgeManager::new()),
+            cef_host_pool: None,
             default_fingerprint_profile_id: None,
             group_orchestrator:
                 super::shell_group_orchestrator::ShellGroupOrchestratorState::default(),
@@ -2972,12 +2976,17 @@ impl AppShell {
         self.bot_browser
             .browser_registry
             .set_orchestrator(Arc::clone(&orchestrator));
+        let fp_runtime = self.ensure_fingerprint_runtime();
         if let Some(ref host) = self.bot_browser.local_fabushi {
             host.set_bot_browser(Arc::clone(&orchestrator));
             host.attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
         }
         if let Some(ref bw) = self.browser_workspace {
+            let fp_for_bw = fp_runtime.clone();
             bw.update(cx, |w, _| {
+                if let Some((mgr, bridges, pool)) = fp_for_bw {
+                    w.set_fingerprint_runtime(mgr, bridges, pool);
+                }
                 w.set_orchestrator(Arc::clone(&orchestrator));
             });
         }
@@ -3070,6 +3079,18 @@ impl AppShell {
                             {
                                 return Err("stale macOS Native WebKit factory".to_string());
                             }
+                            if let Some(pid) = shell
+                                .bot_browser
+                                .browser_registry
+                                .effective_tab_profile_id(
+                                    &session_id,
+                                    shell.bot_browser.orchestrator.as_ref(),
+                                )
+                            {
+                                return Err(format!(
+                                    "session `{session_id}` is bound to isolated fingerprint profile `{pid}` and cannot open on macOS WKWebView"
+                                ));
+                            }
                             let bw = shell.ensure_browser_workspace_background(cx);
                             bw.update(cx, |w, wcx| {
                                 w.ensure_wkwebview_tab_for_bot_session(&session_id, wcx)
@@ -3123,6 +3144,63 @@ impl AppShell {
                 self.bot_browser
                     .browser_registry
                     .set_native_backend_factory(Some(factory));
+
+                // When WKWebView is only active as a temporary fallback while CEF prefetch
+                // installs the Chromium sidecar in the background (`preferred_engine == "auto"`),
+                // watch `cef_host.subscribe_state()` so the factory and workspace upgrade cleanly
+                // to CEF the instant installation completes instead of staying stuck on WKWebView.
+                let explicit_wk = matches!(
+                    self.preferences
+                        .browser
+                        .preferred_engine
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "wkwebview" | "webkit" | "safari"
+                );
+                if !explicit_wk {
+                    let cef_host = self.ensure_cef_host();
+                    let mut state_rx = cef_host.subscribe_state();
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        loop {
+                            if cef_host.is_installed() {
+                                let _ = weak.update(app, |shell, cx| {
+                                    if shell.bot_browser.native_wkwebview_factory_generation
+                                        != expected_gen
+                                    {
+                                        return;
+                                    }
+                                    shell.sync_native_browser_backend_factory(cx);
+                                    if !shell.effective_prefers_native_wkwebview() {
+                                        if let Some(ref bw) = shell.browser_workspace {
+                                            bw.update(cx, |w, wcx| {
+                                                w.set_engine_kind(
+                                                    crate::views::browser::BrowserEngineKind::CefEngine,
+                                                    wcx,
+                                                );
+                                            });
+                                        }
+                                        shell.sync_browser_settings_view(cx);
+                                    }
+                                });
+                                break;
+                            }
+                            if state_rx.changed().await.is_err() {
+                                break;
+                            }
+                            let still_current = weak
+                                .read_with(app, |shell, _| {
+                                    shell.bot_browser.native_wkwebview_factory_generation
+                                        == expected_gen
+                                })
+                                .unwrap_or(false);
+                            if !still_current {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
             } else {
                 self.bot_browser.native_wkwebview_factory_generation =
                     self.bot_browser.native_wkwebview_factory_generation.wrapping_add(1);
@@ -5430,6 +5508,9 @@ impl AppShell {
             Arc::new(vault),
             shared_cef_host,
         ));
+        if let Some((mgr, bridges, pool)) = self.ensure_fingerprint_runtime() {
+            orch.attach_fingerprint_runtime(mgr, bridges, pool);
+        }
         self.attach_bot_browser_orchestrator(Arc::clone(&orch), cx);
         Ok(orch)
     }
@@ -17406,6 +17487,7 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
         let cef_host = self.ensure_cef_host();
+        let fp_runtime = self.ensure_fingerprint_runtime();
         let cached_ns_view = self.bot_browser.macos_host_ns_view;
         let cfg = BrowserWorkspaceConfig {
             data_dir,
@@ -17423,6 +17505,9 @@ impl AppShell {
         };
         let created = cx.new(|wcx| {
             let mut w = BrowserWorkspace::new(cfg, wcx);
+            if let Some((mgr, bridges, pool)) = fp_runtime {
+                w.set_fingerprint_runtime(mgr, bridges, pool);
+            }
             w.set_host_ns_view_addr(cached_ns_view);
             w.set_shared_local_fabushi(shared_fabushi);
             w.set_workspace_visible(false, wcx);
@@ -17989,20 +18074,72 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Returns (or lazily opens) the single canonical per-account fingerprint browser runtime
+    /// (`FingerprintProfileManager`, `ProxyBridgeManager`, `CefEngineHostPool`), rooted at
+    /// `bot_browser_dir(user_id)` and sharing `shared_browser_engine_root()`.
+    ///
+    /// Synchronizes the runtime onto `BrowserSessionRegistry` and `BotBrowserOrchestrator` so
+    /// desktop UI, Settings, and AI bot tools always share the exact same profile DB and CEF host pool.
+    pub fn ensure_fingerprint_runtime(
+        &mut self,
+    ) -> Option<(
+        Arc<bot_browser::FingerprintProfileManager>,
+        Arc<bot_browser::ProxyBridgeManager>,
+        Arc<bot_browser::CefEngineHostPool>,
+    )> {
+        let harness = self.ensure_fabushi_harness();
+        let data_dir = harness.bot_browser_dir(self.session_sync.user_id);
+        let shared_engine_root = harness.shared_browser_engine_root();
+
+        let pool_matches = self.bot_browser.cef_host_pool.as_ref().is_some_and(|p| {
+            p.data_dir() == data_dir.as_path() && p.engine_root() == shared_engine_root.as_path()
+        });
+        if !pool_matches {
+            if let Some(old_pool) = self.bot_browser.cef_host_pool.take() {
+                old_pool.shutdown_all();
+            }
+            self.bot_browser.proxy_bridge_manager.stop_all();
+            self.bot_browser.fingerprint_profile_manager = None;
+        }
+
+        let mgr = if let Some(ref existing) = self.bot_browser.fingerprint_profile_manager {
+            Arc::clone(existing)
+        } else {
+            let opened = bot_browser::FingerprintProfileManager::open_default(&data_dir)
+                .ok()
+                .map(Arc::new)?;
+            self.bot_browser.fingerprint_profile_manager = Some(Arc::clone(&opened));
+            opened
+        };
+        let pool = if let Some(ref existing) = self.bot_browser.cef_host_pool {
+            Arc::clone(existing)
+        } else {
+            let created = Arc::new(bot_browser::CefEngineHostPool::new(
+                &data_dir,
+                &shared_engine_root,
+            ));
+            self.bot_browser.cef_host_pool = Some(Arc::clone(&created));
+            created
+        };
+        let bridges = Arc::clone(&self.bot_browser.proxy_bridge_manager);
+        self.bot_browser
+            .browser_registry
+            .set_fingerprint_profile_manager(Arc::clone(&mgr));
+        if let Some(ref orch) = self.bot_browser.orchestrator {
+            orch.attach_fingerprint_runtime(
+                Arc::clone(&mgr),
+                Arc::clone(&bridges),
+                Arc::clone(&pool),
+            );
+        }
+        Some((mgr, bridges, pool))
+    }
+
     /// Returns (or lazily opens) the persistent per-account `FingerprintProfileManager`.
     pub fn ensure_fingerprint_profile_manager(
         &mut self,
     ) -> Option<Arc<bot_browser::FingerprintProfileManager>> {
-        if let Some(ref mgr) = self.bot_browser.fingerprint_profile_manager {
-            return Some(Arc::clone(mgr));
-        }
-        let harness = self.ensure_fabushi_harness();
-        let data_dir = harness.bot_browser_dir(self.session_sync.user_id);
-        let mgr = bot_browser::FingerprintProfileManager::open_default(&data_dir)
-            .ok()
-            .map(Arc::new)?;
-        self.bot_browser.fingerprint_profile_manager = Some(Arc::clone(&mgr));
-        Some(mgr)
+        self.ensure_fingerprint_runtime().map(|(mgr, _, _)| mgr)
     }
 
     /// Projects current CEF diagnostics, detected browsers, site permissions, and notices into `SettingsRouter`.

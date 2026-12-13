@@ -183,6 +183,10 @@ impl PreferredBrowserSessionFactory {
     pub fn active_session_profile(&self, session_id: &str) -> Option<String> {
         self.session_profiles.lock().get(session_id).cloned()
     }
+
+    pub fn shared_cef_host(&self) -> Option<Arc<crate::engine::CefEngineHost>> {
+        self.cef.shared_host()
+    }
 }
 
 impl Drop for PreferredBrowserSessionFactory {
@@ -203,6 +207,8 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
         origin_hint: Option<&NormalizedOrigin>,
         event_tx: &broadcast::Sender<BotBrowserEvent>,
     ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+        let requested_profile_id = self.session_profiles.lock().get(session_id).cloned();
+
         // 1. Prefer the installed OpenCode-architecture CEF 156 browser engine sidecar.
         if self.cef.is_available_for(data_dir) {
             match self
@@ -212,6 +218,16 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
             {
                 Ok(transport) => return Ok(transport),
                 Err(err) => {
+                    if requested_profile_id.is_some()
+                        && matches!(
+                            err,
+                            BotBrowserError::Unavailable(_)
+                                | BotBrowserError::PermissionDenied(_)
+                                | BotBrowserError::Storage(_)
+                        )
+                    {
+                        return Err(err);
+                    }
                     tracing::warn!(
                         session_id = %session_id,
                         error = %err,
@@ -223,15 +239,19 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
 
         // 2. Fallback to system Chromium/Chrome/Edge/Brave CDP when CEF engine is not yet installed.
         if let Some(chrome_bin) = discover_chrome_binary() {
-            let bound_profile = {
-                let pid = self.session_profiles.lock().get(session_id).cloned();
-                let mgr = self.profile_manager.lock().clone();
-                match (pid, mgr) {
-                    (Some(profile_id), Some(profile_mgr)) => {
-                        Some(profile_mgr.get_profile(&profile_id)?)
-                    }
-                    _ => None,
+            let bound_profile = match (
+                requested_profile_id.as_ref(),
+                self.profile_manager.lock().clone(),
+            ) {
+                (Some(profile_id), Some(profile_mgr)) => {
+                    Some(profile_mgr.get_profile(profile_id)?)
                 }
+                (Some(profile_id), None) => {
+                    return Err(BotBrowserError::Unavailable(format!(
+                        "fingerprint profile `{profile_id}` requires an active FingerprintProfileManager (refusing fail-open default Chrome profile)"
+                    )));
+                }
+                (None, _) => None,
             };
             if let Some(ref rec) = bound_profile {
                 if rec.spec.proxy.is_proxied() {
@@ -255,7 +275,7 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
             cfg.startup_timeout = self.startup_timeout;
             cfg.command_timeout = self.command_timeout;
 
-            let (child, ws_endpoint) = spawn_chrome_cdp_process(&cfg).await?;
+            let (mut child, ws_endpoint) = spawn_chrome_cdp_process(&cfg).await?;
             let transport: Arc<dyn CdpTransport> = Arc::new(WsCdpTransport::with_timeout(
                 ws_endpoint,
                 self.command_timeout,
@@ -266,7 +286,13 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
                 init_bridge
                     .configure_desktop_viewport_and_locale(w, h, &rec.spec.locale_geo.locale)
                     .await;
-                let _ = init_bridge.apply_fingerprint_profile(&rec.spec).await;
+                if let Err(err) = init_bridge.apply_fingerprint_profile(&rec.spec).await {
+                    crate::backend::terminate_chrome_child_now(&mut child);
+                    return Err(BotBrowserError::SidecarStartFailed(format!(
+                        "failed applying fingerprint profile `{}` to isolated Chromium CDP session: {err}",
+                        rec.spec.profile_id
+                    )));
+                }
             } else {
                 init_bridge
                     .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
@@ -280,6 +306,12 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
                 crate::backend::terminate_chrome_child_now(&mut old_child);
             }
             return Ok(transport);
+        }
+
+        if let Some(profile_id) = requested_profile_id {
+            return Err(BotBrowserError::SidecarStartFailed(format!(
+                "Fingerprint profile `{profile_id}` requires the built-in CEF 156 browser engine (download it in Browser settings) or a local Chromium binary for isolated sessions."
+            )));
         }
 
         Err(BotBrowserError::SidecarStartFailed(
@@ -570,6 +602,15 @@ impl BotBrowserOrchestrator {
 
     pub fn cef_host_pool(&self) -> Option<Arc<CefEngineHostPool>> {
         self.host_pool.read().clone()
+    }
+
+    /// Returns the shared default [`crate::engine::CefEngineHost`] when this orchestrator was
+    /// constructed via [`Self::with_cef_host`], allowing callers to resolve the exact shared
+    /// `engine_root` when attaching a [`CefEngineHostPool`].
+    pub fn shared_cef_host(&self) -> Option<Arc<crate::engine::CefEngineHost>> {
+        self.preferred_factory
+            .as_ref()
+            .and_then(|f| f.shared_cef_host())
     }
 
     /// Binds a persistent fingerprint `profile_id` to `session_id` (validating that `profile_id`

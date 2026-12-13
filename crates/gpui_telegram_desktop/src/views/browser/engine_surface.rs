@@ -813,6 +813,32 @@ impl CefEngineSurface {
         self.tab_id
     }
 
+    pub fn set_host_and_tab(
+        &mut self,
+        host: Arc<CefEngineHost>,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if Arc::ptr_eq(&self.host, &host) {
+            self.set_tab_id(tab_id, cx);
+            return;
+        }
+        let prev_tab_id = self.tab_id;
+        if self.ime_preedit.take().is_some_and(|p| !p.is_empty()) && self.interactive_enabled {
+            self.host.send_ime(prev_tab_id, None, Some(String::new()));
+        }
+        self.host.unregister_waker(self.waker_slot_id);
+        self.host = host;
+        self.last_host_state_generation = self.host.state_generation();
+        self.last_engine_ready = self.host.status().is_ready();
+        self.host.set_ui_visible(self.visible);
+        self.attach_host_waker(cx);
+        // Force `set_tab_id` to rebind surface frames and viewport even when both hosts
+        // share the same numeric tab ID (e.g. `tab_id == 1`).
+        self.tab_id = u64::MAX;
+        self.set_tab_id(tab_id, cx);
+    }
+
     pub fn set_tab_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if self.tab_id == tab_id {
             let frame_changed = self.sync_latest_frame(cx);

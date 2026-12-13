@@ -75,8 +75,16 @@ pub(crate) fn default_fingerprint_profiles_root() -> PathBuf {
 pub(crate) fn resolve_profiles_runtime(
     ctx: &HermesToolContext,
 ) -> Result<(BrowserProfilesRuntime, PathBuf), String> {
-    if let Some(ref orch) = ctx.bot_browser {
+    let orch_opt = ctx
+        .bot_browser
+        .clone()
+        .or_else(|| ctx.browser_sessions.as_ref().and_then(|reg| reg.orchestrator()));
+
+    if let Some(ref orch) = orch_opt {
         if let Some(mgr) = orch.fingerprint_profile_manager() {
+            if let Some(ref reg) = ctx.browser_sessions {
+                reg.set_fingerprint_profile_manager(Arc::clone(&mgr));
+            }
             let data_dir = mgr.data_dir().to_path_buf();
             let runtime = BrowserProfilesRuntime::new(data_dir.clone());
             runtime.set_manager(mgr);
@@ -88,6 +96,44 @@ pub(crate) fn resolve_profiles_runtime(
             }
             return Ok((runtime, data_dir));
         }
+
+        // Orchestrator is attached without fingerprint runtime yet: open the profile store in
+        // the orchestrator's canonical `data_dir` and share the attached CEF host's `engine_root`
+        // (never falling back to an unrelated `~/.fabushi/browser_profiles/browser-engine` root!).
+        let data_dir = orch.config().data_dir.clone();
+        let mgr = if let Some(existing) = ctx
+            .browser_sessions
+            .as_ref()
+            .and_then(|reg| reg.fingerprint_profile_manager())
+            .filter(|m| m.data_dir() == data_dir.as_path())
+        {
+            existing
+        } else {
+            let opened = Arc::new(
+                FingerprintProfileManager::open_default(&data_dir)
+                    .map_err(|e| format!("Failed opening FingerprintProfileManager: {e}"))?,
+            );
+            if let Some(ref reg) = ctx.browser_sessions {
+                reg.set_fingerprint_profile_manager(Arc::clone(&opened));
+            }
+            opened
+        };
+        let bridges = ctx
+            .browser_sessions
+            .as_ref()
+            .map(|reg| reg.proxy_bridge_manager())
+            .unwrap_or_else(|| Arc::new(ProxyBridgeManager::new()));
+        let engine_root = orch
+            .shared_cef_host()
+            .map(|h| h.engine_root().to_path_buf())
+            .unwrap_or_else(|| engine_root_dir(&data_dir));
+        let pool = Arc::new(CefEngineHostPool::new(&data_dir, &engine_root));
+        orch.attach_fingerprint_runtime(Arc::clone(&mgr), Arc::clone(&bridges), Arc::clone(&pool));
+        let runtime = BrowserProfilesRuntime::new(data_dir.clone());
+        runtime.set_manager(mgr);
+        runtime.set_proxy_bridges(bridges);
+        runtime.set_host_pool(pool);
+        return Ok((runtime, data_dir));
     }
 
     if let Some(ref reg) = ctx.browser_sessions {
@@ -99,11 +145,6 @@ pub(crate) fn resolve_profiles_runtime(
         let runtime = BrowserProfilesRuntime::new(data_dir.clone());
         runtime.set_manager(Arc::clone(&mgr));
         runtime.set_proxy_bridges(Arc::clone(&bridges));
-        if let Some(ref orch) = ctx.bot_browser {
-            let pool = Arc::new(CefEngineHostPool::new(&data_dir, engine_root_dir(&data_dir)));
-            runtime.set_host_pool(Arc::clone(&pool));
-            orch.attach_fingerprint_runtime(mgr, bridges, pool);
-        }
         return Ok((runtime, data_dir));
     }
 
@@ -116,11 +157,6 @@ pub(crate) fn resolve_profiles_runtime(
     let runtime = BrowserProfilesRuntime::new(data_dir.clone());
     runtime.set_manager(Arc::clone(&mgr));
     runtime.set_proxy_bridges(Arc::clone(&bridges));
-    if let Some(ref orch) = ctx.bot_browser {
-        let pool = Arc::new(CefEngineHostPool::new(&data_dir, engine_root_dir(&data_dir)));
-        runtime.set_host_pool(Arc::clone(&pool));
-        orch.attach_fingerprint_runtime(mgr, bridges, pool);
-    }
     Ok((runtime, data_dir))
 }
 
@@ -144,17 +180,40 @@ pub(crate) fn bind_bot_session_profile(
             "Fingerprint profile '{pid}' has bot_accessible=false and cannot be used by bots"
         ));
     }
-    if let Some(ref orch) = ctx.bot_browser {
-        orch.bind_session_profile(session_id, pid)
-            .map_err(|e| format!("Failed binding session '{session_id}' to profile '{pid}': {e}"))?;
-    } else if let Some(ref reg) = ctx.browser_sessions {
-        if let Some(orch) = reg.orchestrator() {
-            orch.bind_session_profile(session_id, pid).map_err(|e| {
-                format!("Failed binding session '{session_id}' to profile '{pid}': {e}")
-            })?;
+    if let Some(ref reg) = ctx.browser_sessions {
+        if let Some(existing) = reg.get_session(session_id) {
+            if existing.backend().backend_kind() == bot_browser::BrowserBackendKind::WkWebView {
+                return Err(format!(
+                    "Tab '{session_id}' is running on WKWebView and cannot be bound to isolated fingerprint profile '{pid}'. Open a new fingerprint tab instead."
+                ));
+            }
+            if let Some(existing_pid) = reg.effective_tab_profile_id(session_id, ctx.bot_browser.as_ref()) {
+                if existing_pid != rec.spec.profile_id {
+                    return Err(format!(
+                        "Tab '{session_id}' is already bound to fingerprint profile '{existing_pid}' and cannot be rebound to '{pid}'."
+                    ));
+                }
+            }
         }
+        reg.set_tab_profile(session_id, &rec.spec.profile_id);
     }
-    let _ = mgr.touch_profile_used(pid);
+    let orch_opt = ctx
+        .bot_browser
+        .clone()
+        .or_else(|| ctx.browser_sessions.as_ref().and_then(|reg| reg.orchestrator()));
+    if let Some(ref orch) = orch_opt {
+        orch.bind_session_profile(session_id, &rec.spec.profile_id)
+            .map_err(|e| format!("Failed binding session '{session_id}' to profile '{pid}': {e}"))?;
+    } else if ctx
+        .browser_sessions
+        .as_ref()
+        .is_some_and(|reg| reg.has_native_backend_factory())
+    {
+        return Err(format!(
+            "Fingerprint profile '{pid}' requires an attached BotBrowserOrchestrator (CEF 156 or isolated Chromium CDP); refusing fail-open fallback to macOS WKWebView."
+        ));
+    }
+    let _ = mgr.touch_profile_used(&rec.spec.profile_id);
     Ok(rec.spec.profile_id)
 }
 
@@ -673,5 +732,310 @@ mod tests {
             Some(public_rec.spec.profile_id.as_str())
         );
     }
+
+    #[tokio::test]
+    async fn fingerprint_tabs_bypass_wkwebview_factory_fail_closed_and_report_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use async_trait::async_trait;
+        use bot_browser::cdp::CdpTransport;
+        use bot_browser::orchestrator::{
+            BotBrowserOrchestrator, OrchestratorConfig, SessionTransportFactory,
+        };
+        use bot_browser::{
+            ActionOutcome, BotBrowserError, BotBrowserEvent, BrowserBackendKind, BrowserCookie,
+            BrowserSessionBackend, BrowserSnapshot, KeyInputEvent, NavigationResult,
+            NormalizedOrigin, PointerInputEvent, SemanticLocator,
+        };
+        use crate::hermes::browser_session::NativeBrowserBackendFactory;
+
+        struct FakeWkBackend;
+        #[async_trait]
+        impl BrowserSessionBackend for FakeWkBackend {
+            fn backend_kind(&self) -> BrowserBackendKind {
+                BrowserBackendKind::WkWebView
+            }
+            async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+                Ok(NavigationResult {
+                    url: url.to_string(),
+                    origin: url.to_string(),
+                    title: "Shared WKWebView".to_string(),
+                    duration_ms: 1,
+                    backend: BrowserBackendKind::WkWebView,
+                })
+            }
+            async fn go_back(&self) -> Result<(), BotBrowserError> { Ok(()) }
+            async fn go_forward(&self) -> Result<(), BotBrowserError> { Ok(()) }
+            async fn reload(&self) -> Result<(), BotBrowserError> { Ok(()) }
+            async fn current_url(&self) -> Result<String, BotBrowserError> {
+                Ok("https://chatgpt.com".to_string())
+            }
+            async fn page_title(&self) -> Result<String, BotBrowserError> {
+                Ok("ChatGPT".to_string())
+            }
+            async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+                Ok(BrowserSnapshot::default())
+            }
+            async fn eval_js(&self, _script: &str) -> Result<serde_json::Value, BotBrowserError> {
+                Ok(serde_json::Value::Null)
+            }
+            async fn click_locator(&self, _l: &SemanticLocator) -> Result<ActionOutcome, BotBrowserError> {
+                unreachable!()
+            }
+            async fn fill_locator(&self, _l: &SemanticLocator, _v: &str, _s: bool) -> Result<ActionOutcome, BotBrowserError> {
+                unreachable!()
+            }
+            async fn press_key(&self, _k: &str) -> Result<ActionOutcome, BotBrowserError> {
+                unreachable!()
+            }
+            async fn scroll(&self, _dx: f64, _dy: f64) -> Result<ActionOutcome, BotBrowserError> {
+                unreachable!()
+            }
+            async fn wait_for_locator(&self, _l: &SemanticLocator, _t: u64) -> Result<ActionOutcome, BotBrowserError> {
+                unreachable!()
+            }
+            async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+                Ok(Vec::new())
+            }
+            async fn export_cookies(&self, _d: Option<&str>) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+                Ok(Vec::new())
+            }
+            async fn import_cookies(&self, _c: &[BrowserCookie]) -> Result<usize, BotBrowserError> {
+                Ok(0)
+            }
+            async fn dispatch_pointer_event(&self, _e: PointerInputEvent) -> Result<(), BotBrowserError> {
+                Ok(())
+            }
+            async fn dispatch_key_event(&self, _e: KeyInputEvent) -> Result<(), BotBrowserError> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), BotBrowserError> { Ok(()) }
+        }
+
+        struct FakeIsolatedTransport;
+        #[async_trait]
+        impl CdpTransport for FakeIsolatedTransport {
+            async fn send_command(
+                &self,
+                method: &str,
+                _params: serde_json::Value,
+            ) -> Result<serde_json::Value, BotBrowserError> {
+                match method {
+                    "Page.navigate" => Ok(json!({ "frameId": "main" })),
+                    "Runtime.evaluate" => Ok(json!({ "result": { "value": "https://chatgpt.com/auth/login" } })),
+                    _ => Ok(json!({})),
+                }
+            }
+            async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+                Ok("cef://isolated-fingerprint-profile".to_string())
+            }
+            fn backend_kind_hint(&self) -> BrowserBackendKind {
+                BrowserBackendKind::CefEngine
+            }
+        }
+
+        struct FakeIsolatedFactory {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl SessionTransportFactory for FakeIsolatedFactory {
+            async fn create_transport(
+                &self,
+                _session_id: &str,
+                _data_dir: &std::path::Path,
+                _origin_hint: Option<&NormalizedOrigin>,
+                _event_tx: &tokio::sync::broadcast::Sender<BotBrowserEvent>,
+            ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(FakeIsolatedTransport))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx_with_profiles(tmp.path());
+        let reg = ctx.browser_sessions.as_ref().unwrap();
+        reg.set_page_ledger_dir(tmp.path().join("ledger"));
+
+        let wk_calls = Arc::new(AtomicUsize::new(0));
+        let wk_calls_clone = Arc::clone(&wk_calls);
+        let wk_factory: NativeBrowserBackendFactory = Arc::new(move |_sid, _origin| {
+            let calls = Arc::clone(&wk_calls_clone);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(FakeWkBackend) as Arc<dyn BrowserSessionBackend>)
+            })
+        });
+        reg.set_native_backend_factory(Some(wk_factory));
+
+        let mgr = reg.fingerprint_profile_manager().expect("mgr");
+        let fp_rec = mgr
+            .create_profile(bot_browser::CreateFingerprintProfileInput {
+                name: Some("ChatGPT Second Account".to_string()),
+                bot_accessible: Some(true),
+                ..Default::default()
+            })
+            .expect("create profile");
+        let pid = fp_rec.spec.profile_id.clone();
+
+        // 1. Default tab (no profile_id) still uses native WKWebView factory.
+        let default_tab = crate::hermes::tools_web_media::execute_web_media_tool(
+            "browser_tabs",
+            json!({ "action": "create" }),
+            &ctx,
+        )
+        .await;
+        assert!(default_tab.success, "default tab create failed: {}", default_tab.output);
+        assert_eq!(wk_calls.load(Ordering::SeqCst), 1);
+        let default_st = default_tab.structured.expect("default structured");
+        assert_eq!(default_st["backend"].as_str(), Some("wk_web_view"));
+        assert_eq!(default_st["isolated"].as_bool(), Some(false));
+        let default_tab_id = default_st["tab_id"].as_str().unwrap().to_string();
+
+        // 2. With WKWebView factory active and NO orchestrator, creating a fingerprint tab or
+        //    fingerprint TaskSpace MUST fail closed (NEVER invoke WKWebView factory!).
+        let fp_no_orch = crate::hermes::tools_web_media::execute_web_media_tool(
+            "browser_tabs",
+            json!({ "action": "create", "profile_id": &pid }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !fp_no_orch.success,
+            "fingerprint tab without orchestrator MUST fail closed, got: {}",
+            fp_no_orch.output
+        );
+        assert_eq!(
+            wk_calls.load(Ordering::SeqCst),
+            1,
+            "WKWebView factory MUST NOT be invoked for a fingerprint profile tab!"
+        );
+
+        let fp_space_no_orch = crate::hermes::tools_web_media::execute_web_media_tool(
+            "browser_tabs",
+            json!({ "action": "create_space", "space_name": "ChatGPT 2", "profile_id": &pid }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !fp_space_no_orch.success,
+            "fingerprint create_space without orchestrator MUST fail closed"
+        );
+        assert_eq!(wk_calls.load(Ordering::SeqCst), 1);
+        assert!(reg.list_task_spaces(None).is_empty());
+
+        // 3. Attach orchestrator (simulating CEF host pool) while WKWebView factory is STILL set!
+        //    Creating a fingerprint tab MUST bypass WKWebView, invoke orchestrator with `profile_id`
+        //    bound, and report non-WKWebView backend + `profile_id` + `isolated: true`.
+        let orch_calls = Arc::new(AtomicUsize::new(0));
+        let key_store = FileMasterKeyStore::new(tmp.path().join("orch.key"));
+        let vault = Arc::new(
+            CredentialVault::open(tmp.path().join("orch.db"), &key_store).expect("orch vault"),
+        );
+        let orch = Arc::new(BotBrowserOrchestrator::with_transport_factory(
+            OrchestratorConfig::new(tmp.path().join("orch_data")),
+            vault,
+            Arc::new(FakeIsolatedFactory {
+                calls: Arc::clone(&orch_calls),
+            }),
+        ));
+        let pool = Arc::new(bot_browser::CefEngineHostPool::new(
+            tmp.path().join("orch_data"),
+            tmp.path().join("shared_engine"),
+        ));
+        orch.attach_fingerprint_runtime(
+            Arc::clone(&mgr),
+            Arc::new(bot_browser::ProxyBridgeManager::new()),
+            pool,
+        );
+        reg.set_orchestrator(Arc::clone(&orch));
+
+        let fp_created = crate::hermes::tools_web_media::execute_web_media_tool(
+            "browser_tabs",
+            json!({ "action": "create", "profile_id": &pid }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            fp_created.success,
+            "fingerprint tab with orchestrator must succeed: {}",
+            fp_created.output
+        );
+        assert_eq!(
+            wk_calls.load(Ordering::SeqCst),
+            1,
+            "WKWebView factory MUST STILL NOT be called for fingerprint tab!"
+        );
+        assert_eq!(orch_calls.load(Ordering::SeqCst), 1);
+        let fp_st = fp_created.structured.expect("fp structured");
+        let fp_tab_id = fp_st["tab_id"].as_str().unwrap().to_string();
+        assert_eq!(fp_st["backend"].as_str(), Some("cef_engine"));
+        assert_eq!(fp_st["profile_id"].as_str(), Some(pid.as_str()));
+        assert_eq!(fp_st["isolated"].as_bool(), Some(true));
+        assert_eq!(
+            orch.active_session_profile(&fp_tab_id).as_deref(),
+            Some(pid.as_str())
+        );
+
+        // 4. browser_tabs(list) accurately distinguishes fingerprint tab from WKWebView tab.
+        let listed = crate::hermes::tools_web_media::execute_web_media_tool(
+            "browser_tabs",
+            json!({ "action": "list" }),
+            &ctx,
+        )
+        .await;
+        assert!(listed.success);
+        let tabs = listed.structured.unwrap()["tabs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let fp_entry = tabs
+            .iter()
+            .find(|t| t["tab_id"].as_str() == Some(fp_tab_id.as_str()))
+            .expect("fp tab in list");
+        assert_eq!(fp_entry["profile_id"].as_str(), Some(pid.as_str()));
+        let def_entry = tabs
+            .iter()
+            .find(|t| t["tab_id"].as_str() == Some(default_tab_id.as_str()))
+            .expect("default tab in list");
+        assert!(def_entry["profile_id"].is_null());
+
+        // 5. browser_health reports backend, profile_id, and isolated=true for the fingerprint tab.
+        let health = crate::hermes::tools_web_media::execute_web_media_tool(
+            "browser_health",
+            json!({ "session_id": &fp_tab_id }),
+            &ctx,
+        )
+        .await;
+        assert!(health.success, "browser_health failed: {}", health.output);
+        let health_st = health.structured.expect("health structured");
+        assert_eq!(health_st["backend"].as_str(), Some("cef_engine"));
+        assert_eq!(health_st["profile_id"].as_str(), Some(pid.as_str()));
+        assert_eq!(health_st["isolated"].as_bool(), Some(true));
+
+        // 6. Refuses binding a fingerprint profile onto an existing WKWebView tab.
+        let bsub_mgr = BrowserSubagentManager::new(tmp.path().join("bsub_wk"), None, 8);
+        let wk_conflict = BrowserSubagentRequest {
+            task: "Sign in to second account".to_string(),
+            subagent_session_id: None,
+            start_url: None,
+            target_tab_id: Some(default_tab_id.clone()),
+            profile_id: Some(pid.clone()),
+            requesters: vec!["alice".to_string()],
+            staged_uploads: Vec::new(),
+            reference_files: Vec::new(),
+            max_iterations: None,
+            close_after_turn: false,
+        };
+        let conflict_err = bsub_mgr
+            .get_or_create_session_for_request_with_chat(
+                &wk_conflict,
+                &["alice".to_string()],
+                None,
+                Some(reg),
+            )
+            .err()
+            .expect("binding profile_id onto an existing WKWebView tab must fail closed");
+        assert!(conflict_err.contains("WKWebView"));
+    }
 }
+
 

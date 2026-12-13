@@ -2359,6 +2359,8 @@ pub struct MergedBrowserTabEntry {
     pub is_chrome_extension: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 /// Async factory invoked by [`BrowserSessionRegistry::resolve_session`] to lazily attach a
@@ -2469,6 +2471,7 @@ pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
     tab_visibility: SyncRwLock<HashMap<String, BrowserTabVisibilityScope>>,
     tab_origins: SyncRwLock<HashMap<String, PageOrigin>>,
+    tab_profiles: SyncRwLock<HashMap<String, String>>,
     page_ledger_store: SyncRwLock<PageLedgerStore>,
     task_spaces: SyncRwLock<BTreeMap<String, BrowserTaskSpaceRecord>>,
     next_ledger_space_id: AtomicU64,
@@ -2507,6 +2510,7 @@ impl BrowserSessionRegistry {
             sessions: SyncRwLock::new(HashMap::new()),
             tab_visibility: SyncRwLock::new(HashMap::new()),
             tab_origins: SyncRwLock::new(HashMap::new()),
+            tab_profiles: SyncRwLock::new(HashMap::new()),
             page_ledger_store: SyncRwLock::new(PageLedgerStore::new(
                 default_page_ledger_root(),
                 Some(instance_id),
@@ -2560,6 +2564,66 @@ impl BrowserSessionRegistry {
 
     pub fn proxy_bridge_manager(&self) -> Arc<bot_browser::ProxyBridgeManager> {
         Arc::clone(&self.proxy_bridge_manager)
+    }
+
+    /// Binds a persistent fingerprint `profile_id` to `session_id` inside this registry so
+    /// session resolution, Desktop UI tab badges, and diagnostics all honor the exact profile.
+    pub fn set_tab_profile(&self, session_id: impl Into<String>, profile_id: impl Into<String>) {
+        let sid = session_id.into();
+        let trimmed_sid = sid.trim();
+        let pid = profile_id.into();
+        let trimmed_pid = pid.trim();
+        if trimmed_sid.is_empty() {
+            return;
+        }
+        if trimmed_pid.is_empty() || trimmed_pid.eq_ignore_ascii_case("default") {
+            self.tab_profiles.write().remove(trimmed_sid);
+        } else {
+            self.tab_profiles
+                .write()
+                .insert(trimmed_sid.to_string(), trimmed_pid.to_string());
+        }
+    }
+
+    /// Removes any fingerprint `profile_id` recorded for `session_id`.
+    pub fn clear_tab_profile(&self, session_id: &str) -> Option<String> {
+        self.tab_profiles.write().remove(session_id.trim())
+    }
+
+    /// Returns the fingerprint `profile_id` explicitly recorded for `session_id`, if any.
+    pub fn tab_profile_id(&self, session_id: &str) -> Option<String> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.tab_profiles.read().get(trimmed).cloned()
+    }
+
+    /// Resolves the effective fingerprint `profile_id` bound to `session_id` across both this
+    /// registry and any attached [`BotBrowserOrchestrator`].
+    pub fn effective_tab_profile_id(
+        &self,
+        session_id: &str,
+        orchestrator_override: Option<&Arc<BotBrowserOrchestrator>>,
+    ) -> Option<String> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(pid) = self.tab_profiles.read().get(trimmed).cloned() {
+            return Some(pid);
+        }
+        if let Some(orch) = orchestrator_override {
+            if let Some(pid) = orch.active_session_profile(trimmed) {
+                return Some(pid);
+            }
+        }
+        if let Some(orch) = self.orchestrator() {
+            if let Some(pid) = orch.active_session_profile(trimmed) {
+                return Some(pid);
+            }
+        }
+        None
     }
 
     /// Returns the attached [`bot_browser::FingerprintProfileManager`] or lazily opens the default
@@ -3438,6 +3502,7 @@ impl BrowserSessionRegistry {
                     active: active_id.as_deref() == Some(sid.as_str()),
                     is_chrome_extension: false,
                     device_id: None,
+                    profile_id: self.effective_tab_profile_id(sid, None),
                 })
                 .collect();
             builtin.sort_by(|a, b| a.tab_id.cmp(&b.tab_id));
@@ -3454,6 +3519,7 @@ impl BrowserSessionRegistry {
                     active: ext_tab.tab.active,
                     is_chrome_extension: true,
                     device_id: Some(ext_tab.device_id),
+                    profile_id: None,
                 });
             }
         }
@@ -3572,6 +3638,7 @@ impl BrowserSessionRegistry {
         self.origin_approval_gate.cancel_for_session(session_id);
         self.tab_visibility.write().remove(session_id);
         self.tab_origins.write().remove(session_id);
+        self.tab_profiles.write().remove(session_id);
         let removed = self.sessions.write().remove(session_id);
         let mut active = self.active_session_id.write();
         if active.as_deref() == Some(session_id) {
@@ -3609,6 +3676,10 @@ impl BrowserSessionRegistry {
     /// - When `explicit_session_id` is omitted, never falls back to another chat's active tab or
     ///   an unshared user right-sidebar tab.
     /// - Tags newly created bot automation tabs with `(caller_chat_id, bot_visible = true)`.
+    /// - Enforces strict Fingerprint Profile isolation: tabs bound to a fingerprint profile NEVER
+    ///   route through the macOS `WKWebView` `native_backend_factory` (which uses a WebKit engine
+    ///   without Chromium fingerprint spoofing or authenticated proxy bridges) and ALWAYS route
+    ///   fail-closed through `BotBrowserOrchestrator` (`CefEngineHostPool` or isolated Chromium CDP).
     pub async fn resolve_session_for_chat(
         &self,
         explicit_session_id: Option<&str>,
@@ -3622,8 +3693,14 @@ impl BrowserSessionRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let target_id = cleaned_explicit.unwrap_or(ctx_session_id);
+        let bound_profile = self.effective_tab_profile_id(target_id, orchestrator_override);
 
         if target_id.starts_with("chrome:") {
+            if let Some(ref pid) = bound_profile {
+                return Err(BotBrowserError::PermissionDenied(format!(
+                    "Fingerprint profile '{pid}' cannot be bound to personal Chrome extension tab '{target_id}'."
+                )));
+            }
             if let Some(existing) = self.get_session(target_id) {
                 return Ok(existing);
             }
@@ -3642,46 +3719,66 @@ impl BrowserSessionRegistry {
         }
 
         if let Some(existing) = self.get_session(target_id) {
-            if self.can_chat_access_tab(target_id, caller_chat_id) {
-                return Ok(existing);
+            if !self.can_chat_access_tab(target_id, caller_chat_id) {
+                return Err(BotBrowserError::PermissionDenied(format!(
+                    "Browser tab '{target_id}' is isolated from this bot. Drag the tab into this bot first to grant access."
+                )));
             }
-            return Err(BotBrowserError::PermissionDenied(format!(
-                "Browser tab '{target_id}' is isolated from this bot. Drag the tab into this bot first to grant access."
-            )));
+            if let Some(ref pid) = bound_profile {
+                if existing.backend().backend_kind() == BrowserBackendKind::WkWebView {
+                    return Err(BotBrowserError::Unavailable(format!(
+                        "Fingerprint profile '{pid}' cannot run on WKWebView tab '{target_id}'; refusing non-isolated WebKit session reuse."
+                    )));
+                }
+            }
+            return Ok(existing);
         }
 
         // If caller did not explicitly target a specific tab ID, check active default tab fallback
-        // STRICTLY scoped to tabs this chat is authorized to access.
+        // STRICTLY scoped to tabs this chat is authorized to access. When `target_id` itself is
+        // bound to a fingerprint profile, never fall back to an active tab with a different profile.
         if cleaned_explicit.is_none() {
             if let Some(active_id) = self.active_session_id_for_chat(caller_chat_id) {
-                if let Some(active_sess) = self.get_session(&active_id) {
-                    return Ok(active_sess);
+                let profile_compatible = bound_profile.is_none()
+                    || self.effective_tab_profile_id(&active_id, orchestrator_override)
+                        == bound_profile;
+                if profile_compatible {
+                    if let Some(active_sess) = self.get_session(&active_id) {
+                        if bound_profile.is_none()
+                            || active_sess.backend().backend_kind() != BrowserBackendKind::WkWebView
+                        {
+                            return Ok(active_sess);
+                        }
+                    }
                 }
             }
         }
 
         // Prefer a registered platform-native backend factory (e.g. macOS Native WebKit / WKWebView)
-        // when configured, so agent sessions inherit the exact same persistent profile & hardware
-        // video codecs without silently switching back to minimal CEF.
-        let native_factory = self.native_backend_factory.read().clone();
-        if let Some(factory) = native_factory {
-            match factory(target_id.to_string(), origin_hint.cloned()).await {
-                Ok(backend) => {
-                    let session = self.register_backend(target_id.to_string(), backend);
-                    if caller_chat_id.is_some() && self.tab_visibility(target_id).is_none() {
-                        self.set_tab_visibility(target_id.to_string(), caller_chat_id, true);
+        // ONLY for standard (non-fingerprint-profile) tabs. Fingerprint profiles MUST ALWAYS run
+        // inside an isolated CEF 156 per-profile host (or isolated Chromium CDP fallback) so cookies,
+        // localStorage, TLS/proxy exit IP, and OS/WebGL/Canvas fingerprints stay strictly isolated.
+        if bound_profile.is_none() {
+            let native_factory = self.native_backend_factory.read().clone();
+            if let Some(factory) = native_factory {
+                match factory(target_id.to_string(), origin_hint.cloned()).await {
+                    Ok(backend) => {
+                        let session = self.register_backend(target_id.to_string(), backend);
+                        if caller_chat_id.is_some() && self.tab_visibility(target_id).is_none() {
+                            self.set_tab_visibility(target_id.to_string(), caller_chat_id, true);
+                        }
+                        if self.active_session_id().is_none() {
+                            self.set_active_session_id(Some(target_id.to_string()));
+                        }
+                        return Ok(session);
                     }
-                    if self.active_session_id().is_none() {
-                        self.set_active_session_id(Some(target_id.to_string()));
+                    Err(err) => {
+                        tracing::debug!(
+                            session_id = target_id,
+                            error = %err,
+                            "native browser backend factory unavailable; falling back to orchestrator"
+                        );
                     }
-                    return Ok(session);
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        session_id = target_id,
-                        error = %err,
-                        "native browser backend factory unavailable; falling back to orchestrator"
-                    );
                 }
             }
         }
@@ -3690,7 +3787,19 @@ impl BrowserSessionRegistry {
             .cloned()
             .or_else(|| self.orchestrator());
         if let Some(orch) = orch {
+            if let Some(ref pid) = bound_profile {
+                if orch.active_session_profile(target_id).as_deref() != Some(pid.as_str()) {
+                    orch.bind_session_profile(target_id, pid)?;
+                }
+            }
             let backend = orch.ensure_session_backend(target_id, origin_hint).await?;
+            if let Some(ref pid) = bound_profile {
+                if backend.backend_kind() == BrowserBackendKind::WkWebView {
+                    return Err(BotBrowserError::Unavailable(format!(
+                        "Fingerprint profile '{pid}' resolved unexpectedly to WKWebView; refusing non-isolated tab."
+                    )));
+                }
+            }
             let mut guard = self.sessions.write();
             if let Some(existing) = guard.get(target_id) {
                 return Ok(Arc::clone(existing));
@@ -3715,6 +3824,12 @@ impl BrowserSessionRegistry {
                 self.set_active_session_id(Some(target_id.to_string()));
             }
             return Ok(session);
+        }
+
+        if let Some(pid) = bound_profile {
+            return Err(BotBrowserError::Unavailable(format!(
+                "Fingerprint profile '{pid}' requires an attached built-in CEF 156 / Chromium BotBrowserOrchestrator for isolated cookies, storage, proxy, and fingerprint spoofing (refusing fail-open fallback to WKWebView or raw CDP)."
+            )));
         }
 
         if let Some(url) = cdp_url.map(str::trim).filter(|s| !s.is_empty()) {

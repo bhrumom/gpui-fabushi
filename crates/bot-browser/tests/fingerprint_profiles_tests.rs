@@ -713,3 +713,55 @@ async fn session_factory_fails_closed_when_profile_id_configured_without_runtime
         other => panic!("expected BotBrowserError::Unavailable, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn preferred_session_factory_fails_closed_for_profile_without_runtime() {
+    use bot_browser::orchestrator::{PreferredBrowserSessionFactory, SessionTransportFactory};
+    use bot_browser::BotBrowserEvent;
+    use tokio::sync::broadcast;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let factory = PreferredBrowserSessionFactory::new();
+    factory.configure_session_profile("sess-pref-missing-rt", "fp_chatgpt_second_account");
+    let (event_tx, _) = broadcast::channel::<BotBrowserEvent>(8);
+
+    let err = factory
+        .create_transport("sess-pref-missing-rt", tmp.path(), None, &event_tx)
+        .await
+        .err()
+        .expect("PreferredBrowserSessionFactory MUST fail closed when fingerprint runtime is missing");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("fp_chatgpt_second_account"),
+        "fail-closed error must mention requested profile_id, got: {msg}"
+    );
+}
+
+#[test]
+fn cef_host_tab_health_reports_profile_id_and_isolated_status() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let engine_root = tmp.path().join("engine");
+    let host = bot_browser::engine::CefEngineHost::new_with_engine_root(&data_dir, &engine_root);
+
+    let default_tid = host.open_tab("https://chatgpt.com", false, false);
+    let default_health = host.tab_health(default_tid);
+    assert_eq!(default_health.profile_id, None);
+    assert_eq!(default_health.isolated, Some(false));
+
+    let fp_tid = host.open_tab_with_options(
+        "https://chatgpt.com",
+        OpenTabOptions::default()
+            .with_agent_driven(true)
+            .with_profile_id("fp_chatgpt_second")
+            .with_context(ContextKind::FingerprintProfile {
+                profile_id: "fp_chatgpt_second".to_owned(),
+                proxy: None,
+                accept_language: Some("en-US,en;q=0.9".to_owned()),
+            }),
+    );
+    let fp_health = host.tab_health(fp_tid);
+    assert_eq!(fp_health.profile_id.as_deref(), Some("fp_chatgpt_second"));
+    assert_eq!(fp_health.isolated, Some(true));
+}
+

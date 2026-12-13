@@ -1117,7 +1117,7 @@ impl BrowserWorkspace {
                                     cx.listener(move |this, _, _, cx| {
                                         if armed {
                                             let _ = open_external_url_in_system_browser(&url_copy);
-                                            this.cef_host.dismiss_refusal(tab_id);
+                                            this.active_cef_host().dismiss_refusal(tab_id);
                                             cx.notify();
                                         }
                                         cx.stop_propagation();
@@ -1150,7 +1150,7 @@ impl BrowserWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.cef_host.dismiss_refusal(tab_id);
+                                    this.active_cef_host().dismiss_refusal(tab_id);
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
@@ -1390,7 +1390,9 @@ impl BrowserWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
-                                    if let Some(url) = this.cef_host.take_blocked_popup_url(tab_id) {
+                                    if let Some(url) =
+                                        this.active_cef_host().take_blocked_popup_url(tab_id)
+                                    {
                                         let _ = this.open_new_tab(
                                             Some(&url),
                                             None,
@@ -1424,7 +1426,7 @@ impl BrowserWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.cef_host.dismiss_blocked_popup(tab_id);
+                                    this.active_cef_host().dismiss_blocked_popup(tab_id);
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
@@ -1490,7 +1492,8 @@ impl BrowserWorkspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.cef_host.answer_permission(tab_id, req_id, decision);
+                        this.active_cef_host()
+                            .answer_permission(tab_id, req_id, decision);
                         cx.notify();
                         cx.stop_propagation();
                     }),
@@ -3662,7 +3665,7 @@ impl BrowserWorkspace {
         let pct_label = format!("{}%", (zoom * 100.0).round() as i32);
         let can_add_tab = self.session.tabs.len() < BROWSER_MAX_TABS;
         let can_reopen = self.session.can_reopen();
-        let engine_status = self.cef_host.status();
+        let engine_status = self.active_cef_host().status();
         let engine_badge = match (&self.active_engine, &engine_status) {
             (BrowserEngineKind::CefEngine, EngineStatus::Ready) => {
                 if is_zh { "CEF 156 就绪" } else { "CEF 156 Ready" }
@@ -5538,7 +5541,7 @@ impl BrowserWorkspace {
                 false,
                 ob,
                 cx.listener(move |this, _, _, cx| {
-                    this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                    this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                     this.go_back(cx);
                     cx.stop_propagation();
                 }),
@@ -5552,7 +5555,7 @@ impl BrowserWorkspace {
                 false,
                 ob,
                 cx.listener(move |this, _, _, cx| {
-                    this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                    this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                     this.go_forward(cx);
                     cx.stop_propagation();
                 }),
@@ -5566,7 +5569,7 @@ impl BrowserWorkspace {
                 false,
                 ob,
                 cx.listener(move |this, _, _, cx| {
-                    this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                    this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                     this.reload(cx);
                     cx.stop_propagation();
                 }),
@@ -5580,7 +5583,7 @@ impl BrowserWorkspace {
                 false,
                 ob,
                 cx.listener(move |this, _, _, cx| {
-                    this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                    this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                     this.hard_reload(cx);
                     cx.stop_propagation();
                 }),
@@ -5599,7 +5602,7 @@ impl BrowserWorkspace {
                 false,
                 ob,
                 cx.listener(move |this, _, _, cx| {
-                    this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                    this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                     let _ = open_external_url_in_system_browser(&page_url);
                     cx.notify();
                     cx.stop_propagation();
@@ -5625,7 +5628,7 @@ impl BrowserWorkspace {
                     false,
                     ob,
                     cx.listener(move |this, _, window, cx| {
-                        this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                        this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                         let _ = this.open_new_tab(Some(&l1), None, false, Some(window), cx);
                         cx.stop_propagation();
                     }),
@@ -5643,7 +5646,7 @@ impl BrowserWorkspace {
                     false,
                     ob,
                     cx.listener(move |this, _, _, cx| {
-                        this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                        this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                         let _ = open_external_url_in_system_browser(&l2);
                         cx.notify();
                         cx.stop_propagation();
@@ -5658,7 +5661,7 @@ impl BrowserWorkspace {
                     false,
                     ob,
                     cx.listener(move |this, _, _, cx| {
-                        this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                        this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                         cx.write_to_clipboard(ClipboardItem::new_string(l3.clone()));
                         cx.notify();
                         cx.stop_propagation();
@@ -5685,7 +5688,7 @@ impl BrowserWorkspace {
                         false,
                         ob,
                         cx.listener(move |this, _, window, cx| {
-                            this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                            this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                             let _ = this.open_new_tab(Some(&s1), None, false, Some(window), cx);
                             cx.stop_propagation();
                         }),
@@ -5699,7 +5702,7 @@ impl BrowserWorkspace {
                         false,
                         ob,
                         cx.listener(move |this, _, _, cx| {
-                            this.cef_host.run_context_menu_action(
+                            this.active_cef_host().run_context_menu_action(
                                 tab_id,
                                 menu_id,
                                 Some(ContextMenuCommand::CopyImage),
@@ -5717,7 +5720,7 @@ impl BrowserWorkspace {
                         false,
                         ob,
                         cx.listener(move |this, _, _, cx| {
-                            this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                            this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                             cx.write_to_clipboard(ClipboardItem::new_string(s2.clone()));
                             cx.notify();
                             cx.stop_propagation();
@@ -5738,7 +5741,7 @@ impl BrowserWorkspace {
                     false,
                     ob,
                     cx.listener(move |this, _, _, cx| {
-                        this.cef_host.run_context_menu_action(
+                        this.active_cef_host().run_context_menu_action(
                             tab_id,
                             menu_id,
                             Some(ContextMenuCommand::Cut),
@@ -5756,7 +5759,7 @@ impl BrowserWorkspace {
                     false,
                     ob,
                     cx.listener(move |this, _, _, cx| {
-                        this.cef_host.run_context_menu_action(
+                        this.active_cef_host().run_context_menu_action(
                             tab_id,
                             menu_id,
                             Some(ContextMenuCommand::Copy),
@@ -5775,10 +5778,10 @@ impl BrowserWorkspace {
                     ob,
                     cx.listener(move |this, _, _, cx| {
                         if let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                            this.cef_host.run_context_menu_action(tab_id, menu_id, None);
-                            this.cef_host.paste_text(tab_id, clip);
+                            this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
+                            this.active_cef_host().paste_text(tab_id, clip);
                         } else {
-                            this.cef_host.run_context_menu_action(
+                            this.active_cef_host().run_context_menu_action(
                                 tab_id,
                                 menu_id,
                                 Some(ContextMenuCommand::Paste),
@@ -5797,7 +5800,7 @@ impl BrowserWorkspace {
                     false,
                     ob,
                     cx.listener(move |this, _, _, cx| {
-                        this.cef_host.run_context_menu_action(
+                        this.active_cef_host().run_context_menu_action(
                             tab_id,
                             menu_id,
                             Some(ContextMenuCommand::SelectAll),
@@ -5817,7 +5820,7 @@ impl BrowserWorkspace {
                 false,
                 ob,
                 cx.listener(move |this, _, _, cx| {
-                    this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                    this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                     cx.write_to_clipboard(ClipboardItem::new_string(sel.clone()));
                     cx.notify();
                     cx.stop_propagation();
@@ -5838,7 +5841,7 @@ impl BrowserWorkspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.cef_host.run_context_menu_action(tab_id, menu_id, None);
+                            this.active_cef_host().run_context_menu_action(tab_id, menu_id, None);
                             cx.notify();
                         }),
                     )
@@ -5873,14 +5876,14 @@ impl BrowserWorkspace {
     }
 
     pub fn active_cef_tab_state(&self) -> Option<CefTabState> {
-        let tid = self.active_cef_tab_id()?;
-        self.cef_host.tab(tid)
+        let (host, tid) = self.active_cef_tab_target()?;
+        host.tab(tid)
     }
 
     pub fn hard_reload(&mut self, cx: &mut Context<Self>) {
         if self.active_engine == BrowserEngineKind::CefEngine {
             self.sync_cef_visibility(cx);
-            if let Some(tid) = self.active_cef_tab_id() {
+            if let Some((host, tid)) = self.active_cef_tab_target() {
                 self.is_loading = true;
                 self.last_error = None;
                 if let Some(tab) = self.session.active_tab_mut() {
@@ -5896,14 +5899,14 @@ impl BrowserWorkspace {
                             && !self.current_url.eq_ignore_ascii_case("about:blank"))
                         .then(|| self.current_url.clone())
                     });
-                if !self.cef_host.respawn_tab(tid, fallback_url.as_deref()) {
-                    self.cef_host
-                        .reload_with_fallback(tid, true, fallback_url.as_deref());
+                if !host.respawn_tab(tid, fallback_url.as_deref()) {
+                    host.reload_with_fallback(tid, true, fallback_url.as_deref());
                 }
                 if let Some(ref surface) = self.cef_surface {
+                    let host_clone = std::sync::Arc::clone(&host);
                     surface.update(cx, |s, scx| {
                         s.request_repaint_resize();
-                        s.set_tab_id(tid, scx);
+                        s.set_host_and_tab(host_clone, tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
@@ -5957,8 +5960,8 @@ impl BrowserWorkspace {
             cx.notify();
             return;
         }
-        if let Some(tid) = self.active_cef_tab_id() {
-            self.cef_host.zoom_in(tid);
+        if let Some((host, tid)) = self.active_cef_tab_target() {
+            host.zoom_in(tid);
             cx.notify();
         }
     }
@@ -5977,8 +5980,8 @@ impl BrowserWorkspace {
             cx.notify();
             return;
         }
-        if let Some(tid) = self.active_cef_tab_id() {
-            self.cef_host.zoom_out(tid);
+        if let Some((host, tid)) = self.active_cef_tab_target() {
+            host.zoom_out(tid);
             cx.notify();
         }
     }
@@ -5994,20 +5997,17 @@ impl BrowserWorkspace {
             cx.notify();
             return;
         }
-        if let Some(tid) = self.active_cef_tab_id() {
-            self.cef_host.zoom_reset(tid);
+        if let Some((host, tid)) = self.active_cef_tab_target() {
+            host.zoom_reset(tid);
             cx.notify();
         }
     }
 
     pub fn toggle_opencode_inspect(&mut self, cx: &mut Context<Self>) {
         if self.active_engine == BrowserEngineKind::CefEngine {
-            if let Some(tid) = self.active_cef_tab_id() {
-                let next = !self
-                    .cef_host
-                    .tab(tid)
-                    .is_some_and(|t| t.inspecting);
-                self.cef_host.set_inspect(tid, next);
+            if let Some((host, tid)) = self.active_cef_tab_target() {
+                let next = !host.tab(tid).is_some_and(|t| t.inspecting);
+                host.set_inspect(tid, next);
                 cx.notify();
                 return;
             }
@@ -6017,38 +6017,38 @@ impl BrowserWorkspace {
 
     pub fn open_find_bar(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.opencode_ui.find_bar_open = true;
-        if let Some(tid) = self.active_cef_tab_id() {
+        if let Some((host, tid)) = self.active_cef_tab_target() {
             let q = self.opencode_ui.find_query_draft.clone();
             if !q.is_empty() {
-                self.cef_host.find(tid, &q, true, false);
+                host.find(tid, &q, true, false);
             }
         }
         self.set_active_input(ActiveBrowserInput::FindInPage, window, cx);
     }
 
     pub fn update_find_query(&mut self, cx: &mut Context<Self>) {
-        if let Some(tid) = self.active_cef_tab_id() {
+        if let Some((host, tid)) = self.active_cef_tab_target() {
             let q = self.opencode_ui.find_query_draft.clone();
-            self.cef_host.find(tid, &q, true, false);
+            host.find(tid, &q, true, false);
         }
         cx.notify();
     }
 
     pub fn find_next(&mut self, cx: &mut Context<Self>) {
-        if let Some(tid) = self.active_cef_tab_id() {
+        if let Some((host, tid)) = self.active_cef_tab_target() {
             let q = self.opencode_ui.find_query_draft.clone();
             if !q.is_empty() {
-                self.cef_host.find(tid, &q, true, true);
+                host.find(tid, &q, true, true);
             }
         }
         cx.notify();
     }
 
     pub fn find_previous(&mut self, cx: &mut Context<Self>) {
-        if let Some(tid) = self.active_cef_tab_id() {
+        if let Some((host, tid)) = self.active_cef_tab_target() {
             let q = self.opencode_ui.find_query_draft.clone();
             if !q.is_empty() {
-                self.cef_host.find(tid, &q, false, true);
+                host.find(tid, &q, false, true);
             }
         }
         cx.notify();
@@ -6056,8 +6056,8 @@ impl BrowserWorkspace {
 
     pub fn close_find_bar(&mut self, cx: &mut Context<Self>) {
         self.opencode_ui.find_bar_open = false;
-        if let Some(tid) = self.active_cef_tab_id() {
-            self.cef_host.stop_find(tid);
+        if let Some((host, tid)) = self.active_cef_tab_target() {
+            host.stop_find(tid);
         }
         if self.active_input == ActiveBrowserInput::FindInPage {
             self.assign_active_input(ActiveBrowserInput::None);
@@ -6083,8 +6083,8 @@ impl BrowserWorkspace {
         self.opencode_ui.device_preset_menu_open = false;
         self.opencode_ui.device_more_menu_open = false;
         self.opencode_ui.device_scale_menu_open = false;
-        if let Some(tid) = self.active_cef_tab_id() {
-            self.cef_host.set_device_emulation(tid, None);
+        if let Some((host, tid)) = self.active_cef_tab_target() {
+            host.set_device_emulation(tid, None);
         }
         if matches!(
             self.active_input,
@@ -6098,11 +6098,11 @@ impl BrowserWorkspace {
     pub fn select_device_preset(&mut self, preset_id: Option<&str>, cx: &mut Context<Self>) {
         self.opencode_ui.device_preset_menu_open = false;
         self.opencode_ui.device_more_menu_open = false;
-        let Some(tid) = self.active_cef_tab_id() else {
+        let Some((host, tid)) = self.active_cef_tab_target() else {
             cx.notify();
             return;
         };
-        if let Some(tab) = self.cef_host.tab(tid) {
+        if let Some(tab) = host.tab(tid) {
             if (tab.zoom - 1.0).abs() > 0.001 {
                 cx.notify();
                 return;
@@ -6121,18 +6121,18 @@ impl BrowserWorkspace {
                         scale: prior_scale,
                     })
             });
-            self.cef_host.set_device_emulation(tid, next);
+            host.set_device_emulation(tid, next);
         }
         cx.notify();
     }
 
     pub fn select_device_scale(&mut self, scale: Option<f32>, cx: &mut Context<Self>) {
         self.opencode_ui.device_scale_menu_open = false;
-        let Some(tid) = self.active_cef_tab_id() else {
+        let Some((host, tid)) = self.active_cef_tab_target() else {
             cx.notify();
             return;
         };
-        if let Some(tab) = self.cef_host.tab(tid) {
+        if let Some(tab) = host.tab(tid) {
             if (tab.zoom - 1.0).abs() > 0.001 {
                 cx.notify();
                 return;
@@ -6145,16 +6145,16 @@ impl BrowserWorkspace {
                 scale: None,
             });
             next.scale = scale;
-            self.cef_host.set_device_emulation(tid, Some(next));
+            host.set_device_emulation(tid, Some(next));
         }
         cx.notify();
     }
 
     pub fn rotate_device_emulation(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.active_cef_tab_id() else {
+        let Some((host, tid)) = self.active_cef_tab_target() else {
             return;
         };
-        if let Some(tab) = self.cef_host.tab(tid) {
+        if let Some(tab) = host.tab(tid) {
             if (tab.zoom - 1.0).abs() > 0.001 {
                 return;
             }
@@ -6165,7 +6165,7 @@ impl BrowserWorkspace {
                 profile: Profile::Phone,
                 scale: None,
             });
-            self.cef_host.set_device_emulation(tid, Some(cur.rotated()));
+            host.set_device_emulation(tid, Some(cur.rotated()));
         }
         cx.notify();
     }
@@ -6186,7 +6186,7 @@ impl BrowserWorkspace {
     }
 
     pub fn apply_device_dimensions_from_drafts(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.active_cef_tab_id() else {
+        let Some((host, tid)) = self.active_cef_tab_target() else {
             return;
         };
         let Some(w) = valid_device_dimension(&self.opencode_ui.device_width_draft) else {
@@ -6195,12 +6195,12 @@ impl BrowserWorkspace {
         let Some(h) = valid_device_dimension(&self.opencode_ui.device_height_draft) else {
             return;
         };
-        if let Some(tab) = self.cef_host.tab(tid) {
+        if let Some(tab) = host.tab(tid) {
             if (tab.zoom - 1.0).abs() > 0.001 {
                 return;
             }
             let prior_scale = tab.device.as_ref().and_then(|d| d.scale);
-            self.cef_host.set_device_emulation(
+            host.set_device_emulation(
                 tid,
                 Some(Device {
                     preset: None,
@@ -6227,16 +6227,17 @@ impl BrowserWorkspace {
     }
 
     pub fn dispatch_site_info(&mut self, event: SiteInfoEvent, cx: &mut Context<Self>) {
-        let Some(tid) = self.active_cef_tab_id() else {
+        let Some((active_host, tid)) = self.active_cef_tab_target() else {
             cx.notify();
             return;
         };
-        let effects = self.cef_host.step_site_info(tid, event);
+        let effects = active_host.step_site_info(tid, event);
         let handle = crate::views::browser::workspace::resolve_browser_tokio_handle(
             self.tokio_handle.as_ref(),
         );
         for effect in effects {
-            let host = std::sync::Arc::clone(&self.cef_host);
+            let host = std::sync::Arc::clone(&active_host);
+            let host_for_reply = std::sync::Arc::clone(&active_host);
             match effect {
                 bot_browser::engine::SiteInfoEffect::LoadCookies { attempt } => {
                     let h = handle.clone();
@@ -6245,16 +6246,16 @@ impl BrowserWorkspace {
                             host.query_site_cookies_async(tid).await
                         })
                         .await;
-                        let _ = weak.update(app, |this, cx| {
+                        let _ = weak.update(app, |_this, cx| {
                             match res {
                                 Ok(Ok(cookies)) => {
-                                    this.cef_host.step_site_info(
+                                    host_for_reply.step_site_info(
                                         tid,
                                         SiteInfoEvent::LoadSucceeded { attempt, cookies },
                                     );
                                 }
                                 _ => {
-                                    this.cef_host
+                                    host_for_reply
                                         .step_site_info(tid, SiteInfoEvent::LoadFailed { attempt });
                                 }
                             }
@@ -6350,7 +6351,7 @@ impl BrowserWorkspace {
             String::new()
         };
         let stop = self.opencode_ui.dialog_stop_checked;
-        self.cef_host
+        self.active_cef_host()
             .answer_dialog(tab_id, dialog_id, accept, reply_text, stop);
         self.opencode_ui.dialog_prompt_draft.clear();
         self.opencode_ui.dialog_stop_checked = false;
@@ -6371,12 +6372,12 @@ impl BrowserWorkspace {
         if submit {
             let user = std::mem::take(&mut self.opencode_ui.auth_username_draft);
             let pass = std::mem::take(&mut self.opencode_ui.auth_password_draft);
-            self.cef_host
+            self.active_cef_host()
                 .answer_auth(tab_id, auth_id, Some(user), Some(pass));
         } else {
             self.opencode_ui.auth_username_draft.clear();
             self.opencode_ui.auth_password_draft.clear();
-            self.cef_host.answer_auth(tab_id, auth_id, None, None);
+            self.active_cef_host().answer_auth(tab_id, auth_id, None, None);
         }
         self.opencode_ui.auth_last_id = None;
         if matches!(

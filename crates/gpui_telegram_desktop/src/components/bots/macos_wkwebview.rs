@@ -657,6 +657,11 @@ impl WkWebViewConfig {
         self.disable_navigation_gestures = disable;
         self
     }
+
+    pub fn with_require_isolated_data_store(mut self, require: bool) -> Self {
+        self.require_isolated_data_store = require;
+        self
+    }
 }
 
 impl Default for WkWebViewConfig {
@@ -1142,10 +1147,12 @@ pub struct SharedWebViewState {
 
 impl SharedWebViewState {
     fn new(id: u64, config: &WkWebViewConfig, wakeup_tx: UnboundedSender<()>) -> Self {
+        let is_miniapp_surface = config.inject_telegram_proxy
+            || (config.require_isolated_data_store && !config.enable_dom_recorder);
         Self {
             id,
             alive: AtomicBool::new(true),
-            is_miniapp_surface: config.inject_telegram_proxy || config.require_isolated_data_store,
+            is_miniapp_surface,
             ai_controlling: AtomicBool::new(false),
             current_url: RwLock::new(String::new()),
             page_title: RwLock::new(String::new()),
@@ -1160,9 +1167,7 @@ impl SharedWebViewState {
             load_popups_in_same_tab: AtomicBool::new(config.load_popups_in_same_tab),
             allow_first_responder: AtomicBool::new(false),
             keyboard_focus_granted: AtomicBool::new(false),
-            require_user_click_for_focus: AtomicBool::new(
-                config.inject_telegram_proxy || config.require_isolated_data_store,
-            ),
+            require_user_click_for_focus: AtomicBool::new(is_miniapp_surface),
             in_user_mouse_down: AtomicBool::new(false),
             last_yielded_mouse_event_number: AtomicI64::new(i64::MIN),
             ignore_hit_test: AtomicBool::new(true),
@@ -9389,6 +9394,8 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     consecutive_cdp_timeouts: 0,
                     recent_diagnostics: Vec::new(),
                     suggested_recovery: Some("restart_tab".to_string()),
+                    profile_id: None,
+                    isolated: Some(false),
                     summary: "WKWebView session is closed or disconnected.".to_string(),
                 };
             }
@@ -9414,6 +9421,8 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     consecutive_cdp_timeouts: 0,
                     recent_diagnostics: vec![format!("Pending JS dialog: {dialog_summary}")],
                     suggested_recovery: Some("dismiss_dialog".to_string()),
+                    profile_id: None,
+                    isolated: Some(false),
                     summary: format!(
                         "WKWebView is waiting on JavaScript dialog ({dialog_summary})."
                     ),
@@ -9440,6 +9449,8 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     consecutive_cdp_timeouts: 0,
                     recent_diagnostics: vec![err.clone()],
                     suggested_recovery: Some(if crashed { "restart_tab" } else { "reload" }.to_string()),
+                    profile_id: None,
+                    isolated: Some(false),
                     summary: format!("WKWebView reported navigation error: {err}"),
                 };
             }
@@ -9469,6 +9480,8 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     consecutive_cdp_timeouts: 0,
                     recent_diagnostics: Vec::new(),
                     suggested_recovery: None,
+                    profile_id: None,
+                    isolated: Some(false),
                     summary: if is_loading {
                         "WKWebView tab is currently loading.".to_string()
                     } else {
@@ -9490,6 +9503,8 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     consecutive_cdp_timeouts: 1,
                     recent_diagnostics: vec![e.to_string()],
                     suggested_recovery: Some("reload".to_string()),
+                    profile_id: None,
+                    isolated: Some(false),
                     summary: format!("WKWebView JS probe failed: {e}"),
                 },
                 Err(_) => BrowserHealthReport {
@@ -9507,6 +9522,8 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     consecutive_cdp_timeouts: 1,
                     recent_diagnostics: vec!["WKWebView JS probe timed out after 3s".to_string()],
                     suggested_recovery: Some("hard_reload".to_string()),
+                    profile_id: None,
+                    isolated: Some(false),
                     summary: "WKWebView WebContent process did not respond within 3s.".to_string(),
                 },
             }

@@ -1040,6 +1040,135 @@ fn run_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel
     std::process::exit(0);
 }
 
+#[cfg(unix)]
+fn run_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation(cx: &mut App) {
+    use bot_browser::engine::{CefEngineBackend, CefEngineHost, ContextKind, OpenTabOptions};
+    use bot_browser::{CefEngineHostPool, FingerprintProfileManager, ProxyBridgeManager};
+    use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
+    use gpui_telegram_desktop::views::browser::{
+        BrowserEngineKind, BrowserWorkspace, BrowserWorkspaceConfig,
+    };
+    use gpui_telegram_desktop::views::tdesktop_theme::{TdesktopThemeMode, TdesktopThemePalette};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("bot_browser");
+    let engine_root = tmp.path().join("shared_engine");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+    std::fs::create_dir_all(&engine_root).expect("mkdir engine_root");
+
+    let default_host = CefEngineHost::new_with_engine_root(data_dir.join("cef_engine"), &engine_root);
+    let mgr = Arc::new(FingerprintProfileManager::open_default(&data_dir).expect("open fp mgr"));
+    let rec = mgr
+        .create_profile(bot_browser::CreateFingerprintProfileInput {
+            name: Some("ChatGPT Second Account".to_string()),
+            bot_accessible: Some(true),
+            ..Default::default()
+        })
+        .expect("create fp profile");
+    let pid = rec.spec.profile_id.clone();
+
+    let pool = Arc::new(CefEngineHostPool::new(&data_dir, &engine_root));
+    let bridges = Arc::new(ProxyBridgeManager::new());
+    let pooled_host = pool
+        .get_or_create_host(&pid, &rec.spec.locale_geo.locale)
+        .expect("create pooled host");
+    assert!(
+        !Arc::ptr_eq(&default_host, &pooled_host),
+        "pooled profile host must be distinct from default host"
+    );
+
+    let registry = Arc::new(BrowserSessionRegistry::new());
+    let palette = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10);
+    let workspace = cx.new(|wcx| {
+        let mut w = BrowserWorkspace::new(
+            BrowserWorkspaceConfig {
+                data_dir: data_dir.clone(),
+                account_scope_slug: None,
+                client: None,
+                session_registry: Arc::clone(&registry),
+                orchestrator: None,
+                cef_host: Some(Arc::clone(&default_host)),
+                local_fabushi: None,
+                unlocked_vault_key: None,
+                tokio_handle: None,
+                palette,
+                language_id: "zh-CN".to_string(),
+                preferred_engine: "cef".to_string(),
+            },
+            wcx,
+        );
+        w.set_fingerprint_runtime(Arc::clone(&mgr), Arc::clone(&bridges), Arc::clone(&pool));
+        w
+    });
+
+    // Open a default-profile HTTP tab on default host and a fingerprint-profile tab on pooled host.
+    let fp_tid = pooled_host.open_tab_with_options(
+        "https://chatgpt.com/auth/login",
+        OpenTabOptions::default()
+            .with_agent_driven(true)
+            .with_profile_id(&pid)
+            .with_context(ContextKind::FingerprintProfile {
+                profile_id: pid.clone(),
+                proxy: None,
+                accept_language: Some("en-US,en;q=0.9".to_string()),
+            }),
+    );
+    let fp_backend: Arc<dyn bot_browser::BrowserSessionBackend> =
+        Arc::new(CefEngineBackend::new(Arc::clone(&pooled_host), fp_tid));
+    registry.set_tab_profile("btab_fp_chatgpt2", &pid);
+    let fp_sess = registry.register_active_backend("btab_fp_chatgpt2", Arc::clone(&fp_backend));
+
+    workspace.update(cx, |w, wcx| {
+        // Navigate the untouched default tab first so it stays as a default HTTP tab.
+        w.navigate("https://chatgpt.com/c/account1", wcx);
+        let default_tab_id = w.session.active_tab_id.clone().expect("default tab");
+        assert!(!w.is_tab_isolated_fingerprint(&default_tab_id));
+
+        // Sync the live bot session backed by the pooled CefEngineHost into BrowserWorkspace.
+        w.sync_live_bot_session(
+            "btab_fp_chatgpt2".to_string(),
+            Arc::clone(&fp_backend),
+            Arc::clone(&fp_sess),
+            Some("https://chatgpt.com/auth/login".to_string()),
+            Some("ChatGPT Login".to_string()),
+            None,
+            None,
+            true,
+            wcx,
+        );
+
+        // 1. Pooled host is accepted directly as native CefEngine (NEVER demoted to RustCdp!).
+        assert_eq!(w.active_engine, BrowserEngineKind::CefEngine);
+        assert!(Arc::ptr_eq(&w.cef_host_for_tab("btab_fp_chatgpt2"), &pooled_host));
+        assert!(!Arc::ptr_eq(&w.cef_host_for_tab("btab_fp_chatgpt2"), &w.cef_host));
+        assert_eq!(w.tab_profile_id("btab_fp_chatgpt2"), pid);
+        assert!(w.is_tab_isolated_fingerprint("btab_fp_chatgpt2"));
+        assert_eq!(w.active_profile_id, pid);
+
+        // 2. CefEngineSurface switched its bound host to `pooled_host` and `fp_tid`.
+        let surf = w.cef_surface().expect("cef_surface");
+        assert!(Arc::ptr_eq(surf.read(wcx).host(), &pooled_host));
+        assert_eq!(surf.read(wcx).tab_id(), fp_tid);
+
+        // 3. Cloud Browser Sync MUST exclude the isolated fingerprint tab & pooled backend.
+        assert!(
+            w.live_sync_backends().is_empty(),
+            "live_sync_backends MUST exclude isolated pooled fingerprint backend"
+        );
+        let http_tabs = w.open_cef_http_tabs();
+        assert!(
+            http_tabs.iter().all(|(_, u)| !u.contains("/auth/login")),
+            "open_cef_http_tabs MUST exclude isolated fingerprint tabs: {http_tabs:?}"
+        );
+
+        // 4. Attempting to downgrade an isolated fingerprint tab to WKWebView stays on CefEngine.
+        w.set_engine_kind(BrowserEngineKind::WkWebView, wcx);
+        assert_eq!(w.active_engine, BrowserEngineKind::CefEngine);
+    });
+
+    std::process::exit(0);
+}
+
 fn dispatch_headless_target(target: &str) -> ! {
     let target_owned = target.to_string();
     let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -1055,6 +1184,10 @@ fn dispatch_headless_target(target: &str) -> ! {
                         #[cfg(unix)]
                         "test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel" => {
                             run_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel(cx);
+                        }
+                        #[cfg(unix)]
+                        "test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation" => {
+                            run_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation(cx);
                         }
                         _ => panic!("unknown headless sync/paste test target: {target_owned}"),
                     }
@@ -1132,6 +1265,12 @@ fn test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_pane
     run_headless_subprocess(
         "test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel",
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation() {
+    run_headless_subprocess("test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation");
 }
 
 #[test]

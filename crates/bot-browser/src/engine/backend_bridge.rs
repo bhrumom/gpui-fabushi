@@ -2316,6 +2316,10 @@ impl CefEngineSessionFactory {
         created
     }
 
+    pub fn shared_host(&self) -> Option<Arc<CefEngineHost>> {
+        self.host.lock().clone()
+    }
+
     pub fn is_available(data_dir: &Path) -> bool {
         locate_installed_engine(data_dir).is_some()
             || std::env::var_os(crate::engine::installer::ENV_ENGINE_SOCKET)
@@ -2406,9 +2410,23 @@ impl SessionTransportFactory for CefEngineSessionFactory {
                     if profile_host.status().is_ready() {
                         break;
                     }
+                    if matches!(
+                        profile_host.status(),
+                        crate::engine::EngineStatus::Failed(_)
+                            | crate::engine::EngineStatus::NotInstalled
+                            | crate::engine::EngineStatus::Unsupported
+                    ) {
+                        break;
+                    }
                     if !wait_watch_until(&mut state_rx, deadline).await {
                         break;
                     }
+                }
+                if !profile_host.status().is_ready() || !profile_host.is_connected() {
+                    return Err(BotBrowserError::SidecarStartFailed(format!(
+                        "isolated CEF host for fingerprint profile `{profile_id}` failed to become ready (status={:?})",
+                        profile_host.status()
+                    )));
                 }
                 let live_major = profile_host.capabilities().chromium_major;
                 if (90..=300).contains(&live_major) {

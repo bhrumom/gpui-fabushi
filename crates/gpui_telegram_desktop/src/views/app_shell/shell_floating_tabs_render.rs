@@ -424,26 +424,38 @@ impl AppShell {
         match content {
             FloatingTabContent::MiniApp(tab) => tab.webview.clone().into_any_element(),
             FloatingTabContent::BrowserTab { tab_id, title, url } => {
-                let (live_title, live_url, loading, cached_text, cached_preview) = self
-                    .browser_workspace
-                    .as_ref()
-                    .map(|bw| {
-                        let r = bw.read(cx);
-                        let entry = r.session.tab_by_id(tab_id);
-                        let lt = entry
-                            .map(|t| t.display_title(is_zh))
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| title.clone());
-                        let lu = entry
-                            .map(|t| t.url.clone())
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| url.clone());
-                        let ld = entry.is_some_and(|t| t.loading);
-                        let txt = r.tab_text_snapshots.get(tab_id).cloned();
-                        let preview = entry.and_then(|t| t.preview.image.clone());
-                        (lt, lu, ld, txt, preview)
-                    })
-                    .unwrap_or_else(|| (title.clone(), url.clone(), false, None, None));
+                let (live_title, live_url, loading, cached_text, cached_preview, use_native_wk) =
+                    self.browser_workspace
+                        .as_ref()
+                        .map(|bw| {
+                            let r = bw.read(cx);
+                            let entry = r.session.tab_by_id(tab_id);
+                            let lt = entry
+                                .map(|t| t.display_title(is_zh))
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| title.clone());
+                            let lu = entry
+                                .map(|t| t.url.clone())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| url.clone());
+                            let ld = entry.is_some_and(|t| t.loading);
+                            let txt = r.tab_text_snapshots.get(tab_id).cloned();
+                            let preview = entry.and_then(|t| t.preview.image.clone());
+                            let wk_allowed = cfg!(target_os = "macos")
+                                && !r.has_cef_tab(tab_id)
+                                && !r.is_tab_isolated_fingerprint(tab_id);
+                            (lt, lu, ld, txt, preview, wk_allowed)
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                title.clone(),
+                                url.clone(),
+                                false,
+                                None,
+                                None,
+                                cfg!(target_os = "macos"),
+                            )
+                        });
 
                 let host_label = browser_compact_host_label(&live_url);
                 let host_display = if host_label.is_empty() {
@@ -454,22 +466,24 @@ impl AppShell {
                 let tid_reload = tab_id.clone();
                 let tid_canvas = tab_id.clone();
                 let bw_opt = self.browser_workspace.clone();
-                let show_native = !occluded && cfg!(target_os = "macos");
+                let show_native = !occluded && use_native_wk;
 
                 let viewport: AnyElement = if let Some(bw) = bw_opt {
                     let bw_for_canvas = bw.clone();
                     let sync_canvas = canvas(
                         |bounds, _, _| bounds,
                         move |bounds, _, window, cx| {
-                            bw_for_canvas.update(cx, |w, wcx| {
-                                w.sync_native_wkwebview_for_floating_tab(
-                                    &tid_canvas,
-                                    window,
-                                    bounds,
-                                    show_native,
-                                    wcx,
-                                );
-                            });
+                            if use_native_wk {
+                                bw_for_canvas.update(cx, |w, wcx| {
+                                    w.sync_native_wkwebview_for_floating_tab(
+                                        &tid_canvas,
+                                        window,
+                                        bounds,
+                                        show_native,
+                                        wcx,
+                                    );
+                                });
+                            }
                         },
                     )
                     .absolute()
@@ -486,7 +500,7 @@ impl AppShell {
                             this.blur_all_chats_inline_text_inputs(cx);
                             cx.notify();
                         }))
-                        .when(!cfg!(target_os = "macos") || occluded, |el| {
+                        .when(!use_native_wk || occluded, |el| {
                             if let Some(preview_img) = cached_preview.clone() {
                                 el.child(
                                     img(preview_img)

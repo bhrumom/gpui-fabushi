@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.63.4",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "完整发布 Fabushi 内置浏览器在线视频播放与 AI 代理自动化全链路修复（完整覆盖 macOS Apple Silicon、Windows x64 与 Linux x64 安装包及独立 CEF 156 引擎 `156.0.26.16`）：修复 macOS 原生 `WKWebView` 页面快照中 `recent_downloads` 类型转换问题，确保下载记录完整同步至浏览器快照且全平台安装包构建顺利发布。",
+            "加固智能体流式上下文集成测试中的本地 HTTP 请求读取逻辑，支持完整读取多帧 `Content-Length` / `chunked` 请求体，消除大系统提示词场景下的测试偶发截断。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Published the complete cross-platform Fabushi built-in browser video playback and full-chain AI automation release across macOS Apple Silicon, Windows x64, and Linux x64 (paired with CEF 156 engine `156.0.26.16`): fixed the macOS native `WKWebView` `recent_downloads` snapshot record conversion so recent download state serializes cleanly and macOS release packaging succeeds end to end.",
+            "Hardened loopback mock HTTP request parsing in agent streaming context integration tests to read full `Content-Length` / chunked request bodies reliably across multi-chunk TCP reads."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.63.3",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.3",

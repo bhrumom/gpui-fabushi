@@ -1967,6 +1967,53 @@ async fn test_hermes_stream_emits_staged_commentary_and_plan_updated() {
     assert_eq!(final_text, "已清理约 6.6 GB 旧缓存，磁盘可用空间增至 13 GB。");
 }
 
+fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut content_len: usize = 0;
+    let mut is_chunked = false;
+    let mut header_end: Option<usize> = None;
+    loop {
+        let n = match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = pos + 4;
+                header_end = Some(end);
+                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                for line in hdr.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if is_chunked {
+                if buf[end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                    break;
+                }
+            } else if buf.len() >= end + content_len {
+                break;
+            }
+        }
+        if buf.len() >= 2 * 1024 * 1024 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
 #[tokio::test]
 async fn test_openbot_context_usage_streaming_manual_compaction_and_reset() {
     use gpui_telegram_agent::{
@@ -1985,9 +2032,7 @@ async fn test_openbot_context_usage_streaming_manual_compaction_and_reset() {
                 break;
             };
             let n = call_counter_srv.fetch_add(1, Ordering::SeqCst);
-            let mut req_buf = [0u8; 65536];
-            let read_n = stream.read(&mut req_buf).unwrap_or(0);
-            let req_str = String::from_utf8_lossy(&req_buf[..read_n]).to_string();
+            let req_str = read_full_http_request(&mut stream);
 
             let is_compaction_summary = req_str.contains("CONTEXT CHECKPOINT")
                 || req_str.contains("conversation checkpoint")
@@ -2182,9 +2227,7 @@ async fn test_auto_compaction_emits_matching_id_for_running_and_completed_events
                 break;
             };
             let n = call_counter_srv.fetch_add(1, Ordering::SeqCst);
-            let mut req_buf = [0u8; 65536];
-            let read_n = stream.read(&mut req_buf).unwrap_or(0);
-            let req_str = String::from_utf8_lossy(&req_buf[..read_n]).to_string();
+            let req_str = read_full_http_request(&mut stream);
 
             let is_compaction_summary = req_str.contains("CONTEXT CHECKPOINT")
                 || req_str.contains("conversation checkpoint")

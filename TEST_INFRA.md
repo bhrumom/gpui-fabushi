@@ -6199,3 +6199,14 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants untouched).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all files `<= 800` lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` missing inherited/target paths or symbols, `0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/Cargo.toml` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-13 — Release `v2.63.4` (macOS arm64 `WKWebView` Snapshot `recent_downloads` Type Hotfix & Full-Body HTTP Mock Read Fix, Keeping CEF 156 `156.0.26.16` Untouched)
+- **Root Cause & Hotfixes**:
+  - **macOS arm64 Release Build Fix (`crates/gpui_telegram_desktop/src/components/bots/{wkwebview_automation.rs,macos_wkwebview.rs}`)**: Added `WkDownloadTracker::recent_downloaded_files(&self, max: usize) -> Vec<BrowserDownloadedFile>` with cross-platform unit tests and updated `sanitize_wk_snapshot` / `snapshot_dom_with_options` to pass `Vec<BrowserDownloadedFile>` matching `BrowserSnapshot.recent_downloads` (fixing the 2 macOS-only `E0308` errors while keeping CEF `156.0.26.16` / `ENGINE_REVISION = 16` untouched).
+  - **Main CI Streaming Context Test Fix (`crates/gpui_telegram_agent/tests/hermes_engine_tests.rs`)**: Added `read_full_http_request(&mut TcpStream)` to read full `Content-Length` / `Transfer-Encoding: chunked` request bodies across multi-chunk TCP reads so expanded browser doctrine system prompts never truncate `"stream":true` in mock servers.
+- **Automated Verification (`v2.63.4`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `RUST_MIN_STACK=16777216 cargo test --offline -p gpui_telegram_agent --test hermes_engine_tests`: **15 / 15 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --lib -- wkwebview_automation`: **18 / 18 PASS** (incl. `recent_downloaded_files` assertions).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (`whats_new_releases.json` `2.63.4` schema & strict `Fabushi` branding verified).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS**; `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS**; `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

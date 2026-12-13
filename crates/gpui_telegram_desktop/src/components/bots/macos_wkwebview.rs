@@ -17,15 +17,16 @@ use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use bot_browser::{
-    ActionOutcome, BrowserBackendKind, BrowserCookie, BrowserHealthReport, BrowserHealthState,
-    BrowserMediaElementInfo, BrowserPerformanceMetrics, BrowserSessionBackend, BrowserSnapshot,
-    BrowserTransientEvent, ClickOptions, DomNodeSnapshot, ElementRect, FABUSHI_OBSERVER_BOOT_JS,
-    FileChooserEvent, FillOptions, JsDialogState, KeyInputEvent, LocalStorageMap,
-    NavigationRecoveryReport, NavigationResult, NormalizedOrigin, PageFetchResponse,
-    PointerButton, PointerEventKind, PointerInputEvent, PopupEvent, ReadOnlyEvalResult,
-    SameSitePolicy, SandboxDownloadRecord, SelectChoice, SemanticLocator, SessionSandbox,
-    SnapshotCaptureOptions, SnapshotScope, StepTimingMetric, ViewportMetrics, WaitElementState,
-    build_capture_snapshot_js_with_options, resolve_key_chord, url_matches_pattern,
+    ActionOutcome, BrowserBackendKind, BrowserCookie, BrowserDownloadedFile, BrowserHealthReport,
+    BrowserHealthState, BrowserMediaElementInfo, BrowserPerformanceMetrics, BrowserSessionBackend,
+    BrowserSnapshot, BrowserTransientEvent, ClickOptions, DomNodeSnapshot, ElementRect,
+    FABUSHI_OBSERVER_BOOT_JS, FileChooserEvent, FillOptions, JsDialogState, KeyInputEvent,
+    LocalStorageMap, NavigationRecoveryReport, NavigationResult, NormalizedOrigin,
+    PageFetchResponse, PointerButton, PointerEventKind, PointerInputEvent, PopupEvent,
+    ReadOnlyEvalResult, SameSitePolicy, SandboxDownloadRecord, SelectChoice, SemanticLocator,
+    SessionSandbox, SnapshotCaptureOptions, SnapshotScope, StepTimingMetric, ViewportMetrics,
+    WaitElementState, build_capture_snapshot_js_with_options, resolve_key_chord,
+    url_matches_pattern,
 };
 use bot_browser::types::BotBrowserError;
 use super::wkwebview_automation::{
@@ -8807,7 +8808,7 @@ fn is_sensitive_wk_node(node: &RawWkDomNode) -> bool {
 
 fn sanitize_wk_snapshot(
     raw: RawWkSnapshot,
-    recent_downloads: Vec<SandboxDownloadRecord>,
+    recent_downloads: Vec<BrowserDownloadedFile>,
 ) -> BrowserSnapshot {
     let mut redacted_count = 0usize;
     let mut elements = Vec::with_capacity(raw.interactive_elements.len());
@@ -9988,7 +9989,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 .shared
                 .download_tracker
                 .lock()
-                .map(|t| t.recent_records(12))
+                .map(|t| t.recent_downloaded_files(12))
                 .unwrap_or_default();
             let active_dialog = self
                 .shared

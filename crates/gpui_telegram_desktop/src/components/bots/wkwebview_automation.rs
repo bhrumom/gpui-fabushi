@@ -13,10 +13,10 @@ use std::path::PathBuf;
 
 use bot_browser::types::BotBrowserError;
 use bot_browser::{
-    BrowserMediaElementInfo, BrowserSnapshot, ClickOptions, FileChooserEvent, KeyEventKind,
-    KeyInputEvent, PointerButton, PopupEvent, ResolvedKeySpec, SandboxDownloadRecord, SelectChoice,
-    SemanticLocator, SnapshotCaptureOptions, ViewportScrollMetrics, format_viewport_overflow_hint,
-    resolve_key_chord,
+    BrowserDownloadedFile, BrowserMediaElementInfo, BrowserSnapshot, ClickOptions,
+    FileChooserEvent, KeyEventKind, KeyInputEvent, PointerButton, PopupEvent, ResolvedKeySpec,
+    SandboxDownloadRecord, SelectChoice, SemanticLocator, SnapshotCaptureOptions,
+    ViewportScrollMetrics, format_viewport_overflow_hint, resolve_key_chord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -3384,6 +3384,24 @@ impl WkDownloadTracker {
             .map(|(_, r)| r.clone())
             .collect()
     }
+
+    pub fn recent_downloaded_files(&self, max: usize) -> Vec<BrowserDownloadedFile> {
+        self.completed
+            .iter()
+            .rev()
+            .take(max)
+            .map(|(id, r)| BrowserDownloadedFile {
+                id: id.clone(),
+                name: r.file_name.clone(),
+                mime: guess_wk_upload_mime(&r.sandbox_path).to_string(),
+                state: "completed".to_string(),
+                bytes: r.size_bytes,
+                total_bytes: Some(r.size_bytes),
+                path: r.sandbox_path.to_string_lossy().to_string(),
+                error: None,
+            })
+            .collect()
+    }
 }
 
 /// Bounded cross-platform FIFO queue of `WKUIDelegate` popup target events.
@@ -3672,6 +3690,16 @@ mod parity_tests {
             .expect("completed download detected");
         assert_eq!(rec.file_name, "project.zip");
         assert_eq!(dl.recent_records(8).len(), 1);
+        let dl_files = dl.recent_downloaded_files(8);
+        assert_eq!(dl_files.len(), 1);
+        assert_eq!(dl_files[0].id, "wkdl_1");
+        assert_eq!(dl_files[0].name, "project.zip");
+        assert_eq!(dl_files[0].mime, "application/zip");
+        assert_eq!(dl_files[0].state, "completed");
+        assert_eq!(dl_files[0].bytes, 8192);
+        assert_eq!(dl_files[0].total_bytes, Some(8192));
+        assert_eq!(dl_files[0].path, "/tmp/project.zip");
+        assert_eq!(dl_files[0].error, None);
 
         let mut pq = WkPopupQueue::new();
         pq.push(PopupEvent {

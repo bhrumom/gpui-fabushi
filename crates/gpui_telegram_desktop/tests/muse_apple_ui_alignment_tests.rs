@@ -1668,18 +1668,69 @@ fn top_chrome_avatar_and_decluttered_chrome_invariants() {
         "AppShell must mount centered floating chat avatar flush at top of workspace frame"
     );
 
-    // 3. Right side-panel header must not show persistent Feed quick button, and must expose
-    //    interactive overflow chevron + overflow menu.
+    // 3. Right side-panel header and standalone Browser Full View must follow Google Chrome's
+    //    single-row TabStrip design: ZERO overflow chevron/menu hiding tabs, instant MouseDown
+    //    tab switching (never swallowed by GPUI's 2px drag threshold), and smooth shrinking.
     let fusion_src = include_str!("../src/views/app_shell/shell_bot_fusion.rs");
     assert!(
         !fusion_src.contains("\"openbot-sp-hdr-feed-quick\""),
         "Side panel header must not render persistent ✦ 动态 quick button"
     );
     assert!(
-        fusion_src.contains("\"openbot-sp-hdr-overflow-chevron\"")
-            && fusion_src.contains("\"openbot-sp-overflow-menu\""),
-        "Side panel header must expose interactive overflow chevron and tab list popover"
+        !fusion_src.contains("\"openbot-sp-hdr-overflow-chevron\"")
+            && !fusion_src.contains("\"openbot-sp-overflow-menu\""),
+        "Side panel header must keep all tabs on one Chrome row with zero overflow dropdown"
     );
+    assert!(
+        fusion_src.contains("compute_chrome_tab_strip_layout(")
+            && fusion_src.contains("\"openbot-sp-chrome-tab\"")
+            && fusion_src.contains("\"openbot-sp-chrome-tab-context-menu\""),
+        "Side panel header must render Chrome-aligned single-row tabs with context menu"
+    );
+
+    let full_view_src = include_str!("../src/views/browser/openbot_full_view.rs");
+    assert!(
+        full_view_src.contains("compute_chrome_tab_strip_layout(")
+            && full_view_src.contains("\"browser-chrome-tab\"")
+            && full_view_src.contains("render_tab_concave_fillet("),
+        "Standalone Browser Full View must use the shared Chrome TabStrip layout and concave fillets"
+    );
+    // Ensure `browser-full-tab-strip` no longer scrolls tabs off-screen horizontally.
+    let strip_pos = full_view_src
+        .find("\"browser-full-tab-strip\"")
+        .expect("browser-full-tab-strip must exist");
+    let strip_slice = &full_view_src[strip_pos..strip_pos.saturating_add(450).min(full_view_src.len())];
+    assert!(
+        !strip_slice.contains("overflow_x_scroll"),
+        "browser-full-tab-strip must shrink all tabs on one row instead of scrolling off-screen"
+    );
+
+    // Verify Chrome layout engine keeps 3 tabs and 12 tabs all visible in a 440px side panel.
+    let three_tabs = gpui_telegram_desktop::views::browser::compute_chrome_tab_strip_layout(
+        gpui_telegram_desktop::views::browser::ChromeTabStripParams::for_side_panel(
+            3,
+            Some(0),
+            286.0,
+            false,
+            None,
+        ),
+    );
+    assert_eq!(three_tabs.tab_widths_px.len(), 3);
+    assert!(three_tabs.total_tabs_width_px <= 286.0);
+    assert!(three_tabs.active_width_px >= 90.0);
+
+    let twelve_tabs = gpui_telegram_desktop::views::browser::compute_chrome_tab_strip_layout(
+        gpui_telegram_desktop::views::browser::ChromeTabStripParams::for_side_panel(
+            12,
+            Some(5),
+            286.0,
+            false,
+            None,
+        ),
+    );
+    assert_eq!(twelve_tabs.tab_widths_px.len(), 12);
+    assert!(twelve_tabs.total_tabs_width_px <= 286.0);
+    assert!(twelve_tabs.active_width_px >= twelve_tabs.inactive_width_px);
 
     // 4. Empty stories row in left chat sidebar stays hidden when no stories exist.
     let dialogs_src = include_str!("../src/views/sidebar/dialogs_renderer.rs");

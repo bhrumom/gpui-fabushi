@@ -467,6 +467,14 @@ pub struct OpenBotRightSidePanelState {
     pub add_menu_open: bool,
     pub more_menu_open: bool,
     pub tab_overflow_menu_open: bool,
+    /// Stable key of the currently hovered tab in the side-panel Chrome tab strip
+    /// (controls divider suppression, hover pill highlight, and close button visibility).
+    pub hovered_header_tab_key: Option<String>,
+    /// Browser tab ID whose right-click Chrome tab context menu is open in the side-panel header.
+    pub header_tab_context_menu_browser_id: Option<String>,
+    /// Chrome rapid-close width lock: preserves tab width while consecutively closing tabs
+    /// until the pointer exits the tab strip, a new tab is added, or the panel is resized.
+    pub closing_locked_tab_width_px: Option<f32>,
     pub side_question_last_error: Option<String>,
     pub browser_url_draft: String,
     pub browser_address_focused: bool,
@@ -523,6 +531,9 @@ impl Default for OpenBotRightSidePanelState {
             add_menu_open: false,
             more_menu_open: false,
             tab_overflow_menu_open: false,
+            hovered_header_tab_key: None,
+            header_tab_context_menu_browser_id: None,
+            closing_locked_tab_width_px: None,
             side_question_last_error: None,
             browser_url_draft: crate::views::browser::BROWSER_NEW_TAB_URL.to_string(),
             browser_address_focused: false,
@@ -560,6 +571,7 @@ impl OpenBotRightSidePanelState {
             || self.more_menu_open
             || self.browser_page_menu_open
             || self.tab_overflow_menu_open
+            || self.header_tab_context_menu_browser_id.is_some()
     }
 
     pub fn reset_ui(&mut self) {
@@ -580,6 +592,9 @@ impl OpenBotRightSidePanelState {
         self.add_menu_open = false;
         self.more_menu_open = false;
         self.tab_overflow_menu_open = false;
+        self.hovered_header_tab_key = None;
+        self.header_tab_context_menu_browser_id = None;
+        self.closing_locked_tab_width_px = None;
         self.side_question_last_error = None;
         self.browser_url_draft = crate::views::browser::BROWSER_NEW_TAB_URL.to_string();
         self.browser_address_focused = false;
@@ -613,6 +628,9 @@ impl OpenBotRightSidePanelState {
         self.add_menu_open = false;
         self.more_menu_open = false;
         self.tab_overflow_menu_open = false;
+        self.hovered_header_tab_key = None;
+        self.header_tab_context_menu_browser_id = None;
+        self.closing_locked_tab_width_px = None;
         self.browser_page_menu_open = false;
         self.browser_address_focused = false;
         self.new_tab_search_focused = false;
@@ -631,6 +649,7 @@ impl OpenBotRightSidePanelState {
         if tab_id.trim().is_empty() {
             return;
         }
+        self.closing_locked_tab_width_px = None;
         if !self.browser_tab_ids.iter().any(|id| id == &tab_id) {
             self.browser_tab_ids.push(tab_id.clone());
         }
@@ -642,16 +661,69 @@ impl OpenBotRightSidePanelState {
         }
     }
 
-    /// Removes a `BrowserWorkspace` tab ID from this chat's right sidebar and reconciles
-    /// `active_browser_tab_id` strictly within this chat's remaining owned browser tabs.
-    pub fn remove_browser_tab(&mut self, tab_id: &str) -> bool {
-        let before = self.browser_tab_ids.len();
-        self.browser_tab_ids.retain(|id| id != tab_id);
-        let removed = self.browser_tab_ids.len() != before;
-        if self.active_browser_tab_id.as_deref() == Some(tab_id) {
-            self.active_browser_tab_id = self.browser_tab_ids.last().cloned();
+    /// Inserts a `BrowserWorkspace` tab ID immediately to the right of `after_tab_id` (or at the
+    /// end if not found), matching Chrome's "New tab to the right" / opener adjacency behavior.
+    pub fn register_browser_tab_after(
+        &mut self,
+        tab_id: String,
+        after_tab_id: Option<&str>,
+        activate: bool,
+    ) {
+        if tab_id.trim().is_empty() {
+            return;
         }
-        removed
+        self.closing_locked_tab_width_px = None;
+        if !self.browser_tab_ids.iter().any(|id| id == &tab_id) {
+            if let Some(pos) = after_tab_id
+                .and_then(|aid| self.browser_tab_ids.iter().position(|id| id == aid))
+            {
+                self.browser_tab_ids.insert(pos + 1, tab_id.clone());
+            } else {
+                self.browser_tab_ids.push(tab_id.clone());
+            }
+        }
+        if activate || self.active_browser_tab_id.is_none() {
+            self.active_browser_tab_id = Some(tab_id);
+        }
+        if self.browser_tab_ids.len() > 1 {
+            self.browser_page_tabs_shown = true;
+        }
+    }
+
+    /// Reorders an owned browser tab (`from_id`) to the slot occupied by `to_id`.
+    pub fn reorder_browser_tab(&mut self, from_id: &str, to_id: &str) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let Some(from_idx) = self.browser_tab_ids.iter().position(|id| id == from_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.browser_tab_ids.iter().position(|id| id == to_id) else {
+            return false;
+        };
+        let moved = self.browser_tab_ids.remove(from_idx);
+        let insert_idx = to_idx.min(self.browser_tab_ids.len());
+        self.browser_tab_ids.insert(insert_idx, moved);
+        self.closing_locked_tab_width_px = None;
+        true
+    }
+
+    /// Removes a `BrowserWorkspace` tab ID from this chat's right sidebar and reconciles
+    /// `active_browser_tab_id` using Chrome's neighbor-activation rule (next tab to the right,
+    /// falling back to the previous tab when closing the rightmost tab).
+    pub fn remove_browser_tab(&mut self, tab_id: &str) -> bool {
+        let Some(removed_idx) = self.browser_tab_ids.iter().position(|id| id == tab_id) else {
+            return false;
+        };
+        self.browser_tab_ids.remove(removed_idx);
+        if self.header_tab_context_menu_browser_id.as_deref() == Some(tab_id) {
+            self.header_tab_context_menu_browser_id = None;
+        }
+        if self.active_browser_tab_id.as_deref() == Some(tab_id) {
+            let next_idx = removed_idx.min(self.browser_tab_ids.len().saturating_sub(1));
+            self.active_browser_tab_id = self.browser_tab_ids.get(next_idx).cloned();
+        }
+        true
     }
 
     /// Prunes stale or detached browser tab IDs that no longer belong in this chat's right sidebar.
@@ -668,6 +740,13 @@ impl OpenBotRightSidePanelState {
             }
         } else {
             self.active_browser_tab_id = self.browser_tab_ids.last().cloned();
+        }
+        if self
+            .header_tab_context_menu_browser_id
+            .as_deref()
+            .is_some_and(|cid| !self.browser_tab_ids.iter().any(|id| id == cid))
+        {
+            self.header_tab_context_menu_browser_id = None;
         }
     }
 
@@ -1272,6 +1351,7 @@ impl OpenBotRightSidePanelState {
         }
         self.resize_pull_overshoot_px = 0.0;
         self.user_resized_width = true;
+        self.closing_locked_tab_width_px = None;
         let clamped = self.clamp_width_for_workspace(requested_w, workspace_avail_px);
         Some(SidePanelWidthDragOutcome::Resized {
             width_px: clamped,
@@ -1311,12 +1391,20 @@ impl OpenBotRightSidePanelState {
             .count();
         let total_tabs =
             self.miniapp_tabs.len() + self.custom_tabs.len() + browser_tab_slots + non_browser_panes;
-        let avail_for_tabs = (safe_w - 144.0).max(96.0);
-        let win = compute_visible_tab_window(total_tabs, None, avail_for_tabs, 176.0, 96.0);
-        let overflow_chevron_visible = win.hidden_count > 0;
+        let avail_for_tabs = (safe_w - 138.0).max(96.0);
+        let win = compute_visible_tab_window(
+            total_tabs,
+            None,
+            avail_for_tabs,
+            crate::views::browser::CHROME_TAB_STANDARD_WIDTH_SIDE_PANEL_PX,
+            crate::views::browser::CHROME_TAB_MIN_INACTIVE_WIDTH_PX,
+        );
+        // Chrome single-row invariant: all open tabs always remain visible on one row
+        // without omitting tabs into an overflow dropdown.
+        let overflow_chevron_visible = false;
         let visible_tabs_count = win.end_idx.saturating_sub(win.start_idx);
         let hidden_tabs_count = win.hidden_count;
-        let combined_actions_menu = has_tabs && (overflow_chevron_visible || safe_w < 380.0);
+        let combined_actions_menu = has_tabs && safe_w < 380.0;
         let open_tabs = self.open_tabs.iter().map(|p| p.as_str()).collect();
         let add_pane_menu_items = LAUNCHER_PRIMARY_PANES
             .iter()
@@ -1432,12 +1520,9 @@ pub struct VisibleTabWindow {
     pub hidden_count: usize,
 }
 
-/// Computes the visible slice `[start_idx, end_idx)` and per-tab logical width for the side-panel
-/// tab bar so that:
-/// 1. Tabs shrink smoothly between `max_tab_w` and `min_tab_w` instead of crushing titles to 1 char.
-/// 2. The active tab (`active_idx`) is ALWAYS inside the visible slice when tabs overflow.
-/// 3. Space for the active tab's concave fillets (`16px`) and the overflow switcher (`36px` when
-///    hidden tabs exist) is budgeted upfront so the `+` new-tab button is NEVER clipped off-screen.
+/// Computes Chrome-aligned single-row tab strip dimensions where ALL open tabs (`0..total_tabs`)
+/// remain directly visible on one horizontal row (`hidden_count == 0`), shrinking smoothly down
+/// to favicon-only width instead of hiding tabs behind an overflow dropdown.
 pub fn compute_visible_tab_window(
     total_tabs: usize,
     active_idx: Option<usize>,
@@ -1445,70 +1530,35 @@ pub fn compute_visible_tab_window(
     max_tab_w: f32,
     min_tab_w: f32,
 ) -> VisibleTabWindow {
-    let safe_max = if max_tab_w.is_finite() && max_tab_w >= 80.0 {
+    let safe_max = if max_tab_w.is_finite() && max_tab_w >= 64.0 {
         max_tab_w
     } else {
-        176.0
+        crate::views::browser::CHROME_TAB_STANDARD_WIDTH_SIDE_PANEL_PX
     };
-    let safe_min = if min_tab_w.is_finite() && min_tab_w >= 72.0 {
-        min_tab_w.min(safe_max)
+    let safe_min_inactive = if min_tab_w.is_finite() && min_tab_w >= 16.0 {
+        min_tab_w
+            .min(crate::views::browser::CHROME_TAB_MIN_INACTIVE_WIDTH_PX)
+            .min(safe_max)
     } else {
-        96.0_f32.min(safe_max)
+        crate::views::browser::CHROME_TAB_MIN_INACTIVE_WIDTH_PX.min(safe_max)
     };
-    if total_tabs == 0 {
-        return VisibleTabWindow {
-            start_idx: 0,
-            end_idx: 0,
-            tab_width_px: safe_max,
-            hidden_count: 0,
-        };
-    }
-    let safe_avail = if avail_width_px.is_finite() && avail_width_px > 0.0 {
-        avail_width_px
-    } else {
-        safe_min + 24.0
-    };
-    let gap_px = 2.0_f32;
-    let active_fillets_px = if active_idx.is_some() { 16.0 } else { 0.0 };
-    let usable_all = (safe_avail - active_fillets_px).max(76.0);
-    let min_needed_all =
-        (total_tabs as f32) * safe_min + (total_tabs.saturating_sub(1) as f32) * gap_px;
-
-    let (visible_count, usable_for_visible) = if min_needed_all <= usable_all {
-        (total_tabs, usable_all)
-    } else {
-        // Reserve 36px for the clickable `▾ +N` overflow tab switcher pill.
-        let overflow_pill_px = 36.0;
-        let usable_with_pill = (usable_all - overflow_pill_px).max(76.0);
-        let fit = (((usable_with_pill + gap_px) / (safe_min + gap_px)).floor() as usize)
-            .max(1)
-            .min(total_tabs);
-        (fit, usable_with_pill)
-    };
-
-    let gaps_total = (visible_count.saturating_sub(1) as f32) * gap_px;
-    let per_tab_raw = (usable_for_visible - gaps_total) / (visible_count as f32);
-    let tab_width_px = if visible_count == 1 {
-        per_tab_raw.clamp(76.0, safe_max)
-    } else {
-        per_tab_raw.clamp(safe_min, safe_max)
-    };
-
-    let (start_idx, end_idx) = if visible_count >= total_tabs {
-        (0, total_tabs)
-    } else if let Some(act) = active_idx.filter(|&i| i < total_tabs) {
-        let end = (act + 1).max(visible_count).min(total_tabs);
-        let start = end.saturating_sub(visible_count);
-        (start, end)
-    } else {
-        (0, visible_count)
-    };
-
+    let layout = crate::views::browser::compute_chrome_tab_strip_layout(
+        crate::views::browser::ChromeTabStripParams {
+            tab_count: total_tabs,
+            active_index: active_idx,
+            available_width_px: avail_width_px,
+            standard_width_px: safe_max,
+            min_active_width_px: crate::views::browser::CHROME_TAB_MIN_ACTIVE_WIDTH_PX
+                .min(safe_max),
+            min_inactive_width_px: safe_min_inactive,
+            locked_tab_width_px: None,
+        },
+    );
     VisibleTabWindow {
-        start_idx,
-        end_idx,
-        tab_width_px,
-        hidden_count: total_tabs.saturating_sub(end_idx.saturating_sub(start_idx)),
+        start_idx: 0,
+        end_idx: total_tabs,
+        tab_width_px: layout.inactive_width_px,
+        hidden_count: 0,
     }
 }
 
@@ -9216,6 +9266,273 @@ impl AppShell {
         self.persist_workspace_tab_session_now(cx);
     }
 
+    /// Activates a specific browser tab inside the active chat's right sidebar in a single
+    /// atomic pass (used by instant `MouseDown` tab clicks and keyboard shortcuts).
+    pub fn select_side_panel_browser_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        self.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
+        self.bot_fusion.side_panel.add_menu_open = false;
+        self.bot_fusion.side_panel.more_menu_open = false;
+        self.bot_fusion.side_panel.tab_overflow_menu_open = false;
+        self.bot_fusion.side_panel.browser_page_menu_open = false;
+        self.bot_fusion.side_panel.active_browser_tab_id = Some(tab_id);
+        self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+    }
+
+    /// Switches to the previous (`offset = -1`) or next (`offset = 1`) browser tab owned by
+    /// the active chat's right sidebar, wrapping cleanly just like Chrome `Ctrl+Tab`.
+    pub fn select_side_panel_browser_tab_by_offset(
+        &mut self,
+        offset: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let detached = self.floating_tabs.detached_browser_tab_ids();
+        let owned: Vec<String> = self
+            .bot_fusion
+            .side_panel
+            .browser_tab_ids
+            .iter()
+            .filter(|id| !detached.contains(*id))
+            .cloned()
+            .collect();
+        if owned.len() <= 1 {
+            return false;
+        }
+        let cur = self
+            .bot_fusion
+            .side_panel
+            .active_browser_tab_id
+            .as_deref()
+            .and_then(|aid| owned.iter().position(|id| id == aid))
+            .unwrap_or(0);
+        let len = owned.len() as isize;
+        let next = ((cur as isize + offset).rem_euclid(len)) as usize;
+        if let Some(target_id) = owned.get(next).cloned() {
+            self.select_side_panel_browser_tab(target_id, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Jumps directly to a 0-based tab index (or last tab for `Cmd/Ctrl+9`) inside the active
+    /// chat's right sidebar browser tabs, mirroring Chrome `Cmd/Ctrl+1..9`.
+    pub fn select_side_panel_browser_tab_by_index(
+        &mut self,
+        target: crate::views::browser::BrowserTabIndexTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let detached = self.floating_tabs.detached_browser_tab_ids();
+        let owned: Vec<String> = self
+            .bot_fusion
+            .side_panel
+            .browser_tab_ids
+            .iter()
+            .filter(|id| !detached.contains(*id))
+            .cloned()
+            .collect();
+        if owned.is_empty() {
+            return false;
+        }
+        let chosen = match target {
+            crate::views::browser::BrowserTabIndexTarget::Index(idx) => owned.get(idx).cloned(),
+            crate::views::browser::BrowserTabIndexTarget::Last => owned.last().cloned(),
+        };
+        if let Some(target_id) = chosen {
+            self.select_side_panel_browser_tab(target_id, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Reorders a browser tab within the active chat's right sidebar strip (Chrome drag-to-reorder).
+    pub fn reorder_side_panel_browser_tab(
+        &mut self,
+        from_id: &str,
+        to_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.bot_fusion.side_panel.reorder_browser_tab(from_id, to_id) {
+            return;
+        }
+        if let Some(ref bw) = self.browser_workspace {
+            let from_owned = from_id.to_string();
+            let to_owned = to_id.to_string();
+            bw.update(cx, |w, wcx| {
+                if let Some(to_idx) = w.session.tabs.iter().position(|t| t.id == to_owned) {
+                    w.move_tab(&from_owned, to_idx, wcx);
+                }
+            });
+        }
+        self.sync_side_browser_pane_from_workspace(cx);
+        self.persist_workspace_tab_session_now(cx);
+        cx.notify();
+    }
+
+    /// Opens a new browser tab immediately to the right of `after_tab_id` (Chrome context menu).
+    pub fn open_new_browser_tab_after_in_side_panel(
+        &mut self,
+        after_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
+        self.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
+        self.bot_fusion.side_panel.add_menu_open = false;
+        self.bot_fusion.side_panel.more_menu_open = false;
+        self.bot_fusion.side_panel.tab_overflow_menu_open = false;
+        self.bot_fusion.side_panel.browser_page_menu_open = false;
+        let bw = self.ensure_browser_workspace_background(cx);
+        let after_owned = after_tab_id.to_string();
+        let new_id = bw.update(cx, |w, wcx| {
+            w.open_new_tab(None, Some(after_owned), false, None, wcx)
+                .ok()
+        });
+        if let Some(ref tid) = new_id {
+            self.bot_fusion.side_panel.register_browser_tab_after(
+                tid.clone(),
+                Some(after_tab_id),
+                true,
+            );
+            self.bot_browser.browser_registry.set_tab_visibility(
+                tid.clone(),
+                active_cid.map(|c| c as i64),
+                false,
+            );
+            self.sync_floating_counts_to_sidebar(cx);
+            self.persist_workspace_tab_session_now(cx);
+        }
+        self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+    }
+
+    /// Duplicates `tab_id` right next to itself inside the active chat's right sidebar (Chrome context menu).
+    pub fn duplicate_side_panel_browser_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
+        self.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
+        let bw = self.ensure_browser_workspace_background(cx);
+        let source_id = tab_id.to_string();
+        let dup_id = bw.update(cx, |w, wcx| {
+            let new_id = w.session.duplicate_tab(&source_id).ok()?;
+            let _ = w.activate_tab(&new_id, wcx);
+            Some(new_id)
+        });
+        if let Some(ref tid) = dup_id {
+            self.bot_fusion.side_panel.register_browser_tab_after(
+                tid.clone(),
+                Some(tab_id),
+                true,
+            );
+            self.bot_browser.browser_registry.set_tab_visibility(
+                tid.clone(),
+                active_cid.map(|c| c as i64),
+                false,
+            );
+            self.sync_floating_counts_to_sidebar(cx);
+            self.persist_workspace_tab_session_now(cx);
+        }
+        self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+    }
+
+    /// Closes every browser tab in the active chat's right sidebar except `keep_tab_id`.
+    pub fn close_other_side_panel_browser_tabs(
+        &mut self,
+        keep_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
+        self.bot_fusion.side_panel.closing_locked_tab_width_px = None;
+        let to_close: Vec<String> = self
+            .bot_fusion
+            .side_panel
+            .browser_tab_ids
+            .iter()
+            .filter(|id| id.as_str() != keep_tab_id)
+            .cloned()
+            .collect();
+        if to_close.is_empty() {
+            cx.notify();
+            return;
+        }
+        for tid in &to_close {
+            self.bot_fusion.side_panel.remove_browser_tab(tid);
+            self.bot_browser.browser_registry.clear_tab_visibility(tid);
+        }
+        self.bot_fusion.side_panel.active_browser_tab_id = Some(keep_tab_id.to_string());
+        if let Some(ref bw) = self.browser_workspace {
+            let keep_owned = keep_tab_id.to_string();
+            bw.update(cx, |w, wcx| {
+                w.close_tabs(&to_close, wcx);
+                for tid in &to_close {
+                    w.tab_text_snapshots.remove(tid);
+                }
+                w.activate_tab(&keep_owned, wcx);
+                w.notify_surface_view_transition(wcx);
+            });
+        }
+        self.sync_side_browser_pane_from_workspace(cx);
+        self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        self.persist_workspace_tab_session_now(cx);
+        cx.notify();
+    }
+
+    /// Closes all browser tabs to the right of `anchor_tab_id` in the active chat's right sidebar.
+    pub fn close_side_panel_browser_tabs_to_right(
+        &mut self,
+        anchor_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
+        self.bot_fusion.side_panel.closing_locked_tab_width_px = None;
+        let Some(pos) = self
+            .bot_fusion
+            .side_panel
+            .browser_tab_ids
+            .iter()
+            .position(|id| id == anchor_tab_id)
+        else {
+            cx.notify();
+            return;
+        };
+        let to_close: Vec<String> = self
+            .bot_fusion
+            .side_panel
+            .browser_tab_ids
+            .iter()
+            .skip(pos + 1)
+            .cloned()
+            .collect();
+        if to_close.is_empty() {
+            cx.notify();
+            return;
+        }
+        for tid in &to_close {
+            self.bot_fusion.side_panel.remove_browser_tab(tid);
+            self.bot_browser.browser_registry.clear_tab_visibility(tid);
+        }
+        let next_active = self
+            .bot_fusion
+            .side_panel
+            .active_browser_tab_id
+            .clone()
+            .or_else(|| Some(anchor_tab_id.to_string()));
+        if let Some(ref bw) = self.browser_workspace {
+            let next_clone = next_active.clone();
+            bw.update(cx, |w, wcx| {
+                w.close_tabs(&to_close, wcx);
+                for tid in &to_close {
+                    w.tab_text_snapshots.remove(tid);
+                }
+                if let Some(ref next_id) = next_clone {
+                    w.activate_tab(next_id, wcx);
+                    w.notify_surface_view_transition(wcx);
+                }
+            });
+        }
+        self.sync_side_browser_pane_from_workspace(cx);
+        self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        self.persist_workspace_tab_session_now(cx);
+        cx.notify();
+    }
+
     /// Closes a single browser tab owned by the active chat's right sidebar without ever
     /// exposing or activating another bot's browser tabs.
     pub fn close_side_panel_browser_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
@@ -9232,6 +9549,7 @@ impl AppShell {
                 w.tab_text_snapshots.remove(&tid_owned);
                 if let Some(ref next_id) = next_clone {
                     w.activate_tab(next_id, wcx);
+                    w.notify_surface_view_transition(wcx);
                 } else {
                     w.set_side_panel_preview_active(false, wcx);
                 }
@@ -9243,6 +9561,7 @@ impl AppShell {
                 .close_tab(SidePanelPaneKind::Browser);
             self.bot_fusion.side_panel.browser_address_focused = false;
             self.bot_fusion.side_panel.browser_page_menu_open = false;
+            self.bot_fusion.side_panel.closing_locked_tab_width_px = None;
         }
         self.sync_side_browser_pane_from_workspace(cx);
         self.sync_unified_side_panel_flags(cx);
@@ -10950,6 +11269,9 @@ impl AppShell {
         self.bot_fusion.side_panel.add_menu_open = false;
         self.bot_fusion.side_panel.more_menu_open = false;
         self.bot_fusion.side_panel.tab_overflow_menu_open = false;
+        self.bot_fusion.side_panel.hovered_header_tab_key = None;
+        self.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
+        self.bot_fusion.side_panel.closing_locked_tab_width_px = None;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
         self.bot_fusion.side_panel.new_tab_search_focused = false;
         self.bot_fusion.side_panel.browser_address_focused = false;
@@ -11659,6 +11981,10 @@ impl AppShell {
         }
         if self.bot_fusion.side_panel.browser_page_menu_open {
             self.bot_fusion.side_panel.browser_page_menu_open = false;
+            closed = true;
+        }
+        if self.bot_fusion.side_panel.header_tab_context_menu_browser_id.is_some() {
+            self.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
             closed = true;
         }
         closed
@@ -12724,7 +13050,13 @@ impl AppShell {
         let has_split = self.bot_fusion.side_panel.split_bottom_pane.is_some();
         let add_open = self.bot_fusion.side_panel.add_menu_open;
         let more_open = self.bot_fusion.side_panel.more_menu_open;
-        let overflow_open = self.bot_fusion.side_panel.tab_overflow_menu_open;
+        let hovered_tab_key = self.bot_fusion.side_panel.hovered_header_tab_key.clone();
+        let tab_ctx_menu_browser_id = self
+            .bot_fusion
+            .side_panel
+            .header_tab_context_menu_browser_id
+            .clone();
+        let locked_tab_w = self.bot_fusion.side_panel.closing_locked_tab_width_px;
         let has_tabs = hdr_layout.more_btn_visible
             || !miniapp_tabs.is_empty()
             || !custom_tabs.is_empty()
@@ -12749,30 +13081,32 @@ impl AppShell {
                     .find(|id| !detached_browser_ids.contains(*id))
                     .cloned()
             });
-        let browser_header_tabs: Vec<(String, String, bool, bool, String)> = if browser_pane_open {
-            self.browser_workspace
-                .as_ref()
-                .map(|bw| {
-                    let r = bw.read(cx);
-                    owned_browser_ids
-                        .iter()
-                        .filter(|id| !detached_browser_ids.contains(*id))
-                        .filter_map(|id| r.session.tab_by_id(id))
-                        .map(|t| {
-                            (
-                                t.id.clone(),
-                                t.display_title(is_zh),
-                                owned_active_browser_id.as_deref() == Some(t.id.as_str()),
-                                t.loading,
-                                t.url.clone(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let browser_header_tabs: Vec<(String, String, bool, bool, String, Option<u16>)> =
+            if browser_pane_open {
+                self.browser_workspace
+                    .as_ref()
+                    .map(|bw| {
+                        let r = bw.read(cx);
+                        owned_browser_ids
+                            .iter()
+                            .filter(|id| !detached_browser_ids.contains(*id))
+                            .filter_map(|id| r.session.tab_by_id(id))
+                            .map(|t| {
+                                (
+                                    t.id.clone(),
+                                    t.display_title(is_zh),
+                                    owned_active_browser_id.as_deref() == Some(t.id.as_str()),
+                                    t.loading,
+                                    t.url.clone(),
+                                    t.profile_hue,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
         let showing_bot = maximized && self.bot_fusion.side_panel.full_view_showing_bot;
 
@@ -12796,6 +13130,7 @@ impl AppShell {
                 title: String,
                 url: String,
                 loading: bool,
+                profile_hue: Option<u16>,
                 grouped_count: usize,
                 close_whole_pane: bool,
                 is_active: bool,
@@ -12825,6 +13160,16 @@ impl AppShell {
             fn is_real_tab(&self) -> bool {
                 !matches!(self, Self::NewTab { .. })
             }
+
+            fn stable_key(&self) -> String {
+                match self {
+                    Self::MiniApp { id, .. } => format!("miniapp:{id}"),
+                    Self::Custom { id, .. } => format!("custom:{id}"),
+                    Self::BrowserPage { tab_id, .. } => format!("browser:{tab_id}"),
+                    Self::Pane { pane, .. } => format!("pane:{}", pane.as_str()),
+                    Self::NewTab { .. } => "new-tab".to_string(),
+                }
+            }
         }
 
         let mut header_tabs: Vec<UnifiedHeaderTab> = Vec::new();
@@ -12850,7 +13195,9 @@ impl AppShell {
         for pane in open_tabs.iter().copied() {
             if pane == SidePanelPaneKind::Browser && !browser_header_tabs.is_empty() {
                 if page_tabs_shown {
-                    for (btab_id, btitle, bis_selected, bloading, burl) in &browser_header_tabs {
+                    for (btab_id, btitle, bis_selected, bloading, burl, bhue) in
+                        &browser_header_tabs
+                    {
                         let is_active = !showing_bot
                             && active_top == Some(SidePanelPaneKind::Browser)
                             && *bis_selected;
@@ -12859,15 +13206,17 @@ impl AppShell {
                             title: btitle.clone(),
                             url: burl.clone(),
                             loading: *bloading,
+                            profile_hue: *bhue,
                             grouped_count: 1,
                             close_whole_pane: false,
                             is_active,
                         });
                     }
-                } else if let Some((btab_id, btitle, _, bloading, burl)) = browser_header_tabs
-                    .iter()
-                    .find(|(_, _, sel, _, _)| *sel)
-                    .or_else(|| browser_header_tabs.first())
+                } else if let Some((btab_id, btitle, _, bloading, burl, bhue)) =
+                    browser_header_tabs
+                        .iter()
+                        .find(|(_, _, sel, _, _, _)| *sel)
+                        .or_else(|| browser_header_tabs.first())
                 {
                     let is_active = !showing_bot && active_top == Some(SidePanelPaneKind::Browser);
                     header_tabs.push(UnifiedHeaderTab::BrowserPage {
@@ -12875,6 +13224,7 @@ impl AppShell {
                         title: btitle.clone(),
                         url: burl.clone(),
                         loading: *bloading,
+                        profile_hue: *bhue,
                         grouped_count: browser_header_tabs.len(),
                         close_whole_pane: true,
                         is_active,
@@ -12909,42 +13259,62 @@ impl AppShell {
         let real_open_tabs_count = header_tabs.iter().filter(|t| t.is_real_tab()).count();
         let show_hdr_more = has_tabs && !maximized;
 
+        let tab_count = header_tabs.len();
         let active_tab_idx = header_tabs.iter().position(|t| t.is_active());
-        let left_prefix_w = if maximized { 186.0 } else { 24.0 };
+        let hovered_tab_idx = hovered_tab_key
+            .as_deref()
+            .and_then(|hk| header_tabs.iter().position(|t| t.stable_key() == hk));
+
+        // Budget the exact horizontal space for ALL tabs on one Chrome row (zero overflow hiding).
+        let left_prefix_w = if maximized { 176.0 } else { 20.0 };
         let right_actions_w = if maximized {
             126.0
         } else if show_hdr_more {
-            96.0
+            94.0
         } else {
             64.0
         };
-        let add_btn_reserve_w = 34.0;
+        // Reserve 8px left fillet breathing room + 36px for the trailing circular `+` NTB.
+        let fillet_and_ntb_reserve_w = 44.0;
         let avail_tabs_w =
-            (width_px - left_prefix_w - right_actions_w - add_btn_reserve_w).max(96.0);
-        let tab_win = compute_visible_tab_window(
-            header_tabs.len(),
-            active_tab_idx,
-            avail_tabs_w,
-            if maximized { 196.0 } else { 176.0 },
-            96.0,
+            (width_px - left_prefix_w - right_actions_w - fillet_and_ntb_reserve_w).max(64.0);
+        let strip_layout = crate::views::browser::compute_chrome_tab_strip_layout(
+            crate::views::browser::ChromeTabStripParams::for_side_panel(
+                tab_count,
+                active_tab_idx,
+                avail_tabs_w,
+                maximized,
+                locked_tab_w,
+            ),
         );
-        let tab_w = tab_win.tab_width_px;
-        let show_overflow_pill = tab_win.hidden_count > 0;
+        let lock_width_on_close = strip_layout.inactive_width_px;
 
         let mut tabs_row = div()
             .id("openbot-sidepanel-header-tabs")
             .flex_1()
             .min_w(px(0.0))
             .h_full()
+            .pl(px(crate::views::browser::CHROME_TAB_FILLET_RADIUS_PX))
             .flex()
             .items_end()
-            .gap(px(2.0))
             .overflow_hidden()
+            .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+                if !*hovering {
+                    let changed = this.bot_fusion.side_panel.hovered_header_tab_key.take().is_some()
+                        || this
+                            .bot_fusion
+                            .side_panel
+                            .closing_locked_tab_width_px
+                            .take()
+                            .is_some();
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            }))
             .drag_over::<TabDragPayload>(move |style, payload: &TabDragPayload, _, _| {
                 if matches!(payload.source, TabDragSource::FloatingWindow { .. }) {
-                    style
-                        .bg(rgba(0x4C8DFF24))
-                        .rounded(px(6.0))
+                    style.bg(rgba(0x4C8DFF24)).rounded(px(6.0))
                 } else {
                     style
                 }
@@ -12953,47 +13323,71 @@ impl AppShell {
                 this.handle_drop_tab_to_side_panel(payload.clone(), cx);
             }));
 
-        for (vidx, item) in header_tabs[tab_win.start_idx..tab_win.end_idx]
-            .iter()
-            .enumerate()
-        {
-            let abs_idx = tab_win.start_idx + vidx;
-            let (is_active, tab_el): (bool, AnyElement) = match item {
+        let chrome_hover_bg = ob.bg_control_hover();
+        let chrome_divider_color = ob.border_strong_hairline();
+
+        for (idx, item) in header_tabs.iter().enumerate() {
+            let tab_key = item.stable_key();
+            let tab_hash = crate::views::browser::stable_tab_element_id_hash(&tab_key);
+            let is_active = item.is_active();
+            let is_hovered = hovered_tab_idx == Some(idx);
+            let tab_w = strip_layout.width_for(idx);
+            let policy = crate::views::browser::compute_chrome_tab_content_policy(
+                tab_w, is_active, is_hovered, true,
+            );
+            let show_divider = crate::views::browser::should_show_chrome_tab_trailing_divider(
+                idx,
+                tab_count,
+                active_tab_idx,
+                hovered_tab_idx,
+            );
+            let tab_key_hover = tab_key.clone();
+
+            let (
+                tooltip_title,
+                tooltip_subtitle,
+                icon_el,
+                label_text,
+                badge_count,
+                profile_accent_color,
+                tab_unavailable,
+                drag_payload_opt,
+                browser_drop_target_id,
+            ): (
+                String,
+                String,
+                AnyElement,
+                String,
+                usize,
+                Option<Rgba>,
+                bool,
+                Option<TabDragPayload>,
+                Option<String>,
+            ) = match item {
                 UnifiedHeaderTab::MiniApp {
                     id,
                     title,
                     bot_username,
                     is_plugin,
-                    is_active,
+                    ..
                 } => {
-                    let is_active = *is_active;
-                    let is_plugin = *is_plugin;
-                    let mid_sel = id.clone();
-                    let mid_close = id.clone();
-                    let tab_badge = if is_plugin {
+                    let tab_badge = if *is_plugin {
                         tr_str(&lang, "插件", "Plugin")
                     } else {
                         tr_str(&lang, "小程序", "Mini App")
                     };
-                    let drag_payload = TabDragPayload {
-                        source: TabDragSource::SidePanelMiniApp {
-                            instance_id: id.clone(),
-                        },
-                        title: title.clone(),
-                        subtitle:
-                            crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
-                                bot_username,
-                            )
-                            .map(|h| format!("@{h}"))
-                            .unwrap_or_default(),
-                        badge: tab_badge.to_string(),
-                    };
-                    let tab_icon = if is_plugin {
+                    let subtitle =
+                        crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                            bot_username,
+                        )
+                        .map(|h| format!("@{h}"))
+                        .unwrap_or_else(|| tab_badge.to_string());
+                    let tab_icon = if *is_plugin {
                         IconName::MarketplacePlug
                     } else {
                         IconName::HubAppStore
                     };
-                    let tab_icon_color = if is_plugin {
+                    let tab_icon_color = if *is_plugin {
                         if is_active {
                             rgba(0x16A34AFF)
                         } else {
@@ -13004,112 +13398,35 @@ impl AppShell {
                     } else {
                         ob.text_muted()
                     };
-                    let el = div()
-                        .id(("openbot-sp-miniapp-tab", abs_idx))
-                        .cursor_pointer()
-                        .h(px(if is_active { 32.0 } else { 28.0 }))
-                        .w(px(tab_w))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .mb(px(if is_active { 0.0 } else { 5.0 }))
-                        .when(is_active, |el| {
-                            el.rounded_t(px(8.0))
-                                .bg(ob.bg_canvas())
-                                .border_t_1()
-                                .border_l_1()
-                                .border_r_1()
-                                .border_color(ob.border_hairline())
-                        })
-                        .when(!is_active, |el| {
-                            el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(5.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_side_panel_miniapp_tab(mid_sel.clone(), cx);
-                        }))
-                        .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                            cx.new(|_| TabDragGhostView::from_payload(payload))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(tg_icon_rgba(tab_icon, 13.0, tab_icon_color)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_active {
-                                            ob.text_primary()
-                                        } else {
-                                            ob.text_secondary()
-                                        })
-                                        .child(title.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("openbot-sp-miniapp-tab-close", abs_idx))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded_full()
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_side_panel_miniapp_tab(mid_close.clone(), cx);
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Close,
-                                    10.0,
-                                    ob.text_muted(),
-                                )),
-                        )
-                        .into_any_element();
-                    (is_active, el)
+                    let drag = TabDragPayload {
+                        source: TabDragSource::SidePanelMiniApp {
+                            instance_id: id.clone(),
+                        },
+                        title: title.clone(),
+                        subtitle: subtitle.clone(),
+                        badge: tab_badge.to_string(),
+                    };
+                    (
+                        title.clone(),
+                        subtitle,
+                        tg_icon_rgba(tab_icon, 14.0, tab_icon_color).into_any_element(),
+                        title.clone(),
+                        0,
+                        None,
+                        false,
+                        Some(drag),
+                        None,
+                    )
                 }
                 UnifiedHeaderTab::Custom {
-                    id,
-                    kind,
-                    title,
-                    is_active,
+                    id, kind, title, ..
                 } => {
-                    let is_active = *is_active;
-                    let ckind = *kind;
-                    let cid_sel = id.clone();
-                    let cid_close = id.clone();
-                    let ctab_badge = match ckind {
+                    let ctab_badge = match kind {
                         WorkspaceCustomTabKind::Page => tr_str(&lang, "页面", "Page"),
                         WorkspaceCustomTabKind::Terminal => tr_str(&lang, "终端", "Terminal"),
                         WorkspaceCustomTabKind::Presentation => tr_str(&lang, "演示", "Deck"),
                     };
-                    let drag_payload = TabDragPayload {
+                    let drag = TabDragPayload {
                         source: TabDragSource::SidePanelCustomTab {
                             tab_id: id.clone(),
                         },
@@ -13117,478 +13434,494 @@ impl AppShell {
                         subtitle: String::new(),
                         badge: ctab_badge.to_string(),
                     };
-                    let el = div()
-                        .id(("openbot-sp-custom-tab", abs_idx))
-                        .cursor_pointer()
-                        .h(px(if is_active { 32.0 } else { 28.0 }))
-                        .w(px(tab_w))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .mb(px(if is_active { 0.0 } else { 5.0 }))
-                        .when(is_active, |el| {
-                            el.rounded_t(px(8.0))
-                                .bg(ob.bg_canvas())
-                                .border_t_1()
-                                .border_l_1()
-                                .border_r_1()
-                                .border_color(ob.border_hairline())
-                        })
-                        .when(!is_active, |el| {
-                            el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(5.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_side_panel_custom_tab(cid_sel.clone(), cx);
-                        }))
-                        .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                            cx.new(|_| TabDragGhostView::from_payload(payload))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(openbot_stage_icon(
-                                            ckind.stage_icon(),
-                                            13.0,
-                                            if is_active {
-                                                ob.text_primary()
-                                            } else {
-                                                ob.text_muted()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_active {
-                                            ob.text_primary()
-                                        } else {
-                                            ob.text_secondary()
-                                        })
-                                        .child(title.clone()),
-                                ),
+                    (
+                        title.clone(),
+                        ctab_badge.to_string(),
+                        openbot_stage_icon(
+                            kind.stage_icon(),
+                            14.0,
+                            if is_active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            },
                         )
-                        .child(
-                            div()
-                                .id(("openbot-sp-custom-tab-close", abs_idx))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded_full()
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_side_panel_custom_tab(cid_close.clone(), cx);
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Close,
-                                    10.0,
-                                    ob.text_muted(),
-                                )),
-                        )
-                        .into_any_element();
-                    (is_active, el)
+                        .into_any_element(),
+                        title.clone(),
+                        0,
+                        None,
+                        false,
+                        Some(drag),
+                        None,
+                    )
                 }
                 UnifiedHeaderTab::BrowserPage {
                     tab_id,
                     title,
                     url,
                     loading,
+                    profile_hue,
                     grouped_count,
-                    close_whole_pane,
-                    is_active,
+                    ..
                 } => {
-                    let is_active = *is_active;
-                    let bloading = *loading;
-                    let grouped_count = *grouped_count;
-                    let close_whole_pane = *close_whole_pane;
-                    let tid_open = tab_id.clone();
-                    let tid_close = tab_id.clone();
-                    let drag_payload = TabDragPayload {
+                    let host = browser_compact_host_label(url);
+                    let drag = TabDragPayload {
                         source: TabDragSource::SidePanelBrowserTab {
                             tab_id: tab_id.clone(),
                         },
                         title: title.clone(),
-                        subtitle: browser_compact_host_label(url),
+                        subtitle: host.clone(),
                         badge: tr_str(&lang, "网页", "Web").to_string(),
                     };
-                    let el = div()
-                        .id(("openbot-sp-browser-page-tab", abs_idx))
-                        .cursor_pointer()
-                        .h(px(if is_active { 32.0 } else { 28.0 }))
-                        .w(px(tab_w))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .mb(px(if is_active { 0.0 } else { 5.0 }))
-                        .when(is_active, |el| {
-                            el.rounded_t(px(8.0))
-                                .bg(ob.bg_canvas())
-                                .border_t_1()
-                                .border_l_1()
-                                .border_r_1()
-                                .border_color(ob.border_hairline())
-                        })
-                        .when(!is_active, |el| {
-                            el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(5.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.bot_fusion.side_panel.active_browser_tab_id =
-                                Some(tid_open.clone());
-                            this.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
-                            let bw = this.ensure_browser_workspace_background(cx);
-                            bw.update(cx, |w, wcx| {
-                                w.activate_tab(&tid_open, wcx);
-                            });
-                            this.sync_side_browser_pane_from_workspace(cx);
-                        }))
-                        .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                            cx.new(|_| TabDragGhostView::from_payload(payload))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(crate::views::browser::openbot_browser_icon(
-                                            if bloading {
-                                                crate::views::browser::OpenBotBrowserIcon::LoaderSpin
-                                            } else {
-                                                crate::views::browser::OpenBotBrowserIcon::Globe2
-                                            },
-                                            13.0,
-                                            if is_active {
-                                                ob.text_primary()
-                                            } else {
-                                                ob.text_muted()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_active {
-                                            ob.text_primary()
-                                        } else {
-                                            ob.text_secondary()
-                                        })
-                                        .child(title.clone()),
-                                )
-                                .when(grouped_count > 1, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(4.5))
-                                            .h(px(16.0))
-                                            .rounded_full()
-                                            .bg(ob.bg_control())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(ob.text_muted())
-                                            .child(format!("{grouped_count}")),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(("openbot-sp-browser-page-tab-close", abs_idx))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded_full()
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if close_whole_pane {
-                                            this.close_unified_side_panel_tab(
-                                                SidePanelPaneKind::Browser,
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        this.close_side_panel_browser_tab(&tid_close, cx);
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Close,
-                                    10.0,
-                                    ob.text_muted(),
-                                )),
-                        )
-                        .into_any_element();
-                    (is_active, el)
+                    let accent_col = profile_hue
+                        .map(|hue| crate::views::browser::browser_profile_hue_color(hue, &ob));
+                    (
+                        title.clone(),
+                        host,
+                        crate::views::browser::openbot_browser_icon(
+                            if *loading {
+                                crate::views::browser::OpenBotBrowserIcon::LoaderSpin
+                            } else {
+                                crate::views::browser::OpenBotBrowserIcon::Globe2
+                            },
+                            14.0,
+                            if is_active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            },
+                        ),
+                        title.clone(),
+                        if *grouped_count > 1 {
+                            *grouped_count
+                        } else {
+                            0
+                        },
+                        accent_col,
+                        false,
+                        Some(drag),
+                        Some(tab_id.clone()),
+                    )
                 }
                 UnifiedHeaderTab::Pane {
                     pane,
                     label,
                     unavailable,
-                    is_active,
+                    ..
                 } => {
-                    let pane = *pane;
-                    let is_active = *is_active;
-                    let tab_unavailable = *unavailable;
-                    let pane_drag_payload = TabDragPayload {
-                        source: TabDragSource::SidePanelPane { pane },
+                    let drag = TabDragPayload {
+                        source: TabDragSource::SidePanelPane { pane: *pane },
                         title: label.clone(),
                         subtitle: String::new(),
                         badge: pane.localized_tab_label(target, is_zh).to_string(),
                     };
-                    let el = div()
-                        .id(("openbot-sp-tab", abs_idx))
-                        .cursor_pointer()
-                        .h(px(if is_active { 32.0 } else { 28.0 }))
-                        .w(px(tab_w))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .mb(px(if is_active { 0.0 } else { 5.0 }))
-                        .when(tab_unavailable, |el| el.opacity(0.55))
-                        .when(is_active, |el| {
-                            el.rounded_t(px(8.0))
-                                .bg(ob.bg_canvas())
-                                .border_t_1()
-                                .border_l_1()
-                                .border_r_1()
-                                .border_color(ob.border_hairline())
-                        })
-                        .when(!is_active, |el| {
-                            el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(5.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_unified_side_panel_pane(pane, cx);
-                        }))
-                        .on_drag(pane_drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                            cx.new(|_| TabDragGhostView::from_payload(payload))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(tg_icon_rgba(
-                                            pane.icon(),
-                                            13.0,
-                                            if is_active {
-                                                ob.text_primary()
-                                            } else {
-                                                ob.text_muted()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_active {
-                                            ob.text_primary()
-                                        } else {
-                                            ob.text_secondary()
-                                        })
-                                        .child(label.clone()),
-                                )
-                                .when(tab_unavailable, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(4.0))
-                                            .rounded(px(4.0))
-                                            .bg(ob.bg_control())
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ob.warning())
-                                            .child("!"),
-                                    )
-                                }),
+                    (
+                        label.clone(),
+                        String::new(),
+                        tg_icon_rgba(
+                            pane.icon(),
+                            14.0,
+                            if is_active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            },
                         )
-                        .child(
+                        .into_any_element(),
+                        label.clone(),
+                        0,
+                        None,
+                        *unavailable,
+                        Some(drag),
+                        None,
+                    )
+                }
+                UnifiedHeaderTab::NewTab { .. } => {
+                    let label = tr_str(&lang, "新标签页", "New Tab").to_string();
+                    (
+                        label.clone(),
+                        String::new(),
+                        openbot_stage_icon(
+                            OpenBotStageIcon::Plus,
+                            13.0,
+                            if is_active {
+                                ob.text_secondary()
+                            } else {
+                                ob.text_muted()
+                            },
+                        )
+                        .into_any_element(),
+                        label,
+                        0,
+                        None,
+                        false,
+                        None,
+                        None,
+                    )
+                }
+            };
+
+            let item_activate = item.clone();
+            let item_mid_close = item.clone();
+            let item_btn_close = item.clone();
+            let item_right_ctx = item.clone();
+            let ob_tooltip = ob.clone();
+            let drop_accent = ob.accent();
+
+            // Consistent Chrome tab slot container (identical tree depth across active/inactive
+            // states so GPUI preserves element state during MouseDown activation & drag).
+            let mut tab_el = div()
+                .id(("openbot-sp-chrome-tab", tab_hash))
+                .relative()
+                .cursor_pointer()
+                .w(px(tab_w))
+                .flex_shrink_0()
+                .h(px(if is_active {
+                    crate::views::browser::CHROME_TAB_ACTIVE_HEIGHT_PX
+                } else {
+                    crate::views::browser::CHROME_TAB_INACTIVE_HEIGHT_PX
+                }))
+                .mb(px(if is_active { 0.0 } else { 4.0 }))
+                .px(px(policy.horizontal_padding_px))
+                .when(tab_unavailable, |el| el.opacity(0.55))
+                .when(is_active, |el| {
+                    el.rounded_t(px(crate::views::browser::CHROME_TAB_TOP_RADIUS_PX))
+                        .bg(ob.bg_canvas())
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(ob.border_hairline())
+                })
+                .when(!is_active, |el| {
+                    el.rounded(px(8.0)).bg(if is_hovered {
+                        chrome_hover_bg
+                    } else {
+                        Rgba::default()
+                    })
+                })
+                .flex()
+                .items_center()
+                .when(policy.center_single_item, |el| el.justify_center())
+                .when(!policy.center_single_item, |el| el.justify_between())
+                .gap(px(policy.content_gap_px))
+                .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                    if *hovering {
+                        if this
+                            .bot_fusion
+                            .side_panel
+                            .hovered_header_tab_key
+                            .as_deref()
+                            != Some(tab_key_hover.as_str())
+                        {
+                            this.bot_fusion.side_panel.hovered_header_tab_key =
+                                Some(tab_key_hover.clone());
+                            cx.notify();
+                        }
+                    } else if this
+                        .bot_fusion
+                        .side_panel
+                        .hovered_header_tab_key
+                        .as_deref()
+                        == Some(tab_key_hover.as_str())
+                    {
+                        this.bot_fusion.side_panel.hovered_header_tab_key = None;
+                        cx.notify();
+                    }
+                }))
+                .tooltip(move |_window, cx| {
+                    let t = tooltip_title.clone();
+                    let s = tooltip_subtitle.clone();
+                    let ob_c = ob_tooltip.clone();
+                    cx.new(|_| crate::views::browser::ChromeTabHoverCardView::new(t, s, &ob_c))
+                        .into()
+                })
+                // Exact Chrome behavior: activate/switch IMMEDIATELY on Left MouseDown so
+                // sub-2px trackpad movement NEVER swallows tab switching into an accidental drag.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        match &item_activate {
+                            UnifiedHeaderTab::MiniApp { id, .. } => {
+                                this.select_side_panel_miniapp_tab(id.clone(), cx);
+                            }
+                            UnifiedHeaderTab::Custom { id, .. } => {
+                                this.select_side_panel_custom_tab(id.clone(), cx);
+                            }
+                            UnifiedHeaderTab::BrowserPage { tab_id, .. } => {
+                                this.select_side_panel_browser_tab(tab_id.clone(), cx);
+                            }
+                            UnifiedHeaderTab::Pane { pane, .. } => {
+                                this.open_unified_side_panel_pane(*pane, cx);
+                            }
+                            UnifiedHeaderTab::NewTab { .. } => {
+                                this.switch_full_view_to_tabs(cx);
+                            }
+                        }
+                    }),
+                )
+                // Exact Chrome behavior: Middle-click closes any tab immediately.
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.bot_fusion.side_panel.closing_locked_tab_width_px =
+                            Some(lock_width_on_close);
+                        match &item_mid_close {
+                            UnifiedHeaderTab::MiniApp { id, .. } => {
+                                this.close_side_panel_miniapp_tab(id.clone(), cx);
+                            }
+                            UnifiedHeaderTab::Custom { id, .. } => {
+                                this.close_side_panel_custom_tab(id.clone(), cx);
+                            }
+                            UnifiedHeaderTab::BrowserPage {
+                                tab_id,
+                                close_whole_pane,
+                                ..
+                            } => {
+                                if *close_whole_pane {
+                                    this.close_unified_side_panel_tab(
+                                        SidePanelPaneKind::Browser,
+                                        cx,
+                                    );
+                                } else {
+                                    this.close_side_panel_browser_tab(tab_id, cx);
+                                }
+                            }
+                            UnifiedHeaderTab::Pane { pane, .. } => {
+                                this.close_unified_side_panel_tab(*pane, cx);
+                            }
+                            UnifiedHeaderTab::NewTab { .. } => {
+                                if let Some(last_m) = this
+                                    .bot_fusion
+                                    .side_panel
+                                    .miniapp_tabs
+                                    .last()
+                                    .map(|t| t.instance_id.clone())
+                                {
+                                    this.select_side_panel_miniapp_tab(last_m, cx);
+                                } else if let Some(last_c) = this
+                                    .bot_fusion
+                                    .side_panel
+                                    .custom_tabs
+                                    .last()
+                                    .map(|t| t.id.clone())
+                                {
+                                    this.select_side_panel_custom_tab(last_c, cx);
+                                } else if let Some(last_p) =
+                                    this.bot_fusion.side_panel.open_tabs.last().copied()
+                                {
+                                    this.open_unified_side_panel_pane(last_p, cx);
+                                } else {
+                                    this.close_unified_side_panel(cx);
+                                }
+                            }
+                        }
+                    }),
+                )
+                // Chrome right-click tab context menu on browser tabs.
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        if let UnifiedHeaderTab::BrowserPage { tab_id, .. } = &item_right_ctx {
+                            cx.stop_propagation();
+                            this.bot_fusion.side_panel.add_menu_open = false;
+                            this.bot_fusion.side_panel.more_menu_open = false;
+                            this.bot_fusion.side_panel.tab_overflow_menu_open = false;
+                            this.bot_fusion.side_panel.browser_page_menu_open = false;
+                            this.bot_fusion.side_panel.header_tab_context_menu_browser_id =
+                                Some(tab_id.clone());
+                            cx.notify();
+                        }
+                    }),
+                );
+
+            if let Some(drag_payload) = drag_payload_opt {
+                tab_el = tab_el.on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                    cx.new(|_| TabDragGhostView::from_payload(payload))
+                });
+            }
+
+            if let Some(target_browser_id) = browser_drop_target_id {
+                let target_for_drag = target_browser_id.clone();
+                let target_for_drop = target_browser_id;
+                tab_el = tab_el
+                    .drag_over::<TabDragPayload>(move |style, payload: &TabDragPayload, _, _| {
+                        if let TabDragSource::SidePanelBrowserTab { ref tab_id } = payload.source {
+                            if tab_id != &target_for_drag {
+                                return style.border_l_2().border_color(drop_accent);
+                            }
+                        }
+                        style
+                    })
+                    .on_drop::<TabDragPayload>(cx.listener(
+                        move |this, payload: &TabDragPayload, _, cx| {
+                            if let TabDragSource::SidePanelBrowserTab { ref tab_id } =
+                                payload.source
+                            {
+                                this.reorder_side_panel_browser_tab(tab_id, &target_for_drop, cx);
+                            } else {
+                                this.handle_drop_tab_to_side_panel(payload.clone(), cx);
+                            }
+                        },
+                    ));
+            }
+
+            // Overlapping concave bottom fillets on active tab (0px horizontal flow cost ->
+            // switching active tabs never shifts sibling tabs sideways!).
+            if is_active {
+                let fillet_r = crate::views::browser::CHROME_TAB_FILLET_RADIUS_PX;
+                tab_el = tab_el
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(-fillet_r))
+                            .w(px(fillet_r))
+                            .h(px(fillet_r))
+                            .child(render_tab_concave_fillet(
+                                true,
+                                fillet_r,
+                                ob.bg_canvas(),
+                                ob.border_hairline(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right(px(-fillet_r))
+                            .w(px(fillet_r))
+                            .h(px(fillet_r))
+                            .child(render_tab_concave_fillet(
+                                false,
+                                fillet_r,
+                                ob.bg_canvas(),
+                                ob.border_hairline(),
+                            )),
+                    );
+            }
+
+            // Leading icon + truncated title (follows Chrome progressive collapse policy).
+            if policy.show_icon || policy.show_title {
+                let mut main_content = div()
+                    .when(!policy.center_single_item, |el| el.flex_1().min_w(px(0.0)))
+                    .flex()
+                    .items_center()
+                    .when(policy.center_single_item, |el| el.justify_center())
+                    .gap(px(policy.content_gap_px));
+
+                if policy.show_icon {
+                    main_content = main_content.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_el),
+                    );
+                }
+
+                if policy.show_title {
+                    main_content = main_content.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(if is_active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .child(label_text),
+                    );
+                    if badge_count > 1 && tab_w >= 96.0 {
+                        main_content = main_content.child(
                             div()
-                                .id(("openbot-sp-tab-close", abs_idx))
-                                .cursor_pointer()
                                 .flex_shrink_0()
-                                .w(px(16.0))
+                                .px(px(4.5))
                                 .h(px(16.0))
                                 .rounded_full()
-                                .hover(|s| s.bg(ob.hover()))
+                                .bg(ob.bg_control())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_unified_side_panel_tab(pane, cx);
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Close,
-                                    10.0,
-                                    ob.text_muted(),
-                                )),
-                        )
-                        .into_any_element();
-                    (is_active, el)
-                }
-                UnifiedHeaderTab::NewTab { is_active } => {
-                    let new_tab_active = *is_active;
-                    let el = div()
-                        .id("openbot-sp-new-tab-pill")
-                        .cursor_pointer()
-                        .h(px(if new_tab_active { 32.0 } else { 28.0 }))
-                        .w(px(tab_w.clamp(96.0, 152.0)))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .mb(px(if new_tab_active { 0.0 } else { 5.0 }))
-                        .when(new_tab_active, |el| {
-                            el.rounded_t(px(8.0))
-                                .bg(ob.bg_canvas())
-                                .border_t_1()
-                                .border_l_1()
-                                .border_r_1()
-                                .border_color(ob.border_hairline())
-                        })
-                        .when(!new_tab_active, |el| {
-                            el.rounded(px(8.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_muted())
+                                .child(format!("{badge_count}")),
+                        );
+                    }
+                    if tab_unavailable {
+                        main_content = main_content.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .rounded(px(4.0))
                                 .bg(ob.bg_control())
-                                .hover(|s| s.bg(ob.bg_control_hover()))
-                        })
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.warning())
+                                .child("!"),
+                        );
+                    }
+                }
+
+                tab_el = tab_el.child(main_content);
+            }
+
+            // Chrome trailing `×` close button (always shown on active tab; hidden on narrow
+            // inactive tabs to prevent accidental closes while clicking to switch!).
+            if policy.show_close {
+                tab_el = tab_el.child(
+                    div()
+                        .id(("openbot-sp-chrome-tab-close", tab_hash))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(5.0))
+                        .justify_center()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.switch_full_view_to_tabs(cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(openbot_stage_icon(
-                                            OpenBotStageIcon::Plus,
-                                            12.5,
-                                            if new_tab_active {
-                                                ob.text_secondary()
-                                            } else {
-                                                ob.text_muted()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if new_tab_active {
-                                            FontWeight::MEDIUM
+                                this.bot_fusion.side_panel.closing_locked_tab_width_px =
+                                    Some(lock_width_on_close);
+                                match &item_btn_close {
+                                    UnifiedHeaderTab::MiniApp { id, .. } => {
+                                        this.close_side_panel_miniapp_tab(id.clone(), cx);
+                                    }
+                                    UnifiedHeaderTab::Custom { id, .. } => {
+                                        this.close_side_panel_custom_tab(id.clone(), cx);
+                                    }
+                                    UnifiedHeaderTab::BrowserPage {
+                                        tab_id,
+                                        close_whole_pane,
+                                        ..
+                                    } => {
+                                        if *close_whole_pane {
+                                            this.close_unified_side_panel_tab(
+                                                SidePanelPaneKind::Browser,
+                                                cx,
+                                            );
                                         } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if new_tab_active {
-                                            ob.text_primary()
-                                        } else {
-                                            ob.text_secondary()
-                                        })
-                                        .child(tr_str(&lang, "新标签页", "New Tab")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("openbot-sp-new-tab-close")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded_full()
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
+                                            this.close_side_panel_browser_tab(tab_id, cx);
+                                        }
+                                    }
+                                    UnifiedHeaderTab::Pane { pane, .. } => {
+                                        this.close_unified_side_panel_tab(*pane, cx);
+                                    }
+                                    UnifiedHeaderTab::NewTab { .. } => {
                                         if let Some(last_m) = this
                                             .bot_fusion
                                             .side_panel
@@ -13612,97 +13945,64 @@ impl AppShell {
                                         } else {
                                             this.close_unified_side_panel(cx);
                                         }
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Close,
-                                    10.0,
-                                    ob.text_muted(),
-                                )),
+                                    }
+                                }
+                            }),
                         )
-                        .into_any_element();
-                    (new_tab_active, el)
-                }
-            };
-
-            if is_active {
-                tabs_row = tabs_row.child(
-                    div()
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_end()
-                        .child(render_tab_concave_fillet(
-                            true,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
-                        ))
-                        .child(tab_el)
-                        .child(render_tab_concave_fillet(
-                            false,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            9.5,
+                            if is_active {
+                                ob.text_secondary()
+                            } else {
+                                ob.text_muted()
+                            },
                         )),
                 );
-            } else {
-                tabs_row = tabs_row.child(tab_el);
             }
+
+            // Fingerprint profile color bar (Chrome tab-group style subtle top accent line).
+            if let Some(accent_col) = profile_accent_color {
+                tab_el = tab_el.child(
+                    div()
+                        .absolute()
+                        .top(px(1.5))
+                        .left(px(8.0))
+                        .right(px(8.0))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(accent_col),
+                );
+            }
+
+            // Chrome Refresh 2023 `1px × 16px` vertical hairline divider between inactive tabs
+            // (hidden automatically next to the active tab and any hovered tab).
+            if show_divider {
+                tab_el = tab_el.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(px(6.0))
+                        .w(px(1.0))
+                        .h(px(crate::views::browser::CHROME_TAB_DIVIDER_HEIGHT_PX))
+                        .bg(chrome_divider_color),
+                );
+            }
+
+            tabs_row = tabs_row.child(tab_el);
         }
 
-        // Clickable overflow switcher pill (`▾ +N`) sits immediately after visible tabs (never clipped).
-        if show_overflow_pill {
-            tabs_row = tabs_row.child(
-                div()
-                    .id("openbot-sp-hdr-overflow-chevron")
-                    .cursor_pointer()
-                    .h(px(26.0))
-                    .px(px(6.0))
-                    .mb(px(6.0))
-                    .ml(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(if overflow_open {
-                        ob.bg_control_hover()
-                    } else {
-                        ob.bg_control()
-                    })
-                    .border_1()
-                    .border_color(ob.border_hairline())
-                    .hover(|s| s.bg(ob.bg_control_hover()))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ob.text_primary())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.bot_fusion.side_panel.tab_overflow_menu_open =
-                                !this.bot_fusion.side_panel.tab_overflow_menu_open;
-                            this.bot_fusion.side_panel.add_menu_open = false;
-                            this.bot_fusion.side_panel.more_menu_open = false;
-                            this.bot_fusion.side_panel.browser_page_menu_open = false;
-                            cx.notify();
-                        }),
-                    )
-                    .child(format!("▾ +{}", tab_win.hidden_count)),
-            );
-        }
-
-        // Native browser `+` button sits immediately next to the visible tabs and is NEVER clipped.
+        // Chrome Refresh 2023 circular `+` New Tab button sits immediately after the last tab
+        // on the same single row and is NEVER pushed off-screen.
         tabs_row = tabs_row.child(
             div()
                 .id("openbot-sp-hdr-add")
                 .cursor_pointer()
-                .w(px(26.0))
-                .h(px(26.0))
-                .mb(px(6.0))
-                .ml(px(2.0))
-                .rounded(px(7.0))
+                .w(px(crate::views::browser::CHROME_TAB_NTB_SIZE_PX))
+                .h(px(crate::views::browser::CHROME_TAB_NTB_SIZE_PX))
+                .mb(px(4.0))
+                .ml(px(6.0))
+                .rounded_full()
                 .flex_shrink_0()
                 .bg(if add_open {
                     ob.bg_control_hover()
@@ -13718,6 +14018,8 @@ impl AppShell {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.bot_fusion.side_panel.tab_overflow_menu_open = false;
+                        this.bot_fusion.side_panel.header_tab_context_menu_browser_id = None;
+                        this.bot_fusion.side_panel.closing_locked_tab_width_px = None;
                         if this.bot_fusion.side_panel.full_view_showing_bot {
                             this.open_unified_side_panel_new_tab(cx);
                         } else if this.bot_fusion.side_panel.is_on_new_tab() {
@@ -13747,241 +14049,194 @@ impl AppShell {
                 .window_control_area(WindowControlArea::Drag),
         );
 
-        let overflow_menu_popover = (overflow_open && !header_tabs.is_empty()).then(|| {
-            let mut list = div()
-                .id("openbot-sp-overflow-menu")
-                .w(px(248.0))
-                .max_h(px(340.0))
+        // Chrome right-click tab context menu popover for side-panel browser tabs.
+        let tab_context_menu_popover = tab_ctx_menu_browser_id.and_then(|ctx_tid| {
+            let pos = owned_browser_ids.iter().position(|id| id == &ctx_tid)?;
+            let total_owned = owned_browser_ids.len();
+            let has_others = total_owned > 1;
+            let has_right = pos + 1 < total_owned;
+            let tid_new_right = ctx_tid.clone();
+            let tid_reload = ctx_tid.clone();
+            let tid_dup = ctx_tid.clone();
+            let tid_close = ctx_tid.clone();
+            let tid_close_others = ctx_tid.clone();
+            let tid_close_right = ctx_tid.clone();
+
+            let mut menu = div()
+                .id("openbot-sp-chrome-tab-context-menu")
+                .w(px(208.0))
                 .p(px(4.0))
                 .rounded(px(10.0))
                 .bg(ob.bg_surface())
                 .border_1()
                 .border_color(ob.border_strong_hairline())
                 .shadow_lg()
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_muted())
-                        .child(if is_zh {
-                            format!("全部已打开标签页 ({})", real_open_tabs_count)
-                        } else {
-                            format!("All Open Tabs ({})", real_open_tabs_count)
-                        }),
-                );
-
-            for (oidx, item) in header_tabs.iter().enumerate() {
-                if !item.is_real_tab() {
-                    continue;
-                }
-                let is_active = item.is_active();
-                let (row_title, row_badge, icon_el): (String, &'static str, AnyElement) =
-                    match item {
-                        UnifiedHeaderTab::MiniApp {
-                            title, is_plugin, ..
-                        } => {
-                            let ic = if *is_plugin {
-                                tg_icon_rgba(IconName::MarketplacePlug, 13.0, rgba(0x16A34AFF))
-                                    .into_any_element()
-                            } else {
-                                tg_icon_rgba(IconName::HubAppStore, 13.0, ob.accent())
-                                    .into_any_element()
-                            };
-                            let badge = if *is_plugin {
-                                tr_str(&lang, "插件", "Plugin")
-                            } else {
-                                tr_str(&lang, "小程序", "Mini App")
-                            };
-                            (title.clone(), badge, ic)
-                        }
-                        UnifiedHeaderTab::Custom { kind, title, .. } => {
-                            let badge = match kind {
-                                WorkspaceCustomTabKind::Page => tr_str(&lang, "页面", "Page"),
-                                WorkspaceCustomTabKind::Terminal => {
-                                    tr_str(&lang, "终端", "Terminal")
-                                }
-                                WorkspaceCustomTabKind::Presentation => {
-                                    tr_str(&lang, "演示", "Deck")
-                                }
-                            };
-                            (
-                                title.clone(),
-                                badge,
-                                openbot_stage_icon(kind.stage_icon(), 13.0, ob.text_muted())
-                                    .into_any_element(),
-                            )
-                        }
-                        UnifiedHeaderTab::BrowserPage { title, .. } => (
-                            title.clone(),
-                            tr_str(&lang, "网页", "Web"),
-                            crate::views::browser::openbot_browser_icon(
-                                crate::views::browser::OpenBotBrowserIcon::Globe2,
-                                13.0,
-                                ob.text_muted(),
-                            )
-                            .into_any_element(),
-                        ),
-                        UnifiedHeaderTab::Pane { pane, label, .. } => (
-                            label.clone(),
-                            tr_str(&lang, "面板", "Pane"),
-                            tg_icon_rgba(pane.icon(), 13.0, ob.text_muted()).into_any_element(),
-                        ),
-                        UnifiedHeaderTab::NewTab { .. } => continue,
-                    };
-
-                let item_select = item.clone();
-                let item_close = item.clone();
-                list = list.child(
-                    div()
-                        .id(("openbot-sp-overflow-item", oidx))
+                        .id("openbot-sp-tab-ctx-new-right")
                         .cursor_pointer()
-                        .h(px(32.0))
+                        .h(px(30.0))
                         .px(px(8.0))
                         .rounded(px(6.0))
-                        .bg(if is_active {
-                            ob.bg_control_hover()
-                        } else {
-                            Rgba::default()
-                        })
                         .hover(|s| s.bg(ob.hover()))
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(ob.text_primary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.bot_fusion.side_panel.tab_overflow_menu_open = false;
-                                match &item_select {
-                                    UnifiedHeaderTab::MiniApp { id, .. } => {
-                                        this.select_side_panel_miniapp_tab(id.clone(), cx);
-                                    }
-                                    UnifiedHeaderTab::Custom { id, .. } => {
-                                        this.select_side_panel_custom_tab(id.clone(), cx);
-                                    }
-                                    UnifiedHeaderTab::BrowserPage { tab_id, .. } => {
-                                        this.bot_fusion.side_panel.active_browser_tab_id =
-                                            Some(tab_id.clone());
-                                        this.open_unified_side_panel_pane(
-                                            SidePanelPaneKind::Browser,
-                                            cx,
-                                        );
-                                        let bw = this.ensure_browser_workspace_background(cx);
-                                        bw.update(cx, |w, wcx| {
-                                            w.activate_tab(tab_id, wcx);
-                                        });
-                                        this.sync_side_browser_pane_from_workspace(cx);
-                                    }
-                                    UnifiedHeaderTab::Pane { pane, .. } => {
-                                        this.open_unified_side_panel_pane(*pane, cx);
-                                    }
-                                    UnifiedHeaderTab::NewTab { .. } => {}
-                                }
+                                this.open_new_browser_tab_after_in_side_panel(&tid_new_right, cx);
                             }),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().flex_shrink_0().flex().items_center().child(icon_el))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(ob.text_primary())
-                                        .child(row_title),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(ob.bg_control())
-                                        .text_size(px(10.0))
-                                        .text_color(ob.text_muted())
-                                        .child(row_badge),
-                                ),
+                        .child(tr_str(&lang, "在右侧新建标签页", "New tab to the right")),
+                )
+                .child(
+                    div()
+                        .id("openbot-sp-tab-ctx-reload")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_side_panel_browser_tab(tid_reload.clone(), cx);
+                                if let Some(ref bw) = this.browser_workspace {
+                                    bw.update(cx, |w, wcx| w.reload(wcx));
+                                }
+                                cx.notify();
+                            }),
                         )
-                        .child(
-                            div()
-                                .id(("openbot-sp-overflow-close", oidx))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded_full()
-                                .hover(|s| s.bg(ob.bg_control_hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        match &item_close {
-                                            UnifiedHeaderTab::MiniApp { id, .. } => {
-                                                this.close_side_panel_miniapp_tab(id.clone(), cx);
-                                            }
-                                            UnifiedHeaderTab::Custom { id, .. } => {
-                                                this.close_side_panel_custom_tab(id.clone(), cx);
-                                            }
-                                            UnifiedHeaderTab::BrowserPage {
-                                                tab_id,
-                                                close_whole_pane,
-                                                ..
-                                            } => {
-                                                if *close_whole_pane {
-                                                    this.close_unified_side_panel_tab(
-                                                        SidePanelPaneKind::Browser,
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    this.close_side_panel_browser_tab(tab_id, cx);
-                                                }
-                                            }
-                                            UnifiedHeaderTab::Pane { pane, .. } => {
-                                                this.close_unified_side_panel_tab(*pane, cx);
-                                            }
-                                            UnifiedHeaderTab::NewTab { .. } => {}
-                                        }
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Close,
-                                    10.0,
-                                    ob.text_muted(),
-                                )),
-                        ),
+                        .child(tr_str(&lang, "重新加载", "Reload")),
+                )
+                .child(
+                    div()
+                        .id("openbot-sp-tab-ctx-duplicate")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.duplicate_side_panel_browser_tab(&tid_dup, cx);
+                            }),
+                        )
+                        .child(tr_str(&lang, "复制标签页", "Duplicate")),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(3.0))
+                        .bg(ob.border_hairline()),
+                )
+                .child(
+                    div()
+                        .id("openbot-sp-tab-ctx-close")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bot_fusion.side_panel.header_tab_context_menu_browser_id =
+                                    None;
+                                this.close_side_panel_browser_tab(&tid_close, cx);
+                            }),
+                        )
+                        .child(tr_str(&lang, "关闭标签页", "Close")),
+                );
+
+            if has_others {
+                menu = menu.child(
+                    div()
+                        .id("openbot-sp-tab-ctx-close-others")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_other_side_panel_browser_tabs(&tid_close_others, cx);
+                            }),
+                        )
+                        .child(tr_str(&lang, "关闭其他标签页", "Close other tabs")),
                 );
             }
 
-            deferred(
-                div()
-                    .absolute()
-                    .top(px(36.0))
-                    .right(px(72.0))
-                    .occlude()
-                    .child(list),
+            if has_right {
+                menu = menu.child(
+                    div()
+                        .id("openbot-sp-tab-ctx-close-right")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_side_panel_browser_tabs_to_right(&tid_close_right, cx);
+                            }),
+                        )
+                        .child(tr_str(&lang, "关闭右侧标签页", "Close tabs to the right")),
+                );
+            }
+
+            Some(
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(36.0))
+                        .left(px(16.0))
+                        .occlude()
+                        .child(menu),
+                )
+                .with_priority(93),
             )
-            .with_priority(92)
         });
 
         let add_menu_popover = add_open.then(|| {
@@ -14672,6 +14927,8 @@ impl AppShell {
                                             !this.bot_fusion.side_panel.more_menu_open;
                                         this.bot_fusion.side_panel.add_menu_open = false;
                                         this.bot_fusion.side_panel.tab_overflow_menu_open = false;
+                                        this.bot_fusion.side_panel.header_tab_context_menu_browser_id =
+                                            None;
                                         this.bot_fusion.side_panel.browser_page_menu_open = false;
                                         cx.notify();
                                     }),
@@ -14776,7 +15033,7 @@ impl AppShell {
                     }),
             )
             .when_some(full_view_tooltip, |el, tip| el.child(tip))
-            .when_some(overflow_menu_popover, |el, pop| el.child(pop))
+            .when_some(tab_context_menu_popover, |el, pop| el.child(pop))
             .when_some(add_menu_popover, |el, pop| el.child(pop))
             .when_some(more_menu_popover, |el, pop| el.child(pop))
             .into_any_element()
@@ -22198,35 +22455,58 @@ mod tests {
 
     #[std::prelude::v1::test]
     fn visible_tab_window_keeps_active_tab_and_prevents_crushing_on_overflow() {
-        // 5 tabs in a 240px available strip with [96px..176px] tab widths:
-        // must show a readable window containing active index 3 and report exact hidden_count.
-        let win = compute_visible_tab_window(5, Some(3), 240.0, 176.0, 96.0);
+        // Chrome single-row invariant: ALL 5 tabs in a 240px available strip stay visible
+        // on one horizontal row (zero tabs hidden behind an overflow dropdown), shrinking
+        // smoothly while keeping the active tab clearly identifiable.
+        let win = compute_visible_tab_window(5, Some(3), 240.0, 176.0, 32.0);
+        assert_eq!(win.start_idx, 0, "Chrome strip always starts at tab 0");
+        assert_eq!(win.end_idx, 5, "all 5 tabs must stay visible on one row");
+        assert_eq!(win.hidden_count, 0, "zero tabs may be hidden into overflow");
         assert!(
-            win.end_idx > win.start_idx,
-            "at least one tab must remain visible"
-        );
-        assert!(
-            win.end_idx - win.start_idx < 5,
-            "overflow must hide excess tabs instead of crushing to 1 char"
-        );
-        assert!(
-            win.tab_width_px >= 96.0,
-            "visible tab width must stay readable (>= 96px), got {}",
+            win.tab_width_px >= 32.0 && win.tab_width_px * 5.0 <= 240.0 + 36.0,
+            "shrunk tab width must stay proportional and readable, got {}",
             win.tab_width_px
         );
-        assert!(
-            win.start_idx <= 3 && 3 < win.end_idx,
-            "active tab index 3 must remain inside visible window [{}, {})",
-            win.start_idx,
-            win.end_idx
-        );
-        assert_eq!(win.hidden_count, 5 - (win.end_idx - win.start_idx));
 
         // Plenty of width -> all 4 tabs visible with zero overflow
-        let wide = compute_visible_tab_window(4, Some(1), 800.0, 176.0, 96.0);
+        let wide = compute_visible_tab_window(4, Some(1), 800.0, 176.0, 32.0);
         assert_eq!(wide.start_idx, 0);
         assert_eq!(wide.end_idx, 4);
         assert_eq!(wide.hidden_count, 0);
+    }
+
+    #[std::prelude::v1::test]
+    fn chrome_browser_tab_remove_activates_neighbor_and_reorder_works() {
+        let mut sp = OpenBotRightSidePanelState::default();
+        sp.register_browser_tab("t1".to_string(), true);
+        sp.register_browser_tab("t2".to_string(), true);
+        sp.register_browser_tab("t3".to_string(), true);
+        assert_eq!(sp.browser_tab_ids, vec!["t1", "t2", "t3"]);
+        assert_eq!(sp.active_browser_tab_id.as_deref(), Some("t3"));
+
+        // Insert a new tab immediately to the right of `t1` (Chrome "New Tab to the Right").
+        sp.register_browser_tab_after("t1b".to_string(), Some("t1"), true);
+        assert_eq!(sp.browser_tab_ids, vec!["t1", "t1b", "t2", "t3"]);
+        assert_eq!(sp.active_browser_tab_id.as_deref(), Some("t1b"));
+
+        // Drag-reorder `t3` onto `t1b`'s slot.
+        assert!(sp.reorder_browser_tab("t3", "t1b"));
+        assert_eq!(sp.browser_tab_ids, vec!["t1", "t3", "t1b", "t2"]);
+
+        // Closing active middle tab `t1b` activates its RIGHT neighbor `t2` (Chrome rule).
+        sp.remove_browser_tab("t1b");
+        assert_eq!(sp.browser_tab_ids, vec!["t1", "t3", "t2"]);
+        assert_eq!(sp.active_browser_tab_id.as_deref(), Some("t2"));
+
+        // Closing active rightmost tab `t2` activates its LEFT neighbor `t3`.
+        sp.remove_browser_tab("t2");
+        assert_eq!(sp.browser_tab_ids, vec!["t1", "t3"]);
+        assert_eq!(sp.active_browser_tab_id.as_deref(), Some("t3"));
+
+        // Closing inactive tab `t1` keeps active tab `t3` unchanged.
+        sp.remove_browser_tab("t1");
+        assert_eq!(sp.browser_tab_ids, vec!["t3"]);
+        assert_eq!(sp.active_browser_tab_id.as_deref(), Some("t3"));
     }
 
     #[std::prelude::v1::test]

@@ -780,6 +780,7 @@ pub struct BrowserWorkspaceConfig {
 
 pub struct BrowserWorkspace {
     pub active_engine: BrowserEngineKind,
+    pub preferred_engine: String,
     pub active_session_id: String,
     pub active_profile_id: String,
     pub account_scope_slug: Option<String>,
@@ -871,6 +872,7 @@ pub struct BrowserWorkspace {
     pub page_menu_open: bool,
     pub tab_context_menu_tab_id: Option<String>,
     pub hovered_tab_id: Option<String>,
+    pub closing_locked_tab_width_px: Option<f32>,
     pub pending_preview_capture: bool,
     pub show_openbot_full_chrome: bool,
     on_design_handoff: Option<
@@ -1134,6 +1136,7 @@ impl BrowserWorkspace {
         let initial_cef_host_ptr = Arc::as_ptr(&cef_host) as usize;
         Self {
             active_engine: initial_engine,
+            preferred_engine: config.preferred_engine,
             active_session_id: DEFAULT_BROWSER_SESSION_ID.to_string(),
             active_profile_id: "default".to_string(),
             account_scope_slug: config.account_scope_slug,
@@ -1221,6 +1224,7 @@ impl BrowserWorkspace {
             page_menu_open: false,
             tab_context_menu_tab_id: None,
             hovered_tab_id: None,
+            closing_locked_tab_width_px: None,
             pending_preview_capture: false,
             show_openbot_full_chrome: true,
             on_design_handoff: None,
@@ -5059,6 +5063,11 @@ impl BrowserWorkspace {
             return;
         }
         self.active_engine = engine;
+        self.preferred_engine = match engine {
+            BrowserEngineKind::CefEngine => "cef".to_string(),
+            BrowserEngineKind::WkWebView => "wkwebview".to_string(),
+            BrowserEngineKind::RustCdp => "cdp".to_string(),
+        };
         self.sync_cef_visibility(cx);
         match engine {
             BrowserEngineKind::CefEngine => {
@@ -6377,6 +6386,7 @@ impl BrowserWorkspace {
             .unwrap_or_default();
         // A user-opened or popup tab is independent of any background bot automation session:
         // stop stale bot events from locking out input or showing bogus Resume/Stop buttons here.
+        self.closing_locked_tab_width_px = None;
         self.event_listener_generation = self.event_listener_generation.wrapping_add(1);
         self.automation_session = None;
         self.control_mode = BrowserControlMode::Idle;
@@ -6503,9 +6513,29 @@ impl BrowserWorkspace {
             self.is_loading = tab.loading;
             let force_cef_for_tab =
                 tab_is_isolated_fp || self.tab_cef_ids.contains_key(tab_id);
+            let preferred_is_wkwebview = cfg!(target_os = "macos")
+                && !Self::is_headless_or_offline_env()
+                && BrowserEngineKind::from_preference_with_cef_available(
+                    &self.preferred_engine,
+                    false,
+                    self.cef_host.is_installed(),
+                ) == BrowserEngineKind::WkWebView;
+            #[cfg(target_os = "macos")]
+            let has_live_wkwebview =
+                !Self::is_headless_or_offline_env() && self.wkwebviews.contains_key(tab_id);
+            #[cfg(not(target_os = "macos"))]
+            let has_live_wkwebview = false;
+            let prefer_wkwebview_for_tab =
+                !force_cef_for_tab && (has_live_wkwebview || preferred_is_wkwebview);
+
             if force_cef_for_tab && self.active_engine != BrowserEngineKind::CefEngine {
                 self.set_native_webview_hidden(true);
                 self.active_engine = BrowserEngineKind::CefEngine;
+            } else if prefer_wkwebview_for_tab
+                && self.active_engine != BrowserEngineKind::WkWebView
+            {
+                self.active_engine = BrowserEngineKind::WkWebView;
+                self.sync_cef_visibility(cx);
             }
             if self.active_engine == BrowserEngineKind::CefEngine {
                 self.sync_cef_visibility(cx);
@@ -6513,6 +6543,11 @@ impl BrowserWorkspace {
                 let tid = self.ensure_cef_tab_for_key(tab_id, &tab.url, cx);
                 let tab_host = self.cef_host_for_tab(tab_id);
                 if had_live_cef {
+                    if let Some(ref surface) = self.cef_surface {
+                        surface.update(cx, |s, scx| {
+                            s.sync_latest_frame(scx);
+                        });
+                    }
                     if let Some(ct) = tab_host.tab(tid) {
                         if !ct.url.is_empty() && !ct.url.eq_ignore_ascii_case("about:blank") {
                             self.current_url = ct.url.clone();
@@ -10683,10 +10718,12 @@ impl Render for BrowserWorkspace {
             viewport_element
         };
 
+        let viewport_width_px = f32::from(window.viewport_size().width).max(320.0);
         self.render_openbot_full_view(
             viewport_with_banners,
             inspector_body,
             !is_live_native_wkwebview,
+            viewport_width_px,
             cx,
         )
     }

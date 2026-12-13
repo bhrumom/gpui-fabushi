@@ -7720,6 +7720,67 @@ impl Render for AppShell {
                                 }
                             }
                         }
+                    } else if this.active_panel == ActiveWorkspacePanel::Chats
+                        && this.is_side_panel_browser_visible()
+                        && !this.has_browser_visual_occlusion_overlay(cx)
+                        && !this.composer.read(cx).is_input_focused
+                        && !this.bot_fusion.side_panel.new_tab_search_focused
+                        && !this.bot_fusion.side_panel.custom_tab_editor_focused
+                        && !this.bot_fusion.side_panel.browser_address_focused
+                    {
+                        if let Some(browser_cmd) =
+                            crate::views::browser::resolve_browser_view_command(
+                                key,
+                                mods,
+                                crate::views::browser::BrowserShortcutPlatform::current(),
+                            )
+                        {
+                            let side_maximized = this.bot_fusion.side_panel.state.maximized
+                                && !this.bot_fusion.side_panel.full_view_showing_bot;
+                            let browser_focused =
+                                this.is_browser_cdp_viewport_focused(window, cx);
+                            let handled = match browser_cmd {
+                                crate::views::browser::BrowserViewCommand::Select(offset) => {
+                                    this.select_side_panel_browser_tab_by_offset(offset, cx)
+                                }
+                                crate::views::browser::BrowserViewCommand::SelectIndex(target)
+                                    if (side_maximized || browser_focused)
+                                        && this.bot_fusion.side_panel.browser_tab_ids.len() > 1 =>
+                                {
+                                    this.select_side_panel_browser_tab_by_index(target, cx)
+                                }
+                                crate::views::browser::BrowserViewCommand::NewTab => {
+                                    this.open_new_browser_tab_from_side_panel(false, cx);
+                                    true
+                                }
+                                crate::views::browser::BrowserViewCommand::Close => {
+                                    if let Some(tid) =
+                                        this.bot_fusion.side_panel.active_browser_tab_id.clone()
+                                    {
+                                        this.close_side_panel_browser_tab(&tid, cx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                crate::views::browser::BrowserViewCommand::FocusAddress => {
+                                    let cur_url = this
+                                        .bot_fusion
+                                        .side_panel
+                                        .state
+                                        .browser
+                                        .address_input
+                                        .clone();
+                                    this.focus_side_panel_browser_address(&cur_url, cx);
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if handled {
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
                     }
                     let browser_viewport_focused =
                         this.is_browser_cdp_viewport_focused(window, cx);

@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.62.3",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复桌面端浏览器标签页点击无响应与切换困难问题：根因为此前标签页同时挂载 `on_click` 与 `on_drag`，而 GPUI 拖拽阈值为 `2px`，触控板或鼠标微动即会吞掉点击事件，同时切页时激活/非激活元素层级与键不稳定导致状态丢失；现全面改为与 Google Chrome 一致的 `MouseDown` 瞬时切页 + 稳定哈希元素键，点击即刻切换且完整保留拖拽排序与拖出悬浮窗能力。",
+            "修复 macOS 环境下在隔离指纹标签页（Chromium 内核）与普通标签页（原生 WebKit 内核）之间来回切换时引擎未切回导致页面无法正确显示的问题，并为 Chromium 标签切页补充最新帧即时同步，消除切换瞬间的旧帧残留与黑屏。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面按 Google Chrome Refresh 2023 标签栏架构重构侧边栏浏览器顶栏与独立全视图浏览器标签栏：彻底移除将标签页隐藏进 `▾ +N` 溢出下拉菜单与横向滚动条的做法，所有打开的标签页始终完整显示在同一行内，随数量平滑等比收缩，并优先保障当前活动标签页的最小可读宽度与可关闭性。",
+            "完整对齐 Chrome 桌面标签页视觉与交互细节：活动标签底部圆角内凹耳翼与下方工具栏无缝融合（零横向占位抖动）、非活动标签间自动显示 `1px × 16px` 竖向细分隔线并在悬停或相邻激活时隐去、左侧常驻站点图标（悬停不再覆盖图标）、右侧渐进显示圆形 `×` 关闭按钮（极窄非活动标签自动隐藏 `×` 防止误关）、中键关闭与快速连关锁宽（鼠标移出标签栏后平滑回弹）、悬停完整标题与域名浮卡、右键标签上下文菜单（右侧新建/重载/复制/关闭其他/关闭右侧）、拖拽调整标签顺序以及 `Ctrl+Tab` / `Cmd+Option+←/→` / `Cmd+1..9` / `Cmd+T/W/L` 快捷键切换。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed unreliable and unresponsive browser tab switching on Desktop: previously tabs combined `on_click` with `on_drag` across a 2px GPUI drag threshold (so slight trackpad/mouse movement swallowed clicks) and rebuilt element keys/depths on activation; switched to Chrome-style instant `MouseDown` activation with stable hashed `ElementId`s so every click switches immediately while preserving drag-to-reorder and detach-to-floating-window.",
+            "Fixed a macOS CEF ↔ WKWebView tab-switching regression where returning from an isolated fingerprint Chromium tab to a normal WebKit-backed tab failed to restore the live WebKit engine, and added immediate latest-frame synchronization when switching back to live Chromium tabs."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned both the side-panel browser header and standalone full-view browser tab bar around Google Chrome's Refresh 2023 TabStrip layout engine: removed the `▾ +N` overflow dropdown and horizontal scrolling so ALL open tabs stay visible on a single horizontal row and shrink smoothly while prioritizing active-tab readability and closability.",
+            "Aligned Chrome desktop tab ergonomics and polish: bottom-connected active tab with overlapping concave fillets (zero sibling shift), `1px × 16px` hairline dividers between inactive tabs that disappear adjacent to active/hovered tabs, persistent left favicons, right-aligned circular `×` close buttons with narrow-tab anti-accidental-close hiding, middle-click close with rapid-close width lock, hover-card tooltips with full title and host, right-click tab context menu (New tab to the right / Reload / Duplicate / Close others / Close tabs to the right), drag-to-reorder, Chrome neighbor activation on close, and `Ctrl+Tab` / `Cmd+Option+Left/Right` / `Cmd+1..9` / `Cmd+T/W/L` shortcuts."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.62.2",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.2",

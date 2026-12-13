@@ -3,6 +3,7 @@
 
 pub mod agent_overlay;
 pub mod cdp_surface;
+pub mod chrome_tab_strip;
 pub mod design_mode;
 pub mod engine_surface;
 pub mod fingerprint_panel;
@@ -26,6 +27,18 @@ pub use agent_overlay::{
     PermissionReasonBannerModel, ProjectedCursorPx, TakeoverOverlayBannerModel,
 };
 pub use cdp_surface::{decode_png_to_render_image, map_point_contain, CdpViewportSurface};
+pub use chrome_tab_strip::{
+    compute_chrome_tab_content_policy, compute_chrome_tab_strip_layout,
+    should_show_chrome_tab_trailing_divider, stable_tab_element_id_hash, ChromeTabContentPolicy,
+    ChromeTabHoverCardView, ChromeTabStripLayout, ChromeTabStripParams,
+    CHROME_TAB_ACTIVE_HEIGHT_PX, CHROME_TAB_ACTIVE_ICON_AND_CLOSE_MIN_PX,
+    CHROME_TAB_ACTIVE_TITLE_MIN_PX, CHROME_TAB_DIVIDER_HEIGHT_PX, CHROME_TAB_FILLET_RADIUS_PX,
+    CHROME_TAB_INACTIVE_CLOSE_ALWAYS_PX, CHROME_TAB_INACTIVE_CLOSE_HOVER_PX,
+    CHROME_TAB_INACTIVE_HEIGHT_PX, CHROME_TAB_INACTIVE_TITLE_MIN_PX,
+    CHROME_TAB_MIN_ACTIVE_WIDTH_PX, CHROME_TAB_MIN_INACTIVE_WIDTH_PX, CHROME_TAB_NTB_SIZE_PX,
+    CHROME_TAB_STANDARD_WIDTH_FULL_PX, CHROME_TAB_STANDARD_WIDTH_SIDE_PANEL_PX,
+    CHROME_TAB_STRIP_HEIGHT_PX, CHROME_TAB_TOP_RADIUS_PX, CHROME_TAB_ULTRA_MIN_WIDTH_PX,
+};
 pub use design_mode::{
     contain_draw_rect, project_css_rect_to_overlay_px, project_norm_bp_to_overlay_px,
     BrowserDataMutationKind, BrowserWorkspaceEvent, DesignHandoffTarget, DesignModePanelState,

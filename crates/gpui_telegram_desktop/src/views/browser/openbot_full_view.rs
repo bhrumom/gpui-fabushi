@@ -12,6 +12,13 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::theme::openbot_palette::OpenBotPalette;
+use crate::views::browser::chrome_tab_strip::{
+    compute_chrome_tab_content_policy, compute_chrome_tab_strip_layout,
+    should_show_chrome_tab_trailing_divider, stable_tab_element_id_hash, ChromeTabHoverCardView,
+    ChromeTabStripParams, CHROME_TAB_ACTIVE_HEIGHT_PX, CHROME_TAB_DIVIDER_HEIGHT_PX,
+    CHROME_TAB_FILLET_RADIUS_PX, CHROME_TAB_INACTIVE_HEIGHT_PX, CHROME_TAB_NTB_SIZE_PX,
+    CHROME_TAB_TOP_RADIUS_PX,
+};
 use crate::views::browser::openbot_browser_chrome::{
     browser_profile_hue_color, openbot_browser_icon, render_browser_owner_avatar,
     OpenBotBrowserIcon,
@@ -19,14 +26,61 @@ use crate::views::browser::openbot_browser_chrome::{
 use crate::views::browser::openbot_session::{
     browser_shortcut_glyph, BrowserIslandView, BrowserShortcutName, BrowserShortcutPlatform,
     BrowserTeachUiState, BROWSER_DOCK_MAX_WIDTH_PX, BROWSER_FULL_TOP_HEIGHT_PX,
-    BROWSER_MAC_TRAFFIC_LIGHTS_INSET_PX, BROWSER_MAX_TABS, BROWSER_TAB_MAX_WIDTH_PX,
-    BROWSER_TAB_MIN_WIDTH_PX,
+    BROWSER_MAC_TRAFFIC_LIGHTS_INSET_PX, BROWSER_MAX_TABS,
 };
 use crate::views::browser::workspace::{
     ActiveBrowserInput, BrowserInspectorTab, BrowserWorkspace,
 };
 use crate::views::browser::BrowserWorkspaceEvent;
+use crate::views::stage::openbot_stage_chrome::render_tab_concave_fillet;
 use crate::views::tdesktop_theme::tr_str;
+
+#[derive(Clone, Debug)]
+struct FullBrowserTabDragPayload {
+    tab_id: String,
+    title: String,
+}
+
+struct FullBrowserTabDragGhost {
+    title: String,
+    bg: Rgba,
+    border: Rgba,
+    text: Rgba,
+}
+
+impl Render for FullBrowserTabDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .max_w(px(220.0))
+            .rounded(px(8.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .text_size(px(12.0))
+            .text_color(self.text)
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
+fn chrome_tab_host_subtitle(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return String::new();
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
 
 fn dock_glass_bg(ob: &OpenBotPalette) -> Rgba {
     if ob.scheme.is_dark() {
@@ -152,12 +206,13 @@ fn menu_divider(ob: &OpenBotPalette) -> Div {
 }
 
 impl BrowserWorkspace {
-    /// Renders the complete 1:1 OpenBot `BrowserFullView` (`image_2.png`).
+    /// Renders the complete Fabushi `BrowserFullView`.
     pub(crate) fn render_openbot_full_view(
         &mut self,
         viewport_element: AnyElement,
         inspector_body: AnyElement,
         dock_floats_over_viewport: bool,
+        viewport_width_px: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = self.palette;
@@ -174,7 +229,7 @@ impl BrowserWorkspace {
             (BrowserInspectorTab::Design, "Design"),
         ];
 
-        let top_bar = self.render_openbot_full_top_bar(&ob, is_zh, cx);
+        let top_bar = self.render_openbot_full_top_bar(&ob, is_zh, viewport_width_px, cx);
         let task_spaces_strip = self.render_fabushi_task_spaces_strip(&ob, is_zh, cx);
         let address_row = self.render_opencode_address_row(&ob, is_zh, cx);
         let opencode_bars = self.render_opencode_stacked_bars(&ob, is_zh, cx);
@@ -578,11 +633,14 @@ impl BrowserWorkspace {
             .into_any_element()
     }
 
-    /// Renders the 38px `#0d0d0d` OpenBot top bar: macOS traffic lights inset + tab strip + `+` + `[← 返回聊天]`.
+    /// Renders the 38px Chrome-aligned Fabushi Browser Full View top tab strip:
+    /// macOS traffic lights inset + single-row shrinking tabs (zero overflow/scroll hiding)
+    /// + circular `+` New Tab button + window drag handle + `[← 返回聊天]`.
     fn render_openbot_full_top_bar(
         &self,
         ob: &OpenBotPalette,
         is_zh: bool,
+        viewport_width_px: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let active_id = self.session.active_tab_id.as_deref();
@@ -600,15 +658,6 @@ impl BrowserWorkspace {
             8.0
         };
 
-        let mut tab_strip = div()
-            .id("browser-full-tab-strip")
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .min_w(px(0.0))
-            .overflow_x_scroll()
-            .flex_shrink();
-
         let open_tab_ids: Vec<String> = self.session.tabs.iter().map(|t| t.id.clone()).collect();
         let scoped_tab_ids = self
             .task_spaces
@@ -620,12 +669,55 @@ impl BrowserWorkspace {
             .filter(|tab| scoped_tab_ids.iter().any(|id| id == &tab.id))
             .collect();
 
+        let tab_count = scoped_tabs.len();
+        let active_idx = active_id
+            .and_then(|aid| scoped_tabs.iter().position(|t| t.id == aid));
+        let hovered_idx = hovered_tab
+            .and_then(|hid| scoped_tabs.iter().position(|t| t.id == hid));
+
+        // Budget exact horizontal width so ALL open tabs always stay visible on ONE single row
+        // (Chrome TabStrip invariant: never hide tabs off-screen or into an overflow menu).
+        let back_to_chat_reserve_w = if is_zh { 104.0 } else { 116.0 };
+        let ntb_and_drag_reserve_w =
+            CHROME_TAB_FILLET_RADIUS_PX + CHROME_TAB_NTB_SIZE_PX + 40.0;
+        let avail_tabs_w =
+            (viewport_width_px - left_inset - back_to_chat_reserve_w - ntb_and_drag_reserve_w)
+                .max(64.0);
+        let strip_layout = compute_chrome_tab_strip_layout(
+            ChromeTabStripParams::for_full_browser(
+                tab_count,
+                active_idx,
+                avail_tabs_w,
+                self.closing_locked_tab_width_px,
+            ),
+        );
+        let lock_width_on_close = strip_layout.inactive_width_px;
+
+        let mut tab_strip = div()
+            .id("browser-full-tab-strip")
+            .h_full()
+            .pl(px(CHROME_TAB_FILLET_RADIUS_PX))
+            .flex()
+            .items_end()
+            .min_w(px(0.0))
+            .flex_shrink_0()
+            .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+                if !*hovering {
+                    let changed = this.hovered_tab_id.take().is_some()
+                        || this.closing_locked_tab_width_px.take().is_some();
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            }));
+
         if scoped_tabs.is_empty() && !self.task_spaces.is_user_space_active() {
             let space_name = self.task_spaces.active_space().name.clone();
             tab_strip = tab_strip.child(
                 div()
                     .id("browser-tab-space-empty-hint")
                     .h(px(26.0))
+                    .mb(px(5.0))
                     .px(px(10.0))
                     .rounded(px(7.0))
                     .bg(ob.bg_control())
@@ -643,52 +735,56 @@ impl BrowserWorkspace {
             );
         }
 
+        let chrome_hover_bg = ob.bg_control_hover();
+        let chrome_divider_color = ob.border_strong_hairline();
+        let drop_accent = ob.accent();
+        let ghost_bg = ob.bg_surface();
+        let ghost_border = ob.border_strong_hairline();
+        let ghost_text = ob.text_primary();
+
         for (idx, tab) in scoped_tabs.into_iter().enumerate() {
-            let is_active = active_id == Some(tab.id.as_str());
-            let is_hovered = hovered_tab == Some(tab.id.as_str());
+            let is_active = active_idx == Some(idx);
+            let is_hovered = hovered_idx == Some(idx);
+            let tab_w = strip_layout.width_for(idx);
+            let policy = compute_chrome_tab_content_policy(tab_w, is_active, is_hovered, true);
+            let show_divider = should_show_chrome_tab_trailing_divider(
+                idx,
+                tab_count,
+                active_idx,
+                hovered_idx,
+            );
+            let tab_hash = stable_tab_element_id_hash(&tab.id);
+
             let tab_id_click = tab.id.clone();
             let tab_id_mid = tab.id.clone();
             let tab_id_ctx = tab.id.clone();
             let tab_id_hover = tab.id.clone();
             let tab_id_close = tab.id.clone();
+            let tab_id_drag_target = tab.id.clone();
+            let tab_id_drop_target = tab.id.clone();
             let title = tab.display_title(is_zh);
+            let tooltip_title = title.clone();
+            let tooltip_subtitle = chrome_tab_host_subtitle(&tab.url);
+            let ob_tooltip = ob.clone();
             let owner = tab.owner_agent_id.as_ref().map(|_| default_owner);
             let show_acting = is_active && is_agent_acting;
 
-            let leading: AnyElement = if is_hovered {
+            let leading_icon: AnyElement = if tab.loading {
                 div()
-                    .id(SharedString::from(format!("browser-tab-close-{idx}")))
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(ob.bg_control_active()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.close_tabs(std::slice::from_ref(&tab_id_close), cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(openbot_browser_icon(
-                        OpenBotBrowserIcon::CloseX,
-                        11.5,
-                        ob.text_secondary(),
-                    ))
-                    .into_any_element()
-            } else if tab.loading {
-                div()
-                    .w(px(18.0))
-                    .h(px(18.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(openbot_browser_icon(
                         OpenBotBrowserIcon::LoaderSpin,
                         13.0,
-                        ob.text_muted(),
+                        if is_active {
+                            ob.text_primary()
+                        } else {
+                            ob.text_muted()
+                        },
                     ))
                     .into_any_element()
             } else {
@@ -700,47 +796,48 @@ impl BrowserWorkspace {
                 )
             };
 
-            let profile_underline = tab
+            let profile_accent = tab
                 .profile_hue
                 .map(|hue| browser_profile_hue_color(hue, ob));
 
-            let chip_bg = if is_active {
-                ob.bg_control_active()
-            } else if is_hovered {
-                ob.hover()
-            } else {
-                Rgba {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                }
+            let drag_payload = FullBrowserTabDragPayload {
+                tab_id: tab.id.clone(),
+                title: title.clone(),
             };
 
-            let chip = div()
-                .id(SharedString::from(format!("browser-tab-chip-{idx}")))
+            let mut chip = div()
+                .id(("browser-chrome-tab", tab_hash))
                 .relative()
-                .h(px(28.0))
-                .min_w(px(BROWSER_TAB_MIN_WIDTH_PX))
-                .max_w(px(BROWSER_TAB_MAX_WIDTH_PX))
-                .px(px(8.0))
-                .rounded(px(8.0))
-                .bg(chip_bg)
-                .border_1()
-                .border_color(if is_active {
-                    ob.border_strong_hairline()
+                .cursor_pointer()
+                .w(px(tab_w))
+                .flex_shrink_0()
+                .h(px(if is_active {
+                    CHROME_TAB_ACTIVE_HEIGHT_PX
                 } else {
-                    Rgba {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }
+                    CHROME_TAB_INACTIVE_HEIGHT_PX
+                }))
+                .mb(px(if is_active { 0.0 } else { 4.0 }))
+                .px(px(policy.horizontal_padding_px))
+                .when(is_active, |el| {
+                    el.rounded_t(px(CHROME_TAB_TOP_RADIUS_PX))
+                        .bg(ob.bg_canvas())
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(ob.frame_card_border())
+                })
+                .when(!is_active, |el| {
+                    el.rounded(px(8.0)).bg(if is_hovered {
+                        chrome_hover_bg
+                    } else {
+                        Rgba::default()
+                    })
                 })
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .cursor_pointer()
+                .when(policy.center_single_item, |el| el.justify_center())
+                .when(!policy.center_single_item, |el| el.justify_between())
+                .gap(px(policy.content_gap_px))
                 .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                     if *hovering {
                         if this.hovered_tab_id.as_deref() != Some(tab_id_hover.as_str()) {
@@ -752,6 +849,14 @@ impl BrowserWorkspace {
                         cx.notify();
                     }
                 }))
+                .tooltip(move |_window, cx| {
+                    let t = tooltip_title.clone();
+                    let s = tooltip_subtitle.clone();
+                    let ob_c = ob_tooltip.clone();
+                    cx.new(|_| ChromeTabHoverCardView::new(t, s, &ob_c)).into()
+                })
+                // Exact Chrome behavior: switch immediately on MouseDown while preserving
+                // horizontal drag-to-reorder on the same stable ElementId.
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -762,6 +867,7 @@ impl BrowserWorkspace {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _, _, cx| {
+                        this.closing_locked_tab_width_px = Some(lock_width_on_close);
                         this.close_tabs(std::slice::from_ref(&tab_id_mid), cx);
                         cx.stop_propagation();
                     }),
@@ -776,56 +882,200 @@ impl BrowserWorkspace {
                         cx.stop_propagation();
                     }),
                 )
-                .child(leading)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(if is_active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_active {
-                            ob.text_primary()
-                        } else {
-                            ob.text_secondary()
-                        })
-                        .child(title),
-                )
-                .when_some(profile_underline, |el, col| {
-                    el.child(
+                .on_drag(drag_payload, move |payload: &FullBrowserTabDragPayload, _offset, _, cx| {
+                    let title = payload.title.clone();
+                    cx.new(|_| FullBrowserTabDragGhost {
+                        title,
+                        bg: ghost_bg,
+                        border: ghost_border,
+                        text: ghost_text,
+                    })
+                })
+                .drag_over::<FullBrowserTabDragPayload>(move |style, payload, _, _| {
+                    if payload.tab_id != tab_id_drag_target {
+                        style.border_l_2().border_color(drop_accent)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop::<FullBrowserTabDragPayload>(cx.listener(
+                    move |this, payload: &FullBrowserTabDragPayload, _, cx| {
+                        if payload.tab_id != tab_id_drop_target {
+                            if let Some(target_idx) = this
+                                .session
+                                .tabs
+                                .iter()
+                                .position(|t| t.id == tab_id_drop_target)
+                            {
+                                this.move_tab(&payload.tab_id, target_idx, cx);
+                            }
+                        }
+                    },
+                ));
+
+            // Overlapping Chrome concave bottom fillets on active tab (0px horizontal flow cost ->
+            // switching active tabs never shifts sibling tabs horizontally).
+            if is_active {
+                let fillet_r = CHROME_TAB_FILLET_RADIUS_PX;
+                chip = chip
+                    .child(
                         div()
                             .absolute()
-                            .left(px(8.0))
-                            .right(px(8.0))
-                            .bottom(px(1.5))
-                            .h(px(2.0))
-                            .rounded_full()
-                            .bg(col),
+                            .bottom_0()
+                            .left(px(-fillet_r))
+                            .w(px(fillet_r))
+                            .h(px(fillet_r))
+                            .child(render_tab_concave_fillet(
+                                true,
+                                fillet_r,
+                                ob.bg_canvas(),
+                                ob.frame_card_border(),
+                            )),
                     )
-                });
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right(px(-fillet_r))
+                            .w(px(fillet_r))
+                            .h(px(fillet_r))
+                            .child(render_tab_concave_fillet(
+                                false,
+                                fillet_r,
+                                ob.bg_canvas(),
+                                ob.frame_card_border(),
+                            )),
+                    );
+            }
+
+            // Leading favicon/owner avatar + truncated title (follows Chrome progressive collapse).
+            if policy.show_icon || policy.show_title {
+                let mut main_content = div()
+                    .when(!policy.center_single_item, |el| el.flex_1().min_w(px(0.0)))
+                    .flex()
+                    .items_center()
+                    .when(policy.center_single_item, |el| el.justify_center())
+                    .gap(px(policy.content_gap_px));
+
+                if policy.show_icon {
+                    main_content = main_content.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(leading_icon),
+                    );
+                }
+
+                if policy.show_title {
+                    main_content = main_content.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(if is_active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .child(title),
+                    );
+                }
+
+                chip = chip.child(main_content);
+            }
+
+            // Chrome trailing circular `×` close button on the RIGHT side (always shown on active
+            // tab; hidden on narrow inactive tabs to prevent accidental closes while switching).
+            if policy.show_close {
+                chip = chip.child(
+                    div()
+                        .id(("browser-chrome-tab-close", tab_hash))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.bg_control_active()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.closing_locked_tab_width_px = Some(lock_width_on_close);
+                                this.close_tabs(std::slice::from_ref(&tab_id_close), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(openbot_browser_icon(
+                            OpenBotBrowserIcon::CloseX,
+                            10.0,
+                            if is_active {
+                                ob.text_secondary()
+                            } else {
+                                ob.text_muted()
+                            },
+                        )),
+                );
+            }
+
+            // Fingerprint profile color bar (Chrome tab-group style subtle top accent line).
+            if let Some(col) = profile_accent {
+                chip = chip.child(
+                    div()
+                        .absolute()
+                        .top(px(1.5))
+                        .left(px(8.0))
+                        .right(px(8.0))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(col),
+                );
+            }
+
+            // Chrome Refresh 2023 `1px × 16px` vertical hairline divider between inactive tabs.
+            if show_divider {
+                chip = chip.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(px(6.0))
+                        .w(px(1.0))
+                        .h(px(CHROME_TAB_DIVIDER_HEIGHT_PX))
+                        .bg(chrome_divider_color),
+                );
+            }
 
             tab_strip = tab_strip.child(chip);
         }
 
+        // Chrome Refresh 2023 circular `+` New Tab button immediately after the last tab.
         let new_tab_btn = div()
             .id("browser-full-new-tab-btn")
-            .w(px(28.0))
-            .h(px(28.0))
-            .rounded(px(7.0))
+            .w(px(CHROME_TAB_NTB_SIZE_PX))
+            .h(px(CHROME_TAB_NTB_SIZE_PX))
+            .mb(px(4.0))
+            .ml(px(6.0))
+            .rounded_full()
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .when(can_add, |el| {
                 el.cursor_pointer()
-                    .hover(|s| s.bg(ob.hover()))
+                    .hover(|s| s.bg(ob.bg_control_hover()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
+                            this.closing_locked_tab_width_px = None;
                             let _ = this.open_new_tab(None, None, true, Some(window), cx);
                             cx.stop_propagation();
                         }),
@@ -844,6 +1094,7 @@ impl BrowserWorkspace {
         let back_to_chat_btn = div()
             .id("browser-full-back-to-chat-btn")
             .h(px(26.0))
+            .mb(px(5.0))
             .px(px(11.0))
             .mr(px(8.0))
             .rounded_full()
@@ -884,8 +1135,7 @@ impl BrowserWorkspace {
             .pl(px(left_inset))
             .pr(px(4.0))
             .flex()
-            .items_center()
-            .gap(px(4.0))
+            .items_end()
             .child(tab_strip)
             .child(new_tab_btn)
             .child(

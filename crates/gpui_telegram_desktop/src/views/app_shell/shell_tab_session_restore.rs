@@ -267,6 +267,9 @@ impl AppShell {
             .filter(|id| live_browser_ids.contains(*id) && !detached_ids.contains(*id))
             .cloned()
             .collect();
+        if panel.browser_tab_ids.len() > 1 {
+            panel.browser_page_tabs_shown = true;
+        }
         panel.active_browser_tab_id = persisted
             .active_browser_tab_id
             .clone()

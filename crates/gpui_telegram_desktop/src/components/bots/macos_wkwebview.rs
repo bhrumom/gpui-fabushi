@@ -643,6 +643,30 @@ impl WkWebViewConfig {
         }
     }
 
+    /// Persistent-cache loopback scene/game preset for the 3-slot Swipe Feed recycler pool:
+    /// - Uses a scoped persistent `WKWebsiteDataStore` (`fabushi:scenes-loopback`) so Three.js
+    ///   r180 and immutable loopback assets stay cached in WebKit across slides.
+    /// - Sets `require_isolated_data_store = false` and `inject_telegram_proxy = false` so
+    ///   `require_user_click_for_focus` is `false` and `claim_first_responder()` works zero-click.
+    /// - Disables back/forward & magnification gestures so 3D drag/zoom is never hijacked.
+    pub fn scene_loopback_pooled() -> Self {
+        Self {
+            profile_id: Some("fabushi:scenes-loopback".to_string()),
+            ephemeral: false,
+            inject_telegram_proxy: false,
+            enable_fabushi_host_bridge: false,
+            inject_observer_scripts: false,
+            require_isolated_data_store: false,
+            allowed_nav_origins: Vec::new(),
+            enable_dom_recorder: false,
+            load_popups_in_same_tab: true,
+            allow_file_urls: false,
+            is_dark_mode: true,
+            downloads_dir: None,
+            disable_navigation_gestures: true,
+        }
+    }
+
     pub fn with_dark_mode(mut self, is_dark: bool) -> Self {
         self.is_dark_mode = is_dark;
         self
@@ -1126,6 +1150,7 @@ pub struct SharedWebViewState {
     pub allow_file_urls: AtomicBool,
     pub load_popups_in_same_tab: AtomicBool,
     pub allow_first_responder: AtomicBool,
+    pub auto_claim_on_click: AtomicBool,
     pub keyboard_focus_granted: AtomicBool,
     pub require_user_click_for_focus: AtomicBool,
     pub in_user_mouse_down: AtomicBool,
@@ -1166,6 +1191,9 @@ impl SharedWebViewState {
             allow_file_urls: AtomicBool::new(config.allow_file_urls),
             load_popups_in_same_tab: AtomicBool::new(config.load_popups_in_same_tab),
             allow_first_responder: AtomicBool::new(false),
+            auto_claim_on_click: AtomicBool::new(
+                config.disable_navigation_gestures && !config.inject_telegram_proxy,
+            ),
             keyboard_focus_granted: AtomicBool::new(false),
             require_user_click_for_focus: AtomicBool::new(is_miniapp_surface),
             in_user_mouse_down: AtomicBool::new(false),
@@ -2245,8 +2273,10 @@ extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Ob
         let shared = get_shared_from_ivar(this);
         let allow_fr = shared
             .map(|s| {
+                let can_claim = s.allow_first_responder.load(Ordering::Acquire)
+                    || s.auto_claim_on_click.load(Ordering::Acquire);
                 s.alive.load(Ordering::Acquire)
-                    && s.allow_first_responder.load(Ordering::Acquire)
+                    && can_claim
                     && !s.ignore_hit_test.load(Ordering::Acquire)
                     && !s.drag_passthrough.load(Ordering::Acquire)
                     && !s.popover_passthrough.load(Ordering::Acquire)
@@ -2254,6 +2284,7 @@ extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Ob
             .unwrap_or(true);
         if allow_fr {
             if let Some(s) = shared {
+                s.allow_first_responder.store(true, Ordering::Release);
                 s.in_user_mouse_down.store(true, Ordering::Release);
                 s.keyboard_focus_granted.store(true, Ordering::Release);
             }
@@ -5046,7 +5077,7 @@ pub struct EmbeddedWkWebView {
     last_frame: Option<(f64, f64, f64, f64)>,
     last_alpha: Option<f64>,
     last_zoom: Option<f64>,
-    media_suspended: bool,
+    media_suspended: AtomicBool,
     last_host_focused_notified: Option<bool>,
 }
 
@@ -5540,7 +5571,7 @@ impl EmbeddedWkWebView {
                     last_frame: None,
                     last_alpha: Some(1.0),
                     last_zoom: None,
-                    media_suspended: false,
+                    media_suspended: AtomicBool::new(false),
                     last_host_focused_notified: None,
                 },
                 notify_rx,
@@ -5731,6 +5762,13 @@ impl EmbeddedWkWebView {
     }
 
     pub fn load_url_force(&mut self, url: &str) -> bool {
+        self.load_url_internal(url, true)
+    }
+
+    /// Clears cached `loaded_url` and forces a fresh load of `url` (never returning `false` on
+    /// same-URL reload/re-sync).
+    pub fn force_load_url(&mut self, url: &str) -> bool {
+        self.loaded_url.clear();
         self.load_url_internal(url, true)
     }
 
@@ -5992,6 +6030,59 @@ impl EmbeddedWkWebView {
         }
     }
 
+    /// Configures whether a direct mouse-down on this `WKWebView` automatically claims
+    /// `NSWindow.firstResponder` even before async JS mode-change events arrive.
+    pub fn set_auto_claim_on_click(&self, enabled: bool) {
+        self.shared
+            .auto_claim_on_click
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Enables keyboard focus and immediately promotes this `WKWebView` to
+    /// `NSWindow.firstResponder` on the macOS main thread (zero-click focus for Swipe Feed games
+    /// and interactive scenes), plus nudges inner `window`/`canvas` focus. Safe no-op if hidden
+    /// or detached.
+    pub fn claim_first_responder(&self) {
+        if self.webview.is_null()
+            || !self.shared.alive.load(Ordering::Acquire)
+            || self.is_hidden
+        {
+            return;
+        }
+        self.shared
+            .allow_first_responder
+            .store(true, Ordering::Release);
+        self.shared
+            .keyboard_focus_granted
+            .store(true, Ordering::Release);
+        self.shared.ignore_hit_test.store(false, Ordering::Release);
+        unsafe {
+            let win: *mut Object = msg_send![self.webview, window];
+            if !win.is_null() {
+                let fr: *mut Object = msg_send![win, firstResponder];
+                let already_owns = if fr == self.webview {
+                    true
+                } else if !fr.is_null() {
+                    let is_view: BOOL = msg_send![fr, isKindOfClass: class!(NSView)];
+                    if is_view != NO {
+                        let is_desc: BOOL = msg_send![fr, isDescendantOf: self.webview];
+                        is_desc != NO
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !already_owns {
+                    let _: BOOL = msg_send![win, makeFirstResponder: self.webview];
+                }
+            }
+        }
+        self.evaluate_js(
+            "(function(){try{window.focus();if(window.__FABUSHI_SCENE_HOST__&&typeof window.__FABUSHI_SCENE_HOST__.focus==='function'){window.__FABUSHI_SCENE_HOST__.focus();}else{var c=document.querySelector('canvas');if(c){if(!c.hasAttribute('tabindex'))c.setAttribute('tabindex','0');c.focus({preventScroll:true});}}}catch(_){}})();",
+        );
+    }
+
     pub fn has_pending_became_first_responder(&self) -> bool {
         self.shared.became_first_responder.load(Ordering::Acquire)
     }
@@ -6094,9 +6185,9 @@ impl EmbeddedWkWebView {
     }
 
     /// Suspends or resumes WebKit media playback (`setAllMediaPlaybackSuspended:completionHandler:`,
-    /// macOS 12+) so hidden/idle WebViews release CoreAudio / VideoToolbox hardware immediately.
-    pub fn set_media_playback_suspended(&mut self, suspended: bool) {
-        if self.webview.is_null() || self.media_suspended == suspended {
+    /// macOS 12+) so hidden/idle pool WebViews release CoreAudio / VideoToolbox hardware immediately.
+    pub fn set_media_suspended(&self, suspended: bool) {
+        if self.webview.is_null() || self.media_suspended.load(Ordering::Acquire) == suspended {
             return;
         }
         unsafe {
@@ -6113,7 +6204,12 @@ impl EmbeddedWkWebView {
                 ];
             }
         }
-        self.media_suspended = suspended;
+        self.media_suspended.store(suspended, Ordering::Release);
+    }
+
+    /// Backward-compatible alias for [`Self::set_media_suspended`].
+    pub fn set_media_playback_suspended(&mut self, suspended: bool) {
+        self.set_media_suspended(suspended);
     }
 
     fn apply_host_visibility_state(&mut self, visible: bool) {
@@ -6569,7 +6665,7 @@ impl EmbeddedWkWebView {
         self.last_frame = None;
         self.last_alpha = Some(1.0);
         self.last_zoom = None;
-        self.media_suspended = false;
+        self.media_suspended.store(false, Ordering::Release);
         self.last_host_focused_notified = None;
     }
 }
@@ -6648,10 +6744,27 @@ impl MacOsWkWebView {
 
     pub fn load_url(&mut self, url: &str) -> bool {
         let trimmed = url.trim();
-        if trimmed.is_empty() || self.legacy_loaded_url == trimmed {
+        if trimmed.is_empty() {
             return false;
         }
+        if self.legacy_loaded_url == trimmed {
+            return true;
+        }
         if self.inner.load_url(trimmed) {
+            self.legacy_loaded_url = trimmed.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn force_load_url(&mut self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.legacy_loaded_url.clear();
+        if self.inner.force_load_url(trimmed) {
             self.legacy_loaded_url = trimmed.to_string();
             true
         } else {
@@ -6695,6 +6808,14 @@ impl MacOsWkWebView {
         self.inner.set_allow_first_responder(allow);
     }
 
+    pub fn set_auto_claim_on_click(&self, enabled: bool) {
+        self.inner.set_auto_claim_on_click(enabled);
+    }
+
+    pub fn claim_first_responder(&self) {
+        self.inner.claim_first_responder();
+    }
+
     pub fn has_pending_became_first_responder(&self) -> bool {
         self.inner.has_pending_became_first_responder()
     }
@@ -6730,6 +6851,10 @@ impl MacOsWkWebView {
             occluded,
             power_mode,
         );
+    }
+
+    pub fn set_media_suspended(&self, suspended: bool) {
+        self.inner.set_media_suspended(suspended);
     }
 
     pub fn set_media_playback_suspended(&mut self, suspended: bool) {

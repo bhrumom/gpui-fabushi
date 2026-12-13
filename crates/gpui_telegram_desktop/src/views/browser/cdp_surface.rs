@@ -354,6 +354,8 @@ pub struct CdpViewportSurface {
     ime_selected_range: Option<std::ops::Range<usize>>,
     last_ime_commit_at: Option<Instant>,
     last_pointer_down_pos: Option<Point<Pixels>>,
+    direct_game_input: bool,
+    last_plain_key_mods: u8,
 }
 
 impl CdpViewportSurface {
@@ -419,6 +421,22 @@ impl CdpViewportSurface {
             ime_selected_range: None,
             last_ime_commit_at: None,
             last_pointer_down_pos: None,
+            direct_game_input: false,
+            last_plain_key_mods: 0,
+        }
+    }
+
+    pub fn is_direct_game_input(&self) -> bool {
+        self.direct_game_input
+    }
+
+    pub fn set_direct_game_input(&mut self, enabled: bool) {
+        self.direct_game_input = enabled;
+        if enabled {
+            self.ime_preedit = None;
+            self.ime_selected_range = None;
+            self.last_ime_commit_at = None;
+            self.last_plain_key_mods = 0;
         }
     }
 
@@ -1698,12 +1716,25 @@ impl EntityInputHandler for CdpViewportSurface {
             }
             return;
         }
-        if was_composing || text.chars().count() > 1 || !text.is_ascii() {
-            self.last_ime_commit_at = Some(Instant::now());
-        } else {
+        if !was_composing
+            && text.chars().count() == 1
+            && text.is_ascii()
+            && !text.chars().all(char::is_control)
+        {
             self.last_ime_commit_at = None;
+            let mods = self.last_plain_key_mods;
+            self.last_plain_key_mods = 0;
+            let key_name = if text == " " {
+                "space".to_string()
+            } else {
+                text.to_string()
+            };
+            self.handle_key_down(key_name, None, Some(text.to_string()), None, mods, cx);
+        } else {
+            self.last_ime_commit_at = Some(Instant::now());
+            self.last_plain_key_mods = 0;
+            self.send_text_input(text.to_string(), cx);
         }
-        self.send_text_input(text.to_string(), cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1760,6 +1791,108 @@ impl EntityInputHandler for CdpViewportSurface {
     }
 }
 
+struct CdpSurfaceInputHandler {
+    inner: ElementInputHandler<CdpViewportSurface>,
+    disable_press_and_hold: bool,
+}
+
+impl CdpSurfaceInputHandler {
+    fn new(
+        inner: ElementInputHandler<CdpViewportSurface>,
+        disable_press_and_hold: bool,
+    ) -> Self {
+        Self {
+            inner,
+            disable_press_and_hold,
+        }
+    }
+}
+
+impl gpui::InputHandler for CdpSurfaceInputHandler {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Option<UTF16Selection> {
+        self.inner
+            .selected_text_range(ignore_disabled_input, window, cx)
+    }
+
+    fn marked_text_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Option<std::ops::Range<usize>> {
+        self.inner.marked_text_range(window, cx)
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Option<String> {
+        self.inner
+            .text_for_range(range_utf16, adjusted_range, window, cx)
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.inner
+            .replace_text_in_range(replacement_range, text, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.inner.replace_and_mark_text_in_range(
+            range_utf16,
+            new_text,
+            new_selected_range,
+            window,
+            cx,
+        );
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut gpui::App) {
+        self.inner.unmark_text(window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Option<Bounds<Pixels>> {
+        self.inner.bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Option<usize> {
+        self.inner.character_index_for_point(point, window, cx)
+    }
+
+    fn apple_press_and_hold_enabled(&mut self) -> bool {
+        !self.disable_press_and_hold
+    }
+}
+
 impl Render for CdpViewportSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.palette;
@@ -1767,6 +1900,7 @@ impl Render for CdpViewportSurface {
         let entity = cx.entity().clone();
         let ime_focus_handle = self.focus_handle.clone();
         let interactive_for_ime = self.interactive_enabled;
+        let disable_press_and_hold = self.direct_game_input;
         let scale_factor = window.scale_factor();
         let bounds_tracker = canvas(
             |bounds, _, _| bounds,
@@ -1774,7 +1908,10 @@ impl Render for CdpViewportSurface {
                 if interactive_for_ime {
                     window.handle_input(
                         &ime_focus_handle,
-                        ElementInputHandler::new(bounds, entity.clone()),
+                        CdpSurfaceInputHandler::new(
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            disable_press_and_hold,
+                        ),
                         cx,
                     );
                 }
@@ -1966,6 +2103,16 @@ impl Render for CdpViewportSurface {
                         cx.stop_propagation();
                         return;
                     }
+                    if this.direct_game_input {
+                        let bare = !m.platform && !m.control && !m.alt && !m.shift;
+                        if (bare && matches!(key.to_ascii_lowercase().as_str(), "pageup" | "pagedown"))
+                            || (primary
+                                && !m.alt
+                                && matches!(key.to_ascii_lowercase().as_str(), "up" | "down"))
+                        {
+                            return;
+                        }
+                    }
                     if crate::views::browser::resolve_browser_view_command(
                         key,
                         m,
@@ -1975,18 +2122,31 @@ impl Render for CdpViewportSurface {
                     {
                         return;
                     }
-                    if crate::views::browser::engine_surface::is_plain_printable_browser_key(
-                        key,
-                        m,
-                        ev.keystroke.key_char.as_deref(),
-                    ) {
+                    if !this.direct_game_input
+                        && crate::views::browser::engine_surface::is_plain_printable_browser_key(
+                            key,
+                            m,
+                            ev.keystroke.key_char.as_deref(),
+                        )
+                    {
+                        this.last_plain_key_mods = gpui_modifiers_to_cdp(m);
                         return;
                     }
                     let modifiers = gpui_modifiers_to_cdp(m);
                     let key_char = if m.platform || m.control {
                         None
                     } else {
-                        ev.keystroke.key_char.clone()
+                        ev.keystroke.key_char.clone().or_else(|| {
+                            if key.eq_ignore_ascii_case("space") {
+                                Some(" ".to_string())
+                            } else {
+                                let mut chars = key.chars();
+                                match (chars.next(), chars.next()) {
+                                    (Some(ch), None) if ch.is_ascii_graphic() => Some(ch.to_string()),
+                                    _ => None,
+                                }
+                            }
+                        })
                     };
                     this.last_ime_commit_at = None;
                     this.handle_key_down(

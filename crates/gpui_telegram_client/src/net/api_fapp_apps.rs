@@ -27,8 +27,17 @@ use sha2::{Digest, Sha256};
 /// HTTP response header carrying the canonical lowercase hex SHA-256 of a `.fapp` archive.
 pub const HEADER_FABUSHI_PACKAGE_SHA256: &str = "x-fabushi-package-sha256";
 
+/// HTTP response header carrying the canonical lowercase hex SHA-256 of a directly streamed asset.
+pub const HEADER_FABUSHI_ASSET_SHA256: &str = "x-fabushi-asset-sha256";
+
+/// Optional HTTP response header carrying the resolved archive-relative path of a streamed asset.
+pub const HEADER_FABUSHI_ASSET_PATH: &str = "x-fabushi-asset-path";
+
 /// Maximum compressed `.fapp` archive size (64 MiB, aligned with Contract #6).
 pub const MAX_FAPP_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum single directly streamed `.fapp` asset size (16 MiB).
+pub const MAX_FAPP_STREAM_ASSET_BYTES: usize = 16 * 1024 * 1024;
 
 /// Optional query parameters for `GET /api/v1/fabushi/apps/catalog`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +55,17 @@ pub struct DownloadedFappPackage {
     pub sha256: String,
     pub etag: Option<String>,
     pub content_type: Option<String>,
+}
+
+/// Directly streamed single asset returned by
+/// `GET /api/v1/fabushi/apps/stream/{app_id}/{version}[/{rel_path}]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedFappAsset {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub etag: Option<String>,
+    pub sha256: Option<String>,
+    pub rel_path: String,
 }
 
 pub(crate) fn validate_fapp_app_id(raw: &str) -> Result<&str, HttpClientError> {
@@ -126,32 +146,81 @@ pub(crate) fn eq_hex_constant_time(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub(crate) fn parse_expected_package_sha256(
+fn parse_expected_sha256_header(
     headers: &header::HeaderMap,
+    header_name: &str,
+    display_name: &str,
 ) -> Result<Option<String>, HttpClientError> {
-    let mut all = headers.get_all(HEADER_FABUSHI_PACKAGE_SHA256).iter();
+    let mut all = headers.get_all(header_name).iter();
     let Some(first) = all.next() else {
         return Ok(None);
     };
     if all.next().is_some() {
         return Err(HttpClientError::Api {
             status: 502,
-            message: "Duplicate X-Fabushi-Package-Sha256 response headers".to_string(),
+            message: format!("Duplicate {display_name} response headers"),
         });
     }
     let raw = first.to_str().map_err(|_| HttpClientError::Api {
         status: 502,
-        message: "Malformed non-UTF8 X-Fabushi-Package-Sha256 response header".to_string(),
+        message: format!("Malformed non-UTF8 {display_name} response header"),
     })?;
     let normalized = raw.trim().to_ascii_lowercase();
     if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(HttpClientError::Api {
             status: 502,
-            message: "Malformed X-Fabushi-Package-Sha256 response header (expected 64 hex chars)"
-                .to_string(),
+            message: format!("Malformed {display_name} response header (expected 64 hex chars)"),
         });
     }
     Ok(Some(normalized))
+}
+
+pub(crate) fn parse_expected_package_sha256(
+    headers: &header::HeaderMap,
+) -> Result<Option<String>, HttpClientError> {
+    parse_expected_sha256_header(
+        headers,
+        HEADER_FABUSHI_PACKAGE_SHA256,
+        "X-Fabushi-Package-Sha256",
+    )
+}
+
+pub(crate) fn parse_expected_asset_sha256(
+    headers: &header::HeaderMap,
+) -> Result<Option<String>, HttpClientError> {
+    parse_expected_sha256_header(
+        headers,
+        HEADER_FABUSHI_ASSET_SHA256,
+        "X-Fabushi-Asset-Sha256",
+    )
+}
+
+fn normalize_stream_asset_rel_path(raw: &str) -> Result<String, HttpClientError> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(HttpClientError::Api {
+            status: 400,
+            message: format!("Invalid .fapp stream asset path '{raw}'"),
+        });
+    }
+    let mut clean_segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: format!("Invalid .fapp stream asset path segment in '{raw}'"),
+            });
+        }
+        clean_segments.push(seg);
+    }
+    Ok(clean_segments.join("/"))
 }
 
 pub(crate) fn normalize_catalog_category_filter(raw: Option<&str>) -> Option<String> {
@@ -225,6 +294,24 @@ pub(crate) fn build_fapp_admin_review_queue_path(status: Option<&str>) -> String
     }
 }
 
+/// Maximum download attempts for transient `.fapp` transport/stream/gateway failures.
+const FAPP_DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+
+/// Async backoff delays (milliseconds) between `.fapp` download retry attempts.
+const FAPP_DOWNLOAD_RETRY_BACKOFFS_MS: [u64; 2] = [200, 600];
+
+fn is_retryable_fapp_download_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+fn is_retryable_fapp_download_reqwest_error(err: &reqwest::Error) -> bool {
+    err.is_body()
+        || err.is_decode()
+        || err.is_timeout()
+        || err.is_connect()
+        || (err.is_request() && !err.is_builder() && !err.is_redirect())
+}
+
 impl HttpClient {
     /// Lists installable `.fapp` catalog entries via `GET /api/v1/fabushi/apps/catalog`.
     pub async fn list_fapp_catalog(
@@ -295,88 +382,353 @@ impl HttpClient {
         let url = self.endpoint_url(&path);
         let bearer = token.map(str::to_string);
         self.run_on_tokio(async move {
-            let mut req = client
-                .get(&url)
-                .header(header::ACCEPT, FABUSHI_FAPP_MIME_TYPE);
-            if let Some(ref tok) = bearer {
-                req = req.bearer_auth(tok);
-            }
-            let mut resp = req.send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-                let mut err_buf = Vec::new();
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    let take = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
-                    if take == 0 {
-                        break;
+            for attempt in 0..FAPP_DOWNLOAD_MAX_ATTEMPTS {
+                let can_retry = attempt + 1 < FAPP_DOWNLOAD_MAX_ATTEMPTS;
+                // `.fapp` packages are already ZIP-compressed archives; send `Accept-Encoding: identity`
+                // so intermediate proxies/CDNs do not re-compress or corrupt gzip transfer framing.
+                let mut req = client
+                    .get(&url)
+                    .header(header::ACCEPT, FABUSHI_FAPP_MIME_TYPE)
+                    .header(header::ACCEPT_ENCODING, "identity");
+                if let Some(ref tok) = bearer {
+                    req = req.bearer_auth(tok);
+                }
+                let mut resp = match req.send().await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if can_retry && is_retryable_fapp_download_reqwest_error(&err) {
+                            let delay_ms = FAPP_DOWNLOAD_RETRY_BACKOFFS_MS
+                                .get(attempt)
+                                .copied()
+                                .unwrap_or(600);
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        return Err(HttpClientError::Network(err));
                     }
-                    err_buf.extend_from_slice(&chunk[..chunk.len().min(take)]);
-                    if err_buf.len() >= MAX_ERROR_BODY_BYTES {
-                        break;
+                };
+                let status = resp.status();
+                if !status.is_success() {
+                    const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+                    let mut err_buf = Vec::new();
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        let take = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                        if take == 0 {
+                            break;
+                        }
+                        err_buf.extend_from_slice(&chunk[..chunk.len().min(take)]);
+                        if err_buf.len() >= MAX_ERROR_BODY_BYTES {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&err_buf);
+                    if can_retry && is_retryable_fapp_download_status(status) {
+                        let delay_ms = FAPP_DOWNLOAD_RETRY_BACKOFFS_MS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(600);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(extract_api_error(status, &text));
+                }
+                if let Some(content_len) = resp.content_length() {
+                    if content_len > max_bytes as u64 {
+                        return Err(HttpClientError::Api {
+                            status: 413,
+                            message: format!(
+                                "Downloaded .fapp Content-Length ({content_len} bytes) exceeds limit of {max_bytes} bytes"
+                            ),
+                        });
                     }
                 }
-                let text = String::from_utf8_lossy(&err_buf);
-                return Err(extract_api_error(status, &text));
-            }
-            if let Some(content_len) = resp.content_length() {
-                if content_len > max_bytes as u64 {
-                    return Err(HttpClientError::Api {
-                        status: 413,
-                        message: format!(
-                            "Downloaded .fapp Content-Length ({content_len} bytes) exceeds limit of {max_bytes} bytes"
-                        ),
-                    });
-                }
-            }
-            let expected_sha = parse_expected_package_sha256(resp.headers())?;
-            let etag = resp
-                .headers()
-                .get(header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let content_type = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+                let expected_sha = parse_expected_package_sha256(resp.headers())?;
+                let etag = resp
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let content_type = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
 
-            let initial_cap = resp
-                .content_length()
-                .and_then(|n| usize::try_from(n).ok())
-                .map(|n| n.min(max_bytes).min(1024 * 1024))
-                .unwrap_or(0);
-            let mut bytes = Vec::with_capacity(initial_cap);
-            let mut hasher = Sha256::new();
-            while let Some(chunk) = resp.chunk().await? {
-                if bytes.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(HttpClientError::Api {
-                        status: 413,
-                        message: format!(
-                            "Downloaded .fapp stream exceeds limit of {max_bytes} bytes"
-                        ),
-                    });
+                let initial_cap = resp
+                    .content_length()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|n| n.min(max_bytes).min(1024 * 1024))
+                    .unwrap_or(0);
+                let mut bytes = Vec::with_capacity(initial_cap);
+                let mut hasher = Sha256::new();
+                let mut stream_err: Option<reqwest::Error> = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                                return Err(HttpClientError::Api {
+                                    status: 413,
+                                    message: format!(
+                                        "Downloaded .fapp stream exceeds limit of {max_bytes} bytes"
+                                    ),
+                                });
+                            }
+                            hasher.update(&chunk);
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
                 }
-                hasher.update(&chunk);
-                bytes.extend_from_slice(&chunk);
-            }
-            let actual_sha = digest_to_hex_lower(&hasher.finalize());
-            if let Some(expected) = expected_sha {
-                if !eq_hex_constant_time(&actual_sha, &expected) {
-                    return Err(HttpClientError::Api {
-                        status: 502,
-                        message: format!(
-                            "Downloaded .fapp SHA-256 mismatch (header={expected}, actual={actual_sha})"
-                        ),
-                    });
+                if let Some(err) = stream_err {
+                    if can_retry && is_retryable_fapp_download_reqwest_error(&err) {
+                        let delay_ms = FAPP_DOWNLOAD_RETRY_BACKOFFS_MS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(600);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(HttpClientError::Network(err));
                 }
+                let actual_sha = digest_to_hex_lower(&hasher.finalize());
+                if let Some(expected) = expected_sha {
+                    if !eq_hex_constant_time(&actual_sha, &expected) {
+                        return Err(HttpClientError::Api {
+                            status: 502,
+                            message: format!(
+                                "Downloaded .fapp SHA-256 mismatch (header={expected}, actual={actual_sha})"
+                            ),
+                        });
+                    }
+                }
+                return Ok(DownloadedFappPackage {
+                    bytes,
+                    sha256: actual_sha,
+                    etag,
+                    content_type,
+                });
             }
-            Ok(DownloadedFappPackage {
-                bytes,
-                sha256: actual_sha,
-                etag,
-                content_type,
-            })
+            unreachable!("FAPP_DOWNLOAD_MAX_ATTEMPTS >= 1 always returns inside loop")
+        })
+        .await
+    }
+
+    /// Streams a single uncompressed/gzip-encoded asset directly from
+    /// `GET /api/v1/fabushi/apps/stream/{app_id}/{version}[/{rel_path}]` without downloading or
+    /// unzipping the full `.fapp` archive.
+    ///
+    /// - Allows standard HTTP `gzip` streaming compression (unlike `.fapp` ZIP downloads).
+    /// - Returns `Ok(None)` on HTTP `404` / `405` / `501` so callers cleanly fall back to
+    ///   RAM-mounted `.fapp` archives on older servers.
+    /// - Enforces a `16 MiB` bounded streaming cap, bounded 3-attempt retry on transient
+    ///   `429`/`502`/`503`/`504` and transport/body/decode errors, and constant-time verification
+    ///   against `X-Fabushi-Asset-Sha256` when supplied.
+    pub async fn fetch_fapp_stream_asset(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        rel_path: Option<&str>,
+    ) -> Result<Option<StreamedFappAsset>, HttpClientError> {
+        self.fetch_fapp_stream_asset_with_limit(
+            token,
+            app_id,
+            version,
+            rel_path,
+            MAX_FAPP_STREAM_ASSET_BYTES,
+        )
+        .await
+    }
+
+    async fn fetch_fapp_stream_asset_with_limit(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        rel_path: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<Option<StreamedFappAsset>, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let version = normalize_fapp_version(version)?;
+        let normalized_rel = match rel_path.map(|s| s.trim().trim_start_matches('/')) {
+            None | Some("") => None,
+            Some(non_empty) => Some(normalize_stream_asset_rel_path(non_empty)?),
+        };
+        let path = match normalized_rel.as_deref() {
+            Some(rel) => {
+                let encoded_rel = rel
+                    .split('/')
+                    .map(percent_encode_rfc3986)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!(
+                    "/api/v1/fabushi/apps/stream/{}/{}/{encoded_rel}",
+                    percent_encode_rfc3986(app_id),
+                    percent_encode_rfc3986(version)
+                )
+            }
+            None => format!(
+                "/api/v1/fabushi/apps/stream/{}/{}",
+                percent_encode_rfc3986(app_id),
+                percent_encode_rfc3986(version)
+            ),
+        };
+        let client = self.client.clone();
+        let url = self.endpoint_url(&path);
+        let bearer = token.map(str::to_string);
+        self.run_on_tokio(async move {
+            for attempt in 0..FAPP_DOWNLOAD_MAX_ATTEMPTS {
+                let can_retry = attempt + 1 < FAPP_DOWNLOAD_MAX_ATTEMPTS;
+                // Intentionally allow default reqwest gzip streaming compression for HTML/JS/CSS.
+                let mut req = client.get(&url);
+                if let Some(ref tok) = bearer {
+                    req = req.bearer_auth(tok);
+                }
+                let mut resp = match req.send().await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if can_retry && is_retryable_fapp_download_reqwest_error(&err) {
+                            let delay_ms = FAPP_DOWNLOAD_RETRY_BACKOFFS_MS
+                                .get(attempt)
+                                .copied()
+                                .unwrap_or(600);
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        return Err(HttpClientError::Network(err));
+                    }
+                };
+                let status = resp.status();
+                if matches!(status.as_u16(), 404 | 405 | 501) {
+                    return Ok(None);
+                }
+                if !status.is_success() {
+                    const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+                    let mut err_buf = Vec::new();
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        let take = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                        if take == 0 {
+                            break;
+                        }
+                        err_buf.extend_from_slice(&chunk[..chunk.len().min(take)]);
+                        if err_buf.len() >= MAX_ERROR_BODY_BYTES {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&err_buf);
+                    if can_retry && is_retryable_fapp_download_status(status) {
+                        let delay_ms = FAPP_DOWNLOAD_RETRY_BACKOFFS_MS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(600);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(extract_api_error(status, &text));
+                }
+                if let Some(content_len) = resp.content_length() {
+                    if content_len > max_bytes as u64 {
+                        return Err(HttpClientError::Api {
+                            status: 413,
+                            message: format!(
+                                "Streamed .fapp asset Content-Length ({content_len} bytes) exceeds limit of {max_bytes} bytes"
+                            ),
+                        });
+                    }
+                }
+                let expected_sha = parse_expected_asset_sha256(resp.headers())?;
+                let etag = resp
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let resolved_rel_path = normalized_rel.clone().unwrap_or_else(|| {
+                    resp.headers()
+                        .get(HEADER_FABUSHI_ASSET_PATH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|raw| normalize_stream_asset_rel_path(raw).ok())
+                        .unwrap_or_else(|| "ui/web/index.html".to_string())
+                });
+                let content_type = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let lower = resolved_rel_path.to_ascii_lowercase();
+                        if lower.ends_with(".html") || lower.ends_with(".htm") {
+                            "text/html; charset=utf-8".to_string()
+                        } else {
+                            "application/octet-stream".to_string()
+                        }
+                    });
+
+                let initial_cap = resp
+                    .content_length()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|n| n.min(max_bytes).min(1024 * 1024))
+                    .unwrap_or(0);
+                let mut bytes = Vec::with_capacity(initial_cap);
+                let mut hasher = Sha256::new();
+                let mut stream_err: Option<reqwest::Error> = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                                return Err(HttpClientError::Api {
+                                    status: 413,
+                                    message: format!(
+                                        "Streamed .fapp asset exceeds limit of {max_bytes} bytes"
+                                    ),
+                                });
+                            }
+                            hasher.update(&chunk);
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = stream_err {
+                    if can_retry && is_retryable_fapp_download_reqwest_error(&err) {
+                        let delay_ms = FAPP_DOWNLOAD_RETRY_BACKOFFS_MS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(600);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(HttpClientError::Network(err));
+                }
+                let actual_sha = digest_to_hex_lower(&hasher.finalize());
+                if let Some(expected) = expected_sha {
+                    if !eq_hex_constant_time(&actual_sha, &expected) {
+                        return Err(HttpClientError::Api {
+                            status: 502,
+                            message: format!(
+                                "Streamed .fapp asset SHA-256 mismatch (header={expected}, actual={actual_sha})"
+                            ),
+                        });
+                    }
+                }
+                return Ok(Some(StreamedFappAsset {
+                    bytes,
+                    content_type,
+                    etag,
+                    sha256: Some(actual_sha),
+                    rel_path: resolved_rel_path,
+                }));
+            }
+            unreachable!("FAPP_DOWNLOAD_MAX_ATTEMPTS >= 1 always returns inside loop")
         })
         .await
     }
@@ -871,6 +1223,18 @@ impl TelegramClient {
         let tok = self.token();
         self.http_client
             .download_fapp_package(tok.as_deref(), app_id, version)
+            .await
+    }
+
+    pub async fn fetch_fapp_stream_asset(
+        &self,
+        app_id: &str,
+        version: &str,
+        rel_path: Option<&str>,
+    ) -> Result<Option<StreamedFappAsset>, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .fetch_fapp_stream_asset(tok.as_deref(), app_id, version, rel_path)
             .await
     }
 
@@ -2274,5 +2638,391 @@ mod tests {
             client.delete_personal_web_shortcut("tok-gov", "bad/id").await,
             Err(HttpClientError::Api { status: 400, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn download_fapp_package_sends_identity_encoding_and_retries_transient_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert!(is_retryable_fapp_download_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_fapp_download_status(StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_fapp_download_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_fapp_download_status(StatusCode::GATEWAY_TIMEOUT));
+        for non_retryable in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ] {
+            assert!(
+                !is_retryable_fapp_download_status(non_retryable),
+                "expected {non_retryable} not to be retried"
+            );
+        }
+
+        let payload = b"PK\x03\x04verified-retry-fapp-archive-payload".to_vec();
+        let valid_sha = digest_to_hex_lower(&Sha256::digest(&payload));
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let identity_header_seen = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let attempts_srv = Arc::clone(&attempts);
+        let identity_srv = Arc::clone(&identity_header_seen);
+        let payload_srv = payload.clone();
+        let sha_srv = valid_sha.clone();
+        tokio::spawn(async move {
+            for _ in 0..FAPP_DOWNLOAD_MAX_ATTEMPTS {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while req_buf.len() < 8192 {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
+                if req_text.contains("accept-encoding: identity") {
+                    identity_srv.fetch_add(1, Ordering::SeqCst);
+                }
+
+                let idx = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                match idx {
+                    0 => {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nretry later";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                    1 => {
+                        // Declare a 500-byte body then abruptly close after 4 bytes to trigger a real
+                        // mid-stream `error decoding response body` error in reqwest.
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {FABUSHI_FAPP_MIME_TYPE}\r\nContent-Length: 500\r\nConnection: close\r\n\r\nPK\x03\x04"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                    _ => {
+                        let header_block = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {FABUSHI_FAPP_MIME_TYPE}\r\nContent-Length: {}\r\n{HEADER_FABUSHI_PACKAGE_SHA256}: {sha_srv}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header_block.as_bytes()).await;
+                        let _ = stream.write_all(&payload_srv).await;
+                        let _ = stream.flush().await;
+                    }
+                }
+            }
+        });
+
+        let client = HttpClient::new(format!("http://{addr}"));
+        let downloaded = client
+            .download_fapp_package(None, "com.example.retry", "1.0.0")
+            .await
+            .expect("download should succeed on 3rd attempt after 503 and truncated stream");
+        assert_eq!(downloaded.bytes, payload);
+        assert_eq!(downloaded.sha256, valid_sha);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            identity_header_seen.load(Ordering::SeqCst),
+            3,
+            "every .fapp download attempt must send Accept-Encoding: identity"
+        );
+
+        // 404 client error must NEVER be retried.
+        let not_found_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&not_found_hits);
+        let router = Router::new().route(
+            "/api/v1/fabushi/apps/packages/com.example.missing/1.0.0.zip",
+            get(move || {
+                let hits = Arc::clone(&hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::NOT_FOUND, "not found").into_response()
+                }
+            }),
+        );
+        let nf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nf_addr = nf_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(nf_listener, router).await;
+        });
+        let nf_client = HttpClient::new(format!("http://{nf_addr}"));
+        match nf_client
+            .download_fapp_package(None, "com.example.missing", "1.0.0")
+            .await
+        {
+            Err(HttpClientError::Api { status: 404, .. }) => {}
+            other => panic!("expected 404 on missing package, got {other:?}"),
+        }
+        assert_eq!(
+            not_found_hits.load(Ordering::SeqCst),
+            1,
+            "404 client errors must not be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_fapp_stream_asset_streams_verifies_sha256_retries_and_falls_back_on_404_405_501()
+    {
+        use axum::http::HeaderMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let index_html = b"<!doctype html><html><body><canvas id=\"c\"></canvas></body></html>".to_vec();
+        let index_sha = digest_to_hex_lower(&Sha256::digest(&index_html));
+        let shader_src = b"void main() { gl_FragColor = vec4(1.0); }".to_vec();
+        let shader_sha = digest_to_hex_lower(&Sha256::digest(&shader_src));
+
+        let idx_body = index_html.clone();
+        let idx_sha_srv = index_sha.clone();
+        let sub_body = shader_src.clone();
+        let sub_sha_srv = shader_sha.clone();
+        let mismatch_hits = Arc::new(AtomicUsize::new(0));
+        let mismatch_hits_srv = Arc::clone(&mismatch_hits);
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits_srv = Arc::clone(&fallback_hits);
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let retry_hits_srv = Arc::clone(&retry_hits);
+        let retry_body = index_html.clone();
+        let retry_sha = index_sha.clone();
+
+        let router = Router::new()
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.stream/1.0.0",
+                get(move |headers: HeaderMap| {
+                    let body = idx_body.clone();
+                    let sha = idx_sha_srv.clone();
+                    async move {
+                        let accept_enc = headers
+                            .get(axum::http::header::ACCEPT_ENCODING)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert!(
+                            !accept_enc.eq_ignore_ascii_case("identity"),
+                            "stream endpoint must allow gzip compression, got Accept-Encoding={accept_enc}"
+                        );
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/html; charset=utf-8"),
+                        );
+                        resp.headers_mut().insert(
+                            axum::http::header::ETAG,
+                            HeaderValue::from_static("\"pkgsha:ui/web/index.html\""),
+                        );
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_ASSET_SHA256,
+                            HeaderValue::from_str(&sha).unwrap(),
+                        );
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_ASSET_PATH,
+                            HeaderValue::from_static("ui/web/index.html"),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.stream/1.0.0/assets/shader.glsl",
+                get(move || {
+                    let body = sub_body.clone();
+                    let sha = sub_sha_srv.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/plain; charset=utf-8"),
+                        );
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_ASSET_SHA256,
+                            HeaderValue::from_str(&sha).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.badsha/1.0.0",
+                get(move || {
+                    let hits = Arc::clone(&mismatch_hits_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let mut resp = (StatusCode::OK, b"tampered-html".to_vec()).into_response();
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_ASSET_SHA256,
+                            HeaderValue::from_static(
+                                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                            ),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.old404/1.0.0",
+                get({
+                    let hits = Arc::clone(&fallback_hits_srv);
+                    move || {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::NOT_FOUND, "no stream route").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.old405/1.0.0",
+                get({
+                    let hits = Arc::clone(&fallback_hits_srv);
+                    move || {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.old501/1.0.0",
+                get({
+                    let hits = Arc::clone(&fallback_hits_srv);
+                    move || {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::NOT_IMPLEMENTED, "not implemented").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.flaky/1.0.0",
+                get(move || {
+                    let hits = Arc::clone(&retry_hits_srv);
+                    let body = retry_body.clone();
+                    let sha = retry_sha.clone();
+                    async move {
+                        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return (StatusCode::SERVICE_UNAVAILABLE, "transient").into_response();
+                        }
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/html; charset=utf-8"),
+                        );
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_ASSET_SHA256,
+                            HeaderValue::from_str(&sha).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/stream/com.example.big/1.0.0",
+                get(|| async { (StatusCode::OK, vec![b'a'; 2048]).into_response() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HttpClient::new(format!("http://{addr}"));
+
+        // 1. 200 streamed entry asset + SHA-256 verification.
+        let streamed_index = client
+            .fetch_fapp_stream_asset(None, "com.example.stream", "1.0.0", None)
+            .await
+            .expect("stream index ok")
+            .expect("expected Some(StreamedFappAsset)");
+        assert_eq!(streamed_index.bytes, index_html);
+        assert_eq!(streamed_index.content_type, "text/html; charset=utf-8");
+        assert_eq!(
+            streamed_index.etag.as_deref(),
+            Some("\"pkgsha:ui/web/index.html\"")
+        );
+        assert_eq!(streamed_index.sha256.as_deref(), Some(index_sha.as_str()));
+        assert_eq!(streamed_index.rel_path, "ui/web/index.html");
+
+        // 2. 200 streamed sub-asset with explicit rel_path.
+        let streamed_sub = client
+            .fetch_fapp_stream_asset(
+                None,
+                "com.example.stream",
+                "1.0.0",
+                Some("assets/shader.glsl"),
+            )
+            .await
+            .expect("stream sub-asset ok")
+            .expect("expected Some(StreamedFappAsset)");
+        assert_eq!(streamed_sub.bytes, shader_src);
+        assert_eq!(streamed_sub.content_type, "text/plain; charset=utf-8");
+        assert_eq!(streamed_sub.sha256.as_deref(), Some(shader_sha.as_str()));
+        assert_eq!(streamed_sub.rel_path, "assets/shader.glsl");
+
+        // 3. SHA-256 mismatch fails closed immediately with 502 (zero retries).
+        match client
+            .fetch_fapp_stream_asset(None, "com.example.badsha", "1.0.0", None)
+            .await
+        {
+            Err(HttpClientError::Api { status: 502, .. }) => {}
+            other => panic!("expected 502 on asset SHA-256 mismatch, got {other:?}"),
+        }
+        assert_eq!(mismatch_hits.load(Ordering::SeqCst), 1);
+
+        // 4. 404 / 405 / 501 return Ok(None) immediately for graceful RAM-mount fallback.
+        for old_app in [
+            "com.example.old404",
+            "com.example.old405",
+            "com.example.old501",
+        ] {
+            let res = client
+                .fetch_fapp_stream_asset(None, old_app, "1.0.0", None)
+                .await
+                .expect("graceful fallback must not error");
+            assert_eq!(res, None, "expected Ok(None) fallback for {old_app}");
+        }
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 3);
+
+        // 5. Transient 503 retries cleanly and succeeds on attempt 2.
+        let recovered = client
+            .fetch_fapp_stream_asset(None, "com.example.flaky", "1.0.0", None)
+            .await
+            .expect("flaky stream recovers")
+            .expect("expected Some(StreamedFappAsset)");
+        assert_eq!(recovered.bytes, index_html);
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+
+        // 6. Enforces bounded byte cap with 413 and rejects traversal rel_path with 400.
+        match client
+            .fetch_fapp_stream_asset_with_limit(None, "com.example.big", "1.0.0", None, 1024)
+            .await
+        {
+            Err(HttpClientError::Api { status: 413, .. }) => {}
+            other => panic!("expected 413 on oversized streamed asset, got {other:?}"),
+        }
+        match client
+            .fetch_fapp_stream_asset(None, "com.example.stream", "1.0.0", Some("../etc/passwd"))
+            .await
+        {
+            Err(HttpClientError::Api { status: 400, .. }) => {}
+            other => panic!("expected 400 on traversal rel_path, got {other:?}"),
+        }
     }
 }

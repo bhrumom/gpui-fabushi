@@ -601,12 +601,11 @@ mod tests {
             .expect("query before");
         assert_eq!(has_drafts_before, 0);
 
-        run_migrations(&mut conn).expect("upgrade v4 -> v10");
+        run_migrations(&mut conn).expect("upgrade v4 -> latest");
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(version, 10);
 
         let has_drafts_after: i64 = conn
             .query_row(
@@ -665,14 +664,14 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("v6 version");
         assert_eq!(v6_ver, 6);
-        run_migrations(&mut conn_v6).expect("upgrade v6 -> v10");
+        run_migrations(&mut conn_v6).expect("upgrade v6 -> latest");
         let v6_after: u32 = conn_v6
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .expect("v10 version from v6");
-        assert_eq!(v6_after, 10);
+            .expect("latest version from v6");
+        assert_eq!(v6_after, CURRENT_SCHEMA_VERSION);
         let v6_cols: i64 = conn_v6
             .query_row("SELECT COUNT(*) FROM pragma_table_info('feed_posts')", [], |r| r.get(0))
-            .expect("v6->v10 col count");
+            .expect("v6->latest col count");
         assert_eq!(v6_cols, 44);
 
         let mut conn_v7 = Connection::open_in_memory().expect("in-memory v7 sqlite");
@@ -686,11 +685,11 @@ mod tests {
             .expect("v7 col count");
         assert_eq!(v7_cols_before, 39);
 
-        run_migrations(&mut conn_v7).expect("upgrade v7 -> v10");
+        run_migrations(&mut conn_v7).expect("upgrade v7 -> latest");
         let after_ver: u32 = conn_v7
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .expect("v10 version");
-        assert_eq!(after_ver, 10);
+            .expect("latest version");
+        assert_eq!(after_ver, CURRENT_SCHEMA_VERSION);
 
         for col in [
             "author_bot_id",
@@ -745,13 +744,13 @@ mod tests {
             assert_eq!(present, 1, "expected table {table} after v7 -> v10");
         }
 
-        // Fresh in-memory database initializes directly to v10 with all 44 columns, Moments, activity & reco tables.
+        // Fresh in-memory database initializes directly to CURRENT_SCHEMA_VERSION with all 44 columns, Moments, activity & reco tables.
         let mut fresh = Connection::open_in_memory().expect("fresh sqlite");
-        run_migrations(&mut fresh).expect("fresh v10 init");
+        run_migrations(&mut fresh).expect("fresh schema init");
         let fresh_ver: u32 = fresh
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("fresh version");
-        assert_eq!(fresh_ver, 10);
+        assert_eq!(fresh_ver, CURRENT_SCHEMA_VERSION);
         let col_count: i64 = fresh
             .query_row("SELECT COUNT(*) FROM pragma_table_info('feed_posts')", [], |r| r.get(0))
             .expect("col count");

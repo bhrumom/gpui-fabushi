@@ -20,7 +20,8 @@ use super::archive_automations::{
 };
 use super::archive_ingest::{
     ExtractedPluginArchive, PluginArchiveFormat, PluginHookSpec, PluginMcpServerSpec,
-    PluginPackageKind, PluginSkillAsset, extract_standard_archive, sanitize_slug,
+    PluginPackageKind, PluginSkillAsset, detect_archive_format, extract_standard_archive,
+    sanitize_slug,
 };
 use super::archive_metadata::{
     discover_plugin_skills, parse_agent_plugin_manifests, parse_plugin_hooks,
@@ -33,8 +34,9 @@ use super::archive_synth::{
 };
 use super::manifest::{AppPlatform, AppTrustTier, PermissionDiffReport, SkillContribution};
 use super::package::{
-    FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH, PackageError,
-    PackageSecurityReport, SIGNATURE_PATH, VerifiedFappPackage, inspect_and_verify_fapp,
+    FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH,
+    MAX_FAPP_COMPRESSED_BYTES, PackageError, PackageSecurityReport, SIGNATURE_PATH,
+    VerifiedFappPackage, inspect_and_verify_fapp,
 };
 
 /// Compact summary of one discovered `SKILL.md` included in a preview report.
@@ -414,6 +416,83 @@ fn build_normalized_from_plain_archive(
     })
 }
 
+fn peek_zip_has_integrity_or_signature(raw_bytes: &[u8]) -> bool {
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_FAPP_COMPRESSED_BYTES {
+        return false;
+    }
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(raw_bytes)) else {
+        return false;
+    };
+    archive.by_name(INTEGRITY_PATH).is_ok() || archive.by_name(SIGNATURE_PATH).is_ok()
+}
+
+fn finish_presigned_fapp_normalization(
+    raw_bytes: &[u8],
+    format: PluginArchiveFormat,
+    policy: &FappVerificationPolicy,
+) -> Result<NormalizedPluginPackage, PackageError> {
+    let verified = inspect_and_verify_fapp(raw_bytes, policy)?;
+    let allow_localhost = verified.manifest.trust_tier == AppTrustTier::LocalDev;
+    let agent_meta = parse_agent_plugin_manifests(&verified.files)?;
+    let discovered_mcp_servers = parse_plugin_mcp_servers(
+        &verified.files,
+        agent_meta.as_ref().and_then(|m| m.mcp_rel_path.as_deref()),
+        allow_localhost,
+    )?;
+    let discovered_skills = discover_plugin_skills(&verified.files, &verified.manifest.slug)?;
+    let discovered_hooks = parse_plugin_hooks(&verified.files);
+    let discovered_scripts = discover_plugin_scripts(&verified.files)?;
+    let discovered_automations =
+        discover_plugin_automations(&verified.files, &verified.manifest.slug)?;
+    if let Err(reason) = check_platform_compatibility_for_automations(
+        &verified.manifest,
+        &discovered_automations,
+        &discovered_scripts,
+    ) {
+        return Err(PackageError::SecurityScanBlocked {
+            reasons: vec![reason],
+        });
+    }
+    let has_zero_token_automations = discovered_automations.iter().any(|a| a.is_zero_token);
+    let default_prompts = agent_meta
+        .as_ref()
+        .map(|m| m.default_prompts.clone())
+        .unwrap_or_default();
+    let package_kind = if agent_meta.is_some() || !discovered_mcp_servers.is_empty() {
+        PluginPackageKind::AgentPlugin
+    } else if !discovered_automations.is_empty()
+        && verified.manifest.entry.web_index.is_none()
+        && verified.manifest.entry.ui_schema.is_none()
+    {
+        PluginPackageKind::AutomationPack
+    } else if verified.manifest.entry.web_index.is_none()
+        && verified.manifest.entry.logic_wasm.is_none()
+        && !discovered_skills.is_empty()
+    {
+        PluginPackageKind::SkillPack
+    } else {
+        PluginPackageKind::FabushiApp
+    };
+    let was_pre_signed = verified.signature.is_some();
+    Ok(NormalizedPluginPackage {
+        verified,
+        canonical_zip_bytes: raw_bytes.to_vec(),
+        source_format: format,
+        package_kind,
+        stripped_root_dir: None,
+        auto_generated_manifest: false,
+        was_pre_signed,
+        discovered_skills,
+        discovered_mcp_servers,
+        discovered_hooks,
+        discovered_automations,
+        discovered_scripts,
+        has_zero_token_automations,
+        default_prompts,
+        warnings: Vec::new(),
+    })
+}
+
 /// Ingests, verifies, and normalizes ANY standard plugin archive (`.zip`, `.tar.gz`/`.tgz`,
 /// `.tar`, or legacy `.fapp`).
 ///
@@ -427,6 +506,16 @@ pub fn ingest_and_normalize_plugin_archive(
     signer: Option<(&SigningKey, &str)>,
     policy: &FappVerificationPolicy,
 ) -> Result<NormalizedPluginPackage, PackageError> {
+    if let Some(format) = detect_archive_format(raw_bytes, file_name_hint)
+        && matches!(
+            format,
+            PluginArchiveFormat::Zip | PluginArchiveFormat::LegacyFapp
+        )
+        && peek_zip_has_integrity_or_signature(raw_bytes)
+    {
+        return finish_presigned_fapp_normalization(raw_bytes, format, policy);
+    }
+
     let extracted = extract_standard_archive(raw_bytes, file_name_hint)?;
     if extracted.had_integrity_or_signature
         && matches!(
@@ -434,66 +523,7 @@ pub fn ingest_and_normalize_plugin_archive(
             PluginArchiveFormat::Zip | PluginArchiveFormat::LegacyFapp
         )
     {
-        let verified = inspect_and_verify_fapp(raw_bytes, policy)?;
-        let allow_localhost = verified.manifest.trust_tier == AppTrustTier::LocalDev;
-        let agent_meta = parse_agent_plugin_manifests(&verified.files)?;
-        let discovered_mcp_servers = parse_plugin_mcp_servers(
-            &verified.files,
-            agent_meta.as_ref().and_then(|m| m.mcp_rel_path.as_deref()),
-            allow_localhost,
-        )?;
-        let discovered_skills = discover_plugin_skills(&verified.files, &verified.manifest.slug)?;
-        let discovered_hooks = parse_plugin_hooks(&verified.files);
-        let discovered_scripts = discover_plugin_scripts(&verified.files)?;
-        let discovered_automations =
-            discover_plugin_automations(&verified.files, &verified.manifest.slug)?;
-        if let Err(reason) = check_platform_compatibility_for_automations(
-            &verified.manifest,
-            &discovered_automations,
-            &discovered_scripts,
-        ) {
-            return Err(PackageError::SecurityScanBlocked {
-                reasons: vec![reason],
-            });
-        }
-        let has_zero_token_automations = discovered_automations.iter().any(|a| a.is_zero_token);
-        let default_prompts = agent_meta
-            .as_ref()
-            .map(|m| m.default_prompts.clone())
-            .unwrap_or_default();
-        let package_kind = if agent_meta.is_some() || !discovered_mcp_servers.is_empty() {
-            PluginPackageKind::AgentPlugin
-        } else if !discovered_automations.is_empty()
-            && verified.manifest.entry.web_index.is_none()
-            && verified.manifest.entry.ui_schema.is_none()
-        {
-            PluginPackageKind::AutomationPack
-        } else if verified.manifest.entry.web_index.is_none()
-            && verified.manifest.entry.logic_wasm.is_none()
-            && !discovered_skills.is_empty()
-        {
-            PluginPackageKind::SkillPack
-        } else {
-            PluginPackageKind::FabushiApp
-        };
-        let was_pre_signed = verified.signature.is_some();
-        return Ok(NormalizedPluginPackage {
-            verified,
-            canonical_zip_bytes: raw_bytes.to_vec(),
-            source_format: extracted.format,
-            package_kind,
-            stripped_root_dir: None,
-            auto_generated_manifest: false,
-            was_pre_signed,
-            discovered_skills,
-            discovered_mcp_servers,
-            discovered_hooks,
-            discovered_automations,
-            discovered_scripts,
-            has_zero_token_automations,
-            default_prompts,
-            warnings: Vec::new(),
-        });
+        return finish_presigned_fapp_normalization(raw_bytes, extracted.format, policy);
     }
 
     build_normalized_from_plain_archive(

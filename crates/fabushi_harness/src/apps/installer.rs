@@ -11,15 +11,15 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use uuid::Uuid;
 
 use super::installer_assets::{
-    VerifiedAssetCache, extract_verified_files, resolve_verified_asset_from_disk,
-    run_staging_smoke_check, verify_slot_on_disk,
+    AppRegistryState, VerifiedAssetCache, load_registry_state, resolve_verified_asset_from_disk,
+    serialize_registry_compact, stage_verified_slot, verify_slot_on_disk,
+    warm_installed_assets_into_cache,
 };
 pub use super::installer_assets::{
     build_strict_csp, build_strict_csp_with_extra_connect_origins, infer_mime_type,
-    normalize_csp_connect_origin,
+    normalize_csp_connect_origin, verified_asset_arc_to_bytes,
 };
 use super::manifest::{
     AppPlatform, AppTrustTier, FABUSHI_HOST_API_VERSION, FabushiAppManifestV1, ManifestError,
@@ -27,8 +27,8 @@ use super::manifest::{
     negotiate_capabilities,
 };
 use super::package::{
-    FappVerificationPolicy, PackageError, PackageSecurityReport, inspect_and_verify_fapp,
-    sha256_hex,
+    FappVerificationPolicy, PackageError, PackageSecurityReport, VerifiedFappPackage,
+    inspect_and_verify_fapp, sha256_hex,
 };
 use crate::atomic_io::write_file_atomic;
 use crate::brand::BrandConfigPaths;
@@ -160,19 +160,6 @@ pub struct InstalledAppRecord {
     pub pinned_nav_rail: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AppRegistryFile {
-    schema_version: u32,
-    apps: BTreeMap<String, InstalledAppRecord>,
-}
-
-#[derive(Debug, Default)]
-struct AppRegistryState {
-    schema_version: u32,
-    apps: BTreeMap<String, Arc<InstalledAppRecord>>,
-}
-
 /// Options supplied when installing or upgrading a `.fapp` package.
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
@@ -246,11 +233,19 @@ pub struct VerifiedAsset {
     pub sha256: String,
 }
 
+impl VerifiedAsset {
+    /// Returns a zero-copy `axum::body::Bytes` view backed by this `Arc<VerifiedAsset>`.
+    pub fn to_shared_bytes(self: &Arc<Self>) -> axum::body::Bytes {
+        verified_asset_arc_to_bytes(self)
+    }
+}
+
 /// Transactional A/B slot installer and runtime registry rooted at `~/.fabushi/apps/`.
 pub struct FabushiAppInstaller {
     apps_root: PathBuf,
     circuit_breaker_threshold: usize,
     circuit_breaker_window_ms: i64,
+    install_lock: Mutex<()>,
     registry: Mutex<AppRegistryState>,
     asset_cache: VerifiedAssetCache,
 }
@@ -271,28 +266,12 @@ impl FabushiAppInstaller {
     pub fn open(apps_root: impl Into<PathBuf>) -> Result<Self, InstallerError> {
         let apps_root = apps_root.into();
         fs::create_dir_all(&apps_root)?;
-        let reg_path = apps_root.join(REGISTRY_FILE_NAME);
-        let file_registry = if reg_path.is_file() {
-            let raw = fs::read(&reg_path)?;
-            serde_json::from_slice::<AppRegistryFile>(&raw)?
-        } else {
-            AppRegistryFile {
-                schema_version: 1,
-                apps: BTreeMap::new(),
-            }
-        };
-        let registry = AppRegistryState {
-            schema_version: file_registry.schema_version,
-            apps: file_registry
-                .apps
-                .into_iter()
-                .map(|(k, v)| (k, Arc::new(v)))
-                .collect(),
-        };
+        let registry = load_registry_state(&apps_root.join(REGISTRY_FILE_NAME))?;
         Ok(Self {
             apps_root,
             circuit_breaker_threshold: CIRCUIT_BREAKER_THRESHOLD,
             circuit_breaker_window_ms: CIRCUIT_BREAKER_WINDOW_MS,
+            install_lock: Mutex::new(()),
             registry: Mutex::new(registry),
             asset_cache: VerifiedAssetCache::default(),
         })
@@ -392,8 +371,8 @@ impl FabushiAppInstaller {
     }
 
     /// Transactionally installs or upgrades ANY standard plugin archive (`.zip`, `.tar.gz`, `.tgz`,
-    /// `.tar`, or legacy `.fapp`) into the inactive A/B slot and returns both install outcome and
-    /// discovered skills/MCP/hooks metadata.
+    /// `.tar`, or legacy `.fapp`) into the inactive A/B slot in a single verification pass and
+    /// returns both install outcome and discovered skills/MCP/hooks metadata.
     pub fn install_standard_archive(
         &self,
         raw_bytes: &[u8],
@@ -406,13 +385,7 @@ impl FabushiAppInstaller {
             file_name_hint,
             policy,
         )?;
-        let mut install_policy = policy.clone();
-        if normalized.verified.manifest.trust_tier == AppTrustTier::LocalDev {
-            install_policy.allow_unsigned_local_dev = true;
-        }
-        install_policy.allow_self_signed_community = true;
-        let outcome =
-            self.install_from_bytes(&normalized.canonical_zip_bytes, &install_policy, options)?;
+        let outcome = self.install_verified_package(&normalized.verified, options)?;
         Ok((outcome, normalized))
     }
 
@@ -424,34 +397,51 @@ impl FabushiAppInstaller {
         options: &InstallOptions,
     ) -> Result<InstallOutcome, InstallerError> {
         let verified = inspect_and_verify_fapp(fapp_bytes, policy)?;
-        let mut reg = self.registry.lock();
-        let existing = reg.apps.get(&verified.manifest.id).cloned();
+        self.install_verified_package(&verified, options)
+    }
 
-        let permission_diff =
-            existing
-                .as_ref()
-                .map(|prev| compute_permission_diff(&prev.manifest, &verified.manifest));
-        if let Some(diff) = &permission_diff {
-            if diff.requires_user_approval && !options.approved_permission_diff {
-                return Err(InstallerError::PermissionDiffApprovalRequired { diff: diff.clone() });
-            }
+    /// Installs a pre-verified [`VerifiedFappPackage`] into the inactive A/B slot without holding
+    /// the read-side registry mutex during staging, smoke checks, or atomic disk flushes, then
+    /// immediately pre-warms [`VerifiedAssetCache`] from the verified files.
+    pub fn install_verified_package(
+        &self,
+        verified: &VerifiedFappPackage,
+        options: &InstallOptions,
+    ) -> Result<InstallOutcome, InstallerError> {
+        let _tx_guard = self.install_lock.lock();
+        let existing = {
+            let reg = self.registry.lock();
+            reg.apps.get(&verified.manifest.id).cloned()
+        };
+
+        let permission_diff = existing
+            .as_ref()
+            .map(|prev| compute_permission_diff(&prev.manifest, &verified.manifest));
+        if let Some(diff) = &permission_diff
+            && diff.requires_user_approval
+            && !options.approved_permission_diff
+        {
+            return Err(InstallerError::PermissionDiffApprovalRequired { diff: diff.clone() });
         }
 
         let host_caps = default_host_capabilities(options.platform);
         let user_caps = match &options.granted_capabilities {
             Some(explicit) => explicit.clone(),
-            None => {
-                let mut auto = BTreeSet::new();
-                for c in &verified.manifest.capabilities.required {
-                    auto.insert(c.clone());
-                }
-                for c in &verified.manifest.capabilities.optional {
-                    if host_caps.contains(c) {
-                        auto.insert(c.clone());
-                    }
-                }
-                auto
-            }
+            None => verified
+                .manifest
+                .capabilities
+                .required
+                .iter()
+                .chain(
+                    verified
+                        .manifest
+                        .capabilities
+                        .optional
+                        .iter()
+                        .filter(|c| host_caps.contains(*c)),
+                )
+                .cloned()
+                .collect(),
         };
         let negotiated = negotiate_capabilities(
             &verified.manifest,
@@ -463,41 +453,12 @@ impl FabushiAppInstaller {
 
         let app_id = verified.manifest.id.clone();
         let app_dir = self.app_dir(&app_id);
-        let tx_id = Uuid::new_v4().simple().to_string();
-        let staging_dir = app_dir.join("staging").join(&tx_id);
-
-        let stage_res = (|| -> Result<(AppSlot, ActiveSlotPointer), InstallerError> {
-            fs::create_dir_all(&staging_dir)?;
-            fs::create_dir_all(app_dir.join("data"))?;
-            extract_verified_files(&verified, &staging_dir)?;
-            run_staging_smoke_check(&verified, &staging_dir)?;
-
-            let target_slot = existing
-                .as_ref()
-                .map(|prev| prev.active_slot.other())
-                .unwrap_or(AppSlot::SlotA);
-            let target_dir = app_dir.join(target_slot.dir_name());
-            if target_dir.exists() {
-                fs::remove_dir_all(&target_dir)?;
-            }
-            fs::rename(&staging_dir, &target_dir)?;
-
-            let now_ms = Utc::now().timestamp_millis();
-            let pointer = ActiveSlotPointer {
-                slot: target_slot,
-                version: verified.manifest.version.clone(),
-                package_sha256: verified.package_sha256.clone(),
-                activated_at_ms: now_ms,
-            };
-            let pointer_bytes = serde_json::to_vec_pretty(&pointer)?;
-            write_file_atomic(&app_dir.join(ACTIVE_POINTER_FILE_NAME), &pointer_bytes, true)?;
-            Ok((target_slot, pointer))
-        })();
-
-        if stage_res.is_err() {
-            let _ = fs::remove_dir_all(&staging_dir);
-        }
-        let (target_slot, pointer) = stage_res?;
+        let target_slot = existing
+            .as_ref()
+            .map(|prev| prev.active_slot.other())
+            .unwrap_or(AppSlot::SlotA);
+        let (target_dir, pointer) =
+            stage_verified_slot(&app_dir, verified, target_slot, ACTIVE_POINTER_FILE_NAME)?;
 
         let now_ms = pointer.activated_at_ms;
         let replaced_previous_version = existing.as_ref().map(|e| e.version.clone());
@@ -510,7 +471,7 @@ impl FabushiAppInstaller {
             previous_version: existing.as_ref().map(|e| e.version.clone()),
             active_slot: target_slot,
             previous_slot: existing.as_ref().map(|e| e.active_slot),
-            package_sha256: verified.package_sha256,
+            package_sha256: verified.package_sha256.clone(),
             previous_package_sha256: existing.as_ref().map(|e| e.package_sha256.clone()),
             integrity_sha256: integrity_digest,
             previous_integrity_sha256: existing
@@ -518,9 +479,9 @@ impl FabushiAppInstaller {
                 .map(|e| e.integrity_sha256.clone())
                 .filter(|s| !s.is_empty()),
             trust_tier: verified.manifest.trust_tier,
-            verified_key_id: verified.verified_key_id,
-            manifest: verified.manifest,
-            file_hashes: verified.file_hashes,
+            verified_key_id: verified.verified_key_id.clone(),
+            manifest: verified.manifest.clone(),
+            file_hashes: verified.file_hashes.clone(),
             granted_capabilities: negotiated.granted.into_iter().collect(),
             status: InstalledAppStatus::Active,
             crash_timestamps_ms: Vec::new(),
@@ -531,9 +492,14 @@ impl FabushiAppInstaller {
                 || existing.as_ref().is_some_and(|e| e.pinned_nav_rail),
         };
 
-        reg.apps.insert(app_id.clone(), Arc::new(record.clone()));
-        self.persist_registry_locked(&reg)?;
+        let snapshot_bytes = {
+            let mut reg = self.registry.lock();
+            reg.apps.insert(app_id.clone(), Arc::new(record.clone()));
+            serialize_registry_compact(&reg)?
+        };
+        write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &snapshot_bytes, true)?;
         self.asset_cache.invalidate_app(&app_id);
+        warm_installed_assets_into_cache(&self.asset_cache, &target_dir, &record, &verified.files);
 
         Ok(InstallOutcome {
             record,
@@ -544,11 +510,9 @@ impl FabushiAppInstaller {
 
     /// Atomically rolls back an installed app to its previous verified A/B slot.
     pub fn rollback(&self, app_id: &str) -> Result<InstalledAppRecord, InstallerError> {
-        let mut reg = self.registry.lock();
-        let current = reg
-            .apps
-            .get(app_id)
-            .cloned()
+        let _tx_guard = self.install_lock.lock();
+        let current = self
+            .get_installed_arc(app_id)
             .ok_or_else(|| InstallerError::AppNotFound {
                 app_id: app_id.to_string(),
             })?;
@@ -584,7 +548,7 @@ impl FabushiAppInstaller {
             package_sha256: prev_pkg_sha.clone(),
             activated_at_ms: now_ms,
         };
-        let pointer_bytes = serde_json::to_vec_pretty(&pointer)?;
+        let pointer_bytes = serde_json::to_vec(&pointer)?;
         write_file_atomic(&app_dir.join(ACTIVE_POINTER_FILE_NAME), &pointer_bytes, true)?;
 
         let prev_declared: BTreeSet<&str> = prev_manifest
@@ -627,18 +591,26 @@ impl FabushiAppInstaller {
             pinned_nav_rail: current.pinned_nav_rail,
         };
 
-        reg.apps.insert(app_id.to_string(), Arc::new(rolled.clone()));
-        self.persist_registry_locked(&reg)?;
+        let snapshot_bytes = {
+            let mut reg = self.registry.lock();
+            reg.apps.insert(app_id.to_string(), Arc::new(rolled.clone()));
+            serialize_registry_compact(&reg)?
+        };
+        write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &snapshot_bytes, true)?;
         self.asset_cache.invalidate_app(app_id);
         Ok(rolled)
     }
 
     /// Uninstalls an app, removing A/B slots and optionally purging its `data/` directory.
     pub fn uninstall(&self, app_id: &str, purge_data: bool) -> Result<bool, InstallerError> {
-        let mut reg = self.registry.lock();
-        if reg.apps.remove(app_id).is_none() {
-            return Ok(false);
-        }
+        let _tx_guard = self.install_lock.lock();
+        let snapshot_bytes = {
+            let mut reg = self.registry.lock();
+            if reg.apps.remove(app_id).is_none() {
+                return Ok(false);
+            }
+            serialize_registry_compact(&reg)?
+        };
         let app_dir = self.app_dir(app_id);
         if purge_data {
             if app_dir.exists() {
@@ -656,7 +628,7 @@ impl FabushiAppInstaller {
                 fs::remove_file(&active_ptr)?;
             }
         }
-        self.persist_registry_locked(&reg)?;
+        write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &snapshot_bytes, true)?;
         self.asset_cache.invalidate_app(app_id);
         Ok(true)
     }
@@ -668,44 +640,45 @@ impl FabushiAppInstaller {
         reason: &str,
         now_ms: i64,
     ) -> Result<CrashDecision, InstallerError> {
-        let mut reg = self.registry.lock();
-        let mut rec = (**reg
-            .apps
-            .get(app_id)
-            .ok_or_else(|| InstallerError::AppNotFound {
+        let _tx_guard = self.install_lock.lock();
+        let (decision, snapshot_bytes) = {
+            let mut reg = self.registry.lock();
+            let mut rec = (**reg.apps.get(app_id).ok_or_else(|| InstallerError::AppNotFound {
                 app_id: app_id.to_string(),
             })?)
-        .clone();
+            .clone();
 
-        let window_start = now_ms.saturating_sub(self.circuit_breaker_window_ms);
-        rec.crash_timestamps_ms.retain(|&ts| ts >= window_start);
-        rec.crash_timestamps_ms.push(now_ms);
-        let crash_count = rec.crash_timestamps_ms.len();
-        let mut quarantined = rec.status == InstalledAppStatus::Quarantined;
-        if crash_count >= self.circuit_breaker_threshold {
-            rec.status = InstalledAppStatus::Quarantined;
-            rec.quarantine_reason = Some(format!(
-                "Circuit breaker tripped ({crash_count} crashes within {}s): {reason}",
-                self.circuit_breaker_window_ms / 1000
-            ));
-            quarantined = true;
-        }
-        rec.updated_at_ms = now_ms;
-        let decision = CrashDecision {
-            app_id: app_id.to_string(),
-            crash_count_in_window: crash_count,
-            threshold: self.circuit_breaker_threshold,
-            quarantined,
-            status: rec.status,
-            can_rollback: rec.previous_slot.is_some(),
-            reason: rec
-                .quarantine_reason
-                .clone()
-                .unwrap_or_else(|| reason.to_string()),
+            let window_start = now_ms.saturating_sub(self.circuit_breaker_window_ms);
+            rec.crash_timestamps_ms.retain(|&ts| ts >= window_start);
+            rec.crash_timestamps_ms.push(now_ms);
+            let crash_count = rec.crash_timestamps_ms.len();
+            let mut quarantined = rec.status == InstalledAppStatus::Quarantined;
+            if crash_count >= self.circuit_breaker_threshold {
+                rec.status = InstalledAppStatus::Quarantined;
+                rec.quarantine_reason = Some(format!(
+                    "Circuit breaker tripped ({crash_count} crashes within {}s): {reason}",
+                    self.circuit_breaker_window_ms / 1000
+                ));
+                quarantined = true;
+            }
+            rec.updated_at_ms = now_ms;
+            let decision = CrashDecision {
+                app_id: app_id.to_string(),
+                crash_count_in_window: crash_count,
+                threshold: self.circuit_breaker_threshold,
+                quarantined,
+                status: rec.status,
+                can_rollback: rec.previous_slot.is_some(),
+                reason: rec
+                    .quarantine_reason
+                    .clone()
+                    .unwrap_or_else(|| reason.to_string()),
+            };
+            reg.apps.insert(app_id.to_string(), Arc::new(rec));
+            (decision, serialize_registry_compact(&reg)?)
         };
-        reg.apps.insert(app_id.to_string(), Arc::new(rec));
-        self.persist_registry_locked(&reg)?;
-        if quarantined {
+        write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &snapshot_bytes, true)?;
+        if decision.quarantined {
             self.asset_cache.invalidate_app(app_id);
         }
         Ok(decision)
@@ -713,37 +686,42 @@ impl FabushiAppInstaller {
 
     /// Re-enables a quarantined/disabled app and clears its crash window.
     pub fn reenable_app(&self, app_id: &str) -> Result<InstalledAppRecord, InstallerError> {
-        let mut reg = self.registry.lock();
-        let mut rec = (**reg
-            .apps
-            .get(app_id)
-            .ok_or_else(|| InstallerError::AppNotFound {
+        let _tx_guard = self.install_lock.lock();
+        let (cloned, snapshot_bytes) = {
+            let mut reg = self.registry.lock();
+            let mut rec = (**reg.apps.get(app_id).ok_or_else(|| InstallerError::AppNotFound {
                 app_id: app_id.to_string(),
             })?)
-        .clone();
-        rec.status = InstalledAppStatus::Active;
-        rec.crash_timestamps_ms.clear();
-        rec.quarantine_reason = None;
-        rec.updated_at_ms = Utc::now().timestamp_millis();
-        let cloned = rec.clone();
-        reg.apps.insert(app_id.to_string(), Arc::new(rec));
-        self.persist_registry_locked(&reg)?;
+            .clone();
+            rec.status = InstalledAppStatus::Active;
+            rec.crash_timestamps_ms.clear();
+            rec.quarantine_reason = None;
+            rec.updated_at_ms = Utc::now().timestamp_millis();
+            let cloned = rec.clone();
+            reg.apps.insert(app_id.to_string(), Arc::new(rec));
+            (cloned, serialize_registry_compact(&reg)?)
+        };
+        write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &snapshot_bytes, true)?;
         self.asset_cache.invalidate_app(app_id);
         Ok(cloned)
     }
 
     /// Disables an installed app without removing its A/B slots or data directory.
     pub fn disable_app(&self, app_id: &str) -> Result<InstalledAppRecord, InstallerError> {
-        let mut reg = self.registry.lock();
-        let mut rec = (**reg.apps.get(app_id).ok_or_else(|| InstallerError::AppNotFound {
-            app_id: app_id.to_string(),
-        })?)
-        .clone();
-        rec.status = InstalledAppStatus::Disabled;
-        rec.updated_at_ms = Utc::now().timestamp_millis();
-        let cloned = rec.clone();
-        reg.apps.insert(app_id.to_string(), Arc::new(rec));
-        self.persist_registry_locked(&reg)?;
+        let _tx_guard = self.install_lock.lock();
+        let (cloned, snapshot_bytes) = {
+            let mut reg = self.registry.lock();
+            let mut rec = (**reg.apps.get(app_id).ok_or_else(|| InstallerError::AppNotFound {
+                app_id: app_id.to_string(),
+            })?)
+            .clone();
+            rec.status = InstalledAppStatus::Disabled;
+            rec.updated_at_ms = Utc::now().timestamp_millis();
+            let cloned = rec.clone();
+            reg.apps.insert(app_id.to_string(), Arc::new(rec));
+            (cloned, serialize_registry_compact(&reg)?)
+        };
+        write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &snapshot_bytes, true)?;
         self.asset_cache.invalidate_app(app_id);
         Ok(cloned)
     }
@@ -760,7 +738,6 @@ impl FabushiAppInstaller {
             .ok_or_else(|| InstallerError::AppNotFound {
                 app_id: app_id.to_string(),
             })?;
-        // Registry lock is released before filesystem metadata, disk read, and SHA-256 verification.
         resolve_verified_asset_from_disk(&self.asset_cache, &self.apps_root, &rec, rel_path)
     }
 
@@ -772,22 +749,6 @@ impl FabushiAppInstaller {
     ) -> Result<VerifiedAsset, InstallerError> {
         self.resolve_verified_asset_arc(app_id, rel_path)
             .map(|asset| Arc::try_unwrap(asset).unwrap_or_else(|shared| (*shared).clone()))
-    }
-
-    fn persist_registry_locked(&self, reg: &AppRegistryState) -> Result<(), InstallerError> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct AppRegistryFileRef<'a> {
-            schema_version: u32,
-            apps: BTreeMap<&'a str, &'a InstalledAppRecord>,
-        }
-        let snapshot = AppRegistryFileRef {
-            schema_version: reg.schema_version,
-            apps: reg.apps.iter().map(|(k, v)| (k.as_str(), v.as_ref())).collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&snapshot)?;
-        write_file_atomic(&self.apps_root.join(REGISTRY_FILE_NAME), &bytes, true)?;
-        Ok(())
     }
 }
 

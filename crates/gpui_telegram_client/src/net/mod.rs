@@ -108,7 +108,9 @@ pub use gpui_telegram_proto::computer_contracts::{
     WindowInfoDto, WindowStateSnapshotDto,
 };
 pub use api_fapp_apps::{
-    DownloadedFappPackage, FappCatalogQuery, HEADER_FABUSHI_PACKAGE_SHA256, MAX_FAPP_PACKAGE_BYTES,
+    DownloadedFappPackage, FappCatalogQuery, HEADER_FABUSHI_ASSET_SHA256,
+    HEADER_FABUSHI_PACKAGE_SHA256, MAX_FAPP_PACKAGE_BYTES, MAX_FAPP_STREAM_ASSET_BYTES,
+    StreamedFappAsset,
 };
 pub use api_fapp_repo::{open_developer_key_vault_payload, seal_developer_key_vault_payload};
 pub use gpui_telegram_proto::miniapp_package_contracts::{

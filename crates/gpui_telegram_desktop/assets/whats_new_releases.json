@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.61.0",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新升级 Fabushi「刷一刷」云端直出零解压流式架构（`GET /api/v1/fabushi/apps/stream/...`）与 64 MiB 零落盘内存挂载库（`RamFappMountStore`）：3D 场景与互动游戏采用 Gzip 压缩资产直接流式加载至内存，彻底告别客户端落盘、解压与 `fsync` 阻塞，且完全不污染 `~/.fabushi/apps/`；服务端配套 48 MiB `.fapp` + 64 MiB 流式资产 + 16 MiB 封面三级内存缓存，客户端并发预取后续 `N+1`/`N+2`/`N+3` 云端作品（并兼容旧版服务端自动回退纯内存 `.fapp` 加载）。",
+            "新增跨平台 3 槽预热实时视图复用池（`prev`/`active`/`next`，同时覆盖 macOS 原生 `WKWebView` 与 Linux/Windows CEF 156）：后台提前渲染 `N+1` 至 `first_frame_ready` 并以近零开销冻结 `requestAnimationFrame` / 音频 / `performance.now()`，实现 `<16ms` 短视频级瞬时切屏；同步提供顶栏预热状态徽标与瞬显云端封面微光占位。",
+            "全新运行时交互能力自动识别引擎（`PassiveCinema` / `KeyboardGame` / `Interactive3D`）与短视频级沉浸式 HUD：精准区分 29+ 部纯 3D 程序化影片（直接滚轮滑屏，不再弹出误导性拖拽提示）、键盘游戏（如霓虹弹球、霓虹贪吃蛇，显示真实键帽徽标）与可自由探索的 3D 世界（基于规范路由键实现零重载页内无缝交互接管）；新增自适应 DPR 档位（`Auto 1.5x` / `Turbo 1x` / `Crisp 2x`）、实时 FPS 遥测、自动淡出键帽提示、影院专注模式、防爆音启动前静音（`?muted=1`）、快速重载（`force_load_url`）、触控板惯性过滤滑屏、右侧导轨滚轮切屏区及本地点赞/收藏即时反馈。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复「刷一刷」及内置游戏的方向键、键盘控制与焦点丢失问题：修复 macOS `AppShell` 渲染时抢夺 `WKWebView` `firstResponder` 的缺陷并在切换作品或点击工具栏时自动接管焦点；从 macOS 中文输入法（CJK IME）吞键路径中抢救方向键与导航键；新增 CEF 直接游戏输入模式（配对 `KeyDown`/`KeyUp`、禁用 macOS 长按重音符号弹窗、稳定 60 FPS 不降频至 30 FPS、BGRA 零二次拷贝帧交接）与 CDP `rawKeyDown` 支持，并停止 `Browse` 模式对方向键的误劫持。",
+            "修复聊天侧边栏与悬浮窗中运行 3D `.fapp` 互动插件长期卡死与网络拉取异常：将侧边栏/悬浮窗的互动 `.fapp` 统一路由至本地回环运行时并加载离线 Three.js r180 依赖库（新增内置 `ConvexGeometry` / `ConvexHull` 模块，修复 `lanternfall.fapp` 与 `prismhold-realms` 卡在 `Waking the engine…` 的问题）；为 `.fapp` 下载补充 `Accept-Encoding: identity` 与最多 3 次有界重试（修复 `error decoding response body`）；同时修复跨屏残留旧帧、`featured_rank` 排序漏项（`102/108`）并缓存 `visible_items()` 计算。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched Fabushi Swipe Feed's zero-unzip direct HTTP streaming architecture (`GET /api/v1/fabushi/apps/stream/...`) backed by a 64 MiB zero-disk RAM mount store (`RamFappMountStore`): streams Gzip-compressed 3D and game assets directly into memory with zero client unzip, disk install, or `fsync` overhead and zero pollution of `~/.fabushi/apps/`, paired with 48 MiB `.fapp` + 64 MiB stream + 16 MiB cover server RAM caches and concurrent `N+1`/`N+2`/`N+3` cloud prefetching (with seamless RAM-only `.fapp` fallback on older servers).",
+            "Added a cross-platform 3-slot pre-warmed live view recycler pool (`prev`/`active`/`next`) across macOS native `WKWebView` and Linux/Windows CEF 156: pre-renders `N+1` in the background to `first_frame_ready` and freezes `requestAnimationFrame` / Audio / `performance.now()` at near-zero overhead for `<16ms` video-like instant swipes, complete with a top-bar pre-warmed status badge and instant cloud cover shimmer.",
+            "Introduced accurate runtime interactivity detection (`PassiveCinema` / `KeyboardGame` / `Interactive3D`) and a short-video-grade Swipe HUD: distinguishes pure 3D procedural films (29+ cinema items — wheel-swipe directly like videos without misleading drag prompts), keyboard games (e.g., Neon Pinball / Neon Snake with real keycap badges), and draggable 3D worlds (seamless zero-reload in-page takeover via canonical route keys), alongside adaptive DPR (`Auto 1.5x` / `Turbo 1x` / `Crisp 2x`), live FPS telemetry, auto-fading keycaps, Cinema Focus Mode, pop-free pre-boot Mute (`?muted=1`), Fast Reload (`force_load_url`), momentum-filtered trackpad swiping, right-rail wheel-swipe zone, and local Like/Bookmark feedback."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Comprehensively fixed keyboard, arrow-key, and focus handling across Swipe Feed and interactive games: stopped macOS `AppShell` from stealing `WKWebView` `firstResponder` on render and auto-claimed focus on slide activation and toolbar clicks; rescued arrow and navigation keys from macOS CJK IME swallowing; added CEF direct game input mode (paired `KeyDown`/`KeyUp`, disabled macOS press-and-hold accent popup, sustained 60 FPS without 30 FPS idle drops, zero-duplicate-copy BGRA frame handoff) plus CDP `rawKeyDown`; and stopped `Browse`-mode arrow-key hijacking.",
+            "Fixed Chat Side Panel and Floating Window 3D `.fapp` startup hangs and catalog/network resilience issues: routed interactive `.fapp`s in Side Panel and Floating Window to the local loopback runtime with offline Three.js r180 vendor modules (including newly bundled `ConvexGeometry` / `ConvexHull`, resolving `lanternfall.fapp` and `prismhold-realms` hanging on `Waking the engine…`); added `Accept-Encoding: identity` and bounded 3-attempt retries on `.fapp` downloads (fixing `error decoding response body`); fixed stale cross-slide frames and `featured_rank` sort-drop (`102/108`), and memoized `visible_items()`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.60.5",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.5",

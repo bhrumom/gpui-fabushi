@@ -374,3 +374,298 @@ fn left_rail_swipe_label_and_r5_invariants_preserved() {
     assert!(!DEFAULT_PINNED_SECTIONS.contains(&AppleSidebarSection::Scenes));
     assert!(!AppleSidebarSection::Scenes.is_pinnable());
 }
+
+fn sample_ui_plugin_item(
+    app_id: &str,
+    slug: &str,
+    title: &str,
+    installed: bool,
+    featured_rank: Option<u32>,
+    asset_kind: InteractiveAssetKind,
+    controls_hint: Option<&str>,
+) -> ImmersiveFeedItem {
+    ImmersiveFeedItem {
+        id: app_id.to_string(),
+        title: title.to_string(),
+        description: format!("{title} interactive showcase"),
+        tags: vec!["ThreeJS".to_string()],
+        author: sample_bot_author(4001, "Fabushi Studio", "@fabushi_studio"),
+        likes_count: 10,
+        comments_count: 0,
+        bookmarks_count: 2,
+        is_liked: false,
+        is_bookmarked: false,
+        created_at: 1000,
+        payload: ImmersiveItemPayload::UiPlugin {
+            app_id: app_id.to_string(),
+            slug: slug.to_string(),
+            version: "1.0.0".to_string(),
+            category: if asset_kind.is_game() {
+                "game".to_string()
+            } else {
+                "entertainment".to_string()
+            },
+            icon_emoji: Some("🚀".to_string()),
+            distribution_kind: AppDistributionKind::FappBundle,
+            launch_url: None,
+            download_url: Some(format!("/api/v1/fabushi/apps/packages/{app_id}/1.0.0.zip")),
+            local_fapp_path: None,
+            installed,
+            interactive: Some(InteractivePluginSpec {
+                has_ui: true,
+                swipe_feed_eligible: true,
+                asset_kind,
+                render_engine: InteractiveRenderEngine::ThreeJs,
+                offline_ready: true,
+                controls_hint: controls_hint.map(ToString::to_string),
+                ..Default::default()
+            }),
+            featured_rank,
+        },
+    }
+}
+
+#[test]
+fn stable_featured_rank_and_memoized_cache_prevent_installed_showcase_from_sinking() {
+    let mut state = ScenesWorkspaceState::new();
+    state.set_ui_plugins(vec![
+        sample_ui_plugin_item(
+            "io.fabushi.showcase.time-slices-xl",
+            "time-slices-xl",
+            "时间切片 XL",
+            true,
+            Some(5),
+            InteractiveAssetKind::Scene3d,
+            Some("拖拽旋转视角 · 滚轮缩放"),
+        ),
+        sample_ui_plugin_item(
+            "io.fabushi.showcase.galaxy-space-shooter-swarm",
+            "galaxy-space-shooter-swarm",
+            "星海战机",
+            false,
+            Some(6),
+            InteractiveAssetKind::Game3d,
+            Some("WASD / 方向键飞行 · Space 射击 · 鼠标瞄准"),
+        ),
+        sample_ui_plugin_item(
+            "io.fabushi.showcase.remote-extra",
+            "remote-extra",
+            "远程插件",
+            false,
+            Some(1002),
+            InteractiveAssetKind::Scene3d,
+            None,
+        ),
+    ]);
+
+    // Verify O(1) Arc cache identity & ordering before install.
+    let first_arc = state.visible_items_arc();
+    let second_arc = state.visible_items_arc();
+    assert!(std::sync::Arc::ptr_eq(&first_arc, &second_arc));
+    assert_eq!(first_arc[0].id, "io.fabushi.showcase.time-slices-xl");
+    assert_eq!(first_arc[1].id, "io.fabushi.showcase.galaxy-space-shooter-swarm");
+    assert_eq!(first_arc[2].id, "io.fabushi.showcase.remote-extra");
+
+    // Mark galaxy-space-shooter-swarm installed: cache invalidates & rank stays #2 (index 1),
+    // NEVER sinking below unranked / 1002 remote items!
+    state.mark_plugin_installed("io.fabushi.showcase.galaxy-space-shooter-swarm");
+    let third_arc = state.visible_items_arc();
+    assert!(!std::sync::Arc::ptr_eq(&first_arc, &third_arc));
+    assert_eq!(third_arc[1].id, "io.fabushi.showcase.galaxy-space-shooter-swarm");
+    assert!(matches!(
+        third_arc[1].payload,
+        ImmersiveItemPayload::UiPlugin { installed: true, .. }
+    ));
+
+    // Multi-item prefetch & neighbor resolution for 3-slot pool.
+    state.select_index_with_dir(0, 0);
+    let (prev, next) = state.neighbor_items();
+    assert_eq!(prev.unwrap().id, "io.fabushi.showcase.remote-extra");
+    assert_eq!(next.unwrap().id, "io.fabushi.showcase.galaxy-space-shooter-swarm");
+    let prefetch_list = state.next_prefetch_plugins(2);
+    assert_eq!(prefetch_list.len(), 1);
+    assert_eq!(prefetch_list[0].0, "io.fabushi.showcase.remote-extra");
+}
+
+#[test]
+fn plugin_local_likes_and_bookmarks_persist_across_set_ui_plugins_refreshes() {
+    let mut state = ScenesWorkspaceState::new();
+    let items = vec![sample_ui_plugin_item(
+        "io.fabushi.showcase.galaxy-space-shooter-swarm",
+        "galaxy-space-shooter-swarm",
+        "星海战机",
+        true,
+        Some(6),
+        InteractiveAssetKind::Game3d,
+        Some("WASD / 方向键"),
+    )];
+    state.set_ui_plugins(items.clone());
+
+    let liked = state.toggle_active_like_local().expect("liked");
+    assert!(liked.is_liked);
+    assert_eq!(liked.likes_count, 11);
+    let bookmarked = state.toggle_active_bookmark_local().expect("bookmarked");
+    assert!(bookmarked.is_bookmarked);
+    assert_eq!(bookmarked.bookmarks_count, 3);
+
+    // Re-pushing fresh catalog items preserves local like & bookmark overlay!
+    state.set_ui_plugins(items);
+    let refreshed = state.active_item().expect("refreshed active");
+    assert!(refreshed.is_liked);
+    assert_eq!(refreshed.likes_count, 11);
+    assert!(refreshed.is_bookmarked);
+    assert_eq!(refreshed.bookmarks_count, 3);
+}
+
+#[test]
+fn three_slot_live_stage_pool_lru_promotion_warm_ready_and_eviction() {
+    use gpui_telegram_desktop::views::scenes::{LiveStagePool, MAX_LIVE_POOL_SLOTS, PooledSlotMeta};
+
+    let mut pool: LiveStagePool<u64> = LiveStagePool::new(MAX_LIVE_POOL_SLOTS);
+    let make_meta = |id: &str, slug: &str| PooledSlotMeta {
+        item_id: id.to_string(),
+        slug: slug.to_string(),
+        url: format!("http://127.0.0.1:9999/{slug}"),
+        is_hosted: false,
+        warm_ready: false,
+        preloaded_paused: false,
+        last_used_seq: 0,
+    };
+
+    assert!(
+        pool.upsert_and_evict_outside(make_meta("a", "slug-a"), 1, &["a", "b"])
+            .is_empty()
+    );
+    assert!(
+        pool.upsert_and_evict_outside(make_meta("b", "slug-b"), 2, &["a", "b", "c"])
+            .is_empty()
+    );
+    assert!(
+        pool.upsert_and_evict_outside(make_meta("c", "slug-c"), 3, &["a", "b", "c"])
+            .is_empty()
+    );
+    assert_eq!(pool.len(), 3);
+
+    // Slug-based warm_ready marking hits the exact slot without mutating siblings.
+    assert_eq!(pool.mark_warm_ready_by_slug("SLUG-B").as_deref(), Some("b"));
+    assert!(pool.is_warm_ready("b"));
+    assert!(!pool.is_warm_ready("a"));
+    assert!(!pool.is_warm_ready("c"));
+
+    // Sliding window moves to [b, c, d] -> slot "a" is evicted and returned for GPU cleanup.
+    let evicted = pool.upsert_and_evict_outside(make_meta("d", "slug-d"), 4, &["b", "c", "d"]);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].meta.item_id, "a");
+    assert_eq!(evicted[0].handle, 1);
+    assert_eq!(pool.len(), 3);
+    assert!(!pool.contains_item("a"));
+    assert!(pool.contains_item("d"));
+}
+
+#[test]
+fn trackpad_inertia_controller_blocks_momentum_tail_and_allows_reversal_and_second_flick() {
+    use std::time::{Duration, Instant};
+
+    use gpui_telegram_desktop::views::scenes::SwipeWheelController;
+
+    let mut ctrl = SwipeWheelController::new();
+    let t0 = Instant::now();
+
+    // 1. Single strong macOS trackpad flick + long decaying momentum tail (900ms total):
+    //    must trigger EXACTLY ONE slide advance (+1), NEVER jumping 2–4 slides!
+    assert_eq!(ctrl.push_delta_at(64.0, t0), 1);
+    for (ms, dy) in [
+        (32, 52.0),
+        (64, 44.0),
+        (120, 34.0),
+        (200, 26.0),
+        (310, 20.0),
+        (420, 14.0),
+        (540, 9.0),
+        (660, 5.0),
+        (780, 3.0),
+    ] {
+        assert_eq!(
+            ctrl.push_delta_at(dy, t0 + Duration::from_millis(ms)),
+            0,
+            "momentum tail at {ms}ms (dy={dy}) must not jump another slide"
+        );
+    }
+
+    // 2. Deliberate rapid second flick (sharp acceleration spike after decay at 820ms) advances +1.
+    assert_eq!(
+        ctrl.push_delta_at(70.0, t0 + Duration::from_millis(820)),
+        1
+    );
+
+    // 3. Immediate direction reversal after >=140ms unlocks cleanly and steps -1.
+    assert_eq!(
+        ctrl.push_delta_at(-56.0, t0 + Duration::from_millis(980)),
+        -1
+    );
+
+    // 4. After quiet gesture gap (>=150ms), discrete mouse wheel notch triggers immediately.
+    assert_eq!(
+        ctrl.push_delta_at(44.0, t0 + Duration::from_millis(1250)),
+        1
+    );
+}
+
+#[test]
+fn game_key_protection_controls_keycap_extraction_and_perf_tier_params() {
+    use gpui_telegram_desktop::views::scenes::pool::{
+        ScenePerfTier, append_loopback_runtime_params, extract_keycap_chips,
+    };
+
+    let game = sample_ui_plugin_item(
+        "io.fabushi.showcase.galaxy-space-shooter-swarm",
+        "galaxy-space-shooter-swarm",
+        "星海战机",
+        true,
+        Some(6),
+        InteractiveAssetKind::Game3d,
+        Some("WASD / 方向键移动 · Space 射击 · 鼠标瞄准"),
+    );
+    let world = sample_ui_plugin_item(
+        "io.fabushi.showcase.time-slices-xl",
+        "time-slices-xl",
+        "时间切片 XL",
+        true,
+        Some(5),
+        InteractiveAssetKind::Scene3d,
+        Some("拖拽旋转视角 · 滚轮缩放 · T 漫游"),
+    );
+
+    // Playable games ALWAYS protect gameplay keys even if mode reports Browse.
+    assert!(game.is_playable_game());
+    assert!(game.should_protect_game_keys(SceneInteractionMode::Browse));
+    assert!(game.should_protect_game_keys(SceneInteractionMode::Explore));
+
+    // 3D worlds protect keys in Explore mode, while allowing pure Browse navigation.
+    assert!(!world.is_playable_game());
+    assert!(!world.should_protect_game_keys(SceneInteractionMode::Browse));
+    assert!(world.should_protect_game_keys(SceneInteractionMode::Explore));
+
+    let game_caps = extract_keycap_chips(game.controls_hint(), true, "zh-CN");
+    assert!(game_caps.contains(&"WASD".to_string()));
+    assert!(game_caps.contains(&"↑↓←→".to_string()));
+    assert!(game_caps.contains(&"Space".to_string()));
+
+    let world_caps = extract_keycap_chips(world.controls_hint(), false, "en");
+    assert!(world_caps.iter().any(|c| c.contains("Mouse")));
+    assert!(world_caps.iter().any(|c| c.contains("Tour")));
+
+    assert_eq!(ScenePerfTier::Auto.as_dpr_param(), "auto");
+    assert_eq!(ScenePerfTier::Auto.next_cycle(), ScenePerfTier::Turbo);
+    assert_eq!(ScenePerfTier::Turbo.next_cycle(), ScenePerfTier::Crisp);
+    assert_eq!(ScenePerfTier::Crisp.next_cycle(), ScenePerfTier::Auto);
+
+    let url = append_loopback_runtime_params(
+        "http://127.0.0.1:1234/s/tok/fapp/foo/?interaction=explore",
+        true,
+        true,
+        ScenePerfTier::Turbo,
+    );
+    assert!(url.contains("&muted=1&preload=1&dpr=turbo"));
+}
+

@@ -4,7 +4,9 @@
 //! Zero fake/builtin seed scenes: fresh state starts genuinely empty and only displays real
 //! server-loaded Code Scenes and real Moments items (Games, Books, Moments posts).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use fabushi_harness::scenes::{DynamicSceneRegistration, SceneInteractionMode};
@@ -19,8 +21,13 @@ use gpui_telegram_proto::miniapp_package_contracts::{
 };
 use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 
+use super::pool::{ScenePerfTier, SwipeWheelController};
+
 /// Minimum cooldown between consecutive Douyin-style wheel/trackpad item switches.
 pub const DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS: u64 = 300;
+
+/// Maximum concurrent in-flight cloud `.fapp` lookahead prefetch downloads (`N+1`, `N+2`, `N+3`).
+pub const MAX_CONCURRENT_CLOUD_PREFETCHES: usize = 3;
 
 /// Live guided-camera-tour playback state synchronized from `window.__FABUSHI_SCENE_HOST__`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -439,6 +446,72 @@ impl ImmersiveFeedItem {
             }
             _ => None,
         }
+    }
+
+    /// Returns the declared cover asset path or cover URL for instant loading-card presentation.
+    pub fn cover_asset(&self) -> Option<&str> {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { interactive, .. } => interactive
+                .as_ref()
+                .and_then(|s| s.cover_asset.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            ImmersiveItemPayload::CodeScene(s) => s
+                .cover_image_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty()),
+            ImmersiveItemPayload::Game { cover_url, .. } => cover_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this item is an interactive 2D/3D/Web game where Arrow/WASD/Space
+    /// keys belong strictly to gameplay rather than feed scrolling.
+    pub fn is_playable_game(&self) -> bool {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                category,
+                interactive,
+                ..
+            } => {
+                interactive
+                    .as_ref()
+                    .is_some_and(|s| s.asset_kind.is_game())
+                    || category.eq_ignore_ascii_case("game")
+            }
+            ImmersiveItemPayload::Game { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Canonical lowercase slug emitted by `window.__FABUSHI_SCENE_HOST__` bridge events for
+    /// strict per-slide event filtering (eliminates cross-slide state contamination).
+    pub fn stage_slug(&self) -> String {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { slug, app_id, .. } => {
+                let s = slug.trim();
+                if !s.is_empty() {
+                    s.to_ascii_lowercase()
+                } else {
+                    app_id.trim().to_ascii_lowercase()
+                }
+            }
+            ImmersiveItemPayload::CodeScene(scene) => scene.slug.trim().to_ascii_lowercase(),
+            ImmersiveItemPayload::Game { id, .. } => id.trim().to_ascii_lowercase(),
+            _ => self.id.trim().to_ascii_lowercase(),
+        }
+    }
+
+    /// Returns `true` when gameplay/navigation keys (`Arrow*`, `WASD`, `Space`, `J`/`K`/`R`/`T`)
+    /// must pass directly into the live WebView/CEF game rather than being hijacked by host UI.
+    pub fn should_protect_game_keys(&self, current_mode: SceneInteractionMode) -> bool {
+        current_mode == SceneInteractionMode::Explore
+            || self.is_playable_game()
+            || self.is_hosted_url_plugin()
     }
 
     pub fn is_hosted_url_plugin(&self) -> bool {
@@ -992,6 +1065,13 @@ pub struct ScenesWorkspaceState {
     pub interaction_mode: SceneInteractionMode,
     pub is_paused: bool,
     pub is_muted: bool,
+    pub perf_tier: ScenePerfTier,
+    pub live_fps: Option<u32>,
+    pub live_dpr_scale: Option<f32>,
+    pub active_capability: Option<String>,
+    pub cinema_mode: bool,
+    pub keycaps_visible: bool,
+    pub active_slide_gen: u64,
     pub tour_supported: bool,
     pub tour_state: TourPlaybackState,
     pub tour_elapsed_secs: Option<f32>,
@@ -1011,11 +1091,16 @@ pub struct ScenesWorkspaceState {
     pub hydrated_bundle_ids: HashSet<String>,
     pub fetching_bundle_ids: HashSet<String>,
     pub downloading_plugin_ids: HashSet<String>,
+    pub ram_mounted_plugin_ids: HashSet<String>,
     pub plugin_download_status: HashMap<String, String>,
     pub pending_dynamic_scenes: HashMap<String, (String, DynamicSceneRegistration)>,
     pub recorded_view_ids: HashSet<String>,
+    pub liked_plugin_ids: HashSet<String>,
+    pub bookmarked_plugin_ids: HashSet<String>,
+    pub wheel_controller: SwipeWheelController,
     pub last_wheel_switch: Option<Instant>,
     pub last_transition_dir: i8,
+    visible_cache: RefCell<Option<Arc<[ImmersiveFeedItem]>>>,
 }
 
 impl Default for ScenesWorkspaceState {
@@ -1042,6 +1127,13 @@ impl ScenesWorkspaceState {
             interaction_mode: SceneInteractionMode::Browse,
             is_paused: false,
             is_muted: false,
+            perf_tier: ScenePerfTier::Auto,
+            live_fps: None,
+            live_dpr_scale: None,
+            active_capability: None,
+            cinema_mode: false,
+            keycaps_visible: true,
+            active_slide_gen: 1,
             tour_supported: false,
             tour_state: TourPlaybackState::None,
             tour_elapsed_secs: None,
@@ -1061,12 +1153,28 @@ impl ScenesWorkspaceState {
             hydrated_bundle_ids: HashSet::new(),
             fetching_bundle_ids: HashSet::new(),
             downloading_plugin_ids: HashSet::new(),
+            ram_mounted_plugin_ids: HashSet::new(),
             plugin_download_status: HashMap::new(),
             pending_dynamic_scenes: HashMap::new(),
             recorded_view_ids: HashSet::new(),
+            liked_plugin_ids: HashSet::new(),
+            bookmarked_plugin_ids: HashSet::new(),
+            wheel_controller: SwipeWheelController::new(),
             last_wheel_switch: None,
             last_transition_dir: 0,
+            visible_cache: RefCell::new(None),
         }
+    }
+
+    /// Invalidates the memoized sorted feed cache whenever underlying items or metadata mutate.
+    pub fn invalidate_visible_cache(&self) {
+        *self.visible_cache.borrow_mut() = None;
+    }
+
+    /// Increments and returns the monotonic slide generation tag (used to discard stale events/frames).
+    pub fn bump_slide_gen(&mut self) -> u64 {
+        self.active_slide_gen = self.active_slide_gen.wrapping_add(1).max(1);
+        self.active_slide_gen
     }
 
     /// Resolves a `CodeSceneDto`'s author into canonical [`ImmersiveAuthorInfo`], enriching Bot
@@ -1175,14 +1283,19 @@ impl ScenesWorkspaceState {
         }
     }
 
-    /// Returns all UI-capable interactive items for "刷一刷":
+    /// Returns the memoized sorted slice of all UI-capable interactive items for "刷一刷":
     /// 1. Installed & Market UI plugins (`.fapp` 3D scenes, games, 2D animations, `全球法布施`,
     ///    and online `HostedUrl` web games).
     /// 2. Live Code Scenes from the server.
     /// 3. Any non-duplicate Game items from `external_items`.
     ///
     /// Strictly excludes non-UI `Book` and text/photo `MomentPost` items!
-    pub fn visible_items(&self) -> Vec<ImmersiveFeedItem> {
+    /// Cached in `visible_cache` (`O(1)` `Arc::clone` on render hot paths; invalidated on every
+    /// item/filter/engagement mutation).
+    pub fn visible_items_arc(&self) -> Arc<[ImmersiveFeedItem]> {
+        if let Some(cached) = self.visible_cache.borrow().as_ref() {
+            return Arc::clone(cached);
+        }
         let mut combined: Vec<ImmersiveFeedItem> = Vec::new();
         let mut seen_app_ids: HashSet<String> = HashSet::new();
         let mut seen_scene_ids: HashSet<String> = HashSet::new();
@@ -1203,6 +1316,14 @@ impl ScenesWorkspaceState {
                 continue;
             }
             let mut item = plugin.clone();
+            if self.liked_plugin_ids.contains(&item.id) && !item.is_liked {
+                item.is_liked = true;
+                item.likes_count = item.likes_count.saturating_add(1);
+            }
+            if self.bookmarked_plugin_ids.contains(&item.id) && !item.is_bookmarked {
+                item.is_bookmarked = true;
+                item.bookmarks_count = item.bookmarks_count.saturating_add(1);
+            }
             self.enrich_item_author(&mut item);
             combined.push(item);
         }
@@ -1273,11 +1394,17 @@ impl ScenesWorkspaceState {
                 .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        combined
+        let arc: Arc<[ImmersiveFeedItem]> = Arc::from(combined);
+        *self.visible_cache.borrow_mut() = Some(Arc::clone(&arc));
+        arc
+    }
+
+    pub fn visible_items(&self) -> Vec<ImmersiveFeedItem> {
+        self.visible_items_arc().to_vec()
     }
 
     pub fn visible_count(&self) -> usize {
-        self.visible_items().len()
+        self.visible_items_arc().len()
     }
 
     pub fn total_count(&self) -> usize {
@@ -1285,12 +1412,27 @@ impl ScenesWorkspaceState {
     }
 
     pub fn active_item(&self) -> Option<ImmersiveFeedItem> {
-        let items = self.visible_items();
+        let items = self.visible_items_arc();
         if items.is_empty() {
             return None;
         }
         let idx = self.active_index.min(items.len() - 1);
-        items.into_iter().nth(idx)
+        items.get(idx).cloned()
+    }
+
+    /// Returns `(prev_item, next_item)` around `active_index` in O(1) for the 3-slot warm pool.
+    pub fn neighbor_items(&self) -> (Option<ImmersiveFeedItem>, Option<ImmersiveFeedItem>) {
+        let items = self.visible_items_arc();
+        let len = items.len();
+        if len <= 1 {
+            return (None, None);
+        }
+        let cur = self.active_index.min(len - 1);
+        let next_idx = (cur + 1) % len;
+        let prev_idx = if cur == 0 { len - 1 } else { cur - 1 };
+        let next_item = (next_idx != cur).then(|| items[next_idx].clone());
+        let prev_item = (prev_idx != cur && prev_idx != next_idx).then(|| items[prev_idx].clone());
+        (prev_item, next_item)
     }
 
     pub fn active_scene(&self) -> Option<CodeSceneDto> {
@@ -1300,35 +1442,125 @@ impl ScenesWorkspaceState {
         })
     }
 
+    /// Returns up to `count` adjacent uninstalled `FappBundle` plugins in strict priority order
+    /// (`N+1` highest priority, then `N+2`, `N+3`, then `N-1`) eligible for concurrent background
+    /// cloud download & pre-warming so swiping feels instantaneous (`<16ms`).
+    pub fn next_prefetch_plugins(
+        &self,
+        count: usize,
+    ) -> Vec<(String, String, Option<String>, Option<String>)> {
+        let items = self.visible_items_arc();
+        let len = items.len();
+        if len <= 1 || count == 0 {
+            return Vec::new();
+        }
+        let cur = self.active_index.min(len - 1);
+        let mut candidate_indices: Vec<usize> = Vec::with_capacity(4);
+        for offset in [1usize, 2, 3] {
+            if len > offset {
+                let idx = (cur + offset) % len;
+                if idx != cur && !candidate_indices.contains(&idx) {
+                    candidate_indices.push(idx);
+                }
+            }
+        }
+        if len > 2 {
+            let prev1 = if cur == 0 { len - 1 } else { cur - 1 };
+            if prev1 != cur && !candidate_indices.contains(&prev1) {
+                candidate_indices.push(prev1);
+            }
+        }
+        let mut out = Vec::new();
+        for idx in candidate_indices {
+            if out.len() >= count {
+                break;
+            }
+            let Some(item) = items.get(idx) else {
+                continue;
+            };
+            if let ImmersiveItemPayload::UiPlugin {
+                app_id,
+                version,
+                distribution_kind: AppDistributionKind::FappBundle,
+                installed: false,
+                download_url,
+                local_fapp_path,
+                ..
+            } = &item.payload
+            {
+                if !self.downloading_plugin_ids.contains(app_id)
+                    && !self.ram_mounted_plugin_ids.contains(app_id)
+                {
+                    out.push((
+                        app_id.clone(),
+                        version.clone(),
+                        download_url.clone(),
+                        local_fapp_path.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `(item_id, app_id)` pairs for `[N, N+1, ..., N+lookahead]` whose declared relative
+    /// `cover_asset` can be prefetched from `/api/v1/fabushi/apps/packages/{app_id}/cover`.
+    pub fn cover_prefetch_targets(&self, lookahead: usize) -> Vec<(String, String)> {
+        let items = self.visible_items_arc();
+        let len = items.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let cur = self.active_index.min(len - 1);
+        let mut indices: Vec<usize> = Vec::with_capacity(lookahead + 1);
+        indices.push(cur);
+        for offset in 1..=lookahead {
+            if len > offset {
+                let idx = (cur + offset) % len;
+                if !indices.contains(&idx) {
+                    indices.push(idx);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for idx in indices {
+            let Some(item) = items.get(idx) else {
+                continue;
+            };
+            let is_fapp_with_cover = match &item.payload {
+                ImmersiveItemPayload::UiPlugin {
+                    app_id,
+                    distribution_kind: AppDistributionKind::FappBundle,
+                    ..
+                } => Some(app_id.as_str()),
+                ImmersiveItemPayload::Game {
+                    app_id: Some(aid), ..
+                } => Some(aid.as_str()),
+                _ => None,
+            };
+            let Some(aid) = is_fapp_with_cover.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let Some(cover_rel) = item.cover_asset() else {
+                continue;
+            };
+            let lower = cover_rel.to_ascii_lowercase();
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("data:image/")
+                || lower.starts_with("file://")
+            {
+                continue;
+            }
+            out.push((item.id.clone(), aid.to_string()));
+        }
+        out
+    }
+
     /// Returns the next uninstalled `FappBundle` plugin (`active_index + 1`) eligible for
     /// background prefetching so swiping down feels instantaneous.
     pub fn next_prefetch_plugin(&self) -> Option<(String, String, Option<String>, Option<String>)> {
-        let items = self.visible_items();
-        if items.len() <= 1 {
-            return None;
-        }
-        let next_idx = (self.active_index + 1) % items.len();
-        let next_item = items.get(next_idx)?;
-        if let ImmersiveItemPayload::UiPlugin {
-            app_id,
-            version,
-            distribution_kind: AppDistributionKind::FappBundle,
-            installed: false,
-            download_url,
-            local_fapp_path,
-            ..
-        } = &next_item.payload
-        {
-            if !self.downloading_plugin_ids.contains(app_id) {
-                return Some((
-                    app_id.clone(),
-                    version.clone(),
-                    download_url.clone(),
-                    local_fapp_path.clone(),
-                ));
-            }
-        }
-        None
+        self.next_prefetch_plugins(1).into_iter().next()
     }
 
     /// Focuses an item by exact `item.id`, `app_id`, or `CodeScene.slug`.
@@ -1337,7 +1569,7 @@ impl ScenesWorkspaceState {
         if needle.is_empty() {
             return false;
         }
-        let items = self.visible_items();
+        let items = self.visible_items_arc();
         if let Some(pos) = items.iter().position(|it| {
             it.id == needle
                 || it
@@ -1348,6 +1580,7 @@ impl ScenesWorkspaceState {
                     .is_some_and(|s| s.id == needle || s.slug == needle)
         }) {
             self.active_index = pos;
+            self.bump_slide_gen();
             self.reset_active_item_playback_flags();
             return true;
         }
@@ -1356,19 +1589,22 @@ impl ScenesWorkspaceState {
 
     pub fn set_filter(&mut self, _filter: ImmersiveFeedFilter, focus_item_id: Option<&str>) {
         self.active_filter = ImmersiveFeedFilter::All;
+        self.invalidate_visible_cache();
         self.caption_expanded = false;
         self.active_media_slide = 0;
         self.stage_error = None;
-        let items = self.visible_items();
+        let len = self.visible_count();
         if let Some(target) = focus_item_id.map(str::trim).filter(|s| !s.is_empty()) {
             if !self.focus_by_id_or_app_id(target) {
                 self.active_index = 0;
+                self.bump_slide_gen();
                 self.reset_active_item_playback_flags();
             }
             return;
-        } else if self.active_index >= items.len() {
+        } else if self.active_index >= len {
             self.active_index = 0;
         }
+        self.bump_slide_gen();
         self.reset_active_item_playback_flags();
     }
 
@@ -1384,6 +1620,7 @@ impl ScenesWorkspaceState {
                     .insert(entry.actor_id.clone(), entry);
             }
         }
+        self.invalidate_visible_cache();
     }
 
     pub fn set_publish_identities(
@@ -1418,11 +1655,13 @@ impl ScenesWorkspaceState {
 
     /// Replaces the authoritative UI plugin feed while preserving the currently focused item.
     pub fn set_ui_plugins(&mut self, items: Vec<ImmersiveFeedItem>) {
-        let prev_id = self.active_item().map(|i| i.id);
-        let prev_app_id = self
-            .active_item()
+        let prev = self.active_item();
+        let prev_id = prev.as_ref().map(|i| i.id.clone());
+        let prev_app_id = prev
+            .as_ref()
             .and_then(|i| i.ui_plugin_app_id().map(ToString::to_string));
         self.ui_plugins = items;
+        self.invalidate_visible_cache();
         if let Some(aid) = prev_app_id.as_deref() {
             if self.focus_by_id_or_app_id_preserving_playback(aid) {
                 return;
@@ -1447,11 +1686,13 @@ impl ScenesWorkspaceState {
                 }
             }
         }
+        self.invalidate_visible_cache();
     }
 
     pub fn set_external_items(&mut self, items: Vec<ImmersiveFeedItem>) {
         let prev_id = self.active_item().map(|i| i.id);
         self.external_items = items;
+        self.invalidate_visible_cache();
         self.restore_focus_by_id(prev_id.as_deref());
     }
 
@@ -1460,11 +1701,12 @@ impl ScenesWorkspaceState {
         let prev_id = self.active_item().map(|i| i.id);
         self.all_scenes = server_scenes;
         self.feed_loading = false;
+        self.invalidate_visible_cache();
         self.restore_focus_by_id(prev_id.as_deref());
     }
 
     fn focus_by_id_or_app_id_preserving_playback(&mut self, target: &str) -> bool {
-        let items = self.visible_items();
+        let items = self.visible_items_arc();
         if let Some(pos) = items.iter().position(|it| {
             it.id == target
                 || it
@@ -1478,7 +1720,7 @@ impl ScenesWorkspaceState {
     }
 
     fn restore_focus_by_id(&mut self, prev_id: Option<&str>) {
-        let items = self.visible_items();
+        let items = self.visible_items_arc();
         if items.is_empty() {
             self.active_index = 0;
             return;
@@ -1490,6 +1732,23 @@ impl ScenesWorkspaceState {
             }
         }
         self.active_index = self.active_index.min(items.len() - 1);
+    }
+
+    pub fn effective_capability(&self) -> Option<&str> {
+        self.active_capability
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn is_active_passive_cinema(&self) -> bool {
+        self.effective_capability() == Some("passive_cinema")
+    }
+
+    pub fn mark_plugin_ram_mounted(&mut self, app_id: &str) {
+        self.downloading_plugin_ids.remove(app_id);
+        self.plugin_download_status.remove(app_id);
+        self.ram_mounted_plugin_ids.insert(app_id.to_string());
     }
 
     pub fn reset_active_item_playback_flags(&mut self) {
@@ -1511,6 +1770,7 @@ impl ScenesWorkspaceState {
         self.is_paused = false;
         self.playback_mode = CodeScenePlaybackMode::CodeScene;
         self.interaction_mode = initial_mode;
+        self.active_capability = None;
         self.tour_supported = tour_supported;
         self.tour_state = if autoplay_tour && tour_supported {
             TourPlaybackState::Playing
@@ -1521,6 +1781,9 @@ impl ScenesWorkspaceState {
         };
         self.tour_elapsed_secs = None;
         self.tour_duration_secs = duration_secs;
+        self.live_fps = None;
+        self.live_dpr_scale = None;
+        self.keycaps_visible = true;
         self.scene_ready = false;
         self.stage_error = None;
         self.caption_expanded = false;
@@ -1535,6 +1798,12 @@ impl ScenesWorkspaceState {
         elapsed_secs: Option<f32>,
         duration_secs: Option<f32>,
     ) {
+        if self.is_active_passive_cinema() {
+            self.tour_supported = false;
+            self.interaction_mode = SceneInteractionMode::Browse;
+            self.tour_state = TourPlaybackState::None;
+            return;
+        }
         if let Some(sup) = supported {
             self.tour_supported = sup;
         }
@@ -1565,8 +1834,11 @@ impl ScenesWorkspaceState {
     }
 
     /// Applies seamless interactive user takeover (`SceneBridgeEventKind::InteractionAutoTakeover`)
-    /// when the user clicks or drags directly on a live 3D canvas during auto-tour.
+    /// when the user clicks, drags, or presses gameplay keys on a live 3D/game canvas.
     pub fn apply_auto_takeover(&mut self) {
+        if self.is_active_passive_cinema() {
+            return;
+        }
         self.interaction_mode = SceneInteractionMode::Explore;
         self.tour_state = TourPlaybackState::Interactive;
         self.is_paused = false;
@@ -1606,31 +1878,40 @@ impl ScenesWorkspaceState {
         }
         self.active_index = bounded;
         self.last_transition_dir = dir;
+        self.bump_slide_gen();
         self.reset_active_item_playback_flags();
         self.comments_drawer_open = false;
         true
     }
 
-    /// Processes a debounced vertical scroll gesture (`delta_y > 0` = scroll down -> next item).
-    pub fn handle_wheel_step(&mut self, delta_y: f32) -> bool {
-        if delta_y.abs() < 24.0 || self.interaction_mode == SceneInteractionMode::Explore {
+    /// Processes a momentum-aware vertical scroll gesture (`delta_y > 0` = scroll down -> next item).
+    /// When `allow_in_explore` is `true` (e.g. scrolling over the right Douyin rail or bottom dock)
+    /// or the active slide is `passive_cinema`, wheel swiping works directly like video.
+    pub fn handle_wheel_step_with_mode(&mut self, delta_y: f32, allow_in_explore: bool) -> bool {
+        if !allow_in_explore
+            && !self.is_active_passive_cinema()
+            && self.interaction_mode == SceneInteractionMode::Explore
+        {
             return false;
         }
-        let now = Instant::now();
-        if let Some(prev) = self.last_wheel_switch {
-            if now.duration_since(prev).as_millis() < u128::from(DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS) {
-                return false;
-            }
+        let step = self.wheel_controller.push_delta(delta_y);
+        if step == 0 {
+            return false;
         }
-        let moved = if delta_y > 0.0 {
+        let moved = if step > 0 {
             self.step_next()
         } else {
             self.step_prev()
         };
         if moved {
-            self.last_wheel_switch = Some(now);
+            self.last_wheel_switch = Some(Instant::now());
         }
         moved
+    }
+
+    /// Processes a momentum-aware vertical scroll gesture over the main stage (`Browse` mode only).
+    pub fn handle_wheel_step(&mut self, delta_y: f32) -> bool {
+        self.handle_wheel_step_with_mode(delta_y, false)
     }
 
     /// Buffers a fetched/published bundle while `LocalSceneRuntimeServer` is still starting so it
@@ -1665,6 +1946,7 @@ impl ScenesWorkspaceState {
             scene.likes_count = eng.likes_count;
             scene.bookmarks_count = eng.bookmarks_count;
             scene.views_count = eng.views_count;
+            self.invalidate_visible_cache();
         }
     }
 
@@ -1678,16 +1960,20 @@ impl ScenesWorkspaceState {
         self.set_filter(ImmersiveFeedFilter::All, Some(&target_id));
     }
 
-    /// Optimistically toggles like on the currently focused item.
+    /// Optimistically toggles like on the currently focused item (persisting `.fapp` likes locally).
     pub fn toggle_active_like_local(&mut self) -> Option<ImmersiveFeedItem> {
         let active = self.active_item()?;
         match &active.payload {
             ImmersiveItemPayload::UiPlugin { .. } => {
                 if let Some(target) = self.ui_plugins.iter_mut().find(|it| it.id == active.id) {
-                    target.is_liked = !target.is_liked;
-                    if target.is_liked {
+                    let was_liked = target.is_liked || self.liked_plugin_ids.contains(&active.id);
+                    let next_liked = !was_liked;
+                    target.is_liked = next_liked;
+                    if next_liked {
+                        self.liked_plugin_ids.insert(active.id.clone());
                         target.likes_count = target.likes_count.saturating_add(1);
                     } else {
+                        self.liked_plugin_ids.remove(&active.id);
                         target.likes_count = target.likes_count.saturating_sub(1);
                     }
                 }
@@ -1718,6 +2004,7 @@ impl ScenesWorkspaceState {
                 }
             }
         }
+        self.invalidate_visible_cache();
         self.active_item()
     }
 
@@ -1727,10 +2014,15 @@ impl ScenesWorkspaceState {
         match &active.payload {
             ImmersiveItemPayload::UiPlugin { .. } => {
                 if let Some(target) = self.ui_plugins.iter_mut().find(|it| it.id == active.id) {
-                    target.is_bookmarked = !target.is_bookmarked;
-                    if target.is_bookmarked {
+                    let was_bookmarked =
+                        target.is_bookmarked || self.bookmarked_plugin_ids.contains(&active.id);
+                    let next_bookmarked = !was_bookmarked;
+                    target.is_bookmarked = next_bookmarked;
+                    if next_bookmarked {
+                        self.bookmarked_plugin_ids.insert(active.id.clone());
                         target.bookmarks_count = target.bookmarks_count.saturating_add(1);
                     } else {
+                        self.bookmarked_plugin_ids.remove(&active.id);
                         target.bookmarks_count = target.bookmarks_count.saturating_sub(1);
                     }
                 }
@@ -1764,6 +2056,7 @@ impl ScenesWorkspaceState {
                 }
             }
         }
+        self.invalidate_visible_cache();
         self.active_item()
     }
 }

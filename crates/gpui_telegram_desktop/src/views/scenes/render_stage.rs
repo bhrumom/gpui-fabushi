@@ -98,8 +98,8 @@ pub(super) fn render_empty_stage(
                 .child(if loading {
                     tr_str(
                         lang,
-                        "正在从本地与插件市场同步 3D 世界、互动游戏与 UI 插件...",
-                        "Syncing 3D worlds, interactive games, and UI plugins from local & Plugin Market...",
+                        "正在从云端插件市场同步 3D 世界、互动游戏与 UI 插件...",
+                        "Syncing 3D worlds, interactive games, and UI plugins from the cloud Plugin Market...",
                     )
                 } else {
                     tr_str(
@@ -577,116 +577,215 @@ pub(super) fn render_polymorphic_gpui_stage(
     }
 }
 
-/// Renders an honest loading, download/unpack progress, or diagnostic error card inside the stage.
+/// Renders an instant cover-art + shimmer loading card (or diagnostic error card) inside the stage
+/// so swiping NEVER exposes a stale WebGL frame from the previous slide.
 pub(super) fn render_code_scene_status_overlay(
     ws: &ScenesWorkspace,
-    title: &str,
+    item: &ImmersiveFeedItem,
+    cover_image: Option<ImageSource>,
     loading_hint: Option<&str>,
     error_msg: Option<&str>,
     cx: &mut Context<ScenesWorkspace>,
 ) -> AnyElement {
     let lang = &ws.language_id;
     let is_error = error_msg.is_some();
+    let is_game = item.is_playable_game();
+    let (accent_rgb, glow_rgba) = super::pool::cover_card_accent_colors(&item.id, is_game);
+    let keycaps = super::pool::extract_keycap_chips(item.controls_hint(), is_game, lang);
+    let has_cover = cover_image.is_some();
 
     div()
         .id("scenes-stage-status-card")
         .size_full()
+        .relative()
+        .overflow_hidden()
         .bg(rgb(0x05060C))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(12.0))
-        .p(px(28.0))
+        .when(!has_cover && !is_error, |root| {
+            root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(glow_rgba))
+                    .opacity(0.22),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(3.0))
+                    .bg(rgb(accent_rgb))
+                    .opacity(0.65),
+            )
+        })
+        .when_some(cover_image, |root, src| {
+            root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(img(src).size_full().object_fit(ObjectFit::Cover)),
+            )
+            .child(div().absolute().inset_0().bg(rgba(0x05060CC4)))
+        })
         .child(
             div()
-                .w(px(52.0))
-                .h(px(52.0))
-                .rounded_full()
-                .bg(if is_error {
-                    rgba(0xEF444424)
-                } else {
-                    rgba(0xFFFFFF10)
-                })
-                .border_1()
-                .border_color(if is_error {
-                    rgba(0xEF444466)
-                } else {
-                    rgba(0xFFFFFF22)
-                })
+                .relative()
+                .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(14.0))
+                .p(px(28.0))
                 .child(
-                    svg()
-                        .path(IconName::HubScenes.path())
-                        .size(px(22.0))
+                    div()
+                        .w(px(64.0))
+                        .h(px(64.0))
+                        .rounded(px(20.0))
+                        .bg(if is_error {
+                            rgba(0xEF444428)
+                        } else {
+                            rgba(glow_rgba)
+                        })
+                        .border_1()
+                        .border_color(if is_error {
+                            rgba(0xEF444477)
+                        } else {
+                            rgba(0xFFFFFF2A)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(28.0))
+                        .child(item.icon_emoji().to_string()),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .bg(rgba(0xFFFFFF14))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF1F))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(accent_rgb))
+                        .child(item.kind_badge(lang)),
+                )
+                .child(
+                    div()
+                        .max_w(px(540.0))
+                        .text_size(px(19.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .text_center()
+                        .child(item.title.clone()),
+                )
+                .when(!is_error, |col| {
+                    col.child(
+                        // Sleek animated-feel shimmer progress track
+                        div()
+                            .w(px(220.0))
+                            .h(px(4.0))
+                            .rounded(px(999.0))
+                            .overflow_hidden()
+                            .bg(rgba(0xFFFFFF18))
+                            .child(
+                                div()
+                                    .w(px(if has_cover { 150.0 } else { 112.0 }))
+                                    .h_full()
+                                    .rounded(px(999.0))
+                                    .bg(rgb(accent_rgb)),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_size(px(12.5))
+                        .line_height(px(18.5))
+                        .text_center()
                         .text_color(if is_error {
                             rgb(0xFCA5A5)
                         } else {
-                            rgb(0x5EEAD4)
+                            rgb(0xCBD5E1)
+                        })
+                        .child(if let Some(err) = error_msg {
+                            format!(
+                                "{}: {err}",
+                                tr_str(lang, "互动插件加载失败", "Interactive plugin failed to load")
+                            )
+                        } else if let Some(hint) = loading_hint.filter(|s| !s.trim().is_empty()) {
+                            hint.to_string()
+                        } else if is_game {
+                            tr_str(
+                                lang,
+                                "正在预热 3D 渲染管线与键盘直通...",
+                                "Warming WebGL pipeline & direct game controls...",
+                            )
+                            .to_string()
+                        } else {
+                            tr_str(
+                                lang,
+                                "正在启动实时交互场景...",
+                                "Starting live interactive scene...",
+                            )
+                            .to_string()
                         }),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(16.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xFFFFFF))
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .max_w(px(440.0))
-                .text_size(px(12.5))
-                .line_height(px(18.5))
-                .text_color(if is_error {
-                    rgb(0xFCA5A5)
-                } else {
-                    rgb(0x94A3B8)
+                )
+                .when(!is_error && !keycaps.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .children(keycaps.into_iter().map(|cap| {
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0x0B0D18CC))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF24))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xE2E8F0))
+                                    .child(cap)
+                            })),
+                    )
                 })
-                .child(if let Some(err) = error_msg {
-                    format!(
-                        "{}: {err}",
-                        tr_str(lang, "互动插件加载失败", "Interactive plugin failed to load")
+                .when(is_error, |el| {
+                    el.child(
+                        div()
+                            .id("scenes-stage-retry-btn")
+                            .px(px(18.0))
+                            .h(px(34.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(0xFE2C55))
+                            .hover(|s| s.bg(rgb(0xE11D48)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reload_active_stage(cx);
+                            }))
+                            .child(tr_str(lang, "重新加载", "Reload")),
                     )
-                } else if let Some(hint) = loading_hint.filter(|s| !s.trim().is_empty()) {
-                    hint.to_string()
-                } else {
-                    tr_str(
-                        lang,
-                        "正在启动实时渲染环境...",
-                        "Starting live interactive runtime...",
-                    )
-                    .to_string()
                 }),
         )
-        .when(is_error, |el| {
-            el.child(
-                div()
-                    .id("scenes-stage-retry-btn")
-                    .px(px(18.0))
-                    .h(px(34.0))
-                    .rounded(px(999.0))
-                    .bg(rgb(0xFE2C55))
-                    .hover(|s| s.bg(rgb(0xE11D48)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xFFFFFF))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload_active_stage(cx);
-                    }))
-                    .child(tr_str(lang, "重新加载", "Reload")),
-            )
-        })
         .into_any_element()
 }
 
 /// Renders the sleek bottom caption & Auto-Tour / Seamless Interactive Takeover control bar
 /// positioned strictly outside the macOS `WKWebView` rect so it is never occluded.
+/// Supports wheel-to-swipe over the dock even during gameplay (`Explore` mode).
 pub(super) fn render_douyin_bottom_caption_bar(
     ws: &ScenesWorkspace,
     item: &ImmersiveFeedItem,
@@ -716,13 +815,35 @@ pub(super) fn render_douyin_bottom_caption_bar(
     let is_explore =
         ws.state.interaction_mode == fabushi_harness::scenes::SceneInteractionMode::Explore;
     let is_hosted = item.is_hosted_url_plugin();
-    let tour_supported = !is_hosted && (ws.state.tour_supported || item.supports_tour());
+    let is_game = item.is_playable_game();
+    let cap_str = ws.state.effective_capability();
+    let is_passive_cinema = cap_str == Some("passive_cinema");
+    let is_keyboard_game = cap_str == Some("keyboard_game") || (cap_str.is_none() && is_game);
+    let is_interactive_3d = !is_passive_cinema && !is_keyboard_game;
+    let tour_supported =
+        !is_hosted && !is_passive_cinema && !is_keyboard_game && (ws.state.tour_supported || item.supports_tour());
     let tour_state = ws.state.tour_state;
     let is_muted = ws.state.is_muted;
+    let perf_tier = ws.state.perf_tier;
+    let live_fps = ws.state.live_fps;
+    let cinema_mode = ws.state.cinema_mode;
+    let show_keycaps = ws.state.keycaps_visible && !is_passive_cinema;
+    let keycaps = if is_passive_cinema {
+        Vec::new()
+    } else {
+        super::pool::extract_keycap_chips(item.controls_hint(), is_keyboard_game, lang)
+    };
+
+    let perf_badge_label = match live_fps {
+        Some(fps) if fps > 0 => format!("{} · {fps} FPS", perf_tier.localized_label(lang)),
+        _ => perf_tier.localized_label(lang).to_string(),
+    };
 
     let preview_line = if !item.description.trim().is_empty() {
         format!("{} · {}", item.title, item.description.replace('\n', " "))
-    } else if let Some(hint) = item.controls_hint() {
+    } else if !is_passive_cinema
+        && let Some(hint) = item.controls_hint()
+    {
         format!("{} · {hint}", item.title)
     } else {
         item.title.clone()
@@ -730,20 +851,29 @@ pub(super) fn render_douyin_bottom_caption_bar(
 
     div()
         .id("scenes-douyin-bottom-caption")
-        .h(px(72.0))
+        .h(px(74.0))
         .w_full()
         .flex_shrink_0()
-        .px(px(18.0))
-        .py(px(10.0))
+        .px(px(16.0))
+        .py(px(9.0))
         .bg(rgb(0x06070C))
         .border_t_1()
         .border_color(rgba(0xFFFFFF12))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(14.0))
+        .gap(px(12.0))
+        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+            let dy = match ev.delta {
+                ScrollDelta::Pixels(p) => -f32::from(p.y),
+                ScrollDelta::Lines(l) => -l.y * 42.0,
+            };
+            if this.handle_chrome_wheel_swipe(dy, cx) {
+                cx.stop_propagation();
+            }
+        }))
         .child(
-            // Left: @Author + BOT badge + kind pill / Title + 1-line description + Expand
+            // Left: @Author + BOT badge + kind pill + compact keycaps / Title + 1-line description
             div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -754,13 +884,15 @@ pub(super) fn render_douyin_bottom_caption_bar(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(6.0))
+                        .overflow_hidden()
                         .child(
                             div()
                                 .id("scenes-caption-author-btn")
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .hover(|s| s.underline())
-                                .text_size(px(13.5))
+                                .text_size(px(13.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0xFFFFFF))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -776,6 +908,7 @@ pub(super) fn render_douyin_bottom_caption_bar(
                         .when(item.author.is_bot, |el| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(5.0))
                                     .py(px(1.5))
                                     .rounded(px(4.0))
@@ -790,6 +923,7 @@ pub(super) fn render_douyin_bottom_caption_bar(
                         })
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px(px(7.0))
                                 .py(px(1.5))
                                 .rounded(px(999.0))
@@ -797,7 +931,23 @@ pub(super) fn render_douyin_bottom_caption_bar(
                                 .text_size(px(10.5))
                                 .text_color(rgb(0xCBD5E1))
                                 .child(item.kind_badge(lang)),
-                        ),
+                        )
+                        .when(show_keycaps && !keycaps.is_empty(), |row| {
+                            row.children(keycaps.into_iter().take(4).map(|cap| {
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xFFFFFF0E))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF22))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xE2E8F0))
+                                    .child(cap)
+                            }))
+                        }),
                 )
                 .child(
                     div()
@@ -813,7 +963,7 @@ pub(super) fn render_douyin_bottom_caption_bar(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .text_size(px(12.5))
+                                .text_size(px(12.0))
                                 .text_color(rgb(0xCBD5E1))
                                 .truncate()
                                 .child(preview_line),
@@ -821,7 +971,7 @@ pub(super) fn render_douyin_bottom_caption_bar(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0x94A3B8))
                                 .child(tr_str(lang, "展开 ▾", "More ▾")),
@@ -829,17 +979,17 @@ pub(super) fn render_douyin_bottom_caption_bar(
                 ),
         )
         .child(
-            // Right: Auto-Tour / Seamless Interactive Takeover & Runtime controls
+            // Right: Honest Capability Pill, Tour Controls (Interactive3D only), Perf/FPS, Keycaps, Mute, Reload, Cinema
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .when(has_video, |row| {
                     row.child(
                         div()
                             .id("scenes-caption-video-toggle")
-                            .px(px(10.0))
+                            .px(px(9.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgba(0xFFFFFF12))
@@ -859,44 +1009,80 @@ pub(super) fn render_douyin_bottom_caption_bar(
                             }),
                     )
                 })
-                .when(tour_supported && !is_explore && tour_state != TourPlaybackState::Paused, |row| {
+                .when(is_passive_cinema, |row| {
                     row.child(
                         div()
+                            .id("scenes-passive-cinema-pill")
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xF59E0B22))
+                            .border_1()
+                            .border_color(rgba(0xF59E0B66))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xFDE68A))
+                            .child(tr_str(
+                                lang,
+                                "🎬 实时影像 · 滚轮直接切屏",
+                                "🎬 Live Film · Scroll to Swipe",
+                            )),
+                    )
+                })
+                .when(is_keyboard_game, |row| {
+                    row.child(
+                        div()
+                            .id("scenes-game-direct-pill")
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x38BDF824))
+                            .border_1()
+                            .border_color(rgba(0x38BDF866))
+                            .hover(|s| s.bg(rgba(0x38BDF838)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xBAE6FD))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_active_stage_surface(Some(window), cx);
+                            }))
+                            .child(tr_str(
+                                lang,
+                                "🎮 键盘游戏 · 按键即玩",
+                                "🎮 Keyboard Game · Press Keys to Play",
+                            )),
+                    )
+                })
+                .when(is_interactive_3d && tour_supported && !is_explore && tour_state != TourPlaybackState::Paused, |row| {
+                    row.child(
+                        div()
+                            .id("scenes-tour-takeover-pill")
                             .px(px(10.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgba(0x10B98122))
                             .border_1()
                             .border_color(rgba(0x10B98166))
+                            .hover(|s| s.bg(rgba(0x10B98136)))
+                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(0x6EE7B7))
-                            .child(tr_str(
-                                lang,
-                                "自动游览中 · 拖动即可交互",
-                                "Auto Tour · Drag to Interact",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("scenes-tour-pause-interact-btn")
-                            .px(px(10.0))
-                            .h(px(28.0))
-                            .rounded(px(999.0))
-                            .bg(rgba(0xFFFFFF14))
-                            .hover(|s| s.bg(rgba(0xFFFFFF24)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xF8FAFC))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pause_tour_and_interact(cx);
                             }))
-                            .child(tr_str(lang, "暂停并交互", "Pause & Interact")),
+                            .child(tr_str(
+                                lang,
+                                "🌐 可拖动漫游 · 拖动无缝接管",
+                                "🌐 Interactive 3D · Drag to Take Over",
+                            )),
                     )
                     .child(
                         div()
@@ -917,26 +1103,31 @@ pub(super) fn render_douyin_bottom_caption_bar(
                             .child(tr_str(lang, "重播", "Replay")),
                     )
                 })
-                .when(tour_supported && (is_explore || tour_state == TourPlaybackState::Interactive), |row| {
+                .when(is_interactive_3d && tour_supported && (is_explore || tour_state == TourPlaybackState::Interactive), |row| {
                     row.child(
                         div()
+                            .id("scenes-tour-interactive-focus-pill")
                             .px(px(10.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgba(0xA855F72E))
                             .border_1()
                             .border_color(rgba(0xA855F780))
+                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xE9D5FF))
-                            .child(tr_str(lang, "自由交互中", "Interactive")),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_active_stage_surface(Some(window), cx);
+                            }))
+                            .child(tr_str(lang, "🌐 自由漫游中", "🌐 Free Explore")),
                     )
                     .child(
                         div()
                             .id("scenes-tour-resume-btn")
-                            .px(px(11.0))
+                            .px(px(10.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgba(0x10B9812A))
@@ -955,11 +1146,11 @@ pub(super) fn render_douyin_bottom_caption_bar(
                             .child(tr_str(lang, "▶ 恢复游览", "▶ Resume Tour")),
                     )
                 })
-                .when(tour_supported && !is_explore && tour_state == TourPlaybackState::Paused, |row| {
+                .when(is_interactive_3d && tour_supported && !is_explore && tour_state == TourPlaybackState::Paused, |row| {
                     row.child(
                         div()
                             .id("scenes-tour-continue-btn")
-                            .px(px(11.0))
+                            .px(px(10.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgba(0x10B9812A))
@@ -993,50 +1184,113 @@ pub(super) fn render_douyin_bottom_caption_bar(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pause_tour_and_interact(cx);
                             }))
-                            .child(tr_str(lang, "自由交互", "Interact")),
+                            .child(tr_str(lang, "🌐 自由漫游", "🌐 Explore")),
                     )
                 })
-                .when(!tour_supported, |row| {
+                .when(is_interactive_3d && !tour_supported, |row| {
                     row.child(
                         div()
+                            .id("scenes-interactive-direct-pill")
                             .px(px(10.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
-                            .bg(rgba(0x38BDF822))
+                            .bg(rgba(0x38BDF824))
                             .border_1()
                             .border_color(rgba(0x38BDF866))
+                            .hover(|s| s.bg(rgba(0x38BDF838)))
+                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xBAE6FD))
-                            .child(tr_str(
-                                lang,
-                                "实时交互中 · 右侧 ↑/↓ 切屏",
-                                "Live Interactive · ↑/↓ to Swipe",
-                            )),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_active_stage_surface(Some(window), cx);
+                            }))
+                            .child(if cap_str == Some("interactive_3d") {
+                                tr_str(
+                                    lang,
+                                    "🌐 可拖动漫游 · 拖动无缝接管",
+                                    "🌐 Interactive 3D · Drag to Explore",
+                                )
+                            } else {
+                                tr_str(lang, "✨ 实时交互中", "✨ Live Interactive")
+                            }),
                     )
                 })
                 .when(!is_hosted, |row| {
                     row.child(
                         div()
-                            .id("scenes-caption-mute-btn")
-                            .px(px(8.0))
+                            .id("scenes-caption-perf-tier-btn")
+                            .px(px(9.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
                             .bg(rgba(0xFFFFFF10))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF1A))
+                            .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xE2E8F0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cycle_perf_tier(Some(window), cx);
+                            }))
+                            .child(perf_badge_label),
+                    )
+                })
+                .when(!is_passive_cinema, |row| {
+                    row.child(
+                        div()
+                            .id("scenes-caption-keycaps-toggle-btn")
+                            .px(px(8.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(if show_keycaps {
+                                rgba(0x38BDF824)
+                            } else {
+                                rgba(0xFFFFFF10)
+                            })
                             .hover(|s| s.bg(rgba(0xFFFFFF20)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
-                            .text_color(rgb(0xCBD5E1))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_mute(cx);
+                            .text_color(if show_keycaps {
+                                rgb(0x7DD3FC)
+                            } else {
+                                rgb(0x94A3B8)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_keycaps_visible(Some(window), cx);
                             }))
-                            .child(if is_muted { "🔇" } else { "🔊" }),
+                            .child("⌨"),
                     )
                 })
+                .child(
+                    div()
+                        .id("scenes-caption-mute-btn")
+                        .px(px(8.0))
+                        .h(px(28.0))
+                        .rounded(px(999.0))
+                        .bg(if is_muted {
+                            rgba(0xEF444424)
+                        } else {
+                            rgba(0xFFFFFF10)
+                        })
+                        .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xCBD5E1))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_mute_and_refocus(Some(window), cx);
+                        }))
+                        .child(if is_muted { "🔇" } else { "🔊" }),
+                )
                 .child(
                     div()
                         .id("scenes-caption-reload-btn")
@@ -1048,12 +1302,34 @@ pub(super) fn render_douyin_bottom_caption_bar(
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(rgb(0xCBD5E1))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reload_active_stage(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload_active_stage_and_refocus(Some(window), cx);
                         }))
                         .child("↻"),
+                )
+                .child(
+                    div()
+                        .id("scenes-caption-cinema-btn")
+                        .px(px(8.0))
+                        .h(px(28.0))
+                        .rounded(px(999.0))
+                        .bg(if cinema_mode {
+                            rgba(0xFE2C5530)
+                        } else {
+                            rgba(0xFFFFFF10)
+                        })
+                        .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xE2E8F0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_cinema_mode(Some(window), cx);
+                        }))
+                        .child(if cinema_mode { "⤡" } else { "⛶" }),
                 ),
         )
         .into_any_element()
@@ -1070,9 +1346,9 @@ pub(super) fn render_expanded_caption_sheet(
     let bot_id = item.author.bot_id;
     let display_name = Some(item.author.display_name.clone()).filter(|s| !s.trim().is_empty());
     let code_scene = item.code_scene();
-    let controls_hint = code_scene
-        .map(|s| s.controls_hint.clone())
-        .filter(|s| !s.trim().is_empty());
+    let controls_hint = item.controls_hint().map(str::to_string);
+    let keycaps =
+        super::pool::extract_keycap_chips(controls_hint.as_deref(), item.is_playable_game(), lang);
     let repo_url = code_scene.and_then(|s| s.source_repo_url.clone());
 
     div()
@@ -1219,7 +1495,7 @@ pub(super) fn render_expanded_caption_sheet(
                             })),
                     )
                 })
-                .when_some(controls_hint, |el, hint| {
+                .when(!keycaps.is_empty() || controls_hint.is_some(), |el| {
                     el.child(
                         div()
                             .p(px(10.0))
@@ -1227,9 +1503,39 @@ pub(super) fn render_expanded_caption_sheet(
                             .bg(rgba(0x25F4EE12))
                             .border_1()
                             .border_color(rgba(0x25F4EE30))
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xCCFBF1))
-                            .child(hint),
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .when(!keycaps.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .children(keycaps.into_iter().map(|cap| {
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(px(6.0))
+                                                .bg(rgba(0xFFFFFF14))
+                                                .border_1()
+                                                .border_color(rgba(0xFFFFFF24))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xF8FAFC))
+                                                .child(cap)
+                                        })),
+                                )
+                            })
+                            .when_some(controls_hint, |card, hint| {
+                                card.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .line_height(px(17.5))
+                                        .text_color(rgb(0xCCFBF1))
+                                        .child(hint),
+                                )
+                            }),
                     )
                 })
                 .when_some(repo_url, |el, url| {

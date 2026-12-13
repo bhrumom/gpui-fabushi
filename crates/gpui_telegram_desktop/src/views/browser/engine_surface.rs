@@ -351,6 +351,32 @@ pub(crate) fn classify_cef_shortcut(
     CefShortcutAction::ForwardWebKey
 }
 
+pub(crate) fn classify_cef_shortcut_for_mode(
+    key: &str,
+    mods: Modifiers,
+    key_char: Option<&str>,
+    is_macos: bool,
+    direct_game_input: bool,
+) -> CefShortcutAction {
+    if direct_game_input {
+        let primary = if is_macos { mods.platform } else { mods.control };
+        let bare = !mods.platform && !mods.control && !mods.alt && !mods.shift;
+        if (bare && matches!(key.to_ascii_lowercase().as_str(), "pageup" | "pagedown"))
+            || (primary
+                && !mods.alt
+                && matches!(key.to_ascii_lowercase().as_str(), "up" | "down"))
+        {
+            return CefShortcutAction::BrowserChromePassthrough;
+        }
+    }
+    let action = classify_cef_shortcut(key, mods, key_char, is_macos);
+    if direct_game_input && action == CefShortcutAction::DeferToIme {
+        CefShortcutAction::ForwardWebKey
+    } else {
+        action
+    }
+}
+
 /// Events emitted by `CefEngineSurface` up to `BrowserWorkspace`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CefEngineSurfaceEvent {
@@ -498,6 +524,7 @@ pub struct CefEngineSurface {
     last_ime_commit_at: Option<Instant>,
     last_pointer_down_pos: Option<Point<Pixels>>,
     last_plain_key_mods: u8,
+    direct_game_input: bool,
 }
 
 static NEXT_CEF_SURFACE_WAKER_SLOT: std::sync::atomic::AtomicU64 =
@@ -564,6 +591,7 @@ impl CefEngineSurface {
             last_ime_commit_at: None,
             last_pointer_down_pos: None,
             last_plain_key_mods: 0,
+            direct_game_input: false,
         };
         this.attach_host_waker(cx);
         this.sync_latest_frame(cx);
@@ -617,8 +645,10 @@ impl CefEngineSurface {
         if !self.interactive_enabled {
             // AI-watching mode: 10 FPS live preview is plenty smooth and cuts Metal uploads 6x.
             Duration::from_millis(100)
-        } else if self.last_user_input_at.elapsed() < Duration::from_millis(1500) {
-            // Active human scrolling/typing/hovering: full 60 FPS responsiveness.
+        } else if self.direct_game_input
+            || self.last_user_input_at.elapsed() < Duration::from_millis(1500)
+        {
+            // Active human input or live interactive game/3D stage: continuous 60 FPS.
             Duration::from_millis(16)
         } else {
             // Passive visible browsing (no recent user input): 30 FPS saves half the GPU copies.
@@ -640,9 +670,9 @@ impl CefEngineSurface {
                 // Coalesce burst wakes in the channel.
                 while rx.try_recv().is_ok() {}
 
-                // Pace pure video frame updates adaptively (60 FPS during active user input,
-                // 30 FPS when visible & idle, 10 FPS during AI watch, paused when hidden) while
-                // letting tab/engine state transitions pass through immediately.
+                // Pace pure video frame updates adaptively (60 FPS during active user input or
+                // direct game mode, 30 FPS when visible & idle, 10 FPS during AI watch, paused
+                // when hidden) while letting tab/engine state transitions pass through immediately.
                 let decision = weak
                     .read_with(app, |this, _| {
                         let state_changed =
@@ -670,9 +700,9 @@ impl CefEngineSurface {
                     }
                 }
 
-                // Prepare and convert any new BGRA8 frame on the background executor so even when
-                // `TabSurfaceFrame` retains a shared `Arc<Vec<u8>>`, the 16MB buffer conversion
-                // never stalls the GPUI main UI thread.
+                // Atomically take ownership of the latest BGRA8 frame on the background path so
+                // `Arc::try_unwrap` hands the 8-20 MB pixel buffer straight to `RenderImage` with
+                // zero duplicate memcpy and never stalls the GPUI main UI thread.
                 let Some((still_alive, pending_build)) = weak
                     .read_with(app, |this, _| {
                         if this.wake_generation != gen_id {
@@ -688,15 +718,12 @@ impl CefEngineSurface {
                             .surface_frame
                             .as_ref()
                             .is_some_and(|cur| Arc::ptr_eq(cur, &host_sf));
-                        let frame_gen = host_sf.generation();
-                        if frame_gen == 0
-                            || (same_surface
-                                && frame_gen == this.rendered_generation
-                                && this.rendered_frame.is_some())
-                        {
-                            return (true, None);
-                        }
-                        let Some(frame) = host_sf.latest() else {
+                        let min_gen = if same_surface && this.rendered_frame.is_some() {
+                            this.rendered_generation
+                        } else {
+                            0
+                        };
+                        let Some((frame_gen, frame)) = host_sf.take_latest_if_newer(min_gen) else {
                             return (true, None);
                         };
                         if same_surface
@@ -939,6 +966,38 @@ impl CefEngineSurface {
         }
     }
 
+    pub fn is_direct_game_input(&self) -> bool {
+        self.direct_game_input
+    }
+
+    /// Enables or disables direct gameplay keyboard mode: bypasses IME deferral for gameplay keys
+    /// (Arrows, WASD, Space, Enter, Escape, digits, punctuation) with paired KeyDown/KeyUp +
+    /// `stop_propagation()`, disables macOS Press-and-Hold accent popups, and keeps frame pacing
+    /// pinned at continuous 60 FPS (`16ms`) with no 30 FPS idle drop.
+    pub fn set_direct_game_input(&mut self, enabled: bool) {
+        self.direct_game_input = enabled;
+        if enabled {
+            self.ime_preedit = None;
+            self.ime_selected_range = None;
+            self.last_ime_commit_at = None;
+            self.last_plain_key_mods = 0;
+        }
+    }
+
+    /// Immediately clears the displayed frame and enqueues its GPU atlas texture for deferred
+    /// release so switching to a cold slide never leaves a previous game frame visible.
+    pub fn clear_rendered_frame(&mut self) {
+        if let Some(prev) = self.rendered_frame.take() {
+            crate::ui::enqueue_evicted_render_image(prev);
+        }
+        if let Some(prev_fb) = self.fallback_preview.take() {
+            crate::ui::enqueue_evicted_render_image(prev_fb);
+        }
+        self.cached_frame_key = None;
+        self.frame_pixel_size = None;
+        self.rendered_generation = 0;
+    }
+
     pub fn set_palette(
         &mut self,
         palette: TdesktopThemePalette,
@@ -1018,13 +1077,12 @@ impl CefEngineSurface {
         let Some(sf) = self.surface_frame.as_ref() else {
             return (replaced_stale_frame.is_some(), replaced_stale_frame);
         };
-        let generation = sf.generation();
-        if generation == 0
-            || (generation == self.rendered_generation && self.rendered_frame.is_some())
-        {
-            return (replaced_stale_frame.is_some(), replaced_stale_frame);
-        }
-        let Some(frame) = sf.latest() else {
+        let min_gen = if self.rendered_frame.is_some() {
+            self.rendered_generation
+        } else {
+            0
+        };
+        let Some((generation, frame)) = sf.take_latest_if_newer(min_gen) else {
             return (replaced_stale_frame.is_some(), replaced_stale_frame);
         };
         if self.rendered_frame.is_some()
@@ -2907,6 +2965,105 @@ impl EntityInputHandler for CefEngineSurface {
     }
 }
 
+struct CefSurfaceInputHandler {
+    inner: ElementInputHandler<CefEngineSurface>,
+    disable_press_and_hold: bool,
+}
+
+impl CefSurfaceInputHandler {
+    fn new(inner: ElementInputHandler<CefEngineSurface>, disable_press_and_hold: bool) -> Self {
+        Self {
+            inner,
+            disable_press_and_hold,
+        }
+    }
+}
+
+impl InputHandler for CefSurfaceInputHandler {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.inner
+            .selected_text_range(ignore_disabled_input, window, cx)
+    }
+
+    fn marked_text_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<std::ops::Range<usize>> {
+        self.inner.marked_text_range(window, cx)
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        self.inner
+            .text_for_range(range_utf16, adjusted_range, window, cx)
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner
+            .replace_text_in_range(replacement_range, text, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.replace_and_mark_text_in_range(
+            range_utf16,
+            new_text,
+            new_selected_range,
+            window,
+            cx,
+        );
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        self.inner.unmark_text(window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.inner.bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.inner.character_index_for_point(point, window, cx)
+    }
+
+    fn apple_press_and_hold_enabled(&mut self) -> bool {
+        !self.disable_press_and_hold
+    }
+}
+
 impl Render for CefEngineSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, prev_frame) = self.sync_latest_frame_inner();
@@ -2944,6 +3101,7 @@ impl Render for CefEngineSurface {
         let entity = cx.entity().clone();
         let ime_focus_handle = self.focus_handle.clone();
         let interactive_for_ime = self.interactive_enabled;
+        let disable_press_and_hold = self.direct_game_input;
         let scale_factor = window.scale_factor();
 
         let rendered_opt = self.rendered_frame.clone();
@@ -3633,11 +3791,12 @@ impl Render for CefEngineSurface {
                 this.last_user_input_at = Instant::now();
                 let key = ev.keystroke.key.as_str();
                 let m = ev.keystroke.modifiers;
-                match classify_cef_shortcut(
+                match classify_cef_shortcut_for_mode(
                     key,
                     m,
                     ev.keystroke.key_char.as_deref(),
                     cfg!(target_os = "macos"),
+                    this.direct_game_input,
                 ) {
                     CefShortcutAction::Reload { hard } => {
                         cx.emit(CefEngineSurfaceEvent::ReloadRequested { hard });
@@ -3674,8 +3833,9 @@ impl Render for CefEngineSurface {
                     }
                     CefShortcutAction::BrowserChromePassthrough => {
                         // Let standalone BrowserWorkspace handle browser chrome shortcuts
-                        // (Cmd+T/W/L/[/]/1..9, Ctrl+Tab); AppShell absorbs them in Chats
-                        // side-panel mode without ever jumping focus to the chat composer.
+                        // (Cmd+T/W/L/[/]/1..9, Ctrl+Tab) and ScenesWorkspace handle feed-switch
+                        // shortcuts (PageUp/PageDown, Cmd/Ctrl+Up/Down); AppShell absorbs them in
+                        // Chats side-panel mode without ever jumping focus to the chat composer.
                     }
                     CefShortcutAction::DeferToIme => {
                         // Leave plain printable keys unstopped so GPUI's EntityInputHandler
@@ -3694,7 +3854,15 @@ impl Render for CefEngineSurface {
                         } else if m.platform || m.control {
                             None
                         } else {
-                            ev.keystroke.key_char.clone()
+                            ev.keystroke.key_char.clone().or_else(|| {
+                                let mut chars = key.chars();
+                                match (chars.next(), chars.next()) {
+                                    (Some(ch), None) if ch.is_ascii_graphic() => {
+                                        Some(ch.to_string())
+                                    }
+                                    _ => None,
+                                }
+                            })
                         };
                         let fallback_named = if named.is_none() && text.is_none() {
                             Some(key.to_string())
@@ -3740,7 +3908,10 @@ impl Render for CefEngineSurface {
                         if interactive_for_ime {
                             window.handle_input(
                                 &ime_focus_handle,
-                                ElementInputHandler::new(bounds, entity.clone()),
+                                CefSurfaceInputHandler::new(
+                                    ElementInputHandler::new(bounds, entity.clone()),
+                                    disable_press_and_hold,
+                                ),
                                 cx,
                             );
                         }
@@ -3993,6 +4164,43 @@ mod download_ui_helper_tests {
         assert_eq!(
             classify_cef_shortcut("space", none, Some(" "), true),
             CefShortcutAction::DeferToIme
+        );
+
+        // Direct gameplay mode bypasses IME for WASD/Space/Arrows/digits while allowing feed switch shortcuts
+        for (key, ch) in [
+            ("w", Some("w")),
+            ("a", Some("a")),
+            ("s", Some("s")),
+            ("d", Some("d")),
+            ("space", Some(" ")),
+            ("up", None),
+            ("down", None),
+            ("left", None),
+            ("right", None),
+            ("escape", None),
+            ("1", Some("1")),
+        ] {
+            assert_eq!(
+                super::classify_cef_shortcut_for_mode(key, none, ch, true, true),
+                CefShortcutAction::ForwardWebKey,
+                "direct_game_input must forward {key} directly without DeferToIme"
+            );
+        }
+        assert_eq!(
+            super::classify_cef_shortcut_for_mode("pageup", none, None, true, true),
+            CefShortcutAction::BrowserChromePassthrough
+        );
+        assert_eq!(
+            super::classify_cef_shortcut_for_mode("pagedown", none, None, true, true),
+            CefShortcutAction::BrowserChromePassthrough
+        );
+        assert_eq!(
+            super::classify_cef_shortcut_for_mode("up", cmd, None, true, true),
+            CefShortcutAction::BrowserChromePassthrough
+        );
+        assert_eq!(
+            super::classify_cef_shortcut_for_mode("down", ctrl, None, false, true),
+            CefShortcutAction::BrowserChromePassthrough
         );
     }
 

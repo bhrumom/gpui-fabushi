@@ -2009,11 +2009,22 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                 if let Some(handled) = do_command_handled {
                     return handled as BOOL;
                 } else if handled == YES {
-                    let is_delete_key = matches!(
+                    let is_rescued_control_key = matches!(
                         key_down_event.keystroke.key.as_str(),
-                        "backspace" | "delete"
+                        "backspace"
+                            | "delete"
+                            | "up"
+                            | "down"
+                            | "left"
+                            | "right"
+                            | "escape"
+                            | "tab"
+                            | "home"
+                            | "end"
+                            | "pageup"
+                            | "pagedown"
                     );
-                    if is_composing || did_mutate || !is_delete_key {
+                    if is_composing || did_mutate || !is_rescued_control_key {
                         return YES;
                     }
                 }

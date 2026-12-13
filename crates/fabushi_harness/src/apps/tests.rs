@@ -700,4 +700,65 @@ async fn dynamic_csp_connect_origins_and_host_context_server_base_url() {
     assert!(asset.csp_header.contains("https://dharma.fabushi.app"));
 }
 
+#[test]
+fn resolve_app_uri_serves_offline_three_vendor_modules_and_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let installer = Arc::new(FabushiAppInstaller::open(tmp.path().join("apps")).unwrap());
+    let storage = Arc::new(
+        AppStorageStore::open(tmp.path().join("storage.sqlite3"), "dev-vendor").unwrap(),
+    );
+    let (sk, vk) = generate_ed25519_keypair().expect("keypair");
+    let policy = FappVerificationPolicy::default().with_trusted_key("dev-key", vk);
+    let manifest = sample_manifest("com.example.three-scene", "three-scene", "1.0.0");
+    let bytes = build_sample_signed_fapp(
+        manifest.clone(),
+        "<!doctype html><html><body><canvas></canvas></body></html>",
+        &sk,
+        "dev-key",
+    );
+    installer
+        .install_from_bytes(&bytes, &policy, &InstallOptions::default())
+        .unwrap();
+    let bridge = HostBridgeDispatcher::new(
+        Arc::clone(&installer),
+        Arc::clone(&storage),
+        AppPlatform::Desktop,
+    );
+
+    let three_mod = bridge
+        .resolve_app_uri(
+            "fabushi-app://com.example.three-scene/vendor/three@0.180.0/three.module.js",
+        )
+        .expect("resolve bundled three.module.js");
+    assert_eq!(three_mod.mime_type, "application/javascript; charset=utf-8");
+    assert!(String::from_utf8_lossy(&three_mod.bytes).contains("WebGLRenderer"));
+
+    let orbit = bridge
+        .resolve_app_uri(
+            "fabushi-app://com.example.three-scene/vendor/three@0.180.0/examples/jsm/controls/OrbitControls.js",
+        )
+        .expect("resolve bundled OrbitControls.js");
+    assert!(!orbit.bytes.is_empty());
+
+    assert!(matches!(
+        bridge.resolve_app_uri(
+            "fabushi-app://com.example.unknown/vendor/three@0.180.0/three.module.js"
+        ),
+        Err(InstallerError::AppNotFound { .. })
+    ));
+    assert!(matches!(
+        bridge.resolve_app_uri(
+            "fabushi-app://com.example.three-scene/vendor/three@0.180.0/../../manifest.json"
+        ),
+        Err(InstallerError::InvalidAssetPath { .. })
+    ));
+    installer.disable_app("com.example.three-scene").unwrap();
+    assert!(matches!(
+        bridge.resolve_app_uri(
+            "fabushi-app://com.example.three-scene/vendor/three@0.180.0/three.module.js"
+        ),
+        Err(InstallerError::AppQuarantined { .. })
+    ));
+}
+
 

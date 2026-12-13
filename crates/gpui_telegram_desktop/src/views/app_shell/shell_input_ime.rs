@@ -685,6 +685,12 @@ impl AppShell {
                     !bw_read.is_externally_occluded() && bw_read.is_cdp_viewport_focused(window, cx)
                 });
         }
+        if self.active_panel == ActiveWorkspacePanel::Scenes {
+            return self
+                .scenes_workspace
+                .as_ref()
+                .is_some_and(|sw| sw.read(cx).is_live_cef_stage_focused(window, cx));
+        }
         if self.active_panel == ActiveWorkspacePanel::Chats {
             if self.has_active_chats_inline_text_input(cx) {
                 return false;

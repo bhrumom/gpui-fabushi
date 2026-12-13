@@ -4918,3 +4918,136 @@ fn desktop_fapp_host_inspects_and_installs_plain_codex_and_static_web_archives()
     assert_eq!(host.list_installed().len(), 2);
 }
 
+#[test]
+fn interactive_fapp_routes_sidepanel_webview_to_loopback_runtime_with_three_vendor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(
+        DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open"),
+    );
+    host.ensure_flagship_installed().expect("install flagship");
+
+    // 1. Standard non-interactive `.fapp` stays on strict `fabushi-app://` without starting loopback.
+    let mut flagship_wv = BotAttachWebView::new();
+    let flagship_spec = flagship_wv
+        .load_fapp_offline(Arc::clone(&host), "com.fabushi.global-dharma")
+        .expect("launch flagship");
+    assert!(flagship_spec.interactive_loopback_url.is_none());
+    assert!(flagship_wv.fapp_loopback_url.is_none());
+    assert_eq!(flagship_wv.resolved_webview_url(), flagship_spec.entry_uri);
+
+    // 2. Interactive Three.js/WebGL `.fapp` routes WebView URL to `LocalSceneRuntimeServer`
+    //    while keeping `entry_uri` & `wv.url` as canonical `fabushi-app://...`.
+    let html = r#"<!doctype html>
+<html>
+<head>
+<script type="importmap">
+{ "imports": { "three": "/vendor/three@0.180.0/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="boot">Waking the engine…</div>
+<canvas id="view"></canvas>
+<script id="ph-shared">window.__PRISMHOLD_SHARED__ = true;</script>
+<script type="module">
+import * as THREE from 'three';
+window.__PRISMHOLD_THREE__ = THREE;
+</script>
+</body>
+</html>"#;
+    let built = fabushi_harness::apps::build_interactive_fapp_package(
+        &fabushi_harness::apps::InteractivePackageInput {
+            app_id: "io.fabushi.showcase.prismhold-sidepanel-test".to_string(),
+            slug: "prismhold-sidepanel-test".to_string(),
+            name: "Prismhold Test".to_string(),
+            description: "3D WebGL interactive game".to_string(),
+            trust_tier: AppTrustTier::Community,
+            html_content: html.to_string(),
+            signing: Some(fabushi_harness::apps::InteractiveSigningConfig {
+                signing_key_hex: None,
+                key_id: "showcase-test".to_string(),
+            }),
+            ..fabushi_harness::apps::InteractivePackageInput::default()
+        },
+    )
+    .expect("build interactive fapp");
+    match host
+        .install_package_with_gate(&built.fapp_bytes, false)
+        .expect("install interactive fapp")
+    {
+        DesktopFappInstallResult::Installed(_) => {}
+        other => panic!("expected Installed, got {other:?}"),
+    }
+
+    let mut wv = BotAttachWebView::new();
+    let spec = wv
+        .load_fapp_offline(
+            Arc::clone(&host),
+            "io.fabushi.showcase.prismhold-sidepanel-test",
+        )
+        .expect("launch interactive fapp in side panel webview");
+    assert_eq!(
+        spec.entry_uri,
+        "fabushi-app://io.fabushi.showcase.prismhold-sidepanel-test/ui/web/index.html"
+    );
+    let loopback = spec
+        .interactive_loopback_url
+        .clone()
+        .expect("interactive .fapp must receive loopback runtime URL");
+    assert!(loopback.starts_with("http://127.0.0.1:"));
+    assert!(loopback.contains("/fapp/io.fabushi.showcase.prismhold-sidepanel-test/"));
+    assert!(loopback.contains("mode=explore"));
+    assert!(loopback.contains("autoplay=0"));
+    assert!(loopback.contains("dpr=auto"));
+    assert!(wv.fapp_offline_mode);
+    assert!(wv.is_fapp_offline_uri());
+    assert_eq!(wv.resolved_webview_url(), loopback);
+    assert!(!wv.resolved_webview_url().contains("tgWebAppData="));
+
+    // Direct `fabushi-app://` resolution also serves bundled Three.js r180 vendor modules.
+    let direct_vendor = host
+        .resolve_fabushi_app_uri(
+            "fabushi-app://io.fabushi.showcase.prismhold-sidepanel-test/vendor/three@0.180.0/three.module.js",
+        )
+        .expect("direct fabushi-app vendor resolution");
+    assert!(String::from_utf8_lossy(&direct_vendor.bytes).contains("WebGLRenderer"));
+
+    // Live loopback HTTP GET serves rewritten HTML with loopback CSP + offline Three.js module.
+    let (csp_hdr, html_body, vendor_body) = super::run_fapp_async(async move {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("loopback reqwest client");
+        let resp = client
+            .get(&loopback)
+            .send()
+            .await
+            .expect("GET loopback interactive fapp");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp.text().await.expect("html text");
+
+        let token_prefix = loopback
+            .split("/fapp/")
+            .next()
+            .expect("loopback token prefix");
+        let vendor_url = format!("{token_prefix}/vendor/three@0.180.0/three.module.js");
+        let v_resp = client
+            .get(&vendor_url)
+            .send()
+            .await
+            .expect("GET loopback three vendor");
+        assert_eq!(v_resp.status(), reqwest::StatusCode::OK);
+        let v_body = v_resp.text().await.expect("vendor text");
+        (csp, body, v_body)
+    });
+    assert!(csp_hdr.contains("'unsafe-inline'"));
+    assert!(csp_hdr.contains("blob:"));
+    assert!(html_body.contains("/vendor/three@0.180.0/three.module.js"));
+    assert!(html_body.contains("window.__PRISMHOLD_SHARED__"));
+    assert!(vendor_body.contains("WebGLRenderer"));
+}

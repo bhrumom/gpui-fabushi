@@ -226,31 +226,12 @@ impl DesktopFappSyncCoordinator {
                 });
             }
         }
-        let report = self.host.inspect_package(package_bytes)?;
-        if report.manifest.id != expected_id {
-            return Err(InstallerError::AssetIntegrityFailed {
-                app_id: expected_id.to_string(),
-                rel_path: "manifest.json".to_string(),
-                reason: format!(
-                    "downloaded package manifest.id `{}` does not match requested app_id `{expected_id}`",
-                    report.manifest.id
-                ),
-            });
-        }
-        if let Some(ver) = expected_ver {
-            if report.manifest.version != ver {
-                return Err(InstallerError::AssetIntegrityFailed {
-                    app_id: report.manifest.id.clone(),
-                    rel_path: "manifest.json".to_string(),
-                    reason: format!(
-                        "downloaded package manifest.version `{}` does not match requested version `{ver}`",
-                        report.manifest.version
-                    ),
-                });
-            }
-        }
-        self.host
-            .install_package_with_gate(package_bytes, pin_nav_rail)
+        self.host.install_package_with_gate_expected(
+            Some(expected_id),
+            expected_ver,
+            package_bytes,
+            pin_nav_rail,
+        )
     }
 
     /// Downloads a `.fapp` bundle via SSRF-hardened [`SafeHttpClient`] (with DNS/private-IP

@@ -4415,31 +4415,75 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             }
         }
 
+        let resolved = if event.kind != KeyEventKind::Char
+            && (event.code.is_none() || event.windows_virtual_key_code.is_none())
+            && !event.key.is_empty()
+            && event.key != "Unidentified"
+        {
+            resolve_key_chord(&event.key, event.modifiers).ok()
+        } else {
+            None
+        };
+
+        let key = resolved
+            .as_ref()
+            .map(|spec| spec.key.clone())
+            .unwrap_or(event.key);
+        let code = event.code.or_else(|| {
+            resolved
+                .as_ref()
+                .filter(|spec| !spec.code.is_empty())
+                .map(|spec| spec.code.clone())
+        });
+        let vk = event
+            .windows_virtual_key_code
+            .or_else(|| resolved.as_ref().and_then(|spec| spec.windows_virtual_key_code));
+        let nvk = event.native_virtual_key_code.or(vk);
+        let text = match event.kind {
+            KeyEventKind::KeyUp => None,
+            _ => event.text,
+        };
+        let unmodified_text = match event.kind {
+            KeyEventKind::KeyUp => None,
+            _ => event.unmodified_text.or_else(|| {
+                resolved
+                    .as_ref()
+                    .and_then(|spec| spec.unmodified_text.clone())
+                    .or_else(|| text.clone())
+            }),
+        };
+
         let cdp_type = match event.kind {
             KeyEventKind::RawKeyDown => "rawKeyDown",
-            KeyEventKind::KeyDown => "keyDown",
+            KeyEventKind::KeyDown => {
+                if text.as_deref().is_some_and(|t| !t.is_empty()) {
+                    "keyDown"
+                } else {
+                    "rawKeyDown"
+                }
+            }
             KeyEventKind::KeyUp => "keyUp",
             KeyEventKind::Char => "char",
         };
         let mut params = json!({
             "type": cdp_type,
-            "key": event.key,
+            "key": key,
             "modifiers": event.modifiers,
         });
         if let Some(obj) = params.as_object_mut() {
-            if let Some(code) = event.code {
+            if let Some(code) = code {
                 obj.insert("code".to_string(), Value::String(code));
             }
-            if let Some(text) = event.text {
+            if let Some(text) = text {
                 obj.insert("text".to_string(), Value::String(text));
             }
-            if let Some(unmod) = event.unmodified_text {
+            if let Some(unmod) = unmodified_text {
                 obj.insert("unmodifiedText".to_string(), Value::String(unmod));
             }
-            if let Some(vk) = event.windows_virtual_key_code {
+            if let Some(vk) = vk {
                 obj.insert("windowsVirtualKeyCode".to_string(), json!(vk));
             }
-            if let Some(nvk) = event.native_virtual_key_code.or(event.windows_virtual_key_code) {
+            if let Some(nvk) = nvk {
                 obj.insert("nativeVirtualKeyCode".to_string(), json!(nvk));
             }
         }

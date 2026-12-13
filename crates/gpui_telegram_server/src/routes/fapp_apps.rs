@@ -15,7 +15,7 @@
 //! - `POST /api/v1/fabushi/apps/{app_id}/sync` (AuthBearer)
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     Router,
@@ -35,7 +35,7 @@ use fabushi_harness::apps::{
     LocalAiReviewAttestation, MAX_FAPP_COMPRESSED_BYTES, OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS,
     PackageError, PreflightError, ReviewDecision, SemVer, SubmissionGateError, SubmissionGateInput,
     WebInspectError, WebsiteInspectionReport, canonicalize_verifiable_domain,
-    compute_hosted_url_content_sha256, evaluate_submission_gate, extract_standard_archive,
+    compute_hosted_url_content_sha256, evaluate_submission_gate, extract_single_zip_entry_bounded,
     generate_ed25519_keypair, infer_mime_type, inspect_and_verify_fapp, is_apex_www_counterpart,
     is_valid_app_id, normalize_plugin_archive_for_store_publish, normalize_public_https_url,
     run_preflight_fapp, run_preflight_hosted_url, sha256_hex, validate_manifest,
@@ -56,16 +56,17 @@ use gpui_telegram_proto::miniapp_submission_contracts::{
     MyAppSubmissionsResponse, ReportAppRequest, ReportAppResponse, SubmitStoreAppRequest,
     SubmitStoreAppResponse,
 };
+use parking_lot::Mutex;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
 use crate::db::fapp_domain_verify_store::NewModerationAuditEntry;
 use crate::db::fapp_repo_store::AppRepoCatalogMetadata;
 use crate::db::fapp_store::{
-    APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED,
-    APP_STATUS_REVOKED, APP_STATUS_SUSPENDED, APP_STATUS_UNPUBLISHED, FappPackageMeta,
-    FappStoreError, MAX_DAILY_NEW_APP_SUBMISSIONS, MAX_DAILY_UPDATE_SUBMISSIONS, NewFappPackage,
-    NewReviewAudit, NewStoreSubmission, ms_to_rfc3339, parse_trust_tier,
+    APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED, APP_STATUS_REVOKED, APP_STATUS_SUSPENDED,
+    APP_STATUS_UNPUBLISHED, FappPackageMeta, FappStoreError, MAX_DAILY_NEW_APP_SUBMISSIONS,
+    MAX_DAILY_UPDATE_SUBMISSIONS, NewFappPackage, NewReviewAudit, NewStoreSubmission,
+    bump_fapp_catalog_mutation_epoch, ms_to_rfc3339, parse_trust_tier,
 };
 use crate::routes::actions::OptionalAuth;
 use crate::routes::err_resp;
@@ -74,15 +75,164 @@ use crate::server::{AppState, AuthBearer};
 
 /// Response header exposing the lowercase hex SHA-256 digest of a `.fapp` archive.
 pub const HEADER_FABUSHI_PACKAGE_SHA256: &str = "x-fabushi-package-sha256";
+/// Response header exposing the lowercase hex SHA-256 digest of a directly streamed asset.
+pub const HEADER_FABUSHI_ASSET_SHA256: &str = "x-fabushi-asset-sha256";
+/// Response header exposing the resolved in-archive relative path of a directly streamed asset.
+pub const HEADER_FABUSHI_ASSET_PATH: &str = "x-fabushi-asset-path";
 const MAX_SYNC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MANAGE_BODY_BYTES: usize = 64 * 1024;
 const MAX_COVER_ASSET_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_STREAM_ASSET_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BASE64_FAPP_LEN: usize = (MAX_FAPP_COMPRESSED_BYTES / 3 + 1) * 4;
 const MAX_SUBMISSION_BODY_BYTES: usize = MAX_BASE64_FAPP_LEN + 2 * 1024 * 1024;
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const CATALOG_CACHE_CONTROL: &str = "public, max-age=60";
 const COVER_CACHE_CONTROL: &str = "public, max-age=3600";
 const PRIVATE_NO_STORE_CACHE_CONTROL: &str = "private, no-store";
+
+const SERVER_COVER_CACHE_MAX_ENTRIES: usize = 256;
+const SERVER_COVER_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SERVER_BLOB_CACHE_MAX_ENTRIES: usize = 192;
+const SERVER_BLOB_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const SERVER_STREAM_CACHE_MAX_ENTRIES: usize = 512;
+const SERVER_STREAM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SERVER_CATALOG_CACHE_MAX_ENTRIES: usize = 32;
+const SERVER_CATALOG_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+struct ServerLruEntry<V> {
+    value: V,
+    size_bytes: usize,
+    tick: u64,
+}
+
+struct ServerBytesLru<K, V> {
+    entries: HashMap<K, ServerLruEntry<V>>,
+    total_bytes: usize,
+    tick: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> ServerBytesLru<K, V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let next = self.tick.wrapping_add(1);
+        self.tick = next;
+        let entry = self.entries.get_mut(key)?;
+        entry.tick = next;
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V, size_bytes: usize) {
+        if size_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.size_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(size_bytes) > self.max_bytes)
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.size_bytes);
+            }
+        }
+        let next = self.tick.wrapping_add(1);
+        self.tick = next;
+        self.total_bytes = self.total_bytes.saturating_add(size_bytes);
+        self.entries.insert(
+            key,
+            ServerLruEntry {
+                value,
+                size_bytes,
+                tick: next,
+            },
+        );
+    }
+}
+
+#[derive(Clone)]
+struct CachedCoverEntry {
+    bytes: Bytes,
+    mime: &'static str,
+    etag: String,
+}
+
+#[derive(Clone)]
+struct CachedStreamAssetEntry {
+    bytes: Bytes,
+    mime: &'static str,
+    sha256: String,
+    etag: String,
+    rel_path: String,
+}
+
+type CoverCacheKey = (String, String, String, String);
+type StreamAssetCacheKey = (String, String, String, String);
+type BlobCacheKey = (String, String, String);
+type CatalogCacheKey = (String, String);
+
+fn server_cover_cache() -> &'static Mutex<ServerBytesLru<CoverCacheKey, CachedCoverEntry>> {
+    static CACHE: OnceLock<Mutex<ServerBytesLru<CoverCacheKey, CachedCoverEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ServerBytesLru::new(
+            SERVER_COVER_CACHE_MAX_ENTRIES,
+            SERVER_COVER_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+fn server_package_blob_cache() -> &'static Mutex<ServerBytesLru<BlobCacheKey, Bytes>> {
+    static CACHE: OnceLock<Mutex<ServerBytesLru<BlobCacheKey, Bytes>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ServerBytesLru::new(
+            SERVER_BLOB_CACHE_MAX_ENTRIES,
+            SERVER_BLOB_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+fn server_stream_asset_cache()
+-> &'static Mutex<ServerBytesLru<StreamAssetCacheKey, CachedStreamAssetEntry>> {
+    static CACHE: OnceLock<Mutex<ServerBytesLru<StreamAssetCacheKey, CachedStreamAssetEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ServerBytesLru::new(
+            SERVER_STREAM_CACHE_MAX_ENTRIES,
+            SERVER_STREAM_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+fn server_catalog_cache() -> &'static Mutex<ServerBytesLru<CatalogCacheKey, (Bytes, String)>> {
+    static CACHE: OnceLock<Mutex<ServerBytesLru<CatalogCacheKey, (Bytes, String)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ServerBytesLru::new(
+            SERVER_CATALOG_CACHE_MAX_ENTRIES,
+            SERVER_CATALOG_CACHE_MAX_BYTES,
+        ))
+    })
+}
 
 /// High-risk capabilities on community `.fapp` bundles that require manual administrator approval.
 const HIGH_RISK_COMMUNITY_CAPABILITIES: &[&str] = &[
@@ -180,6 +330,14 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/fabushi/apps/packages/{app_id}/{version_fapp}",
             get(apps_packages_download),
+        )
+        .route(
+            "/api/v1/fabushi/apps/stream/{app_id}/{version}",
+            get(apps_stream_index),
+        )
+        .route(
+            "/api/v1/fabushi/apps/stream/{app_id}/{version}/{*rel_path}",
+            get(apps_stream_asset),
         )
         .route(
             "/api/v1/fabushi/apps/installed",
@@ -578,6 +736,42 @@ pub async fn apps_catalog_list(
         );
     }
 
+    let catalog_query_key = format!(
+        "q={}|cat={}|plat={}|tier={}|dist={}|ch={}|ui={:?}|swipe={:?}",
+        query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        query.category.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        query.platform.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        query.trust_tier.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        query
+            .distribution_kind
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        query.channel.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        query.has_ui,
+        query.swipe_feed,
+    );
+    let catalog_state_fp = state.db.get_fapp_catalog_state_fingerprint().ok();
+    if let Some(ref db_fp) = catalog_state_fp {
+        let cache_key: CatalogCacheKey = (db_fp.clone(), catalog_query_key.clone());
+        if let Some((cached_json, cached_etag)) = server_catalog_cache().lock().get(&cache_key) {
+            if if_none_match_matches(&headers, &cached_etag) {
+                return with_etag_and_cache(
+                    StatusCode::NOT_MODIFIED.into_response(),
+                    &cached_etag,
+                    CATALOG_CACHE_CONTROL,
+                );
+            }
+            let mut resp = (StatusCode::OK, cached_json).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            return with_etag_and_cache(resp, &cached_etag, CATALOG_CACHE_CONTROL);
+        }
+    }
+
     let dist_filter = match query
         .distribution_kind
         .as_deref()
@@ -812,6 +1006,30 @@ pub async fn apps_catalog_list(
         fp.push('\n');
     }
     let etag = format!("\"fapp-catalog-{}\"", &sha256_hex(fp.as_bytes())[..24]);
+    let resp_payload = AppCatalogResponse {
+        schema_version: 1,
+        etag: etag.clone(),
+        items,
+    };
+    let json_bytes = match serde_json::to_vec(&resp_payload) {
+        Ok(b) => Bytes::from(b),
+        Err(_) => {
+            return with_etag_and_cache(
+                (StatusCode::OK, Json(resp_payload)).into_response(),
+                &etag,
+                CATALOG_CACHE_CONTROL,
+            );
+        }
+    };
+    if let Some(db_fp) = catalog_state_fp {
+        let size = json_bytes.len();
+        server_catalog_cache().lock().insert(
+            (db_fp, catalog_query_key),
+            (json_bytes.clone(), etag.clone()),
+            size,
+        );
+    }
+
     if if_none_match_matches(&headers, &etag) {
         return with_etag_and_cache(
             StatusCode::NOT_MODIFIED.into_response(),
@@ -820,16 +1038,12 @@ pub async fn apps_catalog_list(
         );
     }
 
-    let resp = AppCatalogResponse {
-        schema_version: 1,
-        etag: etag.clone(),
-        items,
-    };
-    with_etag_and_cache(
-        (StatusCode::OK, Json(resp)).into_response(),
-        &etag,
-        CATALOG_CACHE_CONTROL,
-    )
+    let mut resp = (StatusCode::OK, json_bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    with_etag_and_cache(resp, &etag, CATALOG_CACHE_CONTROL)
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,20 +1231,8 @@ pub async fn apps_packages_cover(
             &format!("App `{app_id}` is a hostedUrl app without an embedded cover asset"),
         );
     }
-
-    let blob = match state.db.get_fapp_package_blob(&app_id, &selected.version) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "package_not_found",
-                &format!("Package `{app_id}@{}` not found", selected.version),
-            );
-        }
-        Err(err) => return map_store_err(err),
-    };
     if matches!(
-        blob.meta.status.as_str(),
+        selected.status.as_str(),
         APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
     ) {
         return err_resp(
@@ -1040,7 +1242,8 @@ pub async fn apps_packages_cover(
         );
     }
 
-    let manifest: FabushiAppManifestV1 = match serde_json::from_str(&blob.meta.manifest_json) {
+    // Parse manifest & validate cover_asset BEFORE reading multi-MB package BLOB from SQLite.
+    let manifest: FabushiAppManifestV1 = match serde_json::from_str(&selected.manifest_json) {
         Ok(m) => m,
         Err(_) => {
             return err_resp(
@@ -1075,58 +1278,112 @@ pub async fn apps_packages_cover(
         }
     };
 
-    let extracted = match extract_standard_archive(&blob.package_bytes, Some("package.fapp")) {
-        Ok(a) => a,
-        Err(_) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "corrupt_package",
-                "Failed opening stored package archive",
-            );
-        }
-    };
-    let Some(cover_bytes) = extracted.files.get(&clean_rel).cloned() else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "cover_not_found",
-            &format!("Cover asset `{clean_rel}` not found inside package"),
-        );
-    };
-    if (cover_bytes.len() as u64) > MAX_COVER_ASSET_BYTES {
-        return err_resp(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "cover_too_large",
-            "Cover asset exceeds maximum allowed size",
-        );
-    }
-
-    let cache_control = if blob.meta.status == APP_STATUS_PUBLISHED
-        && !blob.meta.visibility.is_private()
+    let cache_control = if selected.status == APP_STATUS_PUBLISHED
+        && !selected.visibility.is_private()
     {
         COVER_CACHE_CONTROL
     } else {
         PRIVATE_NO_STORE_CACHE_CONTROL
     };
-    let etag = format!("\"fapp-cover-{}\"", &sha256_hex(&cover_bytes)[..24]);
-    if if_none_match_matches(&headers, &etag) {
+
+    let cover_cache_key: CoverCacheKey = (
+        app_id.clone(),
+        selected.version.clone(),
+        selected.sha256.clone(),
+        clean_rel.clone(),
+    );
+    let cached = if let Some(hit) = server_cover_cache().lock().get(&cover_cache_key) {
+        hit
+    } else {
+        let blob_cache_key: BlobCacheKey = (
+            app_id.clone(),
+            selected.version.clone(),
+            selected.sha256.clone(),
+        );
+        let cached_pkg_bytes = server_package_blob_cache().lock().get(&blob_cache_key);
+        let state_bg = Arc::clone(&state);
+        let app_id_bg = app_id.clone();
+        let version_bg = selected.version.clone();
+        let rel_bg = clean_rel.clone();
+        let load_res = tokio::task::spawn_blocking(move || {
+            let max_probe = (MAX_COVER_ASSET_BYTES as usize).saturating_add(1);
+            if let Some(pkg_bytes) = cached_pkg_bytes {
+                let extracted =
+                    extract_single_zip_entry_bounded(&pkg_bytes, &rel_bg, max_probe);
+                return Ok::<Option<Vec<u8>>, FappStoreError>(extracted);
+            }
+            let blob = state_bg
+                .db
+                .get_fapp_package_blob(&app_id_bg, &version_bg)?
+                .ok_or_else(|| {
+                    FappStoreError::NotFound(format!("Package `{app_id_bg}@{version_bg}` not found"))
+                })?;
+            let extracted =
+                extract_single_zip_entry_bounded(&blob.package_bytes, &rel_bg, max_probe);
+            Ok::<Option<Vec<u8>>, FappStoreError>(extracted)
+        })
+        .await;
+
+        let cover_bytes = match load_res {
+            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Ok(None)) => {
+                return err_resp(
+                    StatusCode::NOT_FOUND,
+                    "cover_not_found",
+                    &format!("Cover asset `{clean_rel}` not found inside package"),
+                );
+            }
+            Ok(Err(FappStoreError::NotFound(msg))) => {
+                return err_resp(StatusCode::NOT_FOUND, "package_not_found", &msg);
+            }
+            Ok(Err(err)) => return map_store_err(err),
+            Err(_) => {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "cover_extract_failed",
+                    "Cover extraction task failed",
+                );
+            }
+        };
+        if (cover_bytes.len() as u64) > MAX_COVER_ASSET_BYTES {
+            return err_resp(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "cover_too_large",
+                "Cover asset exceeds maximum allowed size",
+            );
+        }
+        let etag = format!("\"fapp-cover-{}\"", &sha256_hex(&cover_bytes)[..24]);
+        let mime = infer_mime_type(&clean_rel);
+        let entry = CachedCoverEntry {
+            bytes: Bytes::from(cover_bytes),
+            mime,
+            etag,
+        };
+        let sz = entry.bytes.len();
+        server_cover_cache()
+            .lock()
+            .insert(cover_cache_key, entry.clone(), sz);
+        entry
+    };
+
+    if if_none_match_matches(&headers, &cached.etag) {
         return with_etag_and_cache(
             StatusCode::NOT_MODIFIED.into_response(),
-            &etag,
+            &cached.etag,
             cache_control,
         );
     }
 
-    let mime = infer_mime_type(&clean_rel);
-    let mut resp = (StatusCode::OK, cover_bytes).into_response();
+    let mut resp = (StatusCode::OK, cached.bytes).into_response();
     let h = resp.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(mime) {
+    if let Ok(v) = HeaderValue::from_str(cached.mime) {
         h.insert(header::CONTENT_TYPE, v);
     }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    with_etag_and_cache(resp, &etag, cache_control)
+    with_etag_and_cache(resp, &cached.etag, cache_control)
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,8 +1424,9 @@ pub async fn apps_packages_download(
         let _ = state.db.seed_flagship_fapp_if_absent();
     }
 
-    let blob = match state.db.get_fapp_package_blob(&app_id, version) {
-        Ok(Some(b)) => b,
+    // Fetch metadata ONLY first (zero BLOB I/O until auth, entitlement, 304, and RAM cache miss).
+    let meta = match state.db.get_fapp_package_meta(&app_id, version) {
+        Ok(Some(m)) => m,
         Ok(None) => {
             return err_resp(
                 StatusCode::NOT_FOUND,
@@ -1179,7 +1437,7 @@ pub async fn apps_packages_download(
         Err(err) => return map_store_err(err),
     };
 
-    if blob.meta.distribution_kind == AppDistributionKind::HostedUrl {
+    if meta.distribution_kind == AppDistributionKind::HostedUrl {
         return err_resp(
             StatusCode::NOT_FOUND,
             "hosted_url_no_package",
@@ -1187,30 +1445,29 @@ pub async fn apps_packages_download(
         );
     }
     if matches!(
-        blob.meta.status.as_str(),
+        meta.status.as_str(),
         APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
     ) {
         return err_resp(
             StatusCode::FORBIDDEN,
-            if blob.meta.status == APP_STATUS_REVOKED {
+            if meta.status == APP_STATUS_REVOKED {
                 "app_revoked"
-            } else if blob.meta.status == APP_STATUS_SUSPENDED {
+            } else if meta.status == APP_STATUS_SUSPENDED {
                 "app_suspended"
             } else {
                 "app_quarantined"
             },
             &format!(
                 "Package `{app_id}@{version}` is {} and unavailable for download",
-                blob.meta.status
+                meta.status
             ),
         );
     }
-    if blob.meta.status != APP_STATUS_PUBLISHED
-        || blob.meta.visibility == gpui_telegram_proto::ContentVisibility::Private
+    if meta.status != APP_STATUS_PUBLISHED
+        || meta.visibility == gpui_telegram_proto::ContentVisibility::Private
     {
         let allowed = auth.as_ref().is_some_and(|caller| {
-            (blob.meta.publisher_user_id > 0
-                && caller.user_id.0 as i64 == blob.meta.publisher_user_id)
+            (meta.publisher_user_id > 0 && caller.user_id.0 as i64 == meta.publisher_user_id)
                 || caller_is_admin(&state, caller.user_id)
         });
         if !allowed {
@@ -1222,23 +1479,7 @@ pub async fn apps_packages_download(
         }
     }
 
-    if !verify_bytes_sha256_ct(&blob.package_bytes, &blob.meta.sha256) {
-        tracing::error!(
-            app_id = %app_id,
-            version = %version,
-            phase = "fapp_package_download",
-            error_code = "stored_blob_integrity_mismatch",
-            "Stored .fapp blob failed constant-time SHA-256 verification"
-        );
-        return err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "integrity_failed",
-            "Stored package failed integrity verification",
-        );
-    }
-
-    let parsed_manifest =
-        serde_json::from_str::<FabushiAppManifestV1>(&blob.meta.manifest_json).ok();
+    let parsed_manifest = serde_json::from_str::<FabushiAppManifestV1>(&meta.manifest_json).ok();
     let download_gated = parsed_manifest
         .as_ref()
         .and_then(|m| m.monetization.as_ref())
@@ -1258,8 +1499,8 @@ pub async fn apps_packages_download(
                 &format!("Authentication is required to download paid plugin `{app_id}`"),
             );
         };
-        let is_owner_or_admin = (blob.meta.publisher_user_id > 0
-            && caller.user_id.0 as i64 == blob.meta.publisher_user_id)
+        let is_owner_or_admin = (meta.publisher_user_id > 0
+            && caller.user_id.0 as i64 == meta.publisher_user_id)
             || caller_is_admin(&state, caller.user_id);
         if !is_owner_or_admin {
             let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1285,22 +1526,22 @@ pub async fn apps_packages_download(
     }
 
     let download_cache_control = if !download_gated
-        && blob.meta.status == APP_STATUS_PUBLISHED
-        && !blob.meta.visibility.is_private()
+        && meta.status == APP_STATUS_PUBLISHED
+        && !meta.visibility.is_private()
     {
         IMMUTABLE_CACHE_CONTROL
     } else {
         PRIVATE_NO_STORE_CACHE_CONTROL
     };
 
-    let etag = format!("\"{}\"", blob.meta.sha256);
+    let etag = format!("\"{}\"", meta.sha256);
     if if_none_match_matches(&headers, &etag) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         let h = resp.headers_mut();
         if let Ok(v) = HeaderValue::from_str(&etag) {
             h.insert(header::ETAG, v);
         }
-        if let Ok(v) = HeaderValue::from_str(&blob.meta.sha256) {
+        if let Ok(v) = HeaderValue::from_str(&meta.sha256) {
             h.insert(HeaderName::from_static(HEADER_FABUSHI_PACKAGE_SHA256), v);
         }
         h.insert(
@@ -1310,17 +1551,74 @@ pub async fn apps_packages_download(
         return resp;
     }
 
-    let safe_filename: String = format!("{}-{}.zip", blob.meta.slug, blob.meta.version)
+    let blob_cache_key: BlobCacheKey = (app_id.clone(), version.to_string(), meta.sha256.clone());
+    let package_bytes = if let Some(hit) = server_package_blob_cache().lock().get(&blob_cache_key) {
+        hit
+    } else {
+        let state_bg = Arc::clone(&state);
+        let app_id_bg = app_id.clone();
+        let version_bg = version.to_string();
+        let expected_sha = meta.sha256.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let blob = state_bg
+                .db
+                .get_fapp_package_blob(&app_id_bg, &version_bg)?
+                .ok_or_else(|| {
+                    FappStoreError::NotFound(format!("Package `{app_id_bg}@{version_bg}` not found"))
+                })?;
+            let valid = verify_bytes_sha256_ct(&blob.package_bytes, &expected_sha);
+            Ok::<(Vec<u8>, bool), FappStoreError>((blob.package_bytes, valid))
+        })
+        .await;
+
+        match loaded {
+            Ok(Ok((raw_bytes, true))) => {
+                let bytes = Bytes::from(raw_bytes);
+                let sz = bytes.len();
+                server_package_blob_cache()
+                    .lock()
+                    .insert(blob_cache_key, bytes.clone(), sz);
+                bytes
+            }
+            Ok(Ok((_, false))) => {
+                tracing::error!(
+                    app_id = %app_id,
+                    version = %version,
+                    phase = "fapp_package_download",
+                    error_code = "stored_blob_integrity_mismatch",
+                    "Stored .fapp blob failed constant-time SHA-256 verification"
+                );
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "integrity_failed",
+                    "Stored package failed integrity verification",
+                );
+            }
+            Ok(Err(FappStoreError::NotFound(msg))) => {
+                return err_resp(StatusCode::NOT_FOUND, "package_not_found", &msg);
+            }
+            Ok(Err(err)) => return map_store_err(err),
+            Err(_) => {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "download_read_failed",
+                    "Package blob read task failed",
+                );
+            }
+        }
+    };
+
+    let safe_filename: String = format!("{}-{}.zip", meta.slug, meta.version)
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
         .collect();
-    let mut resp = (StatusCode::OK, blob.package_bytes).into_response();
+    let mut resp = (StatusCode::OK, package_bytes).into_response();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(FABUSHI_FAPP_MIME_TYPE),
     );
-    if let Ok(v) = HeaderValue::from_str(&blob.meta.sha256) {
+    if let Ok(v) = HeaderValue::from_str(&meta.sha256) {
         h.insert(HeaderName::from_static(HEADER_FABUSHI_PACKAGE_SHA256), v);
     }
     if let Ok(v) = HeaderValue::from_str(&etag) {
@@ -1337,6 +1635,372 @@ pub async fn apps_packages_download(
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_filename}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 3b. GET /api/v1/fabushi/apps/stream/{app_id}/{version} (+ /{*rel_path})
+// ---------------------------------------------------------------------------
+
+pub async fn apps_stream_index(
+    OptionalAuth(auth): OptionalAuth,
+    State(state): State<Arc<AppState>>,
+    Path((app_id, version)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    serve_apps_stream_asset(auth, state, headers, app_id, version, None).await
+}
+
+pub async fn apps_stream_asset(
+    OptionalAuth(auth): OptionalAuth,
+    State(state): State<Arc<AppState>>,
+    Path((app_id, version, rel_path)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    serve_apps_stream_asset(auth, state, headers, app_id, version, Some(rel_path)).await
+}
+
+async fn serve_apps_stream_asset(
+    auth: Option<AuthBearer>,
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    app_id: String,
+    version: String,
+    requested_rel: Option<String>,
+) -> Response {
+    let clean_app_id = app_id.trim().to_string();
+    let clean_version = version.trim().to_string();
+    if !is_valid_app_id(&clean_app_id) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_app_id",
+            &format!("Invalid app_id `{clean_app_id}`"),
+        );
+    }
+    if SemVer::parse(&clean_version).is_none() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_version",
+            &format!("Invalid package version `{clean_version}`"),
+        );
+    }
+    if clean_app_id == FLAGSHIP_APP_ID {
+        let _ = state.db.seed_flagship_fapp_if_absent();
+    }
+
+    let meta = match state
+        .db
+        .get_fapp_package_meta(&clean_app_id, &clean_version)
+    {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "package_not_found",
+                &format!("Package `{clean_app_id}@{clean_version}` not found"),
+            );
+        }
+        Err(err) => return map_store_err(err),
+    };
+
+    if meta.distribution_kind == AppDistributionKind::HostedUrl {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "stream_not_available",
+            &format!("App `{clean_app_id}` is a hostedUrl app without streamable archive assets"),
+        );
+    }
+    if matches!(
+        meta.status.as_str(),
+        APP_STATUS_QUARANTINED | APP_STATUS_SUSPENDED | APP_STATUS_REVOKED
+    ) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            if meta.status == APP_STATUS_REVOKED {
+                "app_revoked"
+            } else if meta.status == APP_STATUS_SUSPENDED {
+                "app_suspended"
+            } else {
+                "app_quarantined"
+            },
+            &format!(
+                "Package `{clean_app_id}@{clean_version}` is {} and unavailable for streaming",
+                meta.status
+            ),
+        );
+    }
+    if meta.status != APP_STATUS_PUBLISHED
+        || meta.visibility == gpui_telegram_proto::ContentVisibility::Private
+    {
+        let allowed = auth.as_ref().is_some_and(|caller| {
+            (meta.publisher_user_id > 0 && caller.user_id.0 as i64 == meta.publisher_user_id)
+                || caller_is_admin(&state, caller.user_id)
+        });
+        if !allowed {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "package_not_found",
+                &format!("Package `{clean_app_id}@{clean_version}` not found"),
+            );
+        }
+    }
+
+    let parsed_manifest = serde_json::from_str::<FabushiAppManifestV1>(&meta.manifest_json).ok();
+    let download_gated = parsed_manifest
+        .as_ref()
+        .and_then(|m| m.monetization.as_ref())
+        .is_some_and(|mon| {
+            mon.require_entitlement_for_download
+                || matches!(
+                    mon.pricing_model,
+                    gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::OneTime
+                        | gpui_telegram_proto::miniapp_package_contracts::AppPricingModel::Subscription
+                )
+        });
+    if download_gated {
+        let Some(caller) = auth.as_ref() else {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "auth_required",
+                &format!("Authentication is required to stream paid plugin `{clean_app_id}`"),
+            );
+        };
+        let is_owner_or_admin = (meta.publisher_user_id > 0
+            && caller.user_id.0 as i64 == meta.publisher_user_id)
+            || caller_is_admin(&state, caller.user_id);
+        if !is_owner_or_admin {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            match state
+                .db
+                .miniapp_get_active_entitlement(&clean_app_id, caller.user_id, now_ms)
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return err_resp(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "entitlement_required",
+                        &format!(
+                            "An active purchase or subscription is required to stream `{clean_app_id}@{clean_version}`"
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return crate::routes::miniapp_auth::map_miniapp_store_err(err);
+                }
+            }
+        }
+    }
+
+    let web_index_raw = parsed_manifest
+        .as_ref()
+        .and_then(|m| m.entry.web_index.as_deref())
+        .unwrap_or("ui/web/index.html");
+    let web_index = match validate_safe_archive_rel_path(web_index_raw) {
+        Ok(p) => p,
+        Err(_) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "asset_not_found",
+                "Declared web entrypoint path is invalid",
+            );
+        }
+    };
+
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    match requested_rel
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        None => candidates.push(web_index.clone()),
+        Some(raw_rel) => {
+            let clean_rel = match validate_safe_archive_rel_path(raw_rel) {
+                Ok(p) => p,
+                Err(_) => {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_asset_path",
+                        "Invalid asset path",
+                    );
+                }
+            };
+            candidates.push(clean_rel.clone());
+            if let Some((parent, _)) = web_index.rsplit_once('/')
+                && !parent.is_empty()
+                && !clean_rel.starts_with(&format!("{parent}/"))
+            {
+                let cand = format!("{parent}/{clean_rel}");
+                if !candidates.contains(&cand) {
+                    candidates.push(cand);
+                }
+            }
+            if !clean_rel.starts_with("ui/web/") {
+                let cand = format!("ui/web/{clean_rel}");
+                if !candidates.contains(&cand) {
+                    candidates.push(cand);
+                }
+            }
+        }
+    }
+
+    let canonical_rel = candidates[0].clone();
+    let stream_cache_control = if !download_gated
+        && meta.status == APP_STATUS_PUBLISHED
+        && !meta.visibility.is_private()
+    {
+        IMMUTABLE_CACHE_CONTROL
+    } else {
+        PRIVATE_NO_STORE_CACHE_CONTROL
+    };
+
+    let etag = format!("\"{}:{}\"", meta.sha256, canonical_rel);
+    if if_none_match_matches(&headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let h = resp.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
+        }
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(stream_cache_control),
+        );
+        return resp;
+    }
+
+    let cache_key: StreamAssetCacheKey = (
+        clean_app_id.clone(),
+        clean_version.clone(),
+        meta.sha256.clone(),
+        canonical_rel.clone(),
+    );
+    let cached = if let Some(hit) = server_stream_asset_cache().lock().get(&cache_key) {
+        hit
+    } else {
+        let blob_cache_key: BlobCacheKey = (
+            clean_app_id.clone(),
+            clean_version.clone(),
+            meta.sha256.clone(),
+        );
+        let cached_pkg = server_package_blob_cache().lock().get(&blob_cache_key);
+        let state_bg = Arc::clone(&state);
+        let aid_bg = clean_app_id.clone();
+        let ver_bg = clean_version.clone();
+        let expected_sha = meta.sha256.clone();
+        let cands_bg = candidates.clone();
+
+        let extracted_res = tokio::task::spawn_blocking(move || {
+            let max_probe = MAX_STREAM_ASSET_BYTES.saturating_add(1);
+            let (pkg_bytes, newly_loaded) = if let Some(hit) = cached_pkg {
+                (hit, false)
+            } else {
+                let blob = state_bg
+                    .db
+                    .get_fapp_package_blob(&aid_bg, &ver_bg)?
+                    .ok_or_else(|| {
+                        FappStoreError::NotFound(format!("Package `{aid_bg}@{ver_bg}` not found"))
+                    })?;
+                if !verify_bytes_sha256_ct(&blob.package_bytes, &expected_sha) {
+                    return Ok::<(Option<(String, Vec<u8>)>, Option<Bytes>, bool), FappStoreError>(
+                        (None, None, false),
+                    );
+                }
+                (Bytes::from(blob.package_bytes), true)
+            };
+            let mut found: Option<(String, Vec<u8>)> = None;
+            for cand in &cands_bg {
+                if let Some(bytes) = extract_single_zip_entry_bounded(&pkg_bytes, cand, max_probe) {
+                    found = Some((cand.clone(), bytes));
+                    break;
+                }
+            }
+            Ok::<(Option<(String, Vec<u8>)>, Option<Bytes>, bool), FappStoreError>((
+                found,
+                newly_loaded.then_some(pkg_bytes),
+                true,
+            ))
+        })
+        .await;
+
+        let (found_opt, loaded_pkg_opt) = match extracted_res {
+            Ok(Ok((_, _, false))) => {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "integrity_failed",
+                    "Stored package failed integrity verification",
+                );
+            }
+            Ok(Ok((found, loaded, true))) => (found, loaded),
+            Ok(Err(FappStoreError::NotFound(msg))) => {
+                return err_resp(StatusCode::NOT_FOUND, "package_not_found", &msg);
+            }
+            Ok(Err(err)) => return map_store_err(err),
+            Err(_) => {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "stream_extract_failed",
+                    "Stream asset extraction task failed",
+                );
+            }
+        };
+
+        if let Some(pkg_bytes) = loaded_pkg_opt {
+            let sz = pkg_bytes.len();
+            server_package_blob_cache()
+                .lock()
+                .insert(blob_cache_key, pkg_bytes, sz);
+        }
+
+        let Some((resolved_rel, asset_bytes)) = found_opt else {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "asset_not_found",
+                &format!("Asset `{canonical_rel}` not found in `{clean_app_id}@{clean_version}`"),
+            );
+        };
+        if asset_bytes.len() > MAX_STREAM_ASSET_BYTES {
+            return err_resp(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "asset_too_large",
+                "Streamed asset exceeds 16 MiB limit",
+            );
+        }
+
+        let asset_sha = sha256_hex(&asset_bytes);
+        let mime = infer_mime_type(&resolved_rel);
+        let entry = CachedStreamAssetEntry {
+            bytes: Bytes::from(asset_bytes),
+            mime,
+            sha256: asset_sha,
+            etag: etag.clone(),
+            rel_path: resolved_rel,
+        };
+        let sz = entry.bytes.len();
+        server_stream_asset_cache()
+            .lock()
+            .insert(cache_key, entry.clone(), sz);
+        entry
+    };
+
+    let mut resp = (StatusCode::OK, cached.bytes).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(cached.mime));
+    if let Ok(v) = HeaderValue::from_str(&cached.etag) {
+        h.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&cached.sha256) {
+        h.insert(HeaderName::from_static(HEADER_FABUSHI_ASSET_SHA256), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&cached.rel_path) {
+        h.insert(HeaderName::from_static(HEADER_FABUSHI_ASSET_PATH), v);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(stream_cache_control),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     resp
 }
 
@@ -1511,6 +2175,7 @@ pub async fn apps_packages_publish(
         Ok(m) => m,
         Err(err) => return map_store_err(err),
     };
+    bump_fapp_catalog_mutation_epoch();
     let _ = state.db.insert_moderation_audit(&NewModerationAuditEntry {
         app_id: &meta.app_id,
         version: Some(&meta.version),
@@ -2603,6 +3268,7 @@ pub(crate) async fn execute_store_submission(
     let meta = db
         .upsert_submission_package(&new_sub, is_admin)
         .map_err(map_store_err)?;
+    bump_fapp_catalog_mutation_epoch();
 
     let audit = NewReviewAudit {
         app_id: &meta.app_id,
@@ -2752,6 +3418,7 @@ pub async fn apps_submission_unpublish(
         Ok(m) => m,
         Err(err) => return map_store_err(err),
     };
+    bump_fapp_catalog_mutation_epoch();
 
     let message = match req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(reason) => format!("App `{}` unpublished ({reason})", updated.app_id),
@@ -2865,6 +3532,7 @@ pub async fn apps_submission_republish(
         Ok(m) => m,
         Err(err) => return map_store_err(err),
     };
+    bump_fapp_catalog_mutation_epoch();
 
     let resp = ManageSubmissionStatusResponse {
         message: format!(
@@ -2955,6 +3623,9 @@ pub async fn apps_submission_report(
         Ok(o) => o,
         Err(err) => return map_store_err(err),
     };
+    if outcome.quarantined {
+        bump_fapp_catalog_mutation_epoch();
+    }
 
     let message = if outcome.quarantined {
         format!(

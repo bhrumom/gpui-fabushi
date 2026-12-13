@@ -2,10 +2,10 @@
 //! Douyin-style Immersive Browse Stage & Code Scenes (`ScenesWorkspace`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use fabushi_harness::apps::{InstalledAppStatus, build_interactive_fapp_package};
+use fabushi_harness::apps::{InstalledAppStatus, build_interactive_fapp_package, is_valid_app_id};
 use fabushi_harness::scenes::DynamicSceneRegistration;
 use gpui::*;
 use gpui_telegram_proto::fabushi_scenes_contracts::{
@@ -14,7 +14,7 @@ use gpui_telegram_proto::fabushi_scenes_contracts::{
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppDistributionKind, InteractivePluginSpec,
 };
-use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use crate::components::bots::fapp_host::DesktopFappInstallResult;
 use crate::components::bots::fapp_host_sync::DesktopFappSyncCoordinator;
@@ -23,98 +23,52 @@ use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
 use crate::views::nav_rail::NavDestination;
+use crate::views::scenes::state::MAX_CONCURRENT_CLOUD_PREFETCHES;
+use crate::views::scenes::workspace::decode_image_bytes_to_render_image;
 use crate::views::scenes::{
     ImmersiveAuthorInfo, ImmersiveFeedItem, ImmersiveItemPayload, ScenesWorkspace,
     ScenesWorkspaceEvent,
 };
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LocalMarketCatalogFile {
-    #[serde(default)]
-    packages: Vec<LocalMarketCatalogPackage>,
+const MAX_REMOTE_COVER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Concurrency cap for background cloud `.fapp` lookahead prefetches (`N+1`, `N+2`, `N+3`).
+/// Active-slide downloads bypass this semaphore so the slide on screen always wins highest priority.
+fn cloud_prefetch_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_CLOUD_PREFETCHES)))
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LocalMarketCatalogPackage {
-    file: String,
-    id: String,
-    #[serde(default)]
-    slug: String,
-    name: String,
-    #[serde(default = "default_pkg_version")]
-    version: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default = "default_pkg_category")]
-    category: String,
-    #[serde(default)]
-    icon_emoji: Option<String>,
-    #[serde(default)]
-    featured_rank: Option<u32>,
-    #[serde(default)]
-    interactive: Option<InteractivePluginSpec>,
+/// Concurrency cap for lightweight remote cover artwork fetches (`N`, `N+1`, `N+2`).
+fn cloud_cover_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
 }
 
-fn default_pkg_version() -> String {
-    "1.0.0".to_string()
+/// Shared pooled proxy-aware HTTP client for RAM-cached remote cover thumbnail streaming.
+fn cloud_cover_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        fabushi_harness::gateway::build_proxy_aware_http_client(
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_secs(10)),
+        )
+    })
 }
 
-fn default_pkg_category() -> String {
-    "entertainment".to_string()
-}
-
-fn resolve_local_market_plugins_dirs() -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_dir) = std::env::var("FABUSHI_MARKET_PLUGINS_DIR") {
-        let p = PathBuf::from(env_dir.trim());
-        if p.is_dir() {
-            candidates.push(p);
-        }
-    }
-    let cwd_assets = PathBuf::from("assets/market_plugins");
-    if cwd_assets.is_dir() {
-        candidates.push(cwd_assets);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for rel in [
-                "market_plugins",
-                "assets/market_plugins",
-                "../Resources/market_plugins",
-                "../Resources/assets/market_plugins",
-                "../../assets/market_plugins",
-            ] {
-                let p = exe_dir.join(rel);
-                if p.is_dir() {
-                    candidates.push(p);
-                }
-            }
-        }
-    }
-    candidates
-}
-
-fn load_local_market_catalog_entries() -> Vec<(PathBuf, LocalMarketCatalogPackage)> {
-    for dir in resolve_local_market_plugins_dirs() {
-        let cat_path = dir.join("catalog.json");
-        let Ok(raw) = std::fs::read_to_string(&cat_path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<LocalMarketCatalogFile>(&raw) else {
-            continue;
-        };
-        if !parsed.packages.is_empty() {
-            return parsed
-                .packages
-                .into_iter()
-                .map(|pkg| (dir.join(&pkg.file), pkg))
-                .collect();
-        }
-    }
-    Vec::new()
+fn installed_app_has_shell_contributions(rec: &fabushi_harness::apps::InstalledAppRecord) -> bool {
+    let c = &rec.manifest.contributions;
+    rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
+        || !c.nav_rail.is_empty()
+        || !c.slash_commands.is_empty()
+        || !c.message_cards.is_empty()
+        || !c.context_inspector.is_empty()
+        || c.floating_pip.is_some()
+        || !c.ai_tools.is_empty()
+        || !c.skills.is_empty()
+        || !c.workflows.is_empty()
+        || !c.hooks.is_empty()
 }
 
 fn convert_harness_interactive_to_proto(
@@ -195,29 +149,56 @@ impl AppShell {
         created
     }
 
-    /// Builds the unified UI-plugin-only swipe feed from:
-    /// 1. Locally installed `.fapp` plugins with UI (including `全球法布施`, Bot-created, and
-    ///    installed 3D worlds/games)
+    /// Builds the unified UI-plugin-only swipe feed from pure cloud-marketplace delivery:
+    /// 1. Persistently cached local `.fapp` plugins in `~/.fabushi/apps/` (including official
+    ///    `全球法布施`, Bot-created plugins, and previously downloaded cloud marketplace games/worlds)
+    ///    — preserving the exact `featured_rank` from the remote marketplace catalog API so
+    ///    installing a marketplace plugin NEVER sinks it to the tail!
     /// 2. Locally installed `HostedUrl` online Web Apps / Games
-    /// 3. Remote Plugin Market catalog (`content_hub.remote_fapp_catalog`)
-    /// 4. Local offline fallback (`assets/market_plugins/catalog.json` / `<exe_dir>/market_plugins`)
+    /// 3. Remote Cloud Plugin Market catalog (`content_hub.remote_fapp_catalog`)
     pub fn build_unified_swipe_ui_plugins(&mut self, cx: &mut Context<Self>) -> Vec<ImmersiveFeedItem> {
+        struct RemoteCatalogMeta {
+            rank: u32,
+            version: String,
+            sha256: String,
+            download_url: Option<String>,
+            install_count: u64,
+            interactive: Option<InteractivePluginSpec>,
+        }
+
         let fapp_host = self.ensure_fapp_host();
         let installed_fapps = fapp_host.list_installed();
         let installed_hosted = fapp_host.list_hosted_installed_records();
         let remote_catalog = self.content_hub.read(cx).remote_fapp_catalog.clone();
-        let local_catalog = load_local_market_catalog_entries();
 
-        let mut local_by_id: HashMap<String, (PathBuf, LocalMarketCatalogPackage)> = HashMap::new();
-        for (path, pkg) in &local_catalog {
-            local_by_id.insert(pkg.id.trim().to_ascii_lowercase(), (path.clone(), pkg.clone()));
+        // Index remote cloud marketplace catalog rank & metadata BEFORE Section 1 so installing a
+        // remote `.fapp` into `~/.fabushi/apps/` preserves its exact 1-based `featured_rank` and
+        // NEVER teleports it from its position to the tail (e.g. 102/108).
+        let mut remote_meta_by_id: HashMap<String, RemoteCatalogMeta> =
+            HashMap::with_capacity(remote_catalog.len());
+        for (idx, cat) in remote_catalog.iter().enumerate() {
+            let key = cat.id.trim().to_ascii_lowercase();
+            let download_url =
+                (!cat.download_url.trim().is_empty()).then(|| cat.download_url.clone());
+            remote_meta_by_id.insert(
+                key,
+                RemoteCatalogMeta {
+                    rank: (idx + 1) as u32,
+                    version: cat.version.clone(),
+                    sha256: cat.sha256.trim().to_ascii_lowercase(),
+                    download_url,
+                    install_count: cat.install_count,
+                    interactive: cat.interactive.clone(),
+                },
+            );
         }
 
         let mut installed_ids: HashSet<String> = HashSet::new();
         let mut items: Vec<ImmersiveFeedItem> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
 
-        // 1. Locally installed `.fapp` UI plugins (including `com.fabushi.global-dharma` 全球法布施!)
+        // 1. Persistently cached local `.fapp` UI plugins in `~/.fabushi/apps/`
+        //    (including `com.fabushi.global-dharma` 全球法布施 & downloaded marketplace packages)
         for rec in installed_fapps {
             if rec.status != InstalledAppStatus::Active {
                 continue;
@@ -230,18 +211,39 @@ impl AppShell {
             if !seen_ids.insert(key.clone()) {
                 continue;
             }
-            let local_meta = local_by_id.get(&key);
-            let featured_rank = if rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID {
-                Some(5)
+            let remote_meta = remote_meta_by_id.get(&key);
+            let featured_rank = remote_meta.map(|rm| rm.rank).or_else(|| {
+                (rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID).then_some(1)
+            });
+            // Once downloaded into `~/.fabushi/apps/`, never re-download unless the remote
+            // marketplace publishes a different version or package SHA-256!
+            let needs_remote_update = remote_meta.is_some_and(|rm| {
+                rm.download_url.is_some()
+                    && ((!rm.version.is_empty() && rm.version != rec.version)
+                        || (!rm.sha256.is_empty()
+                            && !rm.sha256.eq_ignore_ascii_case(&rec.package_sha256)))
+            });
+            let effective_version = if needs_remote_update {
+                remote_meta
+                    .map(|rm| rm.version.clone())
+                    .unwrap_or_else(|| rec.version.clone())
             } else {
-                local_meta.and_then(|(_, p)| p.featured_rank)
+                rec.version.clone()
             };
-            let interactive = rec
+            let download_url = remote_meta.and_then(|rm| rm.download_url.clone());
+            let mut interactive = rec
                 .manifest
                 .interactive
                 .as_ref()
                 .and_then(convert_harness_interactive_to_proto)
-                .or_else(|| local_meta.and_then(|(_, p)| p.interactive.clone()));
+                .or_else(|| remote_meta.and_then(|rm| rm.interactive.clone()));
+            if let Some(ref mut spec) = interactive {
+                if spec.cover_asset.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    spec.cover_asset = remote_meta
+                        .and_then(|rm| rm.interactive.as_ref())
+                        .and_then(|i| i.cover_asset.clone());
+                }
+            }
             let tags = rec
                 .manifest
                 .listing
@@ -257,7 +259,7 @@ impl AppShell {
                     &rec.manifest.author.name,
                     rec.manifest.author.creator_bot_user_id,
                 ),
-                likes_count: 0,
+                likes_count: remote_meta.map_or(0, |rm| rm.install_count),
                 comments_count: 0,
                 bookmarks_count: 0,
                 is_liked: false,
@@ -266,14 +268,14 @@ impl AppShell {
                 payload: ImmersiveItemPayload::UiPlugin {
                     app_id: rec.app_id.clone(),
                     slug: rec.slug.clone(),
-                    version: rec.version.clone(),
+                    version: effective_version,
                     category: rec.manifest.category.clone(),
                     icon_emoji: rec.manifest.icon_emoji.clone(),
                     distribution_kind: AppDistributionKind::FappBundle,
                     launch_url: None,
-                    download_url: None,
-                    local_fapp_path: local_meta.map(|(p, _)| p.to_string_lossy().to_string()),
-                    installed: true,
+                    download_url,
+                    local_fapp_path: None,
+                    installed: !needs_remote_update,
                     interactive,
                     featured_rank,
                 },
@@ -287,7 +289,7 @@ impl AppShell {
             }
             let key = rec.app_id.trim().to_ascii_lowercase();
             installed_ids.insert(key.clone());
-            if !seen_ids.insert(key) {
+            if !seen_ids.insert(key.clone()) {
                 continue;
             }
             let interactive = rec
@@ -310,7 +312,7 @@ impl AppShell {
                     &rec.manifest.author.name,
                     rec.manifest.author.creator_bot_user_id,
                 ),
-                likes_count: 0,
+                likes_count: remote_meta_by_id.get(&key).map_or(0, |rm| rm.install_count),
                 comments_count: 0,
                 bookmarks_count: 0,
                 is_liked: false,
@@ -328,12 +330,12 @@ impl AppShell {
                     local_fapp_path: None,
                     installed: true,
                     interactive,
-                    featured_rank: None,
+                    featured_rank: remote_meta_by_id.get(&key).map(|rm| rm.rank),
                 },
             });
         }
 
-        // 3. Remote Plugin Market catalog UI plugins
+        // 3. Remote Cloud Plugin Market catalog UI plugins (streamed on demand & prefetched)
         for (idx, cat) in remote_catalog.into_iter().enumerate() {
             if !cat.is_swipe_feed_eligible() {
                 continue;
@@ -343,16 +345,14 @@ impl AppShell {
                 continue;
             }
             let is_installed = installed_ids.contains(&key);
-            let local_meta = local_by_id.get(&key);
-            let featured_rank = local_meta
-                .and_then(|(_, p)| p.featured_rank)
-                .or_else(|| Some(1000 + idx as u32));
+            let featured_rank = Some((idx + 1) as u32);
             let launch_url = cat
                 .hosted_web
                 .as_ref()
                 .map(|h| h.launch_url.clone())
                 .filter(|s| !s.trim().is_empty());
-            let download_url = (!cat.download_url.trim().is_empty()).then(|| cat.download_url.clone());
+            let download_url =
+                (!cat.download_url.trim().is_empty()).then(|| cat.download_url.clone());
             let tags = cat
                 .listing
                 .as_ref()
@@ -390,58 +390,10 @@ impl AppShell {
                     distribution_kind: cat.distribution_kind,
                     launch_url,
                     download_url,
-                    local_fapp_path: local_meta.map(|(p, _)| p.to_string_lossy().to_string()),
+                    local_fapp_path: None,
                     installed: is_installed,
-                    interactive: cat.interactive.or_else(|| local_meta.and_then(|(_, p)| p.interactive.clone())),
+                    interactive: cat.interactive,
                     featured_rank,
-                },
-            });
-        }
-
-        // 4. Local offline fallback (`assets/market_plugins/catalog.json`) when offline or before
-        //    the remote Plugin Market catalog arrives.
-        for (path, pkg) in local_catalog {
-            let key = pkg.id.trim().to_ascii_lowercase();
-            if !seen_ids.insert(key.clone()) {
-                continue;
-            }
-            if pkg
-                .interactive
-                .as_ref()
-                .is_some_and(|s| !s.has_ui || !s.swipe_feed_eligible)
-            {
-                continue;
-            }
-            let slug = if pkg.slug.trim().is_empty() {
-                fabushi_harness::scenes::sanitize_scene_slug(&pkg.name)
-            } else {
-                pkg.slug.clone()
-            };
-            items.push(ImmersiveFeedItem {
-                id: pkg.id.clone(),
-                title: pkg.name.clone(),
-                description: pkg.description.clone(),
-                tags: Vec::new(),
-                author: default_plugin_author("Fabushi Showcase", None),
-                likes_count: 0,
-                comments_count: 0,
-                bookmarks_count: 0,
-                is_liked: false,
-                is_bookmarked: false,
-                created_at: 0,
-                payload: ImmersiveItemPayload::UiPlugin {
-                    app_id: pkg.id,
-                    slug,
-                    version: pkg.version,
-                    category: pkg.category,
-                    icon_emoji: pkg.icon_emoji,
-                    distribution_kind: AppDistributionKind::FappBundle,
-                    launch_url: None,
-                    download_url: None,
-                    local_fapp_path: Some(path.to_string_lossy().to_string()),
-                    installed: installed_ids.contains(&key),
-                    interactive: pkg.interactive,
-                    featured_rank: pkg.featured_rank,
                 },
             });
         }
@@ -524,23 +476,48 @@ impl AppShell {
         .detach();
     }
 
-    /// Downloads (from local showcase file or server) and installs a `.fapp` plugin on demand when
-    /// swiped into view or prefetched in "刷一刷".
+    /// Streams a cloud Swipe Feed `.fapp` directly into `LocalSceneRuntimeServer`'s bounded
+    /// `64 MiB` zero-disk RAM store with **ZERO client disk writes, ZERO `fsync`, and ZERO
+    /// `registry.json` pollution**:
+    /// 1. Already installed on disk in `~/.fabushi/apps/` (and matching version+sha256) -> reuse directly.
+    /// 2. Already mounted in RAM at matching version -> reuse directly.
+    /// 3. Primary path: `client.fetch_fapp_stream_asset(app_id, version, None)` streams Gzip HTML
+    ///    directly like video and mounts into RAM with a lazy sub-asset stream fetcher!
+    /// 4. Fallback path (older servers returning HTTP 404/405/501): downloads `.fapp` archive and
+    ///    verifies/unpacks straight into RAM via `mount_ram_fapp_bytes_with_policy` (~0.8 ms, zero disk!).
     fn ensure_swipe_fapp_plugin_installed(
         &mut self,
         app_id: String,
         version: String,
         _download_url: Option<String>,
-        local_fapp_path: Option<String>,
+        _local_fapp_path: Option<String>,
         prefetch_only: bool,
         cx: &mut Context<Self>,
     ) {
+        let catalog_item = self
+            .content_hub
+            .read(cx)
+            .remote_fapp_catalog
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&app_id))
+            .cloned();
+        let expected_sha256 = catalog_item
+            .as_ref()
+            .map(|c| c.sha256.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
         let host = self.ensure_fapp_host();
-        if host.get_installed(&app_id).is_some() {
-            if let Some(sw) = self.scenes_workspace.clone() {
-                sw.update(cx, |w, wcx| w.on_plugin_installed(&app_id, wcx));
+        if let Some(existing) = host.get_installed(&app_id) {
+            let version_matches = version.trim().is_empty() || existing.version == version;
+            let sha_matches = expected_sha256
+                .as_deref()
+                .is_none_or(|sha| existing.package_sha256.eq_ignore_ascii_case(sha));
+            if version_matches && sha_matches {
+                if let Some(sw) = self.scenes_workspace.clone() {
+                    sw.update(cx, |w, wcx| w.on_plugin_installed(&app_id, wcx));
+                }
+                return;
             }
-            return;
         }
         if app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID {
             match host.install_flagship_package() {
@@ -573,63 +550,207 @@ impl AppShell {
             return;
         }
 
+        let runtime_server = self
+            .scenes_workspace
+            .as_ref()
+            .and_then(|sw| sw.read(cx).runtime_server_arc());
+        if let Some(ref srv) = runtime_server
+            && srv
+                .ram_mounted_app_version(&app_id)
+                .is_some_and(|v| version.trim().is_empty() || v == version)
+        {
+            if let Some(sw) = self.scenes_workspace.clone() {
+                sw.update(cx, |w, wcx| w.on_plugin_ram_mounted(&app_id, wcx));
+            }
+            return;
+        }
+
         let client = Arc::clone(&self.client);
         let handle = resolve_browser_tokio_handle(None);
         let lang = self.active_lang_id().to_string();
+        let verification_policy = host.verification_policy();
+        let is_installed_upgrade = host.get_installed(&app_id).is_some();
+        let catalog_slug = catalog_item
+            .as_ref()
+            .map(|c| c.slug.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| app_id.clone());
+        let catalog_category = catalog_item.as_ref().map(|c| c.category.clone());
+        let catalog_manifest: Option<fabushi_harness::apps::FabushiAppManifestV1> = catalog_item
+            .as_ref()
+            .and_then(|c| c.manifest.as_ref())
+            .and_then(|m| serde_json::to_value(m).ok())
+            .and_then(|v| serde_json::from_value(v).ok());
+        let catalog_interactive: Option<fabushi_harness::apps::InteractivePluginSpec> = catalog_item
+            .as_ref()
+            .and_then(|c| c.interactive.as_ref())
+            .and_then(|i| serde_json::to_value(i).ok())
+            .and_then(|v| serde_json::from_value(v).ok());
+
         if !prefetch_only {
             if let Some(sw) = self.scenes_workspace.clone() {
                 sw.update(cx, |w, wcx| {
-                    w.set_plugin_download_progress(
-                        &app_id,
-                        tr_str(
-                            &lang,
-                            "正在下载并安全解包互动插件...",
-                            "Downloading & unpacking interactive plugin...",
-                        )
-                        .to_string(),
-                        wcx,
+                    let msg = tr_str(
+                        &lang,
+                        "正在零解包云端直连流式加载...",
+                        "Streaming live interactive plugin directly from cloud...",
                     );
+                    w.set_plugin_download_progress(&app_id, msg.to_string(), wcx);
                 });
             }
         }
+
+        enum SwipeHydrateOutcome {
+            RamMounted,
+            DiskInstalled { has_shell_contribs: bool },
+        }
+
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let aid_bg = app_id.clone();
             let ver_bg = version.clone();
-            let install_res: Result<Result<(), String>, tokio::task::JoinError> = handle
-                .spawn(async move {
-                    // 1. Prefer instant local showcase `.fapp` on disk when available.
-                    if let Some(lp) = local_fapp_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        let p = Path::new(lp);
-                        if p.is_file() {
-                            if let Ok(bytes) = std::fs::read(p) {
-                                return match host.install_package_with_gate(&bytes, false) {
-                                    Ok(DesktopFappInstallResult::Installed(_)) => Ok(()),
-                                    Ok(DesktopFappInstallResult::PendingPermissionDiff(_)) => {
-                                        Err("插件升级需要手动确认权限变更".to_string())
-                                    }
-                                    Err(err) => Err(err.to_string()),
-                                };
+            let install_res: Result<Result<SwipeHydrateOutcome, String>, tokio::task::JoinError> =
+                handle
+                    .spawn(async move {
+                        if host.is_offline_mode() {
+                            return Err("Desktop host is in offline mode".to_string());
+                        }
+                        // Active-slide streams bypass the background prefetch semaphore so the
+                        // currently visible slide ALWAYS gets immediate top-priority bandwidth.
+                        let _prefetch_permit = if prefetch_only {
+                            Some(
+                                Arc::clone(cloud_prefetch_semaphore())
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|e| format!("prefetch semaphore closed: {e}"))?,
+                            )
+                        } else {
+                            None
+                        };
+
+                        // Ephemeral zero-disk path for Swipe Feed cloud items (NOT already installed on disk):
+                        if !is_installed_upgrade
+                            && let Some(srv) = runtime_server
+                        {
+                            // 1. Primary path: Zero-Unzip Direct Streaming (`GET /api/v1/fabushi/apps/stream/{app_id}/{ver}`)
+                            match client.fetch_fapp_stream_asset(&aid_bg, &ver_bg, None).await {
+                                Ok(Some(streamed)) => {
+                                    let fetcher_client = Arc::clone(&client);
+                                    let remote_fetcher: fabushi_harness::scenes::RemoteStreamAssetFetcher =
+                                        Arc::new(move |aid, ver, rel| {
+                                            let cli = Arc::clone(&fetcher_client);
+                                            Box::pin(async move {
+                                                match cli.fetch_fapp_stream_asset(&aid, &ver, Some(&rel)).await {
+                                                    Ok(Some(a)) => Ok(Some(
+                                                        fabushi_harness::scenes::RamStreamedAsset {
+                                                            bytes: a.bytes,
+                                                            content_type: (!a.content_type.trim().is_empty())
+                                                                .then_some(a.content_type),
+                                                            sha256: a.sha256,
+                                                        },
+                                                    )),
+                                                    Ok(None) => Ok(None),
+                                                    Err(err) => Err(err.to_string()),
+                                                }
+                                            })
+                                        });
+                                    let entry_rel = if streamed.rel_path.trim().is_empty() {
+                                        "ui/web/index.html".to_string()
+                                    } else {
+                                        streamed.rel_path
+                                    };
+                                    srv.mount_ram_stream_index(
+                                        fabushi_harness::scenes::RamStreamMountSpec {
+                                            app_id: aid_bg,
+                                            version: ver_bg,
+                                            slug: catalog_slug,
+                                            package_sha256: expected_sha256.unwrap_or_default(),
+                                            entry_rel_path: entry_rel,
+                                            html_bytes: streamed.bytes,
+                                            html_sha256: streamed.sha256,
+                                            manifest: catalog_manifest,
+                                            interactive: catalog_interactive,
+                                            category: catalog_category,
+                                            remote_fetcher: Some(remote_fetcher),
+                                        },
+                                    )?;
+                                    return Ok(SwipeHydrateOutcome::RamMounted);
+                                }
+                                Ok(None) => {
+                                    // Older server (HTTP 404/405/501 on `/stream`): fall through to RAM-mounted `.fapp`.
+                                }
+                                Err(_err) => {
+                                    // Direct stream endpoint unavailable/errored; fall through to zero-disk RAM `.fapp` mount.
+                                }
                             }
+
+                            // 2. Fallback path: Download `.fapp` and verify/unpack directly into RAM
+                            //    (~0.8 ms, ZERO disk writes, ZERO fsync, ZERO registry.json pollution!).
+                            let downloaded = client
+                                .download_fapp_package(&aid_bg, &ver_bg)
+                                .await
+                                .map_err(|e| {
+                                    format!("download_fapp_package({aid_bg}@{ver_bg}) failed: {e}")
+                                })?;
+                            let aid_verify = aid_bg.clone();
+                            let bytes = downloaded.bytes;
+                            tokio::task::spawn_blocking(move || {
+                                srv.mount_ram_fapp_bytes_with_policy(
+                                    Some(&aid_verify),
+                                    &bytes,
+                                    &verification_policy,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("ram mount join error: {e}")))?;
+                            return Ok(SwipeHydrateOutcome::RamMounted);
                         }
-                    }
-                    // 2. Otherwise download from server Plugin Market and verify/install atomically.
-                    let coordinator = DesktopFappSyncCoordinator::new(host);
-                    match coordinator
-                        .download_and_install_via_client(&client, &aid_bg, &ver_bg, false)
+
+                        // 3. Upgrade path for a plugin the user ALREADY installed persistently in `~/.fabushi/apps/`:
+                        let downloaded = client
+                            .download_fapp_package(&aid_bg, &ver_bg)
+                            .await
+                            .map_err(|e| {
+                                format!("download_fapp_package({aid_bg}@{ver_bg}) failed: {e}")
+                            })?;
+                        let coordinator = DesktopFappSyncCoordinator::new(host);
+                        tokio::task::spawn_blocking(move || {
+                            match coordinator.install_downloaded_package_verified_with_version(
+                                &aid_bg,
+                                Some(&ver_bg),
+                                &downloaded.bytes,
+                                Some(downloaded.sha256.as_str()),
+                                false,
+                            ) {
+                                Ok(DesktopFappInstallResult::Installed(outcome)) => {
+                                    Ok(SwipeHydrateOutcome::DiskInstalled {
+                                        has_shell_contribs: installed_app_has_shell_contributions(
+                                            &outcome.record,
+                                        ),
+                                    })
+                                }
+                                Ok(DesktopFappInstallResult::PendingPermissionDiff(_)) => {
+                                    Err("插件升级需要手动确认权限变更".to_string())
+                                }
+                                Err(err) => Err(err.to_string()),
+                            }
+                        })
                         .await
-                    {
-                        Ok(DesktopFappInstallResult::Installed(_)) => Ok(()),
-                        Ok(DesktopFappInstallResult::PendingPermissionDiff(_)) => {
-                            Err("插件升级需要手动确认权限变更".to_string())
-                        }
-                        Err(err) => Err(err),
-                    }
-                })
-                .await;
+                        .unwrap_or_else(|e| Err(format!("cloud install join error: {e}")))
+                    })
+                    .await;
 
             let _ = weak.update(app, |shell, cx| match install_res {
-                Ok(Ok(())) => {
-                    shell.sync_fapp_contributions(cx);
+                Ok(Ok(SwipeHydrateOutcome::RamMounted)) => {
+                    if let Some(sw) = shell.scenes_workspace.clone() {
+                        sw.update(cx, |w, wcx| w.on_plugin_ram_mounted(&app_id, wcx));
+                    }
+                }
+                Ok(Ok(SwipeHydrateOutcome::DiskInstalled { has_shell_contribs })) => {
+                    if has_shell_contribs {
+                        shell.sync_fapp_contributions(cx);
+                    } else if let Some(host) = shell.miniapps.fapp_host.as_ref() {
+                        shell.miniapps.fapp_installed_records = host.list_installed();
+                    }
                     if let Some(sw) = shell.scenes_workspace.clone() {
                         sw.update(cx, |w, wcx| w.on_plugin_installed(&app_id, wcx));
                     }
@@ -646,12 +767,110 @@ impl AppShell {
                         sw.update(cx, |w, wcx| {
                             w.on_plugin_install_failed(
                                 &app_id,
-                                format!("install task failed: {join_err}"),
+                                format!("stream mount task failed: {join_err}"),
                                 prefetch_only,
                                 wcx,
                             )
                         });
                     }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asynchronously fetches a lightweight RAM-cached cover thumbnail (~15 KB) from
+    /// `GET /api/v1/fabushi/apps/packages/{app_id}/cover`, decodes it off the UI thread, and
+    /// populates `ScenesWorkspace`'s in-memory cover cache for instant `N / N+1 / N+2` display.
+    fn fetch_plugin_cover_from_server(
+        &mut self,
+        item_id: String,
+        app_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_id = app_id.trim().to_string();
+        if !is_valid_app_id(&clean_id) {
+            if let Some(sw) = self.scenes_workspace.clone() {
+                sw.update(cx, |w, wcx| w.on_plugin_cover_loaded(&item_id, None, true, wcx));
+            }
+            return;
+        }
+        let base_url = self
+            .client
+            .http_client
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if base_url.is_empty() {
+            if let Some(sw) = self.scenes_workspace.clone() {
+                sw.update(cx, |w, wcx| w.on_plugin_cover_loaded(&item_id, None, false, wcx));
+            }
+            return;
+        }
+        let url = format!("{base_url}/api/v1/fabushi/apps/packages/{clean_id}/cover");
+        let token = self.client.token().filter(|t| !t.trim().is_empty());
+        let handle = resolve_browser_tokio_handle(None);
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let fetch_res: Result<(Option<Arc<RenderImage>>, bool), tokio::task::JoinError> = handle
+                .spawn(async move {
+                    let Ok(_permit) = Arc::clone(cloud_cover_semaphore()).acquire_owned().await else {
+                        return (None, false);
+                    };
+                    let mut req = cloud_cover_http_client().get(&url);
+                    if let Some(ref tok) = token {
+                        req = req.bearer_auth(tok);
+                    }
+                    let Ok(mut resp) = req.send().await else {
+                        return (None, false);
+                    };
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::NOT_FOUND
+                        || status == reqwest::StatusCode::GONE
+                    {
+                        return (None, true);
+                    }
+                    if !status.is_success() {
+                        return (None, false);
+                    }
+                    if resp
+                        .content_length()
+                        .is_some_and(|n| n > MAX_REMOTE_COVER_BYTES as u64)
+                    {
+                        return (None, true);
+                    }
+                    let mut bytes = Vec::with_capacity(
+                        resp.content_length()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .map(|n| n.min(MAX_REMOTE_COVER_BYTES).min(256 * 1024))
+                            .unwrap_or(16 * 1024),
+                    );
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_COVER_BYTES {
+                            return (None, true);
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if bytes.is_empty() {
+                        return (None, true);
+                    }
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        decode_image_bytes_to_render_image(&bytes)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    (decoded, true)
+                })
+                .await;
+
+            let (decoded, cache_result) = fetch_res.unwrap_or((None, false));
+            let _ = weak.update(app, |shell, cx| {
+                if let Some(sw) = shell.scenes_workspace.clone() {
+                    sw.update(cx, |w, wcx| {
+                        w.on_plugin_cover_loaded(&item_id, decoded, cache_result, wcx);
+                    });
                 }
             });
         })
@@ -863,6 +1082,9 @@ impl AppShell {
                     prefetch_only,
                     cx,
                 );
+            }
+            ScenesWorkspaceEvent::FetchPluginCover { item_id, app_id } => {
+                self.fetch_plugin_cover_from_server(item_id, app_id, cx);
             }
             ScenesWorkspaceEvent::FetchSceneBundle {
                 scene_id,

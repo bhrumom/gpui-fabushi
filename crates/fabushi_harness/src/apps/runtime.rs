@@ -365,14 +365,60 @@ impl HostBridgeDispatcher {
     }
 
     /// Resolves a `fabushi-app://<app_id>/<rel_path>` URI into constant-time verified offline bytes,
-    /// enriching `csp_header` with the host's connected `host_server_url` origin when configured.
+    /// serving bundled offline Three.js r180 vendor modules (`/vendor/three@0.180.0/*`) for active
+    /// installed apps and enriching `csp_header` with the host's connected `host_server_url` origin.
     pub fn resolve_app_uri(&self, uri: &str) -> Result<VerifiedAsset, InstallerError> {
         let (app_id, rel_path) =
             parse_fabushi_app_uri(uri).map_err(|reason| InstallerError::InvalidAssetPath {
                 rel_path: uri.to_string(),
                 reason,
             })?;
-        let mut asset = self.installer.resolve_verified_asset(&app_id, &rel_path)?;
+        let mut asset = match self.installer.resolve_verified_asset(&app_id, &rel_path) {
+            Ok(asset) => asset,
+            Err(InstallerError::AssetNotFound { .. }) => {
+                let clean = rel_path.trim().trim_start_matches('/');
+                let vendor_prefix = format!(
+                    "{}/",
+                    crate::scenes::vendor::THREE_R180_VENDOR_PREFIX.trim_start_matches('/')
+                );
+                if let Some(vendor_rel) = clean.strip_prefix(&vendor_prefix)
+                    && let Some(bytes) =
+                        crate::scenes::vendor::resolve_vendor_three_asset(vendor_rel)
+                {
+                    let rec = self
+                        .installer
+                        .get_installed_arc(&app_id)
+                        .ok_or_else(|| InstallerError::AppNotFound {
+                            app_id: app_id.clone(),
+                        })?;
+                    if rec.status != InstalledAppStatus::Active {
+                        return Err(InstallerError::AppQuarantined {
+                            app_id,
+                            status: rec.status,
+                            reason: rec
+                                .quarantine_reason
+                                .clone()
+                                .unwrap_or_else(|| "app is not active".to_string()),
+                        });
+                    }
+                    let extra_origins: Vec<String> = self.host_server_url().into_iter().collect();
+                    return Ok(VerifiedAsset {
+                        app_id,
+                        rel_path: format!("{vendor_prefix}{vendor_rel}"),
+                        mime_type: "application/javascript; charset=utf-8".to_string(),
+                        csp_header:
+                            super::installer_assets::build_strict_csp_with_extra_connect_origins(
+                                &rec.manifest,
+                                &extra_origins,
+                            ),
+                        bytes: bytes.to_vec(),
+                        sha256: super::package::sha256_hex(bytes),
+                    });
+                }
+                return Err(InstallerError::AssetNotFound { app_id, rel_path });
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(server_url) = self.host_server_url() {
             if let Some(rec) = self.installer.get_installed_arc(&app_id) {
                 asset.csp_header =

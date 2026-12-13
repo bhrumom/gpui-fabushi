@@ -29,6 +29,9 @@ use fabushi_harness::apps::{
     verifying_key_from_hex,
 };
 use fabushi_harness::brand::BrandConfigPaths;
+use fabushi_harness::scenes::{
+    LocalSceneRuntimeServer, SceneDprMode, SceneInteractionMode, SceneRuntimeUrlOptions,
+};
 use fabushi_harness::tools::catalog::FabushiToolCatalog;
 use fabushi_harness::vault::OsKeyringProvider;
 use gpui_telegram_client::TelegramClient;
@@ -157,6 +160,11 @@ pub struct DesktopFappLaunchSpec {
     pub version: String,
     pub trust_tier: AppTrustTier,
     pub entry_uri: String,
+    /// When `manifest.interactive.is_some()`, holds the capability-scoped loopback URL on
+    /// `LocalSceneRuntimeServer` (`mode=explore&autoplay=0&muted=0&preload=0&dpr=auto`) so
+    /// 3D/WebGL interactive `.fapp`s receive `/vendor/three@0.180.0/*` and `build_fapp_loopback_csp`
+    /// while `entry_uri` preserves the canonical `fabushi-app://` plugin identity URI.
+    pub interactive_loopback_url: Option<String>,
     pub verified_index: Option<VerifiedAsset>,
     pub ui_schema: MiniAppUiSchema,
     pub granted_capabilities: Vec<String>,
@@ -217,6 +225,7 @@ pub struct DesktopFappHost {
     pending_permission_diff: Mutex<Option<PendingPermissionDiffGate>>,
     pending_auth_scope_consent: Mutex<Option<PendingAuthScopeConsentModal>>,
     pending_native_payment_sheet: Mutex<Option<PendingNativePaymentSheet>>,
+    interactive_runtime_server: Mutex<Option<Arc<LocalSceneRuntimeServer>>>,
     device_id: String,
     state_revision: AtomicU64,
 }
@@ -234,6 +243,10 @@ impl std::fmt::Debug for DesktopFappHost {
             .field(
                 "has_auth_payment_delegate",
                 &self.dispatcher.has_auth_payment_delegate(),
+            )
+            .field(
+                "has_interactive_runtime_server",
+                &self.interactive_runtime_server.lock().is_some(),
             )
             .finish()
     }
@@ -325,6 +338,7 @@ impl DesktopFappHost {
             pending_permission_diff: Mutex::new(None),
             pending_auth_scope_consent: Mutex::new(None),
             pending_native_payment_sheet: Mutex::new(None),
+            interactive_runtime_server: Mutex::new(None),
             device_id: dev_id,
             state_revision: AtomicU64::new(0),
         };
@@ -346,6 +360,66 @@ impl DesktopFappHost {
 
     pub fn installer_arc(&self) -> Arc<FabushiAppInstaller> {
         Arc::clone(&self.installer)
+    }
+
+    /// Lazily starts (or reuses) a sandboxed loopback [`LocalSceneRuntimeServer`] bound to this
+    /// host's installer and `fabushi.host.v1` JSON-RPC handler so interactive 3D/WebGL/game `.fapp`s
+    /// launched in Chat Side Panels, Floating Windows, or the Floating Dock serve offline
+    /// `/vendor/three@0.180.0/*` modules and `build_fapp_loopback_csp` (`'unsafe-inline' blob: data:`)
+    /// without relaxing strict `fabushi-app://` CSP for standard `.fapp` plugins.
+    pub fn ensure_interactive_loopback_server(&self) -> Result<Arc<LocalSceneRuntimeServer>, String> {
+        if let Some(existing) = self.interactive_runtime_server.lock().clone() {
+            return Ok(existing);
+        }
+        let started = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| {
+                s.spawn(|| fapp_tokio_runtime().block_on(LocalSceneRuntimeServer::start()))
+                    .join()
+                    .map_err(|_| {
+                        "failed joining interactive loopback server startup thread".to_string()
+                    })?
+            })?
+        } else {
+            fapp_tokio_runtime().block_on(LocalSceneRuntimeServer::start())?
+        };
+        started.set_fapp_host(self.installer_arc(), Some(self.rpc_handler()));
+        let server_arc = Arc::new(started);
+        let mut guard = self.interactive_runtime_server.lock();
+        if let Some(existing) = guard.clone() {
+            return Ok(existing);
+        }
+        *guard = Some(Arc::clone(&server_arc));
+        Ok(server_arc)
+    }
+
+    /// Resolves the capability-scoped loopback entry URL (`SceneInteractionMode::Explore`,
+    /// `autoplay_tour = false`, `muted = false`, `preload = false`, `dpr = SceneDprMode::Auto`)
+    /// when `app_id` is an active installed interactive `.fapp` (`manifest.interactive.is_some()`).
+    /// Returns `Ok(None)` for non-interactive `.fapp`s so they remain on strict `fabushi-app://`.
+    pub fn resolve_interactive_loopback_entry_url(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(rec) = self.installer.get_installed(app_id) else {
+            return Ok(None);
+        };
+        if rec.status != InstalledAppStatus::Active
+            || rec.manifest.interactive.is_none()
+            || rec.manifest.entry.web_index.is_none()
+        {
+            return Ok(None);
+        }
+        let srv = self.ensure_interactive_loopback_server()?;
+        Ok(Some(srv.fapp_entry_url_with_options(
+            &rec.app_id,
+            SceneRuntimeUrlOptions {
+                mode: SceneInteractionMode::Explore,
+                autoplay_tour: false,
+                muted: false,
+                preload: false,
+                dpr: SceneDprMode::Auto,
+            },
+        )))
     }
 
     /// Returns a loopback-safe async `fabushi.host.v1` JSON-RPC handler bound to this host's
@@ -553,13 +627,52 @@ impl DesktopFappHost {
 
     /// Installs or upgrades a `.fapp` package, surfacing a [`PendingPermissionDiffGate`] when
     /// an upgrade adds capabilities, network hosts, or changes trust tier instead of silently escalating.
+    ///
+    /// Runs a single-pass verification + install via `inspect_and_verify_fapp` +
+    /// `install_verified_package` (zero duplicate ZIP/SHA-256/Ed25519/SAST work).
     pub fn install_package_with_gate(
         &self,
         fapp_bytes: &[u8],
         pin_nav_rail: bool,
     ) -> Result<DesktopFappInstallResult, InstallerError> {
+        self.install_package_with_gate_expected(None, None, fapp_bytes, pin_nav_rail)
+    }
+
+    /// Single-pass verified `.fapp` install with optional expected `app_id` and SemVer pinning
+    /// (enforcing anti-substitution before any disk write without re-parsing the archive).
+    pub fn install_package_with_gate_expected(
+        &self,
+        expected_app_id: Option<&str>,
+        expected_version: Option<&str>,
+        fapp_bytes: &[u8],
+        pin_nav_rail: bool,
+    ) -> Result<DesktopFappInstallResult, InstallerError> {
         let policy = self.verification_policy();
-        let report = self.installer.inspect_package(fapp_bytes, &policy)?;
+        let verified = fabushi_harness::apps::inspect_and_verify_fapp(fapp_bytes, &policy)?;
+        if let Some(expected_id) = expected_app_id {
+            if verified.manifest.id != expected_id {
+                return Err(InstallerError::AssetIntegrityFailed {
+                    app_id: expected_id.to_string(),
+                    rel_path: "manifest.json".to_string(),
+                    reason: format!(
+                        "downloaded package manifest.id `{}` does not match requested app_id `{expected_id}`",
+                        verified.manifest.id
+                    ),
+                });
+            }
+        }
+        if let Some(ver) = expected_version {
+            if verified.manifest.version != ver {
+                return Err(InstallerError::AssetIntegrityFailed {
+                    app_id: verified.manifest.id.clone(),
+                    rel_path: "manifest.json".to_string(),
+                    reason: format!(
+                        "downloaded package manifest.version `{}` does not match requested version `{ver}`",
+                        verified.manifest.version
+                    ),
+                });
+            }
+        }
         let options = InstallOptions {
             approved_permission_diff: false,
             granted_capabilities: None,
@@ -567,7 +680,7 @@ impl DesktopFappHost {
             host_api_version: FABUSHI_HOST_API_VERSION.to_string(),
             pin_nav_rail,
         };
-        match self.installer.install_from_bytes(fapp_bytes, &policy, &options) {
+        match self.installer.install_verified_package(&verified, &options) {
             Ok(outcome) => {
                 *self.pending_permission_diff.lock() = None;
                 self.after_install_or_activate(&outcome.record);
@@ -575,8 +688,8 @@ impl DesktopFappHost {
             }
             Err(InstallerError::PermissionDiffApprovalRequired { diff }) => {
                 let gate = PendingPermissionDiffGate {
-                    app_id: report.manifest.id.clone(),
-                    app_name: report.manifest.name.clone(),
+                    app_id: verified.manifest.id.clone(),
+                    app_name: verified.manifest.name.clone(),
                     from_version: diff.from_version.clone(),
                     to_version: diff.to_version.clone(),
                     diff,
@@ -664,6 +777,21 @@ impl DesktopFappHost {
             .as_str()
     }
 
+    /// Returns the cached `(bundled_bytes, package_sha256)` for the official flagship `.fapp`
+    /// so repeated `ensure_flagship_installed()` checks incur zero ZIP/SHA-256 UI-thread cost.
+    fn cached_flagship_bundle() -> Result<&'static (Vec<u8>, String), String> {
+        static BUNDLE: std::sync::OnceLock<Result<(Vec<u8>, String), String>> =
+            std::sync::OnceLock::new();
+        BUNDLE
+            .get_or_init(|| {
+                let bytes = fabushi_miniapp::build_flagship_fapp_bytes()?;
+                let sha = fabushi_harness::apps::sha256_hex(&bytes);
+                Ok((bytes, sha))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Installs the bundled official flagship `.fapp` (`com.fabushi.global-dharma`) via
     /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed, auto-upgrades any
     /// older installed SemVer (e.g. `1.4.0` -> `1.5.0`) without downgrading newer installs, and
@@ -673,8 +801,7 @@ impl DesktopFappHost {
     pub fn ensure_flagship_installed(&self) -> Result<InstalledAppRecord, String> {
         let app_id = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
         let bundled_version = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION;
-        let bundled_bytes = fabushi_miniapp::build_flagship_fapp_bytes()?;
-        let expected_sha = fabushi_harness::apps::sha256_hex(&bundled_bytes);
+        let (bundled_bytes, expected_sha) = Self::cached_flagship_bundle()?;
         if let Some(rec) = self.installer.get_installed(app_id) {
             let bundled_integrity = Self::bundled_flagship_integrity_sha256();
             let version_cmp = match (
@@ -689,10 +816,10 @@ impl DesktopFappHost {
                 matches!(version_cmp, Some(std::cmp::Ordering::Equal)) || rec.version == bundled_version;
             let same_version_stale = installed_is_same
                 && (rec.integrity_sha256 != bundled_integrity
-                    || !rec.package_sha256.eq_ignore_ascii_case(&expected_sha)
+                    || !rec.package_sha256.eq_ignore_ascii_case(expected_sha)
                     || self
                         .installer
-                        .resolve_verified_asset(app_id, "ui/web/app.js")
+                        .resolve_verified_asset_arc(app_id, "ui/web/app.js")
                         .is_err()
                     || fabushi_miniapp::flagship_fapp::flagship_runtime_asset_digests()
                         .iter()
@@ -707,7 +834,7 @@ impl DesktopFappHost {
             }
         }
         match self
-            .install_package_with_gate(&bundled_bytes, true)
+            .install_package_with_gate(bundled_bytes, true)
             .map_err(|e| e.to_string())?
         {
             DesktopFappInstallResult::Installed(outcome) => Ok(outcome.record),
@@ -728,8 +855,8 @@ impl DesktopFappHost {
 
     /// Builds and verifies/installs the bundled official flagship `.fapp` package.
     pub fn install_flagship_package(&self) -> Result<DesktopFappInstallResult, String> {
-        let bytes = fabushi_miniapp::build_flagship_fapp_bytes()?;
-        self.install_package_with_gate(&bytes, true)
+        let (bytes, _) = Self::cached_flagship_bundle()?;
+        self.install_package_with_gate(bytes, true)
             .map_err(|e| e.to_string())
     }
 
@@ -838,11 +965,6 @@ impl DesktopFappHost {
         let (normalized, preview) =
             self.installer
                 .inspect_standard_archive(raw_bytes, file_name_hint, &policy)?;
-        let mut install_policy = policy;
-        if normalized.verified.manifest.trust_tier == AppTrustTier::LocalDev {
-            install_policy.allow_unsigned_local_dev = true;
-        }
-        install_policy.allow_self_signed_community = true;
         let options = InstallOptions {
             approved_permission_diff: false,
             granted_capabilities: None,
@@ -850,11 +972,10 @@ impl DesktopFappHost {
             host_api_version: FABUSHI_HOST_API_VERSION.to_string(),
             pin_nav_rail,
         };
-        match self.installer.install_from_bytes(
-            &normalized.canonical_zip_bytes,
-            &install_policy,
-            &options,
-        ) {
+        match self
+            .installer
+            .install_verified_package(&normalized.verified, &options)
+        {
             Ok(outcome) => {
                 *self.pending_permission_diff.lock() = None;
                 self.after_install_or_activate(&outcome.record);
@@ -1123,6 +1244,23 @@ impl DesktopFappHost {
         } else {
             None
         };
+        let interactive_loopback_url =
+            if rec.manifest.interactive.is_some() && verified_index.is_some() {
+                self.ensure_interactive_loopback_server().ok().map(|srv| {
+                    srv.fapp_entry_url_with_options(
+                        &rec.app_id,
+                        SceneRuntimeUrlOptions {
+                            mode: SceneInteractionMode::Explore,
+                            autoplay_tour: false,
+                            muted: false,
+                            preload: false,
+                            dpr: SceneDprMode::Auto,
+                        },
+                    )
+                })
+            } else {
+                None
+            };
 
         let ui_schema = self.load_verified_ui_schema(&rec)?;
         let _ = self.dispatcher.activate_app_contributions(&rec.app_id);
@@ -1136,6 +1274,7 @@ impl DesktopFappHost {
             version: rec.version.clone(),
             trust_tier: rec.trust_tier,
             entry_uri,
+            interactive_loopback_url,
             verified_index,
             ui_schema,
             granted_capabilities: rec.granted_capabilities.clone(),

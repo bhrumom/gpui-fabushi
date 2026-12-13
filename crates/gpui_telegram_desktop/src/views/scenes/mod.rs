@@ -6,11 +6,16 @@
 //! Surfaces real published Code Scenes, Games, Books, and Moments posts bound to their publishing
 //! Bots — with zero hardcoded fake/seed data.
 
+pub mod pool;
 pub mod render_overlays;
 pub mod render_stage;
 pub mod state;
 pub mod workspace;
 
+pub use pool::{
+    LiveStagePool, MAX_LIVE_POOL_SLOTS, PooledSlotMeta, ScenePerfTier, StageSlot,
+    SwipeWheelController,
+};
 pub use state::{
     DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS, ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem,
     ImmersiveItemPayload, PublishSceneDraft, STARTER_THREE_SCENE_TEMPLATE, SceneInputField,

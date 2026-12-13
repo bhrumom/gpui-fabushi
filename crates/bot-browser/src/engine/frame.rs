@@ -143,6 +143,23 @@ impl TabSurfaceFrame {
         self.latest.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Takes ownership of the latest BGRA8 frame if its generation is strictly newer than
+    /// `last_gen`, transferring the sole `Arc<Vec<u8>>` to the caller so [`Arc::try_unwrap`]
+    /// succeeds with zero 8-20 MB pixel buffer memcpy on the 60 FPS rendering hot path.
+    pub fn take_latest_if_newer(&self, last_gen: u64) -> Option<(u64, BgraFrame)> {
+        let cur_gen = self.generation.load(Ordering::Acquire);
+        if cur_gen == 0 || cur_gen <= last_gen {
+            return None;
+        }
+        let mut guard = self.latest.lock().ok()?;
+        let verified_gen = self.generation.load(Ordering::Acquire);
+        if verified_gen == 0 || verified_gen <= last_gen {
+            return None;
+        }
+        let frame = guard.take()?;
+        Some((verified_gen, frame))
+    }
+
     pub fn push_bgra(&self, frame_id: u64, width: u32, height: u32, bgra: Vec<u8>) {
         let expected = match (width as usize)
             .checked_mul(height as usize)
@@ -647,3 +664,31 @@ pub mod mach_pipe {
 
 /// Shared map of active tab surfaces indexed by `tab_id`.
 pub type SurfaceMap = Arc<Mutex<HashMap<u64, Arc<TabSurfaceFrame>>>>;
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn test_take_latest_if_newer_transfers_sole_arc_ownership() {
+        let sf = TabSurfaceFrame::new();
+        assert!(sf.take_latest_if_newer(0).is_none());
+
+        sf.push_bgra(1, 2, 2, vec![0xAA; 16]);
+        let (gen1, frame1) = sf.take_latest_if_newer(0).expect("first frame taken");
+        assert_eq!(gen1, 1);
+        assert_eq!(frame1.frame_id, 1);
+        assert_eq!(
+            Arc::strong_count(&frame1.bgra),
+            1,
+            "consumer must receive sole Arc ownership for zero-copy Arc::try_unwrap"
+        );
+        assert!(sf.take_latest_if_newer(gen1).is_none());
+
+        sf.push_bgra(2, 2, 2, vec![0xBB; 16]);
+        let (gen2, frame2) = sf.take_latest_if_newer(gen1).expect("second frame taken");
+        assert_eq!(gen2, 2);
+        assert_eq!(frame2.frame_id, 2);
+        assert_eq!(Arc::strong_count(&frame2.bgra), 1);
+    }
+}

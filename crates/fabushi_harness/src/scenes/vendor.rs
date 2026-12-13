@@ -91,10 +91,22 @@ define_three_addons!(
         "../../assets/scenes/addons/csm/CSMShader.js.gz"
     ),
     (
+        ADDON_CONVEX_GEOMETRY_GZ,
+        ADDON_CONVEX_GEOMETRY_CACHE,
+        "geometries/ConvexGeometry.js",
+        "../../assets/scenes/addons/geometries/ConvexGeometry.js.gz"
+    ),
+    (
         ADDON_ROUNDED_BOX_GEOMETRY_GZ,
         ADDON_ROUNDED_BOX_GEOMETRY_CACHE,
         "geometries/RoundedBoxGeometry.js",
         "../../assets/scenes/addons/geometries/RoundedBoxGeometry.js.gz"
+    ),
+    (
+        ADDON_CONVEX_HULL_GZ,
+        ADDON_CONVEX_HULL_CACHE,
+        "math/ConvexHull.js",
+        "../../assets/scenes/addons/math/ConvexHull.js.gz"
     ),
     (
         ADDON_SIMPLEX_NOISE_GZ,
@@ -253,6 +265,16 @@ pub fn three_core_js_bytes() -> &'static [u8] {
 /// Returns the list of all bundled Three.js r180 `examples/jsm/*` relative paths.
 pub fn bundled_three_r180_addon_paths() -> &'static [&'static str] {
     BUNDLED_THREE_R180_ADDON_PATHS
+}
+
+/// Eagerly decompresses the Three.js r180 ES module, core companion, and all bundled addons into
+/// their static `OnceLock` buffers so the first loopback HTTP request serves in microseconds.
+pub fn prewarm_vendor_three_assets() {
+    let _ = three_module_js_bytes();
+    let _ = three_core_js_bytes();
+    for &rel in BUNDLED_THREE_R180_ADDON_PATHS {
+        let _ = lookup_addon_js(rel);
+    }
 }
 
 /// Resolves a Three.js r180 `examples/jsm/*` addon relative path (e.g.
@@ -441,7 +463,9 @@ mod tests {
 
     #[test]
     fn bundled_three_r180_addons_have_complete_offline_transitive_closure() {
-        assert_eq!(bundled_three_r180_addon_paths().len(), 27);
+        assert_eq!(bundled_three_r180_addon_paths().len(), 29);
+        assert!(resolve_vendor_three_addon("geometries/ConvexGeometry.js").is_some());
+        assert!(resolve_vendor_three_addon("math/ConvexHull.js").is_some());
         assert!(THREE_R180_MIT_LICENSE.contains("MIT License"));
 
         for &addon_rel in bundled_three_r180_addon_paths() {

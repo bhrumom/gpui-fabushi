@@ -216,11 +216,15 @@ pub struct CefTabState {
         Option<(String, browser_policy::BrowserPermissionPromptReason)>,
 }
 
-/// Options for opening a CEF tab with optional per-TaskSpace isolation and profile binding.
+/// Options for opening a CEF tab with optional per-TaskSpace isolation, background pre-warming,
+/// and profile binding.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpenTabOptions {
     pub from_address: bool,
     pub agent_driven: bool,
+    /// When true, opens the tab in the background without stealing `user_visible_tab` or
+    /// `focused_tab` (used by 3-slot Swipe Feed recycler pools to pre-warm `N+1` / `N-1`).
+    pub background: bool,
     pub context: ContextKind,
     pub isolated: bool,
     pub space_id: Option<String>,
@@ -237,6 +241,11 @@ impl OpenTabOptions {
 
     pub fn with_agent_driven(mut self, agent_driven: bool) -> Self {
         self.agent_driven = agent_driven;
+        self
+    }
+
+    pub fn with_background(mut self, background: bool) -> Self {
+        self.background = background;
         self
     }
 
@@ -3946,6 +3955,7 @@ impl CefEngineHost {
     ) -> u64 {
         let from_address = options.from_address;
         let agent_driven = options.agent_driven;
+        let background = options.background;
         let isolated = options.isolated || options.context.is_isolated();
         let context = if isolated && options.context.is_default() {
             ContextKind::Private
@@ -4042,7 +4052,13 @@ impl CefEngineHost {
                 unsupported_video: None,
                 passkey_refused: None,
                 opener_tab_id: None,
-                residency: TabResidency::Active,
+                residency: if background {
+                    TabResidency::Hidden {
+                        since: Instant::now(),
+                    }
+                } else {
+                    TabResidency::Active
+                },
                 surface,
                 has_engine_tab: connected,
                 sent_viewport_pt: connected.then_some((w, h, sc)),
@@ -4066,8 +4082,14 @@ impl CefEngineHost {
                 new_tab.applied_zoom = eff_zoom;
             }
             guard.tabs.push(new_tab);
-            let should_focus = !agent_driven || guard.user_visible_tab.is_none();
-            if !agent_driven {
+            let should_focus = !background && (!agent_driven || guard.user_visible_tab.is_none());
+            if background {
+                guard.ui_attached_tabs.insert(tab_id);
+                // Pre-warmed pooled tab: keep it briefly awake at 15 FPS until its first frame
+                // lands and `activate_pooled_tabs` / `sleep_pooled_tab` puts it to sleep, without
+                // stealing `user_visible_tab` or `focused_tab` from the active slide.
+                guard.unthrottled_tabs.insert(tab_id);
+            } else if !agent_driven {
                 guard.ui_attached_tabs.insert(tab_id);
                 guard.user_visible_tab = Some(tab_id);
                 guard.focused_tab = Some(tab_id);
@@ -4081,7 +4103,7 @@ impl CefEngineHost {
                 guard.pending_opens.push((tab_id, target_url.clone()));
             }
             let mut visible_ids = guard.compute_visible_tab_ids();
-            if connected && guard.ui_visible && !visible_ids.contains(&tab_id) {
+            if connected && !background && guard.ui_visible && !visible_ids.contains(&tab_id) {
                 visible_ids.push(tab_id);
             }
             let try_connect = !connected
@@ -4128,9 +4150,14 @@ impl CefEngineHost {
                     tab_id,
                     active: true,
                 });
+            } else if background {
+                self.send(HostMsg::SetTabUnthrottled {
+                    tab_id,
+                    active: true,
+                });
             }
             // Under `LifecycleMode::Explicit`, send the union of user-visible and opened tabs so
-            // background agent tabs never hide/freeze the user's currently viewed browser tab.
+            // background agent or pre-warmed tabs never hide/freeze the user's currently viewed tab.
             if !visible_ids.is_empty() {
                 self.send(HostMsg::SetVisibleTabs {
                     tab_ids: visible_ids,
@@ -4868,6 +4895,166 @@ impl CefEngineHost {
             self.send(HostMsg::SetZoom { tab_id, factor });
         }
         self.wake();
+    }
+
+    /// Atomically promotes `active_tab_id` to visible/focused (60 FPS, `was_hidden(0)`) while
+    /// putting all `hidden_tab_ids` (pooled `N-1`/`N+1` tabs) into hidden sleep (1 FPS,
+    /// `was_hidden(1)`, unfocused) without bouncing a pre-warmed tab through `Sleep -> Wake`.
+    pub fn activate_pooled_tabs(&self, active_tab_id: u64, hidden_tab_ids: &[u64]) {
+        self.touch_tab_user_activity(active_tab_id);
+        let mut resend_resize: Option<(f32, f32, f32)> = None;
+        let mut resend_zoom: Option<f64> = None;
+        let mut active_was_unthrottled = false;
+        let mut hidden_unthrottle_off: Vec<u64> = Vec::new();
+        let mut visible_ids: Vec<u64> = Vec::new();
+        let mut tab_missing_with_history = false;
+        let mut wake_hibernated = false;
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.user_visible_tab = Some(active_tab_id);
+            guard.focused_tab = Some(active_tab_id);
+            let now = Instant::now();
+            let connected = guard.conn.is_some();
+            let ui_vp = guard.ui_viewport;
+
+            active_was_unthrottled = guard.unthrottled_tabs.remove(&active_tab_id);
+            for &hid in hidden_tab_ids {
+                if hid != active_tab_id && guard.unthrottled_tabs.remove(&hid) {
+                    hidden_unthrottle_off.push(hid);
+                }
+            }
+
+            let mut found = false;
+            for tab in &mut guard.tabs {
+                if tab.id == active_tab_id {
+                    found = true;
+                    if tab.residency.is_hibernated() {
+                        step_residency(&mut tab.residency, ResidencyEvent::BeginWake);
+                        wake_hibernated = !tab.has_engine_tab;
+                    } else {
+                        step_residency(&mut tab.residency, ResidencyEvent::BecameAwake);
+                    }
+                    if tab.device.is_none() {
+                        if let Some(((uw, uh), usc)) = ui_vp {
+                            tab.viewport_pt = (uw, uh);
+                            tab.scale = usc;
+                            tab.responsive_zoom = compute_responsive_narrow_zoom(uw);
+                        }
+                    }
+                    let desired_vp = (tab.viewport_pt.0, tab.viewport_pt.1, tab.scale);
+                    let sent_matches = tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
+                        (sw - desired_vp.0).abs() <= 0.5
+                            && (sh - desired_vp.1).abs() <= 0.5
+                            && (ss - desired_vp.2).abs() <= 0.01
+                    });
+                    if connected && !sent_matches {
+                        resend_resize = Some(desired_vp);
+                        tab.sent_viewport_pt = Some(desired_vp);
+                    }
+                    let eff = tab.effective_zoom();
+                    if connected && (eff - tab.applied_zoom).abs() > 0.005 {
+                        resend_zoom = Some(eff);
+                        tab.applied_zoom = eff;
+                    }
+                } else if hidden_tab_ids.contains(&tab.id) {
+                    step_residency(&mut tab.residency, ResidencyEvent::BecameHidden { now });
+                }
+            }
+            if !found && guard.last_known_tab_urls.contains_key(&active_tab_id) {
+                tab_missing_with_history = true;
+            }
+            visible_ids = guard.compute_visible_tab_ids();
+            if guard.ui_visible && visible_ids.is_empty() {
+                visible_ids.push(active_tab_id);
+            }
+            visible_ids.retain(|id| *id == active_tab_id || !hidden_tab_ids.contains(id));
+        }
+
+        if tab_missing_with_history || wake_hibernated {
+            for hid in hidden_unthrottle_off {
+                self.send(HostMsg::SetTabUnthrottled {
+                    tab_id: hid,
+                    active: false,
+                });
+            }
+            if active_was_unthrottled {
+                self.send(HostMsg::SetTabUnthrottled {
+                    tab_id: active_tab_id,
+                    active: false,
+                });
+            }
+            let _ = self.respawn_tab(active_tab_id, None);
+            return;
+        }
+
+        if let Some((w, h, s)) = resend_resize {
+            if !self.send(HostMsg::Resize {
+                tab_id: active_tab_id,
+                width_pt: w,
+                height_pt: h,
+                scale: s,
+            }) {
+                if let Ok(mut guard) = self.inner.lock() {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == active_tab_id) {
+                        tab.sent_viewport_pt = None;
+                    }
+                }
+            }
+        }
+        // Promote `active_tab_id` into `SetVisibleTabs` BEFORE clearing `unthrottled_tabs` so a
+        // pre-warmed `AwakeBackground` tab transitions directly to `Visible` (`BecameVisible`)
+        // without bouncing through `Sleep (was_hidden(1)) -> Wake (was_hidden(0))`.
+        self.send(HostMsg::SetVisibleTabs {
+            tab_ids: visible_ids,
+        });
+        if active_was_unthrottled {
+            self.send(HostMsg::SetTabUnthrottled {
+                tab_id: active_tab_id,
+                active: false,
+            });
+        }
+        for hid in hidden_unthrottle_off {
+            self.send(HostMsg::SetTabUnthrottled {
+                tab_id: hid,
+                active: false,
+            });
+        }
+        self.send(HostMsg::FocusTab {
+            tab_id: active_tab_id,
+        });
+        if let Some(factor) = resend_zoom {
+            self.send(HostMsg::SetZoom {
+                tab_id: active_tab_id,
+                factor,
+            });
+        }
+        self.wake();
+    }
+
+    /// Releases a pre-warmed background pooled tab from `unthrottled_tabs` once its first frame
+    /// has painted so CEF immediately sleeps it at 1 FPS (`was_hidden(1)`) until promoted.
+    pub fn sleep_pooled_tab(&self, tab_id: u64) {
+        let should_release = self.inner.lock().ok().is_some_and(|mut guard| {
+            if guard.user_visible_tab == Some(tab_id) || guard.focused_tab == Some(tab_id) {
+                return false;
+            }
+            let removed = guard.unthrottled_tabs.remove(&tab_id);
+            if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                step_residency(
+                    &mut tab.residency,
+                    ResidencyEvent::BecameHidden {
+                        now: Instant::now(),
+                    },
+                );
+            }
+            removed
+        });
+        if should_release {
+            self.send(HostMsg::SetTabUnthrottled {
+                tab_id,
+                active: false,
+            });
+        }
     }
 
     pub fn tab(&self, tab_id: u64) -> Option<CefTabState> {
@@ -8719,6 +8906,81 @@ mod download_path_tests {
                 selection_end: None,
             } if c == "中文测试"
         ));
+    }
+
+    #[test]
+    fn test_pooled_background_tabs_and_instant_activation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+
+        let active_tid = host.open_tab("http://127.0.0.1:43210/s/tok/apps/slide-1/", false, false);
+        assert_eq!(host.focused_tab_id(), Some(active_tid));
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        // Opening a background pre-warm tab must NOT steal focus or visibility from `active_tid`.
+        let next_tid = host.open_tab_with_options(
+            "http://127.0.0.1:43210/s/tok/apps/slide-2/?preload=1",
+            OpenTabOptions::default().with_background(true),
+        );
+        assert_eq!(host.focused_tab_id(), Some(active_tid));
+        let open_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::OpenTab { tab_id, focused: false, .. } if *tab_id == next_tid
+        )));
+        assert!(open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: true } if *tab_id == next_tid
+        )));
+        assert!(!open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::FocusTab { tab_id } if *tab_id == next_tid
+        )));
+        assert!(!open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetVisibleTabs { tab_ids } if tab_ids.contains(&next_tid)
+        )));
+
+        // Promoting `next_tid` while sleeping `active_tid` emits `SetVisibleTabs([next_tid])`
+        // BEFORE releasing `SetTabUnthrottled(next_tid, false)` to avoid Sleep -> Wake bounce.
+        host.activate_pooled_tabs(next_tid, &[active_tid]);
+        assert_eq!(host.focused_tab_id(), Some(next_tid));
+        let swap_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let vis_pos = swap_msgs.iter().position(|m| matches!(
+            m,
+            HostMsg::SetVisibleTabs { tab_ids } if tab_ids.as_slice() == [next_tid]
+        ));
+        let unthrottle_pos = swap_msgs.iter().position(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: false } if *tab_id == next_tid
+        ));
+        assert!(
+            vis_pos.is_some() && unthrottle_pos.is_some() && vis_pos < unthrottle_pos,
+            "SetVisibleTabs([next_tid]) must precede SetTabUnthrottled(next_tid, false); got: {swap_msgs:?}"
+        );
+        assert!(swap_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::FocusTab { tab_id } if *tab_id == next_tid
+        )));
+
+        // `sleep_pooled_tab` puts a pre-warmed background tab to sleep without affecting the active tab.
+        let next2_tid = host.open_tab_with_options(
+            "http://127.0.0.1:43210/s/tok/apps/slide-3/?preload=1",
+            OpenTabOptions::default().with_background(true),
+        );
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+        host.sleep_pooled_tab(next2_tid);
+        host.sleep_pooled_tab(next_tid); // active tab must stay untouched
+        let sleep_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(sleep_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: false } if *tab_id == next2_tid
+        )));
+        assert!(!sleep_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: false } if *tab_id == next_tid
+        )));
     }
 }
 

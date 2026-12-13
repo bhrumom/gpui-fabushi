@@ -4,17 +4,18 @@
 //! - `fapp_user_sync_kv` / `fapp_user_sync_meta`: per-user per-app `storage.sync` LWW KV
 //!   with 1:1 CloudStorage quotas (1024 active keys, 128B key, 4096B value, 5 MiB total)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use fabushi_harness::apps::{
-    FappVerificationPolicy, MAX_FAPP_COMPRESSED_BYTES, ModeratorDecisionAction, SIGNATURE_PATH,
-    SYNC_STORAGE_MAX_KEY_BYTES, SYNC_STORAGE_MAX_KEYS, SYNC_STORAGE_MAX_TOTAL_BYTES,
-    SYNC_STORAGE_MAX_VALUE_BYTES, SemVer, can_transition_app_status, extract_standard_archive,
-    inspect_and_verify_fapp, is_valid_app_id, is_valid_canonical_app_status,
-    normalize_miniapp_category, verifying_key_from_hex,
+    FappVerificationPolicy, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, ModeratorDecisionAction,
+    SIGNATURE_PATH, SYNC_STORAGE_MAX_KEY_BYTES, SYNC_STORAGE_MAX_KEYS,
+    SYNC_STORAGE_MAX_TOTAL_BYTES, SYNC_STORAGE_MAX_VALUE_BYTES, SemVer, can_transition_app_status,
+    extract_single_zip_entry_bounded, inspect_and_verify_fapp, is_valid_app_id,
+    is_valid_canonical_app_status, normalize_miniapp_category, sha256_hex, verifying_key_from_hex,
 };
 pub use fabushi_harness::apps::{
     APP_STATUS_CHANGES_REQUESTED, APP_STATUS_DRAFT, APP_STATUS_PENDING_ADMIN_REVIEW,
@@ -404,19 +405,43 @@ pub fn resolve_market_plugins_dir(in_memory: bool) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_dir())
 }
 
+static FAPP_CATALOG_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a monotonic mutation epoch bumped whenever `.fapp` catalog rows change.
+pub fn fapp_catalog_mutation_epoch() -> u64 {
+    FAPP_CATALOG_MUTATION_EPOCH.load(Ordering::Acquire)
+}
+
+/// Bumps the `.fapp` catalog mutation epoch to invalidate cached catalog snapshots.
+pub fn bump_fapp_catalog_mutation_epoch() {
+    FAPP_CATALOG_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+fn flagship_seeded_paths() -> &'static parking_lot::Mutex<HashSet<PathBuf>> {
+    static SEEDED: OnceLock<parking_lot::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SEEDED.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+}
+
 fn extract_archive_signature_key_id(bytes: &[u8]) -> Option<String> {
-    let extracted = extract_standard_archive(bytes, Some("package.fapp")).ok()?;
-    let sig_bytes = extracted.files.get(SIGNATURE_PATH)?;
-    if sig_bytes.len() > 16 * 1024 {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(sig_bytes).ok()?;
+    let sig_bytes = extract_single_zip_entry_bounded(bytes, SIGNATURE_PATH, 16 * 1024)?;
+    let val: serde_json::Value = serde_json::from_slice(&sig_bytes).ok()?;
     val.get("keyId")
         .or_else(|| val.get("key_id"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn peek_archive_app_id_version(bytes: &[u8]) -> Option<(String, String)> {
+    let manifest_bytes = extract_single_zip_entry_bounded(bytes, MANIFEST_PATH, 256 * 1024)?;
+    let val: serde_json::Value = serde_json::from_slice(&manifest_bytes).ok()?;
+    let app_id = val.get("id").and_then(serde_json::Value::as_str)?.trim();
+    let version = val.get("version").and_then(serde_json::Value::as_str)?.trim();
+    if app_id.is_empty() || version.is_empty() {
+        return None;
+    }
+    Some((app_id.to_string(), version.to_string()))
 }
 
 struct CachedFlagshipSeed {
@@ -702,6 +727,11 @@ impl ServerDatabase {
     /// into `fapp_packages` if absent, and refreshes built-in seeded (`publisher_user_id = 0`)
     /// rows when the embedded flagship package digest changes.
     pub fn seed_flagship_fapp_if_absent(&self) -> Result<bool, FappStoreError> {
+        if let Some(db_path) = self.pool.path()
+            && flagship_seeded_paths().lock().contains(db_path)
+        {
+            return Ok(false);
+        }
         let seed = cached_flagship_seed()?;
         let existing: Option<(String, i64)> = self
             .pool
@@ -718,6 +748,9 @@ impl ServerDatabase {
 
         if let Some((existing_sha, publisher_uid)) = existing {
             if existing_sha == seed.sha256 || publisher_uid != 0 {
+                if let Some(db_path) = self.pool.path() {
+                    flagship_seeded_paths().lock().insert(db_path.to_path_buf());
+                }
                 return Ok(false);
             }
             let updated = self
@@ -743,6 +776,12 @@ impl ServerDatabase {
                     Ok(rows > 0)
                 })
                 .map_err(|e| FappStoreError::Database(e.to_string()))?;
+            if let Some(db_path) = self.pool.path() {
+                flagship_seeded_paths().lock().insert(db_path.to_path_buf());
+            }
+            if updated {
+                bump_fapp_catalog_mutation_epoch();
+            }
             return Ok(updated);
         }
 
@@ -780,6 +819,12 @@ impl ServerDatabase {
                 Ok(rows > 0)
             })
             .map_err(|e| FappStoreError::Database(e.to_string()))?;
+        if let Some(db_path) = self.pool.path() {
+            flagship_seeded_paths().lock().insert(db_path.to_path_buf());
+        }
+        if inserted {
+            bump_fapp_catalog_mutation_epoch();
+        }
         Ok(inserted)
     }
 
@@ -939,6 +984,29 @@ impl ServerDatabase {
                     continue;
                 }
             };
+
+            let file_sha256 = sha256_hex(&package_bytes);
+            if let Some((peek_app_id, peek_version)) = peek_archive_app_id_version(&package_bytes) {
+                let already_seeded: Option<(String, i64)> = self
+                    .pool
+                    .with_reader(|conn| {
+                        conn.query_row(
+                            "SELECT sha256, publisher_user_id FROM fapp_packages WHERE app_id = ?1 AND version = ?2",
+                            params![&peek_app_id, &peek_version],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                        )
+                        .optional()
+                        .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((existing_sha, publisher_uid)) = already_seeded
+                    && (existing_sha == file_sha256 || publisher_uid != 0)
+                {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
 
             let mut policy = FappVerificationPolicy::default()
                 .allow_local_dev(false)
@@ -1103,6 +1171,9 @@ impl ServerDatabase {
             }
         }
 
+        if report.inserted > 0 || report.updated > 0 {
+            bump_fapp_catalog_mutation_epoch();
+        }
         Ok(report)
     }
 
@@ -2864,6 +2935,72 @@ impl ServerDatabase {
             return Err(FappStoreError::Database(e.to_string()));
         }
         outcome
+    }
+
+    /// Fetches metadata only (excluding binary `package_bytes` BLOB) for `(app_id, version)`.
+    pub fn get_fapp_package_meta(
+        &self,
+        app_id: &str,
+        version: &str,
+    ) -> Result<Option<FappPackageMeta>, FappStoreError> {
+        let sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+             WHERE app_id = ?1 AND version = ?2"
+        );
+        self.pool
+            .with_reader(|conn| {
+                let row = conn
+                    .query_row(&sql, params![app_id, version], row_to_package_meta)
+                    .optional()
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })?;
+                Ok(row)
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))
+    }
+
+    /// Computes a lightweight database state fingerprint across `fapp_packages`, `miniapp_repos`,
+    /// and `miniapp_channel_pointers` in a single read checkout for sound server-side catalog caching.
+    pub fn get_fapp_catalog_state_fingerprint(&self) -> Result<String, FappStoreError> {
+        let epoch = fapp_catalog_mutation_epoch();
+        self.pool
+            .with_reader(|conn| {
+                let pkg_fp: String = conn
+                    .query_row(
+                        "SELECT COUNT(*) || ':' || COALESCE(SUM(install_count), 0) || ':' \
+                         || COALESCE(MAX(published_at_ms), 0) || ':' || COALESCE(MAX(updated_at), '') \
+                         || ':' || COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) \
+                         || ':' || COALESCE(SUM(CASE WHEN visibility = 'private' THEN 1 ELSE 0 END), 0) \
+                         || ':' || COALESCE(SUM(CASE WHEN domain_verified != 0 THEN 1 ELSE 0 END), 0) \
+                         || ':' || COALESCE(SUM(CASE WHEN moderation_status = 'taken_down' THEN 1 ELSE 0 END), 0) \
+                         || ':' || COALESCE(SUM(COALESCE(review_score, 0)), 0) \
+                         || ':' || COALESCE(GROUP_CONCAT(app_id || '@' || version || ':' || sha256 || ':' || status || ':' || visibility || ':' || COALESCE(moderation_status, '') || ':' || COALESCE(verified_domain_host, ''), '|'), '') \
+                         FROM fapp_packages",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+                let repo_fp: String = conn
+                    .query_row(
+                        "SELECT COALESCE(GROUP_CONCAT(app_id || ':' || COALESCE(repository_url, '') || ':' || allow_remix, '|'), '') \
+                         FROM miniapp_repos",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_default();
+                let chan_fp: String = conn
+                    .query_row(
+                        "SELECT COALESCE(GROUP_CONCAT(app_id || ':' || channel || ':' || version, '|'), '') \
+                         FROM miniapp_channel_pointers",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_default();
+                let combined = format!("{epoch}\n{pkg_fp}\n{repo_fp}\n{chan_fp}");
+                Ok(sha256_hex(combined.as_bytes()))
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))
     }
 
     /// Fetches a specific `(app_id, version)` `.fapp` archive blob and metadata.

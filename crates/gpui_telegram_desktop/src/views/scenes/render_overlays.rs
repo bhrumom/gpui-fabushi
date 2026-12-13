@@ -114,6 +114,19 @@ pub(super) fn render_comments_drawer(
     let draft_text = ws.state.comment_draft.clone();
     let supports_scene_comments = item.code_scene().is_some();
 
+    let is_game = item.is_playable_game();
+    let controls_hint = item.controls_hint().map(str::to_string);
+    let keycaps = super::pool::extract_keycap_chips(controls_hint.as_deref(), is_game, lang);
+    let drawer_heading = if supports_scene_comments {
+        format!(
+            "{} ({})",
+            tr_str(lang, "评论", "Comments"),
+            (item.comments_count as i64).max(ws.state.comments.len() as i64)
+        )
+    } else {
+        tr_str(lang, "操作与作品详情", "Controls & Details").to_string()
+    };
+
     div()
         .id("scenes-comments-drawer-backdrop")
         .absolute()
@@ -152,12 +165,7 @@ pub(super) fn render_comments_drawer(
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xF8FAFC))
-                                .child(format!(
-                                    "{} ({})",
-                                    tr_str(lang, "评论", "Comments"),
-                                    (item.comments_count as i64)
-                                        .max(ws.state.comments.len() as i64)
-                                )),
+                                .child(drawer_heading),
                         )
                         .child(
                             div()
@@ -190,19 +198,122 @@ pub(super) fn render_comments_drawer(
                         .p(px(14.0))
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(12.0))
                         .when(!supports_scene_comments, |el| {
                             el.child(
                                 div()
-                                    .py(px(28.0))
-                                    .text_size(px(12.5))
-                                    .line_height(px(19.0))
-                                    .text_color(rgb(0x94A3B8))
-                                    .child(tr_str(
-                                        lang,
-                                        "返回动态详情页即可查看与发表该条内容的完整讨论。",
-                                        "Return to Moments to view and post comments for this item.",
-                                    )),
+                                    .p(px(12.0))
+                                    .rounded(px(12.0))
+                                    .bg(rgba(0xFFFFFF0A))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF14))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(18.0))
+                                                    .child(item.icon_emoji().to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .child(item.title.clone()),
+                                            ),
+                                    )
+                                    .when(!item.description.trim().is_empty(), |card| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .line_height(px(18.5))
+                                                .text_color(rgb(0xCBD5E1))
+                                                .child(item.description.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .p(px(12.0))
+                                    .rounded(px(12.0))
+                                    .bg(rgba(0x38BDF812))
+                                    .border_1()
+                                    .border_color(rgba(0x38BDF838))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x7DD3FC))
+                                            .child(tr_str(lang, "🎮 游玩与操作按键", "🎮 Controls & Keybindings")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(keycaps.into_iter().map(|cap| {
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0xFFFFFF14))
+                                                    .border_1()
+                                                    .border_color(rgba(0xFFFFFF24))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xF8FAFC))
+                                                    .child(cap)
+                                            })),
+                                    )
+                                    .when_some(controls_hint.clone(), |card, hint| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .line_height(px(17.5))
+                                                .text_color(rgb(0xE2E8F0))
+                                                .child(hint),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .p(px(12.0))
+                                    .rounded(px(12.0))
+                                    .bg(rgba(0xFFFFFF08))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF12))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xE2E8F0))
+                                            .child(tr_str(lang, "⚡ 刷一刷无冲突切屏捷径", "⚡ Conflict-Free Feed Switching")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .line_height(px(17.0))
+                                            .text_color(rgb(0x94A3B8))
+                                            .child(tr_str(
+                                                lang,
+                                                "• 方向键 / WASD / Space 始终直通当前游戏\n• PageUp / PageDown 或 [ / ] 或 ⌘/Ctrl + ↑/↓ 随时秒切上下屏\n• 在右侧操作栏或底部栏滑动滚轮也可在游玩时快速切屏",
+                                                "• Arrow keys / WASD / Space go directly to the live game\n• Use PageUp / PageDown, [ / ], or Cmd/Ctrl + ↑/↓ to switch slides anytime\n• Scroll over the right rail or bottom dock to swipe even while playing",
+                                            )),
+                                    ),
                             )
                         })
                         .when(supports_scene_comments && ws.state.comments_loading, |el| {

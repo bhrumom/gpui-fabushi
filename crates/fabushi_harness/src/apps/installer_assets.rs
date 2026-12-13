@@ -3,17 +3,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use chrono::Utc;
 use parking_lot::Mutex;
+use uuid::Uuid;
 
-use super::installer::{InstalledAppRecord, InstalledAppStatus, InstallerError, VerifiedAsset};
+use super::installer::{
+    ActiveSlotPointer, AppSlot, InstalledAppRecord, InstalledAppStatus, InstallerError,
+    VerifiedAsset,
+};
 use super::manifest::{
     FABUSHI_APP_URI_SCHEME, FabushiAppManifestV1, validate_safe_archive_rel_path,
 };
 use super::package::{INTEGRITY_PATH, MANIFEST_PATH, VerifiedFappPackage, verify_bytes_sha256_ct};
+use crate::atomic_io::write_file_atomic;
 
 /// Validates and normalizes an extra HTTP(S) origin (`http(s)://host[:port]`) for dynamic
 /// `fabushi-app://` CSP directives (`connect-src` / `img-src`), rejecting wildcards, credentials,
@@ -213,6 +219,44 @@ pub(super) fn run_staging_smoke_check(
     Ok(())
 }
 
+/// Extracts, smoke-checks, renames into `target_slot`, and writes `active.json` atomically
+/// completely outside the in-memory registry mutex.
+pub(super) fn stage_verified_slot(
+    app_dir: &Path,
+    verified: &VerifiedFappPackage,
+    target_slot: AppSlot,
+    active_pointer_file_name: &str,
+) -> Result<(PathBuf, ActiveSlotPointer), InstallerError> {
+    let tx_id = Uuid::new_v4().simple().to_string();
+    let staging_dir = app_dir.join("staging").join(&tx_id);
+    let target_dir = app_dir.join(target_slot.dir_name());
+
+    let stage_res = (|| -> Result<ActiveSlotPointer, InstallerError> {
+        fs::create_dir_all(&staging_dir)?;
+        fs::create_dir_all(app_dir.join("data"))?;
+        extract_verified_files(verified, &staging_dir)?;
+        run_staging_smoke_check(verified, &staging_dir)?;
+        if target_dir.exists() {
+            fs::remove_dir_all(&target_dir)?;
+        }
+        fs::rename(&staging_dir, &target_dir)?;
+        let pointer = ActiveSlotPointer {
+            slot: target_slot,
+            version: verified.manifest.version.clone(),
+            package_sha256: verified.package_sha256.clone(),
+            activated_at_ms: Utc::now().timestamp_millis(),
+        };
+        let pointer_bytes = serde_json::to_vec(&pointer)?;
+        write_file_atomic(&app_dir.join(active_pointer_file_name), &pointer_bytes, true)?;
+        Ok(pointer)
+    })();
+
+    if stage_res.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    stage_res.map(|pointer| (target_dir, pointer))
+}
+
 fn read_regular_non_symlink(
     path: &Path,
     app_id: &str,
@@ -316,9 +360,10 @@ pub(super) fn verify_slot_on_disk(
     Ok((manifest, hashes))
 }
 
-const MAX_VERIFIED_ASSET_CACHE_ENTRIES: usize = 256;
-const MAX_VERIFIED_ASSET_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SINGLE_CACHED_ASSET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_VERIFIED_ASSET_CACHE_ENTRIES: usize = 1024;
+const MAX_VERIFIED_ASSET_CACHE_TOTAL_BYTES: usize = 96 * 1024 * 1024;
+const MAX_SINGLE_CACHED_ASSET_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WARM_BYTES_PER_INSTALL: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AssetFileFingerprint {
@@ -345,6 +390,21 @@ fn file_metadata_fingerprint(meta: &fs::Metadata) -> Option<AssetFileFingerprint
 }
 
 type AssetCacheKey = (String, String, String);
+type CspCacheKey = (String, String, String);
+
+struct SharedVerifiedAssetOwner(Arc<VerifiedAsset>);
+
+impl AsRef<[u8]> for SharedVerifiedAssetOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bytes
+    }
+}
+
+/// Converts a shared `Arc<VerifiedAsset>` into zero-copy `axum::body::Bytes` without cloning
+/// the underlying payload buffer.
+pub fn verified_asset_arc_to_bytes(asset: &Arc<VerifiedAsset>) -> axum::body::Bytes {
+    axum::body::Bytes::from_owner(SharedVerifiedAssetOwner(Arc::clone(asset)))
+}
 
 struct CachedVerifiedAsset {
     expected_sha256: String,
@@ -356,6 +416,7 @@ struct CachedVerifiedAsset {
 #[derive(Default)]
 struct VerifiedAssetCacheInner {
     entries: HashMap<AssetCacheKey, CachedVerifiedAsset>,
+    csp_headers: HashMap<CspCacheKey, String>,
     total_bytes: usize,
     access_tick: u64,
 }
@@ -384,6 +445,27 @@ impl VerifiedAssetCache {
             return Some(Arc::clone(&entry.asset));
         }
         None
+    }
+
+    pub(super) fn get_or_build_csp(&self, rec: &InstalledAppRecord) -> String {
+        let key: CspCacheKey = (
+            rec.app_id.clone(),
+            rec.active_slot.dir_name().to_string(),
+            rec.integrity_sha256.clone(),
+        );
+        {
+            let guard = self.inner.lock();
+            if let Some(cached) = guard.csp_headers.get(&key) {
+                return cached.clone();
+            }
+        }
+        let built = build_strict_csp(&rec.manifest);
+        let mut guard = self.inner.lock();
+        if guard.csp_headers.len() >= 256 {
+            guard.csp_headers.clear();
+        }
+        guard.csp_headers.insert(key, built.clone());
+        built
     }
 
     pub(super) fn insert(
@@ -450,7 +532,73 @@ impl VerifiedAssetCache {
                 true
             }
         });
+        guard.csp_headers.retain(|k, _| k.0 != app_id);
         guard.total_bytes = guard.total_bytes.saturating_sub(removed_bytes);
+    }
+}
+
+/// Immediately pre-warms freshly installed & verified files into [`VerifiedAssetCache`] using the
+/// post-rename on-disk metadata fingerprint so the first loopback HTTP GET is an instant RAM hit
+/// while still failing closed on any subsequent on-disk tampering.
+pub(super) fn warm_installed_assets_into_cache(
+    cache: &VerifiedAssetCache,
+    slot_dir: &Path,
+    rec: &InstalledAppRecord,
+    files: &BTreeMap<String, Vec<u8>>,
+) {
+    let slot_name = rec.active_slot.dir_name();
+    let csp_header = cache.get_or_build_csp(rec);
+    let mut warmed_bytes = 0usize;
+
+    let web_index = rec.manifest.entry.web_index.as_deref();
+    let mut ordered_paths: Vec<&String> = Vec::with_capacity(files.len());
+    if let Some(idx) = web_index
+        && let Some((k, _)) = files.get_key_value(idx)
+    {
+        ordered_paths.push(k);
+    }
+    for k in files.keys() {
+        if web_index == Some(k.as_str())
+            || matches!(k.as_str(), MANIFEST_PATH | INTEGRITY_PATH | "signature.ed25519")
+        {
+            continue;
+        }
+        ordered_paths.push(k);
+    }
+
+    for rel in ordered_paths {
+        let Some(bytes) = files.get(rel) else {
+            continue;
+        };
+        if bytes.len() > MAX_SINGLE_CACHED_ASSET_BYTES
+            || warmed_bytes.saturating_add(bytes.len()) > MAX_WARM_BYTES_PER_INSTALL
+        {
+            continue;
+        }
+        let Some(expected_sha) = rec.file_hashes.get(rel) else {
+            continue;
+        };
+        let file_path = slot_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&file_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(fp) = file_metadata_fingerprint(&meta) else {
+            continue;
+        };
+        let asset = Arc::new(VerifiedAsset {
+            app_id: rec.app_id.clone(),
+            mime_type: infer_mime_type(rel).to_string(),
+            csp_header: csp_header.clone(),
+            rel_path: rel.clone(),
+            bytes: bytes.clone(),
+            sha256: expected_sha.clone(),
+        });
+        let key: AssetCacheKey = (rec.app_id.clone(), slot_name.to_string(), rel.clone());
+        cache.insert(key, expected_sha.clone(), fp, asset);
+        warmed_bytes = warmed_bytes.saturating_add(bytes.len());
     }
 }
 
@@ -566,7 +714,7 @@ pub(super) fn resolve_verified_asset_from_disk(
     let asset = Arc::new(VerifiedAsset {
         app_id: app_id.to_string(),
         mime_type: infer_mime_type(&resolved_rel).to_string(),
-        csp_header: build_strict_csp(&rec.manifest),
+        csp_header: cache.get_or_build_csp(rec),
         rel_path: resolved_rel,
         bytes,
         sha256: expected_sha.clone(),
@@ -575,5 +723,52 @@ pub(super) fn resolve_verified_asset_from_disk(
         cache.insert(cache_key, expected_sha.clone(), fp, Arc::clone(&asset));
     }
     Ok(asset)
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AppRegistryFile {
+    pub schema_version: u32,
+    pub apps: BTreeMap<String, InstalledAppRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct AppRegistryState {
+    pub schema_version: u32,
+    pub apps: BTreeMap<String, Arc<InstalledAppRecord>>,
+}
+
+pub(super) fn load_registry_state(reg_path: &Path) -> Result<AppRegistryState, InstallerError> {
+    let file_registry = if reg_path.is_file() {
+        let raw = fs::read(reg_path)?;
+        serde_json::from_slice::<AppRegistryFile>(&raw)?
+    } else {
+        AppRegistryFile {
+            schema_version: 1,
+            apps: BTreeMap::new(),
+        }
+    };
+    Ok(AppRegistryState {
+        schema_version: file_registry.schema_version,
+        apps: file_registry
+            .apps
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect(),
+    })
+}
+
+pub(super) fn serialize_registry_compact(reg: &AppRegistryState) -> Result<Vec<u8>, InstallerError> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AppRegistryFileRef<'a> {
+        schema_version: u32,
+        apps: BTreeMap<&'a str, &'a InstalledAppRecord>,
+    }
+    let snapshot = AppRegistryFileRef {
+        schema_version: reg.schema_version,
+        apps: reg.apps.iter().map(|(k, v)| (k.as_str(), v.as_ref())).collect(),
+    };
+    Ok(serde_json::to_vec(&snapshot)?)
 }
 

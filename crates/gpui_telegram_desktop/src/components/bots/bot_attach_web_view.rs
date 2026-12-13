@@ -641,6 +641,10 @@ pub struct BotAttachWebView {
     pub active_fapp_id: Option<String>,
     /// `true` when running an installed `.fapp` offline via `fabushi-app://` + `fabushi.host.v1`.
     pub fapp_offline_mode: bool,
+    /// Capability-scoped loopback URL (`LocalSceneRuntimeServer`) used when rendering interactive
+    /// 3D/WebGL/game `.fapp` packages (`manifest.interactive.is_some()`), keeping `self.url` as the
+    /// canonical `fabushi-app://` identity URI.
+    pub fapp_loopback_url: Option<String>,
     /// Optional paired online web URL for switching an offline `.fapp` to online mode.
     pub online_fallback_url: Option<String>,
     /// Optional paired `.fapp` package ID when an online Mini App also has an offline `.fapp`.
@@ -822,6 +826,7 @@ impl BotAttachWebView {
             cached_page_url: None,
             active_fapp_id: None,
             fapp_offline_mode: false,
+            fapp_loopback_url: None,
             online_fallback_url: None,
             paired_fapp_app_id: None,
             paired_fapp_version: None,
@@ -1313,6 +1318,7 @@ impl BotAttachWebView {
         self.active_fapp_id = Some(spec.app_id.clone());
         self.isolated_app_id = Some(spec.app_id.clone());
         self.fapp_offline_mode = true;
+        self.fapp_loopback_url = spec.interactive_loopback_url.clone();
         self.online_fallback_url = spec.fallback_web_url.clone();
         self.paired_fapp_app_id = Some(spec.app_id.clone());
         self.paired_fapp_version = Some(spec.version.clone());
@@ -2098,6 +2104,7 @@ impl BotAttachWebView {
     pub fn load_context(&mut self, ctx: MiniAppLaunchContext) {
         self.active_fapp_id = None;
         self.fapp_offline_mode = false;
+        self.fapp_loopback_url = None;
         self.last_fapp_rpc_response = None;
         self.hosted_url_mode = false;
         self.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
@@ -2207,6 +2214,7 @@ impl BotAttachWebView {
         self.app_id = None;
         self.active_fapp_id = None;
         self.fapp_offline_mode = false;
+        self.fapp_loopback_url = None;
         self.online_fallback_url = None;
         self.paired_fapp_app_id = None;
         self.paired_fapp_version = None;
@@ -2245,6 +2253,7 @@ impl BotAttachWebView {
         self.app_id = None;
         self.active_fapp_id = None;
         self.fapp_offline_mode = false;
+        self.fapp_loopback_url = None;
         self.online_fallback_url = None;
         self.paired_fapp_app_id = None;
         self.paired_fapp_version = None;
@@ -2717,9 +2726,19 @@ impl BotAttachWebView {
     }
 
     /// Builds the resolved `http(s)://...#tgWebAppData=...`, standalone `https://...` (when
-    /// `bridge_injection == HostedWebBridgeMode::None`), or offline `fabushi-app://...` URL
-    /// for loading in native `WKWebView`.
+    /// `bridge_injection == HostedWebBridgeMode::None`), interactive loopback `http://127.0.0.1:...`
+    /// (`LocalSceneRuntimeServer`), or offline `fabushi-app://...` URL for loading in native `WKWebView`.
     pub fn resolved_webview_url(&self) -> String {
+        if self.fapp_offline_mode {
+            if let Some(loopback) = self
+                .fapp_loopback_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://127.0.0.1:"))
+            {
+                return loopback.to_string();
+            }
+        }
         let raw = self.url.trim();
         if is_fabushi_app_uri(raw) {
             return raw.to_string();
@@ -3344,6 +3363,8 @@ impl BotAttachWebView {
         let short_name = self.current_short_name();
         let live_url = if self.hosted_url_mode {
             self.authoritative_hosted_url()
+        } else if self.fapp_offline_mode {
+            self.url.clone()
         } else {
             self.cached_page_url
                 .as_deref()
@@ -3918,6 +3939,14 @@ impl BotAttachWebView {
         self.webmcp_app_ready = false;
         self.reset_capabilities_sync_tracking();
         let tore_down_mismatched = self.ensure_native_webview_posture_matches();
+        if self.fapp_offline_mode {
+            if let (Some(host), Some(app_id)) = (self.fapp_host.clone(), self.active_fapp_id.clone())
+            {
+                if let Ok(loopback_opt) = host.resolve_interactive_loopback_entry_url(&app_id) {
+                    self.fapp_loopback_url = loopback_opt;
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         if self.macos_webview.is_some() {
             let resolved_url = self.resolved_webview_url();
@@ -4029,9 +4058,15 @@ impl BotAttachWebView {
         #[cfg(target_os = "macos")]
         {
             let allow_bridge_js = self.should_inject_webview_bridge() || self.fapp_offline_mode;
+            let focus_interactive_canvas = self.fapp_loopback_url.is_some();
             if allow_bridge_js {
                 if let Some(ref mut wv) = self.macos_webview {
                     wv.notify_host_focus_changed(true, "user_click");
+                    if focus_interactive_canvas {
+                        wv.evaluate_js(
+                            "try{window.focus();var c=document.querySelector('canvas');if(c){if(!c.hasAttribute('tabindex'))c.setAttribute('tabindex','-1');c.focus({preventScroll:true});}}catch(_){}",
+                        );
+                    }
                 }
             }
         }
@@ -4393,6 +4428,18 @@ impl BotAttachWebView {
                         self.should_inject_webview_bridge(),
                     );
                     MacOsWkWebView::attach_with_config(window, cfg)
+                } else if self.fapp_loopback_url.is_some() {
+                    let cfg = match desired_posture
+                        .profile_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(pid) => WkWebViewConfig::miniapp_for_profile(pid),
+                        None => WkWebViewConfig::miniapp_default(),
+                    }
+                    .with_disable_navigation_gestures(true);
+                    MacOsWkWebView::attach_with_config(window, cfg)
                 } else {
                     MacOsWkWebView::attach_for_profile(
                         window,
@@ -4476,7 +4523,7 @@ impl BotAttachWebView {
                     {
                         let same_url = wv.loaded_url() == resolved_url.as_str();
                         if !same_url && !has_load_error {
-                            let is_fapp = is_fabushi_app_uri(resolved_url);
+                            let is_fapp = is_fabushi_app_uri(resolved_url) || self.fapp_offline_mode;
                             if is_fapp {
                                 if let Some(ref host) = self.fapp_host {
                                     set_active_desktop_fapp_host(Some(Arc::clone(host)));

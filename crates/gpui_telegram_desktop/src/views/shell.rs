@@ -5497,6 +5497,16 @@ impl AppShell {
         if full_browser_owns {
             return true;
         }
+        let scenes_native_owns = self.active_panel == ActiveWorkspacePanel::Scenes
+            && !self.has_browser_shell_blocker(cx)
+            && !rail_menu_open
+            && self
+                .scenes_workspace
+                .as_ref()
+                .is_some_and(|sw| sw.read(cx).should_native_webview_own_keyboard());
+        if scenes_native_owns {
+            return true;
+        }
         chat_native_unblocked
             && self.is_side_panel_browser_visible()
             && !self.has_browser_shell_blocker(cx)
@@ -6093,6 +6103,21 @@ impl Render for AppShell {
             let gs_fh = gs.read(cx).focus_handle.clone();
             if !self.overlays.login_modal_open && !gs_fh.is_focused(window) {
                 gs_fh.focus(window);
+            }
+        } else if self.active_panel == ActiveWorkspacePanel::Scenes
+            && !self.overlays.login_modal_open
+            && !self.has_browser_shell_blocker(cx)
+            && !rail_more_open
+            && !rail_help_open
+        {
+            if let Some(target_fh) = self
+                .scenes_workspace
+                .as_ref()
+                .map(|sw| sw.read(cx).preferred_focus_handle(cx))
+            {
+                if !target_fh.is_focused(window) {
+                    target_fh.focus(window);
+                }
             }
         } else if !self.overlays.login_modal_open
             && !cdp_surface_focused

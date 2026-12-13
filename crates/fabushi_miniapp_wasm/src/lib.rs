@@ -422,8 +422,9 @@ pub(crate) mod fabushi_host_ffi {
 
 use crate::bridge_v1::{
     dispatch_app_invoke, export_storage_state, export_ui_schema, handle_slash_command,
-    hydrate_storage_state, invoke_tool_outcome, list_flagship_tools_json, OfflineStorageSnapshot,
-    SlashCommandRequest, ToolExecutionOutcome, ToolInvocationRequest, UiSchemaRequest,
+    hydrate_storage_state_logic_only, invoke_tool_outcome, list_flagship_tools_json,
+    OfflineStorageSnapshot, SlashCommandRequest, ToolExecutionOutcome, ToolInvocationRequest,
+    UiSchemaRequest,
 };
 use crate::effects::{decode_http_payload, translate_effect, WasmEffect};
 use crate::globe::{compute_globe_2d_slices, compute_globe_slices};
@@ -431,15 +432,25 @@ use fabushi_miniapp::scene_math::{
     shortest_longitude_delta, CanvasDrawCmd, HomeFrameLite, ZenFrameLite,
 };
 use fabushi_miniapp::state::{
-    AppTab, DispatchResult, FabushiClientState, FrameTickResult, HttpResponsePayload,
-    LiveMetricsSnapshot, RenderMode, UiCommand, ViewModelSnapshot,
+    AppTab, DispatchResult, FabushiClientState, FrameTickResult, HttpActionEffect,
+    HttpResponsePayload, LiveMetricsSnapshot, RenderMode, UiCommand, ViewModelSnapshot,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 
 const TICK_FLAG_WANT_SCENE: u32 = 1 << 0;
 const TICK_FLAG_FORCE_SNAPSHOT: u32 = 1 << 1;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct DispatchLiteHint {
+    #[serde(default = "default_true")]
+    want_scene: bool,
+}
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -463,6 +474,7 @@ struct WasmDispatchEnvelope<'a> {
     ui_revision: u64,
     snapshot: ViewModelSnapshot,
     live_metrics: LiveMetricsSnapshot,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     draw_commands: Vec<SerializedDrawCmd<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     home_frame: Option<HomeFrameLite>,
@@ -754,14 +766,44 @@ fn prepare_draw_commands<'a>(
     out
 }
 
+fn serialize_logic_result(
+    rt: &mut WasmRuntime,
+    effects_raw: Vec<HttpActionEffect>,
+    bump_revision: bool,
+    error: Option<String>,
+) -> *mut u8 {
+    // Only bump `ui_revision` on genuine structural HUD changes — NEVER on progress ticks.
+    let _ = rt.sync_structural_hud_revision(bump_revision);
+
+    let snapshot = rt.state.snapshot();
+    let live_metrics = rt.state.live_metrics();
+    let (w, h) = (rt.state.last_viewport_w, rt.state.last_viewport_h);
+    let home_frame = rt.state.render_home_frame_lite(w, h);
+    let zen_frame = rt.state.render_zen_frame_lite(w, h);
+    let effects: Vec<WasmEffect> = effects_raw.into_iter().map(translate_effect).collect();
+    let envelope = WasmDispatchEnvelope {
+        ui_revision: rt.ui_revision,
+        snapshot,
+        live_metrics,
+        draw_commands: Vec::new(),
+        home_frame,
+        zen_frame,
+        effects,
+        error,
+    };
+
+    let json = serde_json::to_string(&envelope)
+        .unwrap_or_else(|e| format!(r#"{{"ui_revision":0,"error":"serialize error: {e}"}}"#));
+    alloc_result_string(rt, &json)
+}
+
 fn serialize_result(
     rt: &mut WasmRuntime,
     res: DispatchResult,
     bump_revision: bool,
     error: Option<String>,
 ) -> *mut u8 {
-    // Only bump `ui_revision` on genuine structural HUD changes — NEVER on 1.6s country hops,
-    // which previously triggered `hud.innerHTML = ''` + `inp.focus()` focus steals.
+    // Legacy full-tick serializer retained for backward-compatible `fabushi_wasm_tick`.
     let _ = rt.sync_structural_hud_revision(bump_revision);
 
     let live_metrics = rt.state.live_metrics();
@@ -812,7 +854,7 @@ fn serialize_frame_result(rt: &mut WasmRuntime, res: FrameTickResult) -> *mut u8
 
 fn serialize_tick_lite(
     rt: &mut WasmRuntime,
-    effects_raw: Vec<fabushi_miniapp::state::HttpActionEffect>,
+    effects_raw: Vec<HttpActionEffect>,
     want_scene: bool,
     force_snapshot: bool,
 ) -> *mut u8 {
@@ -845,15 +887,6 @@ fn serialize_tick_lite(
     alloc_result_string(rt, &json)
 }
 
-fn current_tick(rt: &mut WasmRuntime) -> DispatchResult {
-    let (now, w, h) = (
-        rt.last_now_ms,
-        rt.state.last_viewport_w,
-        rt.state.last_viewport_h,
-    );
-    rt.state.tick(0.0, now, w, h)
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn fabushi_wasm_init(
     now_ms: f64,
@@ -878,8 +911,8 @@ pub extern "C" fn fabushi_wasm_init(
         rt.last_achievement_id = None;
         rt.last_in_session = false;
         rt.last_reflection_open = false;
-        let res = rt.state.dispatch(UiCommand::InitBootstrap);
-        serialize_result(&mut rt, res, true, None)
+        let effects = rt.state.dispatch_logic_only(UiCommand::InitBootstrap);
+        serialize_logic_result(&mut rt, effects, true, None)
     })
 }
 
@@ -890,8 +923,7 @@ pub extern "C" fn fabushi_wasm_set_initial_tab(ptr: *const u8, len: usize) -> *m
         if let Ok(tab) = read_utf8(ptr, len) {
             rt.state.set_initial_tab_from_query(tab);
         }
-        let res = current_tick(&mut rt);
-        serialize_result(&mut rt, res, true, None)
+        serialize_logic_result(&mut rt, Vec::new(), true, None)
     })
 }
 
@@ -1030,8 +1062,7 @@ pub extern "C" fn fabushi_wasm_drag_scene(
 pub extern "C" fn fabushi_wasm_snapshot() -> *mut u8 {
     RUNTIME.with(|cell| {
         let mut rt = cell.borrow_mut();
-        let res = current_tick(&mut rt);
-        serialize_result(&mut rt, res, false, None)
+        serialize_logic_result(&mut rt, Vec::new(), false, None)
     })
 }
 
@@ -1049,67 +1080,65 @@ pub extern "C" fn fabushi_wasm_dispatch(ptr: *const u8, len: usize) -> *mut u8 {
                             | UiCommand::TransferChunkAcked { .. }
                             | UiCommand::TransferLocalProgress { .. }
                     );
-                    let res = rt.state.dispatch(cmd);
-                    serialize_result(&mut rt, res, bump, None)
+                    let effects = rt.state.dispatch_logic_only(cmd);
+                    serialize_logic_result(&mut rt, effects, bump, None)
                 }
-                Err(err) => {
-                    let res = current_tick(&mut rt);
-                    serialize_result(
-                        &mut rt,
-                        res,
-                        false,
-                        Some(format!("invalid UiCommand JSON: {err}")),
-                    )
-                }
+                Err(err) => serialize_logic_result(
+                    &mut rt,
+                    Vec::new(),
+                    false,
+                    Some(format!("invalid UiCommand JSON: {err}")),
+                ),
             },
-            Err(err) => {
-                let res = current_tick(&mut rt);
-                serialize_result(&mut rt, res, false, Some(err))
-            }
+            Err(err) => serialize_logic_result(&mut rt, Vec::new(), false, Some(err)),
         }
     })
 }
 
-/// Zero-snapshot lightweight command dispatcher (~1 KB vs ~75 KB) for high-frequency
-/// transfer progress commands (`TransferChunkAcked` / `TransferLocalProgress`).
-/// Updates counters, progress, current country, and visual beams in place and returns
-/// a compact `WasmTickLiteEnvelope`, while safely falling back to full `dispatch` +
-/// `serialize_result` for structural/non-progress commands.
+/// Zero-snapshot lightweight command dispatcher (~400 B - 1 KB vs ~55-75 KB) for high-frequency
+/// transfer progress commands (`TransferChunkAcked` / `TransferLocalProgress`) and `ClearToast`.
+/// Honors optional `"want_scene": false` inside the JSON payload (default `true` for compat)
+/// so hidden/background/scrolling/profile tabs skip `home_frame`/`zen_frame` generation entirely,
+/// while safely falling back to `dispatch_logic_only` + `serialize_logic_result` for structural commands.
 #[unsafe(no_mangle)]
 pub extern "C" fn fabushi_wasm_dispatch_lite(ptr: *const u8, len: usize) -> *mut u8 {
     RUNTIME.with(|cell| {
         let mut rt = cell.borrow_mut();
         match read_utf8(ptr, len) {
-            Ok(raw) => match serde_json::from_str::<UiCommand>(raw) {
-                Ok(cmd) => match cmd {
-                    progress @ (UiCommand::TransferChunkAcked { .. }
-                    | UiCommand::TransferLocalProgress { .. }) => {
-                        let _ = rt.state.apply_progress_command(progress);
-                        serialize_tick_lite(&mut rt, Vec::new(), true, false)
-                    }
-                    other => {
-                        let bump = !matches!(
-                            other,
-                            UiCommand::SetComposerText { .. } | UiCommand::DragScene { .. }
-                        );
-                        let res = rt.state.dispatch(other);
-                        serialize_result(&mut rt, res, bump, None)
-                    }
-                },
-                Err(err) => {
-                    let res = current_tick(&mut rt);
-                    serialize_result(
+            Ok(raw) => {
+                let want_scene = serde_json::from_str::<DispatchLiteHint>(raw)
+                    .map(|h| h.want_scene)
+                    .unwrap_or(true);
+                match serde_json::from_str::<UiCommand>(raw) {
+                    Ok(cmd) => match cmd {
+                        progress @ (UiCommand::TransferChunkAcked { .. }
+                        | UiCommand::TransferLocalProgress { .. }) => {
+                            let _ = rt.state.apply_progress_command(progress);
+                            serialize_tick_lite(&mut rt, Vec::new(), want_scene, false)
+                        }
+                        UiCommand::ClearToast => {
+                            rt.state.toast_message = None;
+                            rt.last_toast = None;
+                            serialize_tick_lite(&mut rt, Vec::new(), false, false)
+                        }
+                        other => {
+                            let bump = !matches!(
+                                other,
+                                UiCommand::SetComposerText { .. } | UiCommand::DragScene { .. }
+                            );
+                            let effects = rt.state.dispatch_logic_only(other);
+                            serialize_logic_result(&mut rt, effects, bump, None)
+                        }
+                    },
+                    Err(err) => serialize_logic_result(
                         &mut rt,
-                        res,
+                        Vec::new(),
                         false,
                         Some(format!("invalid UiCommand JSON: {err}")),
-                    )
+                    ),
                 }
-            },
-            Err(err) => {
-                let res = current_tick(&mut rt);
-                serialize_result(&mut rt, res, false, Some(err))
             }
+            Err(err) => serialize_logic_result(&mut rt, Vec::new(), false, Some(err)),
         }
     })
 }
@@ -1121,20 +1150,19 @@ pub extern "C" fn fabushi_wasm_apply_http(ptr: *const u8, len: usize) -> *mut u8
         match read_utf8(ptr, len) {
             Ok(raw) => match decode_http_payload(raw) {
                 Ok(payload) => {
-                    let res = rt.state.apply_http_effect(payload);
-                    serialize_result(&mut rt, res, true, None)
+                    let effects = rt.state.apply_http_effect_logic_only(payload);
+                    serialize_logic_result(&mut rt, effects, true, None)
                 }
                 Err(err) => {
-                    let res = rt.state.apply_http_effect(HttpResponsePayload::Error {
-                        message: err.clone(),
-                    });
-                    serialize_result(&mut rt, res, true, Some(err))
+                    let effects =
+                        rt.state
+                            .apply_http_effect_logic_only(HttpResponsePayload::Error {
+                                message: err.clone(),
+                            });
+                    serialize_logic_result(&mut rt, effects, true, Some(err))
                 }
             },
-            Err(err) => {
-                let res = current_tick(&mut rt);
-                serialize_result(&mut rt, res, false, Some(err))
-            }
+            Err(err) => serialize_logic_result(&mut rt, Vec::new(), false, Some(err)),
         }
     })
 }
@@ -1279,13 +1307,10 @@ pub extern "C" fn fabushi_wasm_hydrate_storage_state(ptr: *const u8, len: usize)
                 .map_err(|e| format!("invalid offline storage snapshot: {e}"))
         }) {
             Ok(snap) => {
-                let res = hydrate_storage_state(&mut rt.state, snap);
-                serialize_result(&mut rt, res, true, None)
+                let effects = hydrate_storage_state_logic_only(&mut rt.state, snap);
+                serialize_logic_result(&mut rt, effects, true, None)
             }
-            Err(err) => {
-                let res = current_tick(&mut rt);
-                serialize_result(&mut rt, res, false, Some(err))
-            }
+            Err(err) => serialize_logic_result(&mut rt, Vec::new(), false, Some(err)),
         }
     })
 }
@@ -1329,11 +1354,16 @@ mod tests {
         let init_json = unsafe { take_result(init_ptr) };
         let init_val: serde_json::Value = serde_json::from_str(&init_json).unwrap();
         assert_eq!(init_val["snapshot"]["active_tab"], "home");
-        // Fast 2D globe emits only 1-2 clipped equirectangular scroll rects (8 or 16 floats).
-        let slice_floats = fabushi_wasm_globe_slices_len();
+        // Modern init/dispatch omit legacy draw_commands & dead globe_slices computation.
         assert!(
-            slice_floats == 8 || slice_floats == 16,
-            "2D globe must use 1-2 fast slices, got {slice_floats} floats"
+            init_val.get("draw_commands").is_none(),
+            "init must omit legacy draw_commands bloat"
+        );
+        assert!(init_val["home_frame"].is_object());
+        assert_eq!(
+            fabushi_wasm_globe_slices_len(),
+            0,
+            "init must not compute unused legacy globe_slices"
         );
         assert_eq!(
             init_val["effects"][0]["url"],
@@ -1342,20 +1372,33 @@ mod tests {
 
         let disp_val = call_str(fabushi_wasm_dispatch, r#"{"type":"activate_dharma_mode"}"#);
         assert_eq!(disp_val["snapshot"]["is_dharma_composer_mode"], true);
+        assert!(disp_val.get("draw_commands").is_none());
 
+        // Legacy `fabushi_wasm_tick` retains draw_commands + 2D globe slices for C-ABI compat.
         let tick_ptr = fabushi_wasm_tick(33.0, 1_000_033.0, 420.0, 780.0);
-        let tick_val: serde_json::Value =
-            serde_json::from_str(&unsafe { take_result(tick_ptr) }).unwrap();
+        let tick_json = unsafe { take_result(tick_ptr) };
+        let tick_val: serde_json::Value = serde_json::from_str(&tick_json).unwrap();
         assert!(tick_val["draw_commands"].as_array().unwrap().len() > 10);
+        assert!(
+            init_json.len() + 5_000 < tick_json.len(),
+            "init ({} B) must save >5KB of legacy draw_commands vs legacy tick ({} B)",
+            init_json.len(),
+            tick_json.len()
+        );
+        let slice_floats = fabushi_wasm_globe_slices_len();
+        assert!(
+            slice_floats == 8 || slice_floats == 16,
+            "legacy 2D globe tick must use 1-2 fast slices, got {slice_floats} floats"
+        );
 
         let frame_ptr = fabushi_wasm_tick_frame(33.0, 1_000_066.0, 420.0, 780.0);
         let frame_json = unsafe { take_result(frame_ptr) };
         assert!(
-            frame_json.len() * 2 < init_json.len()
-                && init_json.len().saturating_sub(frame_json.len()) > 40_000,
-            "lightweight tick_frame ({} B) must omit the >40KB ViewModelSnapshot from init ({} B)",
+            frame_json.len() * 2 < tick_json.len()
+                && tick_json.len().saturating_sub(frame_json.len()) > 40_000,
+            "lightweight tick_frame ({} B) must omit the >40KB ViewModelSnapshot from legacy tick ({} B)",
             frame_json.len(),
-            init_json.len()
+            tick_json.len()
         );
         let frame_val: serde_json::Value = serde_json::from_str(&frame_json).unwrap();
         assert!(frame_val.get("snapshot").is_none());
@@ -1365,12 +1408,14 @@ mod tests {
         let snap_val: serde_json::Value =
             serde_json::from_str(&unsafe { take_result(fabushi_wasm_snapshot()) }).unwrap();
         assert_eq!(snap_val["snapshot"]["active_tab"], "home");
+        assert!(snap_val.get("draw_commands").is_none());
 
         let apply_val = call_str(
             fabushi_wasm_apply_http,
             r#"{"response_type":"ai_chat_reply","payload":{"reply":"南无阿弥陀佛"}}"#,
         );
         assert_eq!(apply_val["snapshot"]["ai_messages"][0]["text"], "南无阿弥陀佛");
+        assert!(apply_val.get("draw_commands").is_none());
     }
 
     #[test]
@@ -1666,9 +1711,16 @@ mod tests {
         wasm_dealloc(p_lite, ack_payload_2.len());
         let lite_json = unsafe { take_result(lite_out) };
 
+        // Full `fabushi_wasm_dispatch` is now ~50.6KB (down from ~75KB after omitting legacy draw_commands),
+        // and `dispatch_lite` with scene (~1.38KB) is still >30x smaller (and >45x smaller with want_scene:false).
         assert!(
-            lite_json.len() * 40 < full_json.len(),
-            "dispatch_lite ({} B) must be >40x smaller than full dispatch ({} B)",
+            full_json.len() < 60_000,
+            "full dispatch without legacy draw_commands should be <60KB, got {} B",
+            full_json.len()
+        );
+        assert!(
+            lite_json.len() < 1_600 && lite_json.len() * 30 < full_json.len(),
+            "dispatch_lite ({} B) must be <1.6KB and >30x smaller than full dispatch ({} B)",
             lite_json.len(),
             full_json.len()
         );
@@ -1692,9 +1744,83 @@ mod tests {
         assert_eq!(local_val["live_metrics"]["field_broadcast_count"], 2);
         assert_eq!(local_val["live_metrics"]["verified_bytes_sent"], 589824);
 
-        // Non-progress commands fall back safely to full snapshot envelope.
+        // Non-progress commands fall back safely to full snapshot envelope (still omitting draw_commands).
         let fallback_val = call_str(fabushi_wasm_dispatch_lite, r#"{"type":"toggle_looping"}"#);
         assert_eq!(fallback_val["snapshot"]["is_looping"], true);
+        assert!(fallback_val.get("draw_commands").is_none());
         assert!(fallback_val["ui_revision"].as_u64().unwrap() > rev0);
+    }
+
+    #[test]
+    fn dispatch_lite_want_scene_false_omits_frames_and_clear_toast_stays_lite() {
+        let init_ptr = fabushi_wasm_init(30_000.0, 480, 420.0, 780.0);
+        let _ = unsafe { take_result(init_ptr) };
+
+        let started = call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"transfer_session_started","session_id":"lite_bg1","content_title":"金刚经","content_kind":"佛典经文","target_countries":["ALL"],"total_bytes":1048576,"chunk_size_bytes":262144,"total_chunks":4}"#,
+        );
+        let rev0 = started["ui_revision"].as_u64().unwrap();
+
+        let ack_bg = r#"{"type":"transfer_chunk_acked","session_id":"lite_bg1","chunk_index":0,"chunk_bytes":262144,"received_bytes":262144,"total_bytes":1048576,"throughput_bps":2097152,"country_code":"JP","want_scene":false}"#;
+        let p = wasm_alloc(ack_bg.len());
+        unsafe { std::ptr::copy_nonoverlapping(ack_bg.as_ptr(), p, ack_bg.len()) };
+        let out = fabushi_wasm_dispatch_lite(p, ack_bg.len());
+        wasm_dealloc(p, ack_bg.len());
+        let bg_json = unsafe { take_result(out) };
+
+        let ack_scene = r#"{"type":"transfer_chunk_acked","session_id":"lite_bg1","chunk_index":1,"chunk_bytes":262144,"received_bytes":524288,"total_bytes":1048576,"throughput_bps":2097152,"country_code":"US","want_scene":true}"#;
+        let p2 = wasm_alloc(ack_scene.len());
+        unsafe { std::ptr::copy_nonoverlapping(ack_scene.as_ptr(), p2, ack_scene.len()) };
+        let out2 = fabushi_wasm_dispatch_lite(p2, ack_scene.len());
+        wasm_dealloc(p2, ack_scene.len());
+        let scene_json = unsafe { take_result(out2) };
+
+        assert!(
+            bg_json.len() < 1_200 && bg_json.len() + 200 < scene_json.len(),
+            "want_scene:false ({} B) must be <1.2KB and >200B smaller than want_scene:true ({} B)",
+            bg_json.len(),
+            scene_json.len()
+        );
+        let bg_val: serde_json::Value = serde_json::from_str(&bg_json).unwrap();
+        assert_eq!(bg_val["ui_revision"].as_u64().unwrap(), rev0);
+        assert!(bg_val.get("snapshot").is_none());
+        assert!(bg_val.get("home_frame").is_none());
+        assert!(bg_val.get("zen_frame").is_none());
+        assert!(bg_val.get("draw_commands").is_none());
+        assert_eq!(bg_val["live_metrics"]["verified_bytes_sent"], 262144);
+        assert_eq!(bg_val["live_metrics"]["current_sending_country"], "日本");
+
+        let local_bg = call_str(
+            fabushi_wasm_dispatch_lite,
+            r#"{"type":"transfer_local_progress","session_id":"lite_bg1","loopback_rounds":8,"field_pulses":1,"bytes_delta":65536,"throughput_bps":2500000,"want_scene":false}"#,
+        );
+        assert!(local_bg.get("home_frame").is_none());
+        assert!(local_bg.get("zen_frame").is_none());
+        assert_eq!(local_bg["live_metrics"]["loopback_count"], 8);
+
+        // Complete transfer (sets toast_message), then clear_toast via dispatch_lite:
+        // must clear WASM toast_message without bumping ui_revision or cloning snapshot.
+        let completed = call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"transfer_completed","session_id":"lite_bg1","verified_bytes":327680,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","delivered_nodes":["JP"],"total_transfer_bytes":327680,"total_transfer_count":1,"leaderboard":null}"#,
+        );
+        assert!(completed["snapshot"]["toast_message"].is_string());
+        let rev_after_done = completed["ui_revision"].as_u64().unwrap();
+
+        let cleared = call_str(
+            fabushi_wasm_dispatch_lite,
+            r#"{"type":"clear_toast","want_scene":false}"#,
+        );
+        assert_eq!(cleared["ui_revision"].as_u64().unwrap(), rev_after_done);
+        assert!(cleared.get("snapshot").is_none());
+        assert!(cleared.get("home_frame").is_none());
+
+        let snap_after = serde_json::from_str::<serde_json::Value>(&unsafe {
+            take_result(fabushi_wasm_snapshot())
+        })
+        .unwrap();
+        assert!(snap_after["snapshot"]["toast_message"].is_null());
+        assert!(snap_after.get("draw_commands").is_none());
     }
 }

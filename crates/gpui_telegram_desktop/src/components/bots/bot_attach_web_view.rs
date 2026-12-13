@@ -426,6 +426,16 @@ fn is_dynamic_telemetry_state_key(key: &str) -> bool {
             | "globalDataSentFormatted"
             | "current_sending_country"
             | "currentSendingCountry"
+            | "current_sending_scripture"
+            | "currentSendingScripture"
+            | "total_bytes_to_send"
+            | "totalBytesToSend"
+            | "last_verified_sha256"
+            | "lastVerifiedSha256"
+            | "loop_count"
+            | "loopCount"
+            | "recovery_attempts"
+            | "recoveryAttempts"
             | "chunks_acked"
             | "chunksAcked"
             | "chant_count"
@@ -887,10 +897,32 @@ impl BotAttachWebView {
         self.last_telemetry_capabilities_sync_at = None;
     }
 
+    #[cfg(target_os = "macos")]
+    fn sync_fapp_fast_path_to_webview(&self) {
+        if let Some(ref wv) = self.macos_webview {
+            if self.fapp_offline_mode && !self.hosted_url_mode {
+                if let (Some(host), Some(app_id)) =
+                    (self.fapp_host.as_ref(), self.bound_fapp_app_id())
+                {
+                    wv.configure_fapp_fast_path(Some((
+                        Arc::clone(host),
+                        app_id,
+                        self.fapp_rpc_session_gen,
+                    )));
+                    return;
+                }
+            }
+            wv.configure_fapp_fast_path(None);
+        }
+    }
+
     fn bump_fapp_rpc_session_gen(&mut self) {
         self.fapp_rpc_session_gen = self.fapp_rpc_session_gen.wrapping_add(1);
         #[cfg(target_os = "macos")]
-        self.deferred_fapp_rpcs.clear();
+        {
+            self.deferred_fapp_rpcs.clear();
+            self.sync_fapp_fast_path_to_webview();
+        }
     }
 
     pub fn set_account_scope_slug(&mut self, scope_slug: Option<String>) {
@@ -2800,6 +2832,76 @@ impl BotAttachWebView {
         }
     }
 
+    /// Pure decision helper determining whether a hidden/background Mini App tab still needs a
+    /// temporary `1x1` GPUI sync canvas mounted to attach/load its native WebView or flush queued
+    /// WebMCP/RPC work. Once attached, posture-matched, URL-loaded, and actively listening, the
+    /// async bridge task pumps events directly with zero per-render canvas churn.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hidden_native_sync_mount_needed(
+        disclaimer_accepted: bool,
+        should_attach: bool,
+        has_background_reason: bool,
+        native_attached: bool,
+        bridge_listener_started: bool,
+        posture_mismatch: bool,
+        url_loaded: bool,
+        has_pending_webmcp: bool,
+        has_deferred_rpcs: bool,
+    ) -> bool {
+        if !disclaimer_accepted || !should_attach || !has_background_reason {
+            return false;
+        }
+        !native_attached
+            || !bridge_listener_started
+            || posture_mismatch
+            || !url_loaded
+            || has_pending_webmcp
+            || has_deferred_rpcs
+    }
+
+    /// Returns `true` only while a hidden/parked/collapsed Mini App tab still requires a temporary
+    /// `1x1` GPUI sync canvas (`push_hidden_webmcp_sync_layer`) during `AppShell::render()`.
+    pub fn needs_hidden_native_sync_mount(&self) -> bool {
+        let has_background_reason = self.control_mode == MiniAppControlMode::AiControlling
+            || !self.pending_webmcp_queue.is_empty()
+            || self.has_active_background_work();
+        #[cfg(target_os = "macos")]
+        let (native_attached, url_loaded, bridge_listener_started, has_deferred_rpcs) = {
+            let attached = self.macos_webview.is_some();
+            let loaded = if let Some(ref wv) = self.macos_webview {
+                if self.last_load_error.is_some() {
+                    true
+                } else {
+                    let resolved = self.resolved_webview_url();
+                    !resolved.is_empty() && wv.loaded_url() == resolved.as_str()
+                }
+            } else {
+                false
+            };
+            (
+                attached,
+                loaded,
+                self.bridge_listener_started,
+                !self.deferred_fapp_rpcs.is_empty(),
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (native_attached, url_loaded, bridge_listener_started, has_deferred_rpcs) =
+            (false, false, false, false);
+
+        Self::hidden_native_sync_mount_needed(
+            self.disclaimer_accepted,
+            self.should_attach_native_webview(),
+            has_background_reason,
+            native_attached,
+            bridge_listener_started,
+            self.has_native_webview_posture_mismatch(),
+            url_loaded,
+            !self.pending_webmcp_queue.is_empty(),
+            has_deferred_rpcs,
+        )
+    }
+
     /// Returns `true` when this Mini App's native macOS `WKWebView` is currently expected to be
     /// visible on screen (open, disclaimer accepted, past loading/error, and not covered by any
     /// internal or external overlay), so fullscreen floating Bot dock overlays know to render via
@@ -4206,14 +4308,31 @@ impl BotAttachWebView {
                     }
                 }
             }
-            let events = match self.macos_webview.as_ref() {
-                Some(wv) => wv.drain_miniapp_events(),
+            let (events, deferred_outcomes) = match self.macos_webview.as_ref() {
+                Some(wv) => (wv.drain_miniapp_events(), wv.drain_deferred_fapp_outcomes()),
                 None => {
                     return changed
                         || !self.pending_actions.is_empty()
                         || (cx.is_none() && !self.deferred_fapp_rpcs.is_empty());
                 }
             };
+            for (app_id, expected_gen, outcome) in deferred_outcomes {
+                if self.fapp_rpc_session_gen == expected_gen
+                    && self.fapp_offline_mode
+                    && !self.hosted_url_mode
+                    && self.bound_fapp_app_id().as_deref() == Some(app_id.as_str())
+                {
+                    let before_fp = self.chrome_notify_fingerprint();
+                    let before_actions = self.pending_actions.len();
+                    self.apply_fapp_rpc_dispatch_outcome(&app_id, outcome);
+                    if self.chrome_notify_fingerprint() != before_fp
+                        || self.pending_actions.len() != before_actions
+                        || !self.pending_actions.is_empty()
+                    {
+                        changed = true;
+                    }
+                }
+            }
             if events.is_empty() {
                 return changed
                     || !self.pending_actions.is_empty()
@@ -4449,6 +4568,7 @@ impl BotAttachWebView {
                 if let Some((wv, mut rx)) = attached {
                     self.attached_webview_posture = Some(desired_posture);
                     self.macos_webview = Some(wv);
+                    self.sync_fapp_fast_path_to_webview();
                     self.last_synced_allow_focus = None;
                     self.last_synced_drag_passthrough = None;
                     self.last_synced_popover_passthrough = None;
@@ -4500,6 +4620,7 @@ impl BotAttachWebView {
                     }
                 }
             }
+            self.sync_fapp_fast_path_to_webview();
             let mut had_events = self.drain_native_bridge_events_with_cx(Some(cx));
             let can_load = self.should_load_native_webview_url();
             let resolved_url_opt = can_load.then(|| self.resolved_webview_url());
@@ -6531,6 +6652,95 @@ mod tests {
             wv.take_pending_actions().len(),
             1,
             "telemetry update after throttle window elapsed must emit CapabilitiesSynced"
+        );
+    }
+
+    #[test]
+    fn test_loop_count_and_scripture_updates_respect_capabilities_throttle() {
+        let mut wv = BotAttachWebView::new();
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+        wv.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
+        wv.url = "fabushi-app://com.fabushi.global-dharma/ui/web/index.html".to_string();
+        wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":true,"loop_active":true,"loop_count":1,"loopCount":1,"current_sending_scripture":"《僧伽吒经》四卷","currentSendingScripture":"《僧伽吒经》四卷","total_bytes_to_send":19621200,"last_verified_sha256":"aaa1","recovery_attempts":0,"status_text":"第 1 轮"}}"#,
+        );
+        assert_eq!(wv.take_pending_actions().len(), 1);
+
+        // Round increments, scripture switches, sha256/total_bytes/recovery_attempts updates
+        // within MINIAPP_TELEMETRY_SYNC_THROTTLE must NOT bypass the throttle.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":true,"loop_active":true,"loop_count":628,"loopCount":628,"current_sending_scripture":"《地藏经》全文","currentSendingScripture":"《地藏经》全文","total_bytes_to_send":51200000,"last_verified_sha256":"bbb2","recovery_attempts":1,"status_text":"第 628 轮"}}"#,
+        );
+        assert!(
+            wv.take_pending_actions().is_empty(),
+            "loop_count / scripture / total_bytes_to_send / sha256 updates must stay throttled"
+        );
+    }
+
+    #[test]
+    fn test_hidden_bg_tab_skips_sync_canvas_once_attached_and_listening() {
+        // Pure decision table covering every macOS & cross-platform transition:
+        // 1. Before native attach -> needs 1x1 hidden sync canvas.
+        assert!(BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, true, false, false, false, false, false, false
+        ));
+        // 2. Attached, listener not started yet -> still needs mount.
+        assert!(BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, true, true, false, false, true, false, false
+        ));
+        // 3. Attached & listening, URL not loaded yet -> still needs mount.
+        assert!(BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, true, true, true, false, false, false, false
+        ));
+        // 4. Attached, posture-matched, URL loaded, listening, queues empty -> ZERO per-render mount!
+        assert!(!BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, true, true, true, false, true, false, false
+        ));
+        // 5. Posture mismatch or queued WebMCP / deferred RPCs re-arm temporary mount.
+        assert!(BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, true, true, true, true, true, false, false
+        ));
+        assert!(BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, true, true, true, false, true, true, false
+        ));
+        assert!(BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, true, true, true, false, true, false, true
+        ));
+        // 6. Idle tab (no background reason) never mounts hidden sync canvas.
+        assert!(!BotAttachWebView::hidden_native_sync_mount_needed(
+            true, true, false, false, false, false, false, false, false
+        ));
+
+        // End-to-end state check on BotAttachWebView:
+        let mut wv = BotAttachWebView::new();
+        wv.disclaimer_accepted = true;
+        wv.fapp_offline_mode = true;
+        wv.app_id = Some("com.fabushi.global-dharma".to_string());
+        wv.url = "fabushi-app://com.fabushi.global-dharma/ui/web/index.html".to_string();
+        wv.launch_context = Some(MiniAppLaunchContext::default());
+        wv.last_webmcp_state_summary = Some(serde_json::json!({
+            "is_transferring": true,
+            "loop_active": true
+        }));
+        assert!(
+            wv.needs_hidden_native_sync_mount(),
+            "unattached looping background tab must request initial hidden sync mount"
+        );
+        // Once background work stops on an unattached tab, hidden sync mount returns false.
+        wv.last_webmcp_state_summary = Some(serde_json::json!({
+            "is_transferring": false,
+            "loop_active": false
+        }));
+        assert!(
+            !wv.needs_hidden_native_sync_mount(),
+            "idle hidden tab with no active background work must not mount hidden sync canvas"
         );
     }
 }

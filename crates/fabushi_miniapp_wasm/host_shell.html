@@ -56,11 +56,11 @@
     .param-lbl{color:rgba(238,242,255,.88);font-weight:600}
     .param-val{font-size:11.5px;font-weight:700;color:var(--gold-hi);font-variant-numeric:tabular-nums;padding:1px 7px;border-radius:999px;background:rgba(255,217,112,.12);border:1px solid rgba(255,217,112,.26)}
     .param-range{width:100%;accent-color:#F2CD60;height:5px;cursor:pointer;margin:2px 0}
-    .tx-card{align-self:center;width:min(100%,420px);padding:11px 14px;border-radius:18px;background:linear-gradient(180deg,rgba(11,17,32,.90) 0%,rgba(7,11,22,.95) 100%);border:1px solid var(--gold-border);box-shadow:0 10px 28px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,244,210,.12);display:flex;flex-direction:column;gap:7px}
+    .tx-card{align-self:center;width:min(100%,420px);padding:11px 14px;border-radius:18px;background:linear-gradient(180deg,rgba(11,17,32,.90) 0%,rgba(7,11,22,.95) 100%);border:1px solid var(--gold-border);box-shadow:0 10px 28px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,244,210,.12);display:flex;flex-direction:column;gap:7px;contain:layout style paint}
     .tx-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .tx-title{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .tx-title>span:first-child{animation:pulseDot 1.6s ease-in-out infinite;will-change:opacity}
-    body.is-scrolling .tx-title>span:first-child,body.is-hidden .tx-title>span:first-child{animation-play-state:paused}
+    body.is-scrolling .tx-title>span:first-child,body.is-hidden .tx-title>span:first-child,body.is-unfocused .tx-title>span:first-child{animation-play-state:paused}
     .tx-stat{font-size:12px;font-weight:700;color:var(--gold);white-space:nowrap;flex-shrink:0}
     .tx-loc{font-size:12px;font-weight:600;color:var(--gold-hi);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:.01em}
     .tx-meta{font-size:11px;color:var(--muted);white-space:nowrap;flex-shrink:0}
@@ -87,7 +87,7 @@
     .menu{max-height:210px;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;contain:layout style paint;padding:10px;border-radius:14px;background:rgba(13,18,32,.96);border:1px solid rgba(255,217,112,.24);display:flex;flex-direction:column;gap:8px;box-shadow:0 8px 22px rgba(0,0,0,.38)}
     .zen-counter{align-self:center;text-align:center;padding:18px 30px;border-radius:28px;background:linear-gradient(180deg,rgba(14,19,32,.78) 0%,rgba(8,11,20,.88) 100%);border:1px solid rgba(212,175,55,.42);box-shadow:0 12px 30px rgba(0,0,0,.44),inset 0 1px 0 rgba(255,240,196,.12)}
     .zen-num{font-size:52px;font-weight:800;color:var(--gold);line-height:1;letter-spacing:-.02em}
-    .prog{height:4.5px;background:rgba(255,255,255,.12);border-radius:999px;overflow:hidden}.prog>i{display:block;width:100%;height:100%;transform-origin:left center;transform:scaleX(0);will-change:transform;transition:transform .24s cubic-bezier(.22,1,.36,1);background:linear-gradient(90deg,#F59E0B,var(--gold),#FFF8D6);box-shadow:0 0 8px rgba(255,217,112,.45)}
+    .prog{height:4.5px;background:rgba(255,255,255,.12);border-radius:999px;overflow:hidden}.prog>i{display:block;width:100%;height:100%;transform-origin:left center;transform:scaleX(0);will-change:transform;background:linear-gradient(90deg,#F59E0B,var(--gold),#FFF8D6)}
     .card{padding:14px;border-radius:16px;background:linear-gradient(180deg,rgba(16,22,38,.86) 0%,rgba(11,16,28,.92) 100%);border:1px solid var(--border);box-shadow:0 4px 14px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,244,210,.06)}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
     #tabs{position:relative;z-index:3;display:flex;height:56px;background:linear-gradient(180deg,rgba(10,15,26,.96) 0%,rgba(6,10,18,.98) 100%);border-top:1px solid rgba(255,240,200,.10);contain:layout style paint}
     #tabs button{flex:1;border:0;background:transparent;color:rgba(226,232,240,.56);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;font-weight:600;cursor:pointer;transition:color .16s ease,background .16s ease}
@@ -388,6 +388,10 @@
         try { window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__(req); } catch (_) {}
       }
       if (typeof window.__FABUSHI_HOST_BRIDGE__ === 'function') {
+        if (typeof perfStats === 'object' && perfStats) {
+          perfStats.ipcCallCount += 1;
+          try { perfStats.ipcPayloadBytes += JSON.stringify(req).length; } catch (_) {}
+        }
         return Promise.resolve(window.__FABUSHI_HOST_BRIDGE__(req)).then(resp => {
           bridgeAvailable = true;
           if (resp && resp.ok) return resp.result;
@@ -416,10 +420,24 @@
         pending.set(id, entry);
         try {
           if (window.webkit?.messageHandlers?.fabushiHost) {
-            window.webkit.messageHandlers.fabushiHost.postMessage(JSON.stringify(req));
+            const rawReq = JSON.stringify(req);
+            if (typeof perfStats === 'object' && perfStats) {
+              perfStats.ipcCallCount += 1;
+              perfStats.ipcPayloadBytes += rawReq.length;
+            }
+            window.webkit.messageHandlers.fabushiHost.postMessage(rawReq);
           } else if (window.FabushiNativeBridge && typeof window.FabushiNativeBridge.postMessage === 'function') {
-            window.FabushiNativeBridge.postMessage(JSON.stringify(req));
+            const rawReq = JSON.stringify(req);
+            if (typeof perfStats === 'object' && perfStats) {
+              perfStats.ipcCallCount += 1;
+              perfStats.ipcPayloadBytes += rawReq.length;
+            }
+            window.FabushiNativeBridge.postMessage(rawReq);
           } else if (window.parent && window.parent !== window) {
+            if (typeof perfStats === 'object' && perfStats) {
+              perfStats.ipcCallCount += 1;
+              try { perfStats.ipcPayloadBytes += JSON.stringify(req).length; } catch (_) {}
+            }
             window.parent.postMessage(req, '*');
           }
         } catch (err) {
@@ -539,10 +557,18 @@
     try {
       const list = readResult(wasm.fabushi_wasm_global_targets());
       if (Array.isArray(list) && list.length > 0) {
+        const DEG2RAD = Math.PI / 180;
         globalCountryTargets = list;
         globalTargetsByCode = new Map();
         for (const item of list) {
           if (item && item.code) {
+            const latNum = Number(item.lat) || 0;
+            const lngNum = Number(item.lng) || 0;
+            const latRad = latNum * DEG2RAD;
+            item._lat = latNum;
+            item._lng = lngNum;
+            item._cosLat = Math.cos(latRad);
+            item._sinLat = Math.sin(latRad);
             globalTargetsByCode.set(String(item.code).toUpperCase(), item);
           }
         }
@@ -830,6 +856,7 @@
     recentTargets: [],
     deliveredNodes: [],
     deliveredCodes: [],
+    deliveredTargets: [],
     sha256: '',
     status: 'idle',
     receiptText: '',
@@ -898,14 +925,21 @@
     return headers;
   }
 
+  function clearToastLite() {
+    if (toastEl && toastEl.style.display !== 'none') toastEl.style.display = 'none';
+    if (lastVm) lastVm.toast_message = null;
+    if (wasm && typeof wasm.fabushi_wasm_dispatch_lite === 'function') {
+      dispatchLite({ type: 'clear_toast', want_scene: false });
+    }
+  }
+
   function showDirectToast(msg, durationMs = 3200) {
-    if (!msg) return;
+    if (!msg || isTabHiddenOrBackground()) return;
     toastEl.textContent = String(msg);
     toastEl.style.display = 'block';
     clearTimeout(toastEl._t);
     toastEl._t = setTimeout(() => {
-      toastEl.style.display = 'none';
-      if (wasm && lastVm && lastVm.toast_message) dispatch({ type: 'clear_toast' });
+      clearToastLite();
     }, durationMs);
   }
 
@@ -1724,24 +1758,157 @@
     return { delivered: false, bytesSent: 0, endpoint: list[0] };
   }
 
-  async function sendPayloadViaUdpDirect(target, payloadBase64, signal) {
+  // --- Zero-Copy Host UDP Payload Staging Cache (1000x smaller IPC: ~120B payloadRef vs 105KB Base64) ---
+  const udpStagingState = {
+    unsupported: false,
+    cache: new Map(), // cacheKey -> { payloadRef, bytes, sha256 }
+  };
+
+  function isMethodNotFoundError(err) {
+    if (!err) return false;
+    if (err.code === -32601) return true;
+    const text = `${err.kind || ''} ${err.message || ''}`;
+    return /METHOD_NOT_FOUND|UNKNOWN_METHOD|unsupported\s+method|unknown\s+method/i.test(text);
+  }
+
+  function isPayloadNotFoundError(err) {
+    if (!err) return false;
+    const text = `${err.kind || ''} ${err.message || ''}`;
+    return /PAYLOAD_NOT_FOUND/i.test(text);
+  }
+
+  function invalidateStagedUdpPayload(cacheKey) {
+    if (cacheKey) udpStagingState.cache.delete(cacheKey);
+  }
+
+  async function stageUdpPayload(cacheKey, payloadB64, signal) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
-    const res = await hostBridge.call('net.udp.send', {
-      ip: target.udp_ip,
-      port: target.udp_port || 9999,
-      countryCode: target.code,
+    if (udpStagingState.unsupported || !canUseNativeUdp() || !payloadB64) {
+      return null;
+    }
+    if (cacheKey && udpStagingState.cache.has(cacheKey)) {
+      return udpStagingState.cache.get(cacheKey).payloadRef;
+    }
+    try {
+      const res = await hostBridge.call('net.udp.stagePayload', {
+        payloadBase64: payloadB64,
+      }, 25_000);
+      const ref = res && (res.payloadRef || res.payloadId);
+      if (typeof ref === 'string' && ref.length > 0) {
+        if (cacheKey) {
+          if (udpStagingState.cache.size >= 16) {
+            const firstKey = udpStagingState.cache.keys().next().value;
+            if (firstKey !== undefined) udpStagingState.cache.delete(firstKey);
+          }
+          udpStagingState.cache.set(cacheKey, {
+            payloadRef: ref,
+            bytes: Number(res.bytes) || 0,
+            sha256: String(res.sha256 || ''),
+          });
+        }
+        return ref;
+      }
+      return null;
+    } catch (err) {
+      if (isAbortError(err) || (signal && signal.aborted)) throw err;
+      if (isMethodNotFoundError(err)) {
+        udpStagingState.unsupported = true;
+      }
+      return null;
+    }
+  }
+
+  async function callUdpRpcWithStagedPayload(method, buildParams, stageOpts, payloadB64, signal) {
+    const cacheKey = stageOpts && stageOpts.cacheKey ? stageOpts.cacheKey : '';
+    let payloadRef = (stageOpts && stageOpts.payloadRef)
+      || (cacheKey && udpStagingState.cache.has(cacheKey) ? udpStagingState.cache.get(cacheKey).payloadRef : null);
+    for (let retry = 0; retry < 2; retry++) {
+      if (signal && signal.aborted) {
+        throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+      }
+      const payloadField = payloadRef
+        ? { payloadRef }
+        : { payloadBase64: payloadB64 };
+      try {
+        const res = await hostBridge.call(method, buildParams(payloadField), 25_000);
+        if (stageOpts && payloadRef) stageOpts.payloadRef = payloadRef;
+        return res;
+      } catch (err) {
+        if (isAbortError(err) || (signal && signal.aborted)) throw err;
+        if (retry === 0 && payloadRef && isPayloadNotFoundError(err)) {
+          invalidateStagedUdpPayload(cacheKey);
+          if (stageOpts) stageOpts.payloadRef = null;
+          payloadRef = payloadB64 ? await stageUdpPayload(cacheKey, payloadB64, signal) : null;
+          if (stageOpts) stageOpts.payloadRef = payloadRef;
+          continue;
+        }
+        throw err;
+      }
+    }
+    return null;
+  }
+
+  async function sendPayloadViaUdpDirect(target, payloadBase64, signal, opts = null) {
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    }
+    const repeatCount = opts && Number(opts.repeatCount) > 1
+      ? Math.max(1, Math.min(8, Math.round(Number(opts.repeatCount))))
+      : 1;
+    const res = await callUdpRpcWithStagedPayload(
+      'net.udp.send',
+      payloadField => Object.assign({
+        ip: target.udp_ip,
+        port: target.udp_port || 9999,
+        countryCode: target.code,
+      }, repeatCount > 1 ? { repeatCount } : null, payloadField),
+      opts,
       payloadBase64,
-    }, 25_000);
+      signal,
+    );
     const bytesSent = Number(res && res.bytesSent) || 0;
-    const packetsSent = Number(res && res.packetsSent) || 0;
+    const packetsSent = Number(res && (res.packetsSent || res.datagramsSent)) || 0;
     return {
       delivered: !!(res && res.ok && bytesSent > 0),
       bytesSent,
       packetsSent,
       endpoint: `${target.udp_ip}:${target.udp_port || 9999}`,
     };
+  }
+
+  async function sendBatchViaUdpDirect(targetBatch, payloadBase64, signal, opts = null) {
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    }
+    const repeatCount = opts && Number(opts.repeatCount) > 1
+      ? Math.max(1, Math.min(8, Math.round(Number(opts.repeatCount))))
+      : 1;
+    const targetsPayload = targetBatch.map(t => Object.assign({
+      ip: t.udp_ip,
+      port: t.udp_port || 9999,
+      countryCode: t.code,
+    }, repeatCount > 1 ? { repeatCount } : null));
+    const res = await callUdpRpcWithStagedPayload(
+      'net.udp.sendBatch',
+      payloadField => Object.assign({
+        targets: targetsPayload,
+      }, repeatCount > 1 ? { repeatCount } : null, payloadField),
+      opts,
+      payloadBase64,
+      signal,
+    );
+    const items = Array.isArray(res && res.results) ? res.results : [];
+    return targetBatch.map((t, i) => {
+      const r = items[i] || null;
+      const bytesSent = Number(r && r.bytesSent) || 0;
+      return {
+        target: t,
+        delivered: !!(r && r.delivered && bytesSent > 0),
+        bytesSent,
+      };
+    });
   }
 
   function sleepAbortable(ms, signal) {
@@ -1853,20 +2020,23 @@
     return /host rpc timeout|\btimeout\b|timed out|host bridge|bridge\s+(closed|unavailable|disconnected)|disconnected|connection closed|channel closed|\bipc\b|\budp\b|network|failed to fetch|load failed|net::|econn|enobufs|etimedout|socket|offline|未能送达任何目标|未能完成字节校验|传输中断|网络|连接/i.test(msg);
   }
 
-  async function sendLocalPrayerWheelBurst(payloadBytes, payloadB64, rounds, signal) {
+  async function sendLocalPrayerWheelBurst(payloadBytes, payloadB64, rounds, signal, stageOpts = null) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
-    if (canUseNativeUdp() && payloadB64) {
+    if (canUseNativeUdp() && (payloadB64 || (stageOpts && stageOpts.payloadRef))) {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (signal && signal.aborted) {
           throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
         }
         try {
-          const res = await hostBridge.call('net.udp.loopback', {
-            payloadBase64: payloadB64,
-            rounds,
-          }, 25_000);
+          const res = await callUdpRpcWithStagedPayload(
+            'net.udp.loopback',
+            payloadField => Object.assign({ rounds }, payloadField),
+            stageOpts,
+            payloadB64,
+            signal,
+          );
           const bytesReceived = Number(res && (res.bytesReceived || res.bytesSent)) || 0;
           const roundsCompleted = Number(res && res.roundsCompleted) || 0;
           if (res && res.ok && bytesReceived > 0 && roundsCompleted > 0) {
@@ -1941,15 +2111,19 @@
     };
   }
 
-  async function sendLocalFieldEnergyPulse(payloadBytes, payloadB64, title, pulseIndex, signal) {
+  async function sendLocalFieldEnergyPulse(payloadBytes, payloadB64, title, pulseIndex, signal, stageOpts = null) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
-    if (canUseNativeUdp() && payloadB64) {
+    if (canUseNativeUdp() && (payloadB64 || (stageOpts && stageOpts.payloadRef))) {
       try {
-        const res = await hostBridge.call('net.udp.fieldBroadcast', {
-          payloadBase64: payloadB64,
-        }, 25_000);
+        const res = await callUdpRpcWithStagedPayload(
+          'net.udp.fieldBroadcast',
+          payloadField => Object.assign({}, payloadField),
+          stageOpts,
+          payloadB64,
+          signal,
+        );
         const bytesSent = Number(res && res.bytesSent) || 0;
         if (res && res.ok && bytesSent > 0) {
           const isMcast = res.transport === 'udp_multicast';
@@ -2087,6 +2261,9 @@
     activeBroadcast.loopActive = wantLoop;
     activeBroadcast.loopMaxRounds = wantLoop ? parsedMaxRounds : 0;
     activeBroadcast.loopIntervalSecs = wantLoop ? parsedIntervalSecs : 0;
+    const cachedFromPrev = (isContinuation && overrideSpec && overrideSpec._cachedPayload && overrideSpec._cachedPayload.totalBytes === src.totalBytes)
+      ? overrideSpec._cachedPayload
+      : null;
     activeBroadcast.loopSpec = {
       title: src.title,
       contentKind: src.contentKind,
@@ -2099,6 +2276,7 @@
       looping: wantLoop,
       maxRounds: activeBroadcast.loopMaxRounds,
       intervalSecs: activeBroadcast.loopIntervalSecs,
+      _cachedPayload: cachedFromPrev,
     };
 
     const sessionTag = wantGlobal
@@ -2159,6 +2337,7 @@
       recentTargets: [],
       deliveredNodes: [],
       deliveredCodes: [],
+      deliveredTargets: [],
       sha256: '',
       status: 'uploading',
       receiptText: '',
@@ -2178,8 +2357,9 @@
         chunk_size_bytes: isSmallFullPayload ? src.totalBytes : HTTPS_SLICE_BYTES,
         total_chunks: activeBroadcast.totalChunks,
       });
+    } else {
+      forceHudRefresh();
     }
-    forceHudRefresh();
 
     const tStart = performance.now();
 
@@ -2191,7 +2371,38 @@
       let localSliceBytes = null;
       let localSliceB64 = '';
 
-      if (isSmallFullPayload) {
+      if (isSmallFullPayload && cachedFromPrev && cachedFromPrev.fullBytes) {
+        cachedFullBytes = cachedFromPrev.fullBytes;
+        contentSha256 = cachedFromPrev.sha256;
+        cachedFullB64 = cachedFromPrev.fullB64 || '';
+        cachedHttpsSlices = cachedFromPrev.httpsSlices || null;
+        localSliceBytes = cachedFromPrev.localBytes || null;
+        localSliceB64 = cachedFromPrev.localB64 || '';
+        if (transport === 'udp_direct' && !cachedFullB64) {
+          cachedFullB64 = bytesToBase64(cachedFullBytes);
+          cachedFromPrev.fullB64 = cachedFullB64;
+        } else if (transport !== 'udp_direct' && wantGlobal && !cachedHttpsSlices) {
+          cachedHttpsSlices = [];
+          for (let off = 0; off < cachedFullBytes.byteLength; off += HTTPS_SLICE_BYTES) {
+            cachedHttpsSlices.push(
+              cachedFullBytes.subarray(off, Math.min(off + HTTPS_SLICE_BYTES, cachedFullBytes.byteLength)),
+            );
+          }
+          cachedFromPrev.httpsSlices = cachedHttpsSlices;
+        }
+        if ((wantLoopback || wantField) && !localSliceBytes) {
+          localSliceBytes = cachedFullBytes.byteLength <= LOCAL_PULSE_LIMIT
+            ? cachedFullBytes
+            : cachedFullBytes.subarray(0, LOCAL_PULSE_LIMIT);
+          cachedFromPrev.localBytes = localSliceBytes;
+        }
+        if ((wantLoopback || wantField) && canUseNativeUdp() && !localSliceB64 && localSliceBytes) {
+          localSliceB64 = localSliceBytes === cachedFullBytes && cachedFullB64
+            ? cachedFullB64
+            : bytesToBase64(localSliceBytes);
+          cachedFromPrev.localB64 = localSliceB64;
+        }
+      } else if (isSmallFullPayload) {
         cachedFullBytes = await src.readSlice(0, src.totalBytes);
         if (!cachedFullBytes || cachedFullBytes.byteLength === 0) {
           throw new Error('读取内容返回 0 字节');
@@ -2219,16 +2430,61 @@
               : bytesToBase64(localSliceBytes);
           }
         }
+        if (activeBroadcast.loopSpec) {
+          activeBroadcast.loopSpec._cachedPayload = {
+            totalBytes: src.totalBytes,
+            sha256: contentSha256,
+            fullBytes: cachedFullBytes,
+            fullB64: cachedFullB64,
+            httpsSlices: cachedHttpsSlices,
+            localBytes: localSliceBytes,
+            localB64: localSliceB64,
+          };
+        }
       } else {
-        contentSha256 = await computeSourceSha256Streaming(src, ac.signal);
+        contentSha256 = (cachedFromPrev && cachedFromPrev.sha256)
+          ? cachedFromPrev.sha256
+          : await computeSourceSha256Streaming(src, ac.signal);
         if (wantLoopback || wantField) {
-          localSliceBytes = await src.readSlice(0, Math.min(src.totalBytes, LOCAL_PULSE_LIMIT));
+          localSliceBytes = (cachedFromPrev && cachedFromPrev.localBytes)
+            ? cachedFromPrev.localBytes
+            : await src.readSlice(0, Math.min(src.totalBytes, LOCAL_PULSE_LIMIT));
           if (localSliceBytes && localSliceBytes.byteLength > 0 && canUseNativeUdp()) {
-            localSliceB64 = bytesToBase64(localSliceBytes);
+            localSliceB64 = (cachedFromPrev && cachedFromPrev.localB64)
+              ? cachedFromPrev.localB64
+              : bytesToBase64(localSliceBytes);
           }
+        }
+        if (activeBroadcast.loopSpec) {
+          activeBroadcast.loopSpec._cachedPayload = {
+            totalBytes: src.totalBytes,
+            sha256: contentSha256,
+            fullBytes: null,
+            fullB64: '',
+            httpsSlices: null,
+            localBytes: localSliceBytes,
+            localB64: localSliceB64,
+          };
         }
       }
       activeBroadcast.sha256 = contentSha256;
+
+      // Stage immutable UDP payload(s) ONCE on the host (~120B payloadRef per burst vs 105KB Base64).
+      const fullStageOpts = { cacheKey: `${contentSha256}:full:${src.totalBytes}`, payloadRef: null };
+      const sameAsFullLocal = !!(localSliceB64 && cachedFullB64 && localSliceB64 === cachedFullB64);
+      const localStageOpts = sameAsFullLocal
+        ? fullStageOpts
+        : { cacheKey: `${contentSha256}:local:${localSliceBytes ? localSliceBytes.byteLength : 0}`, payloadRef: null };
+      if (canUseNativeUdp()) {
+        if (wantGlobal && isSmallFullPayload && cachedFullB64) {
+          fullStageOpts.payloadRef = await stageUdpPayload(fullStageOpts.cacheKey, cachedFullB64, ac.signal);
+        }
+        if ((wantLoopback || wantField) && localSliceB64 && !sameAsFullLocal) {
+          localStageOpts.payloadRef = await stageUdpPayload(localStageOpts.cacheKey, localSliceB64, ac.signal);
+        } else if (sameAsFullLocal && !fullStageOpts.payloadRef && localSliceB64) {
+          fullStageOpts.payloadRef = await stageUdpPayload(fullStageOpts.cacheKey, localSliceB64, ac.signal);
+        }
+      }
 
       const deliveredCountries = [];
       let totalGlobalBytes = 0;
@@ -2241,6 +2497,11 @@
       let completedTargets = 0;
       let globalFinished = !wantGlobal;
       let lastWasmBeamAt = 0;
+      let lastWasmLocalAt = 0;
+      let pendingWasmLoopbackRounds = 0;
+      let pendingWasmFieldPulses = 0;
+      let pendingWasmLocalBytes = 0;
+      let lastPendingLocalLabel = null;
 
       const totalCombinedBytes = () => totalGlobalBytes + totalLoopbackBytes + totalFieldBytes;
       const computeThroughput = () => {
@@ -2264,6 +2525,7 @@
           }
           totalGlobalBytes += countryBytes;
           activeBroadcast.deliveredCodes.push(target.code);
+          activeBroadcast.deliveredTargets.push(target);
           activeBroadcast.recentTargets.push({
             code: target.code,
             name_zh: target.name_zh,
@@ -2286,8 +2548,10 @@
         activeBroadcast.currentTarget = target;
         activeBroadcast.currentTargetLabel = formatTargetLocationLine(target, transport);
 
+        const hiddenBg = isTabHiddenOrBackground();
+        const unfocusedVis = !hiddenBg && (hostState.focused === false || hostState.windowActive === false || hostFocusRelinquished);
         const highRate = (runParams.global_concurrency >= 6 && runParams.country_dwell_ms < 220);
-        const minGapMs = highRate ? 115 : 0;
+        const minGapMs = hiddenBg ? 1000 : (unfocusedVis ? 300 : (highRate ? 120 : 100));
         const shouldDispatchWasm =
           completedTargets === 1 ||
           completedTargets >= targets.length ||
@@ -2304,9 +2568,43 @@
             throughput_bps: throughputBps,
             country_code: target.code,
             beam_duration_ms: computeBeamDurationMs(),
+            want_scene: !isSceneBlocked(),
           });
+        } else if (hiddenBg) {
+          wasmSyncDirtyWhileHidden = true;
         }
         scheduleHudLiteUpdate(false);
+      };
+
+      const flushPendingLocalWasm = (force = false) => {
+        if (!wasm || !lastVm) return;
+        if (pendingWasmLoopbackRounds === 0 && pendingWasmFieldPulses === 0 && pendingWasmLocalBytes === 0) return;
+        const nowTs = performance.now();
+        const hiddenBg = isTabHiddenOrBackground();
+        const unfocusedVis = !hiddenBg && (hostState.focused === false || hostState.windowActive === false || hostFocusRelinquished);
+        const minGapMs = hiddenBg ? 1000 : (unfocusedVis ? 333 : 250);
+        if (!force && (nowTs - lastWasmLocalAt) < minGapMs) {
+          if (hiddenBg) wasmSyncDirtyWhileHidden = true;
+          return;
+        }
+        lastWasmLocalAt = nowTs;
+        const roundsOut = pendingWasmLoopbackRounds;
+        const pulsesOut = pendingWasmFieldPulses;
+        const bytesOut = pendingWasmLocalBytes;
+        const lblOut = lastPendingLocalLabel;
+        pendingWasmLoopbackRounds = 0;
+        pendingWasmFieldPulses = 0;
+        pendingWasmLocalBytes = 0;
+        dispatchLite({
+          type: 'transfer_local_progress',
+          session_id: sessionId,
+          loopback_rounds: roundsOut,
+          field_pulses: pulsesOut,
+          bytes_delta: bytesOut,
+          throughput_bps: computeThroughput(),
+          label: lblOut || null,
+          want_scene: !isSceneBlocked(),
+        });
       };
 
       const recordLocalTick = (roundsDelta, pulsesDelta, bytesDelta, endpointLabel) => {
@@ -2324,17 +2622,11 @@
           }
           activeBroadcast.currentTargetLabel = epParts.join('  |  ') || endpointLabel || '';
         }
-        if (wasm && lastVm) {
-          dispatchLite({
-            type: 'transfer_local_progress',
-            session_id: sessionId,
-            loopback_rounds: roundsDelta,
-            field_pulses: pulsesDelta,
-            bytes_delta: bytesDelta,
-            throughput_bps: throughputBps,
-            label: endpointLabel || null,
-          });
-        }
+        pendingWasmLoopbackRounds += roundsDelta;
+        pendingWasmFieldPulses += pulsesDelta;
+        pendingWasmLocalBytes += bytesDelta;
+        lastPendingLocalLabel = endpointLabel || lastPendingLocalLabel;
+        flushPendingLocalWasm(false);
         scheduleHudLiteUpdate(false);
       };
 
@@ -2342,12 +2634,18 @@
 
       if (wantGlobal) {
         channelTasks.push((async () => {
-          const sendOneBurstToCountry = async (target, idx) => {
+          let sendBatchUnsupported = false;
+
+          const sendOneBurstToCountry = async (target, idx, repeatCount = 1) => {
             let burstBytes = 0;
             if (transport === 'udp_direct') {
               if (isSmallFullPayload) {
                 try {
-                  const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal);
+                  const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal, {
+                    cacheKey: fullStageOpts.cacheKey,
+                    payloadRef: fullStageOpts.payloadRef,
+                    repeatCount,
+                  });
                   burstBytes = res.bytesSent;
                 } catch (err) {
                   if (err && err.name === 'AbortError') throw err;
@@ -2410,41 +2708,51 @@
             if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
             const target = targets[idx];
             const countryStart = performance.now();
-            if ((runParams.global_concurrency || 1) <= 2) {
+            if ((runParams.global_concurrency || 1) <= 2 && !isTabHiddenOrBackground()) {
               activeBroadcast.currentTarget = target;
               activeBroadcast.currentTargetLabel = formatTargetLocationLine(target, transport);
               scheduleHudLiteUpdate(false);
             }
 
-            const firstBytes = await sendOneBurstToCountry(target, idx);
+            // For native UDP small payloads, collapse `1 + sustain_bursts` into a single RPC via `repeatCount`.
+            const canCollapseRepeat = (transport === 'udp_direct' && isSmallFullPayload);
+            const dwellMsInit = Number(runParams.country_dwell_ms) || 0;
+            const maxSustainInit = Number(runParams.sustain_bursts) || 0;
+            const collapsedRepeat = (canCollapseRepeat && dwellMsInit > 0 && maxSustainInit > 0)
+              ? Math.max(1, Math.min(8, 1 + maxSustainInit))
+              : 1;
+
+            const firstBytes = await sendOneBurstToCountry(target, idx, collapsedRepeat);
             recordCountryDelivery(target, firstBytes);
 
-            let sustainBursts = 0;
-            while (!ac.signal.aborted && firstBytes > 0) {
-              const dwellMs = Number(runParams.country_dwell_ms) || 0;
-              const maxSustain = Number(runParams.sustain_bursts) || 0;
-              if (dwellMs <= 0 || maxSustain <= 0 || sustainBursts >= maxSustain) break;
-              const elapsed = performance.now() - countryStart;
-              if (elapsed >= Math.max(0, dwellMs - 140)) break;
-              const sustainStep = Math.max(90, Math.min(560, Math.round(dwellMs / (maxSustain + 1))));
-              const waitMs = Math.min(sustainStep, Math.max(70, dwellMs - elapsed - 90));
-              await sleepAbortable(waitMs, ac.signal);
-              if (ac.signal.aborted) break;
-              if ((Number(runParams.country_dwell_ms) || 0) <= 0 || sustainBursts >= (Number(runParams.sustain_bursts) || 0)) break;
-              const extraBytes = await sendOneBurstToCountry(target, idx + sustainBursts + 1);
-              sustainBursts += 1;
-              if (extraBytes > 0) {
-                totalGlobalBytes += extraBytes;
-                const combined = totalCombinedBytes();
-                const throughputBps = computeThroughput();
-                activeBroadcast.uploadedBytes = combined;
-                activeBroadcast.speedBps = throughputBps;
-                if (activeBroadcast.recentTargets.length > 0) {
-                  activeBroadcast.recentTargets[activeBroadcast.recentTargets.length - 1].ts = performance.now();
+            if (!canCollapseRepeat) {
+              let sustainBursts = 0;
+              while (!ac.signal.aborted && firstBytes > 0) {
+                const dwellMs = Number(runParams.country_dwell_ms) || 0;
+                const maxSustain = Number(runParams.sustain_bursts) || 0;
+                if (dwellMs <= 0 || maxSustain <= 0 || sustainBursts >= maxSustain) break;
+                const elapsed = performance.now() - countryStart;
+                if (elapsed >= Math.max(0, dwellMs - 140)) break;
+                const sustainStep = Math.max(90, Math.min(560, Math.round(dwellMs / (maxSustain + 1))));
+                const waitMs = Math.min(sustainStep, Math.max(70, dwellMs - elapsed - 90));
+                await sleepAbortable(waitMs, ac.signal);
+                if (ac.signal.aborted) break;
+                if ((Number(runParams.country_dwell_ms) || 0) <= 0 || sustainBursts >= (Number(runParams.sustain_bursts) || 0)) break;
+                const extraBytes = await sendOneBurstToCountry(target, idx + sustainBursts + 1, 1);
+                sustainBursts += 1;
+                if (extraBytes > 0) {
+                  totalGlobalBytes += extraBytes;
+                  const combined = totalCombinedBytes();
+                  const throughputBps = computeThroughput();
+                  activeBroadcast.uploadedBytes = combined;
+                  activeBroadcast.speedBps = throughputBps;
+                  if (activeBroadcast.recentTargets.length > 0) {
+                    activeBroadcast.recentTargets[activeBroadcast.recentTargets.length - 1].ts = performance.now();
+                  }
+                  scheduleHudLiteUpdate(false);
+                } else {
+                  break;
                 }
-                scheduleHudLiteUpdate(false);
-              } else {
-                break;
               }
             }
 
@@ -2455,8 +2763,56 @@
             }
           };
 
+          const processCountryBatch = async (batchStartIdx, batchCount) => {
+            if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+            const batch = targets.slice(batchStartIdx, batchStartIdx + batchCount);
+            if (!batch.length) return;
+            const batchStart = performance.now();
+            const dwellMs = Number(runParams.country_dwell_ms) || 0;
+            const maxSustain = Number(runParams.sustain_bursts) || 0;
+            const repeatCount = (dwellMs > 0 && maxSustain > 0)
+              ? Math.max(1, Math.min(8, 1 + maxSustain))
+              : 1;
+            let results = null;
+            if (!sendBatchUnsupported) {
+              try {
+                results = await sendBatchViaUdpDirect(batch, cachedFullB64, ac.signal, {
+                  cacheKey: fullStageOpts.cacheKey,
+                  payloadRef: fullStageOpts.payloadRef,
+                  repeatCount,
+                });
+              } catch (err) {
+                if (isAbortError(err) || ac.signal.aborted) throw err;
+                if (isMethodNotFoundError(err)) {
+                  sendBatchUnsupported = true;
+                }
+              }
+            }
+            if (Array.isArray(results)) {
+              for (let i = 0; i < results.length; i++) {
+                recordCountryDelivery(results[i].target, results[i].bytesSent);
+              }
+            } else {
+              for (let i = 0; i < batch.length; i++) {
+                if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+                const sent = await sendOneBurstToCountry(batch[i], batchStartIdx + i, repeatCount);
+                recordCountryDelivery(batch[i], sent);
+              }
+            }
+            const dwellFinal = Number(runParams.country_dwell_ms) || 0;
+            if (dwellFinal > 0 && !ac.signal.aborted) {
+              const targetConc = Math.max(1, Math.min(24, Number(runParams.global_concurrency) || 2));
+              const batchDwell = Math.round((dwellFinal * batch.length) / Math.min(batch.length, targetConc));
+              const remaining = batchDwell - (performance.now() - batchStart);
+              if (remaining > 45) {
+                await sleepAbortable(remaining, ac.signal);
+              }
+            }
+          };
+
           try {
-            // Dynamic concurrent planetary sweep: honors live gear / concurrency changes mid-broadcast.
+            // Dynamic concurrent planetary sweep: honors live gear / concurrency changes mid-broadcast,
+            // and batches multiple countries into single `net.udp.sendBatch` RPCs when hidden or in turbo mode.
             let nextIdx = 0;
             let activeWorkers = 0;
             let firstError = null;
@@ -2474,10 +2830,32 @@
                   return;
                 }
                 const targetConc = Math.max(1, Math.min(24, Number(runParams.global_concurrency) || 2));
-                while (activeWorkers < targetConc && nextIdx < targets.length && !firstError && !ac.signal.aborted) {
-                  const idx = nextIdx++;
+                const useBatchMode = (
+                  transport === 'udp_direct' &&
+                  isSmallFullPayload &&
+                  !sendBatchUnsupported &&
+                  targets.length > 1 &&
+                  (isTabHiddenOrBackground() || (Number(runParams.country_dwell_ms) || 0) === 0)
+                );
+                const maxConcurrentTasks = useBatchMode
+                  ? (isTabHiddenOrBackground() ? 1 : Math.max(1, Math.min(4, Math.ceil(targetConc / 4))))
+                  : targetConc;
+                while (activeWorkers < maxConcurrentTasks && nextIdx < targets.length && !firstError && !ac.signal.aborted) {
+                  const idx = nextIdx;
+                  let taskPromise;
+                  if (useBatchMode) {
+                    const desiredBatch = isTabHiddenOrBackground()
+                      ? Math.min(8, Math.max(2, targetConc * 2))
+                      : Math.min(8, Math.max(2, Math.ceil(targetConc / 2)));
+                    const count = Math.min(desiredBatch, targets.length - idx);
+                    nextIdx += count;
+                    taskPromise = processCountryBatch(idx, count);
+                  } else {
+                    nextIdx += 1;
+                    taskPromise = processCountry(idx);
+                  }
                   activeWorkers += 1;
-                  processCountry(idx)
+                  taskPromise
                     .catch(err => {
                       if (!firstError) firstError = err;
                     })
@@ -2509,8 +2887,10 @@
           while (!ac.signal.aborted) {
             const targetBursts = Math.max(1, Math.min(64, Number(runParams.wheel_standalone_bursts) || 4));
             if (wantGlobal ? (globalFinished && bursts > 0) : (bursts >= targetBursts)) break;
-            const burstRounds = Math.max(1, Math.min(32, Number(runParams.wheel_rounds_per_burst) || 4));
-            const res = await sendLocalPrayerWheelBurst(localSliceBytes, localSliceB64, burstRounds, ac.signal);
+            const baseRounds = Math.max(1, Math.min(32, Number(runParams.wheel_rounds_per_burst) || 4));
+            const hiddenCoarsen = isTabHiddenOrBackground() && wantGlobal && baseRounds <= 16;
+            const burstRounds = hiddenCoarsen ? Math.min(32, baseRounds * 2) : baseRounds;
+            const res = await sendLocalPrayerWheelBurst(localSliceBytes, localSliceB64, burstRounds, ac.signal, localStageOpts);
             bursts += 1;
             if (res && res.ok && res.bytesReceived > 0) {
               lastLoopbackTransport = res.transport || lastLoopbackTransport;
@@ -2523,7 +2903,8 @@
             }
             if (wantGlobal && globalFinished) break;
             if (!wantGlobal && bursts >= Math.max(1, Math.min(64, Number(runParams.wheel_standalone_bursts) || 4))) break;
-            const waitMs = Math.max(50, Math.min(5000, Number(runParams.wheel_interval_ms) || 450));
+            const baseWaitMs = Math.max(50, Math.min(5000, Number(runParams.wheel_interval_ms) || 450));
+            const waitMs = hiddenCoarsen ? Math.min(5000, baseWaitMs * 2) : baseWaitMs;
             await sleepAbortable(waitMs, ac.signal);
           }
         })());
@@ -2535,7 +2916,7 @@
           while (!ac.signal.aborted) {
             const targetPulses = Math.max(1, Math.min(64, Number(runParams.field_standalone_pulses) || 6));
             if (wantGlobal ? (globalFinished && pulses > 0) : (pulses >= targetPulses)) break;
-            const res = await sendLocalFieldEnergyPulse(localSliceBytes, localSliceB64, src.title, pulses + 1, ac.signal);
+            const res = await sendLocalFieldEnergyPulse(localSliceBytes, localSliceB64, src.title, pulses + 1, ac.signal, localStageOpts);
             pulses += 1;
             if (res && res.ok && res.bytesSent > 0) {
               lastFieldTransport = res.transport || lastFieldTransport;
@@ -2563,6 +2944,8 @@
         }
         throw taskErr;
       }
+
+      flushPendingLocalWasm(true);
 
       const verifiedBytes = totalCombinedBytes();
       const deliveredCount = deliveredCountries.length;
@@ -2608,6 +2991,7 @@
             target_countries: targetCountries,
             loopback_rounds: totalLoopbackRounds,
             field_pulses: totalFieldPulses,
+            include_leaderboard: !!(lastVm && lastVm.is_leaderboard_open),
           }),
         });
         if (syncRes.ok && syncRes.data) {
@@ -2717,11 +3101,12 @@
           total_transfer_count: totalTransferCount,
           leaderboard: nextLeaderboard,
         });
+      } else {
+        forceHudRefresh();
       }
       if (!isContinuation || !shouldContinueLoop) {
         showDirectToast(activeBroadcast.receiptText, 4200);
       }
-      forceHudRefresh();
       return {
         ok: true,
         verified: true,
@@ -2795,10 +3180,11 @@
         }, delayMs);
         if (wasm && lastVm) {
           dispatch({ type: 'transfer_failed', session_id: sessionId, error: recoveryNotice });
-          dispatch({ type: 'clear_toast' });
+          clearToastLite();
+        } else {
+          forceHudRefresh();
         }
         showDirectToast(recoveryNotice, 4000);
-        forceHudRefresh();
         return {
           ok: false,
           recovering: true,
@@ -2815,9 +3201,10 @@
       activeBroadcast.errorText = errMsg;
       if (wasm && lastVm) {
         dispatch({ type: 'transfer_failed', session_id: sessionId, error: errMsg });
+      } else {
+        forceHudRefresh();
       }
       showDirectToast(`发送失败: ${errMsg}`, 4000);
-      forceHudRefresh();
       return { ok: false, error: errMsg };
     }
   }
@@ -3106,6 +3493,11 @@
     blurFilterCount: 0,
     globeDrawImageCalls: 0,
     globeLutRebuilds: 0,
+    globePutImageDataCount: 0,
+    pillCacheRebuilds: 0,
+    hudDomWriteCount: 0,
+    ipcCallCount: 0,
+    ipcPayloadBytes: 0,
     lastPayloadBytes: 0,
     totalPayloadBytes: 0,
     schedulerIntervalMs: 0,
@@ -3238,6 +3630,13 @@
   let pendingHudLite = false;
   let pendingHudForceReport = false;
   let coalescedFrameTimerId = null;
+  let coalescedFrameDueAt = 0;
+  let lastScenePaintAt = 0;
+  let hudDirtyWhileHidden = false;
+  let hudFullRebuildDirtyWhileHidden = false;
+  let wasmSyncDirtyWhileHidden = false;
+  let suppressHudRenderDepth = 0;
+  let hudRenderDirtyWhileSuppressed = false;
   const FRAME_COALESCE_MS = 16;
   const reducedMotionQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
   const isReducedMotion = () => !!(reducedMotionQuery && reducedMotionQuery.matches);
@@ -3252,17 +3651,22 @@
   };
   if (hostState.focused === false) hostFocusRelinquished = true;
 
-  function syncBodyPerfClasses() {
-    if (!document.body) return;
-    const paused = !!(
+  function isTabHiddenOrBackground() {
+    return !!(
       document.hidden
       || hostState.visible === false
       || hostState.occluded
       || hostState.powerMode === 'suspended'
       || hostState.powerMode === 'background_active'
-      || isModalOpen(lastVm)
     );
+  }
+
+  function syncBodyPerfClasses() {
+    if (!document.body) return;
+    const paused = isTabHiddenOrBackground() || isModalOpen(lastVm);
+    const isUnfocused = hostState.focused === false || hostState.windowActive === false || hostFocusRelinquished;
     document.body.classList.toggle('is-hidden', paused);
+    document.body.classList.toggle('is-unfocused', !paused && isUnfocused);
     document.body.classList.toggle('is-scrolling', isUserScrolling);
   }
 
@@ -3504,6 +3908,41 @@
     g.beginPath(); g.arc(cx, headY - 12, 2.6, 0, 6.2831853); g.fillStyle = '#FFFDF0'; g.fill();
     return c;
   }
+  function makePrayerWheelSprite(size, spinning) {
+    const c = makeOffscreen(size, size), g = c.getContext('2d');
+    if (!g) return c;
+    const mid = size / 2;
+    const baseR = size * (104 / 256);
+    const wheelR = baseR * 1.085;
+    const innerR = baseR * 1.02;
+    const tipR = wheelR + 4.5 * (baseR / 140);
+    g.strokeStyle = spinning ? 'rgba(255,215,107,.58)' : 'rgba(255,215,107,.28)';
+    g.lineWidth = spinning ? 1.5 : 1.0;
+    g.beginPath();
+    g.arc(mid, mid, wheelR, 0, 6.2831853);
+    g.stroke();
+    g.strokeStyle = spinning ? 'rgba(255,240,181,.68)' : 'rgba(255,215,107,.32)';
+    g.lineWidth = spinning ? 1.4 : 1.0;
+    g.beginPath();
+    for (let s = 0; s < 8; s++) {
+      const a = s * (Math.PI / 4);
+      const ca = Math.cos(a), sa = Math.sin(a);
+      g.moveTo(mid + ca * innerR, mid + sa * innerR);
+      g.lineTo(mid + ca * tipR, mid + sa * tipR);
+    }
+    g.stroke();
+    g.fillStyle = spinning ? '#FFF0B5' : 'rgba(255,215,107,.55)';
+    const dotR = spinning ? 2.2 : 1.6;
+    g.beginPath();
+    for (let s = 0; s < 8; s++) {
+      const a = s * (Math.PI / 4);
+      const tx = mid + Math.cos(a) * tipR, ty = mid + Math.sin(a) * tipR;
+      g.moveTo(tx + dotR, ty);
+      g.arc(tx, ty, dotR, 0, 6.2831853);
+    }
+    g.fill();
+    return c;
+  }
   function getSprites() {
     if (spriteBank) return spriteBank;
     spriteBank = {
@@ -3516,17 +3955,19 @@
       globeShade2d: makeGlobeShadeSprite(256, false),
       globeShade3d: makeGlobeShadeSprite(256, true),
       graticule2d: makeGraticule2dSprite(256),
+      wheelSpin: makePrayerWheelSprite(256, true),
+      wheelIdle: makePrayerWheelSprite(256, false),
       buddha2d: makeBuddha2dSprite(),
     };
     return spriteBank;
   }
 
-  // --- Zero-Trig Precomputed LUT Spherical Globe Renderer (replaces 1,360 drawImage/frame) ---
+  // --- Hardware-Accelerated 2D Globe + Quantized LUT 3D Spherical Globe Renderer ---
   const EARTH_W = 512, EARTH_H = 256;
   let earthPixels = null;
   let globeCanvas = null, globeCtx = null, globeImgData = null, globeDst32 = null;
   let globeLutKey = '', globeLutCount = 0, globeLutPix = null, globeLutRow = null, globeLutCol = null;
-  let globeLastRot = NaN, globeLastKey = '';
+  let globeLastRot = NaN, globeLastShiftU = -1, globeLastKey = '';
 
   function bakeEarthTexture(im) {
     if (!im || !im.complete || !im.naturalWidth) return;
@@ -3537,6 +3978,7 @@
       const data = g.getImageData(0, 0, EARTH_W, EARTH_H);
       earthPixels = new Uint32Array(data.data.buffer);
       globeLastRot = NaN;
+      globeLastShiftU = -1;
     } catch (_) {
       earthPixels = null;
     }
@@ -3591,41 +4033,75 @@
     globeLutCol = col.subarray(0, n);
     globeLutCount = n;
     globeLastRot = NaN;
+    globeLastShiftU = -1;
     return key;
   }
 
   function renderGlobeSphere(cx, cy, radius, rotLonDeg, tiltLatDeg, is3d, dpr) {
     const sp = getSprites();
     const x = cx - radius, y = cy - radius, size = radius * 2;
-    if (earthPixels) {
-      const diam = Math.min(260, Math.max(140, Math.round(size * Math.min(dpr, 1.35))));
-      const key = ensureGlobeLut(diam, is3d ? tiltLatDeg : 0);
-      if (globeDst32 && globeLutCount > 0) {
-        if (key !== globeLastKey || isNaN(globeLastRot) || Math.abs(rotLonDeg - globeLastRot) >= 0.06) {
-          const shiftU = Math.round((rotLonDeg / 360) * EARTH_W) & (EARTH_W - 1);
-          const dst = globeDst32, src = earthPixels, pix = globeLutPix, rows = globeLutRow, cols = globeLutCol, cnt = globeLutCount;
-          for (let k = 0; k < cnt; k++) {
-            dst[pix[k]] = src[rows[k] + ((cols[k] + shiftU) & 511)];
-          }
-          globeCtx.putImageData(globeImgData, 0, 0);
-          globeLastRot = rotLonDeg;
-          globeLastKey = key;
-        }
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(cx, cy, Math.max(1, radius - 0.5), 0, 6.2831853);
-        ctx.clip();
-        ctx.drawImage(globeCanvas, x, y, size, size);
-        ctx.restore();
-        perfStats.globeDrawImageCalls += 1;
-      }
-    } else {
+    const earthImg = imgs['earth_texture.jpg'];
+    const earthReady = !!(earthImg && earthImg.complete && earthImg.naturalWidth > 0);
+    if (!is3d && earthReady) {
+      // 2D mode: hardware-accelerated 1-2 drawImage equirectangular blit (0 pixel loop, 0 putImageData!).
+      const iw = earthImg.naturalWidth, ih = earthImg.naturalHeight;
+      const normLon = (((rotLonDeg + 180) % 360) + 360) % 360;
+      const uCenter = normLon / 360;
+      const uSpan = 0.5;
+      const u0 = (((uCenter - uSpan * 0.5) % 1) + 1) % 1;
       ctx.save();
-      ctx.beginPath(); ctx.arc(cx, cy, radius, 0, 6.2831853); ctx.clip();
-      const fb = ctx.createRadialGradient(cx - radius * 0.2, cy - radius * 0.2, 0, cx, cy, radius * 1.15);
-      fb.addColorStop(0, '#2D9FDB'); fb.addColorStop(0.6, '#166A9A'); fb.addColorStop(1, '#0A2552');
-      ctx.fillStyle = fb; ctx.fillRect(x, y, size, size);
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.max(1, radius - 0.5), 0, 6.2831853);
+      ctx.clip();
+      if (u0 + uSpan <= 1.0) {
+        ctx.drawImage(earthImg, u0 * iw, 0, uSpan * iw, ih, x, y, size, size);
+        perfStats.globeDrawImageCalls += 1;
+      } else {
+        const firstU = Math.max(1 / 1024, 1.0 - u0);
+        const firstRatio = Math.max(0, Math.min(1, firstU / uSpan));
+        const secondU = Math.max(1 / 1024, uSpan - firstU);
+        ctx.drawImage(earthImg, u0 * iw, 0, firstU * iw, ih, x, y, size * firstRatio + 0.75, size);
+        ctx.drawImage(earthImg, 0, 0, secondU * iw, ih, x + size * firstRatio, y, size * (1 - firstRatio), size);
+        perfStats.globeDrawImageCalls += 2;
+      }
       ctx.restore();
+    } else {
+      if (is3d && !earthPixels && earthReady) {
+        bakeEarthTexture(earthImg);
+      }
+      if (earthPixels) {
+        // 3D mode: capped <=192px LUT + integer texel-shift quantization (skip putImageData when unchanged).
+        const diam = Math.min(192, Math.max(128, Math.round(size * Math.min(dpr, 1.25))));
+        const key = ensureGlobeLut(diam, is3d ? tiltLatDeg : 0);
+        if (globeDst32 && globeLutCount > 0) {
+          const shiftU = Math.round((rotLonDeg / 360) * EARTH_W) & (EARTH_W - 1);
+          if (key !== globeLastKey || shiftU !== globeLastShiftU) {
+            const dst = globeDst32, src = earthPixels, pix = globeLutPix, rows = globeLutRow, cols = globeLutCol, cnt = globeLutCount;
+            for (let k = 0; k < cnt; k++) {
+              dst[pix[k]] = src[rows[k] + ((cols[k] + shiftU) & 511)];
+            }
+            globeCtx.putImageData(globeImgData, 0, 0);
+            perfStats.globePutImageDataCount += 1;
+            globeLastRot = rotLonDeg;
+            globeLastShiftU = shiftU;
+            globeLastKey = key;
+          }
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, Math.max(1, radius - 0.5), 0, 6.2831853);
+          ctx.clip();
+          ctx.drawImage(globeCanvas, x, y, size, size);
+          ctx.restore();
+          perfStats.globeDrawImageCalls += 1;
+        }
+      } else {
+        ctx.save();
+        ctx.beginPath(); ctx.arc(cx, cy, radius, 0, 6.2831853); ctx.clip();
+        const fb = ctx.createRadialGradient(cx - radius * 0.2, cy - radius * 0.2, 0, cx, cy, radius * 1.15);
+        fb.addColorStop(0, '#2D9FDB'); fb.addColorStop(0.6, '#166A9A'); fb.addColorStop(1, '#0A2552');
+        ctx.fillStyle = fb; ctx.fillRect(x, y, size, size);
+        ctx.restore();
+      }
     }
     ctx.drawImage(is3d ? sp.globeShade3d : sp.globeShade2d, x - 2, y - 2, size + 4, size + 4);
     if (!is3d) {
@@ -3675,7 +4151,15 @@
   // --- Cached Static Background Canvases (rebuilt ONLY on resize/mode/image-load) ---
   let homeBgCanvas = null, homeBgKey = '';
   let zenBgCanvas = null, zenBgKey = '';
-  function invalidateBgCaches() { homeBgKey = ''; zenBgKey = ''; }
+  let pillTagCache = { key: '', canvas: null, cssW: 0, cssH: 0, pw: 0, ph: 20, pad: 2 };
+  const REACHED_BUCKET_COLORS = [
+    'rgba(255,222,128,.44)',
+    'rgba(255,222,128,.68)',
+    'rgba(255,222,128,.92)',
+  ];
+  const reachedBucketX = [[], [], []];
+  const reachedBucketY = [[], [], []];
+  function invalidateBgCaches() { homeBgKey = ''; zenBgKey = ''; pillTagCache.key = ''; }
 
   function ensureHomeBg(w, hPx, dpr, cx, cy, radius) {
     const im = imgs['home_world_lightfield.webp'];
@@ -3775,8 +4259,12 @@
     const im = new Image();
     im.decoding = 'async';
     im.onload = () => {
-      if (n === 'earth_texture.jpg') bakeEarthTexture(im);
-      else invalidateBgCaches();
+      if (n === 'earth_texture.jpg') {
+        earthPixels = null;
+        globeLastShiftU = -1;
+      } else {
+        invalidateBgCaches();
+      }
       if (wasm && lastVm) scheduleSceneFrame(null, true);
     };
     im.src = resolveAssetUrl('assets/' + n, '/api/v1/fabushi-miniapp/assets/' + n);
@@ -3812,37 +4300,62 @@
     return { x: f.cx + f.radius * x0, y: f.cy - f.radius * y1, z: z1 };
   }
 
-  function drawGlobePillTag(x, y, text, accent) {
+  function drawGlobePillTag(x, y, text, accent, dprArg) {
     if (!ctx || !text) return;
-    ctx.save();
-    ctx.font = '600 11px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif';
-    const tw = ctx.measureText(text).width;
-    const pw = tw + 14, ph = 20;
-    const px = Math.max(8, Math.min(Math.max(8, viewW - pw - 8), x - pw * 0.5));
-    const py = Math.max(48, y - ph - 8);
-    const r = 10;
-    ctx.beginPath();
-    ctx.moveTo(px + r, py);
-    ctx.arcTo(px + pw, py, px + pw, py + ph, r);
-    ctx.arcTo(px + pw, py + ph, px, py + ph, r);
-    ctx.arcTo(px, py + ph, px, py, r);
-    ctx.arcTo(px, py, px + pw, py, r);
-    ctx.closePath();
-    ctx.fillStyle = accent ? 'rgba(14,20,36,.88)' : 'rgba(10,14,26,.78)';
-    ctx.fill();
-    ctx.strokeStyle = accent ? 'rgba(255,215,107,.75)' : 'rgba(255,215,107,.38)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = accent ? '#FFF0B5' : '#FFFFFF';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, px + pw * 0.5, py + ph * 0.5 + 0.5);
-    ctx.restore();
+    const dpr = dprArg || currentCanvasDpr();
+    const key = `${accent ? 1 : 0}:${dpr}:${text}`;
+    if (pillTagCache.key !== key || !pillTagCache.canvas) {
+      perfStats.pillCacheRebuilds += 1;
+      const font = '600 11px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif';
+      const pad = 2, ph = 20;
+      let tw = text.length * 10;
+      const scratch = makeOffscreen(4, 4);
+      const sg = scratch.getContext('2d');
+      if (sg && typeof sg.measureText === 'function') {
+        sg.font = font;
+        tw = sg.measureText(text).width;
+      } else if (typeof ctx.measureText === 'function') {
+        ctx.save();
+        ctx.font = font;
+        tw = ctx.measureText(text).width;
+        ctx.restore();
+      }
+      const pw = Math.ceil(tw + 14);
+      const cw = pw + pad * 2, ch = ph + pad * 2;
+      const off = makeOffscreen(cw * dpr, ch * dpr);
+      const g = off.getContext('2d');
+      if (g) {
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const r = 10;
+        g.beginPath();
+        g.moveTo(pad + r, pad);
+        g.arcTo(pad + pw, pad, pad + pw, pad + ph, r);
+        g.arcTo(pad + pw, pad + ph, pad, pad + ph, r);
+        g.arcTo(pad, pad + ph, pad, pad, r);
+        g.arcTo(pad, pad, pad + pw, pad, r);
+        g.closePath();
+        g.fillStyle = accent ? 'rgba(14,20,36,.88)' : 'rgba(10,14,26,.78)';
+        g.fill();
+        g.strokeStyle = accent ? 'rgba(255,215,107,.75)' : 'rgba(255,215,107,.38)';
+        g.lineWidth = 1;
+        g.stroke();
+        g.font = font;
+        g.fillStyle = accent ? '#FFF0B5' : '#FFFFFF';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillText(text, pad + pw * 0.5, pad + ph * 0.5 + 0.5);
+      }
+      pillTagCache = { key, canvas: off, cssW: cw, cssH: ch, pw, ph, pad };
+    }
+    const px = Math.max(8, Math.min(Math.max(8, viewW - pillTagCache.pw - 8), x - pillTagCache.pw * 0.5));
+    const py = Math.max(48, y - pillTagCache.ph - 8);
+    ctx.drawImage(pillTagCache.canvas, px - pillTagCache.pad, py - pillTagCache.pad, pillTagCache.cssW, pillTagCache.cssH);
   }
 
   function renderHomeFrameLite(f) {
     if (!ctx || !f || f.w <= 0 || f.h <= 0) return;
     if (canvas.style.visibility === 'hidden') canvas.style.visibility = 'visible';
+    lastScenePaintAt = performance.now();
     const dpr = prepareMainCanvas(f.w, f.h);
     const sp = getSprites();
     perfStats.drawCount += 1;
@@ -3890,56 +4403,72 @@
       ctx.restore();
     }
 
-    // Local Prayer Wheel sacred 8-spoke golden orbit ring (spins continuously while active)
+    // Local Prayer Wheel sacred 8-spoke golden orbit ring (single rotated pre-baked sprite = 1 drawImage!)
     const wheelModeActive = !!(lastVm && lastVm.is_local_loopback_enabled) || !!(activeBroadcast.running && activeBroadcast.loopbackEnabled);
     if (wheelModeActive) {
       const spinning = !!(activeBroadcast.running && activeBroadcast.loopbackEnabled);
-      const wheelR = f.radius * 1.085;
       const wheelAng = spinning ? (f.time_s * 1.65) : 0.39;
+      const sprHalf = (f.radius / 104) * 128;
       ctx.save();
-      ctx.strokeStyle = spinning ? 'rgba(255,215,107,.58)' : 'rgba(255,215,107,.28)';
-      ctx.lineWidth = spinning ? 1.5 : 1.0;
-      ctx.beginPath();
-      ctx.arc(f.cx, f.cy, wheelR, 0, 6.2831853);
-      ctx.stroke();
-      for (let s = 0; s < 8; s++) {
-        const a = wheelAng + s * (Math.PI / 4);
-        const x1 = f.cx + Math.cos(a) * (f.radius * 1.02);
-        const y1 = f.cy + Math.sin(a) * (f.radius * 1.02);
-        const x2 = f.cx + Math.cos(a) * (wheelR + 4.5);
-        const y2 = f.cy + Math.sin(a) * (wheelR + 4.5);
-        ctx.strokeStyle = spinning ? 'rgba(255,240,181,.68)' : 'rgba(255,215,107,.32)';
-        ctx.lineWidth = spinning ? 1.4 : 1.0;
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.stroke();
-        ctx.fillStyle = spinning ? '#FFF0B5' : 'rgba(255,215,107,.55)';
-        ctx.beginPath();
-        ctx.arc(x2, y2, spinning ? 2.2 : 1.6, 0, 6.2831853);
-        ctx.fill();
-      }
+      ctx.translate(f.cx, f.cy);
+      ctx.rotate(wheelAng);
+      ctx.drawImage(spinning ? sp.wheelSpin : sp.wheelIdle, -sprHalf, -sprHalf, sprHalf * 2, sprHalf * 2);
       ctx.restore();
     }
 
-    // Illuminate reached countries on the globe so users see global coverage spreading across Earth
-    const reachedList = (activeBroadcast.deliveredCodes && activeBroadcast.deliveredCodes.length > 0)
-      ? activeBroadcast.deliveredCodes
-      : (activeBroadcast.deliveredNodes || []);
-    if (reachedList.length > 0 && globalTargetsByCode.size > 0) {
-      ctx.save();
-      for (let i = 0; i < reachedList.length; i++) {
-        const t = globalTargetsByCode.get(String(reachedList[i] || '').toUpperCase());
+    // Illuminate reached countries on the globe: pre-resolved trig + 3 alpha buckets (<=3 ctx.fill() calls total!)
+    let targetObjs = activeBroadcast.deliveredTargets;
+    if ((!targetObjs || targetObjs.length === 0) && activeBroadcast.deliveredNodes && activeBroadcast.deliveredNodes.length > 0 && globalTargetsByCode.size > 0) {
+      targetObjs = [];
+      for (let i = 0; i < activeBroadcast.deliveredNodes.length; i++) {
+        const t = globalTargetsByCode.get(String(activeBroadcast.deliveredNodes[i] || '').toUpperCase());
+        if (t) targetObjs.push(t);
+      }
+      activeBroadcast.deliveredTargets = targetObjs;
+    }
+    if (targetObjs && targetObjs.length > 0) {
+      reachedBucketX[0].length = 0; reachedBucketY[0].length = 0;
+      reachedBucketX[1].length = 0; reachedBucketY[1].length = 0;
+      reachedBucketX[2].length = 0; reachedBucketY[2].length = 0;
+      const DEG2RAD = Math.PI / 180;
+      const rotLon = f.rot_lon_deg || 0;
+      const is3d = !!f.is_3d;
+      const tiltRad = is3d ? ((f.tilt_lat_deg || 0) * DEG2RAD) : 0;
+      const cosT = is3d ? Math.cos(tiltRad) : 1;
+      const sinT = is3d ? Math.sin(tiltRad) : 0;
+      const gcx = f.cx, gcy = f.cy, grad = f.radius;
+      for (let i = 0; i < targetObjs.length; i++) {
+        const t = targetObjs[i];
         if (!t) continue;
-        const p = projectLatLngOnGlobe(t.lat, t.lng, f);
-        if (p.z < 0.04) continue;
-        const alpha = 0.32 + Math.min(0.62, p.z * 0.66);
-        ctx.fillStyle = `rgba(255,222,128,${alpha.toFixed(2)})`;
+        const lngVal = t._lng !== undefined ? t._lng : (Number(t.lng) || 0);
+        let relDeg = (lngVal - rotLon + 540) % 360;
+        if (relDeg < 0) relDeg += 360;
+        const rel = (relDeg - 180) * DEG2RAD;
+        const cl = t._cosLat !== undefined ? t._cosLat : Math.cos((Number(t.lat) || 0) * DEG2RAD);
+        const sl = t._sinLat !== undefined ? t._sinLat : Math.sin((Number(t.lat) || 0) * DEG2RAD);
+        const x0 = cl * Math.sin(rel);
+        const z0 = cl * Math.cos(rel);
+        const y1 = is3d ? (sl * cosT - z0 * sinT) : sl;
+        const z1 = is3d ? (sl * sinT + z0 * cosT) : z0;
+        if (z1 < 0.04) continue;
+        const b = z1 < 0.35 ? 0 : (z1 < 0.70 ? 1 : 2);
+        reachedBucketX[b].push(gcx + grad * x0);
+        reachedBucketY[b].push(gcy - grad * y1);
+      }
+      for (let b = 0; b < 3; b++) {
+        const xs = reachedBucketX[b];
+        const len = xs.length;
+        if (len === 0) continue;
+        const ys = reachedBucketY[b];
+        ctx.fillStyle = REACHED_BUCKET_COLORS[b];
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 2.0, 0, 6.2831853);
+        for (let k = 0; k < len; k++) {
+          const px = xs[k], py = ys[k];
+          ctx.moveTo(px + 2.0, py);
+          ctx.arc(px, py, 2.0, 0, 6.2831853);
+        }
         ctx.fill();
       }
-      ctx.restore();
     }
 
     // Subtle tilted celestial orbital hairline + 4 luminous stardust pearls (zero clunky shuttlecock shapes)
@@ -3951,6 +4480,7 @@
     ctx.beginPath();
     ctx.ellipse(0, 0, f.radius * 1.19, f.radius * 0.34, 0, 0, 6.2831853);
     ctx.stroke();
+    ctx.fillStyle = '#FFF7D6';
     for (let i = 0; i < 4; i++) {
       const a = f.time_s * 0.24 + i * (Math.PI * 0.5);
       const ox = Math.cos(a) * f.radius * 1.19;
@@ -3959,7 +4489,6 @@
       const sz = 9 + depth * 7;
       ctx.globalAlpha = 0.28 + depth * 0.48;
       ctx.drawImage(sp.glowWarm, ox - sz * 0.5, oy - sz * 0.5, sz, sz);
-      ctx.fillStyle = '#FFF7D6';
       ctx.beginPath();
       ctx.arc(ox, oy, 1.2 + depth * 0.9, 0, 6.2831853);
       ctx.fill();
@@ -3971,14 +4500,24 @@
     if (beams.length > 0) {
       ctx.save();
       ctx.lineCap = 'round';
+      ctx.strokeStyle = 'rgba(255,215,107,.16)';
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
       for (let i = 0; i < beams.length; i++) {
         const b = beams[i];
-        ctx.strokeStyle = 'rgba(255,215,107,.16)';
-        ctx.lineWidth = 4.2;
-        ctx.beginPath(); ctx.moveTo(b.sx, b.sy); ctx.quadraticCurveTo(b.cx, b.cy, b.ex, b.ey); ctx.stroke();
-        ctx.strokeStyle = 'rgba(255,230,150,.36)';
-        ctx.lineWidth = 1.1;
-        ctx.beginPath(); ctx.moveTo(b.sx, b.sy); ctx.quadraticCurveTo(b.cx, b.cy, b.ex, b.ey); ctx.stroke();
+        ctx.moveTo(b.sx, b.sy); ctx.quadraticCurveTo(b.cx, b.cy, b.ex, b.ey);
+      }
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,230,150,.36)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      for (let i = 0; i < beams.length; i++) {
+        const b = beams[i];
+        ctx.moveTo(b.sx, b.sy); ctx.quadraticCurveTo(b.cx, b.cy, b.ex, b.ey);
+      }
+      ctx.stroke();
+      for (let i = 0; i < beams.length; i++) {
+        const b = beams[i];
         const lg = ctx.createLinearGradient(b.tx, b.ty, b.hx, b.hy);
         lg.addColorStop(0, 'rgba(255,215,107,0)');
         lg.addColorStop(0.55, 'rgba(255,222,120,.88)');
@@ -3987,13 +4526,19 @@
         ctx.lineWidth = 2.6;
         ctx.beginPath(); ctx.moveTo(b.tx, b.ty); ctx.lineTo(b.hx, b.hy); ctx.stroke();
         ctx.drawImage(sp.glowWarm, b.hx - 13, b.hy - 13, 26, 26);
-        ctx.fillStyle = '#FFFDF5';
-        ctx.beginPath(); ctx.arc(b.hx, b.hy, 2.4, 0, 6.2831853); ctx.fill();
       }
+      ctx.fillStyle = '#FFFDF5';
+      ctx.beginPath();
+      for (let i = 0; i < beams.length; i++) {
+        const b = beams[i];
+        ctx.moveTo(b.hx + 2.4, b.hy);
+        ctx.arc(b.hx, b.hy, 2.4, 0, 6.2831853);
+      }
+      ctx.fill();
       ctx.restore();
     }
 
-    // Serene active destination beacon + single clean clamped floating pill (no overlapping pill clutter)
+    // Serene active destination beacon + single cached clamped floating pill (0 measureText/fillText steady-state!)
     const recents = activeBroadcast.recentTargets || [];
     if (recents.length > 0 && (activeBroadcast.running || activeBroadcast.status === 'loop_waiting')) {
       const nowPerf = performance.now();
@@ -4025,7 +4570,7 @@
         ctx.globalAlpha = 1;
         if (!pillDrawn && isCurrent) {
           const cap = item.capital && item.capital !== item.name_zh ? ` · ${item.capital}` : '';
-          drawGlobePillTag(p.x, p.y, `📍 ${item.name_zh}${cap}`, true);
+          drawGlobePillTag(p.x, p.y, `📍 ${item.name_zh}${cap}`, true, dpr);
           pillDrawn = true;
         }
       }
@@ -4035,7 +4580,7 @@
       if (activeBroadcast.loopbackEnabled) tagParts.push(`☸️ 转经轮 ${activeBroadcast.loopbackRounds || 0} 圈`);
       if (activeBroadcast.fieldEnabled) tagParts.push(`📡 场能 ${activeBroadcast.fieldPulses || 0} 次`);
       if (tagParts.length > 0) {
-        drawGlobePillTag(f.cx, f.cy - f.radius * 0.62, tagParts.join(' · '), true);
+        drawGlobePillTag(f.cx, f.cy - f.radius * 0.62, tagParts.join(' · '), true, dpr);
       }
     }
   }
@@ -4043,6 +4588,7 @@
   function renderZenFrameLite(f) {
     if (!ctx || !f || f.w <= 0 || f.h <= 0) return;
     if (canvas.style.visibility === 'hidden') canvas.style.visibility = 'visible';
+    lastScenePaintAt = performance.now();
     const dpr = prepareMainCanvas(f.w, f.h);
     const sp = getSprites();
     perfStats.drawCount += 1;
@@ -4240,54 +4786,6 @@
     }
     return applyResult(callStr('fabushi_wasm_dispatch', payload));
   };
-  const applyGrad = (g, rad) => { const cg = rad ? ctx.createRadialGradient(g.fx, g.fy, g.r0, g.cx, g.cy, g.r1) : ctx.createLinearGradient(g.x0, g.y0, g.x1, g.y1); g.stops.forEach(s => cg.addColorStop(s.offset, s.color)); return cg; };
-
-  // Fallback legacy CanvasDrawCmd renderer (still zero software blur & zero 1360-slice drawImage!)
-  function drawCanvas(cmds) {
-    if (!ctx) return;
-    if (lastVm && lastVm.active_tab === 'profile') {
-      canvas.style.visibility = 'hidden';
-      return;
-    }
-    if (canvas.style.visibility === 'hidden') canvas.style.visibility = 'visible';
-    const w = viewW, hPx = viewH;
-    const dpr = prepareMainCanvas(w, hPx);
-    const sp = getSprites();
-    perfStats.drawCount += 1;
-    ctx.fillStyle = '#0B0E14'; ctx.fillRect(0, 0, w, hPx);
-    for (const c of (cmds || [])) {
-      ctx.save(); if (c.alpha != null && c.alpha < 1) ctx.globalAlpha = c.alpha;
-      if (c.cmd === 'draw_background_image') {
-        const im = imgs[c.asset]; if (im && im.complete && im.naturalWidth) { const sc = Math.max(c.w / im.naturalWidth, c.h / im.naturalHeight), dw = im.naturalWidth * sc, dh = im.naturalHeight * sc; ctx.drawImage(im, c.x + (c.w - dw) / 2, c.y + (c.h - dh) / 2, dw, dh); }
-      } else if (c.cmd === 'draw_globe_texture_sphere') {
-        renderGlobeSphere(c.cx, c.cy, c.radius, c.rotation_lon_deg || 0, c.tilt_lat_deg || 0, !!c.is_3d, dpr);
-      } else if (c.cmd === 'draw_linear_rect') {
-        ctx.fillStyle = c.gradient ? applyGrad(c.gradient, false) : (c.fill || '#000'); ctx.beginPath(); if (c.corner_radius > 0 && ctx.roundRect) ctx.roundRect(c.x, c.y, c.w, c.h, c.corner_radius); else ctx.rect(c.x, c.y, c.w, c.h); ctx.fill();
-      } else if (c.cmd === 'draw_radial_circle') { ctx.fillStyle = applyGrad(c.gradient, true); ctx.beginPath(); ctx.arc(c.cx, c.cy, c.r, 0, 6.2831853); ctx.fill();
-      } else if (c.cmd === 'draw_circle') {
-        if (c.blur > 0 && c.fill && !c.stroke) {
-          const rr = c.r + c.blur * 1.4;
-          ctx.drawImage(sp.glowGold, c.cx - rr, c.cy - rr, rr * 2, rr * 2);
-        } else {
-          ctx.beginPath(); ctx.arc(c.cx, c.cy, c.r, 0, 6.2831853); if (c.fill) { ctx.fillStyle = c.fill; ctx.fill(); } if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || 1; ctx.stroke(); }
-        }
-      } else if (c.cmd === 'draw_ellipse') { ctx.beginPath(); ctx.ellipse(c.cx, c.cy, c.rx, c.ry, c.rotation || 0, 0, 6.2831853); if (c.fill) { ctx.fillStyle = c.fill; ctx.fill(); } if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || 1; ctx.stroke(); }
-      } else if (c.cmd === 'draw_line') { if (c.line_cap_round) ctx.lineCap = 'round'; ctx.strokeStyle = c.gradient ? applyGrad(c.gradient, false) : (c.stroke || '#fff'); ctx.lineWidth = c.line_width || 1; ctx.beginPath(); ctx.moveTo(c.x0, c.y0); ctx.lineTo(c.x1, c.y1); ctx.stroke();
-      } else if (c.cmd === 'draw_path') {
-        if (c.line_cap_round) ctx.lineCap = 'round'; ctx.beginPath();
-        for (const op of c.ops) { if (op.op === 'move_to') ctx.moveTo(op.x, op.y); else if (op.op === 'line_to') ctx.lineTo(op.x, op.y); else if (op.op === 'quadratic_to') ctx.quadraticCurveTo(op.cx, op.cy, op.x, op.y); else if (op.op === 'cubic_to') ctx.bezierCurveTo(op.c1x, op.c1y, op.c2x, op.c2y, op.x, op.y); else if (op.op === 'close') ctx.closePath(); }
-        ctx.fillStyle = c.fill_linear ? applyGrad(c.fill_linear, false) : c.fill_radial ? applyGrad(c.fill_radial, true) : (c.fill || 'transparent');
-        if (c.fill_linear || c.fill_radial || c.fill) ctx.fill(); if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || 1; ctx.stroke(); }
-      } else if (c.cmd === 'draw_polygon' && c.points.length > 1) {
-        ctx.beginPath(); ctx.moveTo(c.points[0][0], c.points[0][1]); for (let i = 1; i < c.points.length; i++) ctx.lineTo(c.points[i][0], c.points[i][1]);
-        ctx.closePath(); ctx.fillStyle = c.fill; ctx.fill(); if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || .6; ctx.stroke(); }
-      } else if (c.cmd === 'draw_text') {
-        ctx.font = `${c.bold ? '700 ' : ''}${c.font_size || 12}px sans-serif`; ctx.textAlign = c.align || 'left'; ctx.fillStyle = c.color || '#fff';
-        ctx.fillText(c.text, c.x, c.y);
-      }
-      ctx.restore();
-    }
-  }
 
   function triggerHaptic(style = 'light') {
     if (hostBridge.isAvailable() && hostBridge.hasCap('ui.haptics')) {
@@ -4617,6 +5115,7 @@
   let liveEls = {};
   let lastLiveRendered = { oh: null, wb: null, fb: null, xt: null, xs: null, xl: null, xb: null, xtr: null, xp: null, oz: null, zt: null };
   function resetLiveElCache() {
+    const xtr = document.getElementById('xfer-trail');
     liveEls = {
       oh: document.getElementById('online-home-pill-text'),
       wb: document.getElementById('live-wheel-badge'),
@@ -4625,7 +5124,8 @@
       xs: document.getElementById('xfer-stat'),
       xl: document.getElementById('xfer-loc'),
       xb: document.getElementById('xfer-sub'),
-      xtr: document.getElementById('xfer-trail'),
+      xtr,
+      xtrNodes: xtr && xtr.children ? Array.from(xtr.children) : [],
       xp: document.getElementById('xfer-prog-bar'),
       oz: document.getElementById('online-zen-pill'),
       zt: document.getElementById('zen-timer'),
@@ -4738,8 +5238,41 @@
       vm.authenticated ? 1 : 0,
     ].join('|');
   }
+  function maybePushBridgeStatus(vm, forceReport = false) {
+    if (!vm) return;
+    const nowMs = Date.now();
+    const structureKey = computeStatusStructureKey(vm);
+    const structureChanged = structureKey !== lastReportedStructureKey;
+    const isPageHidden = isTabHiddenOrBackground();
+    const reportIntervalMs = isPageHidden ? 15000 : 8000;
+    if (forceReport || structureChanged || nowMs - lastStatusPushAt >= reportIntervalMs) {
+      const snap = snapshotSummary();
+      if (snap && (forceReport || structureChanged || snap.status_text !== lastReportedStatus)) {
+        lastReportedStatus = snap.status_text;
+        lastReportedStructureKey = structureKey;
+        lastStatusPushAt = nowMs;
+        // Single-channel telemetry: prefer `ai.emitState` when hostBridge is active (updates desktop + harness),
+        // falling back to `mc.reportStatus` only in hosted WebView mode without hostBridge (zero duplicate IPC!).
+        if (hostBridge.isAvailable()) {
+          hostBridge.call('ai.emitState', { state: snap }, 1500).catch(() => {});
+        } else {
+          const mc = getModelContext();
+          if (mc && typeof mc.reportStatus === 'function') {
+            mc.reportStatus(snap);
+          }
+        }
+      }
+    }
+  }
   function syncLiveMetrics(vm, forceReport = false) {
     if (!vm) return;
+    // Zero DOM writes when tab is hidden/occluded/suspended/background_active; defer until visibility wake.
+    if (isTabHiddenOrBackground()) {
+      hudDirtyWhileHidden = true;
+      maybePushBridgeStatus(vm, forceReport);
+      return;
+    }
+    hudDirtyWhileHidden = false;
     const activeTransport = activeBroadcast.running ? activeBroadcast.transport : resolveDirectBroadcastTransport();
     const countryTotal = globalCountryTargets.length || 249;
     const modeTag = directTransportLabel(activeTransport);
@@ -4747,15 +5280,15 @@
     const fldPulses = activeBroadcast.running ? (activeBroadcast.fieldPulses || 0) : (Number(vm.field_broadcast_count) || 0);
     if (liveEls.oh) {
       const txt = `${formatScopeLabel(vm)} · ${modeTag}`;
-      if (txt !== lastLiveRendered.oh) { lastLiveRendered.oh = txt; liveEls.oh.textContent = txt; }
+      if (txt !== lastLiveRendered.oh) { lastLiveRendered.oh = txt; liveEls.oh.textContent = txt; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.wb) {
       const wTxt = lbRounds > 0 ? ` · ${lbRounds}圈` : '';
-      if (wTxt !== lastLiveRendered.wb) { lastLiveRendered.wb = wTxt; liveEls.wb.textContent = wTxt; }
+      if (wTxt !== lastLiveRendered.wb) { lastLiveRendered.wb = wTxt; liveEls.wb.textContent = wTxt; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.fb) {
       const fTxt = fldPulses > 0 ? ` · ${fldPulses}次` : '';
-      if (fTxt !== lastLiveRendered.fb) { lastLiveRendered.fb = fTxt; liveEls.fb.textContent = fTxt; }
+      if (fTxt !== lastLiveRendered.fb) { lastLiveRendered.fb = fTxt; liveEls.fb.textContent = fTxt; perfStats.hudDomWriteCount += 1; }
     }
     const sent = activeBroadcast.running ? activeBroadcast.uploadedBytes : (vm.verified_bytes_sent || 0);
     const total = activeBroadcast.running ? activeBroadcast.totalBytes : (vm.total_bytes_to_send || 0);
@@ -4773,7 +5306,7 @@
         ? ` · 第 ${activeBroadcast.loopRound + 1}${activeBroadcast.loopMaxRounds > 0 ? '/' + activeBroadcast.loopMaxRounds : ''} 轮`
         : '';
       const v = `《${title}》${roundTag}`;
-      if (v !== lastLiveRendered.xt) { lastLiveRendered.xt = v; liveEls.xt.textContent = v; }
+      if (v !== lastLiveRendered.xt) { lastLiveRendered.xt = v; liveEls.xt.textContent = v; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.xs) {
       let v;
@@ -4785,7 +5318,7 @@
         if (activeBroadcast.fieldEnabled || vm.is_field_energy_mode) localStat.push(`📡 ${fldPulses} 次`);
         v = localStat.length > 0 ? `${localStat.join(' · ')} (${pct}%)` : `${pct}%`;
       }
-      if (v !== lastLiveRendered.xs) { lastLiveRendered.xs = v; liveEls.xs.textContent = v; }
+      if (v !== lastLiveRendered.xs) { lastLiveRendered.xs = v; liveEls.xs.textContent = v; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.xl) {
       let locLine = '';
@@ -4803,12 +5336,12 @@
         }
         locLine = epParts.join('  |  ') || (vm.current_sending_country ? `📍 ${vm.current_sending_country}` : '🌍 正在定位目标...');
       }
-      if (locLine !== lastLiveRendered.xl) { lastLiveRendered.xl = locLine; liveEls.xl.textContent = locLine; }
+      if (locLine !== lastLiveRendered.xl) { lastLiveRendered.xl = locLine; liveEls.xl.textContent = locLine; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.xb) {
       const speedTxt = bps > 0 ? formatSpeed(bps) : '直发中';
       const v = `${formatBytesShort(sent)} · ${speedTxt}`;
-      if (v !== lastLiveRendered.xb) { lastLiveRendered.xb = v; liveEls.xb.textContent = v; }
+      if (v !== lastLiveRendered.xb) { lastLiveRendered.xb = v; liveEls.xb.textContent = v; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.xtr) {
       const chips = [];
@@ -4826,10 +5359,23 @@
       const trailKey = chips.map(c => c.text).join('|');
       if (trailKey !== lastLiveRendered.xtr) {
         lastLiveRendered.xtr = trailKey;
-        liveEls.xtr.innerHTML = '';
-        for (let i = 0; i < chips.length; i++) {
-          liveEls.xtr.append(h('span', { class: chips[i].cls, text: chips[i].text }));
+        const nodes = liveEls.xtrNodes || (liveEls.xtrNodes = []);
+        while (nodes.length < 3) {
+          const sp = h('span', { class: 'tx-tag', style: 'display:none' });
+          liveEls.xtr.append(sp);
+          nodes.push(sp);
         }
+        for (let i = 0; i < nodes.length; i++) {
+          const node = nodes[i];
+          if (i < chips.length) {
+            if (node.className !== chips[i].cls) node.className = chips[i].cls;
+            if (node.textContent !== chips[i].text) node.textContent = chips[i].text;
+            if (node.style.display !== '') node.style.display = '';
+          } else if (node.style.display !== 'none') {
+            node.style.display = 'none';
+          }
+        }
+        perfStats.hudDomWriteCount += 1;
       }
     }
     if (liveEls.xp) {
@@ -4837,43 +5383,25 @@
       if (scaled !== lastLiveRendered.xp) {
         lastLiveRendered.xp = scaled;
         liveEls.xp.style.transform = `scaleX(${scaled})`;
+        perfStats.hudDomWriteCount += 1;
       }
     }
     if (liveEls.oz) {
       const v = serverReachable ? `🧘 ${Number(vm.online_zen_room_count) || 0}` : '🧘 静心';
-      if (v !== lastLiveRendered.oz) { lastLiveRendered.oz = v; liveEls.oz.textContent = v; }
+      if (v !== lastLiveRendered.oz) { lastLiveRendered.oz = v; liveEls.oz.textContent = v; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.zt) {
       const v = `⏱ ${vm.session_duration_formatted}`;
-      if (v !== lastLiveRendered.zt) { lastLiveRendered.zt = v; liveEls.zt.textContent = v; }
+      if (v !== lastLiveRendered.zt) { lastLiveRendered.zt = v; liveEls.zt.textContent = v; perfStats.hudDomWriteCount += 1; }
     }
-    const nowMs = Date.now();
-    const structureKey = computeStatusStructureKey(vm);
-    const structureChanged = structureKey !== lastReportedStructureKey;
-    const isPageHidden = document.hidden
-      || hostState.visible === false
-      || hostState.occluded
-      || hostState.powerMode === 'suspended'
-      || hostState.powerMode === 'background_active';
-    const reportIntervalMs = isPageHidden ? 15000 : 8000;
-    if (forceReport || structureChanged || nowMs - lastStatusPushAt >= reportIntervalMs) {
-      const snap = snapshotSummary();
-      if (snap && (forceReport || structureChanged || snap.status_text !== lastReportedStatus)) {
-        lastReportedStatus = snap.status_text;
-        lastReportedStructureKey = structureKey;
-        lastStatusPushAt = nowMs;
-        const mc = getModelContext();
-        if (mc && typeof mc.reportStatus === 'function') {
-          mc.reportStatus(snap);
-        }
-        if (hostBridge.isAvailable()) {
-          hostBridge.call('ai.emitState', { state: snap }, 1500).catch(() => {});
-        }
-      }
-    }
+    maybePushBridgeStatus(vm, forceReport);
   }
 
   function renderHud(vm) {
+    if (suppressHudRenderDepth > 0) {
+      hudRenderDirtyWhileSuppressed = true;
+      return;
+    }
     perfStats.hudRebuildCount += 1;
     const s = vm.strings;
     const isAuthed = !!(authState.authenticated || vm.authenticated);
@@ -4887,7 +5415,7 @@
     const savedVal = keepInp ? existingInp.value : vm.composer_text;
     lastTab = vm.active_tab;
     hud.innerHTML = '';
-    if (vm.toast_message) { toastEl.textContent = vm.toast_message; toastEl.style.display = 'block'; clearTimeout(toastEl._t); toastEl._t = setTimeout(() => { toastEl.style.display = 'none'; dispatch({ type: 'clear_toast' }); }, 3200); }
+    if (vm.toast_message) { toastEl.textContent = vm.toast_message; toastEl.style.display = 'block'; clearTimeout(toastEl._t); toastEl._t = setTimeout(() => { clearToastLite(); }, 3200); }
     if (vm.recent_unlocked_achievement) {
       const a = vm.recent_unlocked_achievement;
       hud.append(h('div', { class: 'ach-pop pe', onClick: () => dispatch({ type: 'dismiss_achievement_popup' }) }, h('span', { style: 'font-size:24px', text: a.icon }), h('div', null, h('div', { style: 'font-weight:700;color:#FFD76B', text: a.title }), h('div', { style: 'font-size:12px;opacity:.8', text: a.description }))));
@@ -4980,7 +5508,11 @@
           h('div', { class: 'prog' }, h('i', { id: 'xfer-prog-bar' })),
           h('div', { class: 'row sp', style: 'gap:8px' },
             h('div', { id: 'xfer-sub', class: 'tx-meta' }),
-            h('div', { id: 'xfer-trail', class: 'tx-trail' })
+            h('div', { id: 'xfer-trail', class: 'tx-trail' },
+              h('span', { class: 'tx-tag', style: 'display:none' }),
+              h('span', { class: 'tx-tag', style: 'display:none' }),
+              h('span', { class: 'tx-tag', style: 'display:none' })
+            )
           )
         );
       } else if (activeBroadcast.status === 'loop_waiting' && activeBroadcast.loopActive) {
@@ -5598,16 +6130,31 @@
     if (res.zen_frame) lastZenFrame = res.zen_frame;
   }
 
-  function scheduleCoalescedFrame() {
-    if (coalescedFrameTimerId !== null) return;
-    coalescedFrameTimerId = setTimeout(flushCoalescedFrame, FRAME_COALESCE_MS);
+  function scheduleCoalescedFrame(delayMs = FRAME_COALESCE_MS) {
+    const safeDelay = Math.max(FRAME_COALESCE_MS, Number(delayMs) || FRAME_COALESCE_MS);
+    const dueAt = performance.now() + safeDelay;
+    if (coalescedFrameTimerId !== null) {
+      if (dueAt + 4 < coalescedFrameDueAt) {
+        clearTimeout(coalescedFrameTimerId);
+        coalescedFrameTimerId = null;
+      } else {
+        return;
+      }
+    }
+    coalescedFrameDueAt = dueAt;
+    coalescedFrameTimerId = setTimeout(flushCoalescedFrame, safeDelay);
   }
 
   function scheduleHudLiteUpdate(forceReport = false) {
     if (!lastVm) return;
+    if (isTabHiddenOrBackground()) {
+      hudDirtyWhileHidden = true;
+      maybePushBridgeStatus(lastVm, forceReport);
+      return;
+    }
     pendingHudLite = true;
     if (forceReport) pendingHudForceReport = true;
-    scheduleCoalescedFrame();
+    scheduleCoalescedFrame(FRAME_COALESCE_MS);
   }
 
   function scheduleSceneFrame(env = null, allowStatic = false) {
@@ -5618,15 +6165,28 @@
     }
     if (env) {
       cacheFrameFromEnvelope(env);
-      pendingSceneEnvelope = env;
     }
+    if (isSceneBlocked()) {
+      pendingSceneFrame = true;
+      if (allowStatic) pendingSceneAllowStatic = true;
+      perfStats.sceneSkippedCount += 1;
+      return;
+    }
+    if (env) pendingSceneEnvelope = env;
     pendingSceneFrame = true;
     if (allowStatic) pendingSceneAllowStatic = true;
-    scheduleCoalescedFrame();
+    const nowPerf = performance.now();
+    const plan = computeTickPlan(nowPerf);
+    const minInterval = plan.intervalMs > 0 ? plan.intervalMs : 50;
+    const remaining = (!allowStatic && lastScenePaintAt > 0)
+      ? Math.max(FRAME_COALESCE_MS, Math.ceil(minInterval - (nowPerf - lastScenePaintAt)))
+      : FRAME_COALESCE_MS;
+    scheduleCoalescedFrame(remaining);
   }
 
   function flushCoalescedFrame() {
     coalescedFrameTimerId = null;
+    coalescedFrameDueAt = 0;
     if (!lastVm) {
       pendingSceneFrame = false;
       pendingSceneEnvelope = null;
@@ -5656,13 +6216,22 @@
       }
       if (isSceneBlocked()) {
         pendingSceneFrame = true;
-        if (env && !pendingSceneEnvelope) pendingSceneEnvelope = env;
         if (allowStatic) pendingSceneAllowStatic = true;
         perfStats.sceneSkippedCount += 1;
         return;
       }
-      const plan = computeTickPlan();
+      const nowPerf = performance.now();
+      const plan = computeTickPlan(nowPerf);
       if (plan.wantScene || allowStatic) {
+        const minInterval = plan.intervalMs > 0 ? plan.intervalMs : 50;
+        const sinceLastPaint = nowPerf - lastScenePaintAt;
+        if (!allowStatic && lastScenePaintAt > 0 && sinceLastPaint < minInterval) {
+          pendingSceneFrame = true;
+          if (env) pendingSceneEnvelope = env;
+          perfStats.sceneSkippedCount += 1;
+          scheduleCoalescedFrame(Math.max(FRAME_COALESCE_MS, Math.ceil(minInterval - sinceLastPaint)));
+          return;
+        }
         if (env) {
           renderFrameFromEnvelope(env);
         } else {
@@ -5688,8 +6257,6 @@
       renderHomeFrameLite(res.home_frame);
     } else if (res.zen_frame) {
       renderZenFrameLite(res.zen_frame);
-    } else if (Array.isArray(res.draw_commands)) {
-      drawCanvas(res.draw_commands);
     }
   }
 
@@ -5705,10 +6272,23 @@
     lastVm = res.snapshot;
     cacheFrameFromEnvelope(res);
     const revChanged = res.ui_revision !== lastUiRev;
+    if (suppressHudRenderDepth > 0) {
+      if (revChanged) {
+        lastUiRev = res.ui_revision;
+        hudRenderDirtyWhileSuppressed = true;
+      }
+      runEffects(res.effects);
+      return res;
+    }
     if (revChanged) {
       lastUiRev = res.ui_revision;
-      renderHud(res.snapshot);
-      renderSheet(res.snapshot, res.ui_revision);
+      if (isTabHiddenOrBackground()) {
+        hudFullRebuildDirtyWhileHidden = true;
+        hudDirtyWhileHidden = true;
+      } else {
+        renderHud(res.snapshot);
+        renderSheet(res.snapshot, res.ui_revision);
+      }
     }
     const forceReport = prevXfer !== lastVm.is_transferring
       || prevTab !== lastVm.active_tab
@@ -5747,8 +6327,13 @@
     const revChanged = res.ui_revision !== undefined && res.ui_revision !== lastUiRev && !!lastVm;
     if (revChanged) {
       lastUiRev = res.ui_revision;
-      renderHud(lastVm);
-      renderSheet(lastVm, res.ui_revision);
+      if (isTabHiddenOrBackground()) {
+        hudFullRebuildDirtyWhileHidden = true;
+        hudDirtyWhileHidden = true;
+      } else {
+        renderHud(lastVm);
+        renderSheet(lastVm, res.ui_revision);
+      }
     }
     const forceReport = !!lastVm && (prevXfer !== lastVm.is_transferring || prevTab !== lastVm.active_tab);
     if (revChanged) {
@@ -5758,8 +6343,11 @@
     }
     if (lastVm && lastVm.active_tab === 'profile') {
       if (canvas) canvas.style.visibility = 'hidden';
-    } else {
+    } else if (!isSceneBlocked() && (res.home_frame || res.zen_frame || revChanged)) {
       scheduleSceneFrame(res, revChanged);
+    } else if (isSceneBlocked()) {
+      pendingSceneFrame = true;
+      perfStats.sceneSkippedCount += 1;
     }
     if (res.effects && res.effects.length > 0) {
       runEffects(res.effects);
@@ -5789,8 +6377,13 @@
     }
     if (res.ui_revision !== lastUiRev && lastVm) {
       lastUiRev = res.ui_revision;
-      renderHud(lastVm);
-      renderSheet(lastVm, res.ui_revision);
+      if (isTabHiddenOrBackground()) {
+        hudFullRebuildDirtyWhileHidden = true;
+        hudDirtyWhileHidden = true;
+      } else {
+        renderHud(lastVm);
+        renderSheet(lastVm, res.ui_revision);
+      }
     }
     if (lastVm) {
       syncLiveMetrics(lastVm, prevXfer !== lastVm.is_transferring);
@@ -6316,74 +6909,81 @@
       resetBroadcastLoopState();
     }
 
-    dispatch({ type: 'select_tab', tab: 'home' });
-    dispatch({ type: 'activate_dharma_mode' });
-    dispatch({ type: 'set_composer_text', text: '' });
-    dispatch({ type: 'clear_selected_content' });
-    selectedLocalFile = null;
-    selectedInlineBytes = null;
-    selectedInlineMeta = null;
-
-    if (explicitLoop !== null && !!lastVm.is_looping !== explicitLoop) {
-      dispatch({ type: 'toggle_looping' });
-      localStore.is_looping = explicitLoop;
-      persistLocalStore(true);
-    }
-
     let payloadBytes;
     let contentLabel = '';
     let contentKind = '佛典经文';
     let mimeType = 'text/plain; charset=utf-8';
-    if (resolvedFile) {
-      payloadBytes = resolvedFile.bytes;
-      contentLabel = resolvedFile.name;
-      contentKind = '本机文件';
-      mimeType = resolvedFile.mime_type;
-      selectedInlineBytes = payloadBytes;
-      selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
-      dispatch({
-        type: 'attach_custom_file',
-        name: resolvedFile.name,
-        size_bytes: resolvedFile.size_bytes,
-        preview_text: resolvedFile.preview_text,
-      });
-    } else if (cleanCustom) {
-      payloadBytes = enc.encode(cleanCustom);
-      contentLabel = resolvedCustomTitle;
-      contentKind = '佛典经文';
-      selectedInlineBytes = payloadBytes;
-      selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
-      const previewCap = cleanCustom.length > 4096 ? cleanCustom.slice(0, 4096) + '…' : cleanCustom;
-      dispatch({
-        type: 'attach_custom_file',
-        name: contentLabel,
-        size_bytes: payloadBytes.byteLength,
-        preview_text: previewCap,
-      });
-    } else {
-      payloadBytes = enc.encode(matchedSutra.content || '');
-      contentLabel = matchedSutra.title;
-      contentKind = '佛典经文';
-      dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
-    }
+    suppressHudRenderDepth += 1;
+    hudRenderDirtyWhileSuppressed = false;
+    try {
+      dispatch({ type: 'select_tab', tab: 'home' });
+      dispatch({ type: 'activate_dharma_mode' });
+      syncComposerTextFast('');
+      dispatch({ type: 'clear_selected_content' });
+      selectedLocalFile = null;
+      selectedInlineBytes = null;
+      selectedInlineMeta = null;
 
-    const explicitField = typeof (rawArgs?.fieldEnergy ?? rawArgs?.field_energy) === 'boolean'
-      ? !!(rawArgs?.fieldEnergy ?? rawArgs?.field_energy)
-      : !!(lastVm && lastVm.is_field_energy_mode);
-    const explicitLoopback = typeof (rawArgs?.localLoopback ?? rawArgs?.local_loopback) === 'boolean'
-      ? !!(rawArgs?.localLoopback ?? rawArgs?.local_loopback)
-      : !!(lastVm && lastVm.is_local_loopback_enabled);
-    const targetCodes = targetRes.codes
-      ? targetRes.codes
-      : ((lastVm.country_list && lastVm.country_list.length)
-          ? lastVm.country_list.slice()
-          : ((!explicitField && !explicitLoopback) ? ['ALL'] : []));
-    dispatch({
-      type: 'apply_region_selection',
-      country_codes: targetCodes,
-      field_energy: explicitField,
-      local_loopback: explicitLoopback,
-    });
+      if (explicitLoop !== null && !!lastVm.is_looping !== explicitLoop) {
+        dispatch({ type: 'toggle_looping' });
+        localStore.is_looping = explicitLoop;
+        persistLocalStore(true);
+      }
+
+      if (resolvedFile) {
+        payloadBytes = resolvedFile.bytes;
+        contentLabel = resolvedFile.name;
+        contentKind = '本机文件';
+        mimeType = resolvedFile.mime_type;
+        selectedInlineBytes = payloadBytes;
+        selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
+        dispatch({
+          type: 'attach_custom_file',
+          name: resolvedFile.name,
+          size_bytes: resolvedFile.size_bytes,
+          preview_text: resolvedFile.preview_text,
+        });
+      } else if (cleanCustom) {
+        payloadBytes = enc.encode(cleanCustom);
+        contentLabel = resolvedCustomTitle;
+        contentKind = '佛典经文';
+        selectedInlineBytes = payloadBytes;
+        selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
+        const previewCap = cleanCustom.length > 4096 ? cleanCustom.slice(0, 4096) + '…' : cleanCustom;
+        dispatch({
+          type: 'attach_custom_file',
+          name: contentLabel,
+          size_bytes: payloadBytes.byteLength,
+          preview_text: previewCap,
+        });
+      } else {
+        payloadBytes = enc.encode(matchedSutra.content || '');
+        contentLabel = matchedSutra.title;
+        contentKind = '佛典经文';
+        dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
+      }
+
+      const explicitField = typeof (rawArgs?.fieldEnergy ?? rawArgs?.field_energy) === 'boolean'
+        ? !!(rawArgs?.fieldEnergy ?? rawArgs?.field_energy)
+        : !!(lastVm && lastVm.is_field_energy_mode);
+      const explicitLoopback = typeof (rawArgs?.localLoopback ?? rawArgs?.local_loopback) === 'boolean'
+        ? !!(rawArgs?.localLoopback ?? rawArgs?.local_loopback)
+        : !!(lastVm && lastVm.is_local_loopback_enabled);
+      const targetCodes = targetRes.codes
+        ? targetRes.codes
+        : ((lastVm.country_list && lastVm.country_list.length)
+            ? lastVm.country_list.slice()
+            : ((!explicitField && !explicitLoopback) ? ['ALL'] : []));
+      dispatch({
+        type: 'apply_region_selection',
+        country_codes: targetCodes,
+        field_energy: explicitField,
+        local_loopback: explicitLoopback,
+      });
+    } finally {
+      suppressHudRenderDepth = Math.max(0, suppressHudRenderDepth - 1);
+      hudRenderDirtyWhileSuppressed = false;
+    }
     persistLocalStore(false);
 
     let appliedCfg = Object.assign({}, broadcastConfig);
@@ -6678,140 +7278,338 @@
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
     },
-    // Backward-compatible legacy WebMCP tool aliases
+    // Canonical WebMCP `fabushi_*` tools (single source of truth for hostBridge & navigator.modelContext)
     {
       name: 'fabushi_get_status',
-      description: '读取全球法布施小程序当前实时状态（连接/登录状态、发送档位与参数、真实传输与循环轮次进度、已验证累计字节、禅修会话与功德档案）',
+      title: '查询法布施与修行状态',
+      description: '读取全球法布施小程序当前实时状态（传输通道 HTTPS/UDP、覆盖国家数与循环进度、累计功德字节、禅修会话与功德档案）',
       inputSchema: { type: 'object', properties: {} },
-      annotations: { readOnlyHint: true },
-      execute: async () => { await ensureReady(); return snapshotSummary(); },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      execution_surface: 'hybrid',
+      ui_mode: 'silent',
+      intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前传输进度', '查看循环状态'],
+      examples: ['查询我当前的法布施进度', '查看我的真实累计字节'],
+      execute: async () => {
+        await ensureReady();
+        const snap = snapshotSummary();
+        return Object.assign({ ok: true, summary: (snap && snap.status_text) || '全球法布施已就绪', state_summary: snap }, snap || {});
+      },
     },
     {
       name: 'fabushi_list_sutras',
+      title: '列出全部规范佛经',
       description: `列出全球法布施内置的 8 部规范佛经（${CANONICAL_SUTRAS.join('、')}）`,
       inputSchema: { type: 'object', properties: {} },
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      execution_surface: 'hybrid',
+      ui_mode: 'silent',
+      intents: ['有哪些佛经', '列出佛经目录', '支持发送哪些经典'],
+      examples: ['列出所有可以布施的经典'],
       execute: async () => {
         await ensureReady();
-        const sutras = (lastVm.sutras || []).map(su => ({ id: su.id, title: su.title, category: su.category, char_count: (su.content || '').length }));
-        return { ok: true, sutras, total_sutras: sutras.length, state_summary: snapshotSummary() };
+        const sutras = (lastVm.sutras || []).map(su => ({
+          id: su.id,
+          title: su.title,
+          category: su.category,
+          char_count: (su.content || '').length,
+        }));
+        return {
+          ok: true,
+          summary: `全球法布施内置 ${sutras.length} 部规范佛经（${sutras.map(s => s.title).join('、')}）。`,
+          sutras,
+          total_sutras: sutras.length,
+          state_summary: snapshotSummary(),
+        };
       },
     },
     {
       name: 'fabushi_read_sutra',
-      description: `读取指定规范佛经原文（${CANONICAL_SUTRAS.join('、')}）`,
-      inputSchema: { type: 'object', required: ['sutra'], properties: { sutra: { type: 'string', enum: CANONICAL_SUTRAS }, open_reader: { type: 'boolean' } } },
-      annotations: { readOnlyHint: true },
+      title: '诵读佛经原文',
+      description: `读取指定规范佛经的原文与部类详情（支持 8 部规范佛经：${CANONICAL_SUTRAS.join('、')}）`,
+      inputSchema: {
+        type: 'object',
+        required: ['sutra'],
+        properties: {
+          sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要阅读的佛经名称（${CANONICAL_SUTRAS.join('、')}）` },
+          open_reader: { type: 'boolean', description: '是否同步在小程序界面打开藏经阁阅读弹窗（默认 false）' },
+        },
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      execution_surface: 'hybrid',
+      ui_mode: 'silent',
+      intents: ['读金刚经', '查看心经原文', '诵读经文', '藏经阁读经'],
+      examples: ['给我读一下金刚经原文', '查看心经全文'],
       execute: async ({ sutra, open_reader = false } = {}) => {
         await ensureReady();
         const matched = matchSutra(sutra);
         const available = (lastVm.sutras || []).map(su => su.title);
-        if (!matched) return { ok: false, error: `未找到该经典: ${String(sutra || '')}`, available_sutras: available, state_summary: snapshotSummary() };
-        if (open_reader === true) dispatch({ type: 'open_sutra_reader', open: true, title: matched.title });
-        return { ok: true, id: matched.id, title: matched.title, category: matched.category, content: matched.content, char_count: (matched.content || '').length, state_summary: snapshotSummary() };
-      },
-    },
-    {
-      name: 'fabushi_switch_tab',
-      description: '切换全球法布施底部主标签页：home(全球法布施)、zen_room(禅室共修)、profile(我的功德)',
-      inputSchema: { type: 'object', required: ['tab'], properties: { tab: { type: 'string' } } },
-      execute: async ({ tab } = {}) => {
-        await ensureReady();
-        const mapTab = { home: 'home', dharma: 'home', zen_room: 'zen_room', zen: 'zen_room', practice: 'zen_room', profile: 'profile', discover: 'profile', me: 'profile' };
-        dispatch({ type: 'select_tab', tab: mapTab[String(tab || 'home').toLowerCase()] || 'home' });
-        return snapshotSummary();
+        if (!matched) {
+          return {
+            ok: false,
+            error: `未找到该经典: ${String(sutra || '')}`,
+            available_sutras: available,
+            summary: `未找到经典「${String(sutra || '')}」。可用规范佛经：${available.join('、')}`,
+            state_summary: snapshotSummary(),
+          };
+        }
+        if (open_reader === true) {
+          dispatch({ type: 'open_sutra_reader', open: true, title: matched.title });
+        }
+        return {
+          ok: true,
+          id: matched.id,
+          title: matched.title,
+          category: matched.category,
+          content: matched.content,
+          char_count: (matched.content || '').length,
+          summary: `《${matched.title}》（${matched.category}）原文，共 ${(matched.content || '').length} 字。`,
+          state_summary: snapshotSummary(),
+        };
       },
     },
     {
       name: 'fabushi_send_dharma',
-      description: `向全球 249 个国家/地区直接发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999；支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或本机/内联文件；支持一步传入四档速度、并发、停留、本地转经轮/场能与循环参数）`,
+      title: '发起全球法布施（249 国直发 + 本地转经轮/场能 + 四档调速与持续循环）',
+      description: `直接向全球 249 个国家/地区发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不上传正文至云服务器），支持内置经典（${CANONICAL_SUTRAS.join('、')}）、自定义经文（custom_title + custom_text）或本机/内联文件；支持一步传入四档速度（speed_preset）、并发数（global_concurrency）、每国停留（country_dwell_ms）、本地转经轮（local_loopback）、本地场能（field_energy）与持续循环（looping）`,
       inputSchema: {
         type: 'object',
         properties: Object.assign({
-          sutra: { type: 'string', enum: CANONICAL_SUTRAS },
-          custom_title: { type: 'string' },
-          custom_text: { type: 'string' },
-          file_path: { type: 'string' },
-          file_name: { type: 'string' },
-          file_text: { type: 'string' },
-          file_base64: { type: 'string' },
-          file_mime_type: { type: 'string' },
-          target_country: { type: 'string' },
-          local_loopback: { type: 'boolean' },
-          field_energy: { type: 'boolean' },
-          looping: { type: 'boolean' },
-          interval_secs: { type: 'integer' },
-          max_rounds: { type: 'integer' },
+          sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${CANONICAL_SUTRAS.join('、')}；发送其他经典请使用 custom_title + custom_text，发送文件请使用 file_path 或 file_name）` },
+          custom_title: { type: 'string', description: '自定义经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
+          custom_text: { type: 'string', description: '自定义经文正文或佛号文本（可选）' },
+          file_path: { type: 'string', description: '要直接法布施的本机文件路径（由宿主安全解析注入）' },
+          file_name: { type: 'string', description: '内联/自定义文件名（如 经文.txt / 法宝.pdf，需配合 file_text 或 file_base64）' },
+          file_text: { type: 'string', description: '内联 UTF-8 文本文件内容' },
+          file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容' },
+          file_mime_type: { type: 'string', description: '可选文件 MIME 类型（如 text/plain, application/pdf, video/mp4）' },
+          target_country: { type: 'string', description: '回向目标地区 ISO 代码或中文名，ALL 代表全球，NONE 表示仅运行本地模式（默认 ALL，如 CN / US / JP）' },
+          local_loopback: { type: 'boolean', description: '是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器字节流回环）' },
+          field_energy: { type: 'boolean', description: '是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振脉冲）' },
+          looping: { type: 'boolean', description: '是否开启持续循环全球直发（每轮经 HTTPS no-cors 或 UDP 直接发往目标国家）' },
+          interval_secs: { type: 'integer', description: '循环每轮间隔秒数（0 表示连续不间断）' },
+          max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限持续循环直至手动停止）' },
         }, BROADCAST_PARAM_SCHEMA_PROPS),
       },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      execution_surface: 'hybrid',
+      ui_mode: 'pip',
+      intents: ['发送金刚经', '循环发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '持续循环法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
+      examples: ['发送金刚经', '用全速档循环发送心经到全球', '布施地藏经到中国', '把本地经文.txt循环发送到全球'],
       execute: executeSendDharma,
     },
     {
       name: 'fabushi_configure_broadcast',
-      description: '调整全球法布施发送档位（gentle/balanced/swift/turbo/custom）及全项精细参数（并发数、单国停留、续传、转经轮、场能、循环与三模开关），运行中即时生效',
+      title: '调整法布施发送档位与参数',
+      description: '查看或调整全球法布施发送速度档位（gentle 舒缓静心 / balanced 标准均衡 / swift 疾速精进 / turbo 全速极涌 / custom 自定义）与全项精细参数（并发数、单国停留、续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环间隔与轮次、以及全球/本地转经轮/本地场能开关），发送中即时热生效并持久化保存',
       inputSchema: {
         type: 'object',
         properties: Object.assign({
-          target_country: { type: 'string' },
-          local_loopback: { type: 'boolean' },
-          field_energy: { type: 'boolean' },
-          looping: { type: 'boolean' },
-          max_rounds: { type: 'integer' },
+          target_country: { type: 'string', description: '可选同时设置目标国家/地区（ALL、NONE 或 ISO 代码如 CN/JP）' },
+          local_loopback: { type: 'boolean', description: '可选同时开关本地转经轮' },
+          field_energy: { type: 'boolean', description: '可选同时开关本地场能模式' },
+          looping: { type: 'boolean', description: '可选同时开关循环发送' },
+          max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限循环）' },
         }, BROADCAST_PARAM_SCHEMA_PROPS),
       },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      execution_surface: 'hybrid',
+      ui_mode: 'pip',
+      intents: ['调整发送速度', '切换发送档位', '调快发送速度', '设置全速档', '设置疾速档', '设置舒缓档', '调整并发数', '调整转经轮参数', '调整场能参数', '修改法布施参数', 'configure broadcast', 'set broadcast speed'],
+      examples: ['把发送速度调到疾速档', '切换到全速档并开启本地转经轮', '把并发调到10，单国停留200毫秒'],
       execute: executeConfigureBroadcast,
     },
     {
       name: 'fabushi_stop_dharma',
-      description: '停止并取消当前正在进行的全球直发法布施传输或持续循环',
+      title: '停止或取消全球法布施传输/循环',
+      description: '停止当前正在进行的全球直发法布施传输或持续循环任务',
       inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      execution_surface: 'hybrid',
+      ui_mode: 'pip',
+      intents: ['停止法布施', '停止循环法布施', '取消法布施传输', '停止发送经文', '结束法布施'],
+      examples: ['停止法布施', '停止循环传输', '取消当前传输'],
       execute: executeStopDharma,
     },
     {
+      name: 'fabushi_start_zen_practice',
+      title: '进入禅室开始共修',
+      description: '切换到净心禅室并开启实时诵持/打坐共修会话（若尚未选定主修功课且传入 sutra，将自动选定并开启共修）',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `首次共修时选定的一门深入主修功课（可选，${CANONICAL_SUTRAS.join('、')}）` },
+          circumambulate: { type: 'boolean', description: '是否同时开启绕佛旋转（默认 false）' },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      execution_surface: 'web_mcp',
+      ui_mode: 'pip',
+      intents: ['开始禅修', '进入禅室共修', '开始打坐诵经', '敲木鱼共修'],
+      examples: ['打开禅室开始共修金刚经'],
+      execute: async ({ sutra, circumambulate = false } = {}) => {
+        await ensureReady();
+        dispatch({ type: 'select_tab', tab: 'zen_room' });
+        if (!lastVm.locked_practice) {
+          const rawSutra = String(sutra == null ? '' : sutra).trim();
+          if (rawSutra) {
+            const matched = matchSutra(rawSutra);
+            const lockTitle = matched ? matched.title : normalizeScripture(rawSutra);
+            if (lockTitle) {
+              dispatch({ type: 'select_and_lock_practice', title: lockTitle });
+            }
+          } else {
+            dispatch({ type: 'open_practice_selector', open: true });
+            const available = (lastVm.sutras || []).map(su => su.title);
+            return {
+              ok: false,
+              needs_practice_selection: true,
+              error: '首次进入禅室需先选定一门深入的主修功课（可在弹窗中选择，或传入 sutra 参数指定）',
+              available_sutras: available,
+              state_summary: snapshotSummary(),
+            };
+          }
+        }
+        if (!lastVm.is_in_session) {
+          dispatch({ type: 'start_practice_session' });
+        }
+        if (circumambulate === true && !lastVm.is_circumambulating) {
+          dispatch({ type: 'toggle_circumambulation' });
+        }
+        const snap = snapshotSummary();
+        const title = (lastVm.locked_practice && lastVm.locked_practice.title) || '主修功课';
+        return {
+          ok: !!lastVm.is_in_session,
+          is_in_session: !!lastVm.is_in_session,
+          locked_practice: lastVm.locked_practice,
+          summary: lastVm.is_in_session
+            ? `已进入净心禅室并开启《${title}》共修会话。`
+            : (lastVm.toast_message || '未能开启禅室共修会话'),
+          state_summary: snap,
+        };
+      },
+    },
+    {
       name: 'fabushi_record_practice',
+      title: '记录禅修诵持功课',
       description: '在禅室共修补录一次念诵/共修功课记录',
-      inputSchema: { type: 'object', properties: { sutra: { type: 'string' }, chant_count: { type: 'integer' }, duration_minutes: { type: 'integer' }, note: { type: 'string' } } },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sutra: { type: 'string', description: `功课经名（如 ${CANONICAL_SUTRAS.join('、')}）` },
+          chant_count: { type: 'integer', description: '诵持遍数（默认 108）' },
+          duration_minutes: { type: 'integer', description: '共修时长（分钟，默认 15）' },
+          note: { type: 'string', description: '修行感悟或备注（可选）' },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      execution_surface: 'hybrid',
+      ui_mode: 'pip',
+      intents: ['记录诵经', '补录功课', '打卡念经', '记录修行'],
+      examples: ['记录今天念了108遍心经'],
       execute: async ({ sutra, chant_count, duration_minutes, note } = {}) => {
         await ensureReady();
-        const chosen = String(sutra || lastVm.locked_practice?.title || '').replace(/[《》\s]/g, '').trim();
-        if (!chosen) {
-          return { ok: false, error: '请先选定主修功课或传入 sutra 参数' };
+        const rawName = String(sutra || (lastVm.locked_practice && lastVm.locked_practice.title) || '').trim();
+        const matched = rawName ? matchSutra(rawName) : null;
+        const cleanName = matched ? matched.title : normalizeScripture(rawName);
+        if (!cleanName) {
+          return { ok: false, error: '请先选定主修功课或传入 sutra 参数', state_summary: snapshotSummary() };
         }
         const now = new Date();
+        const count = Math.max(1, Math.min(100000, Math.round(Number(chant_count) || 108)));
+        const mins = Math.max(0, Math.min(1440, Math.round(Number(duration_minutes) || 15)));
         dispatch({
           type: 'add_practice_record',
-          sutra_name: chosen,
-          chant_count: Number(chant_count) || 108,
-          duration_minutes: Number(duration_minutes) || 15,
+          sutra_name: cleanName,
+          chant_count: count,
+          duration_minutes: mins,
           record_date: formatLocalYMD(now),
           local_time: formatLocalHHMM(now),
           notes: note || 'AI WebMCP 共修记录',
         });
-        return snapshotSummary();
+        const snap = snapshotSummary();
+        return Object.assign({
+          ok: true,
+          sutra: cleanName,
+          chant_count: count,
+          duration_minutes: mins,
+          summary: `已提交《${cleanName}》共修记录：${count} 遍 · ${mins} 分钟。`,
+          state_summary: snap,
+        }, snap || {});
+      },
+    },
+    {
+      name: 'fabushi_switch_tab',
+      title: '切换小程序标签页',
+      description: '切换全球法布施底部主标签页：home(全球法布施)、zen_room(禅室共修)、profile(我的功德)',
+      inputSchema: {
+        type: 'object',
+        required: ['tab'],
+        properties: { tab: { type: 'string', enum: ['home', 'zen_room', 'profile'] } },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      execution_surface: 'web_mcp',
+      ui_mode: 'pip',
+      intents: ['切换到禅室', '打开我的功德页面', '回到法布施首页'],
+      examples: ['切换到禅室页面'],
+      execute: async ({ tab } = {}) => {
+        await ensureReady();
+        const mapTab = { home: 'home', dharma: 'home', zen_room: 'zen_room', zen: 'zen_room', practice: 'zen_room', profile: 'profile', discover: 'profile', me: 'profile' };
+        const target = mapTab[String(tab || 'home').toLowerCase()] || 'home';
+        dispatch({ type: 'select_tab', tab: target });
+        const snap = snapshotSummary();
+        return Object.assign({ ok: true, tab: target, summary: `已切换到标签页 ${target}。`, state_summary: snap }, snap || {});
       },
     },
     {
       name: 'fabushi_open_sheet',
+      title: '打开小程序详情弹窗',
       description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector / broadcast_settings）',
-      inputSchema: { type: 'object', required: ['sheet'], properties: { sheet: { type: 'string' }, open: { type: 'boolean' }, title: { type: 'string' } } },
+      inputSchema: {
+        type: 'object',
+        required: ['sheet'],
+        properties: {
+          sheet: { type: 'string', enum: ['leaderboard', 'practice_leaderboard', 'sutra_reader', 'practice_records', 'region_selector', 'broadcast_settings'] },
+          open: { type: 'boolean' },
+          title: { type: 'string' },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      execution_surface: 'web_mcp',
+      ui_mode: 'expanded',
+      intents: ['打开排行榜', '打开藏经阁', '查看修行记录列表', '选择国家地区', '打开发送参数设置'],
+      examples: ['打开全球法布施排行榜', '打开发送档位与参数设置面板'],
       execute: async ({ sheet, open = true, title = null } = {}) => {
         await ensureReady();
-        const key = String(sheet || '').toLowerCase();
-        if (key === 'broadcast_settings' || key === 'speed_settings' || key === 'settings') {
+        const sheetKey = String(sheet || '').toLowerCase();
+        if (sheetKey === 'broadcast_settings' || sheetKey === 'speed_settings' || sheetKey === 'settings') {
           openBroadcastSettingsSheet(!!open);
-          return snapshotSummary();
+          const snap = snapshotSummary();
+          return Object.assign({ ok: true, sheet: 'broadcast_settings', open: !!open, summary: `${open ? '已打开' : '已关闭'}发送档位与参数设置面板。`, state_summary: snap }, snap || {});
+        }
+        let resolvedTitle = title;
+        if (title != null && String(title).trim() !== '') {
+          const matched = matchSutra(title);
+          resolvedTitle = matched ? matched.title : normalizeScripture(title);
         }
         const mapSheet = {
           leaderboard: { type: 'open_leaderboard', open },
           practice_leaderboard: { type: 'open_practice_leaderboard', open },
-          sutra_reader: { type: 'open_sutra_reader', open, title },
+          sutra_reader: { type: 'open_sutra_reader', open, title: resolvedTitle },
           practice_records: { type: 'open_practice_records', open },
           region_selector: { type: 'open_region_selector', open },
         };
-        const cmd = mapSheet[key];
-        if (!cmd) throw new Error('未知弹窗名称: ' + sheet);
+        const cmd = mapSheet[sheetKey];
+        if (!cmd) {
+          return {
+            ok: false,
+            error: '未知弹窗名称: ' + String(sheet || ''),
+            available_sheets: [...Object.keys(mapSheet), 'broadcast_settings'],
+            state_summary: snapshotSummary(),
+          };
+        }
         dispatch(cmd);
-        return snapshotSummary();
+        const snap = snapshotSummary();
+        return Object.assign({ ok: true, sheet, open: !!open, summary: `${open ? '已打开' : '已关闭'}弹窗 ${sheet}。`, state_summary: snap }, snap || {});
       },
     },
   ];
@@ -6838,346 +7636,6 @@
       mc.setStateProvider(snapshotSummary);
     }
 
-    const sutrasDesc = CANONICAL_SUTRAS.join('、');
-    const tools = [
-      {
-        name: 'fabushi_get_status',
-        title: '查询法布施与修行状态',
-        description: '读取全球法布施小程序当前实时状态（传输通道 HTTPS/UDP、覆盖国家数与循环进度、累计功德字节、禅修会话与功德档案）',
-        inputSchema: { type: 'object', properties: {} },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        execution_surface: 'hybrid',
-        ui_mode: 'silent',
-        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前传输进度', '查看循环状态'],
-        examples: ['查询我当前的法布施进度', '查看我的真实累计字节'],
-        execute: async () => {
-          await ensureReady();
-          const snap = snapshotSummary();
-          return Object.assign({ ok: true, summary: (snap && snap.status_text) || '全球法布施已就绪', state_summary: snap }, snap || {});
-        },
-      },
-      {
-        name: 'fabushi_list_sutras',
-        title: '列出全部规范佛经',
-        description: `列出全球法布施内置的 8 部规范佛经（${sutrasDesc}）`,
-        inputSchema: { type: 'object', properties: {} },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        execution_surface: 'hybrid',
-        ui_mode: 'silent',
-        intents: ['有哪些佛经', '列出佛经目录', '支持发送哪些经典'],
-        examples: ['列出所有可以布施的经典'],
-        execute: async () => {
-          await ensureReady();
-          const sutras = (lastVm.sutras || []).map(su => ({
-            id: su.id,
-            title: su.title,
-            category: su.category,
-            char_count: (su.content || '').length,
-          }));
-          return {
-            ok: true,
-            summary: `全球法布施内置 ${sutras.length} 部规范佛经（${sutras.map(s => s.title).join('、')}）。`,
-            sutras,
-            total_sutras: sutras.length,
-            state_summary: snapshotSummary(),
-          };
-        },
-      },
-      {
-        name: 'fabushi_read_sutra',
-        title: '诵读佛经原文',
-        description: `读取指定规范佛经的原文与部类详情（支持 8 部规范佛经：${sutrasDesc}）`,
-        inputSchema: {
-          type: 'object',
-          required: ['sutra'],
-          properties: {
-            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要阅读的佛经名称（${sutrasDesc}）` },
-            open_reader: { type: 'boolean', description: '是否同步在小程序界面打开藏经阁阅读弹窗（默认 false）' },
-          },
-        },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        execution_surface: 'hybrid',
-        ui_mode: 'silent',
-        intents: ['读金刚经', '查看心经原文', '诵读经文', '藏经阁读经'],
-        examples: ['给我读一下金刚经原文', '查看心经全文'],
-        execute: async ({ sutra, open_reader = false } = {}) => {
-          await ensureReady();
-          const matched = matchSutra(sutra);
-          const available = (lastVm.sutras || []).map(su => su.title);
-          if (!matched) {
-            return {
-              ok: false,
-              error: `未找到该经典: ${String(sutra || '')}`,
-              available_sutras: available,
-              summary: `未找到经典「${String(sutra || '')}」。可用规范佛经：${available.join('、')}`,
-              state_summary: snapshotSummary(),
-            };
-          }
-          if (open_reader === true) {
-            dispatch({ type: 'open_sutra_reader', open: true, title: matched.title });
-          }
-          return {
-            ok: true,
-            id: matched.id,
-            title: matched.title,
-            category: matched.category,
-            content: matched.content,
-            char_count: (matched.content || '').length,
-            summary: `《${matched.title}》（${matched.category}）原文，共 ${(matched.content || '').length} 字。`,
-            state_summary: snapshotSummary(),
-          };
-        },
-      },
-      {
-        name: 'fabushi_send_dharma',
-        title: '发起全球法布施（249 国直发 + 本地转经轮/场能 + 四档调速与持续循环）',
-        description: `直接向全球 249 个国家/地区发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不上传正文至云服务器），支持内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或本机/内联文件；支持一步传入四档速度（speed_preset）、并发数（global_concurrency）、每国停留（country_dwell_ms）、本地转经轮（local_loopback）、本地场能（field_energy）与持续循环（looping）`,
-        inputSchema: {
-          type: 'object',
-          properties: Object.assign({
-            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${sutrasDesc}；发送其他经典请使用 custom_title + custom_text，发送文件请使用 file_path 或 file_name）` },
-            custom_title: { type: 'string', description: '自定义经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
-            custom_text: { type: 'string', description: '自定义经文正文或佛号文本（可选）' },
-            file_path: { type: 'string', description: '要直接法布施的本机文件路径（由宿主安全解析注入）' },
-            file_name: { type: 'string', description: '内联/自定义文件名（如 经文.txt / 法宝.pdf，需配合 file_text 或 file_base64）' },
-            file_text: { type: 'string', description: '内联 UTF-8 文本文件内容' },
-            file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容' },
-            file_mime_type: { type: 'string', description: '可选文件 MIME 类型（如 text/plain, application/pdf, video/mp4）' },
-            target_country: { type: 'string', description: '回向目标地区 ISO 代码或中文名，ALL 代表全球，NONE 表示仅运行本地模式（默认 ALL，如 CN / US / JP）' },
-            local_loopback: { type: 'boolean', description: '是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器字节流回环）' },
-            field_energy: { type: 'boolean', description: '是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振脉冲）' },
-            looping: { type: 'boolean', description: '是否开启持续循环全球直发（每轮经 HTTPS no-cors 或 UDP 直接发往目标国家）' },
-            interval_secs: { type: 'integer', description: '循环每轮间隔秒数（0 表示连续不间断）' },
-            max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限持续循环直至手动停止）' },
-          }, BROADCAST_PARAM_SCHEMA_PROPS),
-        },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-        execution_surface: 'hybrid',
-        ui_mode: 'pip',
-        intents: ['发送金刚经', '循环发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '持续循环法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
-        examples: ['发送金刚经', '用全速档循环发送心经到全球', '布施地藏经到中国', '把本地经文.txt循环发送到全球'],
-        execute: executeSendDharma,
-      },
-      {
-        name: 'fabushi_configure_broadcast',
-        title: '调整法布施发送档位与参数',
-        description: '查看或调整全球法布施发送速度档位（gentle 舒缓静心 / balanced 标准均衡 / swift 疾速精进 / turbo 全速极涌 / custom 自定义）与全项精细参数（并发数、单国停留、续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环间隔与轮次、以及全球/本地转经轮/本地场能开关），发送中即时热生效并持久化保存',
-        inputSchema: {
-          type: 'object',
-          properties: Object.assign({
-            target_country: { type: 'string', description: '可选同时设置目标国家/地区（ALL、NONE 或 ISO 代码如 CN/JP）' },
-            local_loopback: { type: 'boolean', description: '可选同时开关本地转经轮' },
-            field_energy: { type: 'boolean', description: '可选同时开关本地场能模式' },
-            looping: { type: 'boolean', description: '可选同时开关循环发送' },
-            max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限循环）' },
-          }, BROADCAST_PARAM_SCHEMA_PROPS),
-        },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        execution_surface: 'hybrid',
-        ui_mode: 'pip',
-        intents: ['调整发送速度', '切换发送档位', '调快发送速度', '设置全速档', '设置疾速档', '设置舒缓档', '调整并发数', '调整转经轮参数', '调整场能参数', '修改法布施参数', 'configure broadcast', 'set broadcast speed'],
-        examples: ['把发送速度调到疾速档', '切换到全速档并开启本地转经轮', '把并发调到10，单国停留200毫秒'],
-        execute: executeConfigureBroadcast,
-      },
-      {
-        name: 'fabushi_stop_dharma',
-        title: '停止或取消全球法布施传输/循环',
-        description: '停止当前正在进行的全球直发法布施传输或持续循环任务',
-        inputSchema: { type: 'object', properties: {} },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        execution_surface: 'hybrid',
-        ui_mode: 'pip',
-        intents: ['停止法布施', '停止循环法布施', '取消法布施传输', '停止发送经文', '结束法布施'],
-        examples: ['停止法布施', '停止循环传输', '取消当前传输'],
-        execute: executeStopDharma,
-      },
-      {
-        name: 'fabushi_start_zen_practice',
-        title: '进入禅室开始共修',
-        description: '切换到净心禅室并开启实时诵持/打坐共修会话（若尚未选定主修功课且传入 sutra，将自动选定并开启共修）',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `首次共修时选定的一门深入主修功课（可选，${sutrasDesc}）` },
-            circumambulate: { type: 'boolean', description: '是否同时开启绕佛旋转（默认 false）' },
-          },
-        },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-        execution_surface: 'web_mcp',
-        ui_mode: 'pip',
-        intents: ['开始禅修', '进入禅室共修', '开始打坐诵经', '敲木鱼共修'],
-        examples: ['打开禅室开始共修金刚经'],
-        execute: async ({ sutra, circumambulate = false } = {}) => {
-          await ensureReady();
-          dispatch({ type: 'select_tab', tab: 'zen_room' });
-          if (!lastVm.locked_practice) {
-            const rawSutra = String(sutra == null ? '' : sutra).trim();
-            if (rawSutra) {
-              const matched = matchSutra(rawSutra);
-              const lockTitle = matched ? matched.title : normalizeScripture(rawSutra);
-              if (lockTitle) {
-                dispatch({ type: 'select_and_lock_practice', title: lockTitle });
-              }
-            } else {
-              dispatch({ type: 'open_practice_selector', open: true });
-              const available = (lastVm.sutras || []).map(su => su.title);
-              return {
-                ok: false,
-                needs_practice_selection: true,
-                error: '首次进入禅室需先选定一门深入的主修功课（可在弹窗中选择，或传入 sutra 参数指定）',
-                available_sutras: available,
-                state_summary: snapshotSummary(),
-              };
-            }
-          }
-          if (!lastVm.is_in_session) {
-            dispatch({ type: 'start_practice_session' });
-          }
-          if (circumambulate === true && !lastVm.is_circumambulating) {
-            dispatch({ type: 'toggle_circumambulation' });
-          }
-          const snap = snapshotSummary();
-          const title = (lastVm.locked_practice && lastVm.locked_practice.title) || '主修功课';
-          return {
-            ok: !!lastVm.is_in_session,
-            is_in_session: !!lastVm.is_in_session,
-            locked_practice: lastVm.locked_practice,
-            summary: lastVm.is_in_session
-              ? `已进入净心禅室并开启《${title}》共修会话。`
-              : (lastVm.toast_message || '未能开启禅室共修会话'),
-            state_summary: snap,
-          };
-        },
-      },
-      {
-        name: 'fabushi_record_practice',
-        title: '记录禅修诵持功课',
-        description: '在禅室共修补录一次念诵/共修功课记录',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            sutra: { type: 'string', description: `功课经名（如 ${sutrasDesc}）` },
-            chant_count: { type: 'integer', description: '诵持遍数（默认 108）' },
-            duration_minutes: { type: 'integer', description: '共修时长（分钟，默认 15）' },
-            note: { type: 'string', description: '修行感悟或备注（可选）' },
-          },
-        },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-        execution_surface: 'hybrid',
-        ui_mode: 'pip',
-        intents: ['记录诵经', '补录功课', '打卡念经', '记录修行'],
-        examples: ['记录今天念了108遍心经'],
-        execute: async ({ sutra, chant_count, duration_minutes, note } = {}) => {
-          await ensureReady();
-          const rawName = String(sutra || (lastVm.locked_practice && lastVm.locked_practice.title) || '').trim();
-          const matched = rawName ? matchSutra(rawName) : null;
-          const cleanName = matched ? matched.title : normalizeScripture(rawName);
-          if (!cleanName) {
-            return { ok: false, error: '请先选定主修功课或传入 sutra 参数', state_summary: snapshotSummary() };
-          }
-          const now = new Date();
-          const count = Math.max(1, Math.min(100000, Math.round(Number(chant_count) || 108)));
-          const mins = Math.max(0, Math.min(1440, Math.round(Number(duration_minutes) || 15)));
-          dispatch({
-            type: 'add_practice_record',
-            sutra_name: cleanName,
-            chant_count: count,
-            duration_minutes: mins,
-            record_date: formatLocalYMD(now),
-            local_time: formatLocalHHMM(now),
-            notes: note || 'AI WebMCP 共修记录',
-          });
-          const snap = snapshotSummary();
-          return Object.assign({
-            ok: true,
-            sutra: cleanName,
-            chant_count: count,
-            duration_minutes: mins,
-            summary: `已提交《${cleanName}》共修记录：${count} 遍 · ${mins} 分钟。`,
-            state_summary: snap,
-          }, snap || {});
-        },
-      },
-      {
-        name: 'fabushi_switch_tab',
-        title: '切换小程序标签页',
-        description: '切换全球法布施底部主标签页：home(全球法布施)、zen_room(禅室共修)、profile(我的功德)',
-        inputSchema: {
-          type: 'object',
-          required: ['tab'],
-          properties: { tab: { type: 'string', enum: ['home', 'zen_room', 'profile'] } },
-        },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        execution_surface: 'web_mcp',
-        ui_mode: 'pip',
-        intents: ['切换到禅室', '打开我的功德页面', '回到法布施首页'],
-        examples: ['切换到禅室页面'],
-        execute: async ({ tab } = {}) => {
-          await ensureReady();
-          const mapTab = { home: 'home', dharma: 'home', zen_room: 'zen_room', zen: 'zen_room', practice: 'zen_room', profile: 'profile', discover: 'profile', me: 'profile' };
-          const target = mapTab[String(tab || 'home').toLowerCase()] || 'home';
-          dispatch({ type: 'select_tab', tab: target });
-          const snap = snapshotSummary();
-          return Object.assign({ ok: true, tab: target, summary: `已切换到标签页 ${target}。`, state_summary: snap }, snap || {});
-        },
-      },
-      {
-        name: 'fabushi_open_sheet',
-        title: '打开小程序详情弹窗',
-        description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector / broadcast_settings）',
-        inputSchema: {
-          type: 'object',
-          required: ['sheet'],
-          properties: {
-            sheet: { type: 'string', enum: ['leaderboard', 'practice_leaderboard', 'sutra_reader', 'practice_records', 'region_selector', 'broadcast_settings'] },
-            open: { type: 'boolean' },
-            title: { type: 'string' },
-          },
-        },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        execution_surface: 'web_mcp',
-        ui_mode: 'expanded',
-        intents: ['打开排行榜', '打开藏经阁', '查看修行记录列表', '选择国家地区', '打开发送参数设置'],
-        examples: ['打开全球法布施排行榜', '打开发送档位与参数设置面板'],
-        execute: async ({ sheet, open = true, title = null } = {}) => {
-          await ensureReady();
-          const sheetKey = String(sheet || '').toLowerCase();
-          if (sheetKey === 'broadcast_settings' || sheetKey === 'speed_settings' || sheetKey === 'settings') {
-            openBroadcastSettingsSheet(!!open);
-            const snap = snapshotSummary();
-            return Object.assign({ ok: true, sheet: 'broadcast_settings', open: !!open, summary: `${open ? '已打开' : '已关闭'}发送档位与参数设置面板。`, state_summary: snap }, snap || {});
-          }
-          let resolvedTitle = title;
-          if (title != null && String(title).trim() !== '') {
-            const matched = matchSutra(title);
-            resolvedTitle = matched ? matched.title : normalizeScripture(title);
-          }
-          const mapSheet = {
-            leaderboard: { type: 'open_leaderboard', open },
-            practice_leaderboard: { type: 'open_practice_leaderboard', open },
-            sutra_reader: { type: 'open_sutra_reader', open, title: resolvedTitle },
-            practice_records: { type: 'open_practice_records', open },
-            region_selector: { type: 'open_region_selector', open },
-          };
-          const cmd = mapSheet[sheetKey];
-          if (!cmd) {
-            return {
-              ok: false,
-              error: '未知弹窗名称: ' + String(sheet || ''),
-              available_sheets: [...Object.keys(mapSheet), 'broadcast_settings'],
-              state_summary: snapshotSummary(),
-            };
-          }
-          dispatch(cmd);
-          const snap = snapshotSummary();
-          return Object.assign({ ok: true, sheet, open: !!open, summary: `${open ? '已打开' : '已关闭'}弹窗 ${sheet}。`, state_summary: snap }, snap || {});
-        },
-      },
-    ];
-
-    for (const tool of tools) {
-      toolMap.set(tool.name, tool);
-    }
     for (const tool of toolMap.values()) {
       const rawExecute = tool.execute;
       mc.registerTool(Object.assign({}, tool, {
@@ -7302,6 +7760,38 @@
     }
   });
 
+  function flushDeferredHiddenWakeUpdates() {
+    if (isTabHiddenOrBackground()) return;
+    if (hudFullRebuildDirtyWhileHidden && lastVm) {
+      hudFullRebuildDirtyWhileHidden = false;
+      hudDirtyWhileHidden = false;
+      renderHud(lastVm);
+      renderSheet(lastVm, lastUiRev);
+      syncLiveMetrics(lastVm, false);
+    } else if (hudDirtyWhileHidden && lastVm) {
+      hudDirtyWhileHidden = false;
+      syncLiveMetrics(lastVm, false);
+    }
+    if (wasmSyncDirtyWhileHidden && wasm && lastVm && activeBroadcast.running && activeBroadcast.sessionId) {
+      wasmSyncDirtyWhileHidden = false;
+      const curTarget = activeBroadcast.currentTarget;
+      if (curTarget && curTarget.code) {
+        dispatchLite({
+          type: 'transfer_chunk_acked',
+          session_id: activeBroadcast.sessionId,
+          chunk_index: Math.max(0, (activeBroadcast.chunksAcked || 1) - 1),
+          chunk_bytes: 0,
+          received_bytes: activeBroadcast.uploadedBytes || 0,
+          total_bytes: Math.max(activeBroadcast.totalBytes || 1, activeBroadcast.uploadedBytes || 0),
+          throughput_bps: activeBroadcast.speedBps || 0,
+          country_code: curTarget.code,
+          beam_duration_ms: 850,
+          want_scene: !isSceneBlocked(),
+        });
+      }
+    }
+  }
+
   function applyHostFocus(payload) {
     if (!payload || typeof payload !== 'object') return;
     if (payload.focused === false) {
@@ -7313,6 +7803,7 @@
       hostFocusRelinquished = false;
       lastUserInteractAt = performance.now();
     }
+    syncBodyPerfClasses();
     rescheduleTick();
   }
 
@@ -7339,6 +7830,7 @@
     }
     syncBodyPerfClasses();
     if (currentCanvasDpr() !== prevDpr) invalidateBgCaches();
+    flushDeferredHiddenWakeUpdates();
     rescheduleTick(true);
   }
 
@@ -7359,11 +7851,14 @@
       flushStorageWrites();
     }
     syncBodyPerfClasses();
+    flushDeferredHiddenWakeUpdates();
     rescheduleTick(!document.hidden);
   });
   window.addEventListener('blur', () => applyHostFocus({ focused: false, reason: 'window_blur' }));
   window.addEventListener('focus', () => {
     hostState.windowActive = true;
+    syncBodyPerfClasses();
+    flushDeferredHiddenWakeUpdates();
     rescheduleTick(true);
   });
   window.addEventListener('pagehide', flushStorageWrites);
@@ -7382,6 +7877,7 @@
       hostState.focused = true;
       hostState.windowActive = true;
       lastUserInteractAt = performance.now();
+      syncBodyPerfClasses();
       rescheduleTick();
     };
     appRoot.addEventListener('pointerdown', onUserEngage, { passive: true, capture: true });
@@ -7410,12 +7906,7 @@
     if (!wasm || !vm) return true;
     const tabHasCanvas = vm.active_tab !== 'profile';
     const modalBlocking = isModalOpen(vm);
-    const hiddenOrSuspended = document.hidden
-      || hostState.visible === false
-      || hostState.occluded
-      || !canvasIntersecting
-      || hostState.powerMode === 'suspended'
-      || hostState.powerMode === 'background_active';
+    const hiddenOrSuspended = isTabHiddenOrBackground() || !canvasIntersecting;
     return hiddenOrSuspended || !tabHasCanvas || modalBlocking || isUserScrolling;
   }
 
@@ -7429,12 +7920,7 @@
     );
     const tabHasCanvas = lastVm.active_tab !== 'profile';
     const modalBlocking = isModalOpen(lastVm);
-    const hiddenOrSuspended = document.hidden
-      || hostState.visible === false
-      || hostState.occluded
-      || !canvasIntersecting
-      || hostState.powerMode === 'suspended'
-      || hostState.powerMode === 'background_active';
+    const hiddenOrSuspended = isTabHiddenOrBackground() || !canvasIntersecting;
 
     if (hiddenOrSuspended || !tabHasCanvas || modalBlocking || isUserScrolling) {
       if (hasBgWork) {
@@ -7466,15 +7952,19 @@
     }
 
     if (activeMotion) {
-      return isReducedMotion()
-        ? { intervalMs: 500, wantScene: true, mode: 'focused_active_reduced_2fps' }
-        : { intervalMs: 33, wantScene: true, mode: 'focused_active_30fps' };
+      if (isReducedMotion()) {
+        return { intervalMs: 500, wantScene: true, mode: 'focused_active_reduced_2fps' };
+      }
+      const is3dScene = (lastVm.active_tab === 'home' ? lastVm.home_render_mode === 'three_d' : lastVm.zen_render_mode === 'three_d') && !!lastVm.can_use_3d;
+      return is3dScene
+        ? { intervalMs: 66, wantScene: true, mode: 'focused_active_15fps' }
+        : { intervalMs: 50, wantScene: true, mode: 'focused_active_20fps' };
     }
     if (isReducedMotion()) {
       return { intervalMs: 0, wantScene: false, mode: 'reduced_motion_static' };
     }
     const idleMs = Math.max(0, nowMs - lastUserInteractAt);
-    if (idleMs < 10000) return { intervalMs: 42, wantScene: true, mode: 'focused_idle_24fps' };
+    if (idleMs < 10000) return { intervalMs: 50, wantScene: true, mode: 'focused_idle_20fps' };
     if (idleMs < 35000) return { intervalMs: 160, wantScene: true, mode: 'focused_idle_6fps' };
     return { intervalMs: 0, wantScene: false, mode: 'focused_idle_sleep' };
   }
@@ -7491,18 +7981,9 @@
     if (plan.wantScene) perfStats.visualTickCount += 1;
     else perfStats.bgTickCount += 1;
 
-    let res = null;
-    if (typeof wasm.fabushi_wasm_tick_lite === 'function') {
-      const flags = plan.wantScene ? 1 : 0;
-      res = readResult(wasm.fabushi_wasm_tick_lite(dt, Date.now(), viewW, viewH, flags));
-      applyTickFrame(res, plan.wantScene);
-    } else if (typeof wasm.fabushi_wasm_tick_frame === 'function') {
-      res = readResult(wasm.fabushi_wasm_tick_frame(dt, Date.now(), viewW, viewH));
-      applyTickFrame(res, plan.wantScene);
-    } else {
-      res = readResult(wasm.fabushi_wasm_tick(dt, Date.now(), viewW, viewH));
-      applyResult(res);
-    }
+    const flags = plan.wantScene ? 1 : 0;
+    const res = readResult(wasm.fabushi_wasm_tick_lite(dt, Date.now(), viewW, viewH, flags));
+    applyTickFrame(res, plan.wantScene);
     return res;
   }
 

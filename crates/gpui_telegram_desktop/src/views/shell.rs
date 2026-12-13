@@ -83,8 +83,9 @@ use crate::views::sidebar::openbot_sidebar_chrome::render_openbot_sidebar_topbar
 use crate::views::stage::cards::models::MessageContent;
 use crate::views::stage::stage_bars::{
     MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX, MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX,
-    MuseStageHeaderProps, OpenBotHeaderProps, TopBarUiAction, render_muse_top_chrome_floating_avatar,
-    render_openbot_conversation_header, render_openbot_right_panel_top_slot,
+    OpenBotHeaderProps, TopBarUiAction, TopChromeAvatarSnapshot,
+    render_muse_top_chrome_floating_avatar, render_openbot_conversation_header,
+    render_openbot_right_panel_top_slot,
 };
 use crate::views::theme::global_theme_registry;
 use crate::views::{
@@ -173,6 +174,82 @@ pub(crate) struct ComposeIsolationSnapshot {
     pub is_bot_keyboard_open: bool,
 }
 
+/// Dedicated lightweight GPUI view hosting the centered top-chrome floating 80px bot/peer avatar
+/// (`render_muse_top_chrome_floating_avatar`).
+///
+/// Isolating this view from `AppShell` ensures `window.current_view()` inside `live_avatar.rs`
+/// resolves to `TopChromeAvatarHost` rather than `AppShell`, keeping 24fps pointer-gaze/hover and
+/// working-mood ticks from invalidating `AppShell` or waking shell observers.
+pub struct TopChromeAvatarHost {
+    pub(crate) snapshot: Option<TopChromeAvatarSnapshot>,
+    trigger_bounds_probe: Option<std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>>,
+}
+
+impl TopChromeAvatarHost {
+    pub fn new() -> Self {
+        Self {
+            snapshot: None,
+            trigger_bounds_probe: None,
+        }
+    }
+
+    pub fn has_snapshot(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    pub fn matches_probe(
+        &self,
+        probe: &std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    ) -> bool {
+        self.trigger_bounds_probe
+            .as_ref()
+            .is_some_and(|existing| std::rc::Rc::ptr_eq(existing, probe))
+    }
+
+    /// Updates cached snapshot/probe during `AppShell::render()` without scheduling a redundant
+    /// follow-up frame (returns `true` if state changed).
+    pub fn sync_snapshot_for_render(
+        &mut self,
+        snapshot: Option<TopChromeAvatarSnapshot>,
+        probe: Option<std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>>,
+    ) -> bool {
+        let probe_same = match (&self.trigger_bounds_probe, &probe) {
+            (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.snapshot == snapshot && probe_same {
+            return false;
+        }
+        self.snapshot = snapshot;
+        self.trigger_bounds_probe = probe;
+        true
+    }
+}
+
+impl EventEmitter<TopBarUiAction> for TopChromeAvatarHost {}
+
+impl Render for TopChromeAvatarHost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(ref snap) = self.snapshot else {
+            return div().into_any_element();
+        };
+        let props = snap.as_header_props(self.trigger_bounds_probe.clone());
+        render_muse_top_chrome_floating_avatar(
+            &props,
+            snap.chat_left_px,
+            snap.chat_width_px,
+            &snap.palette,
+            &snap.lang_id,
+            cx,
+            |_this, action, cx| {
+                cx.emit(action);
+            },
+        )
+        .unwrap_or_else(|| div().into_any_element())
+    }
+}
+
 /// Root GPUI desktop view orchestrating workspace views, session lifecycle, routing, and overlays.
 pub struct AppShell {
     pub nav_rail: Entity<NavRail>,
@@ -180,6 +257,9 @@ pub struct AppShell {
     pub content_hub: Entity<ContentHubWorkspace>,
     pub sidebar: Entity<ChatSidebar>,
     pub stage: Entity<ConversationStage>,
+    /// Isolated top-chrome floating avatar view so 24fps avatar hover/mood frames target ONLY
+    /// `TopChromeAvatarHost` instead of `AppShell`.
+    pub top_chrome_avatar: Entity<TopChromeAvatarHost>,
     pub composer: Entity<CanonicalComposer>,
     pub inspector: Entity<ContextInspector>,
     pub modal_container: Entity<ModalContainer>,
@@ -236,6 +316,8 @@ pub struct AppShell {
     pub theme_state: ShellThemeVisualState,
     pub last_window_appearance: Option<WindowAppearance>,
     pub(crate) window_activation_observed: bool,
+    pub(crate) last_native_webview_owned_keyboard: bool,
+    pub(crate) last_focus_restore_window_active: bool,
     pub scheduled_toast_id: Option<u64>,
     pub last_observed_toast_chat_id: Option<u64>,
     pub proxy_op_generation: u64,
@@ -436,6 +518,7 @@ impl AppShell {
         };
 
         let draft_journal_path = init_prefs_dir.join("composer_drafts.ndjson");
+        let top_chrome_avatar = cx.new(|_| TopChromeAvatarHost::new());
         let session_go_limit_tray = cx.new(|_| SessionGoLimitTray::new(init_palette, init_lang));
         let session_free_limit_panel =
             cx.new(|_| SessionFreeLimitPanel::new(init_palette, init_lang));
@@ -453,6 +536,7 @@ impl AppShell {
             content_hub,
             sidebar,
             stage,
+            top_chrome_avatar,
             composer,
             inspector,
             modal_container,
@@ -509,6 +593,8 @@ impl AppShell {
             theme_state: init_theme_state,
             last_window_appearance: None,
             window_activation_observed: false,
+            last_native_webview_owned_keyboard: false,
+            last_focus_restore_window_active: false,
             scheduled_toast_id: None,
             last_observed_toast_chat_id: None,
             proxy_op_generation: 0,
@@ -541,6 +627,16 @@ impl AppShell {
 
         shell_instance.overlays.is_passcode_locked = shell_instance.has_local_passcode_configured();
         shell_instance.wire_workspace_observers(cx);
+        cx.subscribe(
+            &shell_instance.top_chrome_avatar,
+            |shell, _, action: &TopBarUiAction, cx| {
+                shell.stage.update(cx, |st, scx| {
+                    st.handle_topbar_action(action.clone(), scx);
+                });
+                cx.notify();
+            },
+        )
+        .detach();
         cx.subscribe(
             &shell_instance.session_go_limit_tray,
             |shell, _, ev: &LimitTrayEvent, cx| {
@@ -5960,7 +6056,6 @@ impl Render for AppShell {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .and_then(crate::views::stage::rich_meta::lookup_local_media_path)
-                        .filter(|p| p.is_file())
                         .map(|p| p.display().to_string())
                 })
                 .flatten();
@@ -6127,7 +6222,8 @@ impl Render for AppShell {
         }
         let win_active = window.is_window_active();
         self.sync_miniapps_window_active(win_active, cx);
-        if !self.should_native_webview_own_keyboard(cx) {
+        let native_owns_keyboard = self.should_native_webview_own_keyboard(cx);
+        if !native_owns_keyboard {
             let any_stale_embedded_focus = self
                 .all_miniapp_entities()
                 .into_iter()
@@ -6135,10 +6231,15 @@ impl Render for AppShell {
             if any_stale_embedded_focus {
                 self.yield_embedded_miniapp_focus_to_host("host_input_focused", cx);
             }
-            if win_active {
+            let focus_transitioned = self.last_native_webview_owned_keyboard
+                || !self.last_focus_restore_window_active
+                || any_stale_embedded_focus;
+            if win_active && focus_transitioned {
                 self.restore_native_host_focus(window);
             }
         }
+        self.last_native_webview_owned_keyboard = native_owns_keyboard;
+        self.last_focus_restore_window_active = win_active;
         self.bot_browser.last_rendered_cdp_surface_focused = cdp_surface_focused;
 
         self.reconcile_chat_scoped_toasts(cx);
@@ -7938,91 +8039,90 @@ impl Render for AppShell {
                                     .max(0.0);
                                 let chat_w_in_frame =
                                     shell_frame.stage_column_rect.width.max(0.0);
-                                let (
-                                    m_chat_id,
-                                    m_title,
-                                    m_subtitle,
-                                    m_initials,
-                                    m_avatar_url,
-                                    m_bot,
-                                    m_is_bot,
-                                    m_is_group,
-                                    m_group_tiles,
-                                    m_group_briefs,
-                                    m_bot_activity_state,
-                                    m_bot_activity_label,
-                                    m_active_thread_label,
-                                    m_draft_side_chat,
-                                    m_side_chats_open,
-                                    m_profile_open,
-                                    m_hide_center,
-                                    m_trigger_probe,
-                                ) = {
+                                let lang_av_str = self.active_lang_id();
+                                let needs_avatar_sync = {
                                     let st = self.stage.read(cx);
+                                    let host = self.top_chrome_avatar.read(cx);
                                     let activity_lbl = (!st.bot_activity_state.trim().is_empty()
                                         && !st
                                             .bot_activity_state
                                             .eq_ignore_ascii_case("idle"))
                                     .then(|| st.format_bot_activity_label());
-                                    (
-                                        st.active_chat_id,
-                                        st.chat_title.clone(),
-                                        st.chat_subtitle.clone(),
-                                        st.chat_avatar_initials.clone(),
-                                        st.chat_avatar_url.clone(),
-                                        st.active_fabushi_bot.clone(),
-                                        st.is_bot_chat,
-                                        st.is_effective_group_chat(),
-                                        st.group_member_tiles.clone(),
-                                        st.group_member_briefs.clone(),
-                                        st.bot_activity_state.clone(),
-                                        activity_lbl,
-                                        st.active_thread_label().map(str::to_string),
-                                        st.draft_side_chat,
-                                        st.side_chats_popover_open,
-                                        st.profile_popover_open,
-                                        st.profile_popover_open
-                                            || st.profile_avatar_transition_hidden,
-                                        st.side_chats_trigger_bounds_probe.clone(),
-                                    )
+                                    let hide_center = st.profile_popover_open
+                                        || st.profile_avatar_transition_hidden;
+                                    !host.matches_probe(&st.side_chats_trigger_bounds_probe)
+                                        || !host.snapshot.as_ref().is_some_and(|cur| {
+                                            cur.matches_borrowed(
+                                                st.active_chat_id,
+                                                &st.chat_title,
+                                                &st.chat_subtitle,
+                                                &st.chat_avatar_initials,
+                                                st.chat_avatar_url.as_deref(),
+                                                st.active_fabushi_bot.as_ref(),
+                                                st.is_bot_chat,
+                                                st.is_effective_group_chat(),
+                                                &st.group_member_tiles,
+                                                &st.group_member_briefs,
+                                                &st.bot_activity_state,
+                                                activity_lbl.as_deref(),
+                                                st.active_thread_label(),
+                                                st.draft_side_chat,
+                                                st.side_chats_popover_open,
+                                                st.profile_popover_open,
+                                                hide_center,
+                                                chat_left_in_frame,
+                                                chat_w_in_frame,
+                                                &pal,
+                                                lang_av_str,
+                                            )
+                                        })
                                 };
-                                let lang_av = self.active_lang_id().to_string();
-                                let group_tiles_slice = (!m_group_tiles.is_empty())
-                                    .then_some(m_group_tiles.as_slice());
-                                let muse_props = MuseStageHeaderProps {
-                                    chat_id: m_chat_id,
-                                    title: &m_title,
-                                    subtitle: &m_subtitle,
-                                    initials: &m_initials,
-                                    avatar_url: m_avatar_url.as_deref(),
-                                    active_fabushi_bot: m_bot.as_ref(),
-                                    is_bot_chat: m_is_bot,
-                                    is_group_chat: m_is_group,
-                                    group_member_tiles: group_tiles_slice,
-                                    group_member_briefs: &m_group_briefs,
-                                    bot_activity_state: &m_bot_activity_state,
-                                    bot_activity_label: m_bot_activity_label.as_deref(),
-                                    active_thread_label: m_active_thread_label.as_deref(),
-                                    draft_side_chat: m_draft_side_chat,
-                                    side_chats_open: m_side_chats_open,
-                                    profile_popover_open: m_profile_open,
-                                    hide_center_avatar: m_hide_center,
-                                    trigger_bounds_probe: Some(m_trigger_probe),
-                                };
-                                let top_chrome_avatar_el = render_muse_top_chrome_floating_avatar(
-                                    &muse_props,
-                                    chat_left_in_frame,
-                                    chat_w_in_frame,
-                                    &pal,
-                                    &lang_av,
-                                    cx,
-                                    |this, action, cx| {
-                                        this.stage.update(cx, |st, scx| {
-                                            st.handle_topbar_action(action, scx);
-                                        });
-                                        cx.notify();
-                                    },
-                                );
+                                if needs_avatar_sync {
+                                    let lang_owned = lang_av_str.to_string();
+                                    let (next_snap, next_probe) = {
+                                        let st = self.stage.read(cx);
+                                        let activity_lbl = (!st.bot_activity_state.trim().is_empty()
+                                            && !st
+                                                .bot_activity_state
+                                                .eq_ignore_ascii_case("idle"))
+                                        .then(|| st.format_bot_activity_label());
+                                        (
+                                            TopChromeAvatarSnapshot {
+                                                chat_id: st.active_chat_id,
+                                                title: st.chat_title.clone(),
+                                                subtitle: st.chat_subtitle.clone(),
+                                                initials: st.chat_avatar_initials.clone(),
+                                                avatar_url: st.chat_avatar_url.clone(),
+                                                active_fabushi_bot: st.active_fabushi_bot.clone(),
+                                                is_bot_chat: st.is_bot_chat,
+                                                is_group_chat: st.is_effective_group_chat(),
+                                                group_member_tiles: st.group_member_tiles.clone(),
+                                                group_member_briefs: st.group_member_briefs.clone(),
+                                                bot_activity_state: st.bot_activity_state.clone(),
+                                                bot_activity_label: activity_lbl,
+                                                active_thread_label: st
+                                                    .active_thread_label()
+                                                    .map(str::to_string),
+                                                draft_side_chat: st.draft_side_chat,
+                                                side_chats_open: st.side_chats_popover_open,
+                                                profile_popover_open: st.profile_popover_open,
+                                                hide_center_avatar: st.profile_popover_open
+                                                    || st.profile_avatar_transition_hidden,
+                                                chat_left_px: chat_left_in_frame,
+                                                chat_width_px: chat_w_in_frame,
+                                                palette: pal,
+                                                lang_id: lang_owned,
+                                            },
+                                            st.side_chats_trigger_bounds_probe.clone(),
+                                        )
+                                    };
+                                    self.top_chrome_avatar.update(cx, |host, _| {
+                                        host.sync_snapshot_for_render(
+                                            Some(next_snap),
+                                            Some(next_probe),
+                                        );
+                                    });
+                                }
                                 let top_chrome_flying_el = profile_motion_frame
                                     .show_flying_avatar
                                     .then(|| {
@@ -8067,8 +8167,16 @@ impl Render for AppShell {
                                             })
                                     })
                                     .flatten();
-                                el.when_some(top_chrome_avatar_el, |f, av| f.child(av))
+                                el.child(self.top_chrome_avatar.clone())
                                     .when_some(top_chrome_flying_el, |f, fl| f.child(fl))
+                            })
+                            .when(!host_top_chrome_stage_avatar, |el| {
+                                if self.top_chrome_avatar.read(cx).has_snapshot() {
+                                    self.top_chrome_avatar.update(cx, |host, _| {
+                                        host.sync_snapshot_for_render(None, None);
+                                    });
+                                }
+                                el
                             }),
                     ),
             )
@@ -9979,3 +10087,132 @@ impl AppShell {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod top_chrome_avatar_isolation_tests {
+    use super::*;
+
+    fn sample_avatar_snapshot() -> TopChromeAvatarSnapshot {
+        TopChromeAvatarSnapshot {
+            chat_id: Some(777_000),
+            title: "法布施助手".to_string(),
+            subtitle: "online".to_string(),
+            initials: "法".to_string(),
+            avatar_url: None,
+            active_fabushi_bot: None,
+            is_bot_chat: true,
+            is_group_chat: false,
+            group_member_tiles: Vec::new(),
+            group_member_briefs: Vec::new(),
+            bot_activity_state: "idle".to_string(),
+            bot_activity_label: None,
+            active_thread_label: None,
+            draft_side_chat: false,
+            side_chats_open: false,
+            profile_popover_open: false,
+            hide_center_avatar: false,
+            chat_left_px: 288.0,
+            chat_width_px: 520.0,
+            palette: TdesktopThemePalette::default(),
+            lang_id: "zh".to_string(),
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn test_top_chrome_avatar_host_is_isolated_entity_and_deduplicates_snapshots() {
+        // 1. Distinct GPUI Render view type so `window.current_view()` inside `live_avatar.rs`
+        //    never resolves to `AppShell`.
+        assert_ne!(
+            std::any::TypeId::of::<TopChromeAvatarHost>(),
+            std::any::TypeId::of::<AppShell>()
+        );
+
+        let mut host = TopChromeAvatarHost::new();
+        assert!(!host.has_snapshot());
+
+        let probe = std::rc::Rc::new(std::cell::Cell::new(None));
+        let snap = sample_avatar_snapshot();
+        assert!(host.sync_snapshot_for_render(Some(snap.clone()), Some(probe.clone())));
+        assert!(host.has_snapshot());
+        assert!(host.matches_probe(&probe));
+
+        // 2. Identical snapshot/probe is a strict no-op (zero redraw/allocation churn).
+        assert!(!host.sync_snapshot_for_render(Some(snap.clone()), Some(probe.clone())));
+        assert!(snap.matches_borrowed(
+            Some(777_000),
+            "法布施助手",
+            "online",
+            "法",
+            None,
+            None,
+            true,
+            false,
+            &[],
+            &[],
+            "idle",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            288.2, // within 0.5px tolerance
+            520.1,
+            &TdesktopThemePalette::default(),
+            "zh",
+        ));
+
+        // 3. Meaningful prop transitions (activity state, width, hide) trigger sync cleanly.
+        assert!(!snap.matches_borrowed(
+            Some(777_000),
+            "法布施助手",
+            "online",
+            "法",
+            None,
+            None,
+            true,
+            false,
+            &[],
+            &[],
+            "thinking",
+            Some("正在思考"),
+            None,
+            false,
+            false,
+            false,
+            false,
+            288.0,
+            520.0,
+            &TdesktopThemePalette::default(),
+            "zh",
+        ));
+        assert!(host.sync_snapshot_for_render(None, None));
+        assert!(!host.has_snapshot());
+        assert!(!host.sync_snapshot_for_render(None, None));
+
+        // 4. Architecture invariant: `render_muse_top_chrome_floating_avatar(` is invoked inside
+        //    `impl Render for TopChromeAvatarHost` and NEVER directly inside `impl Render for AppShell`.
+        let src = include_str!("shell.rs");
+        let app_shell_render_start = src
+            .find("impl Render for AppShell")
+            .expect("impl Render for AppShell present");
+        let app_shell_render_end = src[app_shell_render_start..]
+            .find("\nimpl AppShell {")
+            .map(|off| app_shell_render_start + off)
+            .unwrap_or(src.len());
+        let app_shell_render_body = &src[app_shell_render_start..app_shell_render_end];
+        assert!(
+            app_shell_render_body.contains("self.top_chrome_avatar.clone()"),
+            "AppShell::render must mount isolated Entity<TopChromeAvatarHost>"
+        );
+        assert!(
+            !app_shell_render_body.contains("render_muse_top_chrome_floating_avatar("),
+            "AppShell::render must NOT call render_muse_top_chrome_floating_avatar directly"
+        );
+        assert!(
+            !app_shell_render_body.contains(".filter(|p| p.is_file())"),
+            "AppShell::render must NOT run per-render disk stat() after TTL-cached lookup_local_media_path"
+        );
+    }
+}
+

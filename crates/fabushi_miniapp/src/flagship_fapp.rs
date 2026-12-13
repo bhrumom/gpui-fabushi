@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.5";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.6";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -728,6 +728,99 @@ mod tests {
             assert!(
                 app_js.contains(required),
                 "flagship ui/web/app.js missing required sleep-drift / loop-recovery hook `{required}`"
+            );
+        }
+    }
+
+    #[test]
+    fn flagship_v1_6_6_enforces_zero_copy_udp_staging_frame_budget_and_zero_thrash_hud() {
+        // 1. Byte-for-byte mirror invariant between host_shell.html and hosted_bundle.html.
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hosted_path = manifest_dir.join("assets/hosted_bundle.html");
+        let shell_path = manifest_dir.join("../fabushi_miniapp_wasm/host_shell.html");
+        let hosted_bytes = std::fs::read(&hosted_path).expect("read hosted_bundle.html");
+        let shell_bytes = std::fs::read(&shell_path).expect("read host_shell.html");
+        assert_eq!(
+            hosted_bytes, shell_bytes,
+            "crates/fabushi_miniapp/assets/hosted_bundle.html must be byte-identical to crates/fabushi_miniapp_wasm/host_shell.html"
+        );
+
+        // 2. Version parity across manifest.json, SKILL.md, and FLAGSHIP_APP_VERSION.
+        let manifest: serde_json::Value =
+            serde_json::from_str(flagship_manifest_json()).expect("valid manifest.json");
+        assert_eq!(manifest["version"], FLAGSHIP_APP_VERSION);
+        assert!(
+            flagship_skill_md().contains(&format!("version: {FLAGSHIP_APP_VERSION}")),
+            "fapp/skills/SKILL.md version must match FLAGSHIP_APP_VERSION ({FLAGSHIP_APP_VERSION})"
+        );
+
+        let files = flagship_payload_files();
+        let index_html = std::str::from_utf8(&files["ui/web/index.html"]).expect("utf8 index.html");
+        let app_js = std::str::from_utf8(&files["ui/web/app.js"]).expect("utf8 app.js");
+
+        // 3. CSS containment & unfocused animation pause.
+        assert!(
+            index_html.contains(".tx-card{") && index_html.contains("contain:layout style paint"),
+            "index.html must apply layout/style/paint containment to .tx-card"
+        );
+        assert!(
+            index_html.contains("body.is-unfocused .tx-title>span:first-child{animation-play-state:paused}"),
+            "index.html must pause pulseDot animation while unfocused"
+        );
+
+        // 4. Required v1.6.6 perf & zero-copy staging symbols.
+        for required in [
+            "net.udp.stagePayload",
+            "net.udp.sendBatch",
+            "payloadRef",
+            "PAYLOAD_NOT_FOUND",
+            "repeatCount",
+            "lastScenePaintAt",
+            "isTabHiddenOrBackground",
+            "hudDirtyWhileHidden",
+            "makePrayerWheelSprite",
+            "REACHED_BUCKET_COLORS",
+            "pillTagCache",
+            "clearToastLite",
+            "maybePushBridgeStatus",
+            "want_scene: !isSceneBlocked()",
+            "include_leaderboard:",
+            "suppressHudRenderDepth",
+        ] {
+            assert!(
+                app_js.contains(required),
+                "flagship ui/web/app.js missing v1.6.6 perf optimization symbol `{required}`"
+            );
+        }
+
+        // 5. Dead/regressive patterns must remain eliminated.
+        for forbidden in [
+            "liveEls.xtr.innerHTML = ''",
+            "function drawCanvas(",
+            "fabushi_wasm_tick_frame(",
+        ] {
+            assert!(
+                !app_js.contains(forbidden),
+                "flagship ui/web/app.js must not reintroduce dead/thrashing pattern `{forbidden}`"
+            );
+        }
+
+        // 6. WebMCP tool deduplication: each canonical fabushi_* tool appears once in flagshipTools.
+        for tool_name in [
+            "name: 'fabushi_get_status'",
+            "name: 'fabushi_list_sutras'",
+            "name: 'fabushi_read_sutra'",
+            "name: 'fabushi_send_dharma'",
+            "name: 'fabushi_configure_broadcast'",
+            "name: 'fabushi_stop_dharma'",
+            "name: 'fabushi_record_practice'",
+            "name: 'fabushi_switch_tab'",
+            "name: 'fabushi_open_sheet'",
+        ] {
+            assert_eq!(
+                app_js.matches(tool_name).count(),
+                1,
+                "flagship ui/web/app.js must define `{tool_name}` exactly once (no duplicate shadowed tool schemas)"
             );
         }
     }

@@ -2054,20 +2054,61 @@ impl AppShell {
         let _ = self.apply_miniapp_capabilities_sync_throttled(payload, cx);
     }
 
+    /// Counts how many live Mini App tabs (active side panel, parked per-chat side panels, and
+    /// floating windows) currently correspond to `key = miniapp_cache_key(bot_username, short_name)`.
+    fn count_open_miniapp_tabs_for_key(&self, key: &str, cx: &gpui::App) -> usize {
+        let tab_matches = |tab: &SidePanelMiniAppTab| -> bool {
+            let w = tab.webview.read(cx);
+            let b = if !w.bot_username.trim().is_empty() {
+                w.bot_username.trim().trim_start_matches('@')
+            } else {
+                tab.bot_username.trim().trim_start_matches('@')
+            };
+            let s_cur = w.current_short_name();
+            let s = if !s_cur.trim().is_empty() {
+                s_cur.trim()
+            } else if w.is_loading && !w.launching_short_name.trim().is_empty() {
+                w.launching_short_name.trim()
+            } else {
+                tab.short_name.trim()
+            };
+            !b.is_empty() && !s.is_empty() && miniapp_cache_key(b, s) == key
+        };
+        let mut count = self
+            .bot_fusion
+            .all_side_panel_miniapp_tabs()
+            .into_iter()
+            .filter(|tab| tab_matches(tab))
+            .count();
+        for fw in &self.floating_tabs.windows {
+            if let crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(
+                ref tab,
+            ) = fw.content
+            {
+                if tab_matches(tab) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     /// Applies a `CapabilitiesSynced` payload, distinguishing structural capability/status changes
     /// (tools, resources, observed origins, mode/error transitions) from pure dynamic telemetry
-    /// progress updates (`status_text`, `running_status`, transfer/chant counters).
+    /// progress updates (`status_text`, `running_status`, transfer/chant/loop counters, per-tab
+    /// scripture titles) and sibling multi-tab alternation.
     ///
     /// Structural changes immediately rebuild the full `LocalDesktopMiniAppBridge` snapshot and
-    /// return `true`. Pure dynamic telemetry updates refresh `live_state_summaries` in O(1) and
-    /// throttle full bridge snapshot rebuilds / WS syncs to [`MINIAPP_TELEMETRY_SYNC_THROTTLE`].
+    /// return `true`. Pure dynamic telemetry updates and dual-tab sibling ping-pong refresh
+    /// `live_state_summaries` in O(1) and throttle full bridge snapshot rebuilds / WS syncs to
+    /// [`MINIAPP_TELEMETRY_SYNC_THROTTLE`].
     pub(crate) fn apply_miniapp_capabilities_sync_throttled(
         &mut self,
         payload: &MiniAppCapabilitiesSyncPayload,
         cx: &gpui::App,
     ) -> bool {
-        static TELEMETRY_BRIDGE_SYNC_LAST_AT: std::sync::OnceLock<
-            parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+        static TELEMETRY_BRIDGE_SYNC_STATE: std::sync::OnceLock<
+            parking_lot::Mutex<HashMap<String, CapabilitiesTelemetryThrottleEntry>>,
         > = std::sync::OnceLock::new();
 
         let clean_bot = payload.bot_username.trim().trim_start_matches('@');
@@ -2077,19 +2118,19 @@ impl AppShell {
         }
         let key = miniapp_cache_key(clean_bot, clean_short);
         let now_ts = chrono::Utc::now().timestamp();
-        let mut structural_changed = false;
+        let mut non_summary_structural_changed = false;
         let mut update_list = |entries: &mut Vec<MiniAppEntry>| {
             for entry in entries.iter_mut() {
                 if miniapp_cache_key(&entry.bot_username, &entry.short_name) == key {
                     if !payload.tools.is_empty() && entry.discovered_tools != payload.tools {
                         entry.discovered_tools = payload.tools.clone();
-                        structural_changed = true;
+                        non_summary_structural_changed = true;
                     }
                     if !payload.resources.is_empty()
                         && entry.discovered_resources != payload.resources
                     {
                         entry.discovered_resources = payload.resources.clone();
-                        structural_changed = true;
+                        non_summary_structural_changed = true;
                     }
                     entry.capabilities_updated_at = now_ts;
                 }
@@ -2099,49 +2140,41 @@ impl AppShell {
         update_list(&mut self.miniapps.installed_miniapps);
         update_list(&mut self.miniapps.recent_mini_apps);
 
-        if let Some(ref summary) = payload.state_summary {
-            let summary_structural_changed = match self.miniapps.live_state_summaries.get(&key) {
-                None => true,
-                Some(prev) => {
-                    strip_dynamic_telemetry_state_fields(prev)
-                        != strip_dynamic_telemetry_state_fields(summary)
-                }
-            };
-            if summary_structural_changed {
-                structural_changed = true;
-            }
-            self.miniapps
-                .live_state_summaries
-                .insert(key.clone(), summary.clone());
-        }
         if payload.observed_origin.is_some() || payload.iframe_origin.is_some() {
             let next_origins = (
                 payload.observed_origin.clone(),
                 payload.iframe_origin.clone(),
             );
             if self.miniapps.observed_origins.get(&key) != Some(&next_origins) {
-                structural_changed = true;
+                non_summary_structural_changed = true;
                 self.miniapps
                     .observed_origins
                     .insert(key.clone(), next_origins);
             }
         }
 
+        let open_same_app_tabs = self.count_open_miniapp_tabs_for_key(&key, cx);
+        let prev_summary = self.miniapps.live_state_summaries.get(&key).cloned();
+        if let Some(ref summary) = payload.state_summary {
+            self.miniapps
+                .live_state_summaries
+                .insert(key.clone(), summary.clone());
+        }
+
         let now = std::time::Instant::now();
-        let cache = TELEMETRY_BRIDGE_SYNC_LAST_AT.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+        let cache = TELEMETRY_BRIDGE_SYNC_STATE
+            .get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
         let should_full_sync = {
             let mut guard = cache.lock();
-            if guard.len() > 128 {
-                guard.retain(|_, t| now.saturating_duration_since(*t) < MINIAPP_TELEMETRY_SYNC_THROTTLE * 4);
-            }
-            let allow = structural_changed
-                || guard.get(&key).is_none_or(|prev| {
-                    now.saturating_duration_since(*prev) >= MINIAPP_TELEMETRY_SYNC_THROTTLE
-                });
-            if allow {
-                guard.insert(key.clone(), now);
-            }
-            allow
+            evaluate_capabilities_sync_throttle(
+                &mut guard,
+                &key,
+                prev_summary.as_ref(),
+                payload.state_summary.as_ref(),
+                non_summary_structural_changed,
+                open_same_app_tabs,
+                now,
+            )
         };
 
         if should_full_sync {
@@ -6403,6 +6436,89 @@ fn normalize_miniapp_url_for_reuse(
     }
 }
 
+pub(crate) struct CapabilitiesTelemetryThrottleEntry {
+    last_full_sync_at: std::time::Instant,
+    recent_structural_summaries: std::collections::VecDeque<serde_json::Value>,
+}
+
+/// Evaluates whether a `CapabilitiesSynced` update should trigger an immediate full bridge
+/// snapshot rebuild + WS sync or be throttled to [`MINIAPP_TELEMETRY_SYNC_THROTTLE`] (6s).
+///
+/// When `open_same_app_tabs > 1` (e.g., two concurrent tabs of `@fabushi_bot / fabushi`), tracks
+/// up to 4 recent stripped structural summaries per cache key so alternating sibling updates never
+/// ping-pong `summary_structural_changed` and bypass the 6s throttle, while genuinely new mode/error
+/// transitions still sync immediately.
+pub(crate) fn evaluate_capabilities_sync_throttle(
+    entries: &mut HashMap<String, CapabilitiesTelemetryThrottleEntry>,
+    key: &str,
+    prev_summary: Option<&serde_json::Value>,
+    incoming_summary: Option<&serde_json::Value>,
+    non_summary_structural_changed: bool,
+    open_same_app_tabs: usize,
+    now: std::time::Instant,
+) -> bool {
+    const MAX_TRACKED_KEYS: usize = 128;
+    const MAX_SIBLING_STRUCTURAL_RING: usize = 4;
+
+    if entries.len() > MAX_TRACKED_KEYS {
+        entries.retain(|_, e| {
+            now.saturating_duration_since(e.last_full_sync_at)
+                < MINIAPP_TELEMETRY_SYNC_THROTTLE * 4
+        });
+    }
+
+    let stripped_incoming = incoming_summary.map(strip_dynamic_telemetry_state_fields);
+    let summary_structural_changed = match stripped_incoming.as_ref() {
+        None => false,
+        Some(stripped) => {
+            if open_same_app_tabs > 1 {
+                let seen_in_sibling_ring = entries.get(key).is_some_and(|e| {
+                    now.saturating_duration_since(e.last_full_sync_at)
+                        < MINIAPP_TELEMETRY_SYNC_THROTTLE * 4
+                        && e.recent_structural_summaries.contains(stripped)
+                });
+                !seen_in_sibling_ring
+            } else {
+                match prev_summary {
+                    None => true,
+                    Some(prev) => strip_dynamic_telemetry_state_fields(prev) != *stripped,
+                }
+            }
+        }
+    };
+
+    let structural_changed = non_summary_structural_changed || summary_structural_changed;
+    let throttle_elapsed = entries.get(key).is_none_or(|e| {
+        now.saturating_duration_since(e.last_full_sync_at) >= MINIAPP_TELEMETRY_SYNC_THROTTLE
+    });
+    let allow = structural_changed || throttle_elapsed;
+
+    let entry = entries
+        .entry(key.to_string())
+        .or_insert_with(|| CapabilitiesTelemetryThrottleEntry {
+            last_full_sync_at: now,
+            recent_structural_summaries: std::collections::VecDeque::with_capacity(
+                MAX_SIBLING_STRUCTURAL_RING,
+            ),
+        });
+    if allow {
+        entry.last_full_sync_at = now;
+    }
+    if let Some(stripped) = stripped_incoming {
+        if open_same_app_tabs <= 1 {
+            entry.recent_structural_summaries.clear();
+            entry.recent_structural_summaries.push_back(stripped);
+        } else if !entry.recent_structural_summaries.contains(&stripped) {
+            if entry.recent_structural_summaries.len() >= MAX_SIBLING_STRUCTURAL_RING {
+                entry.recent_structural_summaries.pop_front();
+            }
+            entry.recent_structural_summaries.push_back(stripped);
+        }
+    }
+
+    allow
+}
+
 #[cfg(test)]
 mod composer_attach_menu_tests {
     use super::*;
@@ -6537,5 +6653,150 @@ mod composer_attach_menu_tests {
             apps[0].peer_types_mask,
             peer_types::USER | peer_types::BOT | peer_types::GROUP
         );
+    }
+
+    #[test]
+    fn test_dual_tab_same_app_telemetry_pingpong_respects_throttle() {
+        let mut entries: HashMap<String, CapabilitiesTelemetryThrottleEntry> = HashMap::new();
+        let key = miniapp_cache_key("fabushi_bot", "fabushi");
+        let t0 = std::time::Instant::now();
+
+        let tab1_round1 = serde_json::json!({
+            "active_tab": "home",
+            "is_transferring": true,
+            "loop_active": true,
+            "loop_count": 1,
+            "loopCount": 1,
+            "current_sending_scripture": "《僧伽吒经》四卷",
+            "currentSendingScripture": "《僧伽吒经》四卷",
+            "total_bytes_to_send": 19_621_200u64,
+            "last_verified_sha256": "aaaa1111",
+            "verified_bytes_sent": 78_800u64,
+            "status_text": "UDP 直发: 《僧伽吒经》四卷 · 第 1 轮"
+        });
+        let tab2_round628 = serde_json::json!({
+            "active_tab": "home",
+            "is_transferring": true,
+            "loop_active": true,
+            "loop_count": 628,
+            "loopCount": 628,
+            "current_sending_scripture": "《地藏经》全文",
+            "currentSendingScripture": "《地藏经》全文",
+            "total_bytes_to_send": 51_200_000u64,
+            "last_verified_sha256": "bbbb2222",
+            "verified_bytes_sent": 40_000_000u64,
+            "status_text": "UDP 直发: 《地藏经》全文 · 第 628 轮"
+        });
+
+        // Both tabs produce identical structural fingerprints after dynamic telemetry stripping.
+        assert_eq!(
+            strip_dynamic_telemetry_state_fields(&tab1_round1),
+            strip_dynamic_telemetry_state_fields(&tab2_round628)
+        );
+
+        // First report syncs immediately.
+        assert!(evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            None,
+            Some(&tab1_round1),
+            false,
+            2,
+            t0,
+        ));
+
+        // Rapid alternating updates from Tab 2 and Tab 1 within 6s MUST stay throttled (0 WS storm).
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        assert!(!evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            Some(&tab1_round1),
+            Some(&tab2_round628),
+            false,
+            2,
+            t1,
+        ));
+        let t2 = t0 + std::time::Duration::from_secs(2);
+        assert!(!evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            Some(&tab2_round628),
+            Some(&tab1_round1),
+            false,
+            2,
+            t2,
+        ));
+
+        // Even when Tab 2 switches to a different screen (`zen_room`), after that structural
+        // change syncs once, subsequent ping-pong between Tab 1 (`home`) and Tab 2 (`zen_room`)
+        // within 6s MUST NOT defeat MINIAPP_TELEMETRY_SYNC_THROTTLE.
+        let tab2_zen = serde_json::json!({
+            "active_tab": "zen_room",
+            "is_transferring": true,
+            "loop_active": true,
+            "loop_count": 629,
+            "current_sending_scripture": "《地藏经》全文",
+            "status_text": "禅房共修"
+        });
+        let t3 = t0 + std::time::Duration::from_secs(3);
+        assert!(evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            Some(&tab1_round1),
+            Some(&tab2_zen),
+            false,
+            2,
+            t3,
+        ));
+        let t4 = t3 + std::time::Duration::from_secs(1);
+        assert!(!evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            Some(&tab2_zen),
+            Some(&tab1_round1),
+            false,
+            2,
+            t4,
+        ));
+        let t5 = t3 + std::time::Duration::from_secs(2);
+        assert!(!evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            Some(&tab1_round1),
+            Some(&tab2_zen),
+            false,
+            2,
+            t5,
+        ));
+
+        // Once the 6s window elapses, telemetry refreshes cleanly.
+        let t_after = t3 + MINIAPP_TELEMETRY_SYNC_THROTTLE + std::time::Duration::from_millis(10);
+        assert!(evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            Some(&tab2_zen),
+            Some(&tab1_round1),
+            false,
+            2,
+            t_after,
+        ));
+
+        // Single-tab structural transitions (`is_transferring: true -> false`) still sync immediately.
+        let single_idle = serde_json::json!({
+            "active_tab": "home",
+            "is_transferring": false,
+            "loop_active": false,
+            "loop_count": 2,
+            "current_sending_scripture": "《僧伽吒经》四卷",
+        });
+        assert!(evaluate_capabilities_sync_throttle(
+            &mut entries,
+            &key,
+            Some(&tab1_round1),
+            Some(&single_idle),
+            false,
+            1,
+            t_after + std::time::Duration::from_secs(1),
+        ));
     }
 }

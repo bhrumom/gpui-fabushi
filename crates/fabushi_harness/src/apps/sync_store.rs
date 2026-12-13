@@ -215,24 +215,7 @@ impl AppStorageStore {
         let mut out = BTreeMap::new();
         for key in keys {
             validate_key(key, namespace)?;
-            let val: Option<String> = match namespace {
-                StorageNamespace::Local => conn
-                    .query_row(
-                        "SELECT value FROM app_kv_local WHERE app_id = ?1 AND key = ?2",
-                        params![app_id, key],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-                StorageNamespace::Sync => conn
-                    .query_row(
-                        "SELECT value FROM app_kv_sync WHERE app_id = ?1 AND key = ?2 AND deleted = 0",
-                        params![app_id, key],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .flatten(),
-            };
-            if let Some(v) = val {
+            if let Some(v) = existing_live_value(&conn, app_id, key, namespace)? {
                 out.insert(key.clone(), v);
             }
         }
@@ -263,6 +246,20 @@ impl AppStorageStore {
             validate_value(app_id, v, namespace)?;
         }
         let mut conn = self.conn.lock();
+        if items.is_empty() {
+            return Ok(current_head_revision(&conn, app_id)?);
+        }
+        let mut any_changed = false;
+        for (k, v) in items {
+            if existing_live_value(&conn, app_id, k, namespace)?.as_deref() != Some(v.as_str()) {
+                any_changed = true;
+                break;
+            }
+        }
+        if !any_changed {
+            return Ok(current_head_revision(&conn, app_id)?);
+        }
+
         let cache_key = (app_id.to_string(), namespace);
         let cached_initial = self.quota_cache.lock().get(&cache_key).copied();
         let tx_outcome: Result<(u64, (usize, usize)), SyncStoreError> = (|| {
@@ -275,12 +272,22 @@ impl AppStorageStore {
 
             match namespace {
                 StorageNamespace::Local => {
+                    let mut upsert = tx.prepare_cached(
+                        "INSERT INTO app_kv_local(app_id, key, value, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(app_id, key) DO UPDATE SET
+                             value = excluded.value,
+                             updated_at_ms = excluded.updated_at_ms",
+                    )?;
                     for (k, v) in items {
-                        if let Some(old_val_len) =
-                            existing_live_value_len(&tx, app_id, k, StorageNamespace::Local)?
+                        if let Some(old_val) =
+                            existing_live_value(&tx, app_id, k, StorageNamespace::Local)?
                         {
+                            if old_val == *v {
+                                continue;
+                            }
                             total_bytes = total_bytes
-                                .saturating_sub(old_val_len)
+                                .saturating_sub(old_val.len())
                                 .saturating_add(v.len());
                         } else {
                             row_count = row_count.saturating_add(1);
@@ -288,24 +295,31 @@ impl AppStorageStore {
                                 .saturating_add(k.len())
                                 .saturating_add(v.len());
                         }
-                        tx.execute(
-                            "INSERT INTO app_kv_local(app_id, key, value, updated_at_ms)
-                             VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT(app_id, key) DO UPDATE SET
-                                 value = excluded.value,
-                                 updated_at_ms = excluded.updated_at_ms",
-                            params![app_id, k, v, now_ms],
-                        )?;
+                        upsert.execute(params![app_id, k, v, now_ms])?;
                     }
                     check_quota_limits(app_id, StorageNamespace::Local, row_count, total_bytes)?;
                 }
                 StorageNamespace::Sync => {
+                    let mut upsert = tx.prepare_cached(
+                        "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
+                         ON CONFLICT(app_id, key) DO UPDATE SET
+                             value = excluded.value,
+                             deleted = 0,
+                             revision = excluded.revision,
+                             updated_at_ms = excluded.updated_at_ms,
+                             device_id = excluded.device_id",
+                    )?;
+                    let mut wrote_any = false;
                     for (k, v) in items {
-                        if let Some(old_val_len) =
-                            existing_live_value_len(&tx, app_id, k, StorageNamespace::Sync)?
+                        if let Some(old_val) =
+                            existing_live_value(&tx, app_id, k, StorageNamespace::Sync)?
                         {
+                            if old_val == *v {
+                                continue;
+                            }
                             total_bytes = total_bytes
-                                .saturating_sub(old_val_len)
+                                .saturating_sub(old_val.len())
                                 .saturating_add(v.len());
                         } else {
                             row_count = row_count.saturating_add(1);
@@ -314,20 +328,13 @@ impl AppStorageStore {
                                 .saturating_add(v.len());
                         }
                         head_rev = head_rev.saturating_add(1);
-                        tx.execute(
-                            "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
-                             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
-                             ON CONFLICT(app_id, key) DO UPDATE SET
-                                 value = excluded.value,
-                                 deleted = 0,
-                                 revision = excluded.revision,
-                                 updated_at_ms = excluded.updated_at_ms,
-                                 device_id = excluded.device_id",
-                            params![app_id, k, v, head_rev as i64, now_ms, &self.device_id],
-                        )?;
+                        wrote_any = true;
+                        upsert.execute(params![app_id, k, v, head_rev as i64, now_ms, &self.device_id])?;
                     }
                     check_quota_limits(app_id, StorageNamespace::Sync, row_count, total_bytes)?;
-                    set_head_revision(&tx, app_id, head_rev)?;
+                    if wrote_any {
+                        set_head_revision(&tx, app_id, head_rev)?;
+                    }
                 }
             }
             tx.commit()?;
@@ -368,6 +375,20 @@ impl AppStorageStore {
             validate_key(k, namespace)?;
         }
         let mut conn = self.conn.lock();
+        if keys.is_empty() {
+            return Ok(current_head_revision(&conn, app_id)?);
+        }
+        let mut any_live = false;
+        for k in keys {
+            if existing_live_value_len(&conn, app_id, k, namespace)?.is_some() {
+                any_live = true;
+                break;
+            }
+        }
+        if !any_live {
+            return Ok(current_head_revision(&conn, app_id)?);
+        }
+
         let cache_key = (app_id.to_string(), namespace);
         let cached_initial = self.quota_cache.lock().get(&cache_key).copied();
         let tx_outcome: Result<(u64, Option<(usize, usize)>), SyncStoreError> = (|| {
@@ -377,45 +398,53 @@ impl AppStorageStore {
 
             match namespace {
                 StorageNamespace::Local => {
+                    let mut del = tx.prepare_cached(
+                        "DELETE FROM app_kv_local WHERE app_id = ?1 AND key = ?2",
+                    )?;
                     for k in keys {
-                        if let Some((row_count, total_bytes)) = tracked_usage.as_mut()
-                            && let Some(old_val_len) =
-                                existing_live_value_len(&tx, app_id, k, StorageNamespace::Local)?
-                        {
+                        let Some(old_val_len) =
+                            existing_live_value_len(&tx, app_id, k, StorageNamespace::Local)?
+                        else {
+                            continue;
+                        };
+                        if let Some((row_count, total_bytes)) = tracked_usage.as_mut() {
                             *row_count = row_count.saturating_sub(1);
                             *total_bytes = total_bytes
                                 .saturating_sub(k.len().saturating_add(old_val_len));
                         }
-                        tx.execute(
-                            "DELETE FROM app_kv_local WHERE app_id = ?1 AND key = ?2",
-                            params![app_id, k],
-                        )?;
+                        del.execute(params![app_id, k])?;
                     }
                 }
                 StorageNamespace::Sync => {
+                    let mut tomb = tx.prepare_cached(
+                        "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
+                         VALUES (?1, ?2, NULL, 1, ?3, ?4, ?5)
+                         ON CONFLICT(app_id, key) DO UPDATE SET
+                             value = NULL,
+                             deleted = 1,
+                             revision = excluded.revision,
+                             updated_at_ms = excluded.updated_at_ms,
+                             device_id = excluded.device_id",
+                    )?;
+                    let mut wrote_any = false;
                     for k in keys {
-                        if let Some((row_count, total_bytes)) = tracked_usage.as_mut()
-                            && let Some(old_val_len) =
-                                existing_live_value_len(&tx, app_id, k, StorageNamespace::Sync)?
-                        {
+                        let Some(old_val_len) =
+                            existing_live_value_len(&tx, app_id, k, StorageNamespace::Sync)?
+                        else {
+                            continue;
+                        };
+                        if let Some((row_count, total_bytes)) = tracked_usage.as_mut() {
                             *row_count = row_count.saturating_sub(1);
                             *total_bytes = total_bytes
                                 .saturating_sub(k.len().saturating_add(old_val_len));
                         }
                         head_rev = head_rev.saturating_add(1);
-                        tx.execute(
-                            "INSERT INTO app_kv_sync(app_id, key, value, deleted, revision, updated_at_ms, device_id)
-                             VALUES (?1, ?2, NULL, 1, ?3, ?4, ?5)
-                             ON CONFLICT(app_id, key) DO UPDATE SET
-                                 value = NULL,
-                                 deleted = 1,
-                                 revision = excluded.revision,
-                                 updated_at_ms = excluded.updated_at_ms,
-                                 device_id = excluded.device_id",
-                            params![app_id, k, head_rev as i64, now_ms, &self.device_id],
-                        )?;
+                        wrote_any = true;
+                        tomb.execute(params![app_id, k, head_rev as i64, now_ms, &self.device_id])?;
                     }
-                    set_head_revision(&tx, app_id, head_rev)?;
+                    if wrote_any {
+                        set_head_revision(&tx, app_id, head_rev)?;
+                    }
                 }
             }
             tx.commit()?;
@@ -451,7 +480,7 @@ impl AppStorageStore {
                 "SELECT key FROM app_kv_sync WHERE app_id = ?1 AND deleted = 0 ORDER BY key ASC"
             }
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt
             .query_map(params![app_id], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -718,3 +747,29 @@ impl AppStorageStore {
         outcome
     }
 }
+
+fn existing_live_value(
+    conn: &Connection,
+    app_id: &str,
+    key: &str,
+    namespace: StorageNamespace,
+) -> rusqlite::Result<Option<String>> {
+    match namespace {
+        StorageNamespace::Local => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT value FROM app_kv_local WHERE app_id = ?1 AND key = ?2",
+            )?;
+            stmt.query_row(params![app_id, key], |row| row.get::<_, String>(0))
+                .optional()
+        }
+        StorageNamespace::Sync => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT value FROM app_kv_sync WHERE app_id = ?1 AND key = ?2 AND deleted = 0",
+            )?;
+            stmt.query_row(params![app_id, key], |row| row.get::<_, Option<String>>(0))
+                .optional()
+                .map(Option::flatten)
+        }
+    }
+}
+

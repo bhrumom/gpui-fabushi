@@ -4063,6 +4063,116 @@ pub fn render_muse_top_chrome_floating_avatar<V: 'static>(
     )
 }
 
+/// Owned, equality-comparable snapshot of all inputs required to render the top-chrome anchored
+/// Muse floating avatar inside an isolated GPUI `Entity<TopChromeAvatarHost>` view so 24fps avatar
+/// hover/gaze/mood ticks target ONLY `TopChromeAvatarHost` rather than marking `AppShell` dirty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopChromeAvatarSnapshot {
+    pub chat_id: Option<u64>,
+    pub title: String,
+    pub subtitle: String,
+    pub initials: String,
+    pub avatar_url: Option<String>,
+    pub active_fabushi_bot: Option<FabushiBotSummaryDto>,
+    pub is_bot_chat: bool,
+    pub is_group_chat: bool,
+    pub group_member_tiles: Vec<(String, u32)>,
+    pub group_member_briefs: Vec<ChannelAgentBrief>,
+    pub bot_activity_state: String,
+    pub bot_activity_label: Option<String>,
+    pub active_thread_label: Option<String>,
+    pub draft_side_chat: bool,
+    pub side_chats_open: bool,
+    pub profile_popover_open: bool,
+    pub hide_center_avatar: bool,
+    pub chat_left_px: f32,
+    pub chat_width_px: f32,
+    pub palette: TdesktopThemePalette,
+    pub lang_id: String,
+}
+
+impl TopChromeAvatarSnapshot {
+    /// Zero-allocation structural equality check against borrowed `ConversationStage` / `AppShell`
+    /// state so steady-state `AppShell::render()` frames avoid cloning strings/vectors or notifying
+    /// `TopChromeAvatarHost`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_borrowed(
+        &self,
+        chat_id: Option<u64>,
+        title: &str,
+        subtitle: &str,
+        initials: &str,
+        avatar_url: Option<&str>,
+        active_fabushi_bot: Option<&FabushiBotSummaryDto>,
+        is_bot_chat: bool,
+        is_group_chat: bool,
+        group_member_tiles: &[(String, u32)],
+        group_member_briefs: &[ChannelAgentBrief],
+        bot_activity_state: &str,
+        bot_activity_label: Option<&str>,
+        active_thread_label: Option<&str>,
+        draft_side_chat: bool,
+        side_chats_open: bool,
+        profile_popover_open: bool,
+        hide_center_avatar: bool,
+        chat_left_px: f32,
+        chat_width_px: f32,
+        palette: &TdesktopThemePalette,
+        lang_id: &str,
+    ) -> bool {
+        self.chat_id == chat_id
+            && self.title == title
+            && self.subtitle == subtitle
+            && self.initials == initials
+            && self.avatar_url.as_deref() == avatar_url
+            && self.active_fabushi_bot.as_ref() == active_fabushi_bot
+            && self.is_bot_chat == is_bot_chat
+            && self.is_group_chat == is_group_chat
+            && self.group_member_tiles.as_slice() == group_member_tiles
+            && self.group_member_briefs.as_slice() == group_member_briefs
+            && self.bot_activity_state == bot_activity_state
+            && self.bot_activity_label.as_deref() == bot_activity_label
+            && self.active_thread_label.as_deref() == active_thread_label
+            && self.draft_side_chat == draft_side_chat
+            && self.side_chats_open == side_chats_open
+            && self.profile_popover_open == profile_popover_open
+            && self.hide_center_avatar == hide_center_avatar
+            && (self.chat_left_px - chat_left_px).abs() < 0.5
+            && (self.chat_width_px - chat_width_px).abs() < 0.5
+            && self.palette == *palette
+            && self.lang_id == lang_id
+    }
+
+    /// Borrows this snapshot as a [`MuseStageHeaderProps`] for [`render_muse_top_chrome_floating_avatar`].
+    pub fn as_header_props(
+        &self,
+        trigger_bounds_probe: Option<std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>>,
+    ) -> MuseStageHeaderProps<'_> {
+        let group_tiles_slice = (!self.group_member_tiles.is_empty())
+            .then_some(self.group_member_tiles.as_slice());
+        MuseStageHeaderProps {
+            chat_id: self.chat_id,
+            title: &self.title,
+            subtitle: &self.subtitle,
+            initials: &self.initials,
+            avatar_url: self.avatar_url.as_deref(),
+            active_fabushi_bot: self.active_fabushi_bot.as_ref(),
+            is_bot_chat: self.is_bot_chat,
+            is_group_chat: self.is_group_chat,
+            group_member_tiles: group_tiles_slice,
+            group_member_briefs: &self.group_member_briefs,
+            bot_activity_state: &self.bot_activity_state,
+            bot_activity_label: self.bot_activity_label.as_deref(),
+            active_thread_label: self.active_thread_label.as_deref(),
+            draft_side_chat: self.draft_side_chat,
+            side_chats_open: self.side_chats_open,
+            profile_popover_open: self.profile_popover_open,
+            hide_center_avatar: self.hide_center_avatar,
+            trigger_bounds_probe,
+        }
+    }
+}
+
 /// Renders the centered Main Chat / Side Chats topic switcher popover anchored directly beneath
 /// the Muse header name pill. Supports both hover-open (non-occluding layer with seamless hover
 /// bridge) and click-pinned (full-stage click-outside dismiss backdrop) modes.

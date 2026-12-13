@@ -88,6 +88,79 @@ pub fn validate_fapp_bridge_frame_origin(
     Ok(app_id)
 }
 
+/// Builds the canonical `fabushi-app://<app_id>/` prefix cached per WebView for O(N) zero-alloc
+/// origin validation on high-frequency `fabushiHost` RPC hot paths.
+pub fn fapp_origin_prefix(app_id: &str) -> Option<String> {
+    let clean = app_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(format!("{FABUSHI_APP_URI_SCHEME}://{clean}/"))
+}
+
+/// Fast-path main-frame origin validator using a precomputed `fabushi-app://<app_id>/` prefix,
+/// falling back to [`validate_fapp_bridge_frame_origin`] for non-canonical scheme casing or edge cases.
+pub fn validate_fapp_bridge_frame_origin_fast(
+    is_main_frame: bool,
+    frame_url: &str,
+    pinned_app_id: Option<&str>,
+    cached_prefix: Option<&str>,
+) -> Result<(), String> {
+    if !is_main_frame {
+        return Err("fabushiHost bridge denied for non-main frame".to_string());
+    }
+    if let Some(prefix) = cached_prefix {
+        if let Some(rest) = frame_url.strip_prefix(prefix) {
+            if !rest.is_empty()
+                && !rest.contains('\\')
+                && !rest.contains("..")
+                && !rest.contains("%2e")
+                && !rest.contains("%2E")
+                && !rest.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Ok(());
+            }
+        }
+    }
+    validate_fapp_bridge_frame_origin(is_main_frame, frame_url, pinned_app_id).map(|_| ())
+}
+
+#[derive(serde::Deserialize)]
+struct FappRpcMethodPeek {
+    #[serde(default)]
+    method: Option<String>,
+}
+
+/// Returns `true` ONLY for pure-data `fabushi.host.v1` JSON-RPC methods (`net.udp.*`, `storage.*`,
+/// `net.fetch`, `host.getContext`, `host.getCapabilities`, `host.ping`) that never mutate GPUI
+/// chrome or trigger native auth/payment/AI modals and can therefore bypass GPUI entity wakeups.
+pub fn is_pure_data_fapp_rpc_method(method: &str) -> bool {
+    let m = method.trim();
+    m.starts_with("net.udp.")
+        || m.starts_with("storage.")
+        || matches!(
+            m,
+            "net.fetch" | "host.getContext" | "host.getCapabilities" | "host.ping"
+        )
+}
+
+/// Extracts the top-level `"method"` field from a `fabushi.host.v1` JSON-RPC envelope without
+/// allocating or materializing the `params` subtree.
+pub fn extract_fapp_rpc_method(raw_json: &str) -> Option<String> {
+    let peek: FappRpcMethodPeek = serde_json::from_str(raw_json).ok()?;
+    peek.method
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+}
+
+/// Returns `true` when `raw_json` parses as a `fabushi.host.v1` request whose `"method"` is
+/// eligible for the off-GPUI pure-data fast path.
+pub fn try_parse_pure_data_fapp_rpc_method(raw_json: &str) -> bool {
+    extract_fapp_rpc_method(raw_json)
+        .as_deref()
+        .is_some_and(is_pure_data_fapp_rpc_method)
+}
+
 /// Constructs the canonical `fabushi-app://<app_id>/<web_index>` launch URI.
 pub fn fabushi_app_entry_uri(app_id: &str, web_index: Option<&str>) -> String {
     let rel = web_index
@@ -127,6 +200,71 @@ pub fn build_fabushi_host_receive_js(payload_json: &str) -> String {
     format!(
         "(function(){{try{{var msg=JSON.parse({encoded});var handled=false;if(typeof window.__fabushiHostReceive==='function'){{window.__fabushiHostReceive(msg);handled=true;}}if(typeof window.__FABUSHI_HOST_ON_MESSAGE__==='function'){{window.__FABUSHI_HOST_ON_MESSAGE__(msg);handled=true;}}if(!handled&&typeof window.dispatchEvent==='function'){{try{{window.dispatchEvent(new CustomEvent('fabushi:hostMessage',{{detail:msg}}));handled=true;}}catch(_e){{}}try{{if(typeof MessageEvent==='function'){{window.dispatchEvent(new MessageEvent('message',{{data:msg}}));}}}}catch(_e2){{}}}}}}catch(_){{}}}})();"
     )
+}
+
+/// Builds a single self-contained XSS-safe JS IIFE delivering a batch of `fabushi.host.v1` JSON
+/// responses in FIFO order via the existing `window.__fabushiHostReceive` /
+/// `window.__FABUSHI_HOST_ON_MESSAGE__` / `CustomEvent('fabushi:hostMessage')` hooks — collapsing
+/// N concurrent RPC responses into ONE `WKWebView.evaluateJavaScript:` XPC call with zero guest SDK changes.
+pub fn build_fabushi_host_receive_batch_js(responses: &[String]) -> String {
+    if responses.is_empty() {
+        return String::new();
+    }
+    if responses.len() == 1 {
+        return build_fabushi_host_receive_js(&responses[0]);
+    }
+    let cap: usize = responses.iter().map(|r| r.len() + 12).sum();
+    let mut items = String::with_capacity(cap);
+    for (idx, payload_json) in responses.iter().enumerate() {
+        if idx > 0 {
+            items.push(',');
+        }
+        items.push_str(&encode_js_string_literal(payload_json));
+    }
+    format!(
+        "(function(){{var list=[{items}];var r1=typeof window.__fabushiHostReceive==='function'?window.__fabushiHostReceive:null;var r2=typeof window.__FABUSHI_HOST_ON_MESSAGE__==='function'?window.__FABUSHI_HOST_ON_MESSAGE__:null;for(var i=0;i<list.length;i++){{try{{var msg=JSON.parse(list[i]);var handled=false;if(r1){{r1(msg);handled=true;}}if(r2){{r2(msg);handled=true;}}if(!handled&&typeof window.dispatchEvent==='function'){{try{{window.dispatchEvent(new CustomEvent('fabushi:hostMessage',{{detail:msg}}));handled=true;}}catch(_e){{}}try{{if(typeof MessageEvent==='function'){{window.dispatchEvent(new MessageEvent('message',{{data:msg}}));}}}}catch(_e2){{}}}}}}catch(_){{}}}}}})();"
+    )
+}
+
+/// Coalesced response batch queue pairing a `parking_lot::Mutex<Vec<String>>` with an atomic
+/// `flush_scheduled` flag so concurrent off-GPUI RPC completions collapse into a single main-thread
+/// `evaluateJavaScript:` batch without any lost-wakeup race.
+#[derive(Default)]
+pub struct FappResponseBatchQueue {
+    pending: parking_lot::Mutex<Vec<String>>,
+    flush_scheduled: std::sync::atomic::AtomicBool,
+}
+
+impl FappResponseBatchQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueues `response_json` and returns `true` iff the caller must schedule a main-thread flush.
+    pub fn push_and_should_schedule(&self, response_json: String) -> bool {
+        let mut q = self.pending.lock();
+        q.push(response_json);
+        !self
+            .flush_scheduled
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Drains all queued responses atomically with respect to [`Self::push_and_should_schedule`],
+    /// clearing `flush_scheduled` under the queue mutex so no concurrent enqueue can be missed.
+    pub fn drain_all(&self) -> Vec<String> {
+        let mut q = self.pending.lock();
+        self.flush_scheduled
+            .store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *q)
+    }
+
+    /// Discards all pending responses and resets the flush gate (used on session switch/destroy).
+    pub fn clear(&self) {
+        let mut q = self.pending.lock();
+        q.clear();
+        self.flush_scheduled
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Builds an XSS-safe JS snippet that emits a `fabushi.host.v1` host event into a running WebView.
@@ -900,3 +1038,157 @@ fn synthesize_fapp_capability_manifest(
         prompt_guidance: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fapp_rpc_fast_path_classification_and_batch_js() {
+        // 1. Pure-data allowlist vs strictly excluded UI/AI/auth/payments/chat/workflow methods.
+        for allowed in [
+            "net.udp.stagePayload",
+            "net.udp.send",
+            "net.udp.sendBatch",
+            "net.udp.loopback",
+            "net.udp.fieldBroadcast",
+            "storage.get",
+            "storage.set",
+            "storage.remove",
+            "storage.keys",
+            "storage.sync.get",
+            "net.fetch",
+            "host.getContext",
+            "host.getCapabilities",
+            "host.ping",
+        ] {
+            assert!(
+                is_pure_data_fapp_rpc_method(allowed),
+                "expected `{allowed}` to qualify for off-GPUI fast path"
+            );
+            let env = format!(
+                r#"{{"protocol":"fabushi.host.v1","id":"r1","method":"{allowed}","params":{{"big":"{}"}}}}"#,
+                "x".repeat(2048)
+            );
+            assert_eq!(extract_fapp_rpc_method(&env).as_deref(), Some(allowed));
+            assert!(try_parse_pure_data_fapp_rpc_method(&env));
+        }
+
+        for excluded in [
+            "ai.emitState",
+            "ai.registerTools",
+            "ai.unregisterTools",
+            "auth.login",
+            "auth.requestScope",
+            "payments.requestPayment",
+            "payments.requestSubscription",
+            "ui.showToast",
+            "ui.setHeaderColor",
+            "chat.sendCard",
+            "workflow.trigger",
+            "net.udp",
+            "storage",
+            "unknown.method",
+            "",
+        ] {
+            assert!(
+                !is_pure_data_fapp_rpc_method(excluded),
+                "expected `{excluded}` to stay on GPUI path"
+            );
+            let env = format!(r#"{{"id":"r2","method":"{excluded}","params":{{}}}}"#);
+            assert!(!try_parse_pure_data_fapp_rpc_method(&env));
+        }
+        assert!(!try_parse_pure_data_fapp_rpc_method("not-json"));
+        assert!(!try_parse_pure_data_fapp_rpc_method(r#"{"id":"r3"}"#));
+
+        // 2. Fast-path origin validation matches strict pinning and blocks traversal/non-main-frame.
+        let prefix = fapp_origin_prefix("com.fabushi.global-dharma").expect("prefix");
+        assert_eq!(prefix, "fabushi-app://com.fabushi.global-dharma/");
+        assert!(
+            validate_fapp_bridge_frame_origin_fast(
+                true,
+                "fabushi-app://com.fabushi.global-dharma/ui/web/index.html",
+                Some("com.fabushi.global-dharma"),
+                Some(&prefix),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_fapp_bridge_frame_origin_fast(
+                false,
+                "fabushi-app://com.fabushi.global-dharma/ui/web/index.html",
+                Some("com.fabushi.global-dharma"),
+                Some(&prefix),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_fapp_bridge_frame_origin_fast(
+                true,
+                "fabushi-app://com.fabushi.other/ui/web/index.html",
+                Some("com.fabushi.global-dharma"),
+                Some(&prefix),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_fapp_bridge_frame_origin_fast(
+                true,
+                "fabushi-app://com.fabushi.global-dharma/../secret.json",
+                Some("com.fabushi.global-dharma"),
+                Some(&prefix),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_fapp_bridge_frame_origin_fast(
+                true,
+                "https://evil.example/index.html",
+                Some("com.fabushi.global-dharma"),
+                Some(&prefix),
+            )
+            .is_err()
+        );
+
+        // 3. Batch JS builder preserves FIFO order, single-IIFE delivery, and strict XSS escaping.
+        assert!(build_fabushi_host_receive_batch_js(&[]).is_empty());
+        let single = build_fabushi_host_receive_batch_js(&[r#"{"id":"1","ok":true}"#.to_string()]);
+        assert_eq!(
+            single,
+            build_fabushi_host_receive_js(r#"{"id":"1","ok":true}"#)
+        );
+
+        let hostile_a = format!(
+            r#"{{"id":"a","ok":true,"payload":"</script><img src=x>&{}{}"}}"#,
+            '\u{2028}', '\u{2029}'
+        );
+        let normal_b = r#"{"id":"b","ok":true,"bytesSent":78800}"#.to_string();
+        let batch_js = build_fabushi_host_receive_batch_js(&[hostile_a, normal_b]);
+        assert!(batch_js.starts_with("(function(){var list=["));
+        assert!(batch_js.contains("__fabushiHostReceive"));
+        assert!(batch_js.contains("__FABUSHI_HOST_ON_MESSAGE__"));
+        assert!(!batch_js.contains("</script>"));
+        assert!(!batch_js.contains('\u{2028}'));
+        assert!(!batch_js.contains('\u{2029}'));
+        assert!(batch_js.contains("\\u003c/script\\u003e"));
+        assert!(batch_js.contains("\\u2028"));
+        assert!(batch_js.contains("\\u2029"));
+        let pos_a = batch_js.find(r#"\"id\":\"a\""#).expect("a present");
+        let pos_b = batch_js.find(r#"\"id\":\"b\""#).expect("b present");
+        assert!(pos_a < pos_b, "batch JS must preserve FIFO ordering");
+
+        // 4. FappResponseBatchQueue coalesces bursts into 1 schedule and cleanly re-arms on drain/clear.
+        let q = FappResponseBatchQueue::new();
+        assert!(q.push_and_should_schedule("r1".to_string()));
+        assert!(!q.push_and_should_schedule("r2".to_string()));
+        assert!(!q.push_and_should_schedule("r3".to_string()));
+        assert_eq!(q.drain_all(), vec!["r1", "r2", "r3"]);
+        assert!(q.drain_all().is_empty());
+        assert!(q.push_and_should_schedule("r4".to_string()));
+        q.clear();
+        assert!(q.drain_all().is_empty());
+        assert!(q.push_and_should_schedule("r5".to_string()));
+        assert_eq!(q.drain_all(), vec!["r5"]);
+    }
+}
+

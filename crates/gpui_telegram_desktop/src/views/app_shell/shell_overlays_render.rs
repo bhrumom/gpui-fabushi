@@ -993,17 +993,15 @@ impl AppShell {
         //    (e.g. Settings), active tab drags, and fullscreen ExpandedChat dock hide the native
         //    WKWebView while GPUI paints its BGRA8 freeze-frame underneath.
         for tab in &self.bot_fusion.side_panel.miniapp_tabs {
-            let (cur_occ, cur_pass, cur_vis, ai_ctrl, has_pending_webmcp, has_bg_work, should_attach, disc_ok, last_bounds) = {
+            let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, needs_hidden_sync, last_bounds) = {
                 let r = tab.webview.read(cx);
                 (
                     r.external_modal_occluding,
                     r.popover_dismiss_passthrough,
                     r.is_native_webview_visible(),
                     r.control_mode == MiniAppControlMode::AiControlling,
-                    !r.pending_webmcp_queue.is_empty(),
-                    r.has_active_background_work(),
-                    r.should_attach_native_webview(),
                     r.disclaimer_accepted,
+                    r.needs_hidden_native_sync_mount(),
                     r.last_canvas_bounds,
                 )
             };
@@ -1043,29 +1041,23 @@ impl AppShell {
                     }
                 });
             }
-            if !is_rendered_in_side_panel
-                && disc_ok
-                && (ai_ctrl || has_pending_webmcp || has_bg_work)
-                && should_attach
-            {
+            if !is_rendered_in_side_panel && needs_hidden_sync {
                 push_hidden_webmcp_sync_layer(&mut layers, &mut seen_bg_sync, &tab.webview);
             }
         }
 
         // 1b. Parked per-chat right-sidebar MiniApp tabs (belonging to inactive chats) MUST stay
         //     hidden (or PiP-parked while AI-controlled) so native WKWebViews never bleed across
-        //     chats, while still mounting a hidden 1x1 sync canvas whenever background AI WebMCP
-        //     or active background loops/transfers need the native WebView attached and pumped.
+        //     chats, mounting a temporary hidden 1x1 sync canvas only while initial native
+        //     attachment/load or queued WebMCP/RPC work still requires `sync_native_webview`.
         for tab in self.bot_fusion.parked_side_panel_miniapp_tabs() {
-            let (cur_vis, ai_ctrl, has_pending_webmcp, has_bg_work, should_attach, disc_ok) = {
+            let (cur_vis, ai_ctrl, disc_ok, needs_hidden_sync) = {
                 let r = tab.webview.read(cx);
                 (
                     r.is_native_webview_visible(),
                     r.control_mode == MiniAppControlMode::AiControlling,
-                    !r.pending_webmcp_queue.is_empty(),
-                    r.has_active_background_work(),
-                    r.should_attach_native_webview(),
                     r.disclaimer_accepted,
+                    r.needs_hidden_native_sync_mount(),
                 )
             };
             if cur_vis || ai_ctrl {
@@ -1080,7 +1072,7 @@ impl AppShell {
                     }
                 });
             }
-            if disc_ok && (ai_ctrl || has_pending_webmcp || has_bg_work) && should_attach {
+            if needs_hidden_sync {
                 push_hidden_webmcp_sync_layer(&mut layers, &mut seen_bg_sync, &tab.webview);
             }
         }
@@ -1089,17 +1081,15 @@ impl AppShell {
         //    and evaluated spatially against open popovers/modals/drags.
         for fw in &self.floating_tabs.windows {
             if let FloatingTabContent::MiniApp(ref tab) = fw.content {
-                let (cur_occ, cur_pass, cur_vis, ai_ctrl, has_pending_webmcp, has_bg_work, should_attach, disc_ok, last_bounds) = {
+                let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, needs_hidden_sync, last_bounds) = {
                     let r = tab.webview.read(cx);
                     (
                         r.external_modal_occluding,
                         r.popover_dismiss_passthrough,
                         r.is_native_webview_visible(),
                         r.control_mode == MiniAppControlMode::AiControlling,
-                        !r.pending_webmcp_queue.is_empty(),
-                        r.has_active_background_work(),
-                        r.should_attach_native_webview(),
                         r.disclaimer_accepted,
+                        r.needs_hidden_native_sync_mount(),
                         r.last_canvas_bounds,
                     )
                 };
@@ -1134,11 +1124,7 @@ impl AppShell {
                         }
                     });
                 }
-                if !is_rendered_in_floating
-                    && disc_ok
-                    && (ai_ctrl || has_pending_webmcp || has_bg_work)
-                    && should_attach
-                {
+                if !is_rendered_in_floating && needs_hidden_sync {
                     push_hidden_webmcp_sync_layer(&mut layers, &mut seen_bg_sync, &tab.webview);
                 }
             }

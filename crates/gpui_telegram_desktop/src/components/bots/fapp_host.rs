@@ -50,12 +50,15 @@ pub use auth_payments::{
     parse_invoice_url_or_token, pay_response_to_bridge_json,
 };
 pub use projections::{
-    DesktopFappContributionsSnapshot, ProjectedAiTool, ProjectedContextInspectorSection,
-    ProjectedNavRailApp, ProjectedSlashCommand, SlashCommandDispatchResult,
-    build_dom_only_blur_js, build_fabushi_host_event_js, build_fabushi_host_focus_js,
+    DesktopFappContributionsSnapshot, FappResponseBatchQueue, ProjectedAiTool,
+    ProjectedContextInspectorSection, ProjectedNavRailApp, ProjectedSlashCommand,
+    SlashCommandDispatchResult, build_dom_only_blur_js, build_fabushi_host_event_js,
+    build_fabushi_host_focus_js, build_fabushi_host_receive_batch_js,
     build_fabushi_host_receive_js, build_fabushi_host_visibility_js, encode_js_string_literal,
-    fabushi_app_entry_uri, is_fabushi_app_uri, parse_desktop_fapp_uri,
-    validate_fapp_bridge_frame_origin, validate_fapp_scheme_pinning,
+    extract_fapp_rpc_method, fabushi_app_entry_uri, fapp_origin_prefix, is_fabushi_app_uri,
+    is_pure_data_fapp_rpc_method, parse_desktop_fapp_uri, try_parse_pure_data_fapp_rpc_method,
+    validate_fapp_bridge_frame_origin, validate_fapp_bridge_frame_origin_fast,
+    validate_fapp_scheme_pinning,
 };
 
 /// Default canonical Fabushi production server origin used when no custom server URL is attached.
@@ -429,14 +432,11 @@ impl DesktopFappHost {
         Arc::new(move |bound_app_id: String, req_val: serde_json::Value| {
             let dispatcher = Arc::clone(&dispatcher);
             Box::pin(async move {
-                let req_json = serde_json::to_string(&req_val).unwrap_or_default();
-                let outcome = dispatch_bridge_rpc_bound_with_outcome_on_dispatcher(
-                    &dispatcher,
-                    &bound_app_id,
-                    &req_json,
-                )
-                .await;
-                serde_json::to_value(&outcome.response).unwrap_or_else(|_| {
+                let resp = dispatcher
+                    .dispatch_bound_value(&bound_app_id, req_val)
+                    .await;
+                let _ = dispatcher.drain_shell_actions_for_app(&bound_app_id);
+                serde_json::to_value(&resp).unwrap_or_else(|_| {
                     serde_json::json!({
                         "ok": false,
                         "error": {
@@ -1371,6 +1371,29 @@ impl DesktopFappHost {
             let _ = tx.send(outcome);
         });
         rx
+    }
+
+    /// Spawns a bound `fabushi.host.v1` JSON-RPC request directly onto [`fapp_tokio_runtime`]
+    /// and invokes `on_complete` on the Tokio worker without bouncing through GPUI's foreground
+    /// executor or entity locks (used by the macOS `WKWebView` pure-data RPC fast path).
+    pub fn spawn_bridge_rpc_bound_callback<F>(
+        &self,
+        bound_app_id: String,
+        request_json: String,
+        on_complete: F,
+    ) where
+        F: FnOnce(FappRpcDispatchOutcome) + Send + 'static,
+    {
+        let dispatcher = Arc::clone(&self.dispatcher);
+        fapp_tokio_runtime().spawn(async move {
+            let outcome = dispatch_bridge_rpc_bound_with_outcome_on_dispatcher(
+                &dispatcher,
+                &bound_app_id,
+                &request_json,
+            )
+            .await;
+            on_complete(outcome);
+        });
     }
 
     /// Drains host-shell UI/chat/workflow actions emitted by `.fapp` RPC calls.

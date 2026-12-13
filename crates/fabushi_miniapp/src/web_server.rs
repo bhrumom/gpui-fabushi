@@ -1254,6 +1254,8 @@ pub struct DirectBroadcastReceiptRequest {
     pub loopback_rounds: u64,
     #[serde(default)]
     pub field_pulses: u64,
+    #[serde(default)]
+    pub include_leaderboard: Option<bool>,
 }
 
 async fn record_direct_broadcast_receipt_handler(
@@ -1368,21 +1370,44 @@ async fn record_direct_broadcast_receipt_handler(
     } else {
         req.content_kind.trim().to_string()
     };
+    let include_leaderboard = req.include_leaderboard.unwrap_or(true);
     let session_id = format!("direct:{transport}:{receipt_id}");
 
-    let recorded = {
-        let conn = state.storage.conn();
-        storage::record_verified_transfer(
+    let storage_arc = Arc::clone(&state.storage);
+    let uid = auth.user_id;
+    let session_id_for_db = session_id.clone();
+    let title_for_db = title.to_string();
+    let content_kind_for_db = content_kind.clone();
+    let targets_for_db = target_countries.clone();
+    let delivered_for_db = delivered_countries.clone();
+    let delivered_bytes = req.delivered_bytes;
+    let sha_for_db = sha_clean.clone();
+
+    let recorded = match tokio::task::spawn_blocking(move || {
+        let conn = storage_arc.conn();
+        storage::record_verified_transfer_with_options(
             &conn,
-            auth.user_id,
-            &session_id,
-            title,
-            &content_kind,
-            &target_countries,
-            &delivered_countries,
-            req.delivered_bytes,
-            &sha_clean,
+            uid,
+            &session_id_for_db,
+            &title_for_db,
+            &content_kind_for_db,
+            &targets_for_db,
+            &delivered_for_db,
+            delivered_bytes,
+            &sha_for_db,
+            include_leaderboard,
         )
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_worker_error",
+                &format!("storage task join failed: {err}"),
+            );
+        }
     };
 
     match recorded {
@@ -1397,6 +1422,7 @@ async fn record_direct_broadcast_receipt_handler(
                 target_countries,
                 committed_at: tr.committed_at.clone(),
             };
+            let leaderboard_opt = include_leaderboard.then_some(tr.leaderboard);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1406,11 +1432,11 @@ async fn record_direct_broadcast_receipt_handler(
                     "total_transfer_bytes": tr.total_transfer_bytes,
                     "total_transfer_count": tr.total_transfer_count,
                     "profile": tr.profile,
-                    "leaderboard": tr.leaderboard.clone(),
+                    "leaderboard": leaderboard_opt.clone(),
                     "payload": HttpResponsePayload::TransferRecorded {
                         total_transfer_bytes: tr.total_transfer_bytes,
                         total_transfer_count: tr.total_transfer_count,
-                        leaderboard: Some(tr.leaderboard),
+                        leaderboard: leaderboard_opt,
                     },
                 })),
             )
@@ -3806,6 +3832,30 @@ mod tests {
         assert_eq!(local_body["transport"], "udp_loopback");
         assert_eq!(local_body["total_transfer_bytes"], 80_691 * 3 + 12_000);
         assert_eq!(local_body["total_transfer_count"], 2);
+
+        // Background loop receipt with `include_leaderboard: false` -> skips leaderboard query
+        // (returns null so client retains cached list) while still crediting exact verified bytes.
+        let bg_resp = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "udp_bg_noleaderboard_1",
+                "transport": "udp_direct",
+                "content_title": "僧伽吒经",
+                "content_sha256": sha,
+                "content_bytes": 1_000,
+                "delivered_bytes": 2_000,
+                "delivered_countries": ["CN", "JP"],
+                "include_leaderboard": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bg_resp.status().as_u16(), 200);
+        let bg_body: Value = bg_resp.json().await.unwrap();
+        assert_eq!(bg_body["total_transfer_bytes"], 80_691 * 3 + 12_000 + 2_000);
+        assert_eq!(bg_body["total_transfer_count"], 3);
+        assert!(bg_body["leaderboard"].is_null());
 
         // AI tool: `fabushi_configure_broadcast` resolves gears + clamped custom overrides
         let cfg_resp = client

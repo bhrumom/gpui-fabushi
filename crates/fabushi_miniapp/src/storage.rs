@@ -886,6 +886,35 @@ pub fn record_verified_transfer(
     verified_bytes: u64,
     sha256: &str,
 ) -> rusqlite::Result<TransferRecordResult> {
+    record_verified_transfer_with_options(
+        conn,
+        user_id,
+        session_id,
+        content_title,
+        content_kind,
+        target_countries,
+        delivered_nodes,
+        verified_bytes,
+        sha256,
+        true,
+    )
+}
+
+/// Persists a real SHA-256 verified transfer receipt idempotently by `session_id`, optionally
+/// skipping the top-50 correlated leaderboard query when `include_leaderboard` is `false`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_verified_transfer_with_options(
+    conn: &Connection,
+    user_id: i64,
+    session_id: &str,
+    content_title: &str,
+    content_kind: &str,
+    target_countries: &[String],
+    delivered_nodes: &[String],
+    verified_bytes: u64,
+    sha256: &str,
+    include_leaderboard: bool,
+) -> rusqlite::Result<TransferRecordResult> {
     let now_str = format_rfc3339_ms(now_epoch_ms());
     let targets_json =
         serde_json::to_string(target_countries).unwrap_or_else(|_| "[\"ALL\"]".to_string());
@@ -926,7 +955,11 @@ pub fn record_verified_transfer(
     }
 
     let profile = get_profile(conn, user_id)?;
-    let leaderboard = get_global_leaderboard(conn, Some(user_id), 50)?;
+    let leaderboard = if include_leaderboard {
+        get_global_leaderboard(conn, Some(user_id), 50)?
+    } else {
+        Vec::new()
+    };
     Ok(TransferRecordResult {
         session_id: session_id.to_string(),
         verified_bytes,

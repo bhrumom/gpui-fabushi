@@ -26,6 +26,7 @@ REQUIRED_EXPORTS = (
     "fabushi_wasm_set_composer_text",
     "fabushi_wasm_drag_scene",
     "fabushi_wasm_dispatch",
+    "fabushi_wasm_dispatch_lite",
     "fabushi_wasm_apply_http",
     "fabushi_wasm_result_len",
     "fabushi_wasm_globe_slices_ptr",

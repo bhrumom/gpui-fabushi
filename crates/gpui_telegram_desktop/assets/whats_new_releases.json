@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.61.1",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源彻底修复多标签同时运行「全球法布施 / 禅房」（`v1.6.6`）持续循环发送及开启本地转经轮时的桌面端整体卡顿与掉帧回归：此前锁屏保活策略令后台循环标签持续全速回传 100 KB+ Base64 载荷并双跳唤醒桌面主线程，叠加每帧 53K 像素 CPU 软光栅地球重绘与顶栏 80px 浮动头像直接驻留主壳渲染，造成严重掉帧与发送降速；现通过全栈重构彻底消除卡顿。",
+            "新增主机侧零拷贝 UDP 载荷暂存（`net.udp.stagePayload` + `payloadRef` 按应用隔离 LRU 缓存）与批处理合并（`net.udp.sendBatch` + `repeatCount`），单次暂存后免重复 Base64 编解码与大块 JSON 跨进程传递，双标签稳态 IPC 带宽由约 1.83 MB/s 骤降至 1.66 KB/s（降低超 1,100 倍），同时完全兼容旧版宿主自动回退。",
+            "优化桌面端 macOS `WKWebView` 纯数据 `.fapp` RPC 通路与主壳渲染隔离：将 `net.udp.*` / `storage.*` / `net.fetch` 等纯数据 RPC 直接分流至后台 Tokio 池并合并为单次 `evaluateJavaScript:` 批量回传（桌面 UI 线程唤醒降至 0 次/秒）；将顶栏 80px 浮动头像隔离为独立轻量 `TopChromeAvatarHost` 视图实体（消除悬停/动画触发 24 FPS 全壳重绘）；修复同应用双标签遥测交替绕过 6 秒节流的问题，并停止已挂载后台标签每帧重建隐藏同步画布与冗余磁盘 `stat()` / 焦点检查。",
+            "优化后台 UDP 引擎与存储热路径：本地转经轮改用可复用连接态 `127.0.0.1` Socket 池与单任务无阻塞收发泵（零每包 `bind`/任务派生/定时器开销）；公网 UDP 套接字统一调优 1 MiB 缓冲区以消除 macOS 9 KiB `ENOBUFS` 重试风暴，并升级路由探测为 120 秒 Stale-While-Revalidate 后台无阻塞刷新；将 `.fapp` SQLite 读写迁移至阻塞线程池并省略无变化写入/空墓碑提交，后台循环回执跳过榜单重型关联查询。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面升级「全球法布施 / 禅房」（`com.fabushi.global-dharma` `v1.6.6`）前端与 WASM 渲染管线：2D 地球改用 GPU 硬件加速 `drawImage` 绘制（零 CPU 像素循环与 `putImageData`）、249 国光点合并为 3 批 `fill()`、目的地胶囊标签与 8 辐转经轮离屏缓存；严格按可见/失焦帧率预算节流（失焦稳定 3 FPS，隐藏后台标签 0 Canvas 绘制与 0 DOM 写入，切回瞬时刷新）；WASM `dispatch_lite` 支持 `want_scene: false` 与轻量 `ClearToast` 并清理历史废弃绘制指令与重复工具定义。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause of desktop-wide lag and frame drops when running multiple concurrent \"Global Dharma & Zen Room\" (`v1.6.6`) tabs with continuous looping and Local Prayer Wheel enabled: eliminated the stacked regression from multi-tab un-suspended 100 KB+ Base64 IPC floods, dual-hop UI-thread RPC wakeups, 53K-pixel per-frame CPU globe blits, and top-chrome 80px floating avatar full-shell redraws.",
+            "Added host-side zero-copy UDP payload staging (`net.udp.stagePayload` + per-app isolated LRU `payloadRef`) and batched dispatch (`net.udp.sendBatch` + `repeatCount`), cutting dual-tab steady-state IPC traffic from ~1.83 MB/s to 1.66 KB/s (>1,100x reduction) with automatic `PAYLOAD_NOT_FOUND` re-staging and legacy host inline fallback.",
+            "Added a direct off-GPUI fast path and coalesced `evaluateJavaScript:` batch flushing on macOS `WKWebView` for pure-data `.fapp` RPCs (`net.udp.*`, `storage.*`, `net.fetch`, `host.*`), dropping UI-thread wakeups to 0/sec during UDP/wheel loops; isolated the top-chrome 80px floating avatar into a dedicated `TopChromeAvatarHost` GPUI entity so 24 FPS hover/mood animations never redraw `AppShell`; fixed dual-tab same-app telemetry bypassing the 6s throttle, and removed per-render hidden sync canvas, disk `stat()`, and redundant focus-restore churn.",
+            "Hardened the UDP engine and storage hot paths: replaced per-RPC loopback socket/task/timer churn with a reusable 127.0.0.1 connected socket pair pool and single-task non-blocking pump; tuned public UDP buffers to 1 MiB to eliminate macOS 9 KiB `ENOBUFS` retry storms; upgraded egress route probing to 120s stale-while-revalidate background refresh; offloaded `.fapp` SQLite storage and direct-receipt queries to `spawn_blocking` with no-op write/tombstone elision and optional `include_leaderboard: false` during background rounds."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded flagship Global Dharma & Zen Room (`com.fabushi.global-dharma` `v1.6.6`) rendering and WASM payload efficiency: switched the 2D globe to hardware-accelerated `drawImage` (0 `putImageData` blits), batched 249 country markers into <= 3 alpha-bucket `fill()` calls, cached the destination pill and 8-spoke prayer wheel offscreen, strictly enforced visibility/focus frame budgets (3.00 FPS unfocused, 0 Canvas paints and 0 DOM writes while hidden), added `want_scene: false` and lite `ClearToast` in WASM `dispatch_lite`, and pruned dead legacy canvas/tool code."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.61.0",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.61.0",

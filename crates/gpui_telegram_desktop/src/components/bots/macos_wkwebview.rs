@@ -1133,6 +1133,14 @@ impl Drop for MacOsDialogCompletion {
     }
 }
 
+#[derive(Clone)]
+pub struct FappFastPathBinding {
+    pub host: Arc<super::fapp_host::DesktopFappHost>,
+    pub app_id: String,
+    pub origin_prefix: String,
+    pub session_gen: u64,
+}
+
 pub struct SharedWebViewState {
     pub id: u64,
     pub alive: AtomicBool,
@@ -1164,6 +1172,12 @@ pub struct SharedWebViewState {
     pub pending_dialogs: Mutex<WkJsDialogQueue<MacOsDialogCompletion>>,
     pub downloads_dir: RwLock<Option<PathBuf>>,
     pub pinned_fapp_id: RwLock<Option<String>>,
+    pub pinned_fapp_origin_prefix: RwLock<Option<String>>,
+    pub fapp_fast_path: RwLock<Option<FappFastPathBinding>>,
+    pub fapp_rpc_session_gen: AtomicU64,
+    pub fapp_response_batch: Arc<super::fapp_host::FappResponseBatchQueue>,
+    pub fapp_deferred_outcomes:
+        Mutex<VecDeque<(String, u64, super::fapp_host::FappRpcDispatchOutcome)>>,
     pub allowed_nav_origins: RwLock<Vec<String>>,
     pub event_queue: Arc<Mutex<VecDeque<WkWebViewEvent>>>,
     pub wakeup_pending: AtomicBool,
@@ -1207,6 +1221,11 @@ impl SharedWebViewState {
             pending_dialogs: Mutex::new(WkJsDialogQueue::new()),
             downloads_dir: RwLock::new(config.downloads_dir.clone()),
             pinned_fapp_id: RwLock::new(None),
+            pinned_fapp_origin_prefix: RwLock::new(None),
+            fapp_fast_path: RwLock::new(None),
+            fapp_rpc_session_gen: AtomicU64::new(0),
+            fapp_response_batch: Arc::new(super::fapp_host::FappResponseBatchQueue::new()),
+            fapp_deferred_outcomes: Mutex::new(VecDeque::new()),
             allowed_nav_origins: RwLock::new(config.allowed_nav_origins.clone()),
             event_queue: Arc::new(Mutex::new(VecDeque::new())),
             wakeup_pending: AtomicBool::new(false),
@@ -1237,6 +1256,32 @@ impl SharedWebViewState {
         }
     }
 
+    fn push_deferred_fapp_outcome(
+        &self,
+        app_id: String,
+        session_gen: u64,
+        outcome: super::fapp_host::FappRpcDispatchOutcome,
+    ) {
+        let should_wake = if let Ok(mut q) = self.fapp_deferred_outcomes.lock() {
+            q.push_back((app_id, session_gen, outcome));
+            !self.wakeup_pending.swap(true, Ordering::AcqRel)
+        } else {
+            !self.wakeup_pending.swap(true, Ordering::AcqRel)
+        };
+        if should_wake {
+            let _ = self.wakeup_tx.send(());
+        }
+    }
+
+    pub fn drain_deferred_fapp_outcomes(
+        &self,
+    ) -> Vec<(String, u64, super::fapp_host::FappRpcDispatchOutcome)> {
+        match self.fapp_deferred_outcomes.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Drains all queued `WkWebViewEvent` items atomically with respect to `push_event`,
     /// resetting `wakeup_pending` under the queue mutex so concurrent bursts coalesce into
     /// a single wakeup without any lost-wakeup race.
@@ -1264,6 +1309,53 @@ impl SharedWebViewState {
         });
         self.push_event(WkWebViewEvent::LoadingChanged { is_loading: false });
     }
+}
+
+/// Schedules a single coalesced main-queue flush that drains `shared.fapp_response_batch` and
+/// delivers all completed pure-data `.fapp` RPC responses in one `evaluateJavaScript:` call.
+///
+/// Lifetime safety: checks `shared.alive` and `shared.fapp_rpc_session_gen == expected_gen` BEFORE
+/// draining (so a stale flush can never steal a newer session's batch), and resolves the live
+/// `WKWebView` handle strictly via the main-thread `WEBVIEW_REGISTRY` (removed before `release` in
+/// `EmbeddedWkWebView::destroy()`), guaranteeing zero use-after-free.
+fn flush_fapp_response_batch_on_main_thread(
+    shared: Arc<SharedWebViewState>,
+    expected_gen: u64,
+) {
+    run_on_main_thread(move || {
+        if !shared.alive.load(Ordering::Acquire)
+            || shared.fapp_rpc_session_gen.load(Ordering::Acquire) != expected_gen
+        {
+            return;
+        }
+        let batch = shared.fapp_response_batch.drain_all();
+        if batch.is_empty() {
+            return;
+        }
+        let js = super::fapp_host::build_fabushi_host_receive_batch_js(&batch);
+        if js.is_empty() {
+            return;
+        }
+        let id = shared.id;
+        WEBVIEW_REGISTRY.with(|reg| {
+            let map = reg.borrow();
+            let Some(handles) = map.get(&id) else {
+                return;
+            };
+            if handles.webview.is_null() {
+                return;
+            }
+            unsafe {
+                let script = alloc_nsstring(&js);
+                let _: () = msg_send![
+                    handles.webview,
+                    evaluateJavaScript: script
+                    completionHandler: ptr::null_mut::<c_void>()
+                ];
+                let _: () = msg_send![script, release];
+            }
+        });
+    });
 }
 
 struct MainThreadWebViewHandles {
@@ -1753,14 +1845,27 @@ extern "C" fn did_receive_script_message(
                     return;
                 }
                 let frame_url = nsurl_to_rust(frame_ns_url);
-                let pinned = state.shared.pinned_fapp_id.read().clone();
-                if super::fapp_host::validate_fapp_bridge_frame_origin(
-                    is_main_frame == YES,
-                    &frame_url,
-                    pinned.as_deref(),
-                )
-                .is_err()
-                {
+                let origin_ok = {
+                    let prefix_guard = state.shared.pinned_fapp_origin_prefix.read();
+                    prefix_guard.as_deref().is_some_and(|prefix| {
+                        super::fapp_host::validate_fapp_bridge_frame_origin_fast(
+                            true,
+                            &frame_url,
+                            None,
+                            Some(prefix),
+                        )
+                        .is_ok()
+                    })
+                } || {
+                    let pinned = state.shared.pinned_fapp_id.read().clone();
+                    super::fapp_host::validate_fapp_bridge_frame_origin(
+                        true,
+                        &frame_url,
+                        pinned.as_deref(),
+                    )
+                    .is_ok()
+                };
+                if !origin_ok {
                     return;
                 }
 
@@ -1771,13 +1876,73 @@ extern "C" fn did_receive_script_message(
                     objc_value_to_json(body).to_string()
                 };
                 const MAX_FABUSHI_HOST_IPC_BYTES: usize = 2 * 1024 * 1024;
-                if !request_json.trim().is_empty()
-                    && request_json.len() <= MAX_FABUSHI_HOST_IPC_BYTES
+                if request_json.trim().is_empty()
+                    || request_json.len() > MAX_FABUSHI_HOST_IPC_BYTES
                 {
-                    state
-                        .shared
-                        .push_event(WkWebViewEvent::FabushiHostRpc { request_json });
+                    return;
                 }
+
+                // Off-GPUI fast path: pure-data RPCs (`net.udp.*`, `storage.*`, `net.fetch`,
+                // `host.getContext`, `host.getCapabilities`, `host.ping`) bypass GPUI `event_queue`,
+                // entity locks, `cx.spawn`, and `chrome_notify_fingerprint()`, flushing batched
+                // responses back to `WKWebView` via one coalesced `evaluateJavaScript:` call.
+                if super::fapp_host::try_parse_pure_data_fapp_rpc_method(&request_json) {
+                    let cur_gen = state.shared.fapp_rpc_session_gen.load(Ordering::Acquire);
+                    let binding_opt = {
+                        let guard = state.shared.fapp_fast_path.read();
+                        guard.as_ref().and_then(|b| {
+                            (b.session_gen == cur_gen
+                                && super::fapp_host::validate_fapp_bridge_frame_origin_fast(
+                                    true,
+                                    &frame_url,
+                                    Some(&b.app_id),
+                                    Some(&b.origin_prefix),
+                                )
+                                .is_ok())
+                            .then(|| b.clone())
+                        })
+                    };
+                    if let Some(binding) = binding_opt {
+                        let shared = Arc::clone(&state.shared);
+                        let expected_gen = binding.session_gen;
+                        let bound_app_id = binding.app_id.clone();
+                        binding.host.spawn_bridge_rpc_bound_callback(
+                            binding.app_id,
+                            request_json,
+                            move |outcome| {
+                                if !shared.alive.load(Ordering::Acquire)
+                                    || shared.fapp_rpc_session_gen.load(Ordering::Acquire)
+                                        != expected_gen
+                                {
+                                    return;
+                                }
+                                if !outcome.shell_actions.is_empty() {
+                                    shared.push_deferred_fapp_outcome(
+                                        bound_app_id,
+                                        expected_gen,
+                                        outcome,
+                                    );
+                                    return;
+                                }
+                                if !outcome.response_json.is_empty()
+                                    && shared
+                                        .fapp_response_batch
+                                        .push_and_should_schedule(outcome.response_json)
+                                {
+                                    flush_fapp_response_batch_on_main_thread(
+                                        shared,
+                                        expected_gen,
+                                    );
+                                }
+                            },
+                        );
+                        return;
+                    }
+                }
+
+                state
+                    .shared
+                    .push_event(WkWebViewEvent::FabushiHostRpc { request_json });
             }
         }
     }
@@ -5690,7 +5855,11 @@ impl EmbeddedWkWebView {
         } else {
             None
         };
+        let next_prefix = next_pinned
+            .as_deref()
+            .and_then(super::fapp_host::fapp_origin_prefix);
         *self.shared.pinned_fapp_id.write() = next_pinned;
+        *self.shared.pinned_fapp_origin_prefix.write() = next_prefix;
         unsafe {
             let cur_ns_url: *mut Object = msg_send![self.webview, URL];
             let cur_live_url = nsurl_to_rust(cur_ns_url);
@@ -6241,8 +6410,8 @@ impl EmbeddedWkWebView {
                 .shared
                 .keyboard_focus_granted
                 .swap(false, Ordering::AcqRel);
+            let had_pending_fr = self.take_became_first_responder();
             self.shared.ignore_hit_test.store(true, Ordering::Release);
-            self.clear_became_first_responder();
             if was_allowed || was_granted {
                 let ai_ctrl = self.shared.ai_controlling.load(Ordering::Acquire);
                 if self.is_miniapp || should_blur_wkwebview_dom_on_focus_yield(ai_ctrl) {
@@ -6250,10 +6419,13 @@ impl EmbeddedWkWebView {
                 }
                 self.last_host_focused_notified = Some(false);
             }
-            self.restore_parent_first_responder();
             if self.is_hidden {
+                if was_allowed || was_granted || had_pending_fr {
+                    self.restore_parent_first_responder();
+                }
                 return;
             }
+            self.restore_parent_first_responder();
             self.is_hidden = true;
             unsafe {
                 let flag: BOOL = YES;
@@ -6264,7 +6436,8 @@ impl EmbeddedWkWebView {
             return;
         }
         self.shared.ignore_hit_test.store(false, Ordering::Release);
-        if self.is_hidden {
+        let was_hidden = self.is_hidden;
+        if was_hidden {
             self.is_hidden = false;
             unsafe {
                 let flag: BOOL = NO;
@@ -6272,7 +6445,9 @@ impl EmbeddedWkWebView {
             }
             self.apply_host_visibility_state(true);
         }
-        if !self.shared.allow_first_responder.load(Ordering::Acquire) {
+        if !self.shared.allow_first_responder.load(Ordering::Acquire)
+            && (was_hidden || self.has_pending_became_first_responder())
+        {
             self.restore_parent_first_responder();
         }
     }
@@ -6534,6 +6709,65 @@ impl EmbeddedWkWebView {
         import_cookies_with_shared(&self.shared, cookies).await
     }
 
+    pub fn configure_fapp_fast_path(
+        &self,
+        binding: Option<(Arc<super::fapp_host::DesktopFappHost>, String, u64)>,
+    ) {
+        match binding {
+            Some((host, app_id, session_gen)) => {
+                let Some(origin_prefix) = super::fapp_host::fapp_origin_prefix(&app_id) else {
+                    self.shared
+                        .fapp_rpc_session_gen
+                        .store(session_gen, Ordering::Release);
+                    *self.shared.fapp_fast_path.write() = None;
+                    self.shared.fapp_response_batch.clear();
+                    return;
+                };
+                let prev_gen = self
+                    .shared
+                    .fapp_rpc_session_gen
+                    .swap(session_gen, Ordering::AcqRel);
+                let needs_write = {
+                    let cur = self.shared.fapp_fast_path.read();
+                    match cur.as_ref() {
+                        Some(existing) => {
+                            !Arc::ptr_eq(&existing.host, &host)
+                                || existing.app_id != app_id
+                                || existing.session_gen != session_gen
+                        }
+                        None => true,
+                    }
+                };
+                if needs_write {
+                    *self.shared.fapp_fast_path.write() = Some(FappFastPathBinding {
+                        host,
+                        app_id,
+                        origin_prefix,
+                        session_gen,
+                    });
+                }
+                if prev_gen != session_gen {
+                    self.shared.fapp_response_batch.clear();
+                }
+            }
+            None => {
+                self.shared
+                    .fapp_rpc_session_gen
+                    .fetch_add(1, Ordering::AcqRel);
+                if self.shared.fapp_fast_path.read().is_some() {
+                    *self.shared.fapp_fast_path.write() = None;
+                }
+                self.shared.fapp_response_batch.clear();
+            }
+        }
+    }
+
+    pub fn drain_deferred_fapp_outcomes(
+        &self,
+    ) -> Vec<(String, u64, super::fapp_host::FappRpcDispatchOutcome)> {
+        self.shared.drain_deferred_fapp_outcomes()
+    }
+
     pub fn drain_webview_events(&self) -> Vec<WkWebViewEvent> {
         self.shared.drain_queued_events()
     }
@@ -6551,6 +6785,13 @@ impl EmbeddedWkWebView {
             .in_user_mouse_down
             .store(false, Ordering::Release);
         self.shared.ignore_hit_test.store(true, Ordering::Release);
+        self.shared
+            .fapp_rpc_session_gen
+            .fetch_add(1, Ordering::AcqRel);
+        *self.shared.fapp_fast_path.write() = None;
+        *self.shared.pinned_fapp_origin_prefix.write() = None;
+        self.shared.fapp_response_batch.clear();
+        let _ = self.shared.drain_deferred_fapp_outcomes();
         self.clear_became_first_responder();
         self.shared.nav_notify.notify_waiters();
         let pending_dialogs = {
@@ -6923,6 +7164,21 @@ impl MacOsWkWebView {
 
     pub fn evaluate_js(&self, js: &str) {
         self.inner.evaluate_js(js);
+    }
+
+    /// Configures or clears the direct off-GPUI pure-data `.fapp` RPC fast-path binding.
+    pub fn configure_fapp_fast_path(
+        &self,
+        binding: Option<(Arc<super::fapp_host::DesktopFappHost>, String, u64)>,
+    ) {
+        self.inner.configure_fapp_fast_path(binding);
+    }
+
+    /// Drains any pure-data fast-path `.fapp` outcomes that unexpectedly produced host-shell actions.
+    pub fn drain_deferred_fapp_outcomes(
+        &self,
+    ) -> Vec<(String, u64, super::fapp_host::FappRpcDispatchOutcome)> {
+        self.inner.drain_deferred_fapp_outcomes()
     }
 
     /// Drains all `WkWebViewEvent` entries (including `BridgeMessage` and `NavigationFailed`).

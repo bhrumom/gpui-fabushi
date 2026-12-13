@@ -60,6 +60,7 @@ mod runtime_auth_payments;
 mod runtime_handlers;
 mod runtime_types;
 mod runtime_udp;
+mod runtime_udp_pool;
 pub mod source_guard;
 pub mod source_policy;
 pub mod submission;
@@ -95,6 +96,8 @@ mod tests_repo;
 mod tests_reviewer;
 #[cfg(test)]
 mod tests_security;
+#[cfg(test)]
+mod tests_udp_perf;
 #[cfg(test)]
 mod tests_wasm_headless;
 

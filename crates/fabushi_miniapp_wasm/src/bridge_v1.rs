@@ -2732,14 +2732,6 @@ pub fn hydrate_storage_state_logic_only(
     effects
 }
 
-pub fn hydrate_storage_state(
-    state: &mut FabushiClientState,
-    snap: OfflineStorageSnapshot,
-) -> fabushi_miniapp::state::DispatchResult {
-    let effects = hydrate_storage_state_logic_only(state, snap);
-    state.render_result(effects)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

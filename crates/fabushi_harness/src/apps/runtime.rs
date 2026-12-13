@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -24,6 +23,7 @@ pub use super::runtime_auth_payments::{
 };
 use super::runtime_handlers::require_cap;
 pub use super::runtime_types::*;
+use super::runtime_udp_pool::{LoopbackUdpPairPool, UdpPayloadStore};
 use super::sync_store::{AppStorageStore, StorageNamespace};
 use super::wasm_runtime::{WasmLogicRuntime, WasmiModuleCache};
 use crate::security::approval::{
@@ -44,7 +44,6 @@ struct CachedAppCapability {
     version: String,
     status: InstalledAppStatus,
     active_slot: AppSlot,
-    install_path: PathBuf,
     granted_capabilities: Vec<String>,
     token: Arc<CapabilityToken>,
 }
@@ -119,6 +118,8 @@ pub struct HostBridgeDispatcher {
     pub(super) host_server_url: RwLock<Option<String>>,
     pub(super) http_client: Option<SafeHttpClient>,
     pub(super) udp_egress_pool: UdpEgressSocketPool,
+    pub(super) udp_payload_store: UdpPayloadStore,
+    pub(super) loopback_udp_pool: LoopbackUdpPairPool,
     pub(super) wasm_runtime: WasmLogicRuntime,
     pub(super) wasmi_cache: Arc<WasmiModuleCache>,
     pub(super) app_states: Mutex<BTreeMap<String, Value>>,
@@ -159,6 +160,8 @@ impl HostBridgeDispatcher {
             host_server_url: RwLock::new(None),
             http_client: SafeHttpClient::default_pooled().ok().cloned(),
             udp_egress_pool: UdpEgressSocketPool::new(),
+            udp_payload_store: UdpPayloadStore::new(),
+            loopback_udp_pool: LoopbackUdpPairPool::new(),
             wasm_runtime: WasmLogicRuntime::default(),
             wasmi_cache: Arc::new(WasmiModuleCache::new()),
             app_states: Mutex::new(BTreeMap::new()),
@@ -280,6 +283,16 @@ impl HostBridgeDispatcher {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn loopback_udp_pool_binds(&self) -> u64 {
+        self.loopback_udp_pool.pairs_bound_count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn udp_payload_store_stats(&self) -> (usize, usize) {
+        self.udp_payload_store.stats()
+    }
+
     /// Grants a single-use value-bound approval for a high-risk `fabushi.host.v1` RPC call.
     pub fn approve_once_rpc(&self, app_id: &str, method: &str, params: &Value) -> String {
         let canonical = Self::canonicalize_approval_params_for_method(method, params);
@@ -288,7 +301,7 @@ impl HostBridgeDispatcher {
     }
 
     /// Derives (or reuses from cache) a strictly attenuated `Arc<CapabilityToken>` scoped to
-    /// `record`, recomputing automatically whenever `(version, status, active_slot, install_path,
+    /// `record`, recomputing automatically whenever `(version, status, active_slot,
     /// granted_capabilities)` or root cancellation/identity changes.
     pub(super) fn derive_app_capability_token_arc(
         &self,
@@ -297,10 +310,6 @@ impl HostBridgeDispatcher {
         if self.root_capability.is_cancelled() {
             return Err(CapabilityError::ParentCancelled);
         }
-        let install_path = self
-            .installer
-            .app_dir(&record.app_id)
-            .join(record.active_slot.dir_name());
         let root_token_id = self.root_capability.token_id();
         {
             let cache = self.capability_cache.lock();
@@ -308,7 +317,6 @@ impl HostBridgeDispatcher {
                 && entry.version == record.version
                 && entry.status == record.status
                 && entry.active_slot == record.active_slot
-                && entry.install_path == install_path
                 && entry.granted_capabilities == record.granted_capabilities
                 && entry.token.parent_token_id() == Some(root_token_id)
                 && !entry.token.is_cancelled()
@@ -345,7 +353,6 @@ impl HostBridgeDispatcher {
                     version: record.version.clone(),
                     status: record.status,
                     active_slot: record.active_slot,
-                    install_path,
                     granted_capabilities: record.granted_capabilities.clone(),
                     token: Arc::clone(&token),
                 },
@@ -541,6 +548,37 @@ impl HostBridgeDispatcher {
         Ok((summary, workflows))
     }
 
+    /// Dispatches a raw JSON `Value` request strictly bound to `bound_app_id`, eliminating
+    /// redundant `Value -> String -> HostBridgeRequest` re-serialization on loopback HTTP bridges.
+    pub async fn dispatch_bound_value(
+        &self,
+        bound_app_id: &str,
+        req_val: Value,
+    ) -> HostBridgeResponse {
+        match super::runtime_udp_pool::parse_bound_bridge_request(bound_app_id, req_val) {
+            Ok(req) => self.dispatch(&req).await,
+            Err(resp) => resp,
+        }
+    }
+
+    async fn dispatch_storage(
+        &self,
+        req: &HostBridgeRequest,
+        ns: StorageNamespace,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return self.handle_storage(req, ns, params);
+        }
+        super::runtime_udp_pool::handle_storage_rpc_blocking(
+            Arc::clone(&self.storage),
+            req,
+            ns,
+            params,
+        )
+        .await
+    }
+
     /// Dispatches a single `fabushi.host.v1` JSON-RPC request with deny-by-default security enforcement.
     pub async fn dispatch(&self, req: &HostBridgeRequest) -> HostBridgeResponse {
         if req.protocol != FABUSHI_HOST_PROTOCOL_V1 || req.id.trim().is_empty() {
@@ -603,13 +641,15 @@ impl HostBridgeDispatcher {
                 if let Some(err) = require_cap(req, &cap_token, "storage.local") {
                     return err;
                 }
-                self.handle_storage(req, StorageNamespace::Local, &sanitized_params)
+                self.dispatch_storage(req, StorageNamespace::Local, &sanitized_params)
+                    .await
             }
             "storage.sync.get" | "storage.sync.set" | "storage.sync.remove" | "storage.sync.keys" => {
                 if let Some(err) = require_cap(req, &cap_token, "storage.sync") {
                     return err;
                 }
-                self.handle_storage(req, StorageNamespace::Sync, &sanitized_params)
+                self.dispatch_storage(req, StorageNamespace::Sync, &sanitized_params)
+                    .await
             }
             "vault.get" | "vault.set" | "vault.delete" => {
                 if let Some(err) = require_cap(req, &cap_token, "vault.secrets") {
@@ -623,11 +663,18 @@ impl HostBridgeDispatcher {
                 }
                 self.handle_net_fetch(req, &rec, &sanitized_params).await
             }
-            "net.udp.send" | "net.udp.sendBatch" | "net.udp.loopback" | "net.udp.fieldBroadcast" => {
+            "net.udp.stagePayload"
+            | "net.udp.send"
+            | "net.udp.sendBatch"
+            | "net.udp.loopback"
+            | "net.udp.fieldBroadcast" => {
                 if let Some(err) = require_cap(req, &cap_token, "net.udp") {
                     return err;
                 }
                 match req.method.as_str() {
+                    "net.udp.stagePayload" => {
+                        self.handle_net_udp_stage_payload(req, &sanitized_params)
+                    }
                     "net.udp.sendBatch" => {
                         self.handle_net_udp_send_batch(req, &sanitized_params).await
                     }

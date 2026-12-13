@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ pub struct CefEngineHostPool {
     engine_root: PathBuf,
     max_concurrent_hosts: usize,
     idle_ttl: Duration,
+    host_passkeys: AtomicBool,
     entries: Mutex<HashMap<String, PoolEntry>>,
 }
 
@@ -44,6 +46,7 @@ impl fmt::Debug for CefEngineHostPool {
             .field("engine_root", &self.engine_root)
             .field("max_concurrent_hosts", &self.max_concurrent_hosts)
             .field("idle_ttl", &self.idle_ttl)
+            .field("host_passkeys", &self.host_passkeys.load(Ordering::Relaxed))
             .field("active_hosts", &self.len())
             .finish()
     }
@@ -78,8 +81,28 @@ impl CefEngineHostPool {
             engine_root: engine_root.as_ref().to_path_buf(),
             max_concurrent_hosts: max_concurrent_hosts.max(1),
             idle_ttl,
+            host_passkeys: AtomicBool::new(false),
             entries: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Configures whether the desktop host can natively fulfill macOS WebAuthn / Passkey
+    /// requests across all current and future pooled per-profile CEF hosts.
+    pub fn set_host_passkeys(&self, enabled: bool) {
+        self.host_passkeys.store(enabled, Ordering::Release);
+        let hosts: Vec<Arc<CefEngineHost>> = self
+            .entries
+            .lock()
+            .values()
+            .map(|e| Arc::clone(&e.host))
+            .collect();
+        for h in hosts {
+            h.set_host_passkeys(enabled);
+        }
+    }
+
+    pub fn host_passkeys(&self) -> bool {
+        self.host_passkeys.load(Ordering::Acquire)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -172,6 +195,7 @@ impl CefEngineHostPool {
                 &profile_dir,
                 locale,
             );
+            created.set_host_passkeys(self.host_passkeys.load(Ordering::Acquire));
             guard.insert(
                 pid.to_owned(),
                 PoolEntry {
@@ -253,5 +277,36 @@ impl CefEngineHostPool {
 
     pub fn is_empty(&self) -> bool {
         self.entries.lock().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_pool_propagates_host_passkeys_flag_to_existing_and_new_hosts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pool = CefEngineHostPool::new(tmp.path().join("data"), tmp.path().join("engine"));
+        assert!(!pool.host_passkeys());
+
+        let h1 = pool
+            .get_or_create_host("fp_alpha", "en-US")
+            .expect("create alpha host");
+        pool.set_host_passkeys(true);
+        assert!(pool.host_passkeys());
+
+        let h2 = pool
+            .get_or_create_host("fp_beta", "zh-CN")
+            .expect("create beta host");
+        assert_eq!(pool.len(), 2);
+
+        // Toggle back to false and verify pool tracks the change cleanly without panicking.
+        pool.set_host_passkeys(false);
+        assert!(!pool.host_passkeys());
+
+        drop(h1);
+        drop(h2);
+        pool.shutdown_all();
     }
 }

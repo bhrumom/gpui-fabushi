@@ -1,6 +1,6 @@
 [package]
 name = "opencode-browser-engine"
-version = "2.62.1"
+version = "2.62.2"
 edition = "2024"
 license = "MIT"
 publish = false

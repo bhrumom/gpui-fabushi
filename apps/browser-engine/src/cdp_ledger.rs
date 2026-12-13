@@ -1014,14 +1014,36 @@ wrap_dev_tools_message_observer! {
             if method == "Page.fileChooserOpened" && (self.is_preview || self.prompts.agent_owns_dialogs()) {
                 let _ = self.out_tx.send(EngineMsg::FileChooserBlocked { tab_id: self.tab_id });
             }
+            let fallback_pk_origin = if method == "Runtime.bindingCalled" {
+                self.cdp_ledger
+                    .lock()
+                    .unwrap()
+                    .session_unique_origin(session_id.as_deref())
+            } else {
+                None
+            };
             let (pk_send, pk_consumed) = self.passkeys.observe_event(
                 &method,
                 &params,
                 session_id.as_deref(),
+                fallback_pk_origin.as_deref(),
                 &self.snap,
                 &self.out_tx,
             );
             obs.send.extend(pk_send);
+            // Chromium drops `Runtime.addBinding` on navigation when `Runtime.enable` is deferred
+            // (crbug.com/382473087). Re-register the passkey report binding on committed frame
+            // navigations without enabling `Runtime` so stealth is preserved and `PasskeyRefused` /
+            // `PasskeyRequest` survive navigations and reloads.
+            if method == "Page.frameNavigated"
+                && !self
+                    .cdp_ledger
+                    .lock()
+                    .unwrap()
+                    .is_runtime_enabled(session_id.as_deref())
+            {
+                obs.send.push(self.passkeys.binding_msg(session_id.as_deref()));
+            }
             if pk_consumed && self.passkeys.host_bridge() {
                 if let Some(enable_msg) = self
                     .cdp_ledger

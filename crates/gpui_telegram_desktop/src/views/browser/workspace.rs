@@ -814,6 +814,7 @@ pub struct BrowserWorkspace {
     #[cfg(target_os = "macos")]
     cef_cookie_migration_started: bool,
     pub(crate) wkwebview_zooms: BTreeMap<String, f64>,
+    pub(crate) wkwebview_passkey_refused: BTreeMap<String, bot_browser::engine::PasskeyRefusedInfo>,
     #[cfg(target_os = "macos")]
     pending_profile_cookie_restore: bool,
     #[cfg(target_os = "macos")]
@@ -973,6 +974,7 @@ impl BrowserWorkspace {
                 this.wkwebview_pending_urls.clear();
                 this.wkwebview_last_warm_snap_attempt.clear();
             }
+            this.wkwebview_passkey_refused.clear();
             this.session_registry.unregister_backend(&this.active_session_id);
         })
         .detach();
@@ -1001,6 +1003,12 @@ impl BrowserWorkspace {
                     cef_host.engine_root(),
                 )))
             });
+        #[cfg(target_os = "macos")]
+        if let Some(ref pool) = cef_host_pool {
+            pool.set_host_passkeys(
+                crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
+            );
+        }
         let mut fingerprint_state = FingerprintStudioState::new();
         if let Some(ref mgr) = fingerprint_manager {
             config
@@ -1160,6 +1168,7 @@ impl BrowserWorkspace {
             #[cfg(target_os = "macos")]
             cef_cookie_migration_started: false,
             wkwebview_zooms: BTreeMap::new(),
+            wkwebview_passkey_refused: BTreeMap::new(),
             #[cfg(target_os = "macos")]
             pending_profile_cookie_restore: false,
             #[cfg(target_os = "macos")]
@@ -5497,6 +5506,8 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
+            let active_key = self.active_wkwebview_tab_key();
+            self.wkwebview_passkey_refused.remove(&active_key);
             self.is_loading = true;
             self.last_error = None;
             let fallback_url = self
@@ -5812,6 +5823,10 @@ impl BrowserWorkspace {
         }
         if let Some(z) = self.wkwebview_zooms.remove(old_key) {
             self.wkwebview_zooms.insert(new_key.to_string(), z);
+        }
+        if let Some(pk) = self.wkwebview_passkey_refused.remove(old_key) {
+            self.wkwebview_passkey_refused
+                .insert(new_key.to_string(), pk);
         }
         if let Some(pending) = self.wkwebview_pending_urls.remove(old_key) {
             self.wkwebview_pending_urls
@@ -6658,6 +6673,7 @@ impl BrowserWorkspace {
                 self.wkwebview_last_warm_snap_attempt.remove(id);
             }
             self.wkwebview_zooms.remove(id);
+            self.wkwebview_passkey_refused.remove(id);
             self.session_registry.unregister_backend(id);
             if let Some(ref orch) = self.orchestrator {
                 orch.unbind_session_profile(id);
@@ -7801,12 +7817,30 @@ impl BrowserWorkspace {
         cx.notify();
     }
 
-    /// One-click sign-in import from local Chrome/Chromium cookies directly into the live CEF
-    /// profile (triggered from the Apple Passkey handoff bar), followed by automatic reload.
+    /// Dismisses the macOS `WKWebView` Apple Passkey refusal banner for `tab_id`.
+    pub fn dismiss_wkwebview_passkey_refused(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if self.wkwebview_passkey_refused.remove(tab_id).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// One-click sign-in import from local Chrome/Chromium cookies directly into the active
+    /// browser engine (CEF profile or macOS `WKWebView` cookie store), triggered from the Apple
+    /// Passkey handoff bar, followed by automatic reload.
     pub fn import_external_browser_sign_in_cookies(&mut self, cx: &mut Context<Self>) {
-        let cef_host = Arc::clone(&self.cef_host);
+        let is_wkwebview = self.active_engine == BrowserEngineKind::WkWebView;
+        let active_wk_backend = is_wkwebview
+            .then(|| self.active_backend.clone())
+            .flatten();
+        let active_tab_key = self
+            .session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone());
+        let cef_host = self.active_cef_host();
+        let cef_host_done = Arc::clone(&cef_host);
         let active_tid = self.active_cef_tab_id();
-        let opener_tid = active_tid.and_then(|tid| self.active_cef_host().tab(tid)?.opener_tab_id);
+        let opener_tid = active_tid.and_then(|tid| cef_host.tab(tid)?.opener_tab_id);
         let is_zh = self.language_id.starts_with("zh");
         let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
         self.status_banner = Some(if is_zh {
@@ -7838,6 +7872,18 @@ impl BrowserWorkspace {
                 })
                 .await
                 .map_err(|e| e.to_string())??;
+                if is_wkwebview {
+                    let Some(wk_backend) = active_wk_backend else {
+                        return Err(
+                            "No active WKWebView session available to import cookies.".to_string(),
+                        );
+                    };
+                    let imported = wk_backend
+                        .import_cookies(&report.cookies)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok::<u32, String>(imported.min(u32::MAX as usize) as u32);
+                }
                 let wire_cookies: Vec<bot_browser::engine::WireCookie> = report
                     .cookies
                     .iter()
@@ -7877,11 +7923,15 @@ impl BrowserWorkspace {
                 let is_zh = this.language_id.starts_with("zh");
                 match res {
                     Ok(Ok(count)) => {
-                        if let Some(tid) = active_tid {
-                            this.cef_host.dismiss_passkey_refused(tid);
-                        }
-                        if let Some(oid) = opener_tid {
-                            this.cef_host.reload(oid, false);
+                        if is_wkwebview {
+                            this.wkwebview_passkey_refused.remove(&active_tab_key);
+                        } else {
+                            if let Some(tid) = active_tid {
+                                cef_host_done.dismiss_passkey_refused(tid);
+                            }
+                            if let Some(oid) = opener_tid {
+                                cef_host_done.reload(oid, false);
+                            }
                         }
                         this.status_banner = Some(if is_zh {
                             format!("已导入 {count} 条登录 Cookie，正在刷新页面…")
@@ -8624,6 +8674,16 @@ impl BrowserWorkspace {
                 } => {
                     let url_valid = !url.trim().is_empty()
                         && !url.trim().eq_ignore_ascii_case("about:blank");
+                    if url_valid {
+                        let next_origin = browser_policy::destination_origin(&url);
+                        let should_clear_pk = self
+                            .wkwebview_passkey_refused
+                            .get(tab_id)
+                            .is_some_and(|pk| pk.origin != next_origin);
+                        if should_clear_pk {
+                            self.wkwebview_passkey_refused.remove(tab_id);
+                        }
+                    }
                     if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
                         if url_valid {
                             tab.record_navigation(&url);
@@ -8758,6 +8818,19 @@ impl BrowserWorkspace {
                     {
                         self.assign_active_input(ActiveBrowserInput::None);
                     }
+                    notify_shell_tabs = true;
+                }
+                WkWebViewEvent::PasskeyRefused(pk_ev) => {
+                    self.wkwebview_passkey_refused.insert(
+                        tab_id.to_string(),
+                        bot_browser::engine::PasskeyRefusedInfo {
+                            origin: pk_ev.origin,
+                            main_frame: pk_ev.main_frame,
+                            kind: pk_ev.kind,
+                            page_url: pk_ev.page_url,
+                            opener_url: None,
+                        },
+                    );
                     notify_shell_tabs = true;
                 }
                 WkWebViewEvent::BridgeMessage { .. }

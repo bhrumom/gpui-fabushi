@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.62.2",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复内置浏览器在登录 Google 等支持通行密钥（Passkey / WebAuthn）的网站时无限卡死在「正在验证您的身份... 请使用您的通行密钥完成登录」界面的问题，同时覆盖 macOS 原生 `WKWebView` 与独立 CEF 156 浏览器引擎（`ENGINE_REVISION = 15`）。",
+            "为 macOS 原生 `WKWebView` 增加文档启动期 WebAuthn / Passkey 门禁（覆写 `CredentialsContainer.prototype.{get,create}` 与 `PublicKeyCredential` 能力探测，覆及主框架、同源子框架与 OAuth 弹窗）：在未获得 Apple 浏览器通行密钥特权时即时快速拒绝阻塞式通行密钥等待（`NotAllowedError`），自动引导页面回退至密码/验证码登录并在视口顶部弹出原生交互提示条（支持一键在系统浏览器验证与直接导入 Chrome 登录状态至 `WKWebView`）。",
+            "修复独立 CEF 156 引擎在反检测延迟启用 `Runtime.enable` 时 `Runtime.addBinding` 跨导航丢失（Chromium 382473087）导致页面端 WebAuthn 门禁静默退出及 `PasskeyRefused` 提示条缺失的问题：移除绑定缺失提前返回并改为延迟捕获、导航提交时无侵入补注册绑定、补齐根会话来源回退与 `WebAuthn.enable` 失败自动重试，并同步在多 Profile 宿主池中传播宿主通行密钥特权状态。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the built-in browser hanging indefinitely on \"Verifying it's you... Use your passkey to confirm it's really you\" when signing into Google and other WebAuthn/Passkey sites across both macOS Native `WKWebView` and the standalone CEF 156 browser engine (`ENGINE_REVISION = 15`).",
+            "Added a `document_start` WebAuthn / Passkey gate across all frames and OAuth popups in macOS `WKWebView`: disables unsupported platform passkey capability probes, fails fast with `NotAllowedError` when Apple's restricted browser passkey entitlement is absent so sites fall back immediately to password/2FA sign-in, and surfaces a top-of-viewport recovery banner with one-click system-browser handoff and direct Chrome cookie import into `WKWebView`.",
+            "Fixed the CEF 156 WebAuthn gate silently bailing out on navigated pages when anti-bot stealth defers `Runtime.enable` (Chromium issue 382473087 dropping `Runtime.addBinding`): removed the early return in favor of lazy late-binding capture, re-registered the report binding on `Page.frameNavigated` without enabling `Runtime`, restored `PasskeyRefused` origin attribution and `WebAuthn.enable` retry recovery, and propagated host passkey entitlement state across pooled per-profile CEF hosts."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.62.1",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.1",

@@ -1040,12 +1040,23 @@ impl BrowserWorkspace {
                 .active()
                 .map(|q| (t.id, q.request.clone(), t.prompts.permission.waiting_count()))
         });
+        let wk_passkey_tab_key = (self.active_engine == BrowserEngineKind::WkWebView)
+            .then(|| {
+                self.session
+                    .active_tab_id
+                    .clone()
+                    .unwrap_or_else(|| self.active_session_id.clone())
+            });
+        let wk_passkey_refused = wk_passkey_tab_key
+            .as_deref()
+            .and_then(|k| self.wkwebview_passkey_refused.get(k).cloned());
 
         if !has_apr
             && !has_structured_takeover
             && !is_manual_takeover
             && open_js_dialog.is_none()
             && open_permission.is_none()
+            && wk_passkey_refused.is_none()
         {
             return None;
         }
@@ -1708,6 +1719,174 @@ impl BrowserWorkspace {
                                     .child(banner.allow_label),
                             ),
                     ),
+            );
+        }
+
+        if let (Some(pk_tab_key), Some(pk_info)) = (wk_passkey_tab_key, wk_passkey_refused) {
+            let open_url = pk_info
+                .opener_url
+                .as_deref()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .or_else(|| {
+                    (pk_info.page_url.starts_with("http://")
+                        || pk_info.page_url.starts_with("https://"))
+                        .then_some(pk_info.page_url.as_str())
+                })
+                .or_else(|| {
+                    pk_info
+                        .origin
+                        .as_deref()
+                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                })
+                .map(ToString::to_string);
+
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0();
+
+            if let Some(ext_url) = open_url {
+                actions = actions.child(
+                    div()
+                        .id("browser-wk-passkey-open-external")
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&ext_url);
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(openbot_browser_icon(
+                            OpenBotBrowserIcon::ExternalLink,
+                            11.5,
+                            rgb(0xffffff),
+                        ))
+                        .child(if is_zh {
+                            "在系统浏览器中验证"
+                        } else {
+                            "Sign in in system browser"
+                        }),
+                );
+            }
+
+            let dismiss_key = pk_tab_key.clone();
+            actions = actions
+                .child(
+                    div()
+                        .id("browser-wk-passkey-import-cookies")
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.import_external_browser_sign_in_cookies(cx);
+                            }),
+                        )
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(if is_zh {
+                            "导入 Chrome 登录"
+                        } else {
+                            "Import Chrome sign-in"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("browser-wk-passkey-dismiss")
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_wkwebview_passkey_refused(&dismiss_key, cx);
+                            }),
+                        )
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(openbot_browser_icon(
+                            OpenBotBrowserIcon::CloseX,
+                            11.5,
+                            ob.text_muted(),
+                        )),
+                );
+
+            container = container.child(
+                div()
+                    .id("browser-wk-passkey-refused-bar")
+                    .w_full()
+                    .px(px(11.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.accent())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .truncate()
+                                    .child(if is_zh {
+                                        "当前网站请求 Apple 通行密钥 (Passkey) 验证"
+                                    } else {
+                                        "This site requested Apple Passkey verification"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(if is_zh {
+                                        "macOS 限制未获 Apple 浏览器特权的应用调用 iCloud 通行密钥，已自动跳过等待避免卡住。请点击页面中的「试试其他方式」改用密码/验证码登录，或在系统浏览器验证后一键导入。"
+                                    } else {
+                                        "macOS restricts iCloud Keychain passkeys to Apple-entitled browsers; auto-cancelled to prevent hanging. Click 'Try another way' to use password/2FA, or sign in via system browser and import."
+                                    }),
+                            ),
+                    )
+                    .child(actions),
             );
         }
 

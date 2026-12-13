@@ -26,13 +26,14 @@ use bot_browser::{
 };
 use bot_browser::types::BotBrowserError;
 use super::wkwebview_automation::{
-    NS_EVENT_TYPE_KEY_DOWN, NS_EVENT_TYPE_KEY_UP, WkFallbackKeyResult, WkJsDialogKind,
-    WkJsDialogQueue, WkKeyProbeResult, WkNativeKeyParams, WkPendingDialogInfo,
-    apply_wk_snapshot_v2_fields, build_native_key_params, build_wk_dispatch_single_key_event_js,
-    build_wk_fallback_press_key_js, build_wk_install_key_probe_js, build_wk_locator_action_js_core,
-    build_wk_read_key_probe_js, build_wk_refocus_for_key_js, evaluate_wk_backend_origin_policy,
-    should_blur_wkwebview_dom_on_focus_yield, should_queue_js_dialog_non_blocking,
-    should_skip_wk_key_fallback_after_native,
+    NS_EVENT_TYPE_KEY_DOWN, NS_EVENT_TYPE_KEY_UP, WK_PASSKEY_HANDLER_NAME, WkFallbackKeyResult,
+    WkJsDialogKind, WkJsDialogQueue, WkKeyProbeResult, WkNativeKeyParams, WkPasskeyRefusedEvent,
+    WkPendingDialogInfo, apply_wk_snapshot_v2_fields, build_native_key_params,
+    build_wk_dispatch_single_key_event_js, build_wk_fallback_press_key_js,
+    build_wk_install_key_probe_js, build_wk_locator_action_js_core, build_wk_read_key_probe_js,
+    build_wk_refocus_for_key_js, build_wk_webauthn_gate_js, evaluate_wk_backend_origin_policy,
+    parse_wk_passkey_refused_event, should_blur_wkwebview_dom_on_focus_yield,
+    should_queue_js_dialog_non_blocking, should_skip_wk_key_fallback_after_native,
 };
 use chrono::Utc;
 use gpui::{Bounds, Pixels, Window};
@@ -751,6 +752,7 @@ pub enum WkWebViewEvent {
         failed_error: Option<String>,
     },
     RecordedDomAction(RecordedDomEvent),
+    PasskeyRefused(WkPasskeyRefusedEvent),
     BecameFirstResponder,
 }
 
@@ -1365,6 +1367,7 @@ struct MainThreadWebViewHandles {
     script_handler: *mut Object,
     recorder_handler: *mut Object,
     fabushi_host_handler: *mut Object,
+    passkey_handler: *mut Object,
     scheme_handler: *mut Object,
     nav_delegate: *mut Object,
     ui_delegate: *mut Object,
@@ -1759,6 +1762,7 @@ enum ScriptHandlerMode {
     TelegramBridge,
     DomRecorder,
     FabushiHost,
+    PasskeyGate,
 }
 
 struct BridgeState {
@@ -1781,12 +1785,14 @@ extern "C" fn did_receive_script_message(
         if !state.shared.alive.load(Ordering::Acquire) {
             return;
         }
-        // Host JSON-RPC messages (`ScriptHandlerMode::FabushiHost`) never steal NSWindow
-        // firstResponder; skipping the ObjC superview walk avoids hot-path AppKit overhead.
-        if state.mode != ScriptHandlerMode::FabushiHost
-            && (!state.shared.allow_first_responder.load(Ordering::Acquire)
-                || (state.shared.require_user_click_for_focus.load(Ordering::Acquire)
-                    && !state.shared.keyboard_focus_granted.load(Ordering::Acquire)))
+        // Host JSON-RPC & passkey-gate messages never steal NSWindow firstResponder;
+        // skipping the ObjC superview walk avoids hot-path AppKit overhead.
+        if !matches!(
+            state.mode,
+            ScriptHandlerMode::FabushiHost | ScriptHandlerMode::PasskeyGate
+        ) && (!state.shared.allow_first_responder.load(Ordering::Acquire)
+            || (state.shared.require_user_click_for_focus.load(Ordering::Acquire)
+                && !state.shared.keyboard_focus_granted.load(Ordering::Acquire)))
         {
             let msg_webview: *mut Object = msg_send![message, webView];
             restore_superview_first_responder_for_webview(msg_webview);
@@ -1943,6 +1949,36 @@ extern "C" fn did_receive_script_message(
                 state
                     .shared
                     .push_event(WkWebViewEvent::FabushiHostRpc { request_json });
+            }
+            ScriptHandlerMode::PasskeyGate => {
+                if message.is_null() || body.is_null() {
+                    return;
+                }
+                let frame_info: *mut Object = msg_send![message, frameInfo];
+                let (is_main, frame_url) = if !frame_info.is_null() {
+                    let is_main_frame: BOOL = msg_send![frame_info, isMainFrame];
+                    let frame_req: *mut Object = msg_send![frame_info, request];
+                    let url = if !frame_req.is_null() {
+                        let frame_ns_url: *mut Object = msg_send![frame_req, URL];
+                        if !frame_ns_url.is_null() {
+                            nsurl_to_rust(frame_ns_url)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    (is_main_frame == YES, url)
+                } else {
+                    (false, String::new())
+                };
+                let main_url = state.shared.current_url.read().clone();
+                let json_val = objc_value_to_json(body);
+                if let Some(ev) =
+                    parse_wk_passkey_refused_event(&json_val, &frame_url, is_main, &main_url)
+                {
+                    state.shared.push_event(WkWebViewEvent::PasskeyRefused(ev));
+                }
             }
         }
     }
@@ -5457,6 +5493,25 @@ impl EmbeddedWkWebView {
             let register_telegram_handler = config.inject_telegram_proxy;
             let register_recorder_handler = config.inject_observer_scripts;
             let register_fabushi_host_handler = config.enable_fabushi_host_bridge;
+            let register_passkey_handler = !config.disable_navigation_gestures
+                && !crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement();
+
+            if register_passkey_handler {
+                let pk_source = build_wk_webauthn_gate_js(WK_PASSKEY_HANDLER_NAME);
+                let pk_js = alloc_nsstring(&pk_source);
+                let pk_script: *mut Object = msg_send![script_cls, alloc];
+                let pk_script: *mut Object = msg_send![
+                    pk_script,
+                    initWithSource: pk_js
+                    injectionTime: 0isize
+                    forMainFrameOnly: NO
+                ];
+                let _: () = msg_send![pk_js, release];
+                if !pk_script.is_null() {
+                    let _: () = msg_send![ucc, addUserScript: pk_script];
+                    let _: () = msg_send![pk_script, release];
+                }
+            }
 
             let script_handler: *mut Object = if register_telegram_handler {
                 msg_send![handler_cls, new]
@@ -5473,9 +5528,15 @@ impl EmbeddedWkWebView {
             } else {
                 ptr::null_mut()
             };
+            let passkey_handler: *mut Object = if register_passkey_handler {
+                msg_send![handler_cls, new]
+            } else {
+                ptr::null_mut()
+            };
             if (register_telegram_handler && script_handler.is_null())
                 || (register_recorder_handler && recorder_handler.is_null())
                 || (register_fabushi_host_handler && fabushi_host_handler.is_null())
+                || (register_passkey_handler && passkey_handler.is_null())
             {
                 if !script_handler.is_null() {
                     let _: () = msg_send![script_handler, release];
@@ -5485,6 +5546,9 @@ impl EmbeddedWkWebView {
                 }
                 if !fabushi_host_handler.is_null() {
                     let _: () = msg_send![fabushi_host_handler, release];
+                }
+                if !passkey_handler.is_null() {
+                    let _: () = msg_send![passkey_handler, release];
                 }
                 let _: () = msg_send![ucc, release];
                 let _: () = msg_send![wk_config, release];
@@ -5528,6 +5592,21 @@ impl EmbeddedWkWebView {
                     name: fabushi_name
                 ];
                 let _: () = msg_send![fabushi_name, release];
+            }
+
+            if !passkey_handler.is_null() {
+                let passkey_box = Box::into_raw(Box::new(BridgeState {
+                    shared: Arc::clone(&shared),
+                    mode: ScriptHandlerMode::PasskeyGate,
+                }));
+                (*passkey_handler).set_ivar(BRIDGE_IVAR_NAME, passkey_box as *mut c_void);
+                let pk_name = alloc_nsstring(WK_PASSKEY_HANDLER_NAME);
+                let _: () = msg_send![
+                    ucc,
+                    addScriptMessageHandler: passkey_handler
+                    name: pk_name
+                ];
+                let _: () = msg_send![pk_name, release];
             }
 
             let mut scheme_handler: *mut Object = ptr::null_mut();
@@ -5591,6 +5670,12 @@ impl EmbeddedWkWebView {
                     let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n3];
                     let _: () = msg_send![n3, release];
                     let _: () = msg_send![fabushi_host_handler, release];
+                }
+                if !passkey_handler.is_null() {
+                    let n4 = alloc_nsstring(WK_PASSKEY_HANDLER_NAME);
+                    let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n4];
+                    let _: () = msg_send![n4, release];
+                    let _: () = msg_send![passkey_handler, release];
                 }
                 if !scheme_handler.is_null() {
                     let _: () = msg_send![scheme_handler, release];
@@ -5706,6 +5791,7 @@ impl EmbeddedWkWebView {
                         script_handler,
                         recorder_handler,
                         fabushi_host_handler,
+                        passkey_handler,
                         scheme_handler,
                         nav_delegate,
                         ui_delegate,
@@ -6859,6 +6945,14 @@ impl EmbeddedWkWebView {
                         ];
                         let _: () = msg_send![n3, release];
                     }
+                    if !handles.passkey_handler.is_null() {
+                        let n4 = alloc_nsstring(WK_PASSKEY_HANDLER_NAME);
+                        let _: () = msg_send![
+                            handles.user_content_controller,
+                            removeScriptMessageHandlerForName: n4
+                        ];
+                        let _: () = msg_send![n4, release];
+                    }
                     let _: () = msg_send![handles.user_content_controller, release];
                 }
                 let _: () = msg_send![handles.webview, stopLoading];
@@ -6875,6 +6969,9 @@ impl EmbeddedWkWebView {
                 }
                 if !handles.fabushi_host_handler.is_null() {
                     let _: () = msg_send![handles.fabushi_host_handler, release];
+                }
+                if !handles.passkey_handler.is_null() {
+                    let _: () = msg_send![handles.passkey_handler, release];
                 }
                 if !handles.scheme_handler.is_null() {
                     let _: () = msg_send![handles.scheme_handler, release];

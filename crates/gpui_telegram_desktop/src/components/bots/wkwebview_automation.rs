@@ -2334,5 +2334,217 @@ mod tests {
         .expect_err("IMDS metadata IP must be denied");
         assert!(matches!(ssrf, BotBrowserError::OriginDenied { .. }));
     }
+
+    #[test]
+    fn wk_webauthn_gate_js_disables_passkey_probes_and_rejects_modal_requests() {
+        let js = build_wk_webauthn_gate_js(WK_PASSKEY_HANDLER_NAME);
+        assert!(js.contains("CredentialsContainer"));
+        assert!(js.contains("PublicKeyCredential"));
+        assert!(js.contains("isUserVerifyingPlatformAuthenticatorAvailable"));
+        assert!(js.contains("isConditionalMediationAvailable"));
+        assert!(js.contains("getClientCapabilities"));
+        assert!(js.contains("passkeyPlatformAuthenticator"));
+        assert!(js.contains("hybridTransport"));
+        assert!(js.contains("NotAllowedError"));
+        assert!(js.contains(WK_PASSKEY_HANDLER_NAME));
+        assert!(js.contains("mediation === \"conditional\""));
+    }
+
+    #[test]
+    fn parse_wk_passkey_refused_event_validates_origin_and_blocks_cross_origin_subframes() {
+        let body = serde_json::json!({ "kind": "get" });
+        let main_ev = parse_wk_passkey_refused_event(
+            &body,
+            "https://accounts.google.com/v3/signin/challenge/pk/presend",
+            true,
+            "https://accounts.google.com/v3/signin/challenge/pk/presend",
+        )
+        .expect("main frame passkey refusal must emit");
+        assert_eq!(main_ev.kind, "get");
+        assert_eq!(
+            main_ev.origin.as_deref(),
+            Some("https://accounts.google.com")
+        );
+        assert!(main_ev.main_frame);
+
+        let same_origin_sub = parse_wk_passkey_refused_event(
+            &serde_json::json!({ "kind": "create" }),
+            "https://accounts.google.com/embed/passkey",
+            false,
+            "https://accounts.google.com/v3/signin/challenge/pk/presend",
+        )
+        .expect("same-origin subframe passkey refusal must emit");
+        assert_eq!(same_origin_sub.kind, "create");
+        assert!(!same_origin_sub.main_frame);
+
+        // Cross-origin subframe must be suppressed silently.
+        assert!(parse_wk_passkey_refused_event(
+            &body,
+            "https://tracker.thirdparty.example/frame",
+            false,
+            "https://accounts.google.com/v3/signin/challenge/pk/presend",
+        )
+        .is_none());
+
+        // Invalid kind must be rejected.
+        assert!(parse_wk_passkey_refused_event(
+            &serde_json::json!({ "kind": "store" }),
+            "https://accounts.google.com/",
+            true,
+            "https://accounts.google.com/",
+        )
+        .is_none());
+    }
 }
+
+/// Native `WKScriptMessageHandler` name used by the macOS `WKWebView` WebAuthn / Passkey gate.
+pub const WK_PASSKEY_HANDLER_NAME: &str = "fabushiPasskeyGate";
+
+/// User-facing refusal reason returned to sites when `WKWebView` cannot invoke third-party Apple
+/// Passkeys (process lacks Apple's managed `com.apple.developer.web-browser.public-key-credential`
+/// entitlement).
+pub const WK_PASSKEY_REFUSAL_MESSAGE: &str = "Passkeys and security keys are not supported in this browser yet. Use another sign-in method, or sign in with your own browser and import the sign-in.";
+
+/// Validated passkey refusal signal emitted by a `WKWebView` page (main frame or same-origin
+/// subframe) when `navigator.credentials.{get,create}({ publicKey })` is rejected fail-fast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WkPasskeyRefusedEvent {
+    pub origin: Option<String>,
+    pub page_url: String,
+    pub kind: String,
+    pub main_frame: bool,
+}
+
+/// Builds an idempotent `document_start` user script for macOS `WKWebView` (injected into all
+/// frames, including OAuth popups) that prevents sites like `accounts.google.com` from hanging
+/// indefinitely on "Verifying it's you... Use your passkey" when the host app lacks Apple's
+/// browser passkey entitlement.
+pub fn build_wk_webauthn_gate_js(handler_name: &str) -> String {
+    let handler_json =
+        serde_json::to_string(handler_name).unwrap_or_else(|_| "\"fabushiPasskeyGate\"".to_owned());
+    let refusal_json =
+        serde_json::to_string(WK_PASSKEY_REFUSAL_MESSAGE).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        r#"(() => {{
+  const proto = globalThis.CredentialsContainer && CredentialsContainer.prototype
+  const credential = globalThis.PublicKeyCredential
+  if (!proto) return
+  const guardSym = Symbol.for("__fabushi_wk_webauthn_gate_v1")
+  if (proto[guardSym]) return
+  try {{ Object.defineProperty(proto, guardSym, {{ value: 1 }}) }} catch (_) {{}}
+  const apply = Reflect.apply
+  const warn = console.warn
+  const notifyHost = (kind) => {{
+    try {{
+      const handlers = globalThis.webkit && globalThis.webkit.messageHandlers
+      const h = handlers && handlers[{handler_json}]
+      if (h && typeof h.postMessage === "function") {{
+        h.postMessage({{ kind }})
+      }}
+    }} catch (_) {{}}
+  }}
+  const refused = () => new DOMException({refusal_json}, "NotAllowedError")
+  const stopped = (signal) => signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+  const request = (kind, target, self, args) => {{
+    const options = args[0]
+    if (options === null || (typeof options !== "object" && typeof options !== "function")) return apply(target, self, args)
+    let publicKey, mediation, signal
+    try {{
+      publicKey = options.publicKey
+      mediation = options.mediation
+      signal = options.signal
+    }} catch (error) {{
+      return Promise.reject(error)
+    }}
+    const fixed = Object.create(options, {{
+      publicKey: {{ value: publicKey, enumerable: true }},
+      mediation: {{ value: mediation, enumerable: true }},
+      signal: {{ value: signal, enumerable: true }},
+    }})
+    if (!publicKey) return apply(target, self, [fixed, ...args.slice(1)])
+    const abortable = signal instanceof AbortSignal
+    if (abortable && signal.aborted) return Promise.reject(stopped(signal))
+    if (kind === "get" && mediation === "conditional")
+      return new Promise((_, reject) => abortable && signal.addEventListener("abort", () => reject(stopped(signal)), {{ once: true }}))
+    if (kind === "get" && mediation === "immediate")
+      return Promise.reject(new DOMException("No passkey is available here.", "NotAllowedError"))
+    notifyHost(kind)
+    try {{ apply(warn, console, ["navigator.credentials." + kind + ": " + {refusal_json}]) }} catch (_) {{}}
+    return Promise.reject(refused())
+  }}
+  const wrap = (kind) => new Proxy(proto[kind], {{ apply: (target, self, args) => request(kind, target, self, args) }})
+  for (const kind of ["get", "create"]) {{
+    if (typeof proto[kind] === "function") {{
+      try {{ Object.defineProperty(proto, kind, {{ value: wrap(kind), writable: true, configurable: true, enumerable: true }}) }} catch (_) {{}}
+    }}
+  }}
+  if (!credential) return
+  const answerWith = (name, run) => {{
+    const original = credential[name]
+    if (typeof original === "function") {{
+      try {{
+        Object.defineProperty(credential, name, {{
+          value: new Proxy(original, {{ apply: (target, self, args) => run(target, self, args) }}),
+          writable: true,
+          configurable: true,
+        }})
+      }} catch (_) {{}}
+    }}
+  }}
+  answerWith("isConditionalMediationAvailable", () => Promise.resolve(false))
+  answerWith("isUserVerifyingPlatformAuthenticatorAvailable", () => Promise.resolve(false))
+  const unavailable = [
+    "conditionalGet",
+    "conditionalCreate",
+    "immediateGet",
+    "hybridTransport",
+    "passkeyPlatformAuthenticator",
+    "userVerifyingPlatformAuthenticator",
+    "relatedOrigins",
+    "signalAllAcceptedCredentials",
+    "signalCurrentUserDetails",
+    "signalUnknownCredential",
+  ]
+  answerWith("getClientCapabilities", (target, self, args) =>
+    Promise.resolve().then(() => apply(target, self, args)).catch(() => ({{}})).then((found) => ({{
+      ...(found && typeof found === "object" ? found : {{}}),
+      ...Object.fromEntries(unavailable.map((name) => [name, false])),
+    }})),
+  )
+}})()"#
+    )
+}
+
+/// Validates a `WKScriptMessage` from `fabushiPasskeyGate` using WebKit's host-authoritative
+/// `frameInfo` URL and `isMainFrame` flag, suppressing cross-origin subframe noise.
+pub fn parse_wk_passkey_refused_event(
+    body: &serde_json::Value,
+    trusted_frame_url: &str,
+    trusted_is_main_frame: bool,
+    main_page_url: &str,
+) -> Option<WkPasskeyRefusedEvent> {
+    let kind = body.get("kind").and_then(|v| v.as_str())?;
+    if kind != "get" && kind != "create" {
+        return None;
+    }
+    let frame_origin = browser_policy::destination_origin(trusted_frame_url);
+    let main_origin = browser_policy::destination_origin(main_page_url);
+    let speaks_for_page =
+        trusted_is_main_frame || (frame_origin.is_some() && frame_origin == main_origin);
+    if !speaks_for_page {
+        return None;
+    }
+    let page_url = if !main_page_url.trim().is_empty() {
+        main_page_url.trim().to_string()
+    } else {
+        trusted_frame_url.trim().to_string()
+    };
+    Some(WkPasskeyRefusedEvent {
+        origin: frame_origin.or(main_origin),
+        page_url,
+        kind: kind.to_string(),
+        main_frame: trusted_is_main_frame,
+    })
+}
+
 

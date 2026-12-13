@@ -18850,6 +18850,10 @@ impl AppShell {
                 &data_dir,
                 &shared_engine_root,
             ));
+            #[cfg(target_os = "macos")]
+            created.set_host_passkeys(
+                crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
+            );
             self.bot_browser.cef_host_pool = Some(Arc::clone(&created));
             created
         };

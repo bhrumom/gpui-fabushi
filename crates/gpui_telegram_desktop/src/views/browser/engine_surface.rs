@@ -2193,9 +2193,9 @@ impl CefEngineSurface {
                             .text_size(px(11.0))
                             .text_color(ob.text_secondary())
                             .child(if is_zh {
-                                "macOS 限制未获 Apple 浏览器特权的应用直接调用 iCloud 通行密钥。你可选择密码/验证码登录，或在系统浏览器验证后一键导入登录状态。"
+                                "macOS 限制未获 Apple 浏览器特权的应用调用 iCloud 通行密钥，已自动跳过等待避免卡住。请点击页面中的「试试其他方式」改用密码/验证码登录，或在系统浏览器验证后一键导入。"
                             } else {
-                                "macOS restricts iCloud Keychain passkeys to Apple-entitled browsers. Use password/2FA here, or sign in with your system browser and import the session."
+                                "macOS restricts iCloud Keychain passkeys to Apple-entitled browsers; auto-cancelled to prevent hanging. Click 'Try another way' to use password/2FA, or sign in via system browser and import."
                             }),
                     ),
             )

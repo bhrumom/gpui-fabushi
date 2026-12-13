@@ -237,7 +237,8 @@ impl Default for BrowserSyncPreferences {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserPreferences {
     /// Preferred built-in browser rendering engine:
-    /// - `"auto"` (default): macOS Native WebKit (`WKWebView`, hardware H.264/HEVC/AAC & Passkeys),
+    /// - `"auto"` (default): macOS Native WebKit (`WKWebView`, hardware H.264/HEVC/AAC; third-party
+    ///   iCloud Passkeys require Apple's restricted browser entitlement and fail fast to fallback),
     ///   Windows/Linux standalone CEF 156 Chromium engine.
     /// - `"wkwebview"`: macOS Native WebKit (`WKWebView`).
     /// - `"cef"`: standalone CEF 156 Chromium sidecar engine.

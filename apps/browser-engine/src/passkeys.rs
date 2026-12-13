@@ -115,12 +115,26 @@ pub fn webauthn_gate_script(report: &str, answer: &str, native: bool, host_bridg
     let platform_ok_js = if native || host_bridge { "true" } else { "false" };
     format!(
         r#"(() => {{
-  const ask = globalThis[{report_json}]
-  if (typeof ask !== "function") return
-  delete globalThis[{report_json}]
+  let ask = typeof globalThis[{report_json}] === "function" ? globalThis[{report_json}] : null
+  if (ask) {{
+    try {{ delete globalThis[{report_json}] }} catch (_) {{}}
+  }}
+  const takeAsk = () => {{
+    if (typeof ask === "function") return ask
+    const late = globalThis[{report_json}]
+    if (typeof late === "function") {{
+      ask = late
+      try {{ delete globalThis[{report_json}] }} catch (_) {{}}
+      return ask
+    }}
+    return null
+  }}
   const proto = globalThis.CredentialsContainer && CredentialsContainer.prototype
   const credential = globalThis.PublicKeyCredential
   if (!proto) return
+  const guardSym = Symbol.for({answer_json})
+  if (proto[guardSym]) return
+  try {{ Object.defineProperty(proto, guardSym, {{ value: 1 }}) }} catch (_) {{}}
   const apply = Reflect.apply
   const listen = EventTarget.prototype.addEventListener
   const warn = console.warn
@@ -268,16 +282,31 @@ pub fn webauthn_gate_script(report: &str, answer: &str, native: bool, host_bridg
       return new Promise((_, reject) => abortable && signal.addEventListener("abort", () => reject(stopped(signal)), {{ once: true }}))
     if (kind === "get" && mediation === "immediate") return Promise.reject(new DOMException("No passkey is available here.", "NotAllowedError"))
     const id = ++next
+    const reportFn = takeAsk()
     if ({bridge_js}) {{
+      if (!reportFn) {{
+        apply(warn, console, ["navigator.credentials." + kind + ": " + {refusal_json}])
+        return Promise.reject(refused())
+      }}
       let serialized = null
       try {{ serialized = serPublicKey(kind, publicKey) }} catch (_) {{ serialized = null }}
       const decided = new Promise((resolve) => waiting.set(id, resolve))
       if (abortable) {{
         signal.addEventListener("abort", () => {{
-          if (waiting.delete(id)) {{}}
+          const res = waiting.get(id)
+          if (res) {{
+            waiting.delete(id)
+            res({{ aborted: true }})
+          }}
         }}, {{ once: true }})
       }}
-      ask(JSON.stringify({{ id, kind, options: serialized }}))
+      try {{ reportFn(JSON.stringify({{ id, kind, options: serialized }})) }} catch (_) {{
+        const res = waiting.get(id)
+        if (res) {{
+          waiting.delete(id)
+          res({{ ok: false }})
+        }}
+      }}
       return decided.then((reply) => {{
         if (abortable && signal.aborted) return Promise.reject(stopped(signal))
         if (reply && reply.ok === true && reply.credential) {{
@@ -289,14 +318,38 @@ pub fn webauthn_gate_script(report: &str, answer: &str, native: bool, host_bridg
         return Promise.reject(new DOMException(errMsg, errName))
       }})
     }}
-    const decided = {native_js} ? new Promise((resolve) => waiting.set(id, resolve)) : Promise.resolve([id, false])
-    ask(JSON.stringify({{ id, kind }}))
-    return decided.then((reply) => {{
-      const allowed = Array.isArray(reply) ? reply[1] === true : (reply && reply.allowed === true)
-      if (allowed) return call()
-      apply(warn, console, ["navigator.credentials." + kind + ": " + {refusal_json}])
-      return Promise.reject(refused())
-    }})
+    if ({native_js}) {{
+      if (!reportFn) return call()
+      const decided = new Promise((resolve) => waiting.set(id, resolve))
+      if (abortable) {{
+        signal.addEventListener("abort", () => {{
+          const res = waiting.get(id)
+          if (res) {{
+            waiting.delete(id)
+            res([id, false])
+          }}
+        }}, {{ once: true }})
+      }}
+      try {{ reportFn(JSON.stringify({{ id, kind }})) }} catch (_) {{
+        const res = waiting.get(id)
+        if (res) {{
+          waiting.delete(id)
+          res([id, false])
+        }}
+      }}
+      return decided.then((reply) => {{
+        if (abortable && signal.aborted) return Promise.reject(stopped(signal))
+        const allowed = Array.isArray(reply) ? reply[1] === true : (reply && reply.allowed === true)
+        if (allowed) return call()
+        apply(warn, console, ["navigator.credentials." + kind + ": " + {refusal_json}])
+        return Promise.reject(refused())
+      }})
+    }}
+    if (reportFn) {{
+      try {{ reportFn(JSON.stringify({{ id, kind }})) }} catch (_) {{}}
+    }}
+    apply(warn, console, ["navigator.credentials." + kind + ": " + {refusal_json}])
+    return Promise.reject(refused())
   }}
   const wrap = (kind) => new Proxy(proto[kind], {{ apply: (target, self, args) => request(kind, target, self, args) }})
   for (const kind of ["get", "create"])
@@ -310,11 +363,11 @@ pub fn webauthn_gate_script(report: &str, answer: &str, native: bool, host_bridg
   answerWith("isConditionalMediationAvailable", () => Promise.resolve(false))
   if ({bridge_js}) answerWith("isUserVerifyingPlatformAuthenticatorAvailable", () => Promise.resolve(true))
   else if (!{native_js}) answerWith("isUserVerifyingPlatformAuthenticatorAvailable", () => Promise.resolve(false))
-  const unavailable = ["conditionalGet", "conditionalCreate", "immediateGet", ...({platform_ok_js} ? [] : ["hybridTransport", "passkeyPlatformAuthenticator", "userVerifyingPlatformAuthenticator"])]
+  const unavailable = ["conditionalGet", "conditionalCreate", "immediateGet", ...({platform_ok_js} ? [] : ["hybridTransport", "passkeyPlatformAuthenticator", "userVerifyingPlatformAuthenticator", "relatedOrigins", "signalAllAcceptedCredentials", "signalCurrentUserDetails", "signalUnknownCredential"])]
   const forcedAvailable = {bridge_js} ? ["hybridTransport", "passkeyPlatformAuthenticator", "userVerifyingPlatformAuthenticator"] : []
   answerWith("getClientCapabilities", (target, self, args) =>
-    apply(target, self, args).then((found) => ({{
-      ...found,
+    Promise.resolve().then(() => apply(target, self, args)).catch(() => ({{}})).then((found) => ({{
+      ...(found && typeof found === "object" ? found : {{}}),
       ...Object.fromEntries(forcedAvailable.map((name) => [name, true])),
       ...Object.fromEntries(unavailable.map((name) => [name, false])),
     }})),
@@ -508,12 +561,22 @@ impl TabPasskeyGate {
         }
     }
 
-    /// Retries a stalled `WebAuthn.enable` after 1.2s (up to 2 retries) and fails cleanly to
-    /// `ENABLE_FAILED` if Chromium never responds within the retry budget, preventing agent CDP
-    /// commands from waiting forever in `passkey_held`.
+    /// Retries a stalled `WebAuthn.enable` after 1.2s (or an initial `ENABLE_IDLE` send failure
+    /// while enforced) up to 2 retries, and fails cleanly to `ENABLE_FAILED` if Chromium never
+    /// responds within the retry budget, preventing agent CDP commands from waiting forever in
+    /// `passkey_held`.
     /// Returns `(retry_cdp_messages, notify_unrestricted_on_native)`.
     pub fn pump_timeout_or_retry(&self) -> (Vec<String>, bool) {
-        if self.enable_state.load(Ordering::Acquire) != ENABLE_PENDING {
+        let state = self.enable_state.load(Ordering::Acquire);
+        if state == ENABLE_IDLE && self.enforced.load(Ordering::Acquire) {
+            let retries = self.retry_count.load(Ordering::Acquire);
+            if retries < 2 {
+                self.retry_count.fetch_add(1, Ordering::AcqRel);
+                return (self.enforce_messages(), false);
+            }
+            return (Vec::new(), false);
+        }
+        if state != ENABLE_PENDING {
             return (Vec::new(), false);
         }
         let elapsed = {
@@ -637,11 +700,16 @@ impl TabPasskeyGate {
 
     /// Observes a CDP event. Returns `(queued_cdp_messages, consumed)` where `consumed == true`
     /// indicates our private `Runtime.bindingCalled` token and MUST NOT be forwarded to the host.
+    ///
+    /// `fallback_origin` is the CDP ledger's authoritative unique session origin, used when
+    /// `Runtime.enable` is deferred for anti-bot stealth and `Runtime.executionContextCreated`
+    /// has not populated `self.state.contexts`.
     pub fn observe_event(
         &self,
         method: &str,
         params: &Value,
         session_id: Option<&str>,
+        fallback_origin: Option<&str>,
         snap: &Mutex<TabSnapshot>,
         out_tx: &Output,
     ) -> (Vec<String>, bool) {
@@ -710,17 +778,24 @@ impl TabPasskeyGate {
                     return (Vec::new(), true);
                 }
                 let ctx_id = params["executionContextId"].as_i64();
-                let (origin, main_frame) = {
+                let (origin, main_frame, deferred_runtime_ctx) = {
                     let st = self.state.lock().unwrap();
                     let entry = ctx_id.and_then(|id| st.contexts.get(&(sid.clone(), id)));
-                    let origin = entry
-                        .map(|(o, _)| o.clone())
-                        .filter(|o| !o.is_empty() && o != "null");
-                    let main_frame = sid.is_empty()
-                        && entry
-                            .and_then(|(_, fid)| fid.as_deref())
-                            .is_some_and(|fid| st.top_frame.as_deref() == Some(fid));
-                    (origin, main_frame)
+                    if let Some((o, fid)) = entry {
+                        let ctx_origin = (!o.is_empty() && o != "null").then(|| o.clone());
+                        let ctx_main_frame = sid.is_empty()
+                            && fid
+                                .as_deref()
+                                .is_some_and(|f| st.top_frame.as_deref() == Some(f));
+                        (ctx_origin, ctx_main_frame, false)
+                    } else {
+                        let fb_origin = fallback_origin
+                            .map(str::trim)
+                            .filter(|o| !o.is_empty() && *o != "null")
+                            .map(str::to_owned);
+                        let fb_main = sid.is_empty() && fb_origin.is_some();
+                        (fb_origin, fb_main, true)
+                    }
                 };
                 let allowed = !self.enforced.load(Ordering::Acquire);
                 if self.host_bridge {
@@ -763,14 +838,22 @@ impl TabPasskeyGate {
                 }
                 if !allowed {
                     // Cross-origin subframes are refused silently (`chromium.ts:813`).
+                    // Under strict Site Isolation, cross-site iframes run in OOPIFs (`!sid.is_empty()`).
+                    // When `Runtime.enable` is deferred and a login page (e.g. `accounts.google.com`)
+                    // embeds an `about:blank`/helper iframe in the root session, `session_unique_origin`
+                    // conservatively returns `None`; still emit the non-privileged info banner for
+                    // root-session refusals using the tab's main origin so the user sees recovery help.
                     let main_origin = browser_policy::destination_origin(&snap.lock().unwrap().url);
+                    let root_deferred_fallback =
+                        deferred_runtime_ctx && sid.is_empty() && origin.is_none() && main_origin.is_some();
                     let speaks_for_page = main_frame
-                        || (origin.is_some() && origin == main_origin);
+                        || (origin.is_some() && origin == main_origin)
+                        || root_deferred_fallback;
                     if speaks_for_page {
                         let _ = out_tx.send(EngineMsg::PasskeyRefused {
                             tab_id: self.tab_id,
-                            origin,
-                            main_frame,
+                            origin: origin.or(main_origin),
+                            main_frame: main_frame || root_deferred_fallback,
                             kind: ask.kind,
                         });
                     }
@@ -797,5 +880,153 @@ impl TabPasskeyGate {
             }
             _ => (Vec::new(), false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{ContextKind, CursorKind};
+
+    fn dummy_snap(tab_id: u64, url: &str) -> Mutex<TabSnapshot> {
+        Mutex::new(TabSnapshot {
+            tab_id,
+            url: url.to_owned(),
+            title: String::new(),
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            zoom: 1.0,
+            cursor: CursorKind::Default,
+            load_error: None,
+            favicon: None,
+            context: ContextKind::Default,
+            preview: None,
+            agent_driven: false,
+            document: 1,
+            audible: false,
+        })
+    }
+
+    #[test]
+    fn webauthn_gate_script_never_bails_out_when_binding_missing() {
+        let js = webauthn_gate_script("_report_tok", "_answer_tok", false, false);
+        assert!(!js.contains("if (typeof ask !== \"function\") return"));
+        assert!(js.contains("takeAsk"));
+        assert!(js.contains("isUserVerifyingPlatformAuthenticatorAvailable"));
+        assert!(js.contains("passkeyPlatformAuthenticator"));
+        assert!(js.contains("hybridTransport"));
+        assert!(js.contains("Promise.reject(refused())"));
+    }
+
+    #[test]
+    fn observe_event_emits_passkey_refused_with_fallback_origin_when_runtime_deferred() {
+        let gate = TabPasskeyGate::new(42, true, false);
+        let snap = dummy_snap(42, "https://accounts.google.com/v3/signin/challenge/pk/presend");
+        let (out_tx, mut rx) = Output::channel();
+        let params = json!({
+            "name": gate.report,
+            "payload": r#"{"id":1,"kind":"get"}"#,
+            "executionContextId": 7
+        });
+        let (_, consumed) = gate.observe_event(
+            "Runtime.bindingCalled",
+            &params,
+            None,
+            Some("https://accounts.google.com"),
+            &snap,
+            &out_tx,
+        );
+        assert!(consumed);
+        drop(out_tx);
+        let msgs: Vec<EngineMsg> = rx.by_ref().map(|(m, _)| m).collect();
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0] {
+            EngineMsg::PasskeyRefused {
+                tab_id,
+                origin,
+                main_frame,
+                kind,
+            } => {
+                assert_eq!(*tab_id, 42);
+                assert_eq!(origin.as_deref(), Some("https://accounts.google.com"));
+                assert!(*main_frame);
+                assert_eq!(kind, "get");
+            }
+            other => panic!("expected PasskeyRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn observe_event_suppresses_cross_origin_subframe_refusal_banner() {
+        let gate = TabPasskeyGate::new(43, true, false);
+        let snap = dummy_snap(43, "https://accounts.google.com/signin");
+        let (out_tx, mut rx) = Output::channel();
+        let params = json!({
+            "name": gate.report,
+            "payload": r#"{"id":1,"kind":"get"}"#,
+            "executionContextId": 9
+        });
+        let (_, consumed) = gate.observe_event(
+            "Runtime.bindingCalled",
+            &params,
+            Some("oopif-session-1"),
+            Some("https://thirdparty.example.com"),
+            &snap,
+            &out_tx,
+        );
+        assert!(consumed);
+        drop(out_tx);
+        assert!(rx.next().is_none());
+    }
+
+    #[test]
+    fn observe_event_emits_root_session_refusal_even_when_mixed_subframe_clears_fallback_origin() {
+        let gate = TabPasskeyGate::new(45, true, false);
+        let snap = dummy_snap(45, "https://accounts.google.com/v3/signin/challenge/pk/presend");
+        let (out_tx, mut rx) = Output::channel();
+        let params = json!({
+            "name": gate.report,
+            "payload": r#"{"id":1,"kind":"get"}"#,
+            "executionContextId": 11
+        });
+        let (_, consumed) = gate.observe_event(
+            "Runtime.bindingCalled",
+            &params,
+            None,
+            None,
+            &snap,
+            &out_tx,
+        );
+        assert!(consumed);
+        drop(out_tx);
+        let msgs: Vec<EngineMsg> = rx.by_ref().map(|(m, _)| m).collect();
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0] {
+            EngineMsg::PasskeyRefused {
+                tab_id,
+                origin,
+                main_frame,
+                kind,
+            } => {
+                assert_eq!(*tab_id, 45);
+                assert_eq!(origin.as_deref(), Some("https://accounts.google.com"));
+                assert!(*main_frame);
+                assert_eq!(kind, "get");
+            }
+            other => panic!("expected PasskeyRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pump_retries_webauthn_enable_after_initial_send_failure() {
+        let gate = TabPasskeyGate::new(44, true, false);
+        let initial = gate.enforce_messages();
+        assert_eq!(initial.len(), 1);
+        gate.on_enforce_send_failed();
+        let (retry_msgs, notify_native) = gate.pump_timeout_or_retry();
+        assert!(!notify_native);
+        assert_eq!(retry_msgs.len(), 1);
+        assert!(retry_msgs[0].contains("WebAuthn.enable"));
     }
 }

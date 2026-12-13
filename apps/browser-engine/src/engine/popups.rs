@@ -460,11 +460,15 @@ impl EngineManager {
             arm.extend(pending.media_gate.attach_messages(None));
             arm.extend(notification_gate.attach_messages(None));
             arm.extend(clipboard_gate.attach_messages(None));
-            if !passkeys.native() && !passkeys.host_bridge() {
-                arm.extend(passkeys.enforce_messages());
-            }
             for raw in arm {
                 host.send_dev_tools_message(Some(raw.as_bytes()));
+            }
+            if !passkeys.native() && !passkeys.host_bridge() {
+                for raw in passkeys.enforce_messages() {
+                    if host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+                        passkeys.on_enforce_send_failed();
+                    }
+                }
             }
             if let Some(dark) = self.dark {
                 self.send_color_scheme(&host, dark);

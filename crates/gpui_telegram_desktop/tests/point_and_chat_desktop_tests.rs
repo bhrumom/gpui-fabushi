@@ -190,3 +190,61 @@ fn settings_shortcuts_exposes_platform_presets_and_drains_point_and_chat_events(
     assert_eq!(drained, vec![PointAndChatSettingsEvent::SetEnabled(false)]);
     assert!(sec.drain_point_and_chat_events().is_empty());
 }
+
+#[test]
+fn settings_shortcuts_custom_hotkey_recorder_and_tunable_params() {
+    use gpui::Modifiers;
+    use gpui_telegram_desktop::views::settings::settings_type::SettingsSectionType;
+
+    assert_eq!(
+        SettingsSectionType::Shortcuts.display_title_localized(true),
+        "指向提问与快捷键"
+    );
+    assert_eq!(
+        SettingsSectionType::Shortcuts.display_title_localized(false),
+        "Point & Shortcuts"
+    );
+
+    let mut sec = SettingsShortcutsSections::new();
+    assert!(sec.point_and_chat_enable_local_ocr);
+    assert_eq!(sec.point_and_chat_capture_padding_px, 12);
+    assert_eq!(sec.point_and_chat_max_long_edge_px, 1568);
+    assert!(!sec.point_and_chat_pin_popover_by_default);
+    assert!(!sec.recording_point_and_chat_hotkey);
+
+    // Not recording -> keydown is ignored
+    assert!(!sec.handle_hotkey_recording_keydown("q", Modifiers::alt()));
+
+    // Enter recording mode
+    sec.recording_point_and_chat_hotkey = true;
+
+    // Bare modifier press is absorbed without ending recording
+    assert!(sec.handle_hotkey_recording_keydown("alt", Modifiers::alt()));
+    assert!(sec.recording_point_and_chat_hotkey);
+
+    // Bare non-modifier key gives inline feedback and keeps recording
+    assert!(sec.handle_hotkey_recording_keydown("q", Modifiers::none()));
+    assert!(sec.recording_point_and_chat_hotkey);
+    assert!(sec.recording_hotkey_feedback.is_some());
+
+    // Valid chord commits canonical hotkey and emits SetHotkey
+    let mut alt_shift = Modifiers::none();
+    alt_shift.alt = true;
+    alt_shift.shift = true;
+    assert!(sec.handle_hotkey_recording_keydown("q", alt_shift));
+    assert!(!sec.recording_point_and_chat_hotkey);
+    assert!(sec.recording_hotkey_feedback.is_none());
+    assert_eq!(sec.point_and_chat_hotkey, "Alt+Shift+Q");
+    assert_eq!(
+        sec.drain_point_and_chat_events(),
+        vec![PointAndChatSettingsEvent::SetHotkey(
+            "Alt+Shift+Q".to_string()
+        )]
+    );
+
+    // Escape cancels active recording without emitting any event
+    sec.recording_point_and_chat_hotkey = true;
+    assert!(sec.handle_hotkey_recording_keydown("escape", Modifiers::none()));
+    assert!(!sec.recording_point_and_chat_hotkey);
+    assert!(sec.drain_point_and_chat_events().is_empty());
+}

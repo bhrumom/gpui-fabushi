@@ -466,6 +466,7 @@ pub struct OpenBotRightSidePanelState {
     pub split_start_share: f64,
     pub add_menu_open: bool,
     pub more_menu_open: bool,
+    pub tab_overflow_menu_open: bool,
     pub side_question_last_error: Option<String>,
     pub browser_url_draft: String,
     pub browser_address_focused: bool,
@@ -521,6 +522,7 @@ impl Default for OpenBotRightSidePanelState {
             split_start_share: 0.45,
             add_menu_open: false,
             more_menu_open: false,
+            tab_overflow_menu_open: false,
             side_question_last_error: None,
             browser_url_draft: crate::views::browser::BROWSER_NEW_TAB_URL.to_string(),
             browser_address_focused: false,
@@ -553,6 +555,13 @@ impl Default for OpenBotRightSidePanelState {
 }
 
 impl OpenBotRightSidePanelState {
+    pub fn any_dropdown_open(&self) -> bool {
+        self.add_menu_open
+            || self.more_menu_open
+            || self.browser_page_menu_open
+            || self.tab_overflow_menu_open
+    }
+
     pub fn reset_ui(&mut self) {
         self.state.open = false;
         self.state.active_splits.clear();
@@ -570,6 +579,7 @@ impl OpenBotRightSidePanelState {
         self.split_drag_start_y = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.side_question_last_error = None;
         self.browser_url_draft = crate::views::browser::BROWSER_NEW_TAB_URL.to_string();
         self.browser_address_focused = false;
@@ -602,6 +612,7 @@ impl OpenBotRightSidePanelState {
     pub fn clear_transient_ui_for_chat_switch(&mut self) {
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.browser_page_menu_open = false;
         self.browser_address_focused = false;
         self.new_tab_search_focused = false;
@@ -710,10 +721,10 @@ impl OpenBotRightSidePanelState {
         self.full_view_showing_bot = false;
         self.active_top_tab = None;
         self.active_custom_tab_id = None;
-        self.split_bottom_pane = None;
         self.active_miniapp_tab_id = Some(id);
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.browser_address_focused = false;
         self.browser_page_menu_open = false;
         self.new_tab_search_focused = false;
@@ -731,10 +742,10 @@ impl OpenBotRightSidePanelState {
             self.full_view_showing_bot = false;
             self.active_top_tab = None;
             self.active_custom_tab_id = None;
-            self.split_bottom_pane = None;
             self.active_miniapp_tab_id = Some(instance_id.to_string());
             self.add_menu_open = false;
             self.more_menu_open = false;
+            self.tab_overflow_menu_open = false;
             self.browser_address_focused = false;
             self.browser_page_menu_open = false;
             self.new_tab_search_focused = false;
@@ -810,6 +821,7 @@ impl OpenBotRightSidePanelState {
         self.split_bottom_pane = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.browser_address_focused = false;
         self.browser_page_menu_open = false;
         self.new_tab_selected_suggestion_idx = 0;
@@ -844,10 +856,10 @@ impl OpenBotRightSidePanelState {
         self.full_view_showing_bot = false;
         self.active_top_tab = None;
         self.active_miniapp_tab_id = None;
-        self.split_bottom_pane = None;
         self.active_custom_tab_id = Some(id.clone());
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.browser_address_focused = false;
         self.browser_page_menu_open = false;
         self.new_tab_search_focused = false;
@@ -862,10 +874,10 @@ impl OpenBotRightSidePanelState {
             self.full_view_showing_bot = false;
             self.active_top_tab = None;
             self.active_miniapp_tab_id = None;
-            self.split_bottom_pane = None;
             self.active_custom_tab_id = Some(id.to_string());
             self.add_menu_open = false;
             self.more_menu_open = false;
+            self.tab_overflow_menu_open = false;
             self.browser_address_focused = false;
             self.browser_page_menu_open = false;
             self.new_tab_search_focused = false;
@@ -919,6 +931,7 @@ impl OpenBotRightSidePanelState {
         self.full_view_btn_hovered = false;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.browser_page_menu_open = false;
     }
 
@@ -928,6 +941,7 @@ impl OpenBotRightSidePanelState {
             self.full_view_showing_bot = true;
             self.add_menu_open = false;
             self.more_menu_open = false;
+            self.tab_overflow_menu_open = false;
             self.browser_address_focused = false;
             self.browser_page_menu_open = false;
             self.new_tab_search_focused = false;
@@ -940,6 +954,7 @@ impl OpenBotRightSidePanelState {
         self.full_view_showing_bot = false;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.browser_page_menu_open = false;
     }
 
@@ -951,6 +966,7 @@ impl OpenBotRightSidePanelState {
         self.full_view_bot_dock_mode = FullViewBotDockMode::MinimizedIcon;
         self.full_view_btn_hovered = false;
         self.browser_page_menu_open = false;
+        self.tab_overflow_menu_open = false;
         self.resize_pull_overshoot_px = 0.0;
         if let Some(prev_w) = self.pre_fullscreen_width_px.take() {
             if prev_w.is_finite() {
@@ -962,6 +978,12 @@ impl OpenBotRightSidePanelState {
 
     pub fn set_full_view_bot_dock_mode(&mut self, mode: FullViewBotDockMode) {
         self.full_view_bot_dock_mode = mode;
+    }
+
+    pub fn has_active_top_surface(&self) -> bool {
+        self.active_top_tab.is_some()
+            || self.active_miniapp_tab_id.is_some()
+            || self.active_custom_tab_id.is_some()
     }
 
     pub fn sync_active_splits(&mut self) {
@@ -997,6 +1019,7 @@ impl OpenBotRightSidePanelState {
         self.browser_page_menu_open = false;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
         if self.split_bottom_pane == Some(pane) {
             self.sync_active_splits();
             return;
@@ -1042,10 +1065,16 @@ impl OpenBotRightSidePanelState {
     pub fn split_down(&mut self, pane: SidePanelPaneKind) {
         self.state.open = true;
         self.full_view_showing_bot = false;
-        self.active_custom_tab_id = None;
-        self.active_miniapp_tab_id = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
+        // Preserve active MiniApp/Plugin or Custom Tab in the upper split while opening `pane` below.
+        if self.active_miniapp_tab_id.is_some() || self.active_custom_tab_id.is_some() {
+            self.open_tabs.retain(|&p| p != pane);
+            self.split_bottom_pane = Some(pane);
+            self.sync_active_splits();
+            return;
+        }
         if self.active_top_tab.is_none() {
             self.open_pane(pane);
             return;
@@ -1070,6 +1099,20 @@ impl OpenBotRightSidePanelState {
         self.sync_active_splits();
     }
 
+    /// Switches the content rendered inside an already-open lower vertical split pane.
+    pub fn set_split_bottom_pane(&mut self, pane: SidePanelPaneKind) {
+        if self.active_top_tab == Some(pane) {
+            self.swap_split_panes();
+            return;
+        }
+        self.open_tabs.retain(|&p| p != pane);
+        self.split_bottom_pane = Some(pane);
+        self.add_menu_open = false;
+        self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
+        self.sync_active_splits();
+    }
+
     pub fn swap_split_panes(&mut self) -> bool {
         if let (Some(top), Some(bot)) = (self.active_top_tab, self.split_bottom_pane) {
             if let Some(slot) = self.open_tabs.iter_mut().find(|p| **p == top) {
@@ -1084,7 +1127,14 @@ impl OpenBotRightSidePanelState {
         }
     }
 
+    /// Non-destructively navigates to the New Tab / Launcher surface while preserving all open tabs.
     pub fn return_to_launcher(&mut self) {
+        self.state.maximized = false;
+        self.open_new_tab_page();
+    }
+
+    /// Explicitly closes every open tab in this side-panel workspace and resets to the empty launcher.
+    pub fn close_all_tabs(&mut self) {
         self.state.open = true;
         self.state.maximized = false;
         self.full_view_showing_bot = false;
@@ -1100,6 +1150,9 @@ impl OpenBotRightSidePanelState {
         self.split_bottom_pane = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
+        self.tab_overflow_menu_open = false;
+        self.browser_address_focused = false;
+        self.browser_page_menu_open = false;
         self.new_tab_search_focused = false;
         self.custom_tab_editor_focused = false;
         self.sync_active_splits();
@@ -1136,7 +1189,7 @@ impl OpenBotRightSidePanelState {
 
     /// Attempts to open a 2nd vertical split, rejecting a 3rd split once `MAX_SIDE_SPLITS` (2) is reached (`T2-F15-02`).
     pub fn try_split_down(&mut self, pane: SidePanelPaneKind) -> bool {
-        if self.active_top_tab.is_some() && self.split_bottom_pane.is_some() {
+        if self.has_active_top_surface() && self.split_bottom_pane.is_some() {
             return false;
         }
         self.split_down(pane);
@@ -1232,7 +1285,7 @@ impl OpenBotRightSidePanelState {
         avail_w: f32,
         is_zh: bool,
     ) -> SidePanelHeaderLayoutSnapshot {
-        let has_tabs = !self.open_tabs.is_empty() || self.split_bottom_pane.is_some();
+        let has_tabs = self.has_any_workspace_tabs();
         let safe_w = if avail_w.is_finite() && avail_w > 0.0 {
             avail_w.min(SETTINGS_PANEL_MAX)
         } else if self.state.width_px.is_finite() {
@@ -1242,12 +1295,27 @@ impl OpenBotRightSidePanelState {
         } else {
             SETTINGS_PANEL_DEFAULT
         };
-        let total_tabs = self.open_tabs.len();
-        let avail_for_tabs = (safe_w - 122.0).max(78.0);
-        let max_visible_tabs = (avail_for_tabs / 78.0).floor().max(1.0) as usize;
-        let overflow_chevron_visible = total_tabs > max_visible_tabs;
-        let visible_tabs_count = total_tabs.min(max_visible_tabs);
-        let hidden_tabs_count = total_tabs.saturating_sub(visible_tabs_count);
+        let browser_tab_slots = if self.open_tabs.contains(&SidePanelPaneKind::Browser) {
+            if self.browser_page_tabs_shown && !self.browser_tab_ids.is_empty() {
+                self.browser_tab_ids.len()
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        let non_browser_panes = self
+            .open_tabs
+            .iter()
+            .filter(|&&p| p != SidePanelPaneKind::Browser)
+            .count();
+        let total_tabs =
+            self.miniapp_tabs.len() + self.custom_tabs.len() + browser_tab_slots + non_browser_panes;
+        let avail_for_tabs = (safe_w - 144.0).max(96.0);
+        let win = compute_visible_tab_window(total_tabs, None, avail_for_tabs, 176.0, 96.0);
+        let overflow_chevron_visible = win.hidden_count > 0;
+        let visible_tabs_count = win.end_idx.saturating_sub(win.start_idx);
+        let hidden_tabs_count = win.hidden_count;
         let combined_actions_menu = has_tabs && (overflow_chevron_visible || safe_w < 380.0);
         let open_tabs = self.open_tabs.iter().map(|p| p.as_str()).collect();
         let add_pane_menu_items = LAUNCHER_PRIMARY_PANES
@@ -1339,9 +1407,7 @@ impl OpenBotRightSidePanelState {
             conversation_min_px: THREE_COL_STAGE_MIN_WIDTH_PX.max(CONVERSATION_PANEL_MIN),
             maximized: self.state.maximized,
             effective_width_pct,
-            launcher_visible: self.state.open
-                && self.active_top_tab.is_none()
-                && self.split_bottom_pane.is_none(),
+            launcher_visible: self.state.open && self.is_on_new_tab(),
             open_tabs: self.open_tabs.clone(),
             active_top_tab: self.active_top_tab,
             split_bottom_pane: self.split_bottom_pane,
@@ -1354,6 +1420,95 @@ impl OpenBotRightSidePanelState {
             min_pane_px: crate::views::openbot::side_panel::SIDE_SPLIT_MIN,
             header: self.compute_header_layout(target, width_px, false),
         }
+    }
+}
+
+/// Pure-Rust budgeting result for the unified right side-panel header tab strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibleTabWindow {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub tab_width_px: f32,
+    pub hidden_count: usize,
+}
+
+/// Computes the visible slice `[start_idx, end_idx)` and per-tab logical width for the side-panel
+/// tab bar so that:
+/// 1. Tabs shrink smoothly between `max_tab_w` and `min_tab_w` instead of crushing titles to 1 char.
+/// 2. The active tab (`active_idx`) is ALWAYS inside the visible slice when tabs overflow.
+/// 3. Space for the active tab's concave fillets (`16px`) and the overflow switcher (`36px` when
+///    hidden tabs exist) is budgeted upfront so the `+` new-tab button is NEVER clipped off-screen.
+pub fn compute_visible_tab_window(
+    total_tabs: usize,
+    active_idx: Option<usize>,
+    avail_width_px: f32,
+    max_tab_w: f32,
+    min_tab_w: f32,
+) -> VisibleTabWindow {
+    let safe_max = if max_tab_w.is_finite() && max_tab_w >= 80.0 {
+        max_tab_w
+    } else {
+        176.0
+    };
+    let safe_min = if min_tab_w.is_finite() && min_tab_w >= 72.0 {
+        min_tab_w.min(safe_max)
+    } else {
+        96.0_f32.min(safe_max)
+    };
+    if total_tabs == 0 {
+        return VisibleTabWindow {
+            start_idx: 0,
+            end_idx: 0,
+            tab_width_px: safe_max,
+            hidden_count: 0,
+        };
+    }
+    let safe_avail = if avail_width_px.is_finite() && avail_width_px > 0.0 {
+        avail_width_px
+    } else {
+        safe_min + 24.0
+    };
+    let gap_px = 2.0_f32;
+    let active_fillets_px = if active_idx.is_some() { 16.0 } else { 0.0 };
+    let usable_all = (safe_avail - active_fillets_px).max(76.0);
+    let min_needed_all =
+        (total_tabs as f32) * safe_min + (total_tabs.saturating_sub(1) as f32) * gap_px;
+
+    let (visible_count, usable_for_visible) = if min_needed_all <= usable_all {
+        (total_tabs, usable_all)
+    } else {
+        // Reserve 36px for the clickable `▾ +N` overflow tab switcher pill.
+        let overflow_pill_px = 36.0;
+        let usable_with_pill = (usable_all - overflow_pill_px).max(76.0);
+        let fit = (((usable_with_pill + gap_px) / (safe_min + gap_px)).floor() as usize)
+            .max(1)
+            .min(total_tabs);
+        (fit, usable_with_pill)
+    };
+
+    let gaps_total = (visible_count.saturating_sub(1) as f32) * gap_px;
+    let per_tab_raw = (usable_for_visible - gaps_total) / (visible_count as f32);
+    let tab_width_px = if visible_count == 1 {
+        per_tab_raw.clamp(76.0, safe_max)
+    } else {
+        per_tab_raw.clamp(safe_min, safe_max)
+    };
+
+    let (start_idx, end_idx) = if visible_count >= total_tabs {
+        (0, total_tabs)
+    } else if let Some(act) = active_idx.filter(|&i| i < total_tabs) {
+        let end = (act + 1).max(visible_count).min(total_tabs);
+        let start = end.saturating_sub(visible_count);
+        (start, end)
+    } else {
+        (0, visible_count)
+    };
+
+    VisibleTabWindow {
+        start_idx,
+        end_idx,
+        tab_width_px,
+        hidden_count: total_tabs.saturating_sub(end_idx.saturating_sub(start_idx)),
     }
 }
 
@@ -3522,6 +3677,8 @@ impl AppShell {
             self.bot_fusion.side_panel.state.maximized = false;
             self.bot_fusion.side_panel.add_menu_open = false;
             self.bot_fusion.side_panel.more_menu_open = false;
+            self.bot_fusion.side_panel.tab_overflow_menu_open = false;
+            self.bot_fusion.side_panel.browser_page_menu_open = false;
         }
         self.bot_fusion.side_panel.last_synced_companion_open = self.bot_fusion.companion_open;
         self.refresh_active_bot_fusion_snapshot(cx);
@@ -9150,7 +9307,14 @@ impl AppShell {
         self.register_browser_tab_for_chat(cid, active_tid, true, false, cx);
     }
 
+    /// Navigates to the side-panel New Tab / Launcher page **non-destructively**, preserving all
+    /// currently open MiniApp/Plugin, Custom, Browser, and workspace pane tabs in the tab bar.
     pub fn open_unified_side_panel_launcher(&mut self, cx: &mut Context<Self>) {
+        self.open_unified_side_panel_new_tab(cx);
+    }
+
+    /// Explicitly closes every open tab in the active chat's right side panel and resets to the launcher.
+    pub fn close_all_unified_side_panel_tabs(&mut self, cx: &mut Context<Self>) {
         self.bot_fusion.kill_active_side_panel_terminals();
         let owned_browser_ids = self.bot_fusion.side_panel.browser_tab_ids.clone();
         if !owned_browser_ids.is_empty() {
@@ -9166,12 +9330,119 @@ impl AppShell {
         }
         let miniapps: Vec<_> = self.bot_fusion.side_panel.miniapp_tabs.drain(..).collect();
         for tab in miniapps {
-            tab.webview.update(cx, |w, wcx| {
+            let queued = tab.webview.update(cx, |w, wcx| {
+                let q = w.take_pending_webmcp_commands();
                 w.close();
                 wcx.notify();
+                q
             });
+            self.fail_local_webmcp_waiters_for_commands(
+                &queued,
+                "Mini App tab was closed via Close All Tabs",
+            );
         }
-        self.bot_fusion.side_panel.return_to_launcher();
+        self.bot_fusion.side_panel.close_all_tabs();
+        self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
+        self.persist_workspace_tab_session_now(cx);
+        cx.notify();
+    }
+
+    /// Explicitly closes every tab in the active chat's right side panel EXCEPT the currently active tab.
+    pub fn close_other_unified_side_panel_tabs(&mut self, cx: &mut Context<Self>) {
+        let keep_miniapp = self.bot_fusion.side_panel.active_miniapp_tab_id.clone();
+        let keep_custom = self.bot_fusion.side_panel.active_custom_tab_id.clone();
+        let keep_pane = self.bot_fusion.side_panel.active_top_tab;
+        let keep_browser_id = if keep_pane == Some(SidePanelPaneKind::Browser) {
+            self.bot_fusion.side_panel.active_browser_tab_id.clone()
+        } else {
+            None
+        };
+
+        // 1. Close non-active miniapp/plugin tabs.
+        let mut kept_miniapps = Vec::new();
+        let drained_miniapps: Vec<_> = self.bot_fusion.side_panel.miniapp_tabs.drain(..).collect();
+        for tab in drained_miniapps {
+            if keep_miniapp.as_deref() == Some(tab.instance_id.as_str()) {
+                kept_miniapps.push(tab);
+            } else {
+                let queued = tab.webview.update(cx, |w, wcx| {
+                    let q = w.take_pending_webmcp_commands();
+                    w.close();
+                    wcx.notify();
+                    q
+                });
+                self.fail_local_webmcp_waiters_for_commands(
+                    &queued,
+                    "Mini App tab was closed via Close Other Tabs",
+                );
+            }
+        }
+        self.bot_fusion.side_panel.miniapp_tabs = kept_miniapps;
+
+        // 2. Close non-active custom tabs (killing their PTY terminals if any).
+        let custom_to_remove: Vec<String> = self
+            .bot_fusion
+            .side_panel
+            .custom_tabs
+            .iter()
+            .filter(|t| keep_custom.as_deref() != Some(t.id.as_str()))
+            .map(|t| t.id.clone())
+            .collect();
+        for cid in &custom_to_remove {
+            if let Some(mut handle) = self.bot_fusion.side_terminal_sessions.remove(cid) {
+                handle.kill_pty();
+            }
+            self.save_custom_tab_if_bot_doc(cid, false, cx);
+        }
+        self.bot_fusion
+            .side_panel
+            .custom_tabs
+            .retain(|t| keep_custom.as_deref() == Some(t.id.as_str()));
+
+        // 3. Close non-active browser tabs.
+        let closing_browser_ids: Vec<String> = self
+            .bot_fusion
+            .side_panel
+            .browser_tab_ids
+            .iter()
+            .filter(|id| keep_browser_id.as_deref() != Some(id.as_str()))
+            .cloned()
+            .collect();
+        if !closing_browser_ids.is_empty() {
+            for tid in &closing_browser_ids {
+                self.bot_browser.browser_registry.clear_tab_visibility(tid);
+            }
+            if let Some(ref bw) = self.browser_workspace {
+                bw.update(cx, |w, wcx| {
+                    w.close_tabs(&closing_browser_ids, wcx);
+                    for tid in &closing_browser_ids {
+                        w.tab_text_snapshots.remove(tid);
+                    }
+                    if keep_browser_id.is_none() {
+                        w.set_side_panel_preview_active(false, wcx);
+                    }
+                });
+            }
+            self.bot_fusion
+                .side_panel
+                .browser_tab_ids
+                .retain(|id| keep_browser_id.as_deref() == Some(id.as_str()));
+            self.bot_fusion.side_panel.active_browser_tab_id = keep_browser_id;
+        }
+
+        // 4. Retain only the active top pane tab (if any) and close transient popovers.
+        self.bot_fusion
+            .side_panel
+            .open_tabs
+            .retain(|&p| keep_pane == Some(p));
+        self.bot_fusion.side_panel.split_bottom_pane = None;
+        self.bot_fusion.side_panel.more_menu_open = false;
+        self.bot_fusion.side_panel.add_menu_open = false;
+        self.bot_fusion.side_panel.tab_overflow_menu_open = false;
+        self.bot_fusion.side_panel.sync_active_splits();
+        self.sync_side_browser_pane_from_workspace(cx);
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
@@ -10417,6 +10688,7 @@ impl AppShell {
         self.bot_fusion.side_panel.custom_tab_editor_focused = false;
         self.bot_fusion.side_panel.add_menu_open = false;
         self.bot_fusion.side_panel.more_menu_open = false;
+        self.bot_fusion.side_panel.tab_overflow_menu_open = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
         self.bot_fusion.side_panel.browser_url_draft =
             if initial_url.eq_ignore_ascii_case("about:blank") {
@@ -10639,6 +10911,7 @@ impl AppShell {
         let next = !self.bot_fusion.side_panel.browser_page_tabs_shown;
         self.bot_fusion.side_panel.browser_page_tabs_shown = next;
         self.bot_fusion.side_panel.more_menu_open = false;
+        self.bot_fusion.side_panel.tab_overflow_menu_open = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
         let browser_visible = self.is_side_panel_browser_visible();
         let bw = self.ensure_browser_workspace_background(cx);
@@ -10662,6 +10935,7 @@ impl AppShell {
     ) {
         let active_cid = self.ensure_active_side_panel_chat_bound(cx);
         self.bot_fusion.side_panel.add_menu_open = false;
+        self.bot_fusion.side_panel.tab_overflow_menu_open = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
         let bw = self.ensure_browser_workspace_background(cx);
         let new_id = bw.update(cx, |w, wcx| {
@@ -10694,6 +10968,7 @@ impl AppShell {
         self.bot_fusion.side_panel.full_view_btn_hovered = false;
         self.bot_fusion.side_panel.add_menu_open = false;
         self.bot_fusion.side_panel.more_menu_open = false;
+        self.bot_fusion.side_panel.tab_overflow_menu_open = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
         self.bot_fusion.side_panel.new_tab_search_focused = false;
         self.bot_fusion.side_panel.browser_address_focused = false;
@@ -10788,6 +11063,56 @@ impl AppShell {
         cx.notify();
     }
 
+    fn prepare_split_pane_resources(&mut self, pane: SidePanelPaneKind, cx: &mut Context<Self>) {
+        if pane == SidePanelPaneKind::Browser {
+            let active_cid = self.ensure_active_side_panel_chat_bound(cx);
+            let bw = self.ensure_browser_workspace_background(cx);
+            let live_ids: std::collections::HashSet<String> = bw
+                .read(cx)
+                .session
+                .tabs
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+            let detached_ids = self.floating_tabs.detached_browser_tab_ids();
+            self.bot_fusion
+                .side_panel
+                .prune_browser_tabs(&live_ids, &detached_ids);
+            if self.bot_fusion.side_panel.browser_tab_ids.is_empty() {
+                let created_tid = bw.update(cx, |w, wcx| {
+                    w.open_new_tab(None, None, false, None, wcx).ok()
+                });
+                if let Some(tid) = created_tid {
+                    self.register_browser_tab_for_chat(active_cid, tid, true, false, cx);
+                }
+            }
+            let active_owned_tid = self
+                .bot_fusion
+                .side_panel
+                .active_browser_tab_id
+                .clone()
+                .or_else(|| self.bot_fusion.side_panel.browser_tab_ids.last().cloned());
+            bw.update(cx, |w, wcx| {
+                if let Some(ref tid) = active_owned_tid {
+                    w.activate_tab(tid, wcx);
+                }
+                w.set_side_panel_preview_active(active_owned_tid.is_some(), wcx);
+                w.notify_surface_view_transition(wcx);
+            });
+            self.sync_side_browser_pane_from_workspace(cx);
+        } else if pane == SidePanelPaneKind::Feed {
+            let cw = self.ensure_community_workspace_background(cx);
+            let active_cid = self
+                .bot_fusion
+                .active_side_panel_chat_id
+                .or_else(|| self.stage.read(cx).active_chat_id)
+                .or_else(|| self.sidebar.read(cx).active_chat_id);
+            self.sync_moments_context_for_active_chat(active_cid, cx);
+            let _ = self.apply_deferred_moments_if_present(cx);
+            cw.update(cx, |w, wcx| w.sync_moments_from_server(wcx));
+        }
+    }
+
     pub fn split_unified_side_panel_down(
         &mut self,
         pane: SidePanelPaneKind,
@@ -10802,8 +11127,33 @@ impl AppShell {
             );
             return;
         }
+        if let Some(actual_pane) = self.bot_fusion.side_panel.split_bottom_pane {
+            self.prepare_split_pane_resources(actual_pane, cx);
+        }
         if self.is_side_panel_browser_visible() {
             self.notify_browser_surface_view_transition(cx);
+        }
+        self.sync_unified_side_panel_flags(cx);
+        self.persist_workspace_tab_session_now(cx);
+        cx.notify();
+    }
+
+    /// Switches the lower vertical split pane to another dockable pane (e.g. Files, Browser, Threads, Tasks).
+    pub fn set_unified_side_panel_split_pane(
+        &mut self,
+        pane: SidePanelPaneKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_fusion.side_panel.set_split_bottom_pane(pane);
+        if let Some(actual_pane) = self.bot_fusion.side_panel.split_bottom_pane {
+            self.prepare_split_pane_resources(actual_pane, cx);
+        }
+        if self.is_side_panel_browser_visible() {
+            self.notify_browser_surface_view_transition(cx);
+        } else if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_side_panel_preview_active(false, wcx);
+            });
         }
         self.sync_unified_side_panel_flags(cx);
         self.persist_workspace_tab_session_now(cx);
@@ -10815,6 +11165,10 @@ impl AppShell {
         self.bot_fusion.side_panel.sync_active_splits();
         if self.is_side_panel_browser_visible() {
             self.notify_browser_surface_view_transition(cx);
+        } else if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_side_panel_preview_active(false, wcx);
+            });
         }
         self.sync_unified_side_panel_flags(cx);
         self.persist_workspace_tab_session_now(cx);
@@ -11316,6 +11670,10 @@ impl AppShell {
         }
         if self.bot_fusion.side_panel.more_menu_open {
             self.bot_fusion.side_panel.more_menu_open = false;
+            closed = true;
+        }
+        if self.bot_fusion.side_panel.tab_overflow_menu_open {
+            self.bot_fusion.side_panel.tab_overflow_menu_open = false;
             closed = true;
         }
         if self.bot_fusion.side_panel.browser_page_menu_open {
@@ -12309,7 +12667,12 @@ impl AppShell {
         let has_split = self.bot_fusion.side_panel.split_bottom_pane.is_some();
         let add_open = self.bot_fusion.side_panel.add_menu_open;
         let more_open = self.bot_fusion.side_panel.more_menu_open;
-        let has_tabs = hdr_layout.more_btn_visible || !miniapp_tabs.is_empty();
+        let overflow_open = self.bot_fusion.side_panel.tab_overflow_menu_open;
+        let has_tabs = hdr_layout.more_btn_visible
+            || !miniapp_tabs.is_empty()
+            || !custom_tabs.is_empty()
+            || !open_tabs.is_empty()
+            || has_split;
         let full_view_hovered = self.bot_fusion.side_panel.full_view_btn_hovered;
         let detached_browser_ids = self.floating_tabs.detached_browser_tab_ids();
         let browser_pane_open = open_tabs.contains(&SidePanelPaneKind::Browser)
@@ -12356,6 +12719,161 @@ impl AppShell {
 
         let showing_bot = maximized && self.bot_fusion.side_panel.full_view_showing_bot;
 
+        #[derive(Clone)]
+        enum UnifiedHeaderTab {
+            MiniApp {
+                id: String,
+                title: String,
+                bot_username: String,
+                is_plugin: bool,
+                is_active: bool,
+            },
+            Custom {
+                id: String,
+                kind: WorkspaceCustomTabKind,
+                title: String,
+                is_active: bool,
+            },
+            BrowserPage {
+                tab_id: String,
+                title: String,
+                url: String,
+                loading: bool,
+                grouped_count: usize,
+                close_whole_pane: bool,
+                is_active: bool,
+            },
+            Pane {
+                pane: SidePanelPaneKind,
+                label: String,
+                unavailable: bool,
+                is_active: bool,
+            },
+            NewTab {
+                is_active: bool,
+            },
+        }
+
+        impl UnifiedHeaderTab {
+            fn is_active(&self) -> bool {
+                match self {
+                    Self::MiniApp { is_active, .. }
+                    | Self::Custom { is_active, .. }
+                    | Self::BrowserPage { is_active, .. }
+                    | Self::Pane { is_active, .. }
+                    | Self::NewTab { is_active } => *is_active,
+                }
+            }
+
+            fn is_real_tab(&self) -> bool {
+                !matches!(self, Self::NewTab { .. })
+            }
+        }
+
+        let mut header_tabs: Vec<UnifiedHeaderTab> = Vec::new();
+        for (mid, mtitle, mbot, is_plugin) in &miniapp_tabs {
+            let is_active = !showing_bot && active_miniapp_id.as_deref() == Some(mid.as_str());
+            header_tabs.push(UnifiedHeaderTab::MiniApp {
+                id: mid.clone(),
+                title: mtitle.clone(),
+                bot_username: mbot.clone(),
+                is_plugin: *is_plugin,
+                is_active,
+            });
+        }
+        for (cid, ckind, ctitle) in &custom_tabs {
+            let is_active = !showing_bot && active_custom_id.as_deref() == Some(cid.as_str());
+            header_tabs.push(UnifiedHeaderTab::Custom {
+                id: cid.clone(),
+                kind: *ckind,
+                title: ctitle.clone(),
+                is_active,
+            });
+        }
+        for pane in open_tabs.iter().copied() {
+            if pane == SidePanelPaneKind::Browser && !browser_header_tabs.is_empty() {
+                if page_tabs_shown {
+                    for (btab_id, btitle, bis_selected, bloading, burl) in &browser_header_tabs {
+                        let is_active = !showing_bot
+                            && active_top == Some(SidePanelPaneKind::Browser)
+                            && *bis_selected;
+                        header_tabs.push(UnifiedHeaderTab::BrowserPage {
+                            tab_id: btab_id.clone(),
+                            title: btitle.clone(),
+                            url: burl.clone(),
+                            loading: *bloading,
+                            grouped_count: 1,
+                            close_whole_pane: false,
+                            is_active,
+                        });
+                    }
+                } else if let Some((btab_id, btitle, _, bloading, burl)) = browser_header_tabs
+                    .iter()
+                    .find(|(_, _, sel, _, _)| *sel)
+                    .or_else(|| browser_header_tabs.first())
+                {
+                    let is_active = !showing_bot && active_top == Some(SidePanelPaneKind::Browser);
+                    header_tabs.push(UnifiedHeaderTab::BrowserPage {
+                        tab_id: btab_id.clone(),
+                        title: btitle.clone(),
+                        url: burl.clone(),
+                        loading: *bloading,
+                        grouped_count: browser_header_tabs.len(),
+                        close_whole_pane: true,
+                        is_active,
+                    });
+                }
+                continue;
+            }
+            let is_active = !showing_bot && active_top == Some(pane);
+            let tab_unavailable = self.bot_fusion.side_panel.is_tab_unavailable(pane.as_str())
+                || (pane == SidePanelPaneKind::Files && hdr_layout.unavailable_tab_flagged);
+            let label: String = if pane == SidePanelPaneKind::Tasks {
+                self.selected_background_watch_task()
+                    .map(|t| t.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| pane.localized_tab_label(target, is_zh).to_string())
+            } else {
+                pane.localized_tab_label(target, is_zh).to_string()
+            };
+            header_tabs.push(UnifiedHeaderTab::Pane {
+                pane,
+                label,
+                unavailable: tab_unavailable,
+                is_active,
+            });
+        }
+        if is_on_new_tab {
+            header_tabs.push(UnifiedHeaderTab::NewTab {
+                is_active: !showing_bot,
+            });
+        }
+
+        let real_open_tabs_count = header_tabs.iter().filter(|t| t.is_real_tab()).count();
+        let show_hdr_more = has_tabs && !maximized;
+
+        let active_tab_idx = header_tabs.iter().position(|t| t.is_active());
+        let left_prefix_w = if maximized { 186.0 } else { 24.0 };
+        let right_actions_w = if maximized {
+            126.0
+        } else if show_hdr_more {
+            96.0
+        } else {
+            64.0
+        };
+        let add_btn_reserve_w = 34.0;
+        let avail_tabs_w =
+            (width_px - left_prefix_w - right_actions_w - add_btn_reserve_w).max(96.0);
+        let tab_win = compute_visible_tab_window(
+            header_tabs.len(),
+            active_tab_idx,
+            avail_tabs_w,
+            if maximized { 196.0 } else { 176.0 },
+            96.0,
+        );
+        let tab_w = tab_win.tab_width_px;
+        let show_overflow_pill = tab_win.hidden_count > 0;
+
         let mut tabs_row = div()
             .id("openbot-sidepanel-header-tabs")
             .flex_1()
@@ -12378,351 +12896,64 @@ impl AppShell {
                 this.handle_drop_tab_to_side_panel(payload.clone(), cx);
             }));
 
-        // Render docked Mini App & Plugin (.fapp) tabs side-by-side (draggable into chat or left contacts)
-        for (midx, (mid, mtitle, mbot, is_plugin)) in miniapp_tabs.iter().enumerate() {
-            let is_active = !showing_bot && active_miniapp_id.as_deref() == Some(mid.as_str());
-            let is_plugin = *is_plugin;
-            let mid_sel = mid.clone();
-            let mid_close = mid.clone();
-            let tab_badge = if is_plugin {
-                tr_str(&lang, "插件", "Plugin")
-            } else {
-                tr_str(&lang, "小程序", "Mini App")
-            };
-            let drag_payload = TabDragPayload {
-                source: TabDragSource::SidePanelMiniApp {
-                    instance_id: mid.clone(),
-                },
-                title: mtitle.clone(),
-                subtitle: crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
-                    mbot,
-                )
-                .map(|h| format!("@{h}"))
-                .unwrap_or_default(),
-                badge: tab_badge.to_string(),
-            };
-            let tab_icon = if is_plugin {
-                IconName::MarketplacePlug
-            } else {
-                IconName::HubAppStore
-            };
-            let tab_icon_color = if is_plugin {
-                if is_active {
-                    rgba(0x16A34AFF)
-                } else {
-                    rgba(0x16A34ABB)
-                }
-            } else if is_active {
-                ob.accent()
-            } else {
-                ob.text_muted()
-            };
-            let mtab_el = div()
-                .id(("openbot-sp-miniapp-tab", midx))
-                .cursor_pointer()
-                .h(px(if is_active { 32.0 } else { 28.0 }))
-                .max_w(px(196.0))
-                .min_w(px(92.0))
-                .px(px(8.0))
-                .mb(px(if is_active { 0.0 } else { 5.0 }))
-                .when(is_active, |el| {
-                    el.rounded_t(px(8.0))
-                        .bg(ob.bg_canvas())
-                        .border_t_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(ob.border_hairline())
-                })
-                .when(!is_active, |el| {
-                    el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(5.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_side_panel_miniapp_tab(mid_sel.clone(), cx);
-                }))
-                .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                    cx.new(|_| TabDragGhostView::from_payload(payload))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(tg_icon_rgba(tab_icon, 13.0, tab_icon_color))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    ob.text_primary()
-                                } else {
-                                    ob.text_secondary()
-                                })
-                                .child(mtitle.clone()),
-                        )
-                        .when(is_plugin, |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(4.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(0x16A34A22))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x16A34A))
-                                    .child(tr_str(&lang, "插件", "Plugin")),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id(("openbot-sp-miniapp-tab-close", midx))
-                        .cursor_pointer()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_side_panel_miniapp_tab(mid_close.clone(), cx);
-                            }),
-                        )
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::Close,
-                            10.0,
-                            ob.text_muted(),
-                        )),
-                );
-
-            if is_active {
-                tabs_row = tabs_row.child(
-                    div()
-                        .h_full()
-                        .flex()
-                        .items_end()
-                        .child(render_tab_concave_fillet(
-                            true,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
-                        ))
-                        .child(mtab_el)
-                        .child(render_tab_concave_fillet(
-                            false,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
-                        )),
-                );
-            } else {
-                tabs_row = tabs_row.child(mtab_el);
-            }
-        }
-
-        // Render custom workspace tabs (Page / Terminal / Presentation)
-        for (cidx, (cid, ckind, ctitle)) in custom_tabs.iter().enumerate() {
-            let is_active = !showing_bot && active_custom_id.as_deref() == Some(cid.as_str());
-            let cid_sel = cid.clone();
-            let cid_close = cid.clone();
-            let ctab_badge = match ckind {
-                WorkspaceCustomTabKind::Page => tr_str(&lang, "页面", "Page"),
-                WorkspaceCustomTabKind::Terminal => tr_str(&lang, "终端", "Terminal"),
-                WorkspaceCustomTabKind::Presentation => tr_str(&lang, "演示", "Deck"),
-            };
-            let drag_payload = TabDragPayload {
-                source: TabDragSource::SidePanelCustomTab {
-                    tab_id: cid.clone(),
-                },
-                title: ctitle.clone(),
-                subtitle: String::new(),
-                badge: ctab_badge.to_string(),
-            };
-            let ctab_el = div()
-                .id(("openbot-sp-custom-tab", cidx))
-                .cursor_pointer()
-                .h(px(if is_active { 32.0 } else { 28.0 }))
-                .max_w(px(154.0))
-                .min_w(px(84.0))
-                .px(px(8.0))
-                .mb(px(if is_active { 0.0 } else { 5.0 }))
-                .when(is_active, |el| {
-                    el.rounded_t(px(8.0))
-                        .bg(ob.bg_canvas())
-                        .border_t_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(ob.border_hairline())
-                })
-                .when(!is_active, |el| {
-                    el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(5.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_side_panel_custom_tab(cid_sel.clone(), cx);
-                }))
-                .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                    cx.new(|_| TabDragGhostView::from_payload(payload))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(openbot_stage_icon(
-                            ckind.stage_icon(),
-                            13.0,
-                            if is_active {
-                                ob.text_primary()
-                            } else {
-                                ob.text_muted()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    ob.text_primary()
-                                } else {
-                                    ob.text_secondary()
-                                })
-                                .child(ctitle.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(("openbot-sp-custom-tab-close", cidx))
-                        .cursor_pointer()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_side_panel_custom_tab(cid_close.clone(), cx);
-                            }),
-                        )
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::Close,
-                            10.0,
-                            ob.text_muted(),
-                        )),
-                );
-
-            if is_active {
-                tabs_row = tabs_row.child(
-                    div()
-                        .h_full()
-                        .flex()
-                        .items_end()
-                        .child(render_tab_concave_fillet(
-                            true,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
-                        ))
-                        .child(ctab_el)
-                        .child(render_tab_concave_fillet(
-                            false,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
-                        )),
-                );
-            } else {
-                tabs_row = tabs_row.child(ctab_el);
-            }
-        }
-
-        for (idx, pane) in open_tabs
+        for (vidx, item) in header_tabs[tab_win.start_idx..tab_win.end_idx]
             .iter()
-            .copied()
-            .take(hdr_layout.visible_tabs_count)
             .enumerate()
         {
-            if pane == SidePanelPaneKind::Browser && !browser_header_tabs.is_empty() {
-                let browser_tab_max_w = if maximized { 210.0 } else { 196.0 };
-                let rendered_tabs: Vec<(String, String, bool, bool, usize, String)> =
-                    if page_tabs_shown {
-                        browser_header_tabs
-                            .iter()
-                            .map(|(id, title, sel, loading, url)| {
-                                (id.clone(), title.clone(), *sel, *loading, 1, url.clone())
-                            })
-                            .collect()
+            let abs_idx = tab_win.start_idx + vidx;
+            let (is_active, tab_el): (bool, AnyElement) = match item {
+                UnifiedHeaderTab::MiniApp {
+                    id,
+                    title,
+                    bot_username,
+                    is_plugin,
+                    is_active,
+                } => {
+                    let is_active = *is_active;
+                    let is_plugin = *is_plugin;
+                    let mid_sel = id.clone();
+                    let mid_close = id.clone();
+                    let tab_badge = if is_plugin {
+                        tr_str(&lang, "插件", "Plugin")
                     } else {
-                        let active_entry = browser_header_tabs
-                            .iter()
-                            .find(|(_, _, sel, _, _)| *sel)
-                            .or_else(|| browser_header_tabs.first());
-                        active_entry
-                            .map(|(id, title, _, loading, url)| {
-                                vec![(
-                                    id.clone(),
-                                    title.clone(),
-                                    true,
-                                    *loading,
-                                    browser_header_tabs.len(),
-                                    url.clone(),
-                                )]
-                            })
-                            .unwrap_or_default()
+                        tr_str(&lang, "小程序", "Mini App")
                     };
-                for (bidx, (btab_id, btitle, bis_selected, bloading, grouped_count, burl)) in
-                    rendered_tabs.into_iter().enumerate()
-                {
-                    let is_active = !showing_bot
-                        && active_top == Some(SidePanelPaneKind::Browser)
-                        && bis_selected;
-                    let tid_open = btab_id.clone();
-                    let tid_close = btab_id.clone();
-                    let close_whole_pane = !page_tabs_shown;
                     let drag_payload = TabDragPayload {
-                        source: TabDragSource::SidePanelBrowserTab {
-                            tab_id: btab_id.clone(),
+                        source: TabDragSource::SidePanelMiniApp {
+                            instance_id: id.clone(),
                         },
-                        title: btitle.clone(),
-                        subtitle: browser_compact_host_label(&burl),
-                        badge: tr_str(&lang, "网页", "Web").to_string(),
+                        title: title.clone(),
+                        subtitle:
+                            crate::views::content_hub::app_store_view::sanitize_miniapp_bot_username(
+                                bot_username,
+                            )
+                            .map(|h| format!("@{h}"))
+                            .unwrap_or_default(),
+                        badge: tab_badge.to_string(),
                     };
-                    let btab_el = div()
-                        .id(("openbot-sp-browser-page-tab", bidx))
+                    let tab_icon = if is_plugin {
+                        IconName::MarketplacePlug
+                    } else {
+                        IconName::HubAppStore
+                    };
+                    let tab_icon_color = if is_plugin {
+                        if is_active {
+                            rgba(0x16A34AFF)
+                        } else {
+                            rgba(0x16A34ABB)
+                        }
+                    } else if is_active {
+                        ob.accent()
+                    } else {
+                        ob.text_muted()
+                    };
+                    let el = div()
+                        .id(("openbot-sp-miniapp-tab", abs_idx))
                         .cursor_pointer()
                         .h(px(if is_active { 32.0 } else { 28.0 }))
-                        .max_w(px(browser_tab_max_w))
-                        .min_w(px(92.0))
-                        .px(px(9.0))
+                        .w(px(tab_w))
+                        .flex_shrink_0()
+                        .px(px(8.0))
                         .mb(px(if is_active { 0.0 } else { 5.0 }))
                         .when(is_active, |el| {
                             el.rounded_t(px(8.0))
@@ -12738,7 +12969,241 @@ impl AppShell {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_side_panel_miniapp_tab(mid_sel.clone(), cx);
+                        }))
+                        .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                            cx.new(|_| TabDragGhostView::from_payload(payload))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(tg_icon_rgba(tab_icon, 13.0, tab_icon_color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active {
+                                            ob.text_primary()
+                                        } else {
+                                            ob.text_secondary()
+                                        })
+                                        .child(title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("openbot-sp-miniapp-tab-close", abs_idx))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .hover(|s| s.bg(ob.hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_side_panel_miniapp_tab(mid_close.clone(), cx);
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Close,
+                                    10.0,
+                                    ob.text_muted(),
+                                )),
+                        )
+                        .into_any_element();
+                    (is_active, el)
+                }
+                UnifiedHeaderTab::Custom {
+                    id,
+                    kind,
+                    title,
+                    is_active,
+                } => {
+                    let is_active = *is_active;
+                    let ckind = *kind;
+                    let cid_sel = id.clone();
+                    let cid_close = id.clone();
+                    let ctab_badge = match ckind {
+                        WorkspaceCustomTabKind::Page => tr_str(&lang, "页面", "Page"),
+                        WorkspaceCustomTabKind::Terminal => tr_str(&lang, "终端", "Terminal"),
+                        WorkspaceCustomTabKind::Presentation => tr_str(&lang, "演示", "Deck"),
+                    };
+                    let drag_payload = TabDragPayload {
+                        source: TabDragSource::SidePanelCustomTab {
+                            tab_id: id.clone(),
+                        },
+                        title: title.clone(),
+                        subtitle: String::new(),
+                        badge: ctab_badge.to_string(),
+                    };
+                    let el = div()
+                        .id(("openbot-sp-custom-tab", abs_idx))
+                        .cursor_pointer()
+                        .h(px(if is_active { 32.0 } else { 28.0 }))
+                        .w(px(tab_w))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .mb(px(if is_active { 0.0 } else { 5.0 }))
+                        .when(is_active, |el| {
+                            el.rounded_t(px(8.0))
+                                .bg(ob.bg_canvas())
+                                .border_t_1()
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(ob.border_hairline())
+                        })
+                        .when(!is_active, |el| {
+                            el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_side_panel_custom_tab(cid_sel.clone(), cx);
+                        }))
+                        .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                            cx.new(|_| TabDragGhostView::from_payload(payload))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(openbot_stage_icon(
+                                            ckind.stage_icon(),
+                                            13.0,
+                                            if is_active {
+                                                ob.text_primary()
+                                            } else {
+                                                ob.text_muted()
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active {
+                                            ob.text_primary()
+                                        } else {
+                                            ob.text_secondary()
+                                        })
+                                        .child(title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("openbot-sp-custom-tab-close", abs_idx))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .hover(|s| s.bg(ob.hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_side_panel_custom_tab(cid_close.clone(), cx);
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Close,
+                                    10.0,
+                                    ob.text_muted(),
+                                )),
+                        )
+                        .into_any_element();
+                    (is_active, el)
+                }
+                UnifiedHeaderTab::BrowserPage {
+                    tab_id,
+                    title,
+                    url,
+                    loading,
+                    grouped_count,
+                    close_whole_pane,
+                    is_active,
+                } => {
+                    let is_active = *is_active;
+                    let bloading = *loading;
+                    let grouped_count = *grouped_count;
+                    let close_whole_pane = *close_whole_pane;
+                    let tid_open = tab_id.clone();
+                    let tid_close = tab_id.clone();
+                    let drag_payload = TabDragPayload {
+                        source: TabDragSource::SidePanelBrowserTab {
+                            tab_id: tab_id.clone(),
+                        },
+                        title: title.clone(),
+                        subtitle: browser_compact_host_label(url),
+                        badge: tr_str(&lang, "网页", "Web").to_string(),
+                    };
+                    let el = div()
+                        .id(("openbot-sp-browser-page-tab", abs_idx))
+                        .cursor_pointer()
+                        .h(px(if is_active { 32.0 } else { 28.0 }))
+                        .w(px(tab_w))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .mb(px(if is_active { 0.0 } else { 5.0 }))
+                        .when(is_active, |el| {
+                            el.rounded_t(px(8.0))
+                                .bg(ob.bg_canvas())
+                                .border_t_1()
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(ob.border_hairline())
+                        })
+                        .when(!is_active, |el| {
+                            el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.bot_fusion.side_panel.active_browser_tab_id =
                                 Some(tid_open.clone());
@@ -12758,22 +13223,30 @@ impl AppShell {
                                 .min_w(px(0.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .child(crate::views::browser::openbot_browser_icon(
-                                    if bloading {
-                                        crate::views::browser::OpenBotBrowserIcon::LoaderSpin
-                                    } else {
-                                        crate::views::browser::OpenBotBrowserIcon::Globe2
-                                    },
-                                    13.0,
-                                    if is_active {
-                                        ob.text_primary()
-                                    } else {
-                                        ob.text_muted()
-                                    },
-                                ))
+                                .gap(px(5.0))
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(crate::views::browser::openbot_browser_icon(
+                                            if bloading {
+                                                crate::views::browser::OpenBotBrowserIcon::LoaderSpin
+                                            } else {
+                                                crate::views::browser::OpenBotBrowserIcon::Globe2
+                                            },
+                                            13.0,
+                                            if is_active {
+                                                ob.text_primary()
+                                            } else {
+                                                ob.text_muted()
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .truncate()
                                         .text_size(px(12.5))
                                         .font_weight(if is_active {
@@ -12786,7 +13259,7 @@ impl AppShell {
                                         } else {
                                             ob.text_secondary()
                                         })
-                                        .child(btitle),
+                                        .child(title.clone()),
                                 )
                                 .when(grouped_count > 1, |el| {
                                     el.child(
@@ -12808,8 +13281,9 @@ impl AppShell {
                         )
                         .child(
                             div()
-                                .id(("openbot-sp-browser-page-tab-close", bidx))
+                                .id(("openbot-sp-browser-page-tab-close", abs_idx))
                                 .cursor_pointer()
+                                .flex_shrink_0()
                                 .w(px(16.0))
                                 .h(px(16.0))
                                 .rounded_full()
@@ -12836,160 +13310,269 @@ impl AppShell {
                                     10.0,
                                     ob.text_muted(),
                                 )),
-                        );
-
-                    if is_active {
-                        tabs_row = tabs_row.child(
-                            div()
-                                .h_full()
-                                .flex()
-                                .items_end()
-                                .child(render_tab_concave_fillet(
-                                    true,
-                                    8.0,
-                                    ob.bg_canvas(),
-                                    ob.border_hairline(),
-                                ))
-                                .child(btab_el)
-                                .child(render_tab_concave_fillet(
-                                    false,
-                                    8.0,
-                                    ob.bg_canvas(),
-                                    ob.border_hairline(),
-                                )),
-                        );
-                    } else {
-                        tabs_row = tabs_row.child(btab_el);
-                    }
+                        )
+                        .into_any_element();
+                    (is_active, el)
                 }
-                continue;
-            }
-            let is_active = !showing_bot && active_top == Some(pane);
-            let tab_unavailable = self.bot_fusion.side_panel.is_tab_unavailable(pane.as_str())
-                || (pane == SidePanelPaneKind::Files && hdr_layout.unavailable_tab_flagged);
-            let label: String = if pane == SidePanelPaneKind::Tasks {
-                self.selected_background_watch_task()
-                    .map(|t| t.title.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| pane.localized_tab_label(target, is_zh).to_string())
-            } else {
-                pane.localized_tab_label(target, is_zh).to_string()
-            };
-            let tab_max_w = if pane == SidePanelPaneKind::Tasks {
-                210.0
-            } else {
-                140.0
-            };
-            let pane_drag_payload = TabDragPayload {
-                source: TabDragSource::SidePanelPane { pane },
-                title: label.clone(),
-                subtitle: String::new(),
-                badge: pane.localized_tab_label(target, is_zh).to_string(),
-            };
-            let tab_el = div()
-                .id(("openbot-sp-tab", idx))
-                .cursor_pointer()
-                .h(px(if is_active { 32.0 } else { 28.0 }))
-                .max_w(px(tab_max_w))
-                .min_w(px(76.0))
-                .px(px(8.0))
-                .mb(px(if is_active { 0.0 } else { 5.0 }))
-                .when(tab_unavailable, |el| el.opacity(0.55))
-                .when(is_active, |el| {
-                    el.rounded_t(px(8.0))
-                        .bg(ob.bg_canvas())
-                        .border_t_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(ob.border_hairline())
-                })
-                .when(!is_active, |el| {
-                    el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(5.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_unified_side_panel_pane(pane, cx);
-                }))
-                .on_drag(pane_drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
-                    cx.new(|_| TabDragGhostView::from_payload(payload))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
+                UnifiedHeaderTab::Pane {
+                    pane,
+                    label,
+                    unavailable,
+                    is_active,
+                } => {
+                    let pane = *pane;
+                    let is_active = *is_active;
+                    let tab_unavailable = *unavailable;
+                    let pane_drag_payload = TabDragPayload {
+                        source: TabDragSource::SidePanelPane { pane },
+                        title: label.clone(),
+                        subtitle: String::new(),
+                        badge: pane.localized_tab_label(target, is_zh).to_string(),
+                    };
+                    let el = div()
+                        .id(("openbot-sp-tab", abs_idx))
+                        .cursor_pointer()
+                        .h(px(if is_active { 32.0 } else { 28.0 }))
+                        .w(px(tab_w))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .mb(px(if is_active { 0.0 } else { 5.0 }))
+                        .when(tab_unavailable, |el| el.opacity(0.55))
+                        .when(is_active, |el| {
+                            el.rounded_t(px(8.0))
+                                .bg(ob.bg_canvas())
+                                .border_t_1()
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(ob.border_hairline())
+                        })
+                        .when(!is_active, |el| {
+                            el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
+                        })
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(px(5.0))
-                        .child(tg_icon_rgba(
-                            pane.icon(),
-                            13.0,
-                            if is_active {
-                                ob.text_primary()
-                            } else {
-                                ob.text_muted()
-                            },
-                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_unified_side_panel_pane(pane, cx);
+                        }))
+                        .on_drag(pane_drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                            cx.new(|_| TabDragGhostView::from_payload(payload))
+                        })
                         .child(
                             div()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    ob.text_primary()
-                                } else {
-                                    ob.text_secondary()
-                                })
-                                .child(label),
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(tg_icon_rgba(
+                                            pane.icon(),
+                                            13.0,
+                                            if is_active {
+                                                ob.text_primary()
+                                            } else {
+                                                ob.text_muted()
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active {
+                                            ob.text_primary()
+                                        } else {
+                                            ob.text_secondary()
+                                        })
+                                        .child(label.clone()),
+                                )
+                                .when(tab_unavailable, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(4.0))
+                                            .rounded(px(4.0))
+                                            .bg(ob.bg_control())
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.warning())
+                                            .child("!"),
+                                    )
+                                }),
                         )
-                        .when(tab_unavailable, |el| {
-                            el.child(
-                                div()
-                                    .px(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(ob.bg_control())
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ob.warning())
-                                    .child("!"),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id(("openbot-sp-tab-close", idx))
+                        .child(
+                            div()
+                                .id(("openbot-sp-tab-close", abs_idx))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .hover(|s| s.bg(ob.hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_unified_side_panel_tab(pane, cx);
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Close,
+                                    10.0,
+                                    ob.text_muted(),
+                                )),
+                        )
+                        .into_any_element();
+                    (is_active, el)
+                }
+                UnifiedHeaderTab::NewTab { is_active } => {
+                    let new_tab_active = *is_active;
+                    let el = div()
+                        .id("openbot-sp-new-tab-pill")
                         .cursor_pointer()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .hover(|s| s.bg(ob.hover()))
+                        .h(px(if new_tab_active { 32.0 } else { 28.0 }))
+                        .w(px(tab_w.clamp(96.0, 152.0)))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .mb(px(if new_tab_active { 0.0 } else { 5.0 }))
+                        .when(new_tab_active, |el| {
+                            el.rounded_t(px(8.0))
+                                .bg(ob.bg_canvas())
+                                .border_t_1()
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(ob.border_hairline())
+                        })
+                        .when(!new_tab_active, |el| {
+                            el.rounded(px(8.0))
+                                .bg(ob.bg_control())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                        })
                         .flex()
                         .items_center()
-                        .justify_center()
+                        .justify_between()
+                        .gap(px(5.0))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.close_unified_side_panel_tab(pane, cx);
+                                this.switch_full_view_to_tabs(cx);
                             }),
                         )
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::Close,
-                            10.0,
-                            ob.text_muted(),
-                        )),
-                );
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(openbot_stage_icon(
+                                            OpenBotStageIcon::Plus,
+                                            12.5,
+                                            if new_tab_active {
+                                                ob.text_secondary()
+                                            } else {
+                                                ob.text_muted()
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if new_tab_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if new_tab_active {
+                                            ob.text_primary()
+                                        } else {
+                                            ob.text_secondary()
+                                        })
+                                        .child(tr_str(&lang, "新标签页", "New Tab")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("openbot-sp-new-tab-close")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .hover(|s| s.bg(ob.hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(last_m) = this
+                                            .bot_fusion
+                                            .side_panel
+                                            .miniapp_tabs
+                                            .last()
+                                            .map(|t| t.instance_id.clone())
+                                        {
+                                            this.select_side_panel_miniapp_tab(last_m, cx);
+                                        } else if let Some(last_c) = this
+                                            .bot_fusion
+                                            .side_panel
+                                            .custom_tabs
+                                            .last()
+                                            .map(|t| t.id.clone())
+                                        {
+                                            this.select_side_panel_custom_tab(last_c, cx);
+                                        } else if let Some(last_p) =
+                                            this.bot_fusion.side_panel.open_tabs.last().copied()
+                                        {
+                                            this.open_unified_side_panel_pane(last_p, cx);
+                                        } else {
+                                            this.close_unified_side_panel(cx);
+                                        }
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Close,
+                                    10.0,
+                                    ob.text_muted(),
+                                )),
+                        )
+                        .into_any_element();
+                    (new_tab_active, el)
+                }
+            };
 
             if is_active {
                 tabs_row = tabs_row.child(
                     div()
                         .h_full()
+                        .flex_shrink_0()
                         .flex()
                         .items_end()
                         .child(render_tab_concave_fillet(
@@ -13011,164 +13594,49 @@ impl AppShell {
             }
         }
 
-        // "+ 新标签页" tab when on New Tab page (clickable to switch back from Bot in Full View, image_4.png)
-        if is_on_new_tab {
-            let new_tab_active = !showing_bot;
-            let new_tab_el = div()
-                .id("openbot-sp-new-tab-pill")
-                .cursor_pointer()
-                .h(px(if new_tab_active { 32.0 } else { 28.0 }))
-                .min_w(px(110.0))
-                .max_w(px(156.0))
-                .px(px(9.0))
-                .mb(px(if new_tab_active { 0.0 } else { 5.0 }))
-                .when(new_tab_active, |el| {
-                    el.rounded_t(px(8.0))
-                        .bg(ob.bg_canvas())
-                        .border_t_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(ob.border_hairline())
-                })
-                .when(!new_tab_active, |el| {
-                    el.rounded(px(8.0))
-                        .bg(ob.bg_control())
-                        .hover(|s| s.bg(ob.bg_control_hover()))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.switch_full_view_to_tabs(cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::Plus,
-                            12.5,
-                            if new_tab_active {
-                                ob.text_secondary()
-                            } else {
-                                ob.text_muted()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(if new_tab_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if new_tab_active {
-                                    ob.text_primary()
-                                } else {
-                                    ob.text_secondary()
-                                })
-                                .child(tr_str(&lang, "新标签页", "New Tab")),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("openbot-sp-new-tab-close")
-                        .cursor_pointer()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(last_m) = this
-                                    .bot_fusion
-                                    .side_panel
-                                    .miniapp_tabs
-                                    .last()
-                                    .map(|t| t.instance_id.clone())
-                                {
-                                    this.select_side_panel_miniapp_tab(last_m, cx);
-                                } else if let Some(last_c) = this
-                                    .bot_fusion
-                                    .side_panel
-                                    .custom_tabs
-                                    .last()
-                                    .map(|t| t.id.clone())
-                                {
-                                    this.select_side_panel_custom_tab(last_c, cx);
-                                } else if let Some(last_p) =
-                                    this.bot_fusion.side_panel.open_tabs.last().copied()
-                                {
-                                    this.open_unified_side_panel_pane(last_p, cx);
-                                } else {
-                                    this.close_unified_side_panel(cx);
-                                }
-                            }),
-                        )
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::Close,
-                            10.0,
-                            ob.text_muted(),
-                        )),
-                );
-            if new_tab_active {
-                tabs_row = tabs_row.child(
-                    div()
-                        .h_full()
-                        .flex()
-                        .items_end()
-                        .child(render_tab_concave_fillet(
-                            true,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
-                        ))
-                        .child(new_tab_el)
-                        .child(render_tab_concave_fillet(
-                            false,
-                            8.0,
-                            ob.bg_canvas(),
-                            ob.border_hairline(),
-                        )),
-                );
-            } else {
-                tabs_row = tabs_row.child(new_tab_el);
-            }
-        }
-
-        if hdr_layout.overflow_chevron_visible {
+        // Clickable overflow switcher pill (`▾ +N`) sits immediately after visible tabs (never clipped).
+        if show_overflow_pill {
             tabs_row = tabs_row.child(
                 div()
                     .id("openbot-sp-hdr-overflow-chevron")
-                    .h(px(24.0))
+                    .cursor_pointer()
+                    .h(px(26.0))
                     .px(px(6.0))
                     .mb(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(ob.bg_control())
+                    .ml(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(if overflow_open {
+                        ob.bg_control_hover()
+                    } else {
+                        ob.bg_control()
+                    })
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .gap(px(2.0))
                     .text_size(px(11.0))
-                    .text_color(ob.text_muted())
-                    .child(format!("▾ +{}", hdr_layout.hidden_tabs_count)),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bot_fusion.side_panel.tab_overflow_menu_open =
+                                !this.bot_fusion.side_panel.tab_overflow_menu_open;
+                            this.bot_fusion.side_panel.add_menu_open = false;
+                            this.bot_fusion.side_panel.more_menu_open = false;
+                            this.bot_fusion.side_panel.browser_page_menu_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("▾ +{}", tab_win.hidden_count)),
             );
         }
 
-        // Native browser `+` button sits immediately next to the last tab (图1 & 图3)
+        // Native browser `+` button sits immediately next to the visible tabs and is NEVER clipped.
         tabs_row = tabs_row.child(
             div()
                 .id("openbot-sp-hdr-add")
@@ -13192,6 +13660,7 @@ impl AppShell {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
+                        this.bot_fusion.side_panel.tab_overflow_menu_open = false;
                         if this.bot_fusion.side_panel.full_view_showing_bot {
                             this.open_unified_side_panel_new_tab(cx);
                         } else if this.bot_fusion.side_panel.is_on_new_tab() {
@@ -13216,9 +13685,247 @@ impl AppShell {
         tabs_row = tabs_row.child(
             div()
                 .flex_1()
+                .min_w(px(0.0))
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         );
+
+        let overflow_menu_popover = (overflow_open && !header_tabs.is_empty()).then(|| {
+            let mut list = div()
+                .id("openbot-sp-overflow-menu")
+                .w(px(248.0))
+                .max_h(px(340.0))
+                .p(px(4.0))
+                .rounded(px(10.0))
+                .bg(ob.bg_surface())
+                .border_1()
+                .border_color(ob.border_strong_hairline())
+                .shadow_lg()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_muted())
+                        .child(if is_zh {
+                            format!("全部已打开标签页 ({})", real_open_tabs_count)
+                        } else {
+                            format!("All Open Tabs ({})", real_open_tabs_count)
+                        }),
+                );
+
+            for (oidx, item) in header_tabs.iter().enumerate() {
+                if !item.is_real_tab() {
+                    continue;
+                }
+                let is_active = item.is_active();
+                let (row_title, row_badge, icon_el): (String, &'static str, AnyElement) =
+                    match item {
+                        UnifiedHeaderTab::MiniApp {
+                            title, is_plugin, ..
+                        } => {
+                            let ic = if *is_plugin {
+                                tg_icon_rgba(IconName::MarketplacePlug, 13.0, rgba(0x16A34AFF))
+                                    .into_any_element()
+                            } else {
+                                tg_icon_rgba(IconName::HubAppStore, 13.0, ob.accent())
+                                    .into_any_element()
+                            };
+                            let badge = if *is_plugin {
+                                tr_str(&lang, "插件", "Plugin")
+                            } else {
+                                tr_str(&lang, "小程序", "Mini App")
+                            };
+                            (title.clone(), badge, ic)
+                        }
+                        UnifiedHeaderTab::Custom { kind, title, .. } => {
+                            let badge = match kind {
+                                WorkspaceCustomTabKind::Page => tr_str(&lang, "页面", "Page"),
+                                WorkspaceCustomTabKind::Terminal => {
+                                    tr_str(&lang, "终端", "Terminal")
+                                }
+                                WorkspaceCustomTabKind::Presentation => {
+                                    tr_str(&lang, "演示", "Deck")
+                                }
+                            };
+                            (
+                                title.clone(),
+                                badge,
+                                openbot_stage_icon(kind.stage_icon(), 13.0, ob.text_muted())
+                                    .into_any_element(),
+                            )
+                        }
+                        UnifiedHeaderTab::BrowserPage { title, .. } => (
+                            title.clone(),
+                            tr_str(&lang, "网页", "Web"),
+                            crate::views::browser::openbot_browser_icon(
+                                crate::views::browser::OpenBotBrowserIcon::Globe2,
+                                13.0,
+                                ob.text_muted(),
+                            )
+                            .into_any_element(),
+                        ),
+                        UnifiedHeaderTab::Pane { pane, label, .. } => (
+                            label.clone(),
+                            tr_str(&lang, "面板", "Pane"),
+                            tg_icon_rgba(pane.icon(), 13.0, ob.text_muted()).into_any_element(),
+                        ),
+                        UnifiedHeaderTab::NewTab { .. } => continue,
+                    };
+
+                let item_select = item.clone();
+                let item_close = item.clone();
+                list = list.child(
+                    div()
+                        .id(("openbot-sp-overflow-item", oidx))
+                        .cursor_pointer()
+                        .h(px(32.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(if is_active {
+                            ob.bg_control_hover()
+                        } else {
+                            Rgba::default()
+                        })
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bot_fusion.side_panel.tab_overflow_menu_open = false;
+                                match &item_select {
+                                    UnifiedHeaderTab::MiniApp { id, .. } => {
+                                        this.select_side_panel_miniapp_tab(id.clone(), cx);
+                                    }
+                                    UnifiedHeaderTab::Custom { id, .. } => {
+                                        this.select_side_panel_custom_tab(id.clone(), cx);
+                                    }
+                                    UnifiedHeaderTab::BrowserPage { tab_id, .. } => {
+                                        this.bot_fusion.side_panel.active_browser_tab_id =
+                                            Some(tab_id.clone());
+                                        this.open_unified_side_panel_pane(
+                                            SidePanelPaneKind::Browser,
+                                            cx,
+                                        );
+                                        let bw = this.ensure_browser_workspace_background(cx);
+                                        bw.update(cx, |w, wcx| {
+                                            w.activate_tab(tab_id, wcx);
+                                        });
+                                        this.sync_side_browser_pane_from_workspace(cx);
+                                    }
+                                    UnifiedHeaderTab::Pane { pane, .. } => {
+                                        this.open_unified_side_panel_pane(*pane, cx);
+                                    }
+                                    UnifiedHeaderTab::NewTab { .. } => {}
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().flex_shrink_0().flex().items_center().child(icon_el))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(ob.text_primary())
+                                        .child(row_title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(ob.bg_control())
+                                        .text_size(px(10.0))
+                                        .text_color(ob.text_muted())
+                                        .child(row_badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("openbot-sp-overflow-close", oidx))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded_full()
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        match &item_close {
+                                            UnifiedHeaderTab::MiniApp { id, .. } => {
+                                                this.close_side_panel_miniapp_tab(id.clone(), cx);
+                                            }
+                                            UnifiedHeaderTab::Custom { id, .. } => {
+                                                this.close_side_panel_custom_tab(id.clone(), cx);
+                                            }
+                                            UnifiedHeaderTab::BrowserPage {
+                                                tab_id,
+                                                close_whole_pane,
+                                                ..
+                                            } => {
+                                                if *close_whole_pane {
+                                                    this.close_unified_side_panel_tab(
+                                                        SidePanelPaneKind::Browser,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.close_side_panel_browser_tab(tab_id, cx);
+                                                }
+                                            }
+                                            UnifiedHeaderTab::Pane { pane, .. } => {
+                                                this.close_unified_side_panel_tab(*pane, cx);
+                                            }
+                                            UnifiedHeaderTab::NewTab { .. } => {}
+                                        }
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Close,
+                                    10.0,
+                                    ob.text_muted(),
+                                )),
+                        ),
+                );
+            }
+
+            deferred(
+                div()
+                    .absolute()
+                    .top(px(36.0))
+                    .right(px(72.0))
+                    .occlude()
+                    .child(list),
+            )
+            .with_priority(92)
+        });
 
         let add_menu_popover = add_open.then(|| {
             let mut menu = div()
@@ -13318,13 +14025,9 @@ impl AppShell {
         });
 
         let more_menu_popover = more_open.then(|| {
-            let split_pane = match active_top {
-                Some(SidePanelPaneKind::Files) => SidePanelPaneKind::Threads,
-                _ => SidePanelPaneKind::Files,
-            };
             let mut menu = div()
                 .id("openbot-sp-more-menu")
-                .w(px(210.0))
+                .w(px(232.0))
                 .p(px(4.0))
                 .rounded(px(10.0))
                 .bg(ob.bg_surface())
@@ -13417,31 +14120,72 @@ impl AppShell {
                             .bg(ob.border_hairline()),
                     );
             }
+
+            // Self-explanatory vertical split section ("上下分屏 · 同时查看两个面板")
+            menu = menu.child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(3.0))
+                    .pb(px(2.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_muted())
+                    .child(tr_str(
+                        &lang,
+                        "上下分屏 · 同时查看两个面板",
+                        "Split View · View two panes",
+                    )),
+            );
+
             if !has_split {
-                menu = menu.child(
-                    div()
-                        .id("openbot-sp-more-split-down")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.5))
-                        .text_color(ob.text_primary())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.split_unified_side_panel_down(split_pane, cx);
+                let split_candidates: [SidePanelPaneKind; 3] = [
+                    SidePanelPaneKind::Files,
+                    SidePanelPaneKind::Browser,
+                    SidePanelPaneKind::Threads,
+                ];
+                let mut added_primary_id = false;
+                for pane_opt in split_candidates {
+                    if active_top == Some(pane_opt) {
+                        continue;
+                    }
+                    let row_id = if !added_primary_id {
+                        added_primary_id = true;
+                        SharedString::from("openbot-sp-more-split-down")
+                    } else {
+                        SharedString::from(format!("openbot-sp-more-split-{}", pane_opt.as_str()))
+                    };
+                    let pane_title = pane_opt.localized_tab_label(target, is_zh);
+                    menu = menu.child(
+                        div()
+                            .id(row_id)
+                            .cursor_pointer()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(12.5))
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.split_unified_side_panel_down(pane_opt, cx);
+                                }),
+                            )
+                            .child(tg_icon_rgba(pane_opt.icon(), 13.0, ob.text_muted()))
+                            .child(if is_zh {
+                                format!("下方分屏打开 · {pane_title}")
+                            } else {
+                                format!("Split below · {pane_title}")
                             }),
-                        )
-                        .child(tr_str(&lang, "向下拆分", "Split down")),
-                );
+                    );
+                }
             } else {
-                menu = menu
-                    .child(
+                if active_top.is_some() {
+                    menu = menu.child(
                         div()
                             .id("openbot-sp-more-swap-split")
                             .cursor_pointer()
@@ -13451,6 +14195,7 @@ impl AppShell {
                             .hover(|s| s.bg(ob.hover()))
                             .flex()
                             .items_center()
+                            .gap(px(8.0))
                             .text_size(px(12.5))
                             .text_color(ob.text_primary())
                             .on_mouse_down(
@@ -13467,35 +14212,17 @@ impl AppShell {
                                     cx.notify();
                                 }),
                             )
-                            .child(tr_str(&lang, "上下互换分组", "Swap split panes")),
-                    )
-                    .child(
-                        div()
-                            .id("openbot-sp-more-close-split")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.5))
-                            .text_color(ob.text_primary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.bot_fusion.side_panel.more_menu_open = false;
-                                    this.close_unified_side_panel_split(cx);
-                                }),
-                            )
-                            .child(tr_str(&lang, "关闭下方拆分", "Close lower split")),
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Shuffle,
+                                13.0,
+                                ob.text_muted(),
+                            ))
+                            .child(tr_str(&lang, "上下互换分屏", "Swap top & bottom panes")),
                     );
-            }
-            if has_tabs {
+                }
                 menu = menu.child(
                     div()
-                        .id("openbot-sp-more-launcher")
+                        .id("openbot-sp-more-close-split")
                         .cursor_pointer()
                         .h(px(30.0))
                         .px(px(8.0))
@@ -13503,17 +14230,126 @@ impl AppShell {
                         .hover(|s| s.bg(ob.hover()))
                         .flex()
                         .items_center()
+                        .gap(px(8.0))
                         .text_size(px(12.5))
-                        .text_color(ob.text_secondary())
+                        .text_color(ob.text_primary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_unified_side_panel_launcher(cx);
+                                this.bot_fusion.side_panel.more_menu_open = false;
+                                this.close_unified_side_panel_split(cx);
                             }),
                         )
-                        .child(tr_str(&lang, "返回启动页", "Show launcher")),
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            12.0,
+                            ob.text_muted(),
+                        ))
+                        .child(tr_str(&lang, "关闭下方分屏", "Close lower split")),
                 );
+            }
+
+            if has_tabs {
+                menu = menu
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .my(px(3.0))
+                            .bg(ob.border_hairline()),
+                    )
+                    .child(
+                        div()
+                            .id("openbot-sp-more-launcher")
+                            .cursor_pointer()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(12.5))
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_unified_side_panel_launcher(cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Plus,
+                                13.0,
+                                ob.text_muted(),
+                            ))
+                            .child(tr_str(
+                                &lang,
+                                "打开启动页（保留标签页）",
+                                "Open launcher (keep tabs)",
+                            )),
+                    );
+
+                if real_open_tabs_count > 1 && !is_on_new_tab {
+                    menu = menu.child(
+                        div()
+                            .id("openbot-sp-more-close-other-tabs")
+                            .cursor_pointer()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(12.5))
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_other_unified_side_panel_tabs(cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Close,
+                                12.0,
+                                ob.text_muted(),
+                            ))
+                            .child(tr_str(&lang, "关闭其他标签页", "Close other tabs")),
+                    );
+                }
+
+                if real_open_tabs_count > 0 {
+                    menu = menu.child(
+                        div()
+                            .id("openbot-sp-more-close-all-tabs")
+                            .cursor_pointer()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(12.5))
+                            .text_color(rgb(0xEF4444))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_all_unified_side_panel_tabs(cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Trash,
+                                12.5,
+                                rgb(0xEF4444).into(),
+                            ))
+                            .child(tr_str(&lang, "关闭全部标签页", "Close all tabs")),
+                    );
+                }
             }
             deferred(
                 div()
@@ -13660,7 +14496,7 @@ impl AppShell {
                 .cursor_pointer()
                 .h(px(if showing_bot { 32.0 } else { 28.0 }))
                 .px(px(9.0))
-                .mb(px(if showing_bot { 0.0 } else { 0.0 }))
+                .mb(px(0.0))
                 .when(showing_bot, |el| {
                     el.rounded_t(px(8.0))
                         .bg(ob.bg_canvas())
@@ -13747,18 +14583,6 @@ impl AppShell {
             );
         }
 
-        let show_hdr_more = has_tabs
-            && !maximized
-            && !(active_top == Some(SidePanelPaneKind::Browser)
-                && active_custom_id.is_none()
-                && !is_on_new_tab);
-        let feed_is_active_top = !showing_bot
-            && active_top == Some(SidePanelPaneKind::Feed)
-            && active_custom_id.is_none()
-            && self.bot_fusion.side_panel.active_miniapp_tab_id.is_none();
-        let show_hdr_feed_quick = !feed_is_active_top;
-        let feed_unread_count = self.apple_sidebar.read(cx).community_unread_count;
-
         slot.child(tabs_row)
             .child(
                 div()
@@ -13766,55 +14590,6 @@ impl AppShell {
                     .items_center()
                     .gap(px(3.0))
                     .flex_shrink_0()
-                    .when(show_hdr_feed_quick, |acts| {
-                        acts.child(
-                            div()
-                                .id("openbot-sp-hdr-feed-quick")
-                                .relative()
-                                .cursor_pointer()
-                                .h(px(26.0))
-                                .px(px(7.0))
-                                .rounded(px(7.0))
-                                .bg(ob.bg_control())
-                                .border_1()
-                                .border_color(ob.border_hairline())
-                                .hover(|s| s.bg(ob.bg_control_hover()))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.open_unified_side_panel_pane(
-                                            SidePanelPaneKind::Feed,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Sparkles,
-                                    12.5,
-                                    ob.text_secondary(),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ob.text_primary())
-                                        .child(tr_str(&lang, "动态", "Feed")),
-                                )
-                                .when(feed_unread_count > 0, |pill| {
-                                    pill.child(
-                                        div()
-                                            .w(px(5.0))
-                                            .h(px(5.0))
-                                            .rounded_full()
-                                            .bg(ob.accent()),
-                                    )
-                                }),
-                        )
-                    })
                     .when(show_hdr_more, |acts| {
                         acts.child(
                             div()
@@ -13839,6 +14614,8 @@ impl AppShell {
                                         this.bot_fusion.side_panel.more_menu_open =
                                             !this.bot_fusion.side_panel.more_menu_open;
                                         this.bot_fusion.side_panel.add_menu_open = false;
+                                        this.bot_fusion.side_panel.tab_overflow_menu_open = false;
+                                        this.bot_fusion.side_panel.browser_page_menu_open = false;
                                         cx.notify();
                                     }),
                                 )
@@ -13942,6 +14719,7 @@ impl AppShell {
                     }),
             )
             .when_some(full_view_tooltip, |el, tip| el.child(tip))
+            .when_some(overflow_menu_popover, |el, pop| el.child(pop))
             .when_some(add_menu_popover, |el, pop| el.child(pop))
             .when_some(more_menu_popover, |el, pop| el.child(pop))
             .into_any_element()
@@ -14133,10 +14911,7 @@ impl AppShell {
                 });
                 is_wk && not_occluded && has_tab
             });
-            has_owned_live_tab
-                && !self.bot_fusion.side_panel.browser_page_menu_open
-                && !self.bot_fusion.side_panel.add_menu_open
-                && !self.bot_fusion.side_panel.more_menu_open
+            has_owned_live_tab && !self.bot_fusion.side_panel.any_dropdown_open()
         } else {
             false
         };
@@ -14152,9 +14927,7 @@ impl AppShell {
                     dock_mode: self.bot_fusion.side_panel.full_view_bot_dock_mode,
                     active_surface_is_live_wkwebview,
                     occluded_by_shell: native_bot_dock_occluded
-                        || self.bot_fusion.side_panel.add_menu_open
-                        || self.bot_fusion.side_panel.more_menu_open
-                        || self.bot_fusion.side_panel.browser_page_menu_open
+                        || self.bot_fusion.side_panel.any_dropdown_open()
                         || cx.has_active_drag()
                         || self.floating_tabs.resizing_window.is_some(),
                 },
@@ -14166,60 +14939,127 @@ impl AppShell {
             && is_macos_live
             && self.bot_fusion.side_panel.full_view_bot_dock_mode
                 == FullViewBotDockMode::ComposerBar;
-        let content_area: AnyElement = if let Some(mtab) = active_miniapp_tab {
-            if reserve_miniapp_bottom_composer {
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .h_full()
-                    .pb(px(76.0))
-                    .bg(ob.bg_canvas())
-                    .flex()
-                    .flex_col()
-                    .child(mtab.webview.clone())
-                    .into_any_element()
-            } else {
-                mtab.webview.clone().into_any_element()
-            }
-        } else if let Some(ctab) = active_custom_tab {
-            self.render_side_panel_custom_tab_body(
-                &ctab,
-                clamped_w,
-                panel_height_px,
-                pal,
-                &lang,
-                cx,
-            )
-        } else if active_top.is_none() && bottom_pane.is_none() {
+        let top_surface_is_pane = active_miniapp_tab.is_none()
+            && active_custom_tab.is_none()
+            && active_top.is_some();
+        let content_area: AnyElement = if active_miniapp_tab.is_none()
+            && active_custom_tab.is_none()
+            && active_top.is_none()
+            && bottom_pane.is_none()
+        {
             self.render_side_panel_new_tab_page(maximized, clamped_w, pal, &lang, cx)
         } else {
-            let top_kind = active_top.unwrap_or(SidePanelPaneKind::Settings);
-            let top_body = self.render_unified_side_pane_body(top_kind, maximized, pal, &lang, cx);
-
-            let mut split_col = div()
-                .flex_1()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .child(
+            let top_body: AnyElement = if let Some(mtab) = active_miniapp_tab {
+                if reserve_miniapp_bottom_composer && bottom_pane.is_none() {
                     div()
                         .flex_1()
-                        .min_h(px(sp_layout.main_group_height_px.min(SIDE_MAIN_GROUP_MIN)))
+                        .min_h(px(0.0))
                         .w_full()
-                        .overflow_hidden()
+                        .h_full()
+                        .pb(px(76.0))
+                        .bg(ob.bg_canvas())
                         .flex()
                         .flex_col()
-                        .child(top_body),
-                );
+                        .child(mtab.webview.clone())
+                        .into_any_element()
+                } else {
+                    mtab.webview.clone().into_any_element()
+                }
+            } else if let Some(ctab) = active_custom_tab {
+                self.render_side_panel_custom_tab_body(
+                    &ctab,
+                    clamped_w,
+                    if bottom_pane.is_some() {
+                        sp_layout.main_group_height_px
+                    } else {
+                        panel_height_px
+                    },
+                    pal,
+                    &lang,
+                    cx,
+                )
+            } else {
+                let top_kind = active_top.unwrap_or(SidePanelPaneKind::Settings);
+                self.render_unified_side_pane_body(
+                    top_kind,
+                    maximized && bottom_pane.is_none(),
+                    pal,
+                    &lang,
+                    cx,
+                )
+            };
 
             if let Some(bot_kind) = bottom_pane {
                 let bot_body = self.render_unified_side_pane_body(bot_kind, false, pal, &lang, cx);
                 let bot_label = bot_kind.localized_tab_label(target, is_zh);
                 let lower_h = sp_layout.lower_split_height_px;
-                split_col = split_col
+                let quick_switch_panes: [SidePanelPaneKind; 3] = [
+                    SidePanelPaneKind::Files,
+                    SidePanelPaneKind::Browser,
+                    SidePanelPaneKind::Threads,
+                ];
+                let mut switcher_row = div().flex().items_center().gap(px(3.0));
+                for qp in quick_switch_panes {
+                    if top_surface_is_pane && active_top == Some(qp) {
+                        continue;
+                    }
+                    let is_cur = bot_kind == qp;
+                    let qp_lbl = qp.localized_tab_label(target, is_zh);
+                    switcher_row = switcher_row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "openbot-sp-lower-switch-{}",
+                                qp.as_str()
+                            )))
+                            .cursor_pointer()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if is_cur {
+                                ob.bg_control_hover()
+                            } else {
+                                Rgba::default()
+                            })
+                            .hover(|s| s.bg(ob.hover()))
+                            .text_size(px(11.0))
+                            .font_weight(if is_cur {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_cur {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_unified_side_panel_split_pane(qp, cx);
+                                }),
+                            )
+                            .child(qp_lbl),
+                    );
+                }
+
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(sp_layout.main_group_height_px.min(SIDE_MAIN_GROUP_MIN)))
+                            .w_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(top_body),
+                    )
                     .child(
                         div()
                             .id("openbot-sp-split-divider")
@@ -14263,11 +15103,25 @@ impl AppShell {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(ob.bg_control())
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ob.text_muted())
+                                                    .child(tr_str(&lang, "分屏", "Split")),
+                                            )
                                             .child(tg_icon_rgba(
                                                 bot_kind.icon(),
                                                 13.5,
@@ -14275,7 +15129,8 @@ impl AppShell {
                                             ))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .truncate()
+                                                    .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(ob.text_primary())
                                                     .child(bot_label),
@@ -14286,33 +15141,37 @@ impl AppShell {
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .id("openbot-sp-lower-move-up")
-                                                    .cursor_pointer()
-                                                    .px(px(6.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(5.0))
-                                                    .hover(|s| s.bg(ob.hover()))
-                                                    .text_size(px(11.0))
-                                                    .text_color(ob.text_muted())
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.bot_fusion
-                                                                .side_panel
-                                                                .swap_split_panes();
-                                                            if this.is_side_panel_browser_visible()
-                                                            {
-                                                                this.notify_browser_surface_view_transition(cx);
-                                                            }
-                                                            this.sync_unified_side_panel_flags(cx);
-                                                            this.persist_workspace_tab_session_now(cx);
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .child("↑"),
-                                            )
+                                            .flex_shrink_0()
+                                            .child(switcher_row)
+                                            .when(top_surface_is_pane, |acts| {
+                                                acts.child(
+                                                    div()
+                                                        .id("openbot-sp-lower-move-up")
+                                                        .cursor_pointer()
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .hover(|s| s.bg(ob.hover()))
+                                                        .text_size(px(11.0))
+                                                        .text_color(ob.text_muted())
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.bot_fusion
+                                                                    .side_panel
+                                                                    .swap_split_panes();
+                                                                if this.is_side_panel_browser_visible()
+                                                                {
+                                                                    this.notify_browser_surface_view_transition(cx);
+                                                                }
+                                                                this.sync_unified_side_panel_flags(cx);
+                                                                this.persist_workspace_tab_session_now(cx);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("↑"),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id("openbot-sp-lower-close")
@@ -14348,9 +15207,11 @@ impl AppShell {
                                     .flex_col()
                                     .child(bot_body),
                             ),
-                    );
+                    )
+                    .into_any_element()
+            } else {
+                top_body
             }
-            split_col.into_any_element()
         };
 
         let floating_bot_dock = maximized.then(|| {
@@ -16940,6 +17801,7 @@ impl AppShell {
                                     !this.bot_fusion.side_panel.browser_page_menu_open;
                                 this.bot_fusion.side_panel.add_menu_open = false;
                                 this.bot_fusion.side_panel.more_menu_open = false;
+                                this.bot_fusion.side_panel.tab_overflow_menu_open = false;
                                 cx.notify();
                             }),
                         )
@@ -17017,8 +17879,7 @@ impl AppShell {
                         let side_panel_occluded = bw.read(cx).is_side_panel_occluded();
                         let wk_last_error = bw.read(cx).last_error.clone();
                         let side_popover_covering = page_menu_open
-                            || self.bot_fusion.side_panel.add_menu_open
-                            || self.bot_fusion.side_panel.more_menu_open
+                            || self.bot_fusion.side_panel.any_dropdown_open()
                             || side_panel_occluded
                             || cx.has_active_drag()
                             || self.floating_tabs.resizing_window.is_some()
@@ -17598,12 +18459,16 @@ impl AppShell {
                                         );
                                     }),
                                 )
-                                .child(crate::views::browser::openbot_browser_icon(
-                                    crate::views::browser::OpenBotBrowserIcon::Maximize2,
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::FileText,
                                     13.0,
                                     ob.text_muted(),
                                 ))
-                                .child(tr_str(lang, "向下拆分", "Split down")),
+                                .child(tr_str(
+                                    lang,
+                                    "下方分屏打开 · 文件",
+                                    "Split below · Files",
+                                )),
                         );
                     }
 
@@ -21286,5 +22151,104 @@ mod tests {
             normalize_memory_dedup_key("  Prefers   Rust\tAnd\nGPUI  "),
             "prefers rust and gpui"
         );
+    }
+
+    #[std::prelude::v1::test]
+    fn visible_tab_window_keeps_active_tab_and_prevents_crushing_on_overflow() {
+        // 5 tabs in a 240px available strip with [96px..176px] tab widths:
+        // must show a readable window containing active index 3 and report exact hidden_count.
+        let win = compute_visible_tab_window(5, Some(3), 240.0, 176.0, 96.0);
+        assert!(
+            win.end_idx > win.start_idx,
+            "at least one tab must remain visible"
+        );
+        assert!(
+            win.end_idx - win.start_idx < 5,
+            "overflow must hide excess tabs instead of crushing to 1 char"
+        );
+        assert!(
+            win.tab_width_px >= 96.0,
+            "visible tab width must stay readable (>= 96px), got {}",
+            win.tab_width_px
+        );
+        assert!(
+            win.start_idx <= 3 && 3 < win.end_idx,
+            "active tab index 3 must remain inside visible window [{}, {})",
+            win.start_idx,
+            win.end_idx
+        );
+        assert_eq!(win.hidden_count, 5 - (win.end_idx - win.start_idx));
+
+        // Plenty of width -> all 4 tabs visible with zero overflow
+        let wide = compute_visible_tab_window(4, Some(1), 800.0, 176.0, 96.0);
+        assert_eq!(wide.start_idx, 0);
+        assert_eq!(wide.end_idx, 4);
+        assert_eq!(wide.hidden_count, 0);
+    }
+
+    #[std::prelude::v1::test]
+    fn return_to_launcher_preserves_open_tabs_while_close_all_tabs_clears_them() {
+        let mut sp = OpenBotRightSidePanelState::default();
+        sp.open_pane(SidePanelPaneKind::Files);
+        sp.open_pane(SidePanelPaneKind::Browser);
+        sp.browser_tab_ids.push("br-tab-1".to_string());
+        sp.active_browser_tab_id = Some("br-tab-1".to_string());
+        sp.open_custom_tab_with_id(
+            "custom-1".to_string(),
+            1,
+            WorkspaceCustomTabKind::Page,
+            true,
+            String::new(),
+        );
+        sp.active_miniapp_tab_id = Some("app-1".to_string());
+
+        // Returning to launcher must be non-destructive: all tabs stay open!
+        sp.return_to_launcher();
+        assert!(sp.is_on_new_tab());
+        assert_eq!(sp.open_tabs.len(), 2);
+        assert_eq!(sp.custom_tabs.len(), 1);
+        assert_eq!(sp.browser_tab_ids, vec!["br-tab-1".to_string()]);
+        assert_eq!(sp.active_miniapp_tab_id, None);
+        assert_eq!(sp.active_custom_tab_id, None);
+        assert_eq!(sp.active_top_tab, None);
+
+        // Explicit close_all_tabs clears everything and shows launcher.
+        sp.close_all_tabs();
+        assert!(sp.is_on_new_tab());
+        assert!(sp.open_tabs.is_empty());
+        assert!(sp.custom_tabs.is_empty());
+        assert!(sp.miniapp_tabs.is_empty());
+        assert!(sp.browser_tab_ids.is_empty());
+    }
+
+    #[std::prelude::v1::test]
+    fn split_down_preserves_active_miniapp_and_custom_tabs() {
+        let mut sp = OpenBotRightSidePanelState::default();
+        sp.state.open = true;
+        sp.active_top_tab = None;
+        sp.active_custom_tab_id = None;
+        sp.active_miniapp_tab_id = Some("plugin-1".to_string());
+        assert!(sp.has_active_top_surface());
+
+        // Vertical split below an active MiniApp/Plugin tab keeps the plugin on top!
+        assert!(sp.try_split_down(SidePanelPaneKind::Files));
+        assert_eq!(sp.active_miniapp_tab_id.as_deref(), Some("plugin-1"));
+        assert_eq!(sp.split_bottom_pane, Some(SidePanelPaneKind::Files));
+
+        // Switching the lower split pane keeps the plugin on top!
+        sp.set_split_bottom_pane(SidePanelPaneKind::Browser);
+        assert_eq!(sp.active_miniapp_tab_id.as_deref(), Some("plugin-1"));
+        assert_eq!(sp.split_bottom_pane, Some(SidePanelPaneKind::Browser));
+
+        // Switching to a Custom tab preserves the split cleanly too.
+        sp.open_custom_tab_with_id(
+            "note-1".to_string(),
+            2,
+            WorkspaceCustomTabKind::Page,
+            false,
+            String::new(),
+        );
+        assert_eq!(sp.active_custom_tab_id.as_deref(), Some("note-1"));
+        assert_eq!(sp.split_bottom_pane, Some(SidePanelPaneKind::Browser));
     }
 }

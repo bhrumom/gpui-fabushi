@@ -1214,6 +1214,36 @@ impl SettingsRouter {
                                 );
                                 forwarded = true;
                             }
+                            crate::views::settings::sections::PointAndChatSettingsEvent::SetEnableLocalOcr(ocr) => {
+                                router.preferences.point_and_chat_enable_local_ocr = ocr;
+                                router.pending_point_and_chat_events.push(
+                                    crate::views::settings::sections::PointAndChatSettingsEvent::SetEnableLocalOcr(ocr),
+                                );
+                                forwarded = true;
+                            }
+                            crate::views::settings::sections::PointAndChatSettingsEvent::SetCapturePaddingPx(pad) => {
+                                let clamped = pad.min(48);
+                                router.preferences.point_and_chat_capture_padding_px = clamped;
+                                router.pending_point_and_chat_events.push(
+                                    crate::views::settings::sections::PointAndChatSettingsEvent::SetCapturePaddingPx(clamped),
+                                );
+                                forwarded = true;
+                            }
+                            crate::views::settings::sections::PointAndChatSettingsEvent::SetMaxLongEdgePx(edge) => {
+                                let clamped = edge.clamp(512, 3072);
+                                router.preferences.point_and_chat_max_long_edge_px = clamped;
+                                router.pending_point_and_chat_events.push(
+                                    crate::views::settings::sections::PointAndChatSettingsEvent::SetMaxLongEdgePx(clamped),
+                                );
+                                forwarded = true;
+                            }
+                            crate::views::settings::sections::PointAndChatSettingsEvent::SetPinPopoverByDefault(pin) => {
+                                router.preferences.point_and_chat_pin_popover_by_default = pin;
+                                router.pending_point_and_chat_events.push(
+                                    crate::views::settings::sections::PointAndChatSettingsEvent::SetPinPopoverByDefault(pin),
+                                );
+                                forwarded = true;
+                            }
                             other => {
                                 router.pending_point_and_chat_events.push(other);
                                 forwarded = true;

@@ -18,6 +18,10 @@ pub enum PointAndChatSettingsEvent {
     SetEnabled(bool),
     SetHotkey(String),
     SetIncludeSurroundingContext(bool),
+    SetEnableLocalOcr(bool),
+    SetCapturePaddingPx(u32),
+    SetMaxLongEdgePx(u32),
+    SetPinPopoverByDefault(bool),
     OpenPermissionSettings { screen_recording: bool },
     RefreshPermissions,
     TriggerNow,
@@ -62,6 +66,12 @@ pub struct SettingsShortcutsSections {
     pub point_and_chat_enabled: bool,
     pub point_and_chat_hotkey: String,
     pub point_and_chat_include_context_image: bool,
+    pub point_and_chat_enable_local_ocr: bool,
+    pub point_and_chat_capture_padding_px: u32,
+    pub point_and_chat_max_long_edge_px: u32,
+    pub point_and_chat_pin_popover_by_default: bool,
+    pub recording_point_and_chat_hotkey: bool,
+    pub recording_hotkey_feedback: Option<String>,
     pub point_and_chat_hotkey_status: GlobalHotkeyStatus,
     pub point_and_chat_permissions: PointPermissionStatus,
     pub pending_point_and_chat_events: Vec<PointAndChatSettingsEvent>,
@@ -92,6 +102,12 @@ impl SettingsShortcutsSections {
             point_and_chat_enabled: true,
             point_and_chat_hotkey: default_hotkey,
             point_and_chat_include_context_image: true,
+            point_and_chat_enable_local_ocr: true,
+            point_and_chat_capture_padding_px: 12,
+            point_and_chat_max_long_edge_px: 1568,
+            point_and_chat_pin_popover_by_default: false,
+            recording_point_and_chat_hotkey: false,
+            recording_hotkey_feedback: None,
             point_and_chat_hotkey_status: default_status,
             point_and_chat_permissions: probe_point_permissions(),
             pending_point_and_chat_events: Vec::new(),
@@ -139,6 +155,104 @@ impl SettingsShortcutsSections {
         std::mem::take(&mut self.pending_point_and_chat_events)
     }
 
+    /// Cancels interactive custom shortcut recording if currently active.
+    pub fn cancel_hotkey_recording(&mut self) {
+        self.recording_point_and_chat_hotkey = false;
+        self.recording_hotkey_feedback = None;
+    }
+
+    /// Captures a live keyboard shortcut while custom hotkey recording is active.
+    /// Returns `true` when the keystroke was consumed.
+    pub fn handle_hotkey_recording_keydown(&mut self, key: &str, mods: Modifiers) -> bool {
+        if !self.recording_point_and_chat_hotkey {
+            return false;
+        }
+        let lower = key.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || matches!(
+                lower.as_str(),
+                "shift"
+                    | "control"
+                    | "ctrl"
+                    | "alt"
+                    | "option"
+                    | "meta"
+                    | "platform"
+                    | "command"
+                    | "cmd"
+                    | "super"
+                    | "win"
+                    | "windows"
+                    | "capslock"
+                    | "fn"
+            )
+        {
+            return true;
+        }
+
+        if lower == "escape" || lower == "esc" {
+            self.cancel_hotkey_recording();
+            return true;
+        }
+
+        let is_zh = self.language_id.starts_with("zh");
+        let has_modifier = mods.control || mods.alt || mods.shift || mods.platform;
+        if !has_modifier {
+            self.recording_hotkey_feedback = Some(
+                if is_zh {
+                    "请同时按下至少一个修饰键（Ctrl / Alt / Option / Shift / Cmd），或按 Esc 取消。"
+                } else {
+                    "Combine with at least one modifier (Ctrl / Alt / Shift / Cmd), or press Esc to cancel."
+                }
+                .to_string(),
+            );
+            return true;
+        }
+
+        let mut tokens: Vec<&str> = Vec::with_capacity(5);
+        if mods.control {
+            tokens.push("Ctrl");
+        }
+        if mods.alt {
+            tokens.push("Alt");
+        }
+        if mods.shift {
+            tokens.push("Shift");
+        }
+        if mods.platform {
+            tokens.push("Meta");
+        }
+        let primary_token = match lower.as_str() {
+            " " | "space" | "spacebar" => "Space",
+            _ => key.trim(),
+        };
+        tokens.push(primary_token);
+        let candidate = tokens.join("+");
+
+        match HotkeySpec::parse(&candidate) {
+            Ok(spec) => {
+                let canonical = spec.to_config_string();
+                self.point_and_chat_hotkey = canonical.clone();
+                self.recording_point_and_chat_hotkey = false;
+                self.recording_hotkey_feedback = None;
+                self.pending_point_and_chat_events
+                    .push(PointAndChatSettingsEvent::SetHotkey(canonical));
+            }
+            Err(_) => {
+                self.recording_hotkey_feedback = Some(if is_zh {
+                    format!(
+                        "暂不支持将 “{key}” 设为全局快捷键，请改用字母、数字、空格、F1-F12 或常用标点。"
+                    )
+                } else {
+                    format!(
+                        "Key \"{key}\" is not supported for global shortcuts. Try A-Z, 0-9, Space, F1-F12, or punctuation."
+                    )
+                });
+            }
+        }
+        true
+    }
+
     fn toggle_point_and_chat_enabled(&mut self) {
         self.point_and_chat_enabled = !self.point_and_chat_enabled;
         self.pending_point_and_chat_events
@@ -152,6 +266,22 @@ impl SettingsShortcutsSections {
         self.pending_point_and_chat_events
             .push(PointAndChatSettingsEvent::SetIncludeSurroundingContext(
                 self.point_and_chat_include_context_image,
+            ));
+    }
+
+    fn toggle_point_and_chat_local_ocr(&mut self) {
+        self.point_and_chat_enable_local_ocr = !self.point_and_chat_enable_local_ocr;
+        self.pending_point_and_chat_events
+            .push(PointAndChatSettingsEvent::SetEnableLocalOcr(
+                self.point_and_chat_enable_local_ocr,
+            ));
+    }
+
+    fn toggle_point_and_chat_pin_default(&mut self) {
+        self.point_and_chat_pin_popover_by_default = !self.point_and_chat_pin_popover_by_default;
+        self.pending_point_and_chat_events
+            .push(PointAndChatSettingsEvent::SetPinPopoverByDefault(
+                self.point_and_chat_pin_popover_by_default,
             ));
     }
 
@@ -259,23 +389,74 @@ impl SettingsShortcutsSections {
             .as_ref()
             .map(|s| s.to_config_string())
             .unwrap_or_else(|| self.point_and_chat_hotkey.trim().to_string());
+        let recording = self.recording_point_and_chat_hotkey;
 
-        let preset_pills = div().w_full().flex().flex_wrap().items_center().gap(px(6.0)).children(
-            presets.iter().map(|&(spec_str, badge, _hint)| {
-                let selected = current_canonical.eq_ignore_ascii_case(spec_str);
+        let record_btn = div()
+            .id("pt-settings-hotkey-record")
+            .cursor_pointer()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(if recording {
+                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.18)
+            } else {
+                ob.bg_control()
+            })
+            .border_1()
+            .border_color(if recording {
+                rgb(pal.accent)
+            } else {
+                ob.border_hairline()
+            })
+            .when(!recording, |el| el.hover(move |s| s.bg(hover_ctrl)))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if recording {
+                rgb(pal.accent)
+            } else {
+                ob.text_primary()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.recording_point_and_chat_hotkey = !this.recording_point_and_chat_hotkey;
+                    this.recording_hotkey_feedback = None;
+                    cx.notify();
+                }),
+            )
+            .child(if recording {
+                tr_str(lang, "请按下组合键… (Esc 取消)", "Press shortcut… (Esc to cancel)")
+            } else {
+                tr_str(lang, "录制自定义快捷键", "Record custom shortcut")
+            });
+
+        let preset_pills = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .children(presets.iter().map(|&(spec_str, badge, _hint)| {
+                let selected = !recording && current_canonical.eq_ignore_ascii_case(spec_str);
                 let spec_owned = spec_str.to_string();
                 div()
                     .id(SharedString::from(format!("pt-settings-hotkey-{spec_str}")))
-                    .cursor_pointer().px(px(10.0)).py(px(5.0)).rounded(px(7.0))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
                     .bg(if selected { ob.surface_light() } else { ob.bg_control() })
-                    .border_1().border_color(if selected { ob.surface_light() } else { ob.border_hairline() })
+                    .border_1()
+                    .border_color(if selected { ob.surface_light() } else { ob.border_hairline() })
                     .when(!selected, |el| el.hover(move |s| s.bg(hover_ctrl)))
-                    .text_size(px(12.0)).font_family("monospace")
+                    .text_size(px(12.0))
+                    .font_family("monospace")
                     .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                     .text_color(if selected { ob.text_on_light() } else { ob.text_primary() })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            this.cancel_hotkey_recording();
                             this.point_and_chat_hotkey = spec_owned.clone();
                             this.pending_point_and_chat_events
                                 .push(PointAndChatSettingsEvent::SetHotkey(spec_owned.clone()));
@@ -283,13 +464,13 @@ impl SettingsShortcutsSections {
                         }),
                     )
                     .child(badge)
-            }),
-        );
+            }))
+            .child(record_btn);
 
         let hint_or_error = self
-            .point_and_chat_hotkey_status
-            .error_or_hint
+            .recording_hotkey_feedback
             .clone()
+            .or_else(|| self.point_and_chat_hotkey_status.error_or_hint.clone())
             .or_else(|| conflict_warning.map(str::to_string));
 
         let hotkey_picker_row = div()
@@ -299,7 +480,7 @@ impl SettingsShortcutsSections {
                     .child(
                         div().flex().flex_col().gap(px(2.0))
                             .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(ob.text_primary()).child(tr_str(lang, "全局唤醒快捷键", "Global Shortcut")))
-                            .child(div().text_size(px(12.0)).text_color(ob.text_muted()).child(tr_str(lang, "在任意应用前台按下快捷键即可直接指向屏幕并提问。", "Press from any application to point at screen elements without switching apps."))),
+                            .child(div().text_size(px(12.0)).text_color(ob.text_muted()).child(tr_str(lang, "无需主界面按钮，在任意应用前台按下此快捷键即可直接指向屏幕提问。", "No main-window clutter — press this shortcut from any app to point and ask."))),
                     )
                     .child(
                         div().flex_shrink_0().flex().items_center().gap(px(6.0))
@@ -309,7 +490,8 @@ impl SettingsShortcutsSections {
             )
             .child(preset_pills)
             .when_some(hint_or_error, |col, msg| {
-                let is_conflict = conflict_warning.is_some()
+                let is_conflict = self.recording_hotkey_feedback.is_some()
+                    || conflict_warning.is_some()
                     || (!self.point_and_chat_hotkey_status.registered && self.point_and_chat_enabled);
                 col.child(
                     div()
@@ -321,11 +503,169 @@ impl SettingsShortcutsSections {
             })
             .into_any_element();
 
+        // Capture padding segmented selector (0px / 12px / 24px)
+        let padding_options: &[(u32, &str, &str)] = &[
+            (0, "紧贴 (0px)", "Tight (0px)"),
+            (12, "标准 (12px)", "Standard (12px)"),
+            (24, "宽松 (24px)", "Wide (24px)"),
+        ];
+        let padding_row = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(11.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(tr_str(lang, "截取边缘留白", "Capture Edge Padding")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(
+                                lang,
+                                "在悬停或框选区域四周自动扩展的像素边距，避免裁掉控件边框。",
+                                "Logical pixel margin added around pointed targets so borders are not clipped.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p(px(2.0))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(padding_options.iter().map(|&(val, zh, en)| {
+                        let selected = self.point_and_chat_capture_padding_px == val;
+                        div()
+                            .id(SharedString::from(format!("pt-settings-pad-{val}")))
+                            .cursor_pointer()
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .when(selected, |el| el.bg(ob.surface_light()))
+                            .when(!selected, |el| el.hover(move |s| s.bg(hover_ctrl)))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if selected { ob.text_on_light() } else { ob.text_secondary() })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.point_and_chat_capture_padding_px = val;
+                                    this.pending_point_and_chat_events
+                                        .push(PointAndChatSettingsEvent::SetCapturePaddingPx(val));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, zh, en))
+                    })),
+            )
+            .into_any_element();
+
+        // Max screenshot long-edge resolution selector (1024px / 1568px / 2048px)
+        let res_options: &[(u32, &str, &str)] = &[
+            (1024, "省流 (1024px)", "Fast (1024px)"),
+            (1568, "均衡 (1568px)", "Balanced (1568px)"),
+            (2048, "高清 (2048px)", "Hi-Res (2048px)"),
+        ];
+        let resolution_row = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(11.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(tr_str(lang, "截图最大分辨率", "Max Screenshot Resolution")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(
+                                lang,
+                                "限制发送给模型的截图最长边像素；高清更利于识别小字号代码与表格。",
+                                "Caps the screenshot long edge sent to the model; higher preserves fine text.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p(px(2.0))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(res_options.iter().map(|&(val, zh, en)| {
+                        let selected = self.point_and_chat_max_long_edge_px == val;
+                        div()
+                            .id(SharedString::from(format!("pt-settings-res-{val}")))
+                            .cursor_pointer()
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .when(selected, |el| el.bg(ob.surface_light()))
+                            .when(!selected, |el| el.hover(move |s| s.bg(hover_ctrl)))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if selected { ob.text_on_light() } else { ob.text_secondary() })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.point_and_chat_max_long_edge_px = val;
+                                    this.pending_point_and_chat_events
+                                        .push(PointAndChatSettingsEvent::SetMaxLongEdgePx(val));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, zh, en))
+                    })),
+            )
+            .into_any_element();
+
         let mut rows: Vec<AnyElement> = vec![
             settings_toggle_row(
                 IconName::ScreenShare,
                 tr_str(lang, "启用指向提问", "Enable Point and Chat"),
-                Some(tr_str(lang, "通过全局快捷键或系统托盘随时指向屏幕并向 Fabushi Bot 提问。", "Trigger Point and Chat from any app via global hotkey or tray menu.")),
+                Some(tr_str(lang, "启用后可通过下方全局快捷键在任意应用前台直接指向屏幕并向 Fabushi Bot 提问。", "When enabled, trigger Point and Chat from any app using your global shortcut below.")),
                 self.point_and_chat_enabled,
                 pal,
                 Self::toggle_point_and_chat_enabled,
@@ -341,10 +681,30 @@ impl SettingsShortcutsSections {
                 Self::toggle_point_and_chat_context_image,
                 cx,
             ),
+            settings_toggle_row(
+                IconName::Search,
+                tr_str(lang, "启用本地文字识别 (OCR)", "Enable local text recognition (OCR)"),
+                Some(tr_str(lang, "截取屏幕后在本机提取文字作为辅助上下文，显著提升小字、报错与表格识别准确度。", "Extract on-device text from the captured region to boost accuracy on code, errors, and tables.")),
+                self.point_and_chat_enable_local_ocr,
+                pal,
+                Self::toggle_point_and_chat_local_ocr,
+                cx,
+            ),
+            padding_row,
+            resolution_row,
+            settings_toggle_row(
+                IconName::Pin,
+                tr_str(lang, "默认置顶提问浮窗", "Pin floating popover by default"),
+                Some(tr_str(lang, "新发起指向提问时默认保持浮窗置顶，切换其他窗口时不自动收起。", "Keep new Point and Chat popovers pinned on top while you interact with other windows.")),
+                self.point_and_chat_pin_popover_by_default,
+                pal,
+                Self::toggle_point_and_chat_pin_default,
+                cx,
+            ),
             settings_action_row_desc(
                 Some(IconName::HubSparkles),
-                tr_str(lang, "立即发起指向提问", "Launch Point and Chat Now"),
-                Some(tr_str(lang, "无需关闭设置即可立即测试悬停识别或拖拽框选。", "Test live element hover or drag-marquee selection right away.")),
+                tr_str(lang, "测试指向提问", "Test Point and Chat"),
+                Some(tr_str(lang, "立即测试当前参数与悬停/框选效果；平时请直接使用全局快捷键呼出。", "Try your current parameters right now; during daily work just press the global shortcut.")),
                 &active_badge,
                 pal,
                 false,
@@ -432,8 +792,8 @@ impl SettingsShortcutsSections {
             tr_str(lang, "指向提问 (Point and Chat)", "Point and Chat"),
             Some(tr_str(
                 lang,
-                "指向或框选屏幕任意内容，无需切换应用即可直接向 Fabushi Bot 提问并衔接主窗口会话。",
-                "Point or drag-select anything on your screen to ask any Fabushi Bot without leaving your current app.",
+                "在此集中配置快捷键、OCR、截图留白、清晰度与浮窗置顶参数；日常使用时直接按下全局快捷键即可。",
+                "Configure shortcut, OCR, capture margin, resolution, and default pinning here; invoke anytime via the global shortcut.",
             )),
             pal,
             settings_group_card(pal, rows),

@@ -956,6 +956,49 @@ impl SettingsRouter {
         std::mem::take(&mut self.pending_point_and_chat_events)
     }
 
+    /// Returns true while the Point and Chat custom shortcut recorder is capturing keys.
+    pub fn is_recording_point_and_chat_hotkey(&self, cx: &App) -> bool {
+        self.settings_section == SettingsSectionType::Shortcuts
+            && self
+                .settings_shortcuts
+                .as_ref()
+                .is_some_and(|ss| ss.read(cx).recording_point_and_chat_hotkey)
+    }
+
+    /// Cancels Point and Chat custom shortcut recording if currently active.
+    pub fn cancel_point_and_chat_hotkey_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref ss) = self.settings_shortcuts {
+            ss.update(cx, |sec, scx| {
+                if sec.recording_point_and_chat_hotkey || sec.recording_hotkey_feedback.is_some() {
+                    sec.cancel_hotkey_recording();
+                    scx.notify();
+                }
+            });
+        }
+    }
+
+    /// Routes a window keydown event into the active Point and Chat custom shortcut recorder.
+    pub fn handle_point_and_chat_hotkey_recording_key_down(
+        &mut self,
+        key: &str,
+        mods: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings_section != SettingsSectionType::Shortcuts {
+            return false;
+        }
+        let Some(ref ss) = self.settings_shortcuts else {
+            return false;
+        };
+        ss.update(cx, |sec, scx| {
+            let consumed = sec.handle_hotkey_recording_keydown(key, mods);
+            if consumed {
+                scx.notify();
+            }
+            consumed
+        })
+    }
+
     /// Updates authentication state on the settings router and propagates it into `SettingsInformationSections`.
     pub fn set_authenticated(&mut self, authenticated: bool, cx: &mut Context<Self>) {
         self.is_authenticated = authenticated;
@@ -1250,6 +1293,11 @@ impl SettingsRouter {
         ss.point_and_chat_enabled = prefs.point_and_chat_enabled;
         ss.point_and_chat_hotkey = prefs.point_and_chat_hotkey.clone();
         ss.point_and_chat_include_context_image = prefs.point_and_chat_include_context_image;
+        ss.point_and_chat_enable_local_ocr = prefs.point_and_chat_enable_local_ocr;
+        ss.point_and_chat_capture_padding_px = prefs.point_and_chat_capture_padding_px.min(48);
+        ss.point_and_chat_max_long_edge_px =
+            prefs.point_and_chat_max_long_edge_px.clamp(512, 3072);
+        ss.point_and_chat_pin_popover_by_default = prefs.point_and_chat_pin_popover_by_default;
     }
 
     fn hydrate_business(prefs: &AppPreferences, sb: &mut SettingsBusinessSections) {
@@ -1261,6 +1309,7 @@ impl SettingsRouter {
     }
 
     fn stop_mic_test_if_active(&mut self, cx: &mut Context<Self>) {
+        self.cancel_point_and_chat_hotkey_recording(cx);
         if let Some(ref sc_ent) = self.settings_calls {
             let was_active = sc_ent.update(cx, |sc, sc_cx| {
                 if sc.mic_test_active {

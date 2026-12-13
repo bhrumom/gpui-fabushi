@@ -3452,6 +3452,41 @@ pub const MUSE_STAGE_BOT_HEADER_TOP_PAD_PX: f32 = 4.0;
 pub const MUSE_STAGE_BOT_PILL_OVERLAP_PX: f32 = 10.0;
 /// Total height (px) of the top gradient fade scrim for bot chats in `#muse-stage-floating-header`.
 pub const MUSE_STAGE_BOT_HEADER_HEIGHT_PX: f32 = 128.0;
+/// Top offset (px) inside `#app-shell-workspace-frame` when the floating bot avatar is anchored
+/// flush at the top of the window over the unused center of `#app-shell-top-chrome-strip`.
+/// Compensates for the ~10.5px transparent 3D-SDF safe margin so the mascot silhouette sits right at top.
+pub const MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX: f32 = -4.0;
+/// Top offset (px) inside `#app-shell-workspace-frame` for circular human/group peer avatars.
+pub const MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX: f32 = 4.0;
+/// Top fade scrim height (px) inside `ConversationStage` when the bot avatar is hosted in top chrome.
+pub const MUSE_STAGE_TOP_CHROME_BOT_SCRIM_HEIGHT_PX: f32 = 86.0;
+/// Top fade scrim height (px) inside `ConversationStage` when a peer/group avatar is hosted in top chrome.
+pub const MUSE_STAGE_TOP_CHROME_PEER_SCRIM_HEIGHT_PX: f32 = 58.0;
+
+/// Computes the fallback vertical anchor (in px from stage root top) for the topic-switcher
+/// popover when the centered floating avatar is lifted into `#app-shell-workspace-frame`
+/// above `workspace_card` (which starts at `y = top_chrome_h`).
+pub fn compute_muse_top_chrome_popover_top_y(
+    is_bot: bool,
+    is_group: bool,
+    is_thinking: bool,
+    top_chrome_h: f32,
+) -> f32 {
+    let (top_off, avatar_h, pill_overlap) = if is_group {
+        (MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX, 44.0, 6.0)
+    } else if is_bot {
+        (
+            MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX,
+            MUSE_STAGE_BOT_AVATAR_PX,
+            MUSE_STAGE_BOT_PILL_OVERLAP_PX,
+        )
+    } else {
+        (MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX, 46.0, 6.0)
+    };
+    let pill_h = if is_thinking { 44.0 } else { 28.0 };
+    let pill_bottom_in_window = top_off + avatar_h - pill_overlap + pill_h;
+    (pill_bottom_in_window - top_chrome_h).max(24.0)
+}
 
 /// Computes the vertical anchor (in px from stage top) where the centered topic-switcher
 /// hover bridge begins (touching the bottom edge of the name pill so cursor motion from
@@ -3539,6 +3574,59 @@ pub fn resolve_muse_side_chats_popover_top_y(
     )
 }
 
+/// Renders a clean non-occluding two-band top gradient fade scrim at the top of the scrolling
+/// chat transcript so scrolled messages softly vanish before reaching the floating avatar/pill.
+pub fn render_muse_stage_top_fade_scrim(
+    height_px: f32,
+    palette: &TdesktopThemePalette,
+) -> AnyElement {
+    let is_dark = palette.mode.is_dark();
+    let solid_h = (height_px * 0.42).max(16.0);
+    let fade_h = (height_px - solid_h).max(16.0);
+    let top_stop = TdesktopThemePalette::rgba_with_alpha(
+        palette.stage_bg,
+        if is_dark { 0.98 } else { 0.98 },
+    );
+    let mid_stop = TdesktopThemePalette::rgba_with_alpha(
+        palette.stage_bg,
+        if is_dark { 0.90 } else { 0.90 },
+    );
+    let bottom_stop = TdesktopThemePalette::rgba_with_alpha(palette.stage_bg, 0.0);
+
+    div()
+        .id("muse-stage-top-fade-scrim")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(px(height_px))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .h(px(solid_h))
+                .flex_shrink_0()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(top_stop, 0.0),
+                    linear_color_stop(mid_stop, 1.0),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(fade_h))
+                .flex_shrink_0()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(mid_stop, 0.0),
+                    linear_color_stop(bottom_stop, 1.0),
+                )),
+        )
+        .into_any_element()
+}
+
 /// Props for the Muse / Apple Messages style centered floating avatar header inside `ConversationStage`.
 pub struct MuseStageHeaderProps<'a> {
     pub chat_id: Option<u64>,
@@ -3561,13 +3649,7 @@ pub struct MuseStageHeaderProps<'a> {
     pub trigger_bounds_probe: Option<std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>>,
 }
 
-/// Renders the Muse / Dot / Apple Messages style floating centered avatar header with:
-/// - Centered prominent frameless 80px bot avatar (~59px visible 3D silhouette; clicking opens
-///   the floating Assistant / Peer Profile card),
-/// - Frosted name pill directly beneath the avatar acting as the topic switcher entry
-///   (hovering or clicking pops up the centered Main Chat / Side Chats switcher; shows `name/topic`
-///   whenever switched to a non-main chat topic).
-pub fn render_muse_apple_stage_header<V: 'static>(
+fn render_muse_avatar_and_pill_column<V: 'static>(
     props: &MuseStageHeaderProps<'_>,
     palette: &TdesktopThemePalette,
     lang_id: &str,
@@ -3585,22 +3667,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
     let sub_lower = props.subtitle.to_ascii_lowercase();
     let is_online = sub_lower == "online" || props.subtitle == "在线";
     let canvas_bg = ob.bg_canvas();
-    let fade_top = TdesktopThemePalette::rgba_with_alpha(
-        palette.stage_bg,
-        if is_dark { 0.96 } else { 0.95 },
-    );
-    let fade_bottom = TdesktopThemePalette::rgba_with_alpha(palette.stage_bg, 0.0);
     let hover_key = format!("muse-stage-avatar:{chat_id_val}");
-    let header_h = if is_bot {
-        MUSE_STAGE_BOT_HEADER_HEIGHT_PX
-    } else {
-        100.0
-    };
-    let header_top_pad = if is_bot {
-        MUSE_STAGE_BOT_HEADER_TOP_PAD_PX
-    } else {
-        8.0
-    };
     let pill_overlap_px = if is_bot {
         MUSE_STAGE_BOT_PILL_OVERLAP_PX
     } else {
@@ -3777,154 +3844,223 @@ pub fn render_muse_apple_stage_header<V: 'static>(
     };
 
     div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            div()
+                .id("topbar-peer-header")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
+                    if crate::components::bloub_avatar::set_live_avatar_group_hover(
+                        &hover_key,
+                        *hovered,
+                    ) {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_profile(this, TopBarUiAction::ToggleProfilePopover, cx);
+                    }),
+                )
+                .child(avatar_el),
+        )
+        .child(
+            div()
+                .id("muse-name-topic-switcher")
+                .relative()
+                .mt(px(-pill_overlap_px))
+                .px(px(12.0))
+                .py(px(3.0))
+                .max_w(px(300.0))
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(ob.border_strong_hairline())
+                .shadow(pill_shadow)
+                .hover(move |s| s.bg(pill_hover))
+                .cursor_pointer()
+                .occlude()
+                .flex()
+                .flex_col()
+                .items_center()
+                .when_some(props.trigger_bounds_probe.clone(), |pill, probe| {
+                    pill.child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                probe.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                })
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    a_side_chats_hover(
+                        this,
+                        TopBarUiAction::HoverSideChatsTrigger(*hovered),
+                        cx,
+                    );
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_side_chats_click(
+                            this,
+                            TopBarUiAction::ToggleSideChatsPopover,
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    div()
+                        .max_w(px(276.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.0))
+                        .child(name_label_el)
+                        .child(openbot_stage_icon(
+                            if props.side_chats_open {
+                                OpenBotStageIcon::ChevronUp
+                            } else {
+                                OpenBotStageIcon::ChevronDown
+                            },
+                            11.0,
+                            if props.side_chats_open {
+                                ob.text_primary()
+                            } else {
+                                ob.text_muted()
+                            },
+                        )),
+                )
+                .when(is_thinking, |p| {
+                    let status_txt = props
+                        .bot_activity_label
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| tr_str(lang_id, "正在思考", "Thinking"));
+                    p.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x0A84FF)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(ob.text_muted())
+                                    .child(status_txt.to_string()),
+                            ),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+/// Renders the Muse / Dot / Apple Messages style floating centered avatar header with:
+/// - Centered prominent frameless 80px bot avatar (~59px visible 3D silhouette; clicking opens
+///   the floating Assistant / Peer Profile card),
+/// - Frosted name pill directly beneath the avatar acting as the topic switcher entry
+///   (hovering or clicking pops up the centered Main Chat / Side Chats switcher; shows `name/topic`
+///   whenever switched to a non-main chat topic).
+pub fn render_muse_apple_stage_header<V: 'static>(
+    props: &MuseStageHeaderProps<'_>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let is_bot = props.is_bot_chat || props.active_fabushi_bot.is_some();
+    let header_h = if is_bot {
+        MUSE_STAGE_BOT_HEADER_HEIGHT_PX
+    } else {
+        100.0
+    };
+    let header_top_pad = if is_bot {
+        MUSE_STAGE_BOT_HEADER_TOP_PAD_PX
+    } else {
+        8.0
+    };
+
+    div()
         .id("muse-stage-floating-header")
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
         .right(px(0.0))
         .h(px(header_h))
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(fade_top, 0.0),
-            linear_color_stop(fade_bottom, 1.0),
-        ))
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(header_top_pad))
+        .child(render_muse_stage_top_fade_scrim(header_h, palette))
         // Centered Muse / Apple Messages avatar + frosted name/topic switcher pill
         // (hidden while avatar moves to/lives in right-edge profile panel)
         .when(!props.hide_center_avatar, |hdr| {
             hdr.child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .id("topbar-peer-header")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
-                                if crate::components::bloub_avatar::set_live_avatar_group_hover(
-                                    &hover_key,
-                                    *hovered,
-                                ) {
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_profile(this, TopBarUiAction::ToggleProfilePopover, cx);
-                                }),
-                            )
-                            .child(avatar_el),
-                    )
-                    .child(
-                        div()
-                            .id("muse-name-topic-switcher")
-                            .relative()
-                            .mt(px(-pill_overlap_px))
-                            .px(px(12.0))
-                            .py(px(3.0))
-                            .max_w(px(300.0))
-                            .rounded_full()
-                            .bg(pill_bg)
-                            .border_1()
-                            .border_color(ob.border_strong_hairline())
-                            .shadow(pill_shadow.clone())
-                            .hover(move |s| s.bg(pill_hover))
-                            .cursor_pointer()
-                            .occlude()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .when_some(props.trigger_bounds_probe.clone(), |pill, probe| {
-                                pill.child(
-                                    canvas(
-                                        move |bounds, _window, _cx| {
-                                            probe.set(Some(bounds));
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .inset_0()
-                                    .size_full(),
-                                )
-                            })
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                a_side_chats_hover(
-                                    this,
-                                    TopBarUiAction::HoverSideChatsTrigger(*hovered),
-                                    cx,
-                                );
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    a_side_chats_click(
-                                        this,
-                                        TopBarUiAction::ToggleSideChatsPopover,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(276.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(4.0))
-                                    .child(name_label_el)
-                                    .child(openbot_stage_icon(
-                                        if props.side_chats_open {
-                                            OpenBotStageIcon::ChevronUp
-                                        } else {
-                                            OpenBotStageIcon::ChevronDown
-                                        },
-                                        11.0,
-                                        if props.side_chats_open {
-                                            ob.text_primary()
-                                        } else {
-                                            ob.text_muted()
-                                        },
-                                    )),
-                            )
-                            .when(is_thinking, |p| {
-                                let status_txt = props
-                                    .bot_activity_label
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| tr_str(lang_id, "正在思考", "Thinking"));
-                                p.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .w(px(5.0))
-                                                .h(px(5.0))
-                                                .rounded_full()
-                                                .bg(rgb(0x0A84FF)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .text_color(ob.text_muted())
-                                                .child(status_txt.to_string()),
-                                        ),
-                                )
-                            }),
-                    ),
+                    .relative()
+                    .pt(px(header_top_pad))
+                    .child(render_muse_avatar_and_pill_column(
+                        props, palette, lang_id, cx, on_action,
+                    )),
             )
         })
         .into_any_element()
+}
+
+/// Renders the centered Muse / Dot floating avatar + frosted name pill anchored flush at the
+/// top edge of `#app-shell-workspace-frame`, aligned pixel-for-pixel over `#app-shell-chat-column`
+/// so the mascot sits right at the top of the window over the unused center of the top chrome bar.
+#[allow(clippy::too_many_arguments)]
+pub fn render_muse_top_chrome_floating_avatar<V: 'static>(
+    props: &MuseStageHeaderProps<'_>,
+    chat_left_px: f32,
+    chat_width_px: f32,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
+) -> Option<AnyElement> {
+    if props.hide_center_avatar || chat_width_px < 120.0 {
+        return None;
+    }
+    let is_bot = props.is_bot_chat || props.active_fabushi_bot.is_some();
+    let top_offset = if is_bot {
+        MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX
+    } else {
+        MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX
+    };
+
+    Some(
+        div()
+            .id("muse-top-chrome-floating-avatar")
+            .absolute()
+            .top(px(top_offset))
+            .left(px(chat_left_px))
+            .w(px(chat_width_px))
+            .flex()
+            .items_start()
+            .justify_center()
+            .child(render_muse_avatar_and_pill_column(
+                props, palette, lang_id, cx, on_action,
+            ))
+            .into_any_element(),
+    )
 }
 
 /// Renders the centered Main Chat / Side Chats topic switcher popover anchored directly beneath

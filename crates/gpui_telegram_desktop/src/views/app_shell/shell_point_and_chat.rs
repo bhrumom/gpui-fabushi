@@ -147,7 +147,13 @@ impl AppShell {
             enabled: self.preferences.point_and_chat_enabled,
             hotkey: self.preferences.point_and_chat_hotkey.clone(),
             include_surrounding_context: self.preferences.point_and_chat_include_context_image,
-            enable_local_ocr: true,
+            enable_local_ocr: self.preferences.point_and_chat_enable_local_ocr,
+            capture_padding_px: self.preferences.point_and_chat_capture_padding_px.min(48),
+            max_long_edge_px: self
+                .preferences
+                .point_and_chat_max_long_edge_px
+                .clamp(512, 3072),
+            pin_popover_by_default: self.preferences.point_and_chat_pin_popover_by_default,
         };
         let _ = cfg.save_default();
     }
@@ -174,6 +180,26 @@ impl AppShell {
             }
             PointAndChatSettingsEvent::SetIncludeSurroundingContext(include) => {
                 self.update_preferences(cx, |p| p.point_and_chat_include_context_image = include);
+                self.persist_point_and_chat_harness_config();
+            }
+            PointAndChatSettingsEvent::SetEnableLocalOcr(enable_ocr) => {
+                self.update_preferences(cx, |p| p.point_and_chat_enable_local_ocr = enable_ocr);
+                self.persist_point_and_chat_harness_config();
+            }
+            PointAndChatSettingsEvent::SetCapturePaddingPx(pad_px) => {
+                let clamped = pad_px.min(48);
+                self.update_preferences(cx, |p| p.point_and_chat_capture_padding_px = clamped);
+                self.persist_point_and_chat_harness_config();
+            }
+            PointAndChatSettingsEvent::SetMaxLongEdgePx(max_edge) => {
+                let clamped = max_edge.clamp(512, 3072);
+                self.update_preferences(cx, |p| p.point_and_chat_max_long_edge_px = clamped);
+                self.persist_point_and_chat_harness_config();
+            }
+            PointAndChatSettingsEvent::SetPinPopoverByDefault(pin_default) => {
+                self.update_preferences(cx, |p| {
+                    p.point_and_chat_pin_popover_by_default = pin_default
+                });
                 self.persist_point_and_chat_harness_config();
             }
             PointAndChatSettingsEvent::OpenPermissionSettings { screen_recording } => {
@@ -357,6 +383,9 @@ impl AppShell {
 
         {
             let mut guard = self.point_and_chat.shared.write();
+            if guard.attachments.is_empty() && guard.turns.is_empty() {
+                guard.pinned = self.preferences.point_and_chat_pin_popover_by_default;
+            }
             guard.mode = PointAndChatMode::Pointing;
             guard.hovered = None;
             guard.hierarchy_depth = 0;

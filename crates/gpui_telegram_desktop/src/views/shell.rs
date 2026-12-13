@@ -82,8 +82,9 @@ use crate::views::sidebar::global_search_modal::GlobalSearchModal;
 use crate::views::sidebar::openbot_sidebar_chrome::render_openbot_sidebar_topbar;
 use crate::views::stage::cards::models::MessageContent;
 use crate::views::stage::stage_bars::{
-    OpenBotHeaderProps, TopBarUiAction, render_openbot_conversation_header,
-    render_openbot_right_panel_top_slot,
+    MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX, MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX,
+    MuseStageHeaderProps, OpenBotHeaderProps, TopBarUiAction, render_muse_top_chrome_floating_avatar,
+    render_openbot_conversation_header, render_openbot_right_panel_top_slot,
 };
 use crate::views::theme::global_theme_registry;
 use crate::views::{
@@ -5439,9 +5440,7 @@ impl AppShell {
             && !self.content_hub.read(cx).has_focused_input(false)
             && self.active_focused_side_terminal_id(cx).is_none()
             && !self.bot_fusion.side_panel.browser_address_focused
-            && !self.bot_fusion.side_panel.browser_page_menu_open
-            && !self.bot_fusion.side_panel.add_menu_open
-            && !self.bot_fusion.side_panel.more_menu_open
+            && !self.bot_fusion.side_panel.any_dropdown_open()
             && !self.bot_fusion.side_panel.new_tab_search_focused
             && !self.bot_fusion.side_panel.custom_tab_editor_focused;
         if chat_native_unblocked {
@@ -6384,15 +6383,31 @@ impl Render for AppShell {
         } else {
             active_side_panel_w
         };
+        let audio_bar_visible = self.audio_player_bar.read(cx).is_visible;
         let want_compact_stage = unified_maximized
             && !full_view_showing_bot
             && self.bot_fusion.side_panel.full_view_bot_dock_mode
                 == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat;
+        let host_top_chrome_stage_avatar = {
+            let st_r = self.stage.read(cx);
+            shell_frame.top_chrome_visible
+                && !is_browser_full_view
+                && want_external_stage_header
+                && !unified_maximized
+                && show_chat_pane
+                && !audio_bar_visible
+                && st_r.active_chat_id.is_some()
+                && !(st_r.select_mode_active || !st_r.selected_message_ids.is_empty())
+                && !want_compact_stage
+                && self.active_panel == ActiveWorkspacePanel::Chats
+                && shell_frame.stage_column_rect.width >= 160.0
+        };
         {
             let st_r = self.stage.read(cx);
             let need_stage_sync = (st_r.active_side_panel_width_px - active_side_panel_w).abs()
                 > 0.5
-                || st_r.compact_floating_overlay != want_compact_stage;
+                || st_r.compact_floating_overlay != want_compact_stage
+                || st_r.top_chrome_avatar_hosted != host_top_chrome_stage_avatar;
             let cmp_vis =
                 (st_r.is_bot_chat || st_r.active_fabushi_bot.is_some()) && !st_r.is_group_chat;
             let cmp_open = st_r.model_picker_open;
@@ -6413,6 +6428,7 @@ impl Render for AppShell {
                 self.stage.update(cx, |st, _| {
                     st.active_side_panel_width_px = active_side_panel_w;
                     st.compact_floating_overlay = want_compact_stage;
+                    st.top_chrome_avatar_hosted = host_top_chrome_stage_avatar;
                 });
             }
             if need_cmp_sync {
@@ -6847,6 +6863,7 @@ impl Render for AppShell {
                                 == crate::views::app_shell::shell_bot_fusion::ProfileCardMotionPhase::Closing;
                         let flying_avatar_el = (!is_apple_compose_mode
                             && show_chat_pane
+                            && !host_top_chrome_stage_avatar
                             && profile_motion_frame.show_flying_avatar)
                             .then(|| {
                                 self.bot_fusion
@@ -7290,6 +7307,20 @@ impl Render for AppShell {
                 }
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
+                if this.active_panel == ActiveWorkspacePanel::Settings
+                    && this
+                        .settings_router
+                        .read(cx)
+                        .is_recording_point_and_chat_hotkey(cx)
+                {
+                    let consumed = this.settings_router.update(cx, |sr, scx| {
+                        sr.handle_point_and_chat_hotkey_recording_key_down(key, mods, scx)
+                    });
+                    if consumed {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 let cmd = mods.platform || mods.control;
                 if key.eq_ignore_ascii_case("escape") {
                     if this.overlays.login_modal_open {
@@ -7631,6 +7662,7 @@ impl Render for AppShell {
                     .child(
                         div()
                             .id("app-shell-workspace-frame")
+                            .relative()
                             .flex_1()
                             .min_w(px(0.0))
                             .h_full()
@@ -7791,130 +7823,6 @@ impl Render for AppShell {
                                                             ),
                                                     )
                                                 })
-                                                .when(
-                                                    !right_panel_slot_open
-                                                        && use_unified_openbot_side_panel
-                                                        && !unified_maximized,
-                                                    |s| {
-                                                        let ob_hdr = pal.openbot_palette();
-                                                        let feed_unread = self
-                                                            .apple_sidebar
-                                                            .read(cx)
-                                                            .community_unread_count;
-                                                        let point_lbl = tr_str(
-                                                            &lang_hdr,
-                                                            "指向提问",
-                                                            "Point & Chat",
-                                                        );
-                                                        let feed_lbl =
-                                                            tr_str(&lang_hdr, "动态", "Feed");
-                                                        s.child(
-                                                            div()
-                                                                .id("hdr-trigger-point-and-chat")
-                                                                .cursor_pointer()
-                                                                .h(px(26.0))
-                                                                .px(px(8.0))
-                                                                .mr(px(6.0))
-                                                                .flex_shrink_0()
-                                                                .rounded(px(7.0))
-                                                                .bg(ob_hdr.bg_control())
-                                                                .border_1()
-                                                                .border_color(
-                                                                    ob_hdr.border_hairline(),
-                                                                )
-                                                                .hover(|st| {
-                                                                    st.bg(ob_hdr.bg_control_hover())
-                                                                })
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(5.0))
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(|this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.trigger_point_and_chat(
-                                                                            None, cx,
-                                                                        );
-                                                                    }),
-                                                                )
-                                                                .child(tg_icon_rgba(
-                                                                    IconName::ScreenShare,
-                                                                    13.0,
-                                                                    ob_hdr.text_secondary(),
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(12.0))
-                                                                        .font_weight(
-                                                                            FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(
-                                                                            ob_hdr.text_primary(),
-                                                                        )
-                                                                        .child(point_lbl),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id("hdr-open-feed-side-panel")
-                                                                .relative()
-                                                                .cursor_pointer()
-                                                                .h(px(26.0))
-                                                                .px(px(8.0))
-                                                                .mr(px(6.0))
-                                                                .flex_shrink_0()
-                                                                .rounded(px(7.0))
-                                                                .bg(ob_hdr.bg_control())
-                                                                .border_1()
-                                                                .border_color(
-                                                                    ob_hdr.border_hairline(),
-                                                                )
-                                                                .hover(|st| {
-                                                                    st.bg(ob_hdr.bg_control_hover())
-                                                                })
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(5.0))
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(|this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.open_unified_side_panel_pane(
-                                                                            crate::views::openbot::side_panel::SidePanelPaneKind::Feed,
-                                                                            cx,
-                                                                        );
-                                                                    }),
-                                                                )
-                                                                .child(
-                                                                    crate::views::stage::openbot_stage_chrome::openbot_stage_icon(
-                                                                        crate::views::stage::openbot_stage_chrome::OpenBotStageIcon::Sparkles,
-                                                                        13.0,
-                                                                        ob_hdr.text_secondary(),
-                                                                    ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(12.0))
-                                                                        .font_weight(
-                                                                            FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(
-                                                                            ob_hdr.text_primary(),
-                                                                        )
-                                                                        .child(feed_lbl),
-                                                                )
-                                                                .when(feed_unread > 0, |pill| {
-                                                                    pill.child(
-                                                                        div()
-                                                                            .w(px(6.0))
-                                                                            .h(px(6.0))
-                                                                            .rounded_full()
-                                                                            .bg(ob_hdr.accent()),
-                                                                    )
-                                                                }),
-                                                        )
-                                                    },
-                                                )
                                                 .when(right_panel_slot_open, |s| {
                                                     if use_unified_openbot_side_panel {
                                                         s.child(
@@ -7995,10 +7903,148 @@ impl Render for AppShell {
                                 )
                             })
                             .when(
-                                self.audio_player_bar.read(cx).is_visible && !is_browser_full_view,
+                                audio_bar_visible && !is_browser_full_view,
                                 |el| el.child(self.audio_player_bar.clone()),
                             )
-                            .child(workspace_card),
+                            .child(workspace_card)
+                            .when(host_top_chrome_stage_avatar, |el| {
+                                let chat_left_in_frame = (shell_frame.stage_column_rect.x
+                                    - shell_frame.canvas_card_rect.x)
+                                    .max(0.0);
+                                let chat_w_in_frame =
+                                    shell_frame.stage_column_rect.width.max(0.0);
+                                let (
+                                    m_chat_id,
+                                    m_title,
+                                    m_subtitle,
+                                    m_initials,
+                                    m_avatar_url,
+                                    m_bot,
+                                    m_is_bot,
+                                    m_is_group,
+                                    m_group_tiles,
+                                    m_group_briefs,
+                                    m_bot_activity_state,
+                                    m_bot_activity_label,
+                                    m_active_thread_label,
+                                    m_draft_side_chat,
+                                    m_side_chats_open,
+                                    m_profile_open,
+                                    m_hide_center,
+                                    m_trigger_probe,
+                                ) = {
+                                    let st = self.stage.read(cx);
+                                    let activity_lbl = (!st.bot_activity_state.trim().is_empty()
+                                        && !st
+                                            .bot_activity_state
+                                            .eq_ignore_ascii_case("idle"))
+                                    .then(|| st.format_bot_activity_label());
+                                    (
+                                        st.active_chat_id,
+                                        st.chat_title.clone(),
+                                        st.chat_subtitle.clone(),
+                                        st.chat_avatar_initials.clone(),
+                                        st.chat_avatar_url.clone(),
+                                        st.active_fabushi_bot.clone(),
+                                        st.is_bot_chat,
+                                        st.is_effective_group_chat(),
+                                        st.group_member_tiles.clone(),
+                                        st.group_member_briefs.clone(),
+                                        st.bot_activity_state.clone(),
+                                        activity_lbl,
+                                        st.active_thread_label().map(str::to_string),
+                                        st.draft_side_chat,
+                                        st.side_chats_popover_open,
+                                        st.profile_popover_open,
+                                        st.profile_popover_open
+                                            || st.profile_avatar_transition_hidden,
+                                        st.side_chats_trigger_bounds_probe.clone(),
+                                    )
+                                };
+                                let lang_av = self.active_lang_id().to_string();
+                                let group_tiles_slice = (!m_group_tiles.is_empty())
+                                    .then_some(m_group_tiles.as_slice());
+                                let muse_props = MuseStageHeaderProps {
+                                    chat_id: m_chat_id,
+                                    title: &m_title,
+                                    subtitle: &m_subtitle,
+                                    initials: &m_initials,
+                                    avatar_url: m_avatar_url.as_deref(),
+                                    active_fabushi_bot: m_bot.as_ref(),
+                                    is_bot_chat: m_is_bot,
+                                    is_group_chat: m_is_group,
+                                    group_member_tiles: group_tiles_slice,
+                                    group_member_briefs: &m_group_briefs,
+                                    bot_activity_state: &m_bot_activity_state,
+                                    bot_activity_label: m_bot_activity_label.as_deref(),
+                                    active_thread_label: m_active_thread_label.as_deref(),
+                                    draft_side_chat: m_draft_side_chat,
+                                    side_chats_open: m_side_chats_open,
+                                    profile_popover_open: m_profile_open,
+                                    hide_center_avatar: m_hide_center,
+                                    trigger_bounds_probe: Some(m_trigger_probe),
+                                };
+                                let top_chrome_avatar_el = render_muse_top_chrome_floating_avatar(
+                                    &muse_props,
+                                    chat_left_in_frame,
+                                    chat_w_in_frame,
+                                    &pal,
+                                    &lang_av,
+                                    cx,
+                                    |this, action, cx| {
+                                        this.stage.update(cx, |st, scx| {
+                                            st.handle_topbar_action(action, scx);
+                                        });
+                                        cx.notify();
+                                    },
+                                );
+                                let top_chrome_flying_el = profile_motion_frame
+                                    .show_flying_avatar
+                                    .then(|| {
+                                        self.bot_fusion
+                                            .profile_card_motion
+                                            .avatar_snapshot
+                                            .as_ref()
+                                            .map(|snap| {
+                                                let sz = profile_motion_frame.avatar_size_px;
+                                                let left_x = chat_left_in_frame
+                                                    + profile_motion_frame.avatar_center_x
+                                                    - sz * 0.5;
+                                                let start_top_y = if snap.is_bot {
+                                                    MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX
+                                                } else {
+                                                    MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX
+                                                };
+                                                let end_top_y_in_stage = if profile_motion_frame
+                                                    .compact_card
+                                                {
+                                                    profile_motion_frame.edge_inset_px + 10.0
+                                                } else {
+                                                    profile_motion_frame.edge_inset_px
+                                                        + crate::views::app_shell::shell_bot_fusion::PROFILE_HERO_AVATAR_TOP_OFFSET_IN_CARD
+                                                };
+                                                let end_top_y = shell_frame.top_chrome_height_px
+                                                    + 1.0
+                                                    + end_top_y_in_stage;
+                                                let p = profile_motion_frame.eased_progress;
+                                                let top_y =
+                                                    start_top_y + (end_top_y - start_top_y) * p;
+                                                div()
+                                                    .id("muse-floating-avatar-flight")
+                                                    .absolute()
+                                                    .left(px(left_x))
+                                                    .top(px(top_y))
+                                                    .w(px(sz))
+                                                    .h(px(sz))
+                                                    .child(self.render_flying_profile_avatar(
+                                                        snap, sz, &pal,
+                                                    ))
+                                            })
+                                    })
+                                    .flatten();
+                                el.when_some(top_chrome_avatar_el, |f, av| f.child(av))
+                                    .when_some(top_chrome_flying_el, |f, fl| f.child(fl))
+                            }),
                     ),
             )
             .when(show_conn_banner && !has_blocking_overlay, |el| {

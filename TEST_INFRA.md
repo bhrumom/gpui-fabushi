@@ -5856,3 +5856,34 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 code/symbol/shim violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/` untouched vs `origin/main`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+## Fabushi v2.60.4 Workspace Tab Bar & Split-View Fix, Top-Anchored Chat Avatar, Decluttered Chrome & Settings-First Point and Chat (Append-Only)
+
+- **Scope (`v2.60.4`, rebased cleanly atop `v2.60.3` / `cce7e3d7`)**:
+  - **Right Side-Panel Tab Bar Overflow, Non-Destructive Launcher & Universal Vertical Split** (`crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_fusion.rs`, `shell_overlays_render.rs`, `shell.rs`):
+    - Added width-budgeted `VisibleTabWindow` / `compute_visible_tab_window` so plugin, mini-app, browser, custom document, and native pane tabs stay readable without crushing titles to single-character slivers, always keeping the active tab in view and the `+` button unclipped.
+    - Upgraded the `▾ +N` overflow badge (`#openbot-sp-hdr-overflow-chevron`) into an interactive `#openbot-sp-overflow-menu` listing all open tabs with 1-click switch and per-tab close, synced across `any_dropdown_open()` and native webview occlusion.
+    - Made `... -> Return to Launcher` (`return_to_launcher` / `open_unified_side_panel_launcher`) non-destructive (preserves all open tabs), separating destructive cleanup into explicit "Close Other Tabs" and "Close All Tabs".
+    - Redesigned vertical split (`上下分屏 · 同时查看两个面板`) to work universally beneath MiniApp/Plugin, Custom, and Pane tabs without clearing the active top view, with contextual 1-click split targets (`Files` / `Browser` / `Threads`) and a redesigned lower split bar (`分屏` badge, quick pane chips, swap, close).
+  - **Decluttered Chrome & Top-Anchored Floating Chat Avatar** (`crates/gpui_telegram_desktop/src/views/{shell.rs,conversation_stage.rs,stage/stage_bars.rs,sidebar/dialogs_renderer.rs}`):
+    - Removed persistent `#hdr-trigger-point-and-chat`, `#hdr-open-feed-side-panel`, and `#openbot-sp-hdr-feed-quick` buttons, and hid the empty Feed stories row in the Apple/Fabushi chat sidebar when 0 stories exist.
+    - Anchored the centered floating chat avatar and name pill flush at the top of `#app-shell-workspace-frame` (`render_muse_top_chrome_floating_avatar`, `MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX = -4.0`, `MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX = 4.0`) paired with a two-band top fade scrim (`render_muse_stage_top_fade_scrim`) and synchronized `#muse-floating-avatar-flight` profile-card transition.
+  - **Settings-First Point and Chat with Adjustable Parameters & Live Custom Shortcut Recorder** (`crates/fabushi_harness/src/point_and_chat.rs`, `crates/gpui_telegram_desktop/src/{app/preferences.rs,views/settings/{settings_type.rs,settings_router.rs,settings_router_observers.rs,sections/settings_shortcuts.rs},views/app_shell/{shell_point_and_chat.rs,shell_point_and_chat_capture.rs}}`):
+    - Renamed `SettingsSectionType::Shortcuts` to `指向提问与快捷键` / `Point & Shortcuts` and removed the main top-bar trigger button.
+    - Added live interactive custom shortcut recording (`recording_point_and_chat_hotkey`, `handle_hotkey_recording_keydown`, intercepted cleanly in `AppShell` `on_key_down`) alongside platform presets.
+    - Wired full tunable parameters end-to-end into `AppPreferences`, `PointAndChatHarnessConfig`, `PointCaptureRequest`, and fresh session state: local OCR toggle (`point_and_chat_enable_local_ocr`), surrounding window context toggle, capture edge padding (`0 / 12 / 24px`, clamped `0..=48`), max screenshot resolution (`1024 / 1568 / 2048px`, clamped `512..=3072`), and default popover pinning (`point_and_chat_pin_popover_by_default`).
+- **Automated Verification Suites (`v2.60.4`)**:
+  - `cargo test --offline -p fabushi_harness point_and_chat`: **2 / 2 PASS** (default values, legacy `~/.openbot` fallback, primary `~/.fabushi` write, clamping, nonce fencing).
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests -- --test-threads=2`: **12 / 12 PASS** (incl. `whats_new_releases.json` top version `2.60.4` and strict `Fabushi` brand verification).
+  - `cargo test --offline -p gpui_telegram_desktop --test prism_avatars_regression_tests -- --test-threads=2`: **6 / 6 PASS** (verifies upstream `v2.60.3` 3D Prism / Candy Vinyl unification intact post-rebase).
+  - `cargo test --offline -p gpui_telegram_desktop --test milestone_3_settings_regression_tests -- --test-threads=2`: **10 / 10 PASS** (all 24 `SettingsSectionType` variants, persistence roundtrip, clamping).
+  - `cargo test --offline -p gpui_telegram_desktop --test muse_apple_ui_alignment_tests -- --test-threads=2`: **21 / 21 PASS** (incl. `top_chrome_avatar_and_decluttered_chrome_invariants` and `dot_style_stage_removes_top_session_hud_and_enlarges_frameless_bot_avatar`).
+  - `cargo test --offline -p gpui_telegram_desktop --test point_and_chat_desktop_tests -- --test-threads=2`: **8 / 8 PASS** (incl. `settings_shortcuts_custom_hotkey_recorder_and_tunable_params`).
+  - `cargo test --offline -p gpui_telegram_desktop --lib -- shell_bot_fusion::tests point_and_chat_preferences --test-threads=2`: **9 / 9 PASS** (incl. `visible_tab_window_keeps_active_tab_and_prevents_crushing_on_overflow`, `return_to_launcher_preserves_open_tabs_while_close_all_tabs_clears_them`, `split_down_preserves_active_miniapp_and_custom_tabs`, and legacy preferences migration).
+- **Mandatory Delivery Guardrails (`v2.60.4`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 code/symbol/shim violations; `inherited/`, `crates/browser-policy/`, `apps/browser-engine/` untouched vs `origin/main`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

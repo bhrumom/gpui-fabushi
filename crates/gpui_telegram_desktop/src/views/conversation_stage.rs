@@ -61,13 +61,15 @@ use crate::views::stage::session_hud::{
     render_execution_location_popover,
 };
 use crate::views::stage::stage_bars::{
-    ChatSearchBarLayout, MUSE_STAGE_BOT_HEADER_HEIGHT_PX, MuseStageHeaderProps, OpenBotHeaderProps,
-    OpenBotModelPickerPopoverProps, TopBarUiAction, compute_chat_search_bar_layout,
-    render_muse_apple_stage_header, render_openbot_conversation_header,
-    render_openbot_model_picker_popover, render_openbot_pinned_messages_popover,
-    render_pinned_banner_46px, render_scroll_to_bottom_fab, render_side_chats_popover,
-    render_stage_more_menu_overlay, render_stage_search_bar, render_stage_top_bar_with_group_ext,
-    resolve_muse_side_chats_popover_top_y,
+    ChatSearchBarLayout, MUSE_STAGE_BOT_HEADER_HEIGHT_PX,
+    MUSE_STAGE_TOP_CHROME_BOT_SCRIM_HEIGHT_PX, MUSE_STAGE_TOP_CHROME_PEER_SCRIM_HEIGHT_PX,
+    MuseStageHeaderProps, OpenBotHeaderProps, OpenBotModelPickerPopoverProps, TopBarUiAction,
+    compute_chat_search_bar_layout, compute_muse_top_chrome_popover_top_y,
+    render_muse_apple_stage_header, render_muse_stage_top_fade_scrim,
+    render_openbot_conversation_header, render_openbot_model_picker_popover,
+    render_openbot_pinned_messages_popover, render_pinned_banner_46px, render_scroll_to_bottom_fab,
+    render_side_chats_popover, render_stage_more_menu_overlay, render_stage_search_bar,
+    render_stage_top_bar_with_group_ext, resolve_muse_side_chats_popover_top_y,
 };
 use crate::views::stage::stage_bubble::{
     BotAssistRenderContext, BubbleGroupLayout, OpenBotBubbleExtra, render_message_row_openbot,
@@ -1160,6 +1162,7 @@ pub struct ConversationStage {
     pub loaded_history_chats: HashSet<u64>,
     // M3 OpenBot ConversationHeader, AgentActivity, AgentSteps, ScrollRail & Group Channel state
     pub external_header_hosted: bool,
+    pub top_chrome_avatar_hosted: bool,
     pub pinned_popover_open: bool,
     pub model_picker_open: bool,
     pub model_picker: crate::components::openbot_model_picker::OpenBotModelPickerState,
@@ -1447,6 +1450,7 @@ impl ConversationStage {
             is_loading_workspace: false,
             loaded_history_chats: HashSet::new(),
             external_header_hosted: false,
+            top_chrome_avatar_hosted: false,
             pinned_popover_open: false,
             model_picker_open: false,
             model_picker: crate::components::openbot_model_picker::OpenBotModelPickerState::default(
@@ -6105,7 +6109,13 @@ impl Render for ConversationStage {
                     .size_full()
                     .px(px(12.0))
                     .pt(px(if is_apple && !self.compact_floating_overlay {
-                        if self.is_bot_chat || self.active_fabushi_bot.is_some() {
+                        if self.top_chrome_avatar_hosted {
+                            if self.is_bot_chat || self.active_fabushi_bot.is_some() {
+                                MUSE_STAGE_TOP_CHROME_BOT_SCRIM_HEIGHT_PX
+                            } else {
+                                MUSE_STAGE_TOP_CHROME_PEER_SCRIM_HEIGHT_PX
+                            }
+                        } else if self.is_bot_chat || self.active_fabushi_bot.is_some() {
                             MUSE_STAGE_BOT_HEADER_HEIGHT_PX
                         } else {
                             104.0
@@ -6667,6 +6677,14 @@ impl Render for ConversationStage {
                     && !self.compact_floating_overlay
                     && !(self.select_mode_active || !self.selected_message_ids.is_empty()),
                 |el| {
+                    if self.top_chrome_avatar_hosted {
+                        let scrim_h = if self.is_bot_chat || self.active_fabushi_bot.is_some() {
+                            MUSE_STAGE_TOP_CHROME_BOT_SCRIM_HEIGHT_PX
+                        } else {
+                            MUSE_STAGE_TOP_CHROME_PEER_SCRIM_HEIGHT_PX
+                        };
+                        return el.child(render_muse_stage_top_fade_scrim(scrim_h, &self.palette));
+                    }
                     let group_tiles = (!self.group_member_tiles.is_empty())
                         .then_some(self.group_member_tiles.as_slice());
                     let active_thread_label = self.active_thread_label();
@@ -7645,16 +7663,27 @@ impl Render for ConversationStage {
                 && show_top_chrome
                 && !(self.select_mode_active || !self.selected_message_ids.is_empty());
             let has_session_hud = false;
-            let top_y = resolve_muse_side_chats_popover_top_y(
-                self.stage_bounds_probe.get(),
-                self.transcript_bounds_probe.get(),
-                self.side_chats_trigger_bounds_probe.get(),
-                is_bot,
-                is_group_chat,
-                is_thinking,
-                has_inline_header,
-                has_session_hud,
-            );
+            let top_y = if self.top_chrome_avatar_hosted
+                && self.side_chats_trigger_bounds_probe.get().is_none()
+            {
+                compute_muse_top_chrome_popover_top_y(
+                    is_bot,
+                    is_group_chat,
+                    is_thinking,
+                    crate::views::stage::stage_bars::OPENBOT_HEADER_HEIGHT,
+                )
+            } else {
+                resolve_muse_side_chats_popover_top_y(
+                    self.stage_bounds_probe.get(),
+                    self.transcript_bounds_probe.get(),
+                    self.side_chats_trigger_bounds_probe.get(),
+                    is_bot,
+                    is_group_chat,
+                    is_thinking,
+                    has_inline_header,
+                    has_session_hud,
+                )
+            };
             root = root.child(render_side_chats_popover(
                 self.active_thread_id.as_deref(),
                 self.draft_side_chat,

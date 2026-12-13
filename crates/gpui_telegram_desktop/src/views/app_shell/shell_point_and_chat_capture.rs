@@ -10,8 +10,8 @@ use fabushi_remote_engine::{
     inspect_element_at_point,
 };
 use fabushi_ui_specs::point_and_chat::{
-    AttachedScreenRegion, CAPTURE_PADDING_PX, DisplayViewport, HoveredAncestor, HoveredTarget,
-    MAX_ATTACHED_REGIONS, MAX_CAPTURE_LONG_EDGE_PX, MAX_CONTEXT_LONG_EDGE_PX, PointAndChatMode,
+    AttachedScreenRegion, DisplayViewport, HoveredAncestor, HoveredTarget,
+    MAX_ATTACHED_REGIONS, MAX_CONTEXT_LONG_EDGE_PX, PointAndChatMode,
     ScreenRect,
 };
 use gpui::{AsyncApp, Context, DisplayId, RenderImage, WeakEntity};
@@ -266,11 +266,14 @@ impl AppShell {
             display_index,
             selection_logical: effective_rect.to_array(),
             window_logical: matched_inspect.as_ref().and_then(|r| r.window_bounds),
-            pad_logical_px: CAPTURE_PADDING_PX,
-            max_long_edge_px: MAX_CAPTURE_LONG_EDGE_PX,
+            pad_logical_px: self.preferences.point_and_chat_capture_padding_px.min(48) as f32,
+            max_long_edge_px: self
+                .preferences
+                .point_and_chat_max_long_edge_px
+                .clamp(512, 3072),
             max_context_long_edge_px: MAX_CONTEXT_LONG_EDGE_PX,
             include_surrounding_context: self.preferences.point_and_chat_include_context_image,
-            run_ocr: true,
+            run_ocr: self.preferences.point_and_chat_enable_local_ocr,
         };
         let runtime = self.client.runtime().clone();
 

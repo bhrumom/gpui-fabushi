@@ -921,10 +921,13 @@ pub fn render_stories_strip_interactive<V: 'static>(
     on_click_story: impl Fn(&mut V, u64, String, &mut Context<V>) + Clone + 'static,
     on_click_moments_header: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> Option<AnyElement> {
+    let is_apple = palette.is_apple_style();
+    if is_apple && stories.elements.is_empty() {
+        return None;
+    }
     if stories.elements.is_empty() && !show_add_button {
         return None;
     }
-    let is_apple = palette.is_apple_style();
     let is_dark = palette.mode.is_dark();
     if is_apple {
         let hover_bg = if is_dark { rgb(0x212124) } else { rgb(0xEFEFF3) };

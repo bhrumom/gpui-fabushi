@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.60.4",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面修复右侧工作区标签栏溢出与裁切问题：按可用宽度动态计算可见标签窗口，防止插件/小程序/浏览器/文档标签被挤压成单字残片；确保当前活跃标签始终处于可见窗口、`+` 新建按钮永不被裁切，并将溢出角标 `▾ +N` 升级为可交互标签切换与单点关闭菜单。",
+            "修复点击侧边栏右上角 `... → 返回启动页` 时清空所有已打开标签页的问题：现在「打开启动页（保留标签页）」以非破坏方式切回启动页并完整保留所有插件、浏览器、文件与自定义标签，同时将破坏性操作独立为显式的「关闭其他标签页」与「关闭全部标签页」。",
+            "彻底修复并重设计「上下分屏」体验：原「向下拆分」在插件或自定义页面激活时会误清主视图；现已支持在任意插件/小程序、自定义页面与原生面板下方同时分屏打开文件、浏览器或话题，并在下方分屏顶栏提供「分屏」标识、快捷面板切换、上下互换与一键关闭。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "净化主界面顶栏与会话侧栏：移除常驻的「指向提问」顶栏按钮与「动态」快捷入口，并在无活跃动态时自动隐藏左侧会话列表中的空白动态栏（动态仍可通过最左侧导航栏与新标签启动页一键打开）。",
+            "将聊天主舞台的悬浮机器人/联系人头像与名称胶囊锚定至窗口最顶部（贴合顶部栏空闲居中区域），并升级双段渐变淡出遮罩，释放更多垂直阅读空间且不再遮挡滚过的正文。",
+            "将「指向提问」完整收口至「设置 → 指向提问与快捷键」并由全局快捷键随时呼出：新增实时交互式「录制自定义快捷键」功能（支持任意修饰键组合、Esc 取消与冲突提示），并开放本地文字识别 (OCR)、周围窗口上下文、截取边缘留白（0 / 12 / 24px）、截图最大分辨率（1024 / 1568 / 2048px）与默认置顶浮窗等全套可调参数。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed right workspace tab bar crushing and clipping: dynamically budgets visible tabs by header width so plugin, mini-app, browser, and document tabs never collapse to single-character slivers, keeps the active tab in view and the `+` button unclipped, and makes the `▾ +N` overflow badge an interactive menu to switch or close any open tab.",
+            "Fixed `... -> Return to Launcher` destroying every open tab: returning to the launcher now preserves all open plugin, browser, file, and custom tabs non-destructively, while explicit destructive cleanup is separated into \"Close Other Tabs\" and \"Close All Tabs\".",
+            "Fixed and redesigned vertical split view: previously splitting down cleared active plugin/mini-app and custom tabs; vertical split now works universally beneath any plugin, custom page, or native pane, with clear menu choices (Split below -> Files / Browser / Threads) and a lower split bar with quick pane switching, swap, and close."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Decluttered main window chrome and chat sidebar: removed the persistent main-bar Point and Chat button and Feed quick-launch buttons, and automatically hid the empty Feed stories row in the chat sidebar when there are no active stories (Feed remains one click away from the left rail and New Tab launcher).",
+            "Anchored the centered floating chat avatar and name pill flush to the top of the window over the unused center of the top chrome strip, paired with a smoother two-band top fade scrim so scrolled messages never bleed behind the avatar.",
+            "Consolidated Point and Chat configuration into Settings -> Point & Shortcuts for hotkey-first usage: added an interactive custom shortcut recorder alongside platform presets, plus full adjustable parameters for local OCR, surrounding window context, capture edge padding (0 / 12 / 24px), max screenshot resolution (1024 / 1568 / 2048px), and default popover pinning."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.60.3",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.60.3",

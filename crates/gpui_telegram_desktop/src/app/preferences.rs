@@ -183,6 +183,12 @@ fn default_point_and_chat_hotkey() -> String {
     fabushi_ui_specs::point_and_chat::HotkeySpec::default_for_platform(std::env::consts::OS)
         .to_config_string()
 }
+fn default_point_and_chat_capture_padding_px() -> u32 {
+    12
+}
+fn default_point_and_chat_max_long_edge_px() -> u32 {
+    1568
+}
 
 /// Granular Chrome-style account browser synchronization toggles.
 /// All categories default to `true` so signing into a Fabushi account automatically
@@ -520,6 +526,18 @@ pub struct AppPreferences {
     /// Attach surrounding window context image when a pointed target covers < 45% of its window.
     #[serde(default = "default_true")]
     pub point_and_chat_include_context_image: bool,
+    /// Extract on-device OCR text from captured screen regions to augment visual context.
+    #[serde(default = "default_true")]
+    pub point_and_chat_enable_local_ocr: bool,
+    /// Logical pixel margin added around captured screen targets (0..=48px, default 12px).
+    #[serde(default = "default_point_and_chat_capture_padding_px")]
+    pub point_and_chat_capture_padding_px: u32,
+    /// Maximum long-edge resolution (px) for captured screenshots sent to the model (512..=3072px, default 1568px).
+    #[serde(default = "default_point_and_chat_max_long_edge_px")]
+    pub point_and_chat_max_long_edge_px: u32,
+    /// Keep newly opened Point and Chat floating popovers pinned on top by default.
+    #[serde(default)]
+    pub point_and_chat_pin_popover_by_default: bool,
     /// Last Fabushi Bot user ID targeted inside Point and Chat (`None` uses default primary Bot).
     #[serde(default)]
     pub point_and_chat_last_bot_user_id: Option<i64>,
@@ -571,6 +589,10 @@ impl Default for AppPreferences {
             point_and_chat_enabled: true,
             point_and_chat_hotkey: default_point_and_chat_hotkey(),
             point_and_chat_include_context_image: true,
+            point_and_chat_enable_local_ocr: true,
+            point_and_chat_capture_padding_px: default_point_and_chat_capture_padding_px(),
+            point_and_chat_max_long_edge_px: default_point_and_chat_max_long_edge_px(),
+            point_and_chat_pin_popover_by_default: false,
             point_and_chat_last_bot_user_id: None,
             keep_awake_when_locked: true,
         }
@@ -881,6 +903,10 @@ mod execution_mode_and_oauth_boundary_tests {
         assert!(def.point_and_chat_enabled);
         assert_eq!(def.point_and_chat_hotkey, expected_hotkey);
         assert!(def.point_and_chat_include_context_image);
+        assert!(def.point_and_chat_enable_local_ocr);
+        assert_eq!(def.point_and_chat_capture_padding_px, 12);
+        assert_eq!(def.point_and_chat_max_long_edge_px, 1568);
+        assert!(!def.point_and_chat_pin_popover_by_default);
         assert_eq!(def.point_and_chat_last_bot_user_id, None);
 
         let mut val = serde_json::to_value(&def).expect("serialize default prefs");
@@ -888,12 +914,20 @@ mod execution_mode_and_oauth_boundary_tests {
         obj.remove("point_and_chat_enabled");
         obj.remove("point_and_chat_hotkey");
         obj.remove("point_and_chat_include_context_image");
+        obj.remove("point_and_chat_enable_local_ocr");
+        obj.remove("point_and_chat_capture_padding_px");
+        obj.remove("point_and_chat_max_long_edge_px");
+        obj.remove("point_and_chat_pin_popover_by_default");
         obj.remove("point_and_chat_last_bot_user_id");
         let restored: AppPreferences =
             serde_json::from_value(val).expect("deserialize legacy prefs without point_and_chat");
         assert!(restored.point_and_chat_enabled);
         assert_eq!(restored.point_and_chat_hotkey, expected_hotkey);
         assert!(restored.point_and_chat_include_context_image);
+        assert!(restored.point_and_chat_enable_local_ocr);
+        assert_eq!(restored.point_and_chat_capture_padding_px, 12);
+        assert_eq!(restored.point_and_chat_max_long_edge_px, 1568);
+        assert!(!restored.point_and_chat_pin_popover_by_default);
         assert_eq!(restored.point_and_chat_last_bot_user_id, None);
     }
 

@@ -33,6 +33,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_capture_padding_px() -> u32 {
+    12
+}
+
+fn default_max_long_edge_px() -> u32 {
+    1568
+}
+
 fn default_platform_hotkey() -> String {
     PointAndChatHarnessConfig::default_hotkey_for_os(std::env::consts::OS)
 }
@@ -48,6 +56,12 @@ pub struct PointAndChatHarnessConfig {
     pub include_surrounding_context: bool,
     #[serde(default = "default_true")]
     pub enable_local_ocr: bool,
+    #[serde(default = "default_capture_padding_px")]
+    pub capture_padding_px: u32,
+    #[serde(default = "default_max_long_edge_px")]
+    pub max_long_edge_px: u32,
+    #[serde(default)]
+    pub pin_popover_by_default: bool,
 }
 
 impl Default for PointAndChatHarnessConfig {
@@ -57,6 +71,9 @@ impl Default for PointAndChatHarnessConfig {
             hotkey: default_platform_hotkey(),
             include_surrounding_context: true,
             enable_local_ocr: true,
+            capture_padding_px: default_capture_padding_px(),
+            max_long_edge_px: default_max_long_edge_px(),
+            pin_popover_by_default: false,
         }
     }
 }
@@ -71,6 +88,16 @@ impl PointAndChatHarnessConfig {
         }
     }
 
+    /// Clamps numeric capture parameters into safe bounded ranges.
+    pub fn sanitized(mut self) -> Self {
+        if self.hotkey.trim().is_empty() {
+            self.hotkey = default_platform_hotkey();
+        }
+        self.capture_padding_px = self.capture_padding_px.min(48);
+        self.max_long_edge_px = self.max_long_edge_px.clamp(512, 3072);
+        self
+    }
+
     /// Loads configuration using canonical `~/.fabushi/point_and_chat.json` with read-only
     /// legacy fallback via [`BrandConfigPaths`]. Returns defaults when no file exists yet.
     pub fn load_from_brand_paths(paths: &BrandConfigPaths) -> Result<Self, String> {
@@ -83,16 +110,13 @@ impl PointAndChatHarnessConfig {
                 resolved.path.display()
             )
         })?;
-        let mut cfg: Self = serde_json::from_str(&raw).map_err(|err| {
+        let cfg: Self = serde_json::from_str(&raw).map_err(|err| {
             format!(
                 "Failed to parse Fabushi Point and Chat config `{}`: {err}",
                 resolved.path.display()
             )
         })?;
-        if cfg.hotkey.trim().is_empty() {
-            cfg.hotkey = default_platform_hotkey();
-        }
-        Ok(cfg)
+        Ok(cfg.sanitized())
     }
 
     /// Atomically persists configuration with `0600` permissions strictly to the primary
@@ -300,8 +324,11 @@ mod tests {
         assert!(initial.enabled);
         assert!(initial.include_surrounding_context);
         assert!(initial.enable_local_ocr);
+        assert_eq!(initial.capture_padding_px, 12);
+        assert_eq!(initial.max_long_edge_px, 1568);
+        assert!(!initial.pin_popover_by_default);
 
-        // Read-only legacy fallback under ~/.openbot/point_and_chat.json
+        // Read-only legacy fallback under ~/.openbot/point_and_chat.json (missing newer fields -> defaults)
         let legacy_file = dir.path().join(".openbot").join(POINT_AND_CHAT_CONFIG_REL_PATH);
         fs::create_dir_all(legacy_file.parent().unwrap()).expect("mkdir legacy");
         fs::write(
@@ -312,6 +339,9 @@ mod tests {
         let from_legacy = PointAndChatHarnessConfig::load_from_brand_paths(&paths).expect("legacy");
         assert_eq!(from_legacy.hotkey, "Ctrl+Alt+Space");
         assert!(!from_legacy.include_surrounding_context);
+        assert_eq!(from_legacy.capture_padding_px, 12);
+        assert_eq!(from_legacy.max_long_edge_px, 1568);
+        assert!(!from_legacy.pin_popover_by_default);
 
         // Save always writes to ~/.fabushi/point_and_chat.json and leaves legacy untouched
         let updated = PointAndChatHarnessConfig {
@@ -319,6 +349,9 @@ mod tests {
             hotkey: "Alt+Shift+Space".to_string(),
             include_surrounding_context: true,
             enable_local_ocr: false,
+            capture_padding_px: 24,
+            max_long_edge_px: 2048,
+            pin_popover_by_default: true,
         };
         let written = updated.save_to_brand_paths(&paths).expect("save");
         assert_eq!(
@@ -329,6 +362,21 @@ mod tests {
         assert_eq!(reloaded, updated);
         let legacy_raw = fs::read_to_string(&legacy_file).expect("legacy untouched");
         assert!(legacy_raw.contains("Ctrl+Alt+Space"));
+
+        // Sanitization clamps extreme values safely
+        let clamped = PointAndChatHarnessConfig {
+            enabled: true,
+            hotkey: "  ".to_string(),
+            include_surrounding_context: true,
+            enable_local_ocr: true,
+            capture_padding_px: 999,
+            max_long_edge_px: 99999,
+            pin_popover_by_default: false,
+        }
+        .sanitized();
+        assert!(!clamped.hotkey.trim().is_empty());
+        assert_eq!(clamped.capture_padding_px, 48);
+        assert_eq!(clamped.max_long_edge_px, 3072);
     }
 
     #[test]

@@ -929,9 +929,7 @@ impl AppShell {
             anchored_popovers.push(rail_help_menu_rect(effective_vp_h));
         }
 
-        let side_panel_dropdown_open = self.bot_fusion.side_panel.add_menu_open
-            || self.bot_fusion.side_panel.more_menu_open
-            || self.bot_fusion.side_panel.browser_page_menu_open;
+        let side_panel_dropdown_open = self.bot_fusion.side_panel.any_dropdown_open();
 
         ShellNativeOcclusionContext {
             has_full_window_modal,

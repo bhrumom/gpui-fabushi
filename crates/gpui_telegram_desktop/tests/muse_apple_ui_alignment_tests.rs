@@ -1620,3 +1620,71 @@ fn dot_style_stage_removes_top_session_hud_and_enlarges_frameless_bot_avatar() {
         "muse-stage-bot wrapper must stay frameless without circular disc shadow: {bot_arm}"
     );
 }
+
+#[test]
+fn top_chrome_avatar_and_decluttered_chrome_invariants() {
+    use gpui_telegram_desktop::views::stage::stage_bars::{
+        MUSE_STAGE_TOP_CHROME_BOT_SCRIM_HEIGHT_PX, MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX,
+        MUSE_STAGE_TOP_CHROME_PEER_SCRIM_HEIGHT_PX, MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX,
+        OPENBOT_HEADER_HEIGHT, compute_muse_top_chrome_popover_top_y,
+    };
+
+    // 1. Top-chrome anchored floating avatar geometry sits flush at window top over the 38px chrome strip.
+    assert!(MUSE_STAGE_TOP_CHROME_BOT_TOP_OFFSET_PX <= 0.0);
+    assert!(MUSE_STAGE_TOP_CHROME_PEER_TOP_OFFSET_PX <= 6.0);
+    assert!(MUSE_STAGE_TOP_CHROME_BOT_SCRIM_HEIGHT_PX < 100.0);
+    assert!(MUSE_STAGE_TOP_CHROME_PEER_SCRIM_HEIGHT_PX < 72.0);
+    let bot_idle = compute_muse_top_chrome_popover_top_y(true, false, false, OPENBOT_HEADER_HEIGHT);
+    assert!(
+        (bot_idle - 56.0).abs() < 0.01,
+        "expected top-chrome bot idle popover anchor = 56.0px, got {bot_idle}"
+    );
+    let bot_thinking =
+        compute_muse_top_chrome_popover_top_y(true, false, true, OPENBOT_HEADER_HEIGHT);
+    assert!(
+        (bot_thinking - 72.0).abs() < 0.01,
+        "expected top-chrome bot thinking popover anchor = 72.0px, got {bot_thinking}"
+    );
+    let dm_idle =
+        compute_muse_top_chrome_popover_top_y(false, false, false, OPENBOT_HEADER_HEIGHT);
+    assert!(
+        (dm_idle - 34.0).abs() < 0.01,
+        "expected top-chrome human DM popover anchor = 34.0px, got {dm_idle}"
+    );
+
+    // 2. Main shell top chrome strip must NOT show persistent Point & Chat or Feed buttons,
+    //    and must host the centered floating chat avatar inside #app-shell-workspace-frame.
+    let shell_src = include_str!("../src/views/shell.rs");
+    assert!(
+        !shell_src.contains("\"hdr-trigger-point-and-chat\""),
+        "Point and Chat trigger button must live in Settings + global hotkey, not main top bar"
+    );
+    assert!(
+        !shell_src.contains("\"hdr-open-feed-side-panel\""),
+        "Feed quick button must not persist in main top chrome strip"
+    );
+    assert!(
+        shell_src.contains("render_muse_top_chrome_floating_avatar("),
+        "AppShell must mount centered floating chat avatar flush at top of workspace frame"
+    );
+
+    // 3. Right side-panel header must not show persistent Feed quick button, and must expose
+    //    interactive overflow chevron + overflow menu.
+    let fusion_src = include_str!("../src/views/app_shell/shell_bot_fusion.rs");
+    assert!(
+        !fusion_src.contains("\"openbot-sp-hdr-feed-quick\""),
+        "Side panel header must not render persistent ✦ 动态 quick button"
+    );
+    assert!(
+        fusion_src.contains("\"openbot-sp-hdr-overflow-chevron\"")
+            && fusion_src.contains("\"openbot-sp-overflow-menu\""),
+        "Side panel header must expose interactive overflow chevron and tab list popover"
+    );
+
+    // 4. Empty stories row in left chat sidebar stays hidden when no stories exist.
+    let dialogs_src = include_str!("../src/views/sidebar/dialogs_renderer.rs");
+    assert!(
+        dialogs_src.contains("if is_apple && stories.elements.is_empty()"),
+        "Apple/Fabushi sidebar stories strip must stay hidden when 0 stories are active"
+    );
+}

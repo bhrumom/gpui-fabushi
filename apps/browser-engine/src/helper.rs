@@ -6,15 +6,272 @@
 //! Runs inside sandboxed renderer, GPU, and utility subprocesses: never touches the filesystem,
 //! registry, sockets, or pipes directly.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use cef::rc::Rc as _;
 use cef::{
-    App, Browser, CefString, DictionaryValue, Frame, ImplApp, ImplBrowser, ImplDictionaryValue, ImplFrame,
-    ImplListValue, ImplProcessMessage, ImplRenderProcessHandler, ImplV8Context, ImplV8Value,
-    ProcessId, ProcessMessage, RenderProcessHandler, SchemeRegistrar, V8Context, WrapApp,
-    WrapRenderProcessHandler, sys, wrap_app, wrap_render_process_handler,
+    App, Browser, CefString, DictionaryValue, Frame, ImplApp, ImplBrowser, ImplDictionaryValue,
+    ImplFrame, ImplListValue, ImplProcessMessage, ImplRenderProcessHandler, ImplV8Context,
+    ImplV8Handler, ImplV8Value, ProcessId, ProcessMessage, RenderProcessHandler, SchemeRegistrar,
+    V8Context, V8Handler, V8Propertyattribute, V8Value, WrapApp, WrapRenderProcessHandler,
+    WrapV8Handler, sys, v8_context_get_current_context, v8_value_create_function, wrap_app,
+    wrap_render_process_handler, wrap_v8_handler,
 };
 
 use crate::preview::scheme as preview_scheme;
+
+/// Process-message name emitted from the renderer after Blink's own clipboard write succeeds,
+/// allowing the browser process to mirror the copied text to the foreground host OS clipboard.
+pub(crate) const CLIPBOARD_WRITE_TEXT_MSG: &str = "fabushi.clipboard_write_text";
+
+static CLIPBOARD_MIRROR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+wrap_v8_handler! {
+    struct HostClipboardV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let Some(arg) = arguments
+                .and_then(|args| args.first())
+                .and_then(|opt| opt.as_ref())
+                .filter(|val| val.is_string() != 0)
+            else {
+                return 1;
+            };
+            let raw = CefString::from(&arg.string_value()).to_string();
+            if raw.is_empty() {
+                return 1;
+            }
+            let text =
+                crate::menu_extras::truncate_utf8(&raw, crate::menu_extras::MAX_COPIED_TEXT_BYTES);
+            if let Some(frame) = v8_context_get_current_context().and_then(|ctx| ctx.frame())
+                && let Some(mut msg) =
+                    cef::process_message_create(Some(&CefString::from(CLIPBOARD_WRITE_TEXT_MSG)))
+                && let Some(args) = msg.argument_list()
+            {
+                args.set_string(0, Some(&CefString::from(text.as_str())));
+                frame.send_process_message(
+                    sys::cef_process_id_t::PID_BROWSER.into(),
+                    Some(&mut msg),
+                );
+            }
+            1
+        }
+    }
+}
+
+/// Generates the zero-leakage IIFE evaluated inside `on_context_created` BEFORE page scripts or
+/// `Page.addScriptToEvaluateOnNewDocument` (`clipboard_gate_script`) run:
+/// - Captures and immediately deletes the ephemeral native V8 bridge function from `globalThis`.
+/// - Mirrors `navigator.clipboard.writeText(text)` and `navigator.clipboard.write(items)` ONLY
+///   after Blink's native Promise resolves (preserving Blink's secure-context, focus,
+///   Permissions-Policy, and transient user activation enforcement).
+/// - Mirrors `document.execCommand("copy"|"cut")` ONLY after Blink's native call returns `true`.
+/// - Runs beneath `clipboard_gate_script`, so blocked preview/agent/cross-origin calls are
+///   rejected before ever reaching this wrapper.
+pub(crate) fn build_host_clipboard_mirror_js(key: &str) -> String {
+    let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"__fabushi_cb\"".to_owned());
+    format!(
+        r#"(() => {{
+  "use strict";
+  const mirror = globalThis[{key_json}];
+  try {{ delete globalThis[{key_json}]; }} catch {{}}
+  if (typeof mirror !== "function") return;
+  const apply = Reflect.apply;
+  const define = Object.defineProperty;
+  const ProxyCtor = Proxy;
+  const StringCtor = String;
+  const isArray = Array.isArray;
+  const promiseThen = Promise.prototype.then;
+  const strToLower = String.prototype.toLowerCase;
+  const addListener = EventTarget.prototype.addEventListener;
+  const removeListener = EventTarget.prototype.removeEventListener;
+  const clipProto = globalThis.Clipboard && Clipboard.prototype;
+  if (clipProto) {{
+    if (typeof clipProto.writeText === "function") {{
+      const origWriteText = clipProto.writeText;
+      const wrappedWriteText = new ProxyCtor(origWriteText, {{
+        apply(target, self, args) {{
+          const text = args.length > 0 ? StringCtor(args[0]) : "";
+          const res = apply(target, self, args);
+          if (res && typeof res.then === "function") {{
+            try {{
+              apply(promiseThen, res, [
+                () => {{ try {{ mirror(text); }} catch {{}} }},
+                () => {{}},
+              ]);
+            }} catch {{}}
+          }}
+          return res;
+        }},
+      }});
+      define(clipProto, "writeText", {{
+        value: wrappedWriteText,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      }});
+    }}
+    if (typeof clipProto.write === "function") {{
+      const origWrite = clipProto.write;
+      const wrappedWrite = new ProxyCtor(origWrite, {{
+        apply(target, self, args) {{
+          const items = args.length > 0 ? args[0] : null;
+          const res = apply(target, self, args);
+          if (res && typeof res.then === "function" && items && typeof items[Symbol.iterator] === "function") {{
+            let plainBlobPromise = null;
+            try {{
+              for (const item of items) {{
+                if (item && typeof item.getType === "function" && isArray(item.types) && item.types.includes("text/plain")) {{
+                  plainBlobPromise = item.getType("text/plain");
+                  break;
+                }}
+              }}
+            }} catch {{}}
+            if (plainBlobPromise && typeof plainBlobPromise.then === "function") {{
+              try {{
+                apply(promiseThen, res, [
+                  () => {{
+                    try {{
+                      apply(promiseThen, plainBlobPromise, [
+                        (blob) => {{
+                          if (blob && typeof blob.text === "function") {{
+                            apply(promiseThen, blob.text(), [
+                              (t) => {{ if (typeof t === "string" && t.length > 0) {{ try {{ mirror(t); }} catch {{}} }} }},
+                              () => {{}},
+                            ]);
+                          }}
+                        }},
+                        () => {{}},
+                      ]);
+                    }} catch {{}}
+                  }},
+                  () => {{}},
+                ]);
+              }} catch {{}}
+            }}
+          }}
+          return res;
+        }},
+      }});
+      define(clipProto, "write", {{
+        value: wrappedWrite,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      }});
+    }}
+  }}
+  const docProto = globalThis.Document && Document.prototype;
+  if (docProto && typeof docProto.execCommand === "function") {{
+    const origExec = docProto.execCommand;
+    const wrappedExec = new ProxyCtor(origExec, {{
+      apply(target, self, args) {{
+        let cmd = "";
+        try {{ cmd = apply(strToLower, StringCtor(args[0] ?? ""), []); }} catch {{}}
+        if (cmd !== "copy" && cmd !== "cut") {{
+          return apply(target, self, args);
+        }}
+        let captured = null;
+        let selected = "";
+        try {{
+          const doc = self && self.nodeType === 9 ? self : document;
+          let root = doc;
+          let active = doc && doc.activeElement;
+          for (let depth = 0; depth < 16 && active && active.shadowRoot && active.shadowRoot.activeElement; depth++) {{
+            root = active.shadowRoot;
+            active = active.shadowRoot.activeElement;
+          }}
+          if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) {{
+            const t = apply(strToLower, StringCtor(active.type || ""), []);
+            if (t !== "password") {{
+              const s = typeof active.selectionStart === "number" ? active.selectionStart : 0;
+              const e = typeof active.selectionEnd === "number" ? active.selectionEnd : 0;
+              if (e > s) selected = StringCtor(active.value || "").slice(s, e);
+            }}
+          }}
+          if (!selected) {{
+            let sel = root && typeof root.getSelection === "function" ? root.getSelection() : null;
+            if (!sel || !sel.toString()) sel = doc && typeof doc.getSelection === "function" ? doc.getSelection() : null;
+            if (sel) selected = StringCtor(sel.toString() || "");
+          }}
+        }} catch {{}}
+        const onCopy = (ev) => {{
+          try {{
+            const dt = ev && ev.clipboardData;
+            if (dt && typeof dt.setData === "function") {{
+              const origSetData = dt.setData;
+              dt.setData = function(type, val) {{
+                if (apply(strToLower, StringCtor(type || ""), []) === "text/plain") {{
+                  captured = StringCtor(val ?? "");
+                }}
+                return apply(origSetData, this, arguments);
+              }};
+            }}
+          }} catch {{}}
+        }};
+        try {{ apply(addListener, globalThis, [cmd, onCopy, true]); }} catch {{}}
+        let ok = false;
+        try {{
+          ok = apply(target, self, args);
+        }} finally {{
+          try {{ apply(removeListener, globalThis, [cmd, onCopy, true]); }} catch {{}}
+        }}
+        if (ok) {{
+          const out = captured !== null ? captured : selected;
+          if (out) {{
+            try {{ mirror(out); }} catch {{}}
+          }}
+        }}
+        return ok;
+      }},
+    }});
+    define(docProto, "execCommand", {{
+      value: wrappedExec,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    }});
+  }}
+}})()"#
+    )
+}
+
+fn install_host_clipboard_mirror(context: Option<&V8Context>) {
+    let Some(ctx) = context else { return };
+    if ctx.enter() == 0 {
+        return;
+    }
+    if let Some(global) = ctx.global() {
+        let seq = CLIPBOARD_MIRROR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key_str = format!("__fabushi_cb_m_{}_{}", std::process::id(), seq);
+        let key = CefString::from(key_str.as_str());
+        let mut handler = HostClipboardV8Handler::new();
+        if let Some(mut func) = v8_value_create_function(Some(&key), Some(&mut handler))
+            && global.set_value_bykey(Some(&key), Some(&mut func), V8Propertyattribute::default())
+                != 0
+        {
+            let js = build_host_clipboard_mirror_js(&key_str);
+            let (mut retval, mut exception) = (None, None);
+            let _ = ctx.eval(
+                Some(&CefString::from(js.as_str())),
+                Some(&CefString::from("fabushi-clipboard-mirror.js")),
+                1,
+                Some(&mut retval),
+                Some(&mut exception),
+            );
+            let _ = global.delete_value_bykey(Some(&key));
+        }
+    }
+    let _ = ctx.exit();
+}
 
 /// DENY-BY-DEFAULT V8 lockdown for ANY non-main extension subframe (any depth, including
 /// `chrome-extension://`, `about:blank`, `about:srcdoc`, `blob:`, `data:`).
@@ -255,6 +512,7 @@ wrap_render_process_handler! {
             context: Option<&mut V8Context>,
         ) {
             send_renderer_pid(frame.as_deref().cloned());
+            install_host_clipboard_mirror(context.as_deref());
             lock_print(browser.as_deref(), context.as_deref());
             inject_fingerprint_stealth(browser.as_deref(), frame.as_deref(), context.as_deref());
             lockdown_extension_child_frame(browser.as_deref(), frame.as_deref(), context.as_deref());

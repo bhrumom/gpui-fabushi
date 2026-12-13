@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.62.1",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 Fabushi 内置浏览器（CEF 156 升级至 `156.0.26.14`）在 macOS 渲染未显式声明页面背景色的浅色网页（如 Google Cloud `gcloud CLI` OAuth 授权码页面）时出现「黑底黑字」难以辨认的问题：将内置浏览器默认画布底色统一恢复为标准白色（`#FFFFFF`），确保仅声明浅色文字而未设置 `background-color` 的页面在深色模式下依然清晰可读。",
+            "彻底修复 Fabushi 内置浏览器中点击网页「复制 / Copy」按钮（如授权码、验证码、API 密钥等通过 `navigator.clipboard.writeText`、`navigator.clipboard.write` 或 `document.execCommand(\"copy\")` 触发的复制操作）未能写入系统剪贴板的问题：修复反检测隐身模式下延迟 `Runtime.enable` 导致剪贴板安全门控误拒绝合法网页写入的根因，支持人工点击接管后立即放行剪贴板写入（同时保持只读预览标签封禁与 `window.print()` 弹窗拦截），并新增零全局泄漏的渲染进程到宿主剪贴板镜像通道，确保网页复制成功后实时同步至系统剪贴板。",
+            "修复从普通浏览标签在后台打开的新标签页被误标记为 AI 自动控制状态的问题，现正确继承来源标签的人工/自动控制属性。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Fabushi's built-in browser (CEF 156 upgraded to `156.0.26.14`) dark-on-dark unreadable rendering on macOS for light-only pages that omit an explicit `html`/`body` `background-color` (such as the Google Cloud `gcloud CLI` OAuth authorization code page): standardized the default browser base canvas color to white (`#FFFFFF`) across all platforms.",
+            "Fixed clicking in-page \"Copy\" buttons (via `navigator.clipboard.writeText`, `navigator.clipboard.write`, or `document.execCommand(\"copy\")`) in Fabushi's built-in browser failing to update the system clipboard: resolved the stealth-mode clipboard gate bug where deferred `Runtime.enable` caused legitimate human web writes to be rejected, unblocked clipboard writes immediately upon human takeover or click while keeping preview tabs blocked and `window.print()` suppressed, and added a zero-leakage renderer-to-host clipboard mirror bridge so successful page copies reliably sync to the host OS clipboard.",
+            "Fixed background popup tabs opened from normal human browsing tabs being erroneously flagged as agent-driven; background tabs now inherit their opener's control state."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.62.0",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.62.0",

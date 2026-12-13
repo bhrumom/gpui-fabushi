@@ -6018,3 +6018,30 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants untouched).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` missing inherited/target paths or symbols, `0` non-`dist/` Gate 6.7 violations; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+### 2026-12-13 — Release `v2.62.1` / CEF 156 `156.0.26.14` (`ENGINE_REVISION = 14`) Built-In Browser Dark-on-Dark Canvas & In-Page Copy Button Root-Cause Fix (Append-Only)
+- **Root Causes & Fixes (rebased cleanly atop `v2.62.0` `2252abdd`)**:
+  - **Root Cause #1 — Dark-on-Dark Unreadable Light Pages on macOS (`apps/browser-engine/src/engine.rs`)**: `BASE_COLOR` was hardcoded to `0xFF11_1318` on macOS, causing light-only pages that omit an explicit `html`/`body` `background-color` (e.g. `https://sdk.cloud.google.com/applicationdefaultauthcode.html`, which sets `body { color: rgba(0, 0, 0, 0.87); }` with no background) to composite black text over `#111318` navy. Standardized `BASE_COLOR = 0xFFFF_FFFF` across all platforms.
+  - **Root Cause #2 — Broken In-Page "Copy" Buttons (`apps/browser-engine/src/{clipboard_gate.rs,cdp_ledger.rs,engine.rs,engine/extensions.rs,helper.rs,tab_client.rs,engine/popups.rs}`)**:
+    - `EngineCdpLedger::arm()` intentionally defers `Runtime.enable` for anti-bot stealth, so V8's `V8RuntimeAgentImpl::addBindings` skipped installing `ask` on navigated pages, causing `clipboard_gate_script` (`typeof ask !== "function"`) to reject `navigator.clipboard.writeText()` / `write()` on human web tabs. Updated `clipboard_gate_script` so non-extension web pages passing `canWriteSync()` (`!blocked && isSameOriginTop && isSecureWeb` with strict `https:` or loopback `http://localhost|127.0.0.1|::1|*.localhost`) execute Blink's native write synchronously with transient user activation intact, while extension pages stay fail-closed requiring `ask`.
+    - Decoupled dynamic clipboard `blocked` (`is_preview || agent_owns_dialogs()`) from sticky `print_blocked` (`print_gated`), passed `browser_settings(BASE_COLOR, is_preview)` instead of `is_preview || agent_driven`, and wired `set_user_reclaimed` -> `sync_clipboard_gate` plus contextId-less `Runtime.evaluate` broadcast for stealth sessions without tracked `st.contexts`, so human takeover/clicks immediately unblock copying while preview tabs remain blocked and `window.print()` stays suppressed.
+    - Added a zero-leakage renderer-to-host clipboard mirror (`HostClipboardV8Handler` + `build_host_clipboard_mirror_js` in `helper.rs` -> `CLIPBOARD_WRITE_TEXT_MSG` verified in browser-process `tab_client.rs::allow_mirrored_clipboard_write` -> `EngineMsg::CopiedText` -> GPUI host OS clipboard), mirroring `Clipboard.prototype.{writeText, write}` (`text/plain`) and `Document.prototype.execCommand("copy"|"cut")` (excluding `<input type="password">`) strictly after Blink's native call succeeds.
+  - **Root Cause #3 — Background Popup Tab Flag & Engine Revision (`crates/gpui_telegram_desktop/src/views/browser/workspace.rs`, `crates/bot-browser/src/engine/installer.rs`, `crates/bot-browser/tests/fingerprint_profiles_tests.rs`)**:
+    - Fixed background popup creation in `workspace.rs` to inherit `opener_agent_driven` and pass `.with_background(true)` instead of hardcoding `agent_driven = true`.
+    - Bumped `ENGINE_REVISION` `13 -> 14` (`156.0.26.14`) and lockstep release version `2.62.0 -> 2.62.1` across `Cargo.toml`, `Cargo.lock` (17 workspace crates), `apps/browser-engine/{Cargo.toml,Cargo.lock}`, macOS/Windows installers, and bilingual `whats_new_releases.json`.
+- **Automated Verification (`v2.62.1`, `--locked`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `apps/browser-engine` verification: `rustfmt --edition 2024` parse check **PASS** across all 7 modified `.rs` files; exact `cef 156.4.0+156.0.26` API & method signature audit across `aarch64_apple_darwin`, `x86_64_unknown_linux_gnu`, and `x86_64_pc_windows_msvc` (`missing: []`); Node.js VM execution of exact extracted `helper.rs` + `clipboard_gate.rs` JS templates **9 / 9 scenarios PASS**; added 4 Rust unit tests in `clipboard_gate.rs` (3) and `tab_client.rs` (1) for CI CEF execution.
+  - `cargo test --locked -p bot-browser --lib engine::`: **18 / 18 PASS**.
+  - `cargo test --locked -p bot-browser --test fingerprint_profiles_tests`: **8 / 8 PASS** (verifying `ENGINE_REVISION == 14`).
+  - `cargo test --locked -p gpui_telegram_desktop --lib views::browser::engine_surface::`: **5 / 5 PASS**.
+  - `cargo test --locked -p gpui_telegram_desktop --test browser_sync_and_paste_tests`: **8 / 8 PASS**.
+  - `cargo test --locked -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests`: **12 / 12 PASS** (verifying `whats_new_releases.json` top entry `2.62.1` & strict `Fabushi` branding).
+  - `cargo test --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**.
+  - **Total Verified: 56 / 56 Rust tests PASS (`0` failures) + 9 / 9 Node.js VM clipboard JS scenarios PASS**.
+- **Mandatory Delivery Guardrails (`v2.62.1`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS**.
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS**.
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` missing inherited/target paths or symbols, `0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

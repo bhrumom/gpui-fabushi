@@ -1289,10 +1289,11 @@ impl TabCdpObserver {
         session_id: Option<&str>,
         out_send: &mut Vec<String>,
     ) -> String {
-        // Gate on `agent_driven` itself (NOT `agent_owns_dialogs()`): official keeps clipboard
-        // writes refused even after human takeover (`control === "reclaimed"`, `policy.ts:132-135`).
+        // Gate on `agent_owns_dialogs()` (`agent_driven && !user_reclaimed`): active agent
+        // synthetic clicks and preview tabs stay strictly refused, while real human clicks
+        // (e.g. clicking "Copy" on an OAuth / verification code page) succeed cleanly.
         if self.is_preview
-            || self.prompts.agent_driven.load(std::sync::atomic::Ordering::Acquire)
+            || self.prompts.agent_owns_dialogs()
             || !self.context_ready.load(std::sync::atomic::Ordering::Acquire)
         {
             return ask.deny_msg;

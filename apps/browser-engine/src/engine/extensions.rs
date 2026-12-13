@@ -637,6 +637,7 @@ impl EngineManager {
             prompts,
             seed_daily_driver,
             true,
+            None,
         );
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
         win_info.shared_texture_enabled = 0;
@@ -1320,12 +1321,14 @@ impl EngineManager {
     }
 
     /// The person's own click or key took the tab back (`user_reclaimed` false -> true), or the
-    /// agent acted again (true -> false): the renderer's file-chooser intercept follows.
+    /// agent acted again (true -> false): the renderer's file-chooser intercept and clipboard gate
+    /// follow immediately.
     pub(super) fn set_user_reclaimed(&self, tab_id: u64, reclaimed: bool) {
         let Some(t) = self.tabs.get(&tab_id) else { return };
         let was = t.prompts.user_reclaimed.swap(reclaimed, Ordering::AcqRel);
         if was != reclaimed && t.prompts.agent_driven.load(Ordering::Acquire) {
             sync_file_choosers(t);
+            sync_clipboard_gate(t);
         }
     }
 
@@ -1451,15 +1454,17 @@ pub(super) fn sync_file_choosers(t: &ManagedTab) {
     }
 }
 
-/// Keeps `TabClipboardGate` aligned with `is_preview || agent_driven` across all live
-/// execution contexts and sessions (official `site-permissions.ts:152-157`, `policy.ts:132-135`,
-/// READER-7 N5). Deliberately ignores `user_reclaimed` so human takeover never re-enables page
-/// clipboard writes on an agent-driven tab.
+/// Keeps `TabClipboardGate` aligned with `is_preview || agent_owns_dialogs()` across all live
+/// execution contexts and sessions: active agent synthetic clicks and preview tabs stay refused,
+/// while human ownership or real human input reclaim permits clicking "Copy" buttons cleanly.
+/// `print_gated` remains sticky for the life of any tab that was ever preview or agent-driven.
 pub(super) fn sync_clipboard_gate(t: &ManagedTab) {
-    let blocked = t.preview.is_some() || t.prompts.agent_driven.load(Ordering::Acquire);
-    if blocked {
+    let ever_agent_or_preview =
+        t.preview.is_some() || t.prompts.agent_driven.load(Ordering::Acquire);
+    if ever_agent_or_preview {
         t.prompts.print_gated.store(true, Ordering::Release);
     }
+    let blocked = t.preview.is_some() || t.prompts.agent_owns_dialogs();
     for raw in t.clipboard_gate.set_blocked_messages(blocked) {
         t.host.send_dev_tools_message(Some(raw.as_bytes()));
     }

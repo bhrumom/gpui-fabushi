@@ -196,6 +196,53 @@ wrap_command_handler! {
     }
 }
 
+/// Browser-process verification context for `fabushi.clipboard_write_text` messages mirrored
+/// from `HelperRenderProcessHandler` after Blink's own clipboard write resolves.
+#[derive(Clone)]
+pub(crate) struct TabClipboardMirrorPolicy {
+    pub(crate) tab_id: u64,
+    pub(crate) isolated: bool,
+    pub(crate) context_ready: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) allowed_ext_ids: Arc<std::sync::Mutex<Vec<String>>>,
+    pub(crate) ext_clipboard_write_ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub(crate) out_tx: crate::output::Output,
+}
+
+/// Authoritative browser-process verdict for mirroring a renderer-reported clipboard text write
+/// to the foreground host OS clipboard (`EngineMsg::CopiedText`).
+pub(crate) fn allow_mirrored_clipboard_write(
+    is_preview: bool,
+    agent_owns_dialogs: bool,
+    context_ready: bool,
+    isolated: bool,
+    frame_url: &str,
+    top_url: &str,
+    allowed_ext_ids: &[String],
+    ext_clipboard_write_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if is_preview || agent_owns_dialogs || !context_ready {
+        return false;
+    }
+    if crate::extensions::manifest::is_extension_scheme(frame_url) {
+        let req_id = crate::extensions::manifest::extension_id_from_url(frame_url);
+        let top_id = crate::extensions::manifest::extension_id_from_url(top_url);
+        return !isolated
+            && req_id.is_some()
+            && req_id == top_id
+            && req_id.is_some_and(|id| {
+                ext_clipboard_write_ids.contains(id)
+                    && allowed_ext_ids.iter().any(|allowed| allowed == id)
+            });
+    }
+    let frame_origin = crate::prompts::origin_of(frame_url);
+    let top_origin = crate::prompts::origin_of(top_url);
+    frame_origin.is_some()
+        && frame_origin == top_origin
+        && frame_origin
+            .as_deref()
+            .is_some_and(crate::prompts::is_secure_origin)
+}
+
 wrap_client! {
     pub struct SidecarTabClient {
         render: RenderHandler,
@@ -213,6 +260,7 @@ wrap_client! {
         prompts: Arc<crate::prompts::TabPrompts>,
         daily_driver: Arc<std::sync::atomic::AtomicBool>,
         is_preview: bool,
+        clipboard_mirror: Option<TabClipboardMirrorPolicy>,
     }
 
     impl Client {
@@ -269,26 +317,62 @@ wrap_client! {
             if source_process != ProcessId::from(sys::cef_process_id_t::PID_RENDERER) {
                 return 0;
             }
-            let Some(frame) = frame else { return 0 };
-            if frame.is_main() == 0 {
-                return 0;
-            }
-            let Some(msg) = message else { return 0 };
+            let (Some(frame), Some(msg)) = (frame, message) else { return 0 };
             let name = CefString::from(&msg.name()).to_string();
-            if name != "opencode.renderer_pid" {
-                return 0;
-            }
-            if let Some(args) = msg.argument_list() {
-                let pid = args.int(0);
-                if pid > 0 {
-                    let fid = CefString::from(&frame.identifier()).to_string();
-                    let main_id = browser
-                        .and_then(|b| b.main_frame())
-                        .map(|m| CefString::from(&m.identifier()).to_string());
-                    self.prompts.record_frame_pid(fid, pid as u32, main_id.as_deref());
+            if name == "opencode.renderer_pid" {
+                if frame.is_main() == 0 {
+                    return 0;
                 }
+                if let Some(args) = msg.argument_list() {
+                    let pid = args.int(0);
+                    if pid > 0 {
+                        let fid = CefString::from(&frame.identifier()).to_string();
+                        let main_id = browser
+                            .and_then(|b| b.main_frame())
+                            .map(|m| CefString::from(&m.identifier()).to_string());
+                        self.prompts.record_frame_pid(fid, pid as u32, main_id.as_deref());
+                    }
+                }
+                return 1;
             }
-            1
+            if name == crate::helper::CLIPBOARD_WRITE_TEXT_MSG {
+                if let Some(policy) = &self.clipboard_mirror
+                    && let Some(args) = msg.argument_list()
+                    && args.size() > 0
+                {
+                    let frame_url = CefString::from(&frame.url()).to_string();
+                    let top_url = browser
+                        .and_then(|b| b.main_frame())
+                        .map(|m| CefString::from(&m.url()).to_string())
+                        .unwrap_or_default();
+                    let allowed_exts = policy.allowed_ext_ids.lock().unwrap().clone();
+                    let ext_cw = policy.ext_clipboard_write_ids.lock().unwrap().clone();
+                    if allow_mirrored_clipboard_write(
+                        self.is_preview,
+                        self.prompts.agent_owns_dialogs(),
+                        policy.context_ready.load(std::sync::atomic::Ordering::Acquire),
+                        policy.isolated,
+                        &frame_url,
+                        &top_url,
+                        &allowed_exts,
+                        &ext_cw,
+                    ) {
+                        let raw = CefString::from(&args.string(0)).to_string();
+                        let text = crate::menu_extras::truncate_utf8(
+                            &raw,
+                            crate::menu_extras::MAX_COPIED_TEXT_BYTES,
+                        );
+                        if !text.is_empty() {
+                            let _ = policy.out_tx.send(crate::wire::EngineMsg::CopiedText {
+                                tab_id: policy.tab_id,
+                                text,
+                            });
+                        }
+                    }
+                }
+                return 1;
+            }
+            0
         }
     }
 }
@@ -339,5 +423,87 @@ mod tests {
         assert!(should_refuse_chrome_command(35003, true, false, false, true));
         assert!(should_refuse_chrome_command(35007, true, false, false, true));
         assert!(!should_refuse_chrome_command(40004, true, false, false, true));
+    }
+
+    #[test]
+    fn mirrored_clipboard_write_policy_enforces_human_same_origin_secure_and_ext_rules() {
+        let empty_exts: Vec<String> = Vec::new();
+        let empty_cw = std::collections::HashSet::new();
+
+        // Human same-origin HTTPS page (e.g. gcloud authcode page) is allowed.
+        assert!(allow_mirrored_clipboard_write(
+            false,
+            false,
+            true,
+            false,
+            "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=abc",
+            "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=abc",
+            &empty_exts,
+            &empty_cw,
+        ));
+
+        // Loopback HTTP is allowed.
+        assert!(allow_mirrored_clipboard_write(
+            false,
+            false,
+            true,
+            false,
+            "http://127.0.0.1:8080/callback",
+            "http://127.0.0.1:8080/callback",
+            &empty_exts,
+            &empty_cw,
+        ));
+
+        // Preview, active agent control, unready context, cross-origin iframe, and plain HTTP are refused.
+        assert!(!allow_mirrored_clipboard_write(
+            true,
+            false,
+            true,
+            false,
+            "https://sdk.cloud.google.com/",
+            "https://sdk.cloud.google.com/",
+            &empty_exts,
+            &empty_cw,
+        ));
+        assert!(!allow_mirrored_clipboard_write(
+            false,
+            true,
+            true,
+            false,
+            "https://sdk.cloud.google.com/",
+            "https://sdk.cloud.google.com/",
+            &empty_exts,
+            &empty_cw,
+        ));
+        assert!(!allow_mirrored_clipboard_write(
+            false,
+            false,
+            false,
+            false,
+            "https://sdk.cloud.google.com/",
+            "https://sdk.cloud.google.com/",
+            &empty_exts,
+            &empty_cw,
+        ));
+        assert!(!allow_mirrored_clipboard_write(
+            false,
+            false,
+            true,
+            false,
+            "https://evil.example.com/frame",
+            "https://sdk.cloud.google.com/",
+            &empty_exts,
+            &empty_cw,
+        ));
+        assert!(!allow_mirrored_clipboard_write(
+            false,
+            false,
+            true,
+            false,
+            "http://insecure.example.com/",
+            "http://insecure.example.com/",
+            &empty_exts,
+            &empty_cw,
+        ));
     }
 }

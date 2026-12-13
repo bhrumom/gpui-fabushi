@@ -4679,6 +4679,9 @@ impl BrowserWorkspace {
                                 .tab_by_id(&bg_tab_id)
                                 .map(|t| t.url.clone())
                                 .unwrap_or_else(|| url.clone());
+                            let opener_agent_driven = surface_host
+                                .tab(opener_tab_id)
+                                .is_some_and(|t| t.prompts.agent_driven);
                             let bg_cef_tid = if Self::is_fingerprint_profile_id(&opener_profile) {
                                 if let Some(rec) = self
                                     .fingerprint_manager
@@ -4699,16 +4702,27 @@ impl BrowserWorkspace {
                                         accept_language,
                                     };
                                     let opts = bot_browser::engine::OpenTabOptions::default()
-                                        .with_agent_driven(true)
+                                        .with_agent_driven(opener_agent_driven)
+                                        .with_background(true)
                                         .with_context(ctx)
                                         .with_profile_id(&opener_profile)
                                         .with_fingerprint(rec.spec);
                                     surface_host.open_tab_with_options(&resolved_url, opts)
                                 } else {
-                                    surface_host.open_tab(&resolved_url, false, true)
+                                    surface_host.open_tab_with_options(
+                                        &resolved_url,
+                                        bot_browser::engine::OpenTabOptions::default()
+                                            .with_agent_driven(opener_agent_driven)
+                                            .with_background(true),
+                                    )
                                 }
                             } else {
-                                surface_host.open_tab(&resolved_url, false, true)
+                                surface_host.open_tab_with_options(
+                                    &resolved_url,
+                                    bot_browser::engine::OpenTabOptions::default()
+                                        .with_agent_driven(opener_agent_driven)
+                                        .with_background(true),
+                                )
                             };
                             surface_host.set_tab_ui_attached(bg_cef_tid, true);
                             self.tab_cef_ids.insert(bg_tab_id.clone(), bg_cef_tid);

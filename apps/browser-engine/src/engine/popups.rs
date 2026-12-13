@@ -340,6 +340,14 @@ impl PopupFactory {
             prompts.clone(),
             self.daily_driver.clone(),
             false,
+            Some(crate::tab_client::TabClipboardMirrorPolicy {
+                tab_id: popup_tab_id,
+                isolated: false,
+                context_ready: context_ready.clone(),
+                allowed_ext_ids: allowed_ext_ids.clone(),
+                ext_clipboard_write_ids: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                out_tx: self.out_tx.clone(),
+            }),
         );
 
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());

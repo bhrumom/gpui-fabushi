@@ -22,8 +22,10 @@ use crate::wire::{
     CursorKind, EngineMsg, HostMsg, PreviewSpec, TabSnapshot,
 };
 
-/// Opaque page background (ARGB) for pages that specify none. macOS uses Rune's dark base.
-pub(crate) const BASE_COLOR: u32 = if cfg!(target_os = "macos") { 0xFF11_1318 } else { 0xFFFF_FFFF };
+/// Opaque page background (ARGB) for pages that specify none: standard CSS canvas white across all
+/// platforms so light-only pages that omit `html`/`body` `background-color` (e.g. Google Cloud
+/// OAuth code pages) remain legible even when dark `prefers-color-scheme` is emulated.
+pub(crate) const BASE_COLOR: u32 = 0xFFFF_FFFF;
 
 pub(crate) struct ManagedTab {
     pub(crate) browser: Browser,
@@ -1652,13 +1654,21 @@ impl EngineManager {
             prompts.clone(),
             self.daily_driver.clone(),
             is_preview,
+            Some(crate::tab_client::TabClipboardMirrorPolicy {
+                tab_id,
+                isolated,
+                context_ready: context_ready.clone(),
+                allowed_ext_ids: allowed_ext_ids.clone(),
+                ext_clipboard_write_ids: self.ext_clipboard_write_ids.clone(),
+                out_tx: self.out_tx.clone(),
+            }),
         );
 
         let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
         win_info.shared_texture_enabled = i32::from(shared_texture);
         win_info.external_begin_frame_enabled = 0;
 
-        let browser_settings = crate::clipboard_gate::browser_settings(BASE_COLOR, is_preview || agent_driven);
+        let browser_settings = crate::clipboard_gate::browser_settings(BASE_COLOR, is_preview);
 
         // Hard fail-closed invariant: an isolated or preview tab must NEVER open without a
         // dedicated `CefRequestContext` (falling back to `None` would open it inside `Default`).

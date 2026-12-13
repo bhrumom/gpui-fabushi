@@ -15,7 +15,7 @@ use crate::theme::{tg_icon, IconName, TdesktopThemeMode, TdesktopThemePalette};
 
 use super::auth_wizard_state::{
     has_network_error, AuthWizardEvent, AuthWizardTab, LoginInputField, LoginQrMode,
-    LoginWizardStep, PendingAuthVaultBootstrap,
+    LoginWizardStep, PasskeyCeremonyPhase, PendingAuthVaultBootstrap,
 };
 use zeroize::Zeroize as _;
 
@@ -75,6 +75,12 @@ pub struct AuthWizardView {
     pub two_factor_password_input: String,
     pub two_factor_qr_pair_token: Option<String>,
     pub pending_2fa_vault_bootstrap: Option<PendingAuthVaultBootstrap>,
+    // TD-F04: Interactive Passkey sign-in ceremony state (never auto-signs without verification)
+    pub passkey_selected_credential_id: Option<String>,
+    pub passkey_pin_input: String,
+    pub show_passkey_pin_plaintext: bool,
+    pub passkey_ceremony_phase: PasskeyCeremonyPhase,
+    pub passkey_stale_credential_id: Option<String>,
     // TD-F01: Phone OTP send/resend state
     pub phone_code_hash: Option<String>,
     pub phone_code_cooldown: u32,
@@ -162,6 +168,11 @@ impl AuthWizardView {
             two_factor_password_input: String::new(),
             two_factor_qr_pair_token: None,
             pending_2fa_vault_bootstrap: None,
+            passkey_selected_credential_id: None,
+            passkey_pin_input: String::new(),
+            show_passkey_pin_plaintext: false,
+            passkey_ceremony_phase: PasskeyCeremonyPhase::Ready,
+            passkey_stale_credential_id: None,
             phone_code_hash: None,
             phone_code_cooldown: 0,
             phone_send_generation: 0,
@@ -260,6 +271,10 @@ impl AuthWizardView {
         self.server_settings_dismissed = false;
         self.show_password_plaintext = false;
         self.show_two_factor_plaintext = false;
+        self.show_passkey_pin_plaintext = false;
+        self.passkey_pin_input.zeroize();
+        self.passkey_ceremony_phase = PasskeyCeremonyPhase::Ready;
+        self.passkey_stale_credential_id = None;
         self.active_field_selected_all = false;
         self.ime.clear_ime_state();
 
@@ -270,7 +285,9 @@ impl AuthWizardView {
             self.qr_mode = LoginQrMode::DeviceQr;
         }
 
-        if self.login_step != LoginWizardStep::TwoFactorPassword {
+        if self.login_step != LoginWizardStep::TwoFactorPassword
+            && self.login_step != LoginWizardStep::Passkey
+        {
             match self.qr_mode {
                 LoginQrMode::AlipayQr => {
                     if !self.alipay_is_loading && self.alipay_attempt_id.is_none() {
@@ -320,10 +337,17 @@ impl AuthWizardView {
         self.server_settings_dismissed = false;
         self.show_password_plaintext = false;
         self.show_two_factor_plaintext = false;
+        self.show_passkey_pin_plaintext = false;
+        self.passkey_pin_input.zeroize();
+        self.passkey_ceremony_phase = PasskeyCeremonyPhase::Ready;
+        self.passkey_stale_credential_id = None;
         self.active_field_selected_all = false;
         if self.login_step == LoginWizardStep::TwoFactorPassword {
             self.clear_two_factor_state();
             self.login_step = LoginWizardStep::Start;
+        } else if self.login_step == LoginWizardStep::Passkey {
+            self.login_step = LoginWizardStep::Start;
+            self.auth_wizard_tab = self.right_form_tab;
         }
         cx.notify();
     }
@@ -350,6 +374,11 @@ impl AuthWizardView {
         self.is_authenticating = false;
         self.pending_vault_bootstrap = None;
         self.clear_two_factor_state();
+        self.passkey_selected_credential_id = None;
+        self.passkey_pin_input.zeroize();
+        self.show_passkey_pin_plaintext = false;
+        self.passkey_ceremony_phase = PasskeyCeremonyPhase::Ready;
+        self.passkey_stale_credential_id = None;
         self.login_error = None;
         self.auth_request_generation = self.auth_request_generation.wrapping_add(1);
         self.alipay_poll_generation = self.alipay_poll_generation.wrapping_add(1);
@@ -393,6 +422,11 @@ impl AuthWizardView {
         self.alipay_status_text.clear();
         self.pending_vault_bootstrap = None;
         self.clear_two_factor_state();
+        self.passkey_selected_credential_id = None;
+        self.passkey_pin_input.zeroize();
+        self.show_passkey_pin_plaintext = false;
+        self.passkey_ceremony_phase = PasskeyCeremonyPhase::Ready;
+        self.passkey_stale_credential_id = None;
         self.login_step = LoginWizardStep::Start;
         self.verification_code.clear();
         self.login_error = None;
@@ -1006,7 +1040,7 @@ impl AuthWizardView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.submit_passkey_login(cx);
+                                    this.open_passkey_step(cx);
                                 }),
                             )
                             .child(tg_icon(IconName::Lock, 11.5, pal.accent))
@@ -1378,6 +1412,7 @@ impl AuthWizardView {
             // Modal foreground body
             .child(match self.login_step {
                 LoginWizardStep::TwoFactorPassword => self.render_two_factor_step(cx),
+                LoginWizardStep::Passkey => self.render_passkey_step(cx),
                 LoginWizardStep::Start
                 | LoginWizardStep::Phone
                 | LoginWizardStep::QrCode

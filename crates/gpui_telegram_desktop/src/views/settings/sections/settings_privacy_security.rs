@@ -7,8 +7,9 @@ use crate::theme::assets::{tg_icon, IconName};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::computer_workbench::render_ime_text_preview;
 use crate::views::settings::settings_theme_ui::{
-    settings_action_row, settings_card, settings_container, settings_group_card, settings_info_row,
-    settings_section_block, settings_subsection_title, settings_toggle_row,
+    settings_action_row, settings_action_row_desc, settings_card, settings_container,
+    settings_group_card, settings_info_row, settings_section_block, settings_subsection_title,
+    settings_toggle_row,
 };
 use crate::views::settings::settings_type::SettingsSectionType;
 use gpui::prelude::FluentBuilder;
@@ -109,6 +110,8 @@ pub struct SettingsPrivacySecuritySections {
     pub passcode_enabled: bool,
     pub two_factor_enabled: bool,
     pub active_sessions_count: usize,
+    pub passkeys_count: usize,
+    pub local_passkeys_count: usize,
     pub ttl_months: u32,
     pub global_ttl_seconds: u32,
     pub sensitive_content_enabled: bool,
@@ -182,6 +185,8 @@ impl SettingsPrivacySecuritySections {
             passcode_enabled: false,
             two_factor_enabled: true,
             active_sessions_count: 2,
+            passkeys_count: 0,
+            local_passkeys_count: 0,
             ttl_months: 6,
             global_ttl_seconds: 0,
             sensitive_content_enabled: false,
@@ -302,6 +307,8 @@ impl SettingsPrivacySecuritySections {
         self.pending_nav_section = None;
         self.pending_edit_privacy_category = None;
         self.pending_save_settings = false;
+        self.passkeys_count = 0;
+        self.local_passkeys_count = 0;
     }
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) { self.palette = palette; }
@@ -309,6 +316,10 @@ impl SettingsPrivacySecuritySections {
     pub fn set_blocked_count(&mut self, count: usize) { self.blocked_count = count; }
     pub fn set_passcode_enabled(&mut self, enabled: bool) { self.passcode_enabled = enabled; }
     pub fn set_two_factor_enabled(&mut self, enabled: bool) { self.two_factor_enabled = enabled; }
+    pub fn set_passkeys_summary(&mut self, total: usize, local: usize) {
+        self.passkeys_count = total;
+        self.local_passkeys_count = local;
+    }
 
     pub fn set_ttl_months(&mut self, months: u32) {
         self.ttl_months = match months {
@@ -1221,10 +1232,28 @@ impl Render for SettingsPrivacySecuritySections {
             );
         }
 
-        security_rows.push(settings_action_row(
-            IconName::Lock,
+        let passkeys_val = if self.passkeys_count == 0 {
+            tr_str(&lang, "未设置", "Not set").to_string()
+        } else if lang.starts_with("zh") {
+            format!(
+                "{} 个 (本机 {} 个)",
+                self.passkeys_count, self.local_passkeys_count
+            )
+        } else {
+            format!(
+                "{} ({} on this device)",
+                self.passkeys_count, self.local_passkeys_count
+            )
+        };
+        security_rows.push(settings_action_row_desc(
+            Some(IconName::Lock),
             tr_str(&lang, "通行密钥 (Passkeys)", "Passkeys"),
-            "",
+            Some(tr_str(
+                &lang,
+                "WebAuthn 免密登录 · 每次登录须通过触控 ID / 系统密码或 PIN 验证",
+                "WebAuthn sign-in protected by Touch ID / OS password or Passkey PIN",
+            )),
+            &passkeys_val,
             pal,
             false,
             |this| {

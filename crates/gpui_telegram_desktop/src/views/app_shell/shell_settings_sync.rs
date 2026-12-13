@@ -823,13 +823,7 @@ impl AppShell {
                 }
 
                 if let Some(passkeys) = passkeys_res {
-                    shell.settings_router.update(cx, |sr, scx| {
-                        let spk = sr.ensure_passkeys(scx);
-                        spk.update(scx, |spk, spk_cx| {
-                            spk.sync_from_server_passkeys(&passkeys);
-                            spk_cx.notify();
-                        });
-                    });
+                    shell.sync_passkey_rows_to_settings(&passkeys, cx);
                 }
 
                 if let Some(cfg) = my_settings_res {
@@ -1133,5 +1127,122 @@ impl AppShell {
         });
         self.sync_theme_and_locale_to_views(cx);
         self.sync_keep_awake_from_preferences(cx);
+    }
+
+    /// Reconciles server passkey rows with the local protected keystore and updates both
+    /// `SettingsPasskeysSections` and the `SettingsPrivacySecuritySections` summary row.
+    pub fn sync_passkey_rows_to_settings(
+        &mut self,
+        rows: &[serde_json::Value],
+        cx: &mut Context<Self>,
+    ) {
+        let server_url = self.client.config.server_url.clone();
+        let server_host = server_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        let account_label = self
+            .session_sync
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| format!("@{u}"))
+            .or_else(|| self.session_sync.user_id.map(|id| format!("UID #{id}")))
+            .unwrap_or_default();
+        let local_meta = crate::views::auth::local_passkey_store::local_credential_metadata_map(
+            &self.app_root_dir,
+            &server_url,
+        );
+        let server_cids: std::collections::HashSet<String> = rows
+            .iter()
+            .filter_map(|r| {
+                r.get("credential_id")
+                    .or_else(|| r.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+        let current_uid = self.session_sync.user_id.unwrap_or(0);
+        let orphan_local_count =
+            crate::views::auth::local_passkey_store::list_local_credentials_for_server(
+                &self.app_root_dir,
+                &server_url,
+            )
+            .into_iter()
+            .filter(|rec| {
+                (current_uid == 0 || rec.user_id == current_uid)
+                    && !server_cids.contains(&rec.credential_id)
+            })
+            .count();
+        let local_count = server_cids
+            .iter()
+            .filter(|cid| local_meta.contains_key(cid.as_str()))
+            .count();
+        let total_count = rows.len();
+
+        self.settings_router.update(cx, |sr, scx| {
+            let spk = sr.ensure_passkeys(scx);
+            spk.update(scx, |spk, spk_cx| {
+                spk.sync_from_server_passkeys_with_local_state(
+                    rows,
+                    &local_meta,
+                    orphan_local_count,
+                    account_label,
+                    server_host,
+                );
+                spk_cx.notify();
+            });
+            let sp = sr.ensure_privacy(scx);
+            sp.update(scx, |sp, sp_cx| {
+                sp.set_passkeys_summary(total_count, local_count);
+                sp_cx.notify();
+            });
+        });
+    }
+
+    /// Fetches authoritative passkeys from server and reconciles them with local keystore state.
+    pub fn refresh_passkeys_truth(&mut self, cx: &mut Context<Self>) {
+        if !self.is_authenticated || self.session_sync.session_token.is_none() {
+            self.settings_router.update(cx, |sr, scx| {
+                let spk = sr.ensure_passkeys(scx);
+                spk.update(scx, |sec, sec_cx| {
+                    sec.is_busy = false;
+                    sec_cx.notify();
+                });
+            });
+            return;
+        }
+        self.spawn_authed_shell_fut(
+            cx,
+            |fence| async move {
+                fence
+                    .client
+                    .list_passkeys_with_token(&fence.token, fence.client_epoch)
+                    .await
+            },
+            |shell, res, cx| match res {
+                Ok(rows) => {
+                    shell.sync_passkey_rows_to_settings(&rows, cx);
+                }
+                Err(err) => {
+                    let spk = shell
+                        .settings_router
+                        .update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                    spk.update(cx, |sec, scx| {
+                        sec.is_busy = false;
+                        let msg = if sec.is_zh() {
+                            format!("同步通行密钥失败：{err}")
+                        } else {
+                            format!("Failed to sync passkeys: {err}")
+                        };
+                        sec.set_status(msg, true);
+                        scx.notify();
+                    });
+                }
+            },
+        );
     }
 }

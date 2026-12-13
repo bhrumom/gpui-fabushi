@@ -430,6 +430,34 @@ impl TelegramClient {
         self.http_client.delete_passkey(token, passkey_id).await
     }
 
+    pub fn rename_passkey<'a>(
+        &'a self,
+        passkey_id: &'a str,
+        device_name: &'a str,
+    ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
+    + Send
+    + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.rename_passkey_with_token(&token, expected_epoch, passkey_id, device_name)
+                .await
+        }
+    }
+
+    pub async fn rename_passkey_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        passkey_id: &str,
+        device_name: &str,
+    ) -> std::result::Result<serde_json::Value, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .rename_passkey(token, passkey_id, device_name)
+            .await
+    }
+
     pub fn get_me(
         &self,
     ) -> impl std::future::Future<Output = std::result::Result<UserMeResponse, HttpClientError>>

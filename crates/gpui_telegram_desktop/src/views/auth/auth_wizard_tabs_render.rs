@@ -10,8 +10,12 @@ use crate::i18n::tr_str;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use crate::views::drawer::inspector_panels::{segmented_active_bg, segmented_pill_shadow};
 
-use super::auth_wizard_state::{AuthWizardEvent, AuthWizardTab, LoginInputField, LoginQrMode};
+use crate::platform::mac::webauthn_mac::probe_os_local_auth_capability;
+use super::auth_wizard_state::{
+    AuthWizardEvent, AuthWizardTab, LoginInputField, LoginQrMode, PasskeyCeremonyPhase,
+};
 use super::auth_wizard_view::{AuthWizardView, WizardInputFieldSpec};
+use super::local_passkey_store::{list_local_credentials_for_server, PasskeyProtectionMode};
 
 const PHONE_COUNTRY_CODES: [(&str, &str, &str); 7] = [
     ("+86", "中国", "CN"),
@@ -1280,6 +1284,649 @@ impl AuthWizardView {
                                     }),
                             ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_passkey_step(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.palette;
+        let lang = self.active_lang_id();
+        let zh = self.is_chinese_locale;
+        let pill_bg = self.modal_pill_bg();
+        let pill_hover = self.modal_pill_hover_bg();
+        let server_url = self.client.config.server_url.clone();
+        let server_host = server_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        let os_cap = probe_os_local_auth_capability();
+        let creds = list_local_credentials_for_server(&self.app_root_dir, &server_url);
+        let selected_cred = self
+            .passkey_selected_credential_id
+            .as_deref()
+            .and_then(|cid| creds.iter().find(|c| c.credential_id == cid))
+            .or_else(|| creds.first())
+            .cloned();
+
+        let is_focused = !self.editing_server_url;
+        let stale_cid = self.passkey_stale_credential_id.clone();
+
+        let body: AnyElement = if creds.is_empty() {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(16.0))
+                        .rounded(px(12.0))
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(pal.separator_rgba())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.text_primary))
+                                .child(tr_str(
+                                    lang,
+                                    "本机尚未为此服务器创建通行密钥",
+                                    "No passkey found on this device for this server",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(pal.text_secondary))
+                                .child(tr_str(
+                                    lang,
+                                    "通行密钥由本机生成的 P-256 密钥对组成（私钥仅存本机，受触控 ID / 系统密码或 PIN 保护），按以下步骤设置：",
+                                    "Passkeys use a device-bound P-256 keypair protected by Touch ID / OS password or a Passkey PIN. How to set up:",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(rgb(pal.text_primary))
+                                .child(tr_str(
+                                    lang,
+                                    "1. 先使用账号密码、手机验证码或扫码登录 Fabushi",
+                                    "1. Sign in with password, SMS OTP, or QR code first",
+                                ))
+                                .child(tr_str(
+                                    lang,
+                                    "2. 打开「设置 → 隐私与安全 → 通行密钥」",
+                                    "2. Open Settings → Privacy & Security → Passkeys",
+                                ))
+                                .child(tr_str(
+                                    lang,
+                                    "3. 点击「创建新通行密钥」，设置名称并完成一次本机验证即可",
+                                    "3. Click Create Passkey, name it, and complete one local verification",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("auth-passkey-empty-back-btn")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(42.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(pal.accent))
+                        .hover(move |s| s.bg(rgb(pal.accent_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.active_button_fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.cancel_passkey_step(cx);
+                            }),
+                        )
+                        .child(tg_icon(IconName::BackArrow, 13.0, pal.active_button_fg))
+                        .child(tr_str(lang, "返回其他登录方式", "Back to Sign-In Options")),
+                )
+                .into_any_element()
+        } else {
+            let sel_id = selected_cred
+                .as_ref()
+                .map(|c| c.credential_id.clone())
+                .unwrap_or_default();
+            let sel_mode = selected_cred
+                .as_ref()
+                .map(|c| c.protection_mode())
+                .unwrap_or(PasskeyProtectionMode::LegacyUnprotected);
+            let sel_account = selected_cred
+                .as_ref()
+                .map(|c| {
+                    if !c.username.trim().is_empty() {
+                        format!("@{}", c.username.trim())
+                    } else if c.user_id > 0 {
+                        format!("UID #{}", c.user_id)
+                    } else {
+                        "Fabushi".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "Fabushi".to_string());
+
+            let needs_os_auth = match sel_mode {
+                PasskeyProtectionMode::OsDeviceAuth | PasskeyProtectionMode::OsAndPin => true,
+                PasskeyProtectionMode::LegacyUnprotected => os_cap.is_available(),
+                PasskeyProtectionMode::PasskeyPin => false,
+            };
+            let needs_pin = match sel_mode {
+                PasskeyProtectionMode::PasskeyPin | PasskeyProtectionMode::OsAndPin => true,
+                PasskeyProtectionMode::LegacyUnprotected => !os_cap.is_available(),
+                PasskeyProtectionMode::OsDeviceAuth => false,
+            };
+
+            let pin_ready = !needs_pin || !self.passkey_pin_input.is_empty();
+            let os_ready = !needs_os_auth || os_cap.is_available();
+            let can_submit = !self.is_authenticating && pin_ready && os_ready;
+            let cta_bg = self.modal_cta_bg(can_submit, self.is_authenticating);
+
+            let cta_label = match self.passkey_ceremony_phase {
+                PasskeyCeremonyPhase::AwaitingOsVerification => tr_str(
+                    lang,
+                    "等待系统身份验证...",
+                    "Waiting for OS verification...",
+                ),
+                PasskeyCeremonyPhase::SigningAndVerifying => {
+                    tr_str(lang, "正在验证通行密钥...", "Verifying passkey...")
+                }
+                PasskeyCeremonyPhase::Ready => {
+                    if needs_os_auth && needs_pin {
+                        tr_str(lang, "验证系统身份与 PIN 登录", "Verify OS + PIN & Sign In")
+                    } else if needs_os_auth {
+                        tr_str(lang, "验证身份并登录", "Verify Identity & Sign In")
+                    } else if sel_mode.is_legacy() {
+                        tr_str(lang, "设置 PIN 升级并登录", "Set PIN, Upgrade & Sign In")
+                    } else {
+                        tr_str(lang, "验证 PIN 并登录", "Verify PIN & Sign In")
+                    }
+                }
+            };
+
+            let verify_hint = if self.passkey_ceremony_phase
+                == PasskeyCeremonyPhase::AwaitingOsVerification
+            {
+                if zh {
+                    format!(
+                        "请在弹出的系统窗口中完成 {}，通过后才会登录 {}。",
+                        os_cap.label_localized(true),
+                        sel_account
+                    )
+                } else {
+                    format!(
+                        "Complete {} in the system prompt to sign in to {}.",
+                        os_cap.label_localized(false),
+                        sel_account
+                    )
+                }
+            } else if needs_os_auth && !os_cap.is_available() {
+                tr_str(
+                    lang,
+                    "当前系统无法调用生物识别/系统密码，无法解锁该系统保护密钥。",
+                    "Native OS verification is unavailable on this platform for this key.",
+                )
+                .to_string()
+            } else if needs_os_auth && needs_pin {
+                if zh {
+                    format!(
+                        "输入通行密钥 PIN 后点击登录，系统还会弹出 {} 进行双重身份确认。",
+                        os_cap.label_localized(true)
+                    )
+                } else {
+                    format!(
+                        "Enter your Passkey PIN, then confirm with {} to sign in.",
+                        os_cap.label_localized(false)
+                    )
+                }
+            } else if needs_os_auth {
+                if sel_mode.is_legacy() {
+                    if zh {
+                        format!(
+                            "点击下方按钮后将弹出 {}，验证通过后登录 {} 并自动升级为钥匙串加密保护。",
+                            os_cap.label_localized(true),
+                            sel_account
+                        )
+                    } else {
+                        format!(
+                            "Clicking below triggers {} to verify and sign in to {}, upgrading this key to Keychain encryption.",
+                            os_cap.label_localized(false),
+                            sel_account
+                        )
+                    }
+                } else if zh {
+                    format!(
+                        "点击下方按钮后将弹出 {}，验证通过后才会登录 {}。",
+                        os_cap.label_localized(true),
+                        sel_account
+                    )
+                } else {
+                    format!(
+                        "Clicking below prompts {} before signing into {}.",
+                        os_cap.label_localized(false),
+                        sel_account
+                    )
+                }
+            } else if sel_mode.is_legacy() {
+                tr_str(
+                    lang,
+                    "此旧版通行密钥尚未加密保护。请输入 4 位以上 PIN 完成本机加密升级后登录。",
+                    "This legacy passkey is unencrypted. Enter a 4+ character PIN to encrypt it and sign in.",
+                )
+                .to_string()
+            } else {
+                tr_str(
+                    lang,
+                    "请输入创建该通行密钥时设置的验证 PIN，通过后才会完成登录。",
+                    "Enter the Passkey PIN set for this key to verify and sign in.",
+                )
+                .to_string()
+            };
+
+            let cards = creds.iter().enumerate().map(|(idx, c)| {
+                let is_sel = c.credential_id == sel_id;
+                let cid_click = c.credential_id.clone();
+                let acct = if !c.username.trim().is_empty() {
+                    format!("@{}", c.username.trim())
+                } else if c.user_id > 0 {
+                    format!("UID #{}", c.user_id)
+                } else {
+                    tr_str(lang, "已绑定账号", "Bound Account").to_string()
+                };
+                let mode = c.protection_mode();
+                let badge = mode.badge_localized(zh);
+                let badge_color = if mode.is_legacy() {
+                    0xD97706
+                } else {
+                    pal.accent
+                };
+                div()
+                    .id(("auth-passkey-card", idx))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(if is_sel {
+                        TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.11)
+                    } else {
+                        pill_bg
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.65)
+                    } else {
+                        pal.separator_rgba()
+                    })
+                    .hover(move |s| {
+                        if is_sel {
+                            s
+                        } else {
+                            s.bg(pill_hover)
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_passkey_credential(cid_click.clone(), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(tg_icon(
+                                        IconName::Verified,
+                                        13.0,
+                                        if is_sel { pal.accent } else { pal.icon_fg },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.text_primary))
+                                            .child(c.device_name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(acct),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                badge_color,
+                                                0.14,
+                                            ))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(badge_color))
+                                            .child(badge),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .size(px(18.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if is_sel {
+                                rgb(pal.accent)
+                            } else {
+                                pal.separator_rgba()
+                            })
+                            .bg(if is_sel {
+                                rgb(pal.accent)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_sel, |el| {
+                                el.child(tg_icon(
+                                    IconName::SelectCheck,
+                                    11.0,
+                                    pal.active_button_fg,
+                                ))
+                            }),
+                    )
+            });
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(cards),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.08))
+                        .border_1()
+                        .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.20))
+                        .text_size(px(11.5))
+                        .text_color(rgb(pal.text_secondary))
+                        .child(verify_hint),
+                )
+                .when(needs_pin, |el| {
+                    let placeholder = if sel_mode.is_legacy() {
+                        tr_str(lang, "设置 4 位以上通行密钥 PIN", "Set 4+ char Passkey PIN")
+                    } else {
+                        tr_str(lang, "请输入通行密钥 PIN", "Enter Passkey PIN")
+                    };
+                    el.child(
+                        div()
+                            .cursor_text()
+                            .w_full()
+                            .h(px(42.0))
+                            .rounded(px(10.0))
+                            .bg(self.modal_input_bg(is_focused))
+                            .border_1()
+                            .border_color(self.modal_input_border(is_focused))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.editing_server_url = false;
+                                    this.active_field_selected_all = false;
+                                    this.focus_handle.focus(window);
+                                    crate::components::ui::notify_caret_activity();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(crate::components::ui::render_unified_single_line_input(
+                                        &self.passkey_pin_input,
+                                        self.ime.ime_preedit.as_deref(),
+                                        placeholder,
+                                        is_focused,
+                                        !self.show_passkey_pin_plaintext,
+                                        is_focused && self.active_field_selected_all,
+                                        13.0,
+                                        crate::components::ui::ImeAnchorKey::AuthWizard,
+                                        &pal,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("auth-passkey-pin-visibility")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .hover(move |s| s.bg(pal.row_hover_rgba()))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pal.text_secondary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.show_passkey_pin_plaintext =
+                                                !this.show_passkey_pin_plaintext;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if self.show_passkey_pin_plaintext {
+                                        tr_str(lang, "隐藏", "Hide")
+                                    } else {
+                                        tr_str(lang, "显示", "Show")
+                                    }),
+                            ),
+                    )
+                })
+                .when_some(self.render_login_error_banner(), |el, banner| el.child(banner))
+                .when_some(stale_cid, |el, cid_rm| {
+                    el.child(
+                        div()
+                            .id("auth-passkey-remove-stale")
+                            .cursor_pointer()
+                            .w_full()
+                            .h(px(34.0))
+                            .rounded(px(8.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.12))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.30))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal.danger))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.remove_stale_local_passkey(cid_rm.clone(), cx);
+                                }),
+                            )
+                            .child(tr_str(
+                                lang,
+                                "移除本机失效的通行密钥",
+                                "Remove Stale Local Passkey",
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("auth-passkey-back-btn")
+                                .cursor_pointer()
+                                .px(px(16.0))
+                                .h(px(44.0))
+                                .rounded(px(10.0))
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(pal.separator_rgba())
+                                .hover(move |s| s.bg(pill_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.0))
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(pal.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_passkey_step(cx);
+                                    }),
+                                )
+                                .child(tg_icon(IconName::BackArrow, 13.0, pal.icon_fg))
+                                .child(tr_str(lang, "返回登录", "Back")),
+                        )
+                        .child(
+                            div()
+                                .id("auth-passkey-submit-btn")
+                                .cursor_pointer()
+                                .flex_1()
+                                .h(px(44.0))
+                                .rounded(px(10.0))
+                                .bg(cta_bg)
+                                .hover(move |s| s.bg(rgb(pal.accent_hover)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.active_button_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.submit_passkey_login(cx);
+                                    }),
+                                )
+                                .child(tg_icon(IconName::Lock, 13.5, pal.active_button_fg))
+                                .child(cta_label),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .w_full()
+            .px(px(44.0))
+            .pt(px(30.0))
+            .pb(px(32.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .size(px(52.0))
+                            .rounded(px(15.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.24))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(tg_icon(IconName::Verified, 24.0, pal.accent)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(19.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(lang, "通行密钥登录", "Sign in with Passkey")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_center()
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(if zh {
+                                        format!(
+                                            "服务器：{} · 本机验证：{}",
+                                            server_host,
+                                            os_cap.label_localized(true)
+                                        )
+                                    } else {
+                                        format!(
+                                            "Server: {} · Local Auth: {}",
+                                            server_host,
+                                            os_cap.label_localized(false)
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(body),
             )
             .into_any_element()
     }

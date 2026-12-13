@@ -52,6 +52,16 @@ pub enum LoginWizardStep {
     QrCode,
     Code,
     TwoFactorPassword,
+    Passkey,
+}
+
+/// Live sub-phase of an active Passkey authentication ceremony inside `LoginWizardStep::Passkey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PasskeyCeremonyPhase {
+    #[default]
+    Ready,
+    AwaitingOsVerification,
+    SigningAndVerifying,
 }
 
 /// Multi-tab navigation modes for the Login Wizard card.

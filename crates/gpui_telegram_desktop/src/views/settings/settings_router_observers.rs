@@ -1084,7 +1084,7 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to passkey registration/removal (live backend CRUD + legacy preference fallback).
+    /// Subscribes to passkey registration, rename, protection upgrade, removal, cleanup, and refresh.
     pub(super) fn observe_passkeys(
         ent: &Entity<SettingsPasskeysSections>,
         cx: &mut Context<Self>,
@@ -1094,30 +1094,51 @@ impl SettingsRouter {
             |router: &mut SettingsRouter,
              sp: Entity<SettingsPasskeysSections>,
              cx: &mut Context<SettingsRouter>| {
-                let (reg_name, del_cid, names_opt) = sp.update(cx, |s, _| {
-                    let names = if s.pending_sync {
-                        s.pending_sync = false;
-                        Some(s.passkey_names())
-                    } else {
-                        None
-                    };
-                    (
-                        s.pending_register_device_name.take(),
-                        s.pending_delete_credential_id.take(),
-                        names,
-                    )
-                });
-                if let Some(device_name) = reg_name {
-                    cx.emit(SettingsRouterEvent::RegisterPasskey(device_name));
+                let (reg_req, rename_req, upgrade_req, del_cid, cleanup_orphans, refresh, names_opt) =
+                    sp.update(cx, |s, _| {
+                        let names = if s.pending_sync {
+                            s.pending_sync = false;
+                            Some(s.passkey_names())
+                        } else {
+                            None
+                        };
+                        (
+                            s.pending_register_request.take(),
+                            s.pending_rename_request.take(),
+                            s.pending_upgrade_request.take(),
+                            s.pending_delete_credential_id.take(),
+                            std::mem::take(&mut s.pending_cleanup_orphans),
+                            std::mem::take(&mut s.pending_refresh),
+                            names,
+                        )
+                    });
+                if let Some(req) = reg_req {
+                    cx.emit(SettingsRouterEvent::RegisterPasskey(req));
+                }
+                if let Some((credential_id, new_name)) = rename_req {
+                    cx.emit(SettingsRouterEvent::RenamePasskey {
+                        credential_id,
+                        new_name,
+                    });
+                }
+                if let Some(req) = upgrade_req {
+                    cx.emit(SettingsRouterEvent::UpgradePasskeyProtection(req));
                 }
                 if let Some(cid) = del_cid {
                     cx.emit(SettingsRouterEvent::DeletePasskey(cid));
+                }
+                if cleanup_orphans {
+                    cx.emit(SettingsRouterEvent::CleanupOrphanLocalPasskeys);
+                }
+                if refresh {
+                    cx.emit(SettingsRouterEvent::RefreshPasskeys);
                 }
                 if let Some(names) = names_opt {
                     router.preferences.passkey_names = names.clone();
                     cx.emit(SettingsRouterEvent::UpdatePasskeysPrefs(names));
                     cx.notify();
                 }
+                router.sync_active_input_key(cx);
             },
         )
         .detach();

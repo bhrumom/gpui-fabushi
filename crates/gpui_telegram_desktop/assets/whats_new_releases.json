@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.63.2",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 Fabushi 账号「通行密钥 / 通行密证」登录点击后直接静默登录进入、用户完全不知情的问题：新增交互式通行密钥登录验证仪式步骤，登录前清晰展示目标服务器、可选本机通行密钥与账号卡片、保护模式徽章及明确的验证按钮；若服务端已删除对应凭证则明确提示失效并支持一键清理本机残留。",
+            "加固本机通行密钥私钥存储与全栈 WebAuthn 用户验证（UV）校验：接入 macOS 原生 `LocalAuthentication` 桥接（真实调用触控 ID / Apple Watch / macOS 登录密码）；新建通行密钥强制以 `0600` 权限与 ChaCha20-Poly1305 AEAD 加密落盘（支持「系统验证 · 钥匙串加密」「PIN 加密保护」「系统验证 + PIN 双重保护」三种模式），旧版明文密钥同样禁止静默登录并支持验证后透明加密升级；服务端 `passkey_verify` 强制要求 `UV=1`（未验证一律返回 `401 user_verification_required`），并仅在首次真实登录后写入最近使用时间。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面规范化「设置 → 隐私与安全 → 通行密钥 (Passkeys)」配置与管理体验：修复偏好同步覆盖服务端通行密钥列表的缺陷，并在隐私与安全总览行实时展示数量与本机可用数；新增 1-2-3 使用原理引导、本机验证能力状态与手动同步按钮、引导式创建表单（自定义设备名 + 保护模式选择 + PIN 二次确认 + 系统验证 + 服务端失败自动回滚）、本机/其他设备状态区分、行内重命名（新增 `PATCH /api/v1/auth/passkeys/{credential_id}`）、旧版密钥一键「升级保护」、两步删除确认与本机失效密钥一键清理，并支持在设置搜索中输入「通行密证」「通行密钥」「Touch ID」「PIN」「免密」直达。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Fabushi account Passkey sign-in silently authenticating in one click without user verification: introduced a dedicated interactive Passkey Sign-In Ceremony step displaying the target server, selectable bound passkey/account cards, protection mode badges, and explicit verification controls, with stale-key detection and local cleanup if a credential was removed on the server.",
+            "Hardened local passkey storage and server WebAuthn User Verification (`UV`) enforcement: wired native macOS `LocalAuthentication` (`LAContext` Touch ID / Apple Watch / macOS Login Password), encrypted newly created P-256 private keys at rest (`0600`, ChaCha20-Poly1305 AEAD via OS Keyring `com.fabushi.harness.passkey` and/or Argon2id PIN), blocked unverified signing of legacy plaintext keys with transparent in-place encryption upgrade, and enforced `UV=1` on the server (`401 user_verification_required` when unset)."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Standardized Settings → Privacy & Security → Passkeys: fixed the preference-hydration clobber bug, added live passkey/local-availability counts on the Privacy & Security overview row, and shipped a guided 1-2-3 explainer, guided creation form (custom name, protection mode picker, PIN confirmation, live OS auth, and server-error rollback), local vs. other-device badges, inline rename (`PATCH /api/v1/auth/passkeys/{credential_id}`), one-click legacy protection upgrade, two-step delete confirmation, orphan local key cleanup, manual server sync, and expanded Settings search keywords."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.63.1",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.1",

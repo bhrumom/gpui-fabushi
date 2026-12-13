@@ -274,6 +274,21 @@ impl HttpClient {
             .await
     }
 
+    pub async fn rename_passkey(
+        &self,
+        token: &str,
+        passkey_id: &str,
+        device_name: &str,
+    ) -> Result<serde_json::Value, HttpClientError> {
+        let path = format!(
+            "/api/v1/auth/passkeys/{}",
+            percent_encode_rfc3986(passkey_id)
+        );
+        let body = serde_json::json!({ "device_name": device_name });
+        self.request_json(Method::PATCH, &path, Some(token), Some(&body))
+            .await
+    }
+
     pub async fn list_sessions(&self, token: &str) -> Result<Vec<SessionDto>, HttpClientError> {
         self.request_vec_or_field(
             Method::GET,

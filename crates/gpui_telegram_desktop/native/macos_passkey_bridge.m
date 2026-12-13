@@ -5,6 +5,7 @@
 #import <AppKit/AppKit.h>
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <Foundation/Foundation.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #import <Security/Security.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -445,6 +446,130 @@ void fabushi_macos_perform_webauthn(
         NSDictionary *payload = (NSDictionary *)parsed;
         dispatch_async(dispatch_get_main_queue(), ^{
             fabushi_run_passkey_on_main(payload, callback, userdata);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS LocalAuthentication (Touch ID / Apple Watch / System Password)
+// Used for Fabushi Passkey User Verification (WebAuthn UP + UV) without
+// requiring Apple's restricted web-browser entitlement.
+// ---------------------------------------------------------------------------
+
+typedef void (*FabushiLocalAuthCallback)(
+    void *userdata,
+    int32_t status_code,
+    const char *error_message_utf8
+);
+
+/// Probes macOS LocalAuthentication capability without prompting UI.
+/// Return codes:
+/// - 0: Unavailable
+/// - 1: Touch ID (with macOS password fallback)
+/// - 2: Face ID (with macOS password fallback)
+/// - 3: Other Biometrics (with macOS password fallback)
+/// - 4: macOS Device Password / Apple Watch (no enrolled biometrics)
+int32_t fabushi_macos_local_auth_capability(void) {
+    @autoreleasepool {
+        LAContext *ctx = [[LAContext alloc] init];
+        if (ctx == nil) {
+            return 0;
+        }
+        NSError *bioErr = nil;
+        if ([ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&bioErr]) {
+            if (@available(macOS 10.13.2, *)) {
+                NSInteger bioType = (NSInteger)ctx.biometryType;
+                if (bioType == (NSInteger)LABiometryTypeTouchID) {
+                    return 1;
+                }
+                if (bioType == (NSInteger)LABiometryTypeFaceID) {
+                    return 2;
+                }
+                if (bioType != (NSInteger)LABiometryTypeNone) {
+                    return 3;
+                }
+            }
+            return 1;
+        }
+        NSError *devErr = nil;
+        if ([ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&devErr]) {
+            return 4;
+        }
+        return 0;
+    }
+}
+
+/// Evaluates macOS LocalAuthentication (`LAPolicyDeviceOwnerAuthentication` or biometrics-only)
+/// asynchronously and invokes `callback(userdata, status_code, error_message_utf8)` exactly once.
+/// Status codes:
+/// - 1: Verified
+/// - 2: Cancelled by user / system
+/// - 3: Unavailable / not configured
+/// - 4: Verification failed
+void fabushi_macos_verify_device_owner(
+    const char *reason_utf8,
+    int32_t biometrics_only,
+    FabushiLocalAuthCallback callback,
+    void *userdata
+) {
+    if (callback == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        NSString *reason = nil;
+        if (reason_utf8 != NULL && strlen(reason_utf8) > 0) {
+            reason = [NSString stringWithUTF8String:reason_utf8];
+        }
+        if (reason == nil || [reason length] == 0) {
+            reason = @"Verify your identity to use your Fabushi Passkey";
+        }
+        LAPolicy policy = (biometrics_only != 0)
+            ? LAPolicyDeviceOwnerAuthenticationWithBiometrics
+            : LAPolicyDeviceOwnerAuthentication;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp activateIgnoringOtherApps:YES];
+            LAContext *ctx = [[LAContext alloc] init];
+            if (ctx == nil) {
+                callback(userdata, 3, "LocalAuthentication context unavailable.");
+                return;
+            }
+            NSError *canErr = nil;
+            if (![ctx canEvaluatePolicy:policy error:&canErr]) {
+                NSString *msg = canErr.localizedDescription
+                    ?: @"macOS user verification is unavailable on this device.";
+                callback(userdata, 3, [msg UTF8String]);
+                return;
+            }
+            [ctx evaluatePolicy:policy
+                localizedReason:reason
+                          reply:^(BOOL success, NSError *evalErr) {
+                (void)ctx;
+                if (success) {
+                    callback(userdata, 1, NULL);
+                    return;
+                }
+                int32_t code = 4;
+                NSString *msg = evalErr.localizedDescription ?: @"User verification failed.";
+                if (evalErr != nil && [evalErr.domain isEqualToString:LAErrorDomain]) {
+                    switch (evalErr.code) {
+                        case LAErrorUserCancel:
+                        case LAErrorAppCancel:
+                        case LAErrorSystemCancel:
+                            code = 2;
+                            break;
+                        case LAErrorPasscodeNotSet:
+                        case LAErrorBiometryNotAvailable:
+                        case LAErrorBiometryNotEnrolled:
+                            code = 3;
+                            break;
+                        default:
+                            code = 4;
+                            break;
+                    }
+                }
+                callback(userdata, code, [msg UTF8String]);
+            }];
         });
     }
 }

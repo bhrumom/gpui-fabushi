@@ -120,11 +120,24 @@ mod native_passkey_ffi {
         error_message_utf8: *const c_char,
     );
 
+    type FabushiLocalAuthCallback = extern "C" fn(
+        userdata: *mut c_void,
+        status_code: i32,
+        error_message_utf8: *const c_char,
+    );
+
     unsafe extern "C" {
         fn fabushi_macos_has_web_browser_passkey_entitlement() -> i32;
         fn fabushi_macos_perform_webauthn(
             request_json_utf8: *const c_char,
             callback: FabushiPasskeyCallback,
+            userdata: *mut c_void,
+        );
+        fn fabushi_macos_local_auth_capability() -> i32;
+        fn fabushi_macos_verify_device_owner(
+            reason_utf8: *const c_char,
+            biometrics_only: i32,
+            callback: FabushiLocalAuthCallback,
             userdata: *mut c_void,
         );
     }
@@ -161,8 +174,66 @@ mod native_passkey_ffi {
         (*boxed)(reply);
     }
 
+    extern "C" fn local_auth_trampoline(
+        userdata: *mut c_void,
+        status_code: i32,
+        error_message_utf8: *const c_char,
+    ) {
+        if userdata.is_null() {
+            return;
+        }
+        let err_msg = if error_message_utf8.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(error_message_utf8) }
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let outcome = match status_code {
+            1 => super::OsLocalAuthOutcome::Verified,
+            2 => super::OsLocalAuthOutcome::Cancelled,
+            3 => super::OsLocalAuthOutcome::Unavailable(
+                err_msg.unwrap_or_else(|| "System authentication unavailable".to_string()),
+            ),
+            _ => super::OsLocalAuthOutcome::Failed(
+                err_msg.unwrap_or_else(|| "System authentication failed".to_string()),
+            ),
+        };
+        let boxed: Box<Box<dyn FnOnce(super::OsLocalAuthOutcome) + Send>> =
+            unsafe { Box::from_raw(userdata.cast()) };
+        (*boxed)(outcome);
+    }
+
     pub fn has_entitlement() -> bool {
         unsafe { fabushi_macos_has_web_browser_passkey_entitlement() != 0 }
+    }
+
+    pub fn local_auth_capability_code() -> i32 {
+        unsafe { fabushi_macos_local_auth_capability() }
+    }
+
+    pub fn verify_device_owner_async(
+        reason: &str,
+        biometrics_only: bool,
+        on_complete: Box<dyn FnOnce(super::OsLocalAuthOutcome) + Send>,
+    ) {
+        let Ok(c_reason) = CString::new(reason) else {
+            on_complete(super::OsLocalAuthOutcome::Failed(
+                "Invalid verification prompt string.".to_string(),
+            ));
+            return;
+        };
+        let userdata = Box::into_raw(Box::new(on_complete)).cast::<c_void>();
+        unsafe {
+            fabushi_macos_verify_device_owner(
+                c_reason.as_ptr(),
+                if biometrics_only { 1 } else { 0 },
+                local_auth_trampoline,
+                userdata,
+            );
+        }
     }
 
     pub fn perform_async(
@@ -182,6 +253,93 @@ mod native_passkey_ffi {
         unsafe {
             fabushi_macos_perform_webauthn(c_req.as_ptr(), passkey_trampoline, userdata);
         }
+    }
+}
+
+/// Native OS local user-verification capability available on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsLocalAuthCapability {
+    TouchId,
+    FaceId,
+    Biometrics,
+    DevicePassword,
+    Unavailable,
+}
+
+impl OsLocalAuthCapability {
+    pub fn is_available(self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+
+    pub fn label_localized(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::TouchId, true) => "macOS 触控 ID / 系统密码",
+            (Self::TouchId, false) => "macOS Touch ID / System Password",
+            (Self::FaceId, true) => "macOS 面容 ID / 系统密码",
+            (Self::FaceId, false) => "macOS Face ID / System Password",
+            (Self::Biometrics, true) => "系统生物识别 / 登录密码",
+            (Self::Biometrics, false) => "System Biometrics / OS Password",
+            (Self::DevicePassword, true) => "macOS 系统密码 / Apple Watch",
+            (Self::DevicePassword, false) => "macOS System Password / Apple Watch",
+            (Self::Unavailable, true) => "通行密钥 PIN（当前系统未接入生物识别）",
+            (Self::Unavailable, false) => "Passkey PIN (native OS biometrics unavailable)",
+        }
+    }
+}
+
+/// Result of a live OS user-verification prompt (e.g. macOS Touch ID / System Password).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsLocalAuthOutcome {
+    Verified,
+    Cancelled,
+    Unavailable(String),
+    Failed(String),
+}
+
+/// Probes whether native OS device-owner authentication (Touch ID / macOS Password) is available.
+pub fn probe_os_local_auth_capability() -> OsLocalAuthCapability {
+    #[cfg(target_os = "macos")]
+    {
+        match native_passkey_ffi::local_auth_capability_code() {
+            1 => OsLocalAuthCapability::TouchId,
+            2 => OsLocalAuthCapability::FaceId,
+            3 => OsLocalAuthCapability::Biometrics,
+            4 => OsLocalAuthCapability::DevicePassword,
+            _ => OsLocalAuthCapability::Unavailable,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        OsLocalAuthCapability::Unavailable
+    }
+}
+
+/// Triggers a live OS user-verification prompt (Touch ID / Apple Watch / macOS System Password)
+/// and resolves asynchronously with [`OsLocalAuthOutcome`].
+pub async fn verify_os_device_owner(
+    reason: &str,
+    biometrics_only: bool,
+) -> OsLocalAuthOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = futures::channel::oneshot::channel::<OsLocalAuthOutcome>();
+        native_passkey_ffi::verify_device_owner_async(
+            reason,
+            biometrics_only,
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+        rx.await.unwrap_or_else(|_| {
+            OsLocalAuthOutcome::Failed("System authentication callback dropped".to_string())
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (reason, biometrics_only);
+        OsLocalAuthOutcome::Unavailable(
+            "Native OS biometric verification is not available on this platform".to_string(),
+        )
     }
 }
 

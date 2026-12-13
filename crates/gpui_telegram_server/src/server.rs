@@ -1894,7 +1894,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/auth/passkey/{credential_id}",
-            delete(routes::auth_advanced::passkey_delete),
+            delete(routes::auth_advanced::passkey_delete)
+                .patch(routes::auth_advanced::passkey_rename),
         )
         .route(
             "/api/v1/auth/passkeys",
@@ -1902,7 +1903,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/auth/passkeys/{credential_id}",
-            delete(routes::auth_advanced::passkey_delete),
+            delete(routes::auth_advanced::passkey_delete)
+                .patch(routes::auth_advanced::passkey_rename),
         )
         .route(
             "/api/v1/auth/pair/init",

@@ -4135,34 +4135,104 @@ impl AppShell {
                     cx,
                 );
             }
-            SettingsRouterEvent::RegisterPasskey(device_name) => {
+            SettingsRouterEvent::RegisterPasskey(req) => {
                 if !self.require_auth_or_prompt_login(
                     "登录后即可绑定通行密钥",
                     "Sign in to register a passkey",
                     cx,
                 ) {
+                    let spk = self.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                    spk.update(cx, |sec, scx| {
+                        sec.is_registering = false;
+                        scx.notify();
+                    });
                     return;
                 }
                 let app_root = self.app_root_dir.clone();
                 let server_url = self.client.config.server_url.clone();
                 let user_id = self.session_sync.user_id.unwrap_or(0);
                 let username = self.session_sync.username.clone().unwrap_or_default();
-                let dev_name = device_name.clone();
+                let dev_name = req.device_name.clone();
+                let mode = req.protection_mode;
+                let pin_opt = req.pin.clone();
+                let is_zh = self.active_lang_id().starts_with("zh");
+                let prompt_reason = if is_zh {
+                    format!("验证身份以创建 Fabushi 通行密钥「{}」", dev_name)
+                } else {
+                    format!(
+                        "Verify your identity to create Fabushi Passkey \"{}\"",
+                        dev_name
+                    )
+                };
                 self.spawn_authed_shell_fut(
                     cx,
                     move |fence| async move {
-                        let (rec, body) =
-                            crate::views::auth::local_passkey_store::generate_and_store_p256_credential(
-                                &app_root,
-                                &server_url,
-                                user_id,
-                                &username,
-                                &dev_name,
+                        if mode.requires_os_auth() {
+                            match crate::platform::mac::webauthn_mac::verify_os_device_owner(
+                                &prompt_reason,
+                                false,
                             )
+                            .await
+                            {
+                                crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Verified => {}
+                                crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Cancelled => {
+                                    drop(pin_opt);
+                                    return Err(gpui_telegram_client::HttpClientError::Api {
+                                        status: 499,
+                                        message: if is_zh {
+                                            "已取消系统身份验证，通行密钥未创建".to_string()
+                                        } else {
+                                            "System identity verification cancelled — passkey not created"
+                                                .to_string()
+                                        },
+                                    });
+                                }
+                                crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Unavailable(
+                                    msg,
+                                )
+                                | crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Failed(
+                                    msg,
+                                ) => {
+                                    drop(pin_opt);
+                                    return Err(gpui_telegram_client::HttpClientError::Api {
+                                        status: 403,
+                                        message: if is_zh {
+                                            format!("系统身份验证未通过：{msg}")
+                                        } else {
+                                            format!("System identity verification failed: {msg}")
+                                        },
+                                    });
+                                }
+                            }
+                        }
+
+                        let app_root_bg = app_root.clone();
+                        let server_url_bg = server_url.clone();
+                        let username_bg = username.clone();
+                        let dev_name_bg = dev_name.clone();
+                        let (rec, body) = fence
+                            .client
+                            .runtime()
+                            .spawn_blocking(move || {
+                                let res = crate::views::auth::local_passkey_store::generate_and_store_protected_p256_credential(
+                                    &app_root_bg,
+                                    &server_url_bg,
+                                    user_id,
+                                    &username_bg,
+                                    &dev_name_bg,
+                                    mode,
+                                    pin_opt.as_deref().map(String::as_str),
+                                );
+                                drop(pin_opt);
+                                res
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Passkey keygen task failed: {e}")))
                             .map_err(|msg| gpui_telegram_client::HttpClientError::Api {
                                 status: 400,
                                 message: msg,
                             })?;
+
                         if let Err(err) = fence
                             .client
                             .register_passkey_with_token(&fence.token, fence.client_epoch, &body)
@@ -4183,32 +4253,240 @@ impl AppShell {
                         let spk = s.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
                         match res {
                             Ok(rows) => {
+                                s.sync_passkey_rows_to_settings(&rows, cx);
                                 spk.update(cx, |sec, scx| {
-                                    sec.sync_from_server_passkeys(&rows);
-                                    sec.status_message = Some(
+                                    sec.close_create_form();
+                                    sec.set_status(
                                         tr_str(
                                             &sec.language_id,
-                                            "P-256 通行密钥已绑定到服务器",
-                                            "P-256 Passkey registered on server",
-                                        )
-                                        .to_string(),
+                                            "通行密钥已加密保存于本机并绑定到当前账号",
+                                            "Passkey encrypted on this device and bound to your account",
+                                        ),
+                                        false,
                                     );
                                     scx.notify();
                                 });
                                 s.enqueue_localized_non_chat_toast(
-                                    "通行密钥注册成功",
-                                    "Passkey registered",
-                                    2200,
+                                    "通行密钥创建成功",
+                                    "Passkey created",
+                                    2400,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                let msg = match &err {
+                                    gpui_telegram_client::HttpClientError::Api { message, .. } => {
+                                        message.clone()
+                                    }
+                                    other => other.to_string(),
+                                };
+                                spk.update(cx, |sec, scx| {
+                                    sec.is_registering = false;
+                                    sec.set_status(msg.clone(), true);
+                                    scx.notify();
+                                });
+                                s.show_non_chat_toast(msg, 2800, cx);
+                            }
+                        }
+                    },
+                );
+            }
+            SettingsRouterEvent::RenamePasskey {
+                credential_id,
+                new_name,
+            } => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可管理通行密钥",
+                    "Sign in to manage passkeys",
+                    cx,
+                ) {
+                    let spk = self.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                    spk.update(cx, |sec, scx| {
+                        sec.is_busy = false;
+                        scx.notify();
+                    });
+                    return;
+                }
+                let cid = credential_id.clone();
+                let name = new_name.clone();
+                let app_root = self.app_root_dir.clone();
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        fence
+                            .client
+                            .rename_passkey_with_token(&fence.token, fence.client_epoch, &cid, &name)
+                            .await?;
+                        let _ = crate::views::auth::local_passkey_store::rename_local_credential(
+                            &app_root, &cid, &name,
+                        );
+                        fence
+                            .client
+                            .list_passkeys_with_token(&fence.token, fence.client_epoch)
+                            .await
+                    },
+                    |s, res, cx| {
+                        let spk = s.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                        match res {
+                            Ok(rows) => {
+                                s.sync_passkey_rows_to_settings(&rows, cx);
+                                spk.update(cx, |sec, scx| {
+                                    sec.set_status(
+                                        tr_str(
+                                            &sec.language_id,
+                                            "通行密钥名称已更新",
+                                            "Passkey renamed",
+                                        ),
+                                        false,
+                                    );
+                                    scx.notify();
+                                });
+                                s.enqueue_localized_non_chat_toast(
+                                    "通行密钥名称已更新",
+                                    "Passkey renamed",
+                                    2000,
                                     cx,
                                 );
                             }
                             Err(err) => {
                                 spk.update(cx, |sec, scx| {
-                                    sec.is_registering = false;
-                                    sec.status_message = Some(format!("Registration failed: {err}"));
+                                    sec.is_busy = false;
+                                    sec.set_status(format!("Rename failed: {err}"), true);
                                     scx.notify();
                                 });
-                                s.show_non_chat_toast(format!("Passkey registration failed: {err}"), 2600, cx);
+                                s.show_non_chat_toast(
+                                    format!("Rename passkey failed: {err}"),
+                                    2600,
+                                    cx,
+                                );
+                            }
+                        }
+                    },
+                );
+            }
+            SettingsRouterEvent::UpgradePasskeyProtection(req) => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可升级通行密钥保护",
+                    "Sign in to upgrade passkey protection",
+                    cx,
+                ) {
+                    let spk = self.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                    spk.update(cx, |sec, scx| {
+                        sec.is_busy = false;
+                        scx.notify();
+                    });
+                    return;
+                }
+                let app_root = self.app_root_dir.clone();
+                let cid = req.credential_id.clone();
+                let target_mode = req.target_mode;
+                let pin_opt = req.pin.clone();
+                let is_zh = self.active_lang_id().starts_with("zh");
+                let prompt_reason = if is_zh {
+                    "验证身份以将旧版通行密钥升级为加密保护".to_string()
+                } else {
+                    "Verify your identity to upgrade legacy passkey encryption".to_string()
+                };
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        let mut os_verified = false;
+                        if target_mode.requires_os_auth() {
+                            match crate::platform::mac::webauthn_mac::verify_os_device_owner(
+                                &prompt_reason,
+                                false,
+                            )
+                            .await
+                            {
+                                crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Verified => {
+                                    os_verified = true;
+                                }
+                                crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Cancelled => {
+                                    drop(pin_opt);
+                                    return Err(gpui_telegram_client::HttpClientError::Api {
+                                        status: 499,
+                                        message: if is_zh {
+                                            "已取消系统身份验证，保护模式未更改".to_string()
+                                        } else {
+                                            "System verification cancelled — key unchanged".to_string()
+                                        },
+                                    });
+                                }
+                                crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Unavailable(
+                                    msg,
+                                )
+                                | crate::platform::mac::webauthn_mac::OsLocalAuthOutcome::Failed(
+                                    msg,
+                                ) => {
+                                    drop(pin_opt);
+                                    return Err(gpui_telegram_client::HttpClientError::Api {
+                                        status: 403,
+                                        message: msg,
+                                    });
+                                }
+                            }
+                        }
+                        fence
+                            .client
+                            .runtime()
+                            .spawn_blocking(move || {
+                                let r = crate::views::auth::local_passkey_store::upgrade_legacy_credential_protection(
+                                    &app_root,
+                                    &cid,
+                                    target_mode,
+                                    os_verified,
+                                    pin_opt.as_deref().map(String::as_str),
+                                );
+                                drop(pin_opt);
+                                r
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Upgrade task failed: {e}")))
+                            .map_err(|msg| gpui_telegram_client::HttpClientError::Api {
+                                status: 400,
+                                message: msg,
+                            })?;
+                        fence
+                            .client
+                            .list_passkeys_with_token(&fence.token, fence.client_epoch)
+                            .await
+                    },
+                    |s, res, cx| {
+                        let spk = s.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                        match res {
+                            Ok(rows) => {
+                                s.sync_passkey_rows_to_settings(&rows, cx);
+                                spk.update(cx, |sec, scx| {
+                                    sec.set_status(
+                                        tr_str(
+                                            &sec.language_id,
+                                            "旧版通行密钥已升级为加密保护",
+                                            "Legacy passkey upgraded to encrypted protection",
+                                        ),
+                                        false,
+                                    );
+                                    scx.notify();
+                                });
+                                s.enqueue_localized_non_chat_toast(
+                                    "通行密钥保护已升级",
+                                    "Passkey protection upgraded",
+                                    2200,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                let msg = match &err {
+                                    gpui_telegram_client::HttpClientError::Api { message, .. } => {
+                                        message.clone()
+                                    }
+                                    other => other.to_string(),
+                                };
+                                spk.update(cx, |sec, scx| {
+                                    sec.is_busy = false;
+                                    sec.set_status(msg.clone(), true);
+                                    scx.notify();
+                                });
+                                s.show_non_chat_toast(msg, 2800, cx);
                             }
                         }
                     },
@@ -4220,6 +4498,11 @@ impl AppShell {
                     "Sign in to manage passkeys",
                     cx,
                 ) {
+                    let spk = self.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                    spk.update(cx, |sec, scx| {
+                        sec.is_busy = false;
+                        scx.notify();
+                    });
                     return;
                 }
                 let cid = credential_id.clone();
@@ -4245,26 +4528,31 @@ impl AppShell {
                             .update(cx, |r, rcx| r.ensure_passkeys(rcx));
                         match res {
                             Ok(rows) => {
+                                s.sync_passkey_rows_to_settings(&rows, cx);
                                 spk.update(cx, |sec, scx| {
-                                    sec.sync_from_server_passkeys(&rows);
-                                    sec.status_message = Some(
+                                    sec.set_status(
                                         tr_str(
                                             &sec.language_id,
-                                            "通行密钥已移除",
-                                            "Passkey removed",
-                                        )
-                                        .to_string(),
+                                            "通行密钥已从服务器与本机移除",
+                                            "Passkey removed from server and this device",
+                                        ),
+                                        false,
                                     );
                                     scx.notify();
                                 });
                                 s.enqueue_localized_non_chat_toast(
-                                    "已删除通行密钥",
+                                    "已移除通行密钥",
                                     "Passkey deleted",
                                     2000,
                                     cx,
                                 );
                             }
                             Err(err) => {
+                                spk.update(cx, |sec, scx| {
+                                    sec.is_busy = false;
+                                    sec.set_status(format!("Delete failed: {err}"), true);
+                                    scx.notify();
+                                });
                                 s.show_non_chat_toast(
                                     format!("Delete passkey failed: {err}"),
                                     2600,
@@ -4274,6 +4562,103 @@ impl AppShell {
                         }
                     },
                 );
+            }
+            SettingsRouterEvent::CleanupOrphanLocalPasskeys => {
+                if !self.require_auth_or_prompt_login(
+                    "登录后即可清理本机残留通行密钥",
+                    "Sign in to clean up stale local passkeys",
+                    cx,
+                ) {
+                    let spk = self.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                    spk.update(cx, |sec, scx| {
+                        sec.is_busy = false;
+                        scx.notify();
+                    });
+                    return;
+                }
+                let app_root = self.app_root_dir.clone();
+                let server_url = self.client.config.server_url.clone();
+                let current_uid = self.session_sync.user_id.unwrap_or(0);
+                self.spawn_authed_shell_fut(
+                    cx,
+                    move |fence| async move {
+                        let rows = fence
+                            .client
+                            .list_passkeys_with_token(&fence.token, fence.client_epoch)
+                            .await?;
+                        let server_cids: std::collections::HashSet<String> = rows
+                            .iter()
+                            .filter_map(|r| {
+                                r.get("credential_id")
+                                    .or_else(|| r.get("id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .collect();
+                        let locals =
+                            crate::views::auth::local_passkey_store::list_local_credentials_for_server(
+                                &app_root,
+                                &server_url,
+                            );
+                        let mut removed = 0usize;
+                        for rec in locals {
+                            if (current_uid == 0 || rec.user_id == current_uid)
+                                && !server_cids.contains(&rec.credential_id)
+                            {
+                                if crate::views::auth::local_passkey_store::remove_local_credential(
+                                    &app_root,
+                                    &rec.credential_id,
+                                )
+                                .unwrap_or(false)
+                                {
+                                    removed += 1;
+                                }
+                            }
+                        }
+                        Ok::<_, gpui_telegram_client::HttpClientError>((rows, removed))
+                    },
+                    |s, res, cx| {
+                        let spk = s
+                            .settings_router
+                            .update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                        match res {
+                            Ok((rows, removed)) => {
+                                s.sync_passkey_rows_to_settings(&rows, cx);
+                                spk.update(cx, |sec, scx| {
+                                    let msg = if sec.is_zh() {
+                                        format!("已清理 {} 个本机失效通行密钥", removed)
+                                    } else {
+                                        format!("Cleaned up {} stale local passkey(s)", removed)
+                                    };
+                                    sec.set_status(msg, false);
+                                    scx.notify();
+                                });
+                                s.enqueue_localized_non_chat_toast(
+                                    "已清理本机失效通行密钥",
+                                    "Cleaned up stale local passkeys",
+                                    2000,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                spk.update(cx, |sec, scx| {
+                                    sec.is_busy = false;
+                                    let msg = if sec.is_zh() {
+                                        format!("清理本机残留密钥失败：{err}")
+                                    } else {
+                                        format!("Failed to clean up local passkeys: {err}")
+                                    };
+                                    sec.set_status(msg, true);
+                                    scx.notify();
+                                });
+                            }
+                        }
+                    },
+                );
+            }
+            SettingsRouterEvent::RefreshPasskeys => {
+                self.refresh_passkeys_truth(cx);
             }
             SettingsRouterEvent::UpdatePasskeysPrefs(names) => {
                 self.update_preferences(cx, |p| p.passkey_names = names.clone());
@@ -4353,6 +4738,12 @@ impl AppShell {
                     });
                     self.sync_vault_custody_to_settings(cx);
                     self.refresh_pending_device_sync_requests(cx);
+                    self.refresh_passkeys_truth(cx);
+                } else if *sec == SettingsSectionType::Passkeys {
+                    self.settings_router.update(cx, |r, rcx| {
+                        let _ = r.ensure_passkeys(rcx);
+                    });
+                    self.refresh_passkeys_truth(cx);
                 } else if *sec == SettingsSectionType::Plugins {
                     self.sync_settings_plugins_snapshot(cx);
                 } else if matches!(

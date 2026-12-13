@@ -177,6 +177,10 @@ impl AuthWizardView {
         self.login_error = None;
         self.password_input.zeroize();
         self.clear_two_factor_state();
+        self.passkey_pin_input.zeroize();
+        self.show_passkey_pin_plaintext = false;
+        self.passkey_ceremony_phase = super::auth_wizard_state::PasskeyCeremonyPhase::Ready;
+        self.passkey_stale_credential_id = None;
         self.ime.clear_ime_state();
         self.active_field_selected_all = false;
         self.country_picker_open = false;
@@ -590,8 +594,8 @@ impl AuthWizardView {
                 self.start_device_qr_pair_flow(cx);
             }
             AuthWizardTab::Passkey => {
-                self.login_step = LoginWizardStep::Start;
-                self.submit_passkey_login(cx);
+                self.open_passkey_step(cx);
+                return;
             }
             AuthWizardTab::TwoFactorPassword => {
                 self.login_step = LoginWizardStep::TwoFactorPassword;
@@ -722,6 +726,7 @@ impl AuthWizardView {
                         && wizard.alipay_poll_generation == poll_gen
                         && wizard.qr_mode == LoginQrMode::AlipayQr
                         && wizard.login_step != LoginWizardStep::TwoFactorPassword
+                        && wizard.login_step != LoginWizardStep::Passkey
                         && std::sync::Arc::ptr_eq(&wizard.client, &client)
                         && wizard.client.is_same_session_epoch(expected_epoch)
                 })
@@ -737,6 +742,7 @@ impl AuthWizardView {
                         || wizard.alipay_poll_generation != poll_gen
                         || wizard.qr_mode != LoginQrMode::AlipayQr
                         || wizard.login_step == LoginWizardStep::TwoFactorPassword
+                        || wizard.login_step == LoginWizardStep::Passkey
                         || !std::sync::Arc::ptr_eq(&wizard.client, &client)
                         || !wizard.client.is_same_session_epoch(expected_epoch)
                     {
@@ -781,6 +787,7 @@ impl AuthWizardView {
                                 w.alipay_poll_generation == poll_gen
                                     && w.qr_mode == LoginQrMode::AlipayQr
                                     && w.login_step != LoginWizardStep::TwoFactorPassword
+                                    && w.login_step != LoginWizardStep::Passkey
                                     && !w.is_authenticated
                                     && std::sync::Arc::ptr_eq(&w.client, &client)
                                     && w.client.is_same_session_epoch(expected_epoch)
@@ -798,6 +805,7 @@ impl AuthWizardView {
                                     || wizard.alipay_poll_generation != poll_gen
                                     || wizard.qr_mode != LoginQrMode::AlipayQr
                                     || wizard.login_step == LoginWizardStep::TwoFactorPassword
+                                    || wizard.login_step == LoginWizardStep::Passkey
                                     || !std::sync::Arc::ptr_eq(&wizard.client, &client)
                                     || !wizard.client.is_same_session_epoch(expected_epoch)
                                 {
@@ -1180,6 +1188,7 @@ impl AuthWizardView {
             LoginWizardStep::TwoFactorPassword => {
                 self.ime.text_and_preedit(self.two_factor_password_input.clone())
             }
+            LoginWizardStep::Passkey => self.ime.text_and_preedit(self.passkey_pin_input.clone()),
         }
     }
 
@@ -1193,6 +1202,7 @@ impl AuthWizardView {
                     && !self.show_password_plaintext
             }
             LoginWizardStep::TwoFactorPassword => !self.show_two_factor_plaintext,
+            LoginWizardStep::Passkey => !self.show_passkey_pin_plaintext,
             _ => false,
         }
     }
@@ -1218,7 +1228,7 @@ impl AuthWizardView {
                 .collect(),
             LoginWizardStep::Code => next.chars().filter(|c| c.is_ascii_digit()).take(6).collect(),
             LoginWizardStep::QrCode => String::new(),
-            LoginWizardStep::TwoFactorPassword => next,
+            LoginWizardStep::TwoFactorPassword | LoginWizardStep::Passkey => next,
         }
     }
 
@@ -1259,6 +1269,10 @@ impl AuthWizardView {
                 self.two_factor_password_input.zeroize();
                 self.two_factor_password_input = filtered;
             }
+            LoginWizardStep::Passkey => {
+                self.passkey_pin_input.zeroize();
+                self.passkey_pin_input = filtered;
+            }
         }
         true
     }
@@ -1281,6 +1295,7 @@ impl AuthWizardView {
             LoginWizardStep::Code => self.verification_code.clear(),
             LoginWizardStep::QrCode => {}
             LoginWizardStep::TwoFactorPassword => self.two_factor_password_input.zeroize(),
+            LoginWizardStep::Passkey => self.passkey_pin_input.zeroize(),
         }
         cx.notify();
     }
@@ -1428,6 +1443,10 @@ impl AuthWizardView {
                 self.cancel_two_factor_step(cx);
                 return true;
             }
+            if self.login_step == LoginWizardStep::Passkey {
+                self.cancel_passkey_step(cx);
+                return true;
+            }
             self.request_close(cx);
             return true;
         }
@@ -1523,7 +1542,7 @@ impl AuthWizardView {
                             self.submit_phone_verify(cx);
                         }
                     } else if self.auth_wizard_tab == AuthWizardTab::Passkey {
-                        self.submit_passkey_login(cx);
+                        self.open_passkey_step(cx);
                     } else if self.is_register_mode {
                         self.submit_register(cx);
                     } else {
@@ -1576,6 +1595,20 @@ impl AuthWizardView {
                         cx.notify();
                     } else {
                         self.submit_two_factor_password(cx);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            LoginWizardStep::Passkey => match key {
+                "enter" => {
+                    self.active_field_selected_all = false;
+                    if let Some(p) = self.ime.ime_preedit.take().filter(|s| !s.is_empty()) {
+                        self.insert_committed_text(&p, cx);
+                    } else if self.ime.take_just_committed() {
+                        cx.notify();
+                    } else {
+                        self.submit_passkey_login(cx);
                     }
                     true
                 }

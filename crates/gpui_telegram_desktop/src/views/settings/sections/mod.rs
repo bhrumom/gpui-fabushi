@@ -61,7 +61,10 @@ pub use settings_main::SettingsMainSections;
 pub use settings_notifications::SettingsNotificationsSections;
 pub use settings_notifications_reactions::SettingsNotificationsReactionsSections;
 pub use settings_notifications_type::SettingsNotificationsTypeSections;
-pub use settings_passkeys::SettingsPasskeysSections;
+pub use settings_passkeys::{
+    PasskeyRegisterRequest, PasskeySettingsInputField, PasskeyUpgradeRequest,
+    SettingsPasskeysSections,
+};
 pub use settings_plugins::{
     SettingsAppItem, SettingsAssistantItem, SettingsMcpItem, SettingsPluginItem,
     SettingsPluginsEvent, SettingsPluginsSections, SettingsPluginsSnapshot, SettingsSkillItem,

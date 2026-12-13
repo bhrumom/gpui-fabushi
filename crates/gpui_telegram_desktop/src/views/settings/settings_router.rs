@@ -16,7 +16,8 @@ use crate::views::settings::sections::{
     SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
     SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
     SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
-    SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
+    SettingsNotificationsSections, SettingsNotificationsTypeSections, PasskeyRegisterRequest,
+    PasskeySettingsInputField, PasskeyUpgradeRequest, SettingsPasskeysSections,
     PointAndChatSettingsEvent, SettingsPluginsEvent, SettingsPluginsSections,
     SettingsPluginsSnapshot, SettingsPremiumSections, SettingsPrivacySecuritySections,
     SettingsShortcutsSections, SettingsWebsitesSections,
@@ -172,8 +173,15 @@ pub enum SettingsRouterEvent {
         credit_balance_micros: i64,
         extra_usage_enabled: bool,
     },
-    RegisterPasskey(String),
+    RegisterPasskey(PasskeyRegisterRequest),
+    RenamePasskey {
+        credential_id: String,
+        new_name: String,
+    },
+    UpgradePasskeyProtection(PasskeyUpgradeRequest),
     DeletePasskey(String),
+    CleanupOrphanLocalPasskeys,
+    RefreshPasskeys,
     UpdatePasskeysPrefs(Vec<String>),
     UpdateWebsitesPrefs(Vec<String>),
     UpdateShortcutsPrefs {
@@ -207,6 +215,7 @@ pub enum SettingsActiveInputKey {
     Information(ProfileEditField),
     Billing(BillingInputField),
     Privacy(PrivacyEditField),
+    Passkeys(PasskeySettingsInputField),
     ActiveSessionsQrToken,
     FoldersTitle,
     FoldersImportLink,
@@ -467,14 +476,19 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         section: SettingsSectionType::Passkeys,
         title_en: "Passkeys",
         title_zh: "通行密钥",
-        desc_en: "FIDO2, WebAuthn and biometric passwordless sign-in keys",
-        desc_zh: "FIDO2、WebAuthn 与生物识别免密登录",
+        desc_en: "FIDO2, WebAuthn and biometric/PIN verified passwordless sign-in keys",
+        desc_zh: "FIDO2、WebAuthn 与触控 ID / 系统密码 / PIN 验证免密登录",
         keywords: &[
             "passkey",
             "fido",
             "webauthn",
             "biometric",
+            "touch id",
+            "pin",
             "通行密钥",
+            "通行密证",
+            "免密",
+            "触控",
             "生物识别",
             "指纹",
         ],
@@ -1280,7 +1294,9 @@ impl SettingsRouter {
     }
 
     fn hydrate_passkeys(prefs: &AppPreferences, sp: &mut SettingsPasskeysSections) {
-        sp.sync_from_names(&prefs.passkey_names);
+        if !sp.is_live_backend {
+            sp.sync_from_names(&prefs.passkey_names);
+        }
     }
 
     fn hydrate_websites(prefs: &AppPreferences, sw: &mut SettingsWebsitesSections) {
@@ -2351,6 +2367,11 @@ impl SettingsRouter {
                     None
                 }
             }),
+            SettingsSectionType::Passkeys => self.settings_passkeys.as_ref().and_then(|spk| {
+                let f = spk.read(cx).active_input;
+                (f != PasskeySettingsInputField::None)
+                    .then_some(SettingsActiveInputKey::Passkeys(f))
+            }),
             SettingsSectionType::ActiveSessions => self
                 .settings_active_sessions
                 .as_ref()
@@ -2467,6 +2488,11 @@ impl SettingsRouter {
                         r.two_factor_password_draft.clone()
                     }
                 })
+                .unwrap_or_default(),
+            SettingsSectionType::Passkeys => self
+                .settings_passkeys
+                .as_ref()
+                .map(|spk| spk.read(cx).active_input_text())
                 .unwrap_or_default(),
             SettingsSectionType::ActiveSessions => self
                 .settings_active_sessions
@@ -2594,6 +2620,15 @@ impl SettingsRouter {
                 cx.notify();
                 true
             }
+            SettingsSectionType::Passkeys => {
+                let spk = self.ensure_passkeys(cx);
+                spk.update(cx, |spk, spk_cx| {
+                    spk.ime_preedit = normalized;
+                    spk_cx.notify();
+                });
+                cx.notify();
+                true
+            }
             SettingsSectionType::Computers => {
                 let sc = self.ensure_computers(cx);
                 sc.update(cx, |sc, sc_cx| sc.set_ime_preedit(preedit, sc_cx));
@@ -2688,6 +2723,15 @@ impl SettingsRouter {
                 changed = true;
             }
         }
+        if let Some(spk) = self.settings_passkeys.clone() {
+            if spk.read(cx).ime_preedit.is_some() {
+                spk.update(cx, |spk, spk_cx| {
+                    spk.ime_preedit = None;
+                    spk_cx.notify();
+                });
+                changed = true;
+            }
+        }
         if let Some(sc) = self.settings_computers.clone() {
             if sc.update(cx, |sc, sc_cx| sc.clear_all_preedits(sc_cx)) {
                 changed = true;
@@ -2772,6 +2816,13 @@ impl SettingsRouter {
                         sp.two_factor_password_draft.zeroize();
                     }
                     sp_cx.notify();
+                });
+            }
+            SettingsSectionType::Passkeys => {
+                let spk = self.ensure_passkeys(cx);
+                spk.update(cx, |spk, spk_cx| {
+                    spk.clear_active_input();
+                    spk_cx.notify();
                 });
             }
             SettingsSectionType::ActiveSessions => {
@@ -2869,6 +2920,13 @@ impl SettingsRouter {
                         sp.two_factor_password_draft.push_str(text);
                     }
                     sp_cx.notify();
+                });
+            }
+            SettingsSectionType::Passkeys => {
+                let spk = self.ensure_passkeys(cx);
+                spk.update(cx, |spk, spk_cx| {
+                    spk.push_input_text(text);
+                    spk_cx.notify();
                 });
             }
             SettingsSectionType::ActiveSessions => {
@@ -3078,6 +3136,19 @@ impl SettingsRouter {
                     }
                 });
                 true
+            }
+            SettingsSectionType::Passkeys => {
+                if !matches!(key, "backspace" | "enter" | "escape") {
+                    return Some(false);
+                }
+                let spk = self.ensure_passkeys(cx);
+                spk.update(cx, |spk, spk_cx| {
+                    let ok = spk.handle_non_char_key(key);
+                    if ok {
+                        spk_cx.notify();
+                    }
+                    ok
+                })
             }
             SettingsSectionType::ActiveSessions => {
                 if !matches!(key, "backspace" | "enter" | "escape") {

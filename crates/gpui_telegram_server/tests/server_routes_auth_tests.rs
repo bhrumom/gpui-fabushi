@@ -1441,3 +1441,331 @@ async fn test_auth_registration_and_login_extended_bounds() {
     assert!(!verify_password(&pass_1025, &hash_1024));
     drop(reopened_app);
 }
+
+#[tokio::test]
+async fn test_passkey_full_lifecycle_uv_enforcement_rename_and_replay_protection() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use p256::ecdsa::SigningKey;
+    use p256::ecdsa::signature::Signer as _;
+    use sha2::{Digest as _, Sha256};
+
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = gpui_telegram_server::server::build_router_with_state(state.clone());
+
+    // 1. Register user A (owner) and user B (other user for isolation check)
+    let (_user_a, _sess_a, token_a) = state
+        .session_manager
+        .register("alice_pk_test", "StrongPass!1", "Alice", None, "MacBook")
+        .unwrap();
+    let (_user_b, _sess_b, token_b) = state
+        .session_manager
+        .register("bob_pk_test", "StrongPass!2", "Bob", None, "Linux")
+        .unwrap();
+    let bearer_a = format!("Bearer {token_a}");
+    let bearer_b = format!("Bearer {token_b}");
+
+    // 2. Generate a genuine P-256 (ES256) keypair
+    let mut sk_bytes = [0u8; 32];
+    getrandom::getrandom(&mut sk_bytes).unwrap();
+    let signing_key = SigningKey::from_bytes((&sk_bytes).into()).unwrap();
+    let pub_b64 = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
+    let credential_id = "pk_test_uv_lifecycle_001";
+
+    // Helper to build a genuine WebAuthn assertion with configurable flags & sign_count
+    let make_assertion = |challenge: &str, rp_id: &str, flags: u8, sign_count: u32| -> Value {
+        let origin = if rp_id.eq_ignore_ascii_case("localhost") || rp_id == "127.0.0.1" {
+            format!("http://{rp_id}")
+        } else {
+            format!("https://{rp_id}")
+        };
+        let client_data_bytes = json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": origin,
+        })
+        .to_string()
+        .into_bytes();
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+        let mut signed = Vec::with_capacity(auth_data.len() + 32);
+        signed.extend_from_slice(&auth_data);
+        signed.extend_from_slice(&Sha256::digest(&client_data_bytes));
+        let sig: p256::ecdsa::Signature = signing_key.sign(&signed);
+        json!({
+            "challenge": challenge,
+            "credential_id": credential_id,
+            "client_data_json": URL_SAFE_NO_PAD.encode(&client_data_bytes),
+            "authenticator_data": URL_SAFE_NO_PAD.encode(&auth_data),
+            "signature": URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+        })
+    };
+
+    // 3. Register passkey: created with trimmed name and last_used_at_ms == 0
+    let reg_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/register")
+                .header(header::AUTHORIZATION, &bearer_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "credential_id": credential_id,
+                        "public_key": pub_b64,
+                        "device_name": "  MacBook Pro Studio  ",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_res.status(), StatusCode::CREATED);
+    let reg_json: Value =
+        serde_json::from_slice(&to_bytes(reg_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(reg_json["device_name"], "MacBook Pro Studio");
+    assert_eq!(reg_json["last_used_at_ms"], 0);
+
+    // 4. Rename validation: empty name rejected (400), cross-user rejected (404), owner succeeds (200)
+    let rename_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/auth/passkeys/{credential_id}"))
+                .header(header::AUTHORIZATION, &bearer_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "device_name": "   " }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename_empty.status(), StatusCode::BAD_REQUEST);
+
+    let rename_other_user = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/auth/passkeys/{credential_id}"))
+                .header(header::AUTHORIZATION, &bearer_b)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "device_name": "Hijacked" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename_other_user.status(), StatusCode::NOT_FOUND);
+
+    let rename_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/auth/passkeys/{credential_id}"))
+                .header(header::AUTHORIZATION, &bearer_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "device_name": "Work MacBook Touch ID" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename_ok.status(), StatusCode::OK);
+    let rename_json: Value =
+        serde_json::from_slice(&to_bytes(rename_ok.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(rename_json["renamed"], true);
+    assert_eq!(rename_json["device_name"], "Work MacBook Touch ID");
+
+    // 5. Challenge + verify with UV=0 (flags = 0x01) MUST be rejected with 401 user_verification_required
+    let ch1_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/challenge")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "username": "alice_pk_test" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch1_res.status(), StatusCode::OK);
+    let ch1: Value =
+        serde_json::from_slice(&to_bytes(ch1_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let assertion_no_uv = make_assertion(
+        ch1["challenge"].as_str().unwrap(),
+        ch1["rp_id"].as_str().unwrap(),
+        0x01, // UP only, UV = 0
+        1,
+    );
+    let verify_no_uv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/verify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(assertion_no_uv.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_no_uv.status(), StatusCode::UNAUTHORIZED);
+    let err_no_uv: Value =
+        serde_json::from_slice(&to_bytes(verify_no_uv.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(err_no_uv["error"], "user_verification_required");
+
+    // 6. Challenge + verify with UV=1 (flags = 0x05) MUST succeed and update last_used_at_ms & sign_count
+    let ch2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/challenge")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "username": "alice_pk_test" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ch2: Value =
+        serde_json::from_slice(&to_bytes(ch2_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let assertion_uv = make_assertion(
+        ch2["challenge"].as_str().unwrap(),
+        ch2["rp_id"].as_str().unwrap(),
+        0x05, // UP | UV
+        1,
+    );
+    let verify_uv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/verify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(assertion_uv.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_uv.status(), StatusCode::OK);
+    let auth_json: Value =
+        serde_json::from_slice(&to_bytes(verify_uv.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(auth_json["username"], "alice_pk_test");
+    assert!(auth_json["token"].as_str().unwrap().len() > 10);
+
+    // List confirms updated name, sign_count == 1, and last_used_at_ms > 0
+    let list_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/auth/passkeys")
+                .header(header::AUTHORIZATION, &bearer_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&to_bytes(list_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let passkeys = list_json["passkeys"].as_array().unwrap();
+    assert_eq!(passkeys.len(), 1);
+    assert_eq!(passkeys[0]["device_name"], "Work MacBook Touch ID");
+    assert_eq!(passkeys[0]["sign_count"], 1);
+    assert!(passkeys[0]["last_used_at_ms"].as_i64().unwrap() > 0);
+
+    // 7. Replay with same sign_count=1 must be rejected (401)
+    let ch3_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/challenge")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "username": "alice_pk_test" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ch3: Value =
+        serde_json::from_slice(&to_bytes(ch3_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let replay_assertion = make_assertion(
+        ch3["challenge"].as_str().unwrap(),
+        ch3["rp_id"].as_str().unwrap(),
+        0x05,
+        1, // stale sign_count
+    );
+    let verify_replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/verify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(replay_assertion.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_replay.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. Delete passkey -> subsequent verify returns 401 unknown_credential
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/auth/passkeys/{credential_id}"))
+                .header(header::AUTHORIZATION, &bearer_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+
+    let ch4_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/challenge")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "username": "alice_pk_test" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ch4: Value =
+        serde_json::from_slice(&to_bytes(ch4_res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let deleted_assertion = make_assertion(
+        ch4["challenge"].as_str().unwrap(),
+        ch4["rp_id"].as_str().unwrap(),
+        0x05,
+        2,
+    );
+    let verify_deleted = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/passkey/verify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(deleted_assertion.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_deleted.status(), StatusCode::UNAUTHORIZED);
+    let err_deleted: Value =
+        serde_json::from_slice(&to_bytes(verify_deleted.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(err_deleted["error"], "unknown_credential");
+}
+

@@ -88,14 +88,20 @@ pub async fn passkey_register(
         _ => {}
     }
     let now_ms = Utc::now().timestamp_millis();
+    let clean_device_name = req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
     let rec = PasskeyCredentialRecord {
         credential_id: cid.to_string(),
         user_id: auth.user_id,
         public_key: pk.to_string(),
         sign_count: 0,
-        device_name: req.device_name,
+        device_name: clean_device_name,
         created_at_ms: now_ms,
-        last_used_at_ms: now_ms,
+        last_used_at_ms: 0,
     };
     if let Err(e) = state.db.save_passkey_credential(&rec) {
         return map_telegram_err(e);
@@ -110,6 +116,41 @@ pub async fn passkey_list(auth: AuthBearer, State(state): State<Arc<AppState>>) 
             Json(json!({ "passkeys": list, "total": list.len() })),
         )
             .into_response(),
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyRenameReq {
+    pub device_name: String,
+}
+
+pub async fn passkey_rename(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(credential_id): Path<String>,
+    Json(req): Json<PasskeyRenameReq>,
+) -> Response {
+    let cid = credential_id.trim();
+    let name: String = req.device_name.trim().chars().take(64).collect();
+    if cid.is_empty() || name.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_passkey_name",
+            "credential_id and non-empty device_name are required",
+        );
+    }
+    match state.db.rename_passkey_credential(auth.user_id, cid, &name) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "renamed": true, "credential_id": cid, "device_name": name })),
+        )
+            .into_response(),
+        Ok(false) => err_resp(
+            StatusCode::NOT_FOUND,
+            "passkey_not_found",
+            "Passkey credential not found for current user",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -208,6 +249,14 @@ pub async fn passkey_verify(
             );
         }
     };
+
+    if !verified.user_verified {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "user_verification_required",
+            "Passkey sign-in requires User Verification (UV flag must be set)",
+        );
+    }
 
     if let Err(e) =
         state

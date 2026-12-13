@@ -2,7 +2,7 @@
 //! traits so all Hermes AI tools, Script Replay, Design Mode, Credential Vault auto-fill, and
 //! QR assist cards run natively on the OpenCode CEF 156 sidecar.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,18 +11,20 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, watch};
 
 use crate::backend::{
     ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
     BrowserSessionBackend, CdpBrowserBackend, KeyInputEvent, NavigationResult, PointerInputEvent,
-    is_allow_offline_dns_resolution, validate_navigation_dns_ips_with_offline_opt_in,
+    is_allow_offline_dns_resolution, is_unsafe_data_download_url,
+    validate_navigation_dns_ips_with_offline_opt_in,
 };
 use crate::cdp::{CdpBridge, CdpTransport, validate_cdp_command};
 use crate::engine::host::{CefEngineHost, OpenTabOptions};
 use crate::engine::host_pool::CefEngineHostPool;
 use crate::engine::installer::locate_installed_engine;
-use crate::engine::protocol::{ContextKind, CookieSameSite, WireCookie};
+use crate::engine::protocol::{ContextKind, CookieSameSite, DownloadState, WireCookie};
 use crate::fingerprint_profiles::FingerprintProfileManager;
 use crate::host_facts::HostFactsCollector;
 use crate::orchestrator::SessionTransportFactory;
@@ -83,6 +85,72 @@ fn is_stale_isolated_context_error_cef(err: &BotBrowserError) -> bool {
         || lower.contains("execution context")
         || lower.contains("context was destroyed")
         || lower.contains("-32000")
+}
+
+fn parse_cef_timeout_ms(err: &str) -> Option<u64> {
+    let lower = err.to_ascii_lowercase();
+    let idx = lower.find("timed out after ")?;
+    let after = &lower[idx + "timed out after ".len()..];
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let rest = &after[digits.len()..];
+    if !rest.starts_with("ms") {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn map_cef_cdp_error(method: &str, err: String, context: Option<&str>) -> BotBrowserError {
+    if let Some(timeout_ms) = parse_cef_timeout_ms(&err) {
+        return BotBrowserError::SidecarTimeout {
+            method: method.to_owned(),
+            timeout_ms,
+        };
+    }
+    match context {
+        Some(ctx) => BotBrowserError::Cdp(format!("CEF CDP {method} ({ctx}): {err}")),
+        None => BotBrowserError::Cdp(format!("CEF CDP {method}: {err}")),
+    }
+}
+
+fn hash_regular_file_sha256_streaming(
+    path: &Path,
+) -> Result<(PathBuf, u64, String), BotBrowserError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| BotBrowserError::Io(format!("download file unavailable: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(BotBrowserError::PermissionDenied(
+            "downloaded path is not a regular non-symlink file".to_string(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&canonical)
+            .map_err(|e| BotBrowserError::Io(format!("failed opening downloaded file: {e}")))?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(&canonical)
+        .map_err(|e| BotBrowserError::Io(format!("failed opening downloaded file: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)
+            .map_err(|e| BotBrowserError::Io(format!("failed reading downloaded file: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((canonical, total, hex::encode(hasher.finalize())))
 }
 
 /// Implements [`CdpTransport`] by forwarding CDP commands over [`CefEngineHost`]'s Unix socket,
@@ -175,6 +243,8 @@ impl CefEngineCdpTransport {
         target_url: &str,
         prev_doc: u64,
         prev_url: &str,
+        prev_download_ids: &HashSet<String>,
+        prev_download_guids: &HashSet<String>,
         timeout: Duration,
         mut state_rx: watch::Receiver<u64>,
     ) -> Result<String, BotBrowserError> {
@@ -184,6 +254,26 @@ impl CefEngineCdpTransport {
         let deadline = Instant::now() + timeout;
         loop {
             let _ = state_rx.borrow_and_update();
+            let download_started = self
+                .host
+                .tab_or_child_downloads(self.tab_id)
+                .iter()
+                .any(|d| !prev_download_ids.contains(&d.id))
+                || self
+                    .host
+                    .recent_download_events(self.tab_id)
+                    .iter()
+                    .any(|ev| !prev_download_guids.contains(&ev.guid));
+            if download_started {
+                let keep_url = if !prev_url.trim().is_empty()
+                    && !prev_url.trim().eq_ignore_ascii_case("about:blank")
+                {
+                    prev_url.to_owned()
+                } else {
+                    target_url.to_owned()
+                };
+                return Ok(keep_url);
+            }
             if let Some(tab) = self.host.tab(self.tab_id) {
                 if let Some(refusal) = tab.prompts.refusal {
                     return Err(BotBrowserError::Cdp(format!(
@@ -403,13 +493,13 @@ impl CdpTransport for CefEngineCdpTransport {
                     return Ok(json!({ "data": b64 }));
                 }
             }
-            return cdp_res.map_err(|e| BotBrowserError::Cdp(format!("CEF CDP {method}: {e}")));
+            return cdp_res.map_err(|e| map_cef_cdp_error(method, e, None));
         }
 
         self.host
             .send_cdp_async(self.tab_id, method, params)
             .await
-            .map_err(|e| BotBrowserError::Cdp(format!("CEF CDP {method}: {e}")))
+            .map_err(|e| map_cef_cdp_error(method, e, None))
     }
 
     async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
@@ -431,6 +521,18 @@ impl CdpTransport for CefEngineCdpTransport {
             .tab(self.tab_id)
             .map(|t| (t.document, t.url))
             .unwrap_or((0, String::new()));
+        let prev_dl_ids: HashSet<String> = self
+            .host
+            .tab_or_child_downloads(self.tab_id)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        let prev_dl_guids: HashSet<String> = self
+            .host
+            .recent_download_events(self.tab_id)
+            .into_iter()
+            .map(|ev| ev.guid)
+            .collect();
         let target = self
             .host
             .navigate(self.tab_id, url, false)
@@ -440,6 +542,8 @@ impl CdpTransport for CefEngineCdpTransport {
                 &target,
                 prev_doc,
                 &prev_url,
+                &prev_dl_ids,
+                &prev_dl_guids,
                 Duration::from_secs(15),
                 state_rx,
             )
@@ -534,6 +638,10 @@ impl CdpTransport for CefEngineCdpTransport {
         let _ = self.host.send_cdp_async(self.tab_id, "Page.enable", json!({})).await;
         let _ = self
             .host
+            .send_cdp_async(self.tab_id, "Network.enable", json!({}))
+            .await;
+        let _ = self
+            .host
             .send_cdp_async(
                 self.tab_id,
                 "Target.setAutoAttach",
@@ -602,7 +710,7 @@ impl CdpTransport for CefEngineCdpTransport {
             .host
             .send_cdp_async(self.tab_id, "Page.getFrameTree", json!({}))
             .await
-            .map_err(|e| BotBrowserError::Cdp(format!("CEF Page.getFrameTree: {e}")))?;
+            .map_err(|e| map_cef_cdp_error("Page.getFrameTree", e, Some("isolated")))?;
         let frame_id = frame_tree
             .get("frameTree")
             .and_then(|ft| ft.get("frame"))
@@ -634,7 +742,7 @@ impl CdpTransport for CefEngineCdpTransport {
                     Some(frame_id.clone()),
                 )
                 .await
-                .map_err(|e| BotBrowserError::Cdp(format!("CEF isolated Runtime.evaluate: {e}")))
+                .map_err(|e| map_cef_cdp_error("Runtime.evaluate", e, Some("isolated")))
             {
                 Ok(val) => return Ok(val),
                 Err(err) if is_stale_isolated_context_error_cef(&err) => {
@@ -658,7 +766,7 @@ impl CdpTransport for CefEngineCdpTransport {
                 Some(frame_id.clone()),
             )
             .await
-            .map_err(|e| BotBrowserError::Cdp(format!("CEF Page.createIsolatedWorld: {e}")))?;
+            .map_err(|e| map_cef_cdp_error("Page.createIsolatedWorld", e, Some("isolated")))?;
         let ctx_id = created
             .get("executionContextId")
             .and_then(Value::as_i64)
@@ -684,7 +792,7 @@ impl CdpTransport for CefEngineCdpTransport {
                 Some(frame_id),
             )
             .await
-            .map_err(|e| BotBrowserError::Cdp(format!("CEF isolated Runtime.evaluate: {e}")))
+            .map_err(|e| map_cef_cdp_error("Runtime.evaluate", e, Some("isolated")))
     }
 
     async fn send_command_in_session(
@@ -726,7 +834,7 @@ impl CdpTransport for CefEngineCdpTransport {
                 frame_id,
             )
             .await
-            .map_err(|e| BotBrowserError::Cdp(format!("CEF CDP {method} (session): {e}")))
+            .map_err(|e| map_cef_cdp_error(method, e, Some("session")))
     }
 
     fn list_oopif_sessions(&self) -> Vec<(String, String)> {
@@ -866,6 +974,7 @@ pub struct CefEngineBackend {
     host: Arc<CefEngineHost>,
     tab_id: u64,
     cdp_delegate: CdpBrowserBackend,
+    consumed_host_download_ids: Arc<Mutex<HashSet<String>>>,
     allow_offline_dns: bool,
 }
 
@@ -879,6 +988,7 @@ impl CefEngineBackend {
             host,
             tab_id,
             cdp_delegate,
+            consumed_host_download_ids: Arc::new(Mutex::new(HashSet::new())),
             allow_offline_dns: false,
         }
     }
@@ -1115,6 +1225,7 @@ impl CefEngineBackend {
             redacted_field_count: 0,
             recent_downloads: self.collect_recent_downloads(),
             active_dialog: Some(dialog_desc),
+            unsupported_video: self.host.tab_unsupported_video(self.tab_id),
             ..Default::default()
         })
     }
@@ -1155,6 +1266,7 @@ impl BrowserSessionBackend for CefEngineBackend {
 
     async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
         let start = Instant::now();
+        self.cdp_delegate.mark_action_started();
         let (canonical_url, _) = match self.cdp_delegate.validate_and_canonicalize_target_url(url) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1176,11 +1288,23 @@ impl BrowserSessionBackend for CefEngineBackend {
             }
         }
         let mut state_rx = self.host.subscribe_state();
-        let (prev_doc, prev_url) = self
+        let (prev_doc, prev_url, prev_title) = self
             .host
             .tab(self.tab_id)
-            .map(|t| (t.document, t.url))
-            .unwrap_or((0, String::new()));
+            .map(|t| (t.document, t.url, t.title))
+            .unwrap_or((0, String::new(), String::new()));
+        let prev_download_ids: HashSet<String> = self
+            .host
+            .tab_or_child_downloads(self.tab_id)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        let prev_download_guids: HashSet<String> = self
+            .host
+            .recent_download_events(self.tab_id)
+            .into_iter()
+            .map(|ev| ev.guid)
+            .collect();
 
         let _target = self
             .host
@@ -1190,11 +1314,26 @@ impl BrowserSessionBackend for CefEngineBackend {
         let is_hash_nav = same_document_hash_nav(&prev_url, &canonical_url);
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut resolved_tab: Option<(String, String)> = None;
+        let mut attachment_download_started = false;
         if canonical_url.eq_ignore_ascii_case("about:blank") {
             resolved_tab = Some(("about:blank".to_string(), String::new()));
         } else {
             loop {
                 let _ = state_rx.borrow_and_update();
+                let download_started = self
+                    .host
+                    .tab_or_child_downloads(self.tab_id)
+                    .iter()
+                    .any(|d| !prev_download_ids.contains(&d.id))
+                    || self
+                        .host
+                        .recent_download_events(self.tab_id)
+                        .iter()
+                        .any(|ev| !prev_download_guids.contains(&ev.guid));
+                if download_started {
+                    attachment_download_started = true;
+                    break;
+                }
                 if let Some(tab) = self.host.tab(self.tab_id) {
                     if let Some(refusal) = tab.prompts.refusal {
                         return Err(BotBrowserError::Cdp(format!(
@@ -1224,6 +1363,29 @@ impl BrowserSessionBackend for CefEngineBackend {
                     break;
                 }
             }
+        }
+
+        if attachment_download_started {
+            // `Content-Disposition: attachment` responses initiate a download without committing
+            // a new document (CEF cancels the navigation with ERR_ABORTED). Return cleanly
+            // without calling `host.stop()` (which could abort the download) or wiping `uploads/`.
+            let active_url = if !prev_url.trim().is_empty()
+                && !prev_url.trim().eq_ignore_ascii_case("about:blank")
+            {
+                prev_url
+            } else {
+                canonical_url
+            };
+            let origin = NormalizedOrigin::parse(&active_url)
+                .map(|o| o.as_str().to_owned())
+                .unwrap_or_else(|_| active_url.clone());
+            return Ok(NavigationResult {
+                url: active_url,
+                origin,
+                title: prev_title,
+                duration_ms: start.elapsed().as_millis() as u64,
+                backend: BrowserBackendKind::CefEngine,
+            });
         }
 
         let (final_url, title) = match resolved_tab {
@@ -1405,6 +1567,7 @@ impl BrowserSessionBackend for CefEngineBackend {
         }
         let mut snap = self.cdp_delegate.snapshot_dom().await?;
         snap.recent_downloads = self.collect_recent_downloads();
+        snap.unsupported_video = self.host.tab_unsupported_video(self.tab_id);
         if snap.active_dialog.is_none() {
             if let Some(tab) = self.host.tab(self.tab_id) {
                 if let Some(dlg) = tab.prompts.dialog.open().or(tab.agent_dialog.as_ref()) {
@@ -1700,6 +1863,7 @@ impl BrowserSessionBackend for CefEngineBackend {
         }
         let mut snap = self.cdp_delegate.snapshot_dom_with_options(options).await?;
         snap.recent_downloads = self.collect_recent_downloads();
+        snap.unsupported_video = self.host.tab_unsupported_video(self.tab_id);
         if snap.active_dialog.is_none() {
             if let Some(tab) = self.host.tab(self.tab_id) {
                 if let Some(dlg) = tab.prompts.dialog.open().or(tab.agent_dialog.as_ref()) {
@@ -1887,7 +2051,286 @@ impl BrowserSessionBackend for CefEngineBackend {
         &self,
         timeout_ms: u64,
     ) -> Result<SandboxDownloadRecord, BotBrowserError> {
-        self.cdp_delegate.wait_for_download(timeout_ms).await
+        if self.sandbox().is_some() {
+            let res = self.cdp_delegate.wait_for_download(timeout_ms).await;
+            return match res {
+                Ok(rec) => Ok(rec),
+                Err(BotBrowserError::Cdp(msg)) if msg.contains("canceled") => {
+                    if let Some(detail) = self
+                        .host
+                        .tab_or_child_downloads(self.tab_id)
+                        .into_iter()
+                        .rev()
+                        .find(|d| d.state == DownloadState::Failed && d.error.is_some())
+                        .and_then(|d| d.error.map(|e| format!("download '{}' failed: {e}", d.name)))
+                    {
+                        Err(BotBrowserError::Cdp(detail))
+                    } else {
+                        Err(BotBrowserError::Cdp(msg))
+                    }
+                }
+                Err(err) => Err(err),
+            };
+        }
+
+        // Unsandboxed Desktop Bot tabs: monitor CEF host downloads for this tab (and adopted
+        // popups) reactively via `subscribe_state()`, verifying dangerous-download policy and
+        // streaming SHA-256 without requiring a pre-bound `SessionSandbox`.
+        let mut state_rx = self.host.subscribe_state();
+        let call_started_ms = chrono::Utc::now().timestamp_millis();
+        let last_action_ms = self.cdp_delegate.last_action_started_ms();
+        let recent_cutoff_ms = if last_action_ms > 0
+            && call_started_ms.saturating_sub(last_action_ms) <= 15_000
+        {
+            last_action_ms.saturating_sub(500)
+        } else {
+            call_started_ms.saturating_sub(3_000)
+        };
+        let event_ts_by_id: HashMap<String, i64> = self
+            .host
+            .recent_download_events(self.tab_id)
+            .into_iter()
+            .map(|ev| (ev.guid, ev.updated_at_ms))
+            .collect();
+        let initial_downloads = self.host.tab_or_child_downloads(self.tab_id);
+        let baseline_completed: HashMap<String, String> = {
+            let consumed = self.consumed_host_download_ids.lock();
+            initial_downloads
+                .iter()
+                .filter(|d| d.state == DownloadState::Completed)
+                .filter(|d| {
+                    consumed.contains(&d.id)
+                        || event_ts_by_id
+                            .get(&d.id)
+                            .copied()
+                            .unwrap_or(0)
+                            < recent_cutoff_ms
+                })
+                .map(|d| (d.id.clone(), d.path.clone()))
+                .collect()
+        };
+        let baseline_failed: HashSet<String> = initial_downloads
+            .iter()
+            .filter(|d| d.state == DownloadState::Failed)
+            .map(|d| d.id.clone())
+            .collect();
+        let mut last_bytes: HashMap<String, u64> = HashMap::new();
+        let base_timeout = Duration::from_millis(timeout_ms.max(1));
+        let now = Instant::now();
+        let hard_deadline = now
+            + Duration::from_millis(
+                timeout_ms
+                    .max(1)
+                    .saturating_mul(4)
+                    .clamp(timeout_ms.max(1), 600_000),
+            );
+        let mut stall_deadline = now + base_timeout;
+
+        loop {
+            let _ = state_rx.borrow_and_update();
+            let downloads = self.host.tab_or_child_downloads(self.tab_id);
+            let mut progress_advanced = false;
+            for dl in &downloads {
+                if dl.state == DownloadState::Pending {
+                    let prev = last_bytes.get(&dl.id).copied().unwrap_or(0);
+                    if dl.bytes > prev {
+                        last_bytes.insert(dl.id.clone(), dl.bytes);
+                        progress_advanced = true;
+                    }
+                }
+            }
+            if progress_advanced {
+                stall_deadline = (Instant::now() + base_timeout).min(hard_deadline);
+            }
+
+            if let Some(failed) = downloads
+                .iter()
+                .rev()
+                .find(|d| d.state == DownloadState::Failed && !baseline_failed.contains(&d.id))
+            {
+                let reason = failed
+                    .error
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("canceled");
+                return Err(BotBrowserError::Cdp(format!(
+                    "download '{}' failed: {reason}",
+                    failed.name
+                )));
+            }
+
+            let completed_opt = {
+                let consumed = self.consumed_host_download_ids.lock();
+                downloads
+                    .iter()
+                    .rev()
+                    .find(|d| {
+                        d.state == DownloadState::Completed
+                            && !consumed.contains(&d.id)
+                            && baseline_completed.get(&d.id).map(String::as_str)
+                                != Some(d.path.as_str())
+                    })
+                    .cloned()
+            };
+
+            if let Some(done) = completed_opt {
+                if browser_policy::is_dangerous_download(&done.name, &done.mime) {
+                    self.consumed_host_download_ids.lock().insert(done.id.clone());
+                    return Err(BotBrowserError::PermissionDenied(format!(
+                        "blocked dangerous download '{}' ({})",
+                        done.name, done.mime
+                    )));
+                }
+                if done.path.trim().is_empty() {
+                    self.consumed_host_download_ids.lock().insert(done.id.clone());
+                    return Err(BotBrowserError::Io(format!(
+                        "completed download '{}' has empty file path",
+                        done.name
+                    )));
+                }
+                let path_buf = PathBuf::from(&done.path);
+                let hash_res = tokio::task::spawn_blocking(move || {
+                    hash_regular_file_sha256_streaming(&path_buf)
+                })
+                .await
+                .map_err(|e| BotBrowserError::Io(format!("download hash task failed: {e}")))??;
+                let (canonical_path, size_bytes, sha256) = hash_res;
+                self.consumed_host_download_ids.lock().insert(done.id.clone());
+                let source_origin = done
+                    .source_url
+                    .as_deref()
+                    .and_then(browser_policy::destination_origin)
+                    .or_else(|| {
+                        self.host
+                            .tab(self.tab_id)
+                            .and_then(|t| browser_policy::destination_origin(&t.url))
+                    });
+                let record = SandboxDownloadRecord {
+                    file_name: done.name,
+                    sandbox_path: canonical_path,
+                    size_bytes,
+                    sha256,
+                    source_origin,
+                    downloaded_at_ms: chrono::Utc::now().timestamp_millis(),
+                };
+                if let Some(facts) = self.host_facts() {
+                    facts.record_download(record.clone());
+                }
+                return Ok(record);
+            }
+
+            if Instant::now() >= stall_deadline {
+                return Err(BotBrowserError::SidecarTimeout {
+                    method: "wait_for_download".to_string(),
+                    timeout_ms,
+                });
+            }
+            let wait_until = (Instant::now() + Duration::from_millis(100)).min(stall_deadline);
+            let _ = wait_watch_until(&mut state_rx, wait_until).await;
+        }
+    }
+
+    async fn trigger_browser_download(
+        &self,
+        url: &str,
+        suggested_filename: Option<&str>,
+    ) -> Result<(), BotBrowserError> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err(BotBrowserError::OriginDenied {
+                code: "invalid_scheme_or_credentials".to_string(),
+                reason: "trigger_browser_download requires a non-empty URL".to_string(),
+            });
+        }
+        if let Some(name) = suggested_filename.map(str::trim).filter(|s| !s.is_empty()) {
+            if browser_policy::is_dangerous_download(name, "") {
+                return Err(BotBrowserError::PermissionDenied(format!(
+                    "trigger_browser_download refused dangerous filename '{name}'"
+                )));
+            }
+        }
+        if !browser_policy::download_url_allowed(trimmed) {
+            let err = BotBrowserError::OriginDenied {
+                code: "invalid_scheme_or_credentials".to_string(),
+                reason: "download URL scheme or credentials are not permitted".to_string(),
+            };
+            self.cdp_delegate.record_blocked_if_facts(trimmed, &err);
+            return Err(err);
+        }
+        if is_unsafe_data_download_url(trimmed) {
+            return Err(BotBrowserError::PermissionDenied(
+                "trigger_browser_download refused executable/HTML/script data: URL".to_string(),
+            ));
+        }
+
+        let tab_source_url = self
+            .host
+            .tab(self.tab_id)
+            .map(|t| t.url)
+            .filter(|u| {
+                let t = u.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+            });
+        let lower = trimmed.to_ascii_lowercase();
+        let target_url = if lower.starts_with("blob:") {
+            let inner = &trimmed[5..];
+            if !inner.to_ascii_lowercase().starts_with("null/") {
+                let mut cached_src = tab_source_url.clone().map(Some);
+                if let Err(err) = self
+                    .cdp_delegate
+                    .validate_download_or_fetch_url(inner, &mut cached_src)
+                    .await
+                {
+                    self.cdp_delegate.record_blocked_if_facts(inner, &err);
+                    return Err(err);
+                }
+            }
+            trimmed.to_string()
+        } else if lower.starts_with("data:") {
+            trimmed.to_string()
+        } else {
+            let mut cached_src = tab_source_url.clone().map(Some);
+            let (canon, _) = match self
+                .cdp_delegate
+                .validate_download_or_fetch_url(trimmed, &mut cached_src)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.cdp_delegate.record_blocked_if_facts(trimmed, &err);
+                    return Err(err);
+                }
+            };
+            if canon.eq_ignore_ascii_case("about:blank") {
+                return Err(BotBrowserError::OriginDenied {
+                    code: "invalid_scheme_or_credentials".to_string(),
+                    reason: "trigger_browser_download cannot download about:blank".to_string(),
+                });
+            }
+            let policy_opt = self.origin_policy();
+            if let Err(err) = validate_navigation_dns_ips_with_offline_opt_in(
+                &canon,
+                policy_opt.as_ref(),
+                self.effective_allow_offline_dns(),
+            )
+            .await
+            {
+                self.cdp_delegate.record_blocked_if_facts(&canon, &err);
+                return Err(err);
+            }
+            canon
+        };
+
+        self.cdp_delegate.mark_action_started();
+        self.host.start_agent_download(
+            self.tab_id,
+            target_url,
+            suggested_filename
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        );
+        Ok(())
     }
 
     async fn wait_for_popup(&self, timeout_ms: u64) -> Result<PopupEvent, BotBrowserError> {
@@ -2792,5 +3235,269 @@ mod lease_concurrency_tests {
         let popups = transport.take_recent_popups();
         assert_eq!(popups.len(), 1);
         assert_eq!(popups[0].url, "https://accounts.example.com/oauth");
+    }
+
+    #[test]
+    fn cef_timeout_error_classifies_as_sidecar_timeout() {
+        assert_eq!(
+            parse_cef_timeout_ms("CDP call 'Input.dispatchMouseEvent' timed out after 30000ms"),
+            Some(30_000)
+        );
+        assert_eq!(parse_cef_timeout_ms("some unrelated error"), None);
+        let mapped = map_cef_cdp_error(
+            "Input.dispatchMouseEvent",
+            "CDP call 'Input.dispatchMouseEvent' timed out after 15000ms".to_string(),
+            None,
+        );
+        assert!(matches!(
+            mapped,
+            BotBrowserError::SidecarTimeout { ref method, timeout_ms: 15_000 }
+                if method == "Input.dispatchMouseEvent"
+        ));
+        let other = map_cef_cdp_error("DOM.querySelector", "node not found".to_string(), None);
+        assert!(matches!(other, BotBrowserError::Cdp(_)));
+    }
+
+    #[test]
+    fn cef_popup_blocked_records_observer_and_popup_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = CefEngineHost::new(dir.path().to_path_buf());
+        let tab_id = host.open_tab("https://gemini.google.com/app", false, true);
+        let transport = CefEngineCdpTransport::new(Arc::clone(&host), tab_id);
+
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::PopupBlocked {
+            tab_id,
+            url: "https://contribution.usercontent.google.com/dl/out.zip?token=super_secret_123"
+                .into(),
+        });
+
+        let events = transport.host_observer_events_since(0, 8);
+        assert!(
+            events.iter().any(|e| {
+                e.kind == "popup_blocked"
+                    && e.text.contains("contribution.usercontent.google.com")
+                    && !e.text.contains("super_secret_123")
+            }),
+            "PopupBlocked must be recorded in observer events with sensitive query params redacted: {events:?}"
+        );
+        let popups = transport.take_recent_popups();
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].title, "[popup_blocked]");
+        assert!(popups[0].url.contains("contribution.usercontent.google.com"));
+    }
+
+    #[tokio::test]
+    async fn cef_wait_for_download_catches_sandboxed_unsandboxed_and_preserves_auto_open() {
+        use crate::engine::protocol::DownloadFile;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_dl_dir = dir.path().join("user-downloads");
+        std::fs::create_dir_all(&user_dl_dir).unwrap();
+        let host = CefEngineHost::new(dir.path().join("data"));
+        host.set_downloads_dir(user_dl_dir.clone());
+
+        // Part A: Sandboxed tab where CEF already isolated download BEFORE wait_for_download() starts.
+        let sb_tab = host.open_tab("https://gemini.google.com/app", false, true);
+        let sandbox = Arc::new(SessionSandbox::new(dir.path(), "cef-dl-sb").unwrap());
+        let backend_sb = CefEngineBackend::new(Arc::clone(&host), sb_tab)
+            .with_sandbox(Arc::clone(&sandbox));
+        let staged_mp4 = dir.path().join("staged.mp4");
+        std::fs::write(&staged_mp4, b"mp4-video-bytes").unwrap();
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::Download {
+            tab_id: sb_tab,
+            file: DownloadFile {
+                id: "dl_sb_1".into(),
+                name: "veo-clip.mp4".into(),
+                mime: "video/mp4".into(),
+                bytes: 15,
+                total_bytes: Some(15),
+                state: DownloadState::Completed,
+                path: staged_mp4.to_string_lossy().into_owned(),
+                error: None,
+                source_url: Some("https://contribution.usercontent.google.com/veo.mp4".into()),
+                user_save: false,
+                auto_open: false,
+            },
+        });
+        let rec = backend_sb
+            .wait_for_download(1_000)
+            .await
+            .expect("sandboxed CEF wait_for_download must catch already-isolated download");
+        assert_eq!(rec.file_name, "veo-clip.mp4");
+        assert_eq!(rec.size_bytes, 15);
+        assert_eq!(rec.sha256, hex::encode(Sha256::digest(b"mp4-video-bytes")));
+
+        // Part B: Human `auto_open: true` video download on a sandboxed tab MUST NOT be hijacked into sandbox!
+        let user_video = user_dl_dir.join("human-play.mp4");
+        std::fs::write(&user_video, b"human-video").unwrap();
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::Download {
+            tab_id: sb_tab,
+            file: DownloadFile {
+                id: "dl_human_auto_open".into(),
+                name: "human-play.mp4".into(),
+                mime: "video/mp4".into(),
+                bytes: 11,
+                total_bytes: Some(11),
+                state: DownloadState::Completed,
+                path: user_video.to_string_lossy().into_owned(),
+                error: None,
+                source_url: Some("https://gemini.google.com/v.mp4".into()),
+                user_save: true,
+                auto_open: true,
+            },
+        });
+        assert!(
+            !sandbox
+                .downloads()
+                .iter()
+                .any(|d| d.file_name == "human-play.mp4"),
+            "human auto_open video download must never be hijacked into agent sandbox"
+        );
+
+        // Part C: Unsandboxed normal Desktop Bot tab monitors tab downloads cleanly!
+        let plain_tab = host.open_tab("https://gemini.google.com/app", false, false);
+        let backend_plain = CefEngineBackend::new(Arc::clone(&host), plain_tab);
+        let zip_file = user_dl_dir.join("duying_source_project.zip");
+        std::fs::write(&zip_file, b"PK\x03\x04zip-payload").unwrap();
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::Download {
+            tab_id: plain_tab,
+            file: DownloadFile {
+                id: "dl_plain_zip".into(),
+                name: "duying_source_project.zip".into(),
+                mime: "application/zip".into(),
+                bytes: 15,
+                total_bytes: Some(15),
+                state: DownloadState::Completed,
+                path: zip_file.to_string_lossy().into_owned(),
+                error: None,
+                source_url: Some("https://contribution.usercontent.google.com/proj.zip".into()),
+                user_save: true,
+                auto_open: false,
+            },
+        });
+        let plain_rec = backend_plain
+            .wait_for_download(1_000)
+            .await
+            .expect("unsandboxed CEF wait_for_download must succeed via host downloads");
+        assert_eq!(plain_rec.file_name, "duying_source_project.zip");
+        assert_eq!(
+            plain_rec.sha256,
+            hex::encode(Sha256::digest(b"PK\x03\x04zip-payload"))
+        );
+
+        // Dangerous executable on unsandboxed tab must still be rejected fail-closed!
+        let bad_file = user_dl_dir.join("malware.dmg");
+        std::fs::write(&bad_file, b"dmg-bytes").unwrap();
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::Download {
+            tab_id: plain_tab,
+            file: DownloadFile {
+                id: "dl_plain_dmg".into(),
+                name: "malware.dmg".into(),
+                mime: "application/x-apple-diskimage".into(),
+                bytes: 9,
+                total_bytes: Some(9),
+                state: DownloadState::Completed,
+                path: bad_file.to_string_lossy().into_owned(),
+                error: None,
+                source_url: Some("https://example.com/malware.dmg".into()),
+                user_save: true,
+                auto_open: false,
+            },
+        });
+        let dmg_err = backend_plain
+            .wait_for_download(1_000)
+            .await
+            .expect_err("dangerous download must fail closed on unsandboxed wait_for_download");
+        assert!(matches!(dmg_err, BotBrowserError::PermissionDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn cef_navigate_returns_cleanly_on_attachment_download_without_wiping_uploads() {
+        use crate::engine::protocol::DownloadFile;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = CefEngineHost::new(dir.path().join("data"));
+        let tab_id = host.open_tab("https://gemini.google.com/app", false, true);
+        let sandbox = Arc::new(SessionSandbox::new(dir.path(), "cef-nav-dl").unwrap());
+        sandbox.on_origin_changed("https://gemini.google.com").unwrap();
+        sandbox.stage_upload_bytes("keep.txt", b"keep-me").unwrap();
+
+        let backend = CefEngineBackend::new(Arc::clone(&host), tab_id)
+            .with_offline_dns_resolution(true)
+            .with_sandbox(Arc::clone(&sandbox));
+
+        let host_bg = Arc::clone(&host);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            host_bg.handle_engine_msg(crate::engine::protocol::EngineMsg::Download {
+                tab_id,
+                file: DownloadFile {
+                    id: "dl_attach_1".into(),
+                    name: "export.zip".into(),
+                    mime: "application/zip".into(),
+                    bytes: 128,
+                    total_bytes: Some(1024),
+                    state: DownloadState::Pending,
+                    path: String::new(),
+                    error: None,
+                    source_url: Some("https://gemini.google.com/download/export.zip".into()),
+                    user_save: false,
+                    auto_open: false,
+                },
+            });
+        });
+
+        let nav = backend
+            .navigate("https://gemini.google.com/download/export.zip")
+            .await
+            .expect("attachment download navigation must return Ok cleanly instead of timing out");
+        assert_eq!(nav.url, "https://gemini.google.com/app");
+        assert_eq!(
+            sandbox.list_uploads().unwrap().len(),
+            1,
+            "attachment download navigation must not wipe staged uploads"
+        );
+    }
+
+    #[tokio::test]
+    async fn cef_unsupported_video_propagates_dirty_editable_and_snapshot_info() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = CefEngineHost::new(dir.path().to_path_buf());
+        let tab_id = host.open_tab("https://gemini.google.com/app", false, true);
+        let backend = CefEngineBackend::new(Arc::clone(&host), tab_id);
+
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::UnsupportedVideo {
+            tab_id,
+            src: "https://contribution.usercontent.google.com/clip.mp4".into(),
+            filename: "clip.mp4".into(),
+            mime: "video/mp4".into(),
+            page_url: "https://gemini.google.com/app".into(),
+            has_dirty_editable: true,
+        });
+        host.handle_engine_msg(crate::engine::protocol::EngineMsg::CdpEvent {
+            tab_id,
+            method: "Page.javascriptDialogOpening".into(),
+            params: json!({
+                "id": 9,
+                "type": "alert",
+                "url": "https://gemini.google.com/app",
+                "message": "Video info",
+                "defaultPrompt": ""
+            }),
+            session_id: None,
+        });
+
+        let tab_uv = host.tab(tab_id).and_then(|t| t.unsupported_video).unwrap();
+        assert!(tab_uv.has_dirty_editable);
+
+        let snap = backend.snapshot_dom().await.unwrap();
+        let snap_uv = snap
+            .unsupported_video
+            .expect("snapshot must expose unsupported_video from CefEngineHost");
+        assert_eq!(
+            snap_uv.src,
+            "https://contribution.usercontent.google.com/clip.mp4"
+        );
+        assert_eq!(snap_uv.codec_hint, "video/mp4");
     }
 }

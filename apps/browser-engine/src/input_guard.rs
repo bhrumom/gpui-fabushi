@@ -449,7 +449,14 @@ impl InputGuard {
                 ..
             } => {
                 let name = val.get("node").and_then(|n| n.get("nodeName")).and_then(Value::as_str).unwrap_or("");
-                if !ok || is_frame_owner(name) {
+                let (has_ext_risk, frame_access) = {
+                    let l = ledger.lock().unwrap();
+                    (l.has_excluded() || prompts.has_any_pending_ext_subframe(), l.access(&frame_id))
+                };
+                if !ok
+                    || (is_frame_owner(name)
+                        && !allow_frame_owner_in_describe(name, has_ext_risk, frame_access))
+                {
                     fail(self, call.request_id, call.group_id, CHANGED);
                     return !self.queue.is_empty();
                 }
@@ -538,19 +545,7 @@ impl InputGuard {
                     fail(self, call.request_id, call.group_id, COVERED);
                     return !self.queue.is_empty();
                 }
-                let scale2 = read_emulation_scale(emulation_scale);
-                let motion_and_hit_ok = verify2_motion_and_hit_ok(
-                    &call.method,
-                    &call.params,
-                    vp1,
-                    m2,
-                    scale1,
-                    scale2,
-                    backend_id,
-                    &frame_id,
-                    h2,
-                );
-                let (ledger_ok, granted) = {
+                let (ledger_ok, granted, has_ext_risk) = {
                     let l = ledger.lock().unwrap();
                     let ok = !l.is_unprepared()
                         && l.exclusion_revision == start_excl_rev
@@ -560,8 +555,22 @@ impl InputGuard {
                     let g = is_grant_gated(isolated, is_preview, prompts)
                         && (l.granted_origin(&Reach::WholeTab, &|o| permissions.has_inherited_default_grant(o)).is_some()
                             || l.granted_origin(&Reach::Frames(vec![frame_id.clone()]), &|o| permissions.has_inherited_default_grant(o)).is_some());
-                    (ok, g)
+                    let ext_risk = l.has_excluded() || prompts.has_any_pending_ext_subframe();
+                    (ok, g, ext_risk)
                 };
+                let scale2 = read_emulation_scale(emulation_scale);
+                let motion_and_hit_ok = verify2_motion_and_hit_ok_with_ext_risk(
+                    &call.method,
+                    &call.params,
+                    vp1,
+                    m2,
+                    scale1,
+                    scale2,
+                    backend_id,
+                    &frame_id,
+                    h2,
+                    has_ext_risk,
+                );
                 if granted {
                     fail(self, call.request_id, call.group_id, INHERITED_PERMISSION_MSG);
                     return !self.queue.is_empty();
@@ -573,7 +582,11 @@ impl InputGuard {
                     return !self.queue.is_empty();
                 }
                 set_rounded_coords(&mut call.params, rx, ry);
-                prompts.agent_input();
+                if is_mouse_click(&call.method, &call.params) {
+                    prompts.agent_mouse_click_input();
+                } else {
+                    prompts.agent_input();
+                }
                 let id = next_cdp_id.fetch_add(1, Ordering::Relaxed);
                 let raw = json!({ "id": id, "method": call.method, "params": call.params }).to_string();
                 self.pending_send = Some(QueuedBatch {
@@ -785,12 +798,20 @@ fn prepare_call(
             };
             let (rx, ry) = (x.round(), y.round());
             // Never strand a mouse button stuck down when `mousedown` mutated layout/DOM on a
-            // clean web tab (no excluded/pending extension subframes; WholeTab/covered/grants
-            // already verified above). When extension subframes exist, still run the full probe.
+            // clean web tab, and avoid 4 unnecessary CDP probes on `mouseMoved` when zero
+            // extension subframes exist (WholeTab/covered/grants/main-frame already verified above).
+            // When any extension subframe exists or is pending, still run the full 4-RT probe.
             let has_ext_risk = has_excluded || prompts.has_any_pending_ext_subframe();
-            if !has_ext_risk && is_mouse_release(&call.method, &call.params) {
+            if !has_ext_risk
+                && (is_mouse_release(&call.method, &call.params)
+                    || is_mouse_move(&call.method, &call.params))
+            {
                 set_rounded_coords(&mut call.params, rx, ry);
-                prompts.agent_input();
+                if is_mouse_click(&call.method, &call.params) {
+                    prompts.agent_mouse_click_input();
+                } else {
+                    prompts.agent_input();
+                }
                 let id = next_cdp_id.fetch_add(1, Ordering::Relaxed);
                 let raw = json!({ "id": id, "method": call.method, "params": call.params }).to_string();
                 return Ok(QueuedBatch {
@@ -855,11 +876,34 @@ fn is_mouse_release(method: &str, params: &Value) -> bool {
         && params.get("type").and_then(Value::as_str) == Some("mouseReleased")
 }
 
+fn is_mouse_press(method: &str, params: &Value) -> bool {
+    method == "Input.dispatchMouseEvent"
+        && params.get("type").and_then(Value::as_str) == Some("mousePressed")
+}
+
+fn is_mouse_click(method: &str, params: &Value) -> bool {
+    is_mouse_press(method, params) || is_mouse_release(method, params)
+}
+
+fn is_mouse_move(method: &str, params: &Value) -> bool {
+    method == "Input.dispatchMouseEvent"
+        && params.get("type").and_then(Value::as_str) == Some("mouseMoved")
+}
+
 fn is_mouse_wheel(method: &str, params: &Value) -> bool {
     method == "Input.dispatchMouseEvent"
         && params.get("type").and_then(Value::as_str) == Some("mouseWheel")
 }
 
+/// On clean web tabs (zero extension subframes excluded or pending), allow dispatching pointer
+/// input into a verified non-extension web `<iframe>` (`Access::Frame`) instead of refusing
+/// `IFRAME` as a frame owner; keep strict refusal whenever any extension subframe risk exists
+/// or for non-iframe embedded plugins (`OBJECT`/`EMBED`/`FENCEDFRAME`/`PORTAL`).
+fn allow_frame_owner_in_describe(name: &str, has_ext_risk: bool, frame_access: Access) -> bool {
+    !has_ext_risk && frame_access == Access::Frame && name.eq_ignore_ascii_case("iframe")
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn verify2_motion_and_hit_ok(
     method: &str,
@@ -872,6 +916,24 @@ fn verify2_motion_and_hit_ok(
     frame_id: &str,
     h2: Result<(i64, String), ()>,
 ) -> bool {
+    verify2_motion_and_hit_ok_with_ext_risk(
+        method, params, vp1, m2, scale1, scale2, backend_id, frame_id, h2, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify2_motion_and_hit_ok_with_ext_risk(
+    method: &str,
+    params: &Value,
+    vp1: ViewportMetrics,
+    m2: Result<ViewportMetrics, ()>,
+    scale1: f64,
+    scale2: f64,
+    backend_id: i64,
+    frame_id: &str,
+    h2: Result<(i64, String), ()>,
+    has_ext_risk: bool,
+) -> bool {
     let scale_ok = (scale2 - scale1).abs() < 1e-4;
     if is_mouse_wheel(method, params) {
         // Active smooth scrolling legitimately shifts viewport scroll offset and the DOM node under
@@ -882,7 +944,14 @@ fn verify2_motion_and_hit_ok(
             && h2.is_ok_and(|(_, f2)| f2 == frame_id);
     }
     let scroll_ok = m2.is_ok_and(|vp2| vp1.matches(vp2)) && scale_ok;
-    let hit2_ok = h2.is_ok_and(|(b2, f2)| b2 == backend_id && f2 == frame_id);
+    // On clean web tabs (zero extension risk), tolerate benign same-frame `:hover`/Material-ripple
+    // DOM swaps between Hit1 and Verify2 on `mousePressed`, while still enforcing identical frame
+    // and scroll stability. Whenever ANY extension subframe risk exists, keep exact node equality.
+    let hit2_ok = if !has_ext_risk && is_mouse_press(method, params) {
+        h2.is_ok_and(|(_, f2)| f2 == frame_id)
+    } else {
+        h2.is_ok_and(|(b2, f2)| b2 == backend_id && f2 == frame_id)
+    };
     scroll_ok && hit2_ok
 }
 
@@ -1001,10 +1070,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mouse_event_subtype_classification_matches_release_and_wheel() {
+    fn mouse_event_subtype_classification_matches_release_move_click_and_wheel() {
         assert!(is_mouse_release(
             "Input.dispatchMouseEvent",
             &json!({ "type": "mouseReleased", "x": 10, "y": 20 })
+        ));
+        assert!(is_mouse_click(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseReleased", "x": 10, "y": 20 })
+        ));
+        assert!(is_mouse_click(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 })
         ));
         assert!(!is_mouse_release(
             "Input.dispatchMouseEvent",
@@ -1017,6 +1094,14 @@ mod tests {
         assert!(is_mouse_wheel(
             "Input.dispatchMouseEvent",
             &json!({ "type": "mouseWheel", "x": 10, "y": 20, "deltaY": 120 })
+        ));
+        assert!(is_mouse_move(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseMoved", "x": 10, "y": 20 })
+        ));
+        assert!(!is_mouse_click(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mouseMoved", "x": 10, "y": 20 })
         ));
         assert!(!is_mouse_wheel(
             "Input.dispatchMouseEvent",
@@ -1065,7 +1150,7 @@ mod tests {
             Ok((101, "frame-main".into())),
         ));
 
-        // mousePressed remains strictly guarded against both scroll shift and node swap.
+        // mousePressed remains strictly guarded against both scroll shift and node swap when ext risk exists.
         assert!(!verify2_motion_and_hit_ok(
             "Input.dispatchMouseEvent",
             &json!({ "type": "mousePressed", "x": 10, "y": 20 }),
@@ -1076,6 +1161,56 @@ mod tests {
             101,
             "frame-main",
             Ok((101, "frame-main".into())),
+        ));
+        assert!(!verify2_motion_and_hit_ok_with_ext_risk(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 }),
+            vp1,
+            Ok(vp1),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((202, "frame-main".into())),
+            true,
+        ));
+        // Clean tab (no ext risk) tolerates benign same-frame hover/ripple DOM node swap on mousePressed,
+        // while still failing closed on cross-frame swap or scroll shift.
+        assert!(verify2_motion_and_hit_ok_with_ext_risk(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 }),
+            vp1,
+            Ok(vp1),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((202, "frame-main".into())),
+            false,
+        ));
+        assert!(!verify2_motion_and_hit_ok_with_ext_risk(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 }),
+            vp1,
+            Ok(vp1),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((202, "frame-other".into())),
+            false,
+        ));
+        assert!(!verify2_motion_and_hit_ok_with_ext_risk(
+            "Input.dispatchMouseEvent",
+            &json!({ "type": "mousePressed", "x": 10, "y": 20 }),
+            vp1,
+            Ok(vp2_scrolled),
+            1.0,
+            1.0,
+            101,
+            "frame-main",
+            Ok((101, "frame-main".into())),
+            false,
         ));
         assert!(verify2_motion_and_hit_ok(
             "Input.dispatchMouseEvent",
@@ -1088,6 +1223,17 @@ mod tests {
             "frame-main",
             Ok((101, "frame-main".into())),
         ));
+    }
+
+    #[test]
+    fn clean_web_iframe_describe_is_permitted_only_without_extension_risk() {
+        assert!(allow_frame_owner_in_describe("IFRAME", false, Access::Frame));
+        assert!(!allow_frame_owner_in_describe("IFRAME", true, Access::Frame));
+        assert!(!allow_frame_owner_in_describe("IFRAME", false, Access::Extension));
+        assert!(!allow_frame_owner_in_describe("IFRAME", false, Access::Unavailable));
+        assert!(!allow_frame_owner_in_describe("OBJECT", false, Access::Frame));
+        assert!(!allow_frame_owner_in_describe("EMBED", false, Access::Frame));
+        assert!(!allow_frame_owner_in_describe("FENCEDFRAME", false, Access::Frame));
     }
 
     #[test]

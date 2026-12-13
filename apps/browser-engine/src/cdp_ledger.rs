@@ -1014,7 +1014,7 @@ wrap_dev_tools_message_observer! {
             if method == "Page.fileChooserOpened" && (self.is_preview || self.prompts.agent_owns_dialogs()) {
                 let _ = self.out_tx.send(EngineMsg::FileChooserBlocked { tab_id: self.tab_id });
             }
-            let fallback_pk_origin = if method == "Runtime.bindingCalled" {
+            let fallback_gate_origin = if method == "Runtime.bindingCalled" {
                 self.cdp_ledger
                     .lock()
                     .unwrap()
@@ -1026,15 +1026,16 @@ wrap_dev_tools_message_observer! {
                 &method,
                 &params,
                 session_id.as_deref(),
-                fallback_pk_origin.as_deref(),
+                fallback_gate_origin.as_deref(),
                 &self.snap,
                 &self.out_tx,
             );
             obs.send.extend(pk_send);
             // Chromium drops `Runtime.addBinding` on navigation when `Runtime.enable` is deferred
-            // (crbug.com/382473087). Re-register the passkey report binding on committed frame
-            // navigations without enabling `Runtime` so stealth is preserved and `PasskeyRefused` /
-            // `PasskeyRequest` survive navigations and reloads.
+            // (crbug.com/382473087). Re-register passkey, media, and notification bindings on
+            // committed frame navigations without enabling `Runtime` so stealth is preserved and
+            // `PasskeyRefused` / `UnsupportedVideo` / `getUserMedia` / `Notification` survive
+            // navigations and reloads.
             if method == "Page.frameNavigated"
                 && !self
                     .cdp_ledger
@@ -1042,7 +1043,10 @@ wrap_dev_tools_message_observer! {
                     .unwrap()
                     .is_runtime_enabled(session_id.as_deref())
             {
-                obs.send.push(self.passkeys.binding_msg(session_id.as_deref()));
+                let sid = session_id.as_deref();
+                obs.send.push(self.passkeys.binding_msg(sid));
+                obs.send.push(self.media_gate.binding_msg(sid));
+                obs.send.push(self.notification_gate.binding_msg(sid));
             }
             if pk_consumed && self.passkeys.host_bridge() {
                 if let Some(enable_msg) = self
@@ -1054,7 +1058,12 @@ wrap_dev_tools_message_observer! {
                     obs.send.push(enable_msg);
                 }
             }
-            let mg = self.media_gate.observe_event(&method, &params, session_id.as_deref());
+            let mg = self.media_gate.observe_event(
+                &method,
+                &params,
+                session_id.as_deref(),
+                fallback_gate_origin.as_deref(),
+            );
             let mg_consumed = mg.consumed;
             if let Some(audible) = mg.snap_audible_changed {
                 let mut s = self.snap.lock().unwrap();
@@ -1072,15 +1081,23 @@ wrap_dev_tools_message_observer! {
                     audible: Some(audible),
                 });
             }
-            if let Some(ask) = mg.ask
-                && let Some(deny) = self.hold_media_ask(
+            if let Some(ask) = mg.ask {
+                if let Some(enable_msg) = self
+                    .cdp_ledger
+                    .lock()
+                    .unwrap()
+                    .enable_runtime_for_gate(session_id.as_deref())
+                {
+                    obs.send.push(enable_msg);
+                }
+                if let Some(deny) = self.hold_media_ask(
                     browser.as_deref(),
                     ask,
                     session_id.as_deref(),
                     &mut obs.send,
-                )
-            {
-                obs.send.push(deny);
+                ) {
+                    obs.send.push(deny);
+                }
             }
             if let Some(report) = mg.unsupported_video
                 && !self.is_preview
@@ -1092,6 +1109,7 @@ wrap_dev_tools_message_observer! {
                     filename: report.filename,
                     mime: report.mime,
                     page_url: report.page_url,
+                    has_dirty_editable: report.has_dirty_editable,
                 });
             }
             if let Some(trigger) = mg.video_download
@@ -1108,6 +1126,7 @@ wrap_dev_tools_message_observer! {
                         Some(&trigger.src),
                         trigger.filename,
                         trigger.auto_open,
+                        false,
                     );
                 } else {
                     let _ = self.events.send(crate::Event::Host(Box::new(
@@ -1116,11 +1135,17 @@ wrap_dev_tools_message_observer! {
                             url: trigger.src,
                             filename: trigger.filename,
                             auto_open: trigger.auto_open,
+                            agent_download: false,
                         },
                     )));
                 }
             }
-            let (ng_consumed, ng_effect) = self.notification_gate.observe_event(&method, &params, session_id.as_deref());
+            let (ng_consumed, ng_effect) = self.notification_gate.observe_event(
+                &method,
+                &params,
+                session_id.as_deref(),
+                fallback_gate_origin.as_deref(),
+            );
             match ng_effect {
                 // `page:<tab>` keeps them apart from extensions' own; the origin goes under the
                 // page's text, so a page can't pass for the app or another site.

@@ -24,7 +24,7 @@ use crate::gateway::http_proxy::{
 };
 use crate::security::policy::{HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse};
 
-const DEFAULT_CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(10);
+const DEFAULT_CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(15);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const POOL_MAX_IDLE_PER_HOST: usize = 16;
 const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
@@ -217,7 +217,7 @@ impl SafeHttpClient {
     }
 
     /// Validates URL syntax and literal-IP public routability before issuing a request.
-    fn validate_target_url(raw_url: &str) -> Result<Url, HttpPolicyError> {
+    pub(crate) fn validate_target_url(raw_url: &str) -> Result<Url, HttpPolicyError> {
         let url = SafeHttpPolicy::validate_url_syntax(raw_url)?;
         let raw_host = url
             .host_str()
@@ -296,7 +296,7 @@ impl SafeHttpClient {
             .await
     }
 
-    async fn send_hop_across_routes(
+    pub(crate) async fn send_hop_across_routes(
         &self,
         method: &Method,
         url: &Url,
@@ -442,7 +442,7 @@ impl SafeHttpClient {
     }
 }
 
-fn filter_redirect_headers(hdrs: &HeaderMap, has_body: bool) -> HeaderMap {
+pub(crate) fn filter_redirect_headers(hdrs: &HeaderMap, has_body: bool) -> HeaderMap {
     let mut filtered = HeaderMap::new();
     for (k, v) in hdrs {
         let lower = k.as_str();
@@ -466,7 +466,7 @@ fn filter_redirect_headers(hdrs: &HeaderMap, has_body: bool) -> HeaderMap {
     filtered
 }
 
-fn apply_redirect_method_transition(status: StatusCode, current: &Method) -> (Method, bool) {
+pub(crate) fn apply_redirect_method_transition(status: StatusCode, current: &Method) -> (Method, bool) {
     match status {
         StatusCode::SEE_OTHER if *current != Method::GET && *current != Method::HEAD => {
             (Method::GET, true)
@@ -488,7 +488,7 @@ fn map_reqwest_send_error(url: &Url, err: reqwest::Error) -> HttpPolicyError {
     HttpPolicyError::RequestFailed(msg)
 }
 
-fn is_redirect_status(status: StatusCode) -> bool {
+pub(crate) fn is_redirect_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::MOVED_PERMANENTLY

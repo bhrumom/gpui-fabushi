@@ -80,8 +80,10 @@ pub use local_path::{
 };
 pub use origin_policy::{
     OriginDecision, OriginDenyCode, OriginPolicyConfig, PageSignalInput, ProtectedPageKind,
-    ProtectedPageMatch, classify_protected_page, evaluate_origin_policy, is_valid_origin_rule,
-    normalize_origin_rule,
+    ProtectedPageMatch, canonical_allow_site_rule_for, classify_protected_page,
+    evaluate_download_origin_policy, evaluate_origin_policy,
+    is_companion_download_host_for_origin, is_valid_origin_rule, normalize_origin_rule,
+    registrable_site,
 };
 pub use osc8_display::{Osc8Display, format_osc8_target, osc8_needs_confirm};
 pub use permission_reasons::BrowserPermissionPromptReason;

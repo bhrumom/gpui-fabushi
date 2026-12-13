@@ -35,9 +35,56 @@ pub fn notification_gate_script(binding: &str, answer: &str) -> String {
     let answer_json = serde_json::to_string(answer).unwrap_or_else(|_| "\"_a\"".to_owned());
     format!(
         r#"(() => {{
-  const gate = globalThis[{binding_json}]
-  if (typeof gate !== "function") return
-  delete globalThis[{binding_json}]
+  const setTimer = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout.bind(globalThis) : null
+  let gate = typeof globalThis[{binding_json}] === "function" ? globalThis[{binding_json}] : null
+  if (gate) {{
+    try {{ delete globalThis[{binding_json}] }} catch (_) {{}}
+  }}
+  const pendingCalls = []
+  const flushPending = (fn) => {{
+    while (pendingCalls.length > 0) {{
+      const msg = pendingCalls.shift()
+      try {{ fn(msg) }} catch (_) {{}}
+    }}
+  }}
+  const takeGate = () => {{
+    if (typeof gate === "function") return gate
+    const late = globalThis[{binding_json}]
+    if (typeof late === "function") {{
+      gate = late
+      try {{ delete globalThis[{binding_json}] }} catch (_) {{}}
+      return gate
+    }}
+    return null
+  }}
+  let flushTimerLate = null
+  let flushAttempts = 0
+  const scheduleLateFlush = () => {{
+    if (flushTimerLate !== null || !setTimer) return
+    flushTimerLate = setTimer(() => {{
+      flushTimerLate = null
+      const fn = takeGate()
+      if (fn) {{
+        flushAttempts = 0
+        flushPending(fn)
+      }} else if (pendingCalls.length > 0 && flushAttempts < 20) {{
+        flushAttempts++
+        scheduleLateFlush()
+      }}
+    }}, 80)
+  }}
+  const sendGate = (payload) => {{
+    const fn = takeGate()
+    if (fn) {{
+      flushPending(fn)
+      try {{ fn(payload) }} catch (_) {{}}
+      return true
+    }}
+    if (pendingCalls.length >= 24) pendingCalls.shift()
+    pendingCalls.push(payload)
+    scheduleLateFlush()
+    return false
+  }}
   const Original = globalThis.Notification
   if (typeof Original !== "function" || Object.getOwnPropertyDescriptor(globalThis, {answer_json})) return
   const permission = Object.getOwnPropertyDescriptor(Original, "permission").get.bind(Original)
@@ -55,7 +102,7 @@ pub fn notification_gate_script(binding: &str, answer: &str) -> String {
     const id = ++next
     live.set(id, n)
     if (live.size > {MAX_TRACKED}) live.delete(live.keys().next().value)
-    gate(JSON.stringify({{ op: "show", id, title: String(title).slice(0, {MAX_TITLE}), body: String((options && options.body) || "").slice(0, {MAX_BODY}) }}))
+    sendGate(JSON.stringify({{ op: "show", id, title: String(title).slice(0, {MAX_TITLE}), body: String((options && options.body) || "").slice(0, {MAX_BODY}) }}))
     return id
   }}
   class Notification extends EventTarget {{
@@ -80,7 +127,7 @@ pub fn notification_gate_script(binding: &str, answer: &str) -> String {
     }}
     close() {{
       if (!this.#id || !live.delete(this.#id)) return
-      gate(JSON.stringify({{ op: "close", id: this.#id }}))
+      sendGate(JSON.stringify({{ op: "close", id: this.#id }}))
       this.dispatchEvent(new Event("close"))
     }}
     static get permission() {{ return permission() }}
@@ -192,7 +239,13 @@ impl TabNotificationGate {
 
     /// Observes a CDP event. Returns `(consumed, effect)`: `consumed` marks our private binding
     /// call (never forwarded to the app); `effect` is what the app should show or take down.
-    pub fn observe_event(&self, method: &str, params: &Value, session_id: Option<&str>) -> (bool, Option<NotificationEffect>) {
+    pub fn observe_event(
+        &self,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+        fallback_origin: Option<&str>,
+    ) -> (bool, Option<NotificationEffect>) {
         let sid = session_id.unwrap_or("").to_owned();
         match method {
             "Target.detachedFromTarget" => {
@@ -233,9 +286,26 @@ impl TabNotificationGate {
                     return (true, None);
                 }
                 let mut state = self.state.lock().unwrap();
-                // A call from a context the gate never saw has no origin and shows nothing.
-                let Some(origin) = state.contexts.get(&(sid.clone(), ctx)).cloned().filter(|o| !o.is_empty() && o != "null") else {
-                    return (true, None);
+                // Prefer tracked executionContext origin; when `Runtime.enable` is deferred,
+                // fall back to the ledger's unique session origin (matching `passkeys.rs`).
+                let origin = match state
+                    .contexts
+                    .get(&(sid.clone(), ctx))
+                    .cloned()
+                    .filter(|o| !o.is_empty() && o != "null")
+                {
+                    Some(o) => o,
+                    None => {
+                        let Some(fb) = fallback_origin
+                            .map(str::trim)
+                            .filter(|o| !o.is_empty() && *o != "null")
+                            .map(str::to_owned)
+                        else {
+                            return (true, None);
+                        };
+                        state.contexts.insert((sid.clone(), ctx), fb.clone());
+                        fb
+                    }
                 };
                 let place = (sid, ctx, call.id);
                 match call.op.as_str() {
@@ -261,5 +331,45 @@ impl TabNotificationGate {
             }
             _ => (false, None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_gate_script_uses_lazy_late_binding() {
+        let script = notification_gate_script("_ng_bind", "_ng_ans");
+        assert!(script.contains("const takeGate = () =>"));
+        assert!(script.contains("const sendGate = (payload) =>"));
+        assert!(!script.contains("if (typeof gate !== \"function\") return"));
+    }
+
+    #[test]
+    fn notification_gate_resolves_fallback_origin_when_runtime_deferred() {
+        let gate = TabNotificationGate::new();
+        let show_params = json!({
+            "name": gate.binding,
+            "executionContextId": 5,
+            "payload": json!({ "op": "show", "id": 1, "title": "Build", "body": "Done" }).to_string()
+        });
+        let (consumed, effect) = gate.observe_event(
+            "Runtime.bindingCalled",
+            &show_params,
+            None,
+            Some("https://app.example.com"),
+        );
+        assert!(consumed);
+        let notif_id = match effect {
+            Some(NotificationEffect::Show { notif_id, origin, title, body }) => {
+                assert_eq!(origin, "https://app.example.com");
+                assert_eq!(title, "Build");
+                assert_eq!(body, "Done");
+                notif_id
+            }
+            _ => panic!("expected Show notification effect"),
+        };
+        assert!(gate.event_msg(&notif_id, true).is_some());
     }
 }

@@ -18,22 +18,31 @@ use std::time::{Duration, Instant};
 
 use bot_browser::{
     ActionOutcome, BrowserBackendKind, BrowserCookie, BrowserHealthReport, BrowserHealthState,
-    BrowserPerformanceMetrics, BrowserSessionBackend, BrowserSnapshot, BrowserTransientEvent,
-    DomNodeSnapshot, ElementRect, FABUSHI_OBSERVER_BOOT_JS, KeyInputEvent, LocalStorageMap,
-    NavigationResult, NormalizedOrigin, PointerButton, PointerEventKind, PointerInputEvent,
-    SameSitePolicy, SemanticLocator, SnapshotCaptureOptions, SnapshotScope, StepTimingMetric,
-    ViewportMetrics, build_capture_snapshot_js_with_options, resolve_key_chord,
+    BrowserMediaElementInfo, BrowserPerformanceMetrics, BrowserSessionBackend, BrowserSnapshot,
+    BrowserTransientEvent, ClickOptions, DomNodeSnapshot, ElementRect, FABUSHI_OBSERVER_BOOT_JS,
+    FileChooserEvent, FillOptions, JsDialogState, KeyInputEvent, LocalStorageMap,
+    NavigationRecoveryReport, NavigationResult, NormalizedOrigin, PageFetchResponse,
+    PointerButton, PointerEventKind, PointerInputEvent, PopupEvent, ReadOnlyEvalResult,
+    SameSitePolicy, SandboxDownloadRecord, SelectChoice, SemanticLocator, SessionSandbox,
+    SnapshotCaptureOptions, SnapshotScope, StepTimingMetric, ViewportMetrics, WaitElementState,
+    build_capture_snapshot_js_with_options, resolve_key_chord, url_matches_pattern,
 };
 use bot_browser::types::BotBrowserError;
 use super::wkwebview_automation::{
-    NS_EVENT_TYPE_KEY_DOWN, NS_EVENT_TYPE_KEY_UP, WK_PASSKEY_HANDLER_NAME, WkFallbackKeyResult,
+    NS_EVENT_TYPE_KEY_DOWN, NS_EVENT_TYPE_KEY_UP, WK_EXTRACT_MEDIA_ELEMENTS_JS,
+    WK_PASSKEY_HANDLER_NAME, WkDownloadTracker, WkFallbackKeyResult, WkFileChooserQueue,
     WkJsDialogKind, WkJsDialogQueue, WkKeyProbeResult, WkNativeKeyParams, WkPasskeyRefusedEvent,
-    WkPendingDialogInfo, apply_wk_snapshot_v2_fields, build_native_key_params,
-    build_wk_dispatch_single_key_event_js, build_wk_fallback_press_key_js,
-    build_wk_install_key_probe_js, build_wk_locator_action_js_core, build_wk_read_key_probe_js,
-    build_wk_refocus_for_key_js, build_wk_webauthn_gate_js, evaluate_wk_backend_origin_policy,
-    parse_wk_passkey_refused_event, should_blur_wkwebview_dom_on_focus_yield,
-    should_queue_js_dialog_non_blocking, should_skip_wk_key_fallback_after_native,
+    WkPendingDialogInfo, WkPopupQueue, apply_wk_snapshot_v2_fields, build_native_key_params,
+    build_wk_click_with_options_js, build_wk_dispatch_single_key_event_js, build_wk_drag_coords_js,
+    build_wk_drop_files_js, build_wk_fallback_press_key_js, build_wk_install_key_probe_js,
+    build_wk_locator_action_js_core, build_wk_locator_fill_js, build_wk_page_fetch_async_body,
+    build_wk_paste_rich_text_js, build_wk_read_key_probe_js, build_wk_refocus_for_key_js,
+    build_wk_scroll_target_into_view_js, build_wk_scroll_viewport_js,
+    build_wk_select_options_multi_js, build_wk_trigger_download_js, build_wk_webauthn_gate_js,
+    evaluate_wk_backend_origin_policy, evaluate_wk_page_fetch_origin_policy,
+    parse_wk_media_elements, parse_wk_passkey_refused_event,
+    should_blur_wkwebview_dom_on_focus_yield, should_queue_js_dialog_non_blocking,
+    should_skip_wk_key_fallback_after_native,
 };
 use chrono::Utc;
 use gpui::{Bounds, Pixels, Window};
@@ -1199,6 +1208,65 @@ impl Drop for MacOsDialogCompletion {
     }
 }
 
+/// Owned heap-copied ObjC completion block for an intercepted `WKUIDelegate::runOpenPanel` chooser.
+pub struct MacOsFileChooserCompletion {
+    block_ptr: usize,
+}
+
+impl MacOsFileChooserCompletion {
+    unsafe fn complete_on_main_thread(&mut self, paths: Option<&[PathBuf]>) {
+        let raw_ptr = std::mem::replace(&mut self.block_ptr, 0);
+        if raw_ptr == 0 {
+            return;
+        }
+        let blk = raw_ptr as *mut ObjcBlockLayout;
+        unsafe {
+            let mut urls_arr: *mut Object = ptr::null_mut();
+            let mut should_release = false;
+            if let Some(files) = paths {
+                if !files.is_empty() {
+                    let arr: *mut Object =
+                        msg_send![class!(NSMutableArray), arrayWithCapacity: files.len()];
+                    if !arr.is_null() {
+                        for p in files {
+                            let s = p.to_string_lossy();
+                            let ns_s = alloc_nsstring(&s);
+                            let ns_u: *mut Object =
+                                msg_send![class!(NSURL), fileURLWithPath: ns_s];
+                            let _: () = msg_send![ns_s, release];
+                            if !ns_u.is_null() {
+                                let _: () = msg_send![arr, addObject: ns_u];
+                            }
+                        }
+                        let _: *mut Object = msg_send![arr, retain];
+                        urls_arr = arr;
+                        should_release = true;
+                    }
+                }
+            }
+            let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
+                std::mem::transmute((*blk).invoke);
+            f(blk, urls_arr);
+            if should_release {
+                let _: () = msg_send![urls_arr, release];
+            }
+            _Block_release(blk as *const c_void);
+        }
+    }
+}
+
+impl Drop for MacOsFileChooserCompletion {
+    fn drop(&mut self) {
+        let raw_ptr = std::mem::replace(&mut self.block_ptr, 0);
+        if raw_ptr != 0 {
+            let mut cleanup = Self { block_ptr: raw_ptr };
+            run_on_main_thread(move || unsafe {
+                cleanup.complete_on_main_thread(None);
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct FappFastPathBinding {
     pub host: Arc<super::fapp_host::DesktopFappHost>,
@@ -1241,6 +1309,14 @@ pub struct SharedWebViewState {
     pub pending_bgra_snapshot: Mutex<Option<WkWebViewBgraSnapshot>>,
     pub pending_dialogs: Mutex<WkJsDialogQueue<MacOsDialogCompletion>>,
     pub downloads_dir: RwLock<Option<PathBuf>>,
+    pub session_sandbox: RwLock<Option<Arc<SessionSandbox>>>,
+    pub download_tracker: Mutex<WkDownloadTracker>,
+    pub downloads_notify: Notify,
+    pub popup_queue: Mutex<WkPopupQueue>,
+    pub popup_notify: Notify,
+    pub file_chooser_queue: Mutex<WkFileChooserQueue<MacOsFileChooserCompletion>>,
+    pub file_chooser_notify: Notify,
+    pub last_action_started_ms: AtomicI64,
     pub pinned_fapp_id: RwLock<Option<String>>,
     pub pinned_fapp_origin_prefix: RwLock<Option<String>>,
     pub fapp_fast_path: RwLock<Option<FappFastPathBinding>>,
@@ -1295,6 +1371,14 @@ impl SharedWebViewState {
             pending_bgra_snapshot: Mutex::new(None),
             pending_dialogs: Mutex::new(WkJsDialogQueue::new()),
             downloads_dir: RwLock::new(config.downloads_dir.clone()),
+            session_sandbox: RwLock::new(None),
+            download_tracker: Mutex::new(WkDownloadTracker::new()),
+            downloads_notify: Notify::new(),
+            popup_queue: Mutex::new(WkPopupQueue::new()),
+            popup_notify: Notify::new(),
+            file_chooser_queue: Mutex::new(WkFileChooserQueue::new()),
+            file_chooser_notify: Notify::new(),
+            last_action_started_ms: AtomicI64::new(0),
             pinned_fapp_id: RwLock::new(None),
             pinned_fapp_origin_prefix: RwLock::new(None),
             fapp_fast_path: RwLock::new(None),
@@ -1456,6 +1540,7 @@ struct ActivePopupWindow {
     window: *mut Object,
     webview: *mut Object,
     delegate: *mut Object,
+    nav_delegate: *mut Object,
 }
 
 thread_local! {
@@ -2943,6 +3028,33 @@ fn release_active_wk_download(download_id_num: u64) {
     }
 }
 
+fn compute_wk_file_sha256_streaming(path: &std::path::Path) -> (u64, String) {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (0, String::new());
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return (total, String::new()),
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    (total, hex)
+}
+
 extern "C" fn dl_decide_destination(
     this: &Object,
     _cmd: Sel,
@@ -2973,19 +3085,64 @@ extern "C" fn dl_decide_destination(
             } else {
                 "application/octet-stream".to_string()
             };
-            let dl_dir = st
+            let clean_suggested = browser_policy::sanitize_download_name(&suggested);
+            let is_ai_or_sandbox = st.shared.ai_controlling.load(Ordering::Acquire)
+                || st.shared.session_sandbox.read().is_some();
+            if is_ai_or_sandbox && browser_policy::is_dangerous_download(&clean_suggested, &mime) {
+                let err_msg = format!(
+                    "Refused dangerous browser download '{clean_suggested}' ({mime})"
+                );
+                let now_ms = Utc::now().timestamp_millis();
+                if let Ok(mut tracker) = st.shared.download_tracker.lock() {
+                    tracker.record_failed(st.download_id.clone(), now_ms, err_msg.clone());
+                }
+                st.shared.downloads_notify.notify_waiters();
+                if st.shared.alive.load(Ordering::Acquire) {
+                    st.shared.push_event(WkWebViewEvent::DownloadUpdated {
+                        id: st.download_id.clone(),
+                        name: clean_suggested,
+                        path: String::new(),
+                        source_url,
+                        mime,
+                        bytes: 0,
+                        completed: false,
+                        failed_error: Some(err_msg),
+                    });
+                }
+                if !completion_handler.is_null() {
+                    let blk = completion_handler as *mut ObjcBlockLayout;
+                    let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
+                        std::mem::transmute((*blk).invoke);
+                    f(blk, ptr::null_mut());
+                }
+                return;
+            }
+            let sandbox_dir = st
                 .shared
-                .downloads_dir
+                .session_sandbox
                 .read()
-                .clone()
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
-                .unwrap_or_else(std::env::temp_dir);
-            let (final_name, final_path) = resolve_unique_wk_download_path(&dl_dir, &suggested);
+                .as_ref()
+                .map(|sb| sb.downloads_dir());
+            let dl_dir = if is_ai_or_sandbox {
+                sandbox_dir.or_else(|| st.shared.downloads_dir.read().clone())
+            } else {
+                st.shared.downloads_dir.read().clone()
+            }
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
+            .unwrap_or_else(std::env::temp_dir);
+            let (final_name, final_path) =
+                resolve_unique_wk_download_path(&dl_dir, &clean_suggested);
             let path_str = final_path.to_string_lossy().to_string();
             *st.name.write() = final_name.clone();
             *st.path.write() = path_str.clone();
             *st.source_url.write() = source_url.clone();
             *st.mime.write() = mime.clone();
+
+            let now_ms = Utc::now().timestamp_millis();
+            if let Ok(mut tracker) = st.shared.download_tracker.lock() {
+                tracker.record_started(st.download_id.clone(), now_ms);
+            }
+            st.shared.downloads_notify.notify_waiters();
 
             let ns_path = alloc_nsstring(&path_str);
             dest_url = msg_send![class!(NSURL), fileURLWithPath: ns_path];
@@ -3018,18 +3175,65 @@ extern "C" fn dl_did_finish(this: &Object, _cmd: Sel, _download: *mut Object) {
     unsafe {
         if let Some(st) = get_download_state_from_ivar(this) {
             id_to_release = Some(st.download_id_num);
-            let path_str = st.path.read().clone();
-            let bytes = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
+            let mut path_str = st.path.read().clone();
+            let mut name = st.name.read().clone();
+            let source_url = st.source_url.read().clone();
+            let mime = st.mime.read().clone();
+            let source_origin = source_url
+                .as_deref()
+                .and_then(|u| NormalizedOrigin::parse(u).ok())
+                .map(|o| o.as_str().to_string());
+            let now_ms = Utc::now().timestamp_millis();
+            let sandbox_opt = st.shared.session_sandbox.read().clone();
+            let record_res: Result<SandboxDownloadRecord, String> =
+                if let Some(sb) = sandbox_opt {
+                    sb.record_download(
+                        &name,
+                        std::path::Path::new(&path_str),
+                        Some(&mime),
+                        source_origin.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())
+                } else {
+                    let p = PathBuf::from(&path_str);
+                    let (size_bytes, sha256) = compute_wk_file_sha256_streaming(&p);
+                    Ok(SandboxDownloadRecord {
+                        file_name: name.clone(),
+                        sandbox_path: p,
+                        size_bytes,
+                        sha256,
+                        source_origin,
+                        downloaded_at_ms: now_ms,
+                    })
+                };
+            let (bytes, failed_error) = match record_res {
+                Ok(rec) => {
+                    name = rec.file_name.clone();
+                    path_str = rec.sandbox_path.to_string_lossy().to_string();
+                    let sz = rec.size_bytes;
+                    if let Ok(mut tracker) = st.shared.download_tracker.lock() {
+                        tracker.record_completed(st.download_id.clone(), rec);
+                    }
+                    (sz, None)
+                }
+                Err(err_msg) => {
+                    if let Ok(mut tracker) = st.shared.download_tracker.lock() {
+                        tracker.record_failed(st.download_id.clone(), now_ms, err_msg.clone());
+                    }
+                    (0, Some(err_msg))
+                }
+            };
+            st.shared.downloads_notify.notify_waiters();
             if st.shared.alive.load(Ordering::Acquire) {
                 st.shared.push_event(WkWebViewEvent::DownloadUpdated {
                     id: st.download_id.clone(),
-                    name: st.name.read().clone(),
+                    name,
                     path: path_str,
-                    source_url: st.source_url.read().clone(),
-                    mime: st.mime.read().clone(),
+                    source_url,
+                    mime,
                     bytes,
-                    completed: true,
-                    failed_error: None,
+                    completed: failed_error.is_none(),
+                    failed_error,
                 });
             }
         }
@@ -3051,6 +3255,11 @@ extern "C" fn dl_did_fail(
         if let Some(st) = get_download_state_from_ivar(this) {
             id_to_release = Some(st.download_id_num);
             let err_msg = nserror_to_string(error);
+            let now_ms = Utc::now().timestamp_millis();
+            if let Ok(mut tracker) = st.shared.download_tracker.lock() {
+                tracker.record_failed(st.download_id.clone(), now_ms, err_msg.clone());
+            }
+            st.shared.downloads_notify.notify_waiters();
             if st.shared.alive.load(Ordering::Acquire) {
                 st.shared.push_event(WkWebViewEvent::DownloadUpdated {
                     id: st.download_id.clone(),
@@ -3403,7 +3612,7 @@ extern "C" fn nav_decide_policy_response(
                     }
                 }
                 policy = 0; // WKNavigationResponsePolicyCancel
-            } else if is_main != NO && (can_show == NO || is_attachment) {
+            } else if can_show == NO || is_attachment {
                 policy = 2; // WKNavigationResponsePolicyDownload
             }
         }
@@ -3760,6 +3969,7 @@ fn cleanup_popup_window(popup_id: u64, close_window: bool) {
     if let Some(entry) = removed {
         unsafe {
             if !entry.webview.is_null() {
+                let _: () = msg_send![entry.webview, setNavigationDelegate: ptr::null_mut::<Object>()];
                 let _: () = msg_send![entry.webview, setUIDelegate: ptr::null_mut::<Object>()];
                 let _: () = msg_send![entry.webview, stopLoading];
             }
@@ -3777,8 +3987,150 @@ fn cleanup_popup_window(popup_id: u64, close_window: bool) {
             if !entry.delegate.is_null() {
                 let _: () = msg_send![entry.delegate, release];
             }
+            if !entry.nav_delegate.is_null() {
+                let _: () = msg_send![entry.nav_delegate, release];
+            }
         }
     }
+}
+
+extern "C" fn popup_nav_decide_policy(
+    this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    navigation_action: *mut Object,
+    decision_handler: *mut c_void,
+) {
+    let mut policy: isize = 1; // WKNavigationActionPolicyAllow
+    unsafe {
+        if !navigation_action.is_null() {
+            let req: *mut Object = msg_send![navigation_action, request];
+            let url_str = if !req.is_null() {
+                let ns_url: *mut Object = msg_send![req, URL];
+                nsurl_to_rust(ns_url)
+            } else {
+                String::new()
+            };
+            let allow_file = get_shared_from_ivar(this)
+                .is_some_and(|s| s.allow_file_urls.load(Ordering::Acquire));
+            if !url_str.trim().is_empty()
+                && !url_str.eq_ignore_ascii_case("about:blank")
+                && validate_wk_navigation_url(&url_str, allow_file).is_err()
+            {
+                policy = 0;
+            } else {
+                let responds_dl: BOOL = msg_send![
+                    navigation_action,
+                    respondsToSelector: sel!(shouldPerformDownload)
+                ];
+                if responds_dl != NO {
+                    let should_dl: BOOL = msg_send![navigation_action, shouldPerformDownload];
+                    if should_dl != NO {
+                        policy = 2; // WKNavigationActionPolicyDownload
+                    }
+                }
+            }
+        }
+        if !decision_handler.is_null() {
+            let blk = decision_handler as *mut ObjcBlockLayout;
+            let f: unsafe extern "C" fn(*mut ObjcBlockLayout, isize) =
+                std::mem::transmute((*blk).invoke);
+            f(blk, policy);
+        }
+    }
+}
+
+extern "C" fn popup_nav_decide_policy_response(
+    _this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    navigation_response: *mut Object,
+    decision_handler: *mut c_void,
+) {
+    let mut policy: isize = 1; // WKNavigationResponsePolicyAllow
+    unsafe {
+        if !navigation_response.is_null() {
+            let can_show: BOOL = msg_send![navigation_response, canShowMIMEType];
+            let mut is_attachment = false;
+            let resp: *mut Object = msg_send![navigation_response, response];
+            if !resp.is_null() {
+                let is_http: BOOL = msg_send![resp, isKindOfClass: class!(NSHTTPURLResponse)];
+                if is_http != NO {
+                    let headers: *mut Object = msg_send![resp, allHeaderFields];
+                    if !headers.is_null() {
+                        for key_name in ["Content-Disposition", "content-disposition"] {
+                            let ns_key = alloc_nsstring(key_name);
+                            let val: *mut Object = msg_send![headers, objectForKey: ns_key];
+                            let _: () = msg_send![ns_key, release];
+                            if !val.is_null() {
+                                let text = nsstring_to_rust(val).to_ascii_lowercase();
+                                if text.trim_start().starts_with("attachment") {
+                                    is_attachment = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if can_show == NO || is_attachment {
+                policy = 2; // WKNavigationResponsePolicyDownload
+            }
+        }
+        if !decision_handler.is_null() {
+            let blk = decision_handler as *mut ObjcBlockLayout;
+            let f: unsafe extern "C" fn(*mut ObjcBlockLayout, isize) =
+                std::mem::transmute((*blk).invoke);
+            f(blk, policy);
+        }
+    }
+}
+
+fn get_or_register_popup_nav_delegate_class() -> Option<&'static Class> {
+    static REGISTER_ONCE: Once = Once::new();
+    REGISTER_ONCE.call_once(|| {
+        if Class::get("GPUIPopupNavDelegate").is_some() {
+            return;
+        }
+        let Some(superclass) = Class::get("NSObject") else {
+            return;
+        };
+        let Some(mut decl) = ClassDecl::new("GPUIPopupNavDelegate", superclass) else {
+            return;
+        };
+        decl.add_ivar::<*mut c_void>(SHARED_IVAR_NAME);
+        if let Some(proto) = Protocol::get("WKNavigationDelegate") {
+            decl.add_protocol(proto);
+        }
+        unsafe {
+            decl.add_method(
+                sel!(webView:decidePolicyForNavigationAction:decisionHandler:),
+                popup_nav_decide_policy
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut c_void),
+            );
+            decl.add_method(
+                sel!(webView:decidePolicyForNavigationResponse:decisionHandler:),
+                popup_nav_decide_policy_response
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut c_void),
+            );
+            decl.add_method(
+                sel!(webView:navigationAction:didBecomeDownload:),
+                nav_action_did_become_download
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object),
+            );
+            decl.add_method(
+                sel!(webView:navigationResponse:didBecomeDownload:),
+                nav_response_did_become_download
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object),
+            );
+            decl.add_method(
+                sel!(dealloc),
+                shared_ivar_dealloc as extern "C" fn(&mut Object, Sel),
+            );
+        }
+        decl.register();
+    });
+    Class::get("GPUIPopupNavDelegate")
 }
 
 extern "C" fn popup_webview_did_close(this: &Object, _cmd: Sel, _webview: *mut Object) {
@@ -3833,6 +4185,7 @@ unsafe fn open_native_oauth_popup_webview(
     parent_webview: *mut Object,
     configuration: *mut Object,
     title_hint: &str,
+    parent_shared: Option<Arc<SharedWebViewState>>,
 ) -> *mut Object {
     if configuration.is_null() || is_headless_or_offline_test_env() {
         return ptr::null_mut();
@@ -3903,6 +4256,17 @@ unsafe fn open_native_oauth_popup_webview(
             let _: () = msg_send![child_wv, setUIDelegate: delegate];
             let _: () = msg_send![popup_win, setDelegate: delegate];
         }
+        let mut nav_delegate: *mut Object = ptr::null_mut();
+        if let (Some(shared_arc), Some(nav_cls)) =
+            (parent_shared, get_or_register_popup_nav_delegate_class())
+        {
+            let nd: *mut Object = msg_send![nav_cls, new];
+            if !nd.is_null() {
+                (*nd).set_ivar(SHARED_IVAR_NAME, Arc::into_raw(shared_arc) as *mut c_void);
+                let _: () = msg_send![child_wv, setNavigationDelegate: nd];
+                nav_delegate = nd;
+            }
+        }
         let _: () = msg_send![popup_win, setContentView: child_wv];
         let _: () = msg_send![popup_win, makeKeyAndOrderFront: ptr::null_mut::<Object>()];
 
@@ -3913,6 +4277,7 @@ unsafe fn open_native_oauth_popup_webview(
                     window: popup_win,
                     webview: child_wv,
                     delegate,
+                    nav_delegate,
                 },
             );
         });
@@ -3954,8 +4319,30 @@ extern "C" fn ui_create_webview_for_popup(
                     return ptr::null_mut();
                 }
 
+                let record_popup_event = |target_url: &str| {
+                    if target_url.trim().is_empty() {
+                        return;
+                    }
+                    let ev = PopupEvent {
+                        target_id: format!(
+                            "wk_popup_{}",
+                            NEXT_POPUP_WINDOW_ID.load(Ordering::Relaxed)
+                        ),
+                        url: target_url.to_string(),
+                        title: String::new(),
+                        opener_target_id: Some(format!("wk_tab_{}", shared.id)),
+                        opener_frame_id: None,
+                        opened_at_ms: Utc::now().timestamp_millis(),
+                    };
+                    if let Ok(mut pq) = shared.popup_queue.lock() {
+                        pq.push(ev);
+                    }
+                    shared.popup_notify.notify_waiters();
+                };
+
                 if shared.load_popups_in_same_tab.load(Ordering::Acquire) {
                     if !url_str.trim().is_empty() {
+                        record_popup_event(&url_str);
                         shared.push_event(WkWebViewEvent::PopupRequested {
                             url: url_str,
                         });
@@ -3984,6 +4371,7 @@ extern "C" fn ui_create_webview_for_popup(
                             }
                         }
                         super::bot_attach_web_view::HostedNavDecision::OpenExternally(ext_url) => {
+                            record_popup_event(&ext_url);
                             shared.push_event(WkWebViewEvent::OpenInNewTab { url: ext_url });
                         }
                         super::bot_attach_web_view::HostedNavDecision::BlockUnsafe => {}
@@ -3997,22 +4385,32 @@ extern "C" fn ui_create_webview_for_popup(
                     && !url_str.trim().is_empty()
                     && !is_oauth_or_popup_url(&url_str)
                 {
+                    record_popup_event(&url_str);
                     shared.push_event(WkWebViewEvent::OpenInNewTab { url: url_str });
                     return ptr::null_mut();
                 }
 
-                // OAuth / window.open popup -> spawn real child WKWebView window preserving window.opener!
+                // OAuth / window.open popup -> spawn real child WKWebView window preserving window.opener
+                // and handling downloads via GPUIPopupNavDelegate!
                 let host_title = NormalizedOrigin::parse(&url_str)
                     .map(|o| o.host().to_string())
                     .unwrap_or_else(|_| "Sign In".to_string());
-                let child = open_native_oauth_popup_webview(webview, configuration, &host_title);
+                let parent_shared_arc = clone_shared_from_ivar(this);
+                let child = open_native_oauth_popup_webview(
+                    webview,
+                    configuration,
+                    &host_title,
+                    parent_shared_arc,
+                );
                 if !child.is_null() {
                     if !url_str.trim().is_empty() {
+                        record_popup_event(&url_str);
                         shared.push_event(WkWebViewEvent::PopupRequested { url: url_str });
                     }
                     return child;
                 }
                 if !url_str.trim().is_empty() {
+                    record_popup_event(&url_str);
                     shared.push_event(WkWebViewEvent::OpenInNewTab { url: url_str });
                 }
             }
@@ -4030,22 +4428,82 @@ extern "C" fn ui_run_open_panel(
     completion_handler: *mut c_void,
 ) {
     unsafe {
-        let ai_automated = get_shared_from_ivar(this)
-            .is_some_and(|s| s.ai_controlling.load(Ordering::Acquire));
-        let mut selected_urls: *mut Object = ptr::null_mut();
-        if !is_headless_or_offline_test_env() && !ai_automated {
-            let panel: *mut Object = msg_send![class!(NSOpenPanel), openPanel];
-            if !panel.is_null() {
-                let mut allow_multi: BOOL = NO;
-                let mut allow_dirs: BOOL = NO;
-                if !parameters.is_null() {
-                    allow_multi = msg_send![parameters, allowsMultipleSelection];
-                    let responds_dirs: BOOL =
-                        msg_send![parameters, respondsToSelector: sel!(allowsDirectories)];
-                    if responds_dirs != NO {
-                        allow_dirs = msg_send![parameters, allowsDirectories];
+        let mut allow_multi: BOOL = NO;
+        let mut allow_dirs: BOOL = NO;
+        if !parameters.is_null() {
+            allow_multi = msg_send![parameters, allowsMultipleSelection];
+            let responds_dirs: BOOL =
+                msg_send![parameters, respondsToSelector: sel!(allowsDirectories)];
+            if responds_dirs != NO {
+                allow_dirs = msg_send![parameters, allowsDirectories];
+            }
+        }
+
+        if let Some(shared) = get_shared_from_ivar(this) {
+            let armed = shared
+                .file_chooser_queue
+                .lock()
+                .ok()
+                .and_then(|mut q| q.take_armed_paths());
+            if let Some(paths) = armed {
+                if !completion_handler.is_null() {
+                    let copied = _Block_copy(completion_handler);
+                    if !copied.is_null() {
+                        let mut h = MacOsFileChooserCompletion {
+                            block_ptr: copied as usize,
+                        };
+                        h.complete_on_main_thread(Some(&paths));
+                    } else {
+                        let blk = completion_handler as *mut ObjcBlockLayout;
+                        let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
+                            std::mem::transmute((*blk).invoke);
+                        f(blk, ptr::null_mut());
                     }
                 }
+                return;
+            }
+
+            let should_intercept = shared.ai_controlling.load(Ordering::Acquire)
+                || shared
+                    .file_chooser_queue
+                    .lock()
+                    .ok()
+                    .is_some_and(|q| q.is_intercept_enabled());
+            if should_intercept {
+                if !completion_handler.is_null() {
+                    let copied = _Block_copy(completion_handler);
+                    if !copied.is_null() {
+                        let displaced = shared.file_chooser_queue.lock().ok().and_then(|mut q| {
+                            let (_ev, disp) = q.push_pending(
+                                allow_multi != NO,
+                                Utc::now().timestamp_millis(),
+                                MacOsFileChooserCompletion {
+                                    block_ptr: copied as usize,
+                                },
+                            );
+                            disp
+                        });
+                        if let Some((_, mut old_handle)) = displaced {
+                            old_handle.complete_on_main_thread(None);
+                        }
+                        shared.file_chooser_notify.notify_waiters();
+                        return;
+                    }
+                }
+                if !completion_handler.is_null() {
+                    let blk = completion_handler as *mut ObjcBlockLayout;
+                    let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
+                        std::mem::transmute((*blk).invoke);
+                    f(blk, ptr::null_mut());
+                }
+                return;
+            }
+        }
+
+        let mut selected_urls: *mut Object = ptr::null_mut();
+        if !is_headless_or_offline_test_env() {
+            let panel: *mut Object = msg_send![class!(NSOpenPanel), openPanel];
+            if !panel.is_null() {
                 let _: () = msg_send![panel, setCanChooseFiles: YES];
                 let _: () = msg_send![panel, setCanChooseDirectories: allow_dirs];
                 let _: () = msg_send![panel, setAllowsMultipleSelection: allow_multi];
@@ -4856,6 +5314,98 @@ async fn eval_js_with_shared(
         )),
         Err(_) => Err(BotBrowserError::Cdp(
             "WKWebView evaluateJavaScript timed out".to_string(),
+        )),
+    }
+}
+
+async fn call_async_js_with_shared(
+    shared: &Arc<SharedWebViewState>,
+    function_body: &str,
+    isolated_world: bool,
+) -> Result<Value, BotBrowserError> {
+    if !shared.alive.load(Ordering::Acquire) {
+        return Err(BotBrowserError::Cdp("WKWebView is closed".to_string()));
+    }
+    let id = shared.id;
+    let shared_clone = Arc::clone(shared);
+    let body_owned = function_body.to_string();
+    let (tx, rx) = oneshot::channel::<Result<Value, BotBrowserError>>();
+
+    run_on_main_thread(move || {
+        if !shared_clone.alive.load(Ordering::Acquire) {
+            let _ = tx.send(Err(BotBrowserError::Cdp("WKWebView is closed".to_string())));
+            return;
+        }
+        WEBVIEW_REGISTRY.with(|reg| {
+            let map = reg.borrow();
+            let Some(handles) = map.get(&id) else {
+                let _ = tx.send(Err(BotBrowserError::Cdp(
+                    "WKWebView handle not registered on main thread".to_string(),
+                )));
+                return;
+            };
+            if handles.webview.is_null() {
+                let _ = tx.send(Err(BotBrowserError::Cdp("WKWebView is null".to_string())));
+                return;
+            }
+            unsafe {
+                let responds_async: BOOL = msg_send![
+                    handles.webview,
+                    respondsToSelector: sel!(callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:)
+                ];
+                let cw_cls = Class::get("WKContentWorld");
+                let ns_script = alloc_nsstring(&body_owned);
+                if responds_async != NO {
+                    if let Some(cls) = cw_cls {
+                        let world: *mut Object = if isolated_world {
+                            msg_send![cls, defaultClientWorld]
+                        } else {
+                            msg_send![cls, pageWorld]
+                        };
+                        with_heap_completion_block(
+                            OneshotBlockState::new(tx),
+                            eval_js_completion_invoke as *const c_void,
+                            |blk| {
+                                let _: () = msg_send![
+                                    handles.webview,
+                                    callAsyncJavaScript: ns_script
+                                    arguments: ptr::null_mut::<Object>()
+                                    inFrame: ptr::null_mut::<Object>()
+                                    inContentWorld: world
+                                    completionHandler: blk
+                                ];
+                            },
+                        );
+                        let _: () = msg_send![ns_script, release];
+                        return;
+                    }
+                }
+                let _: () = msg_send![ns_script, release];
+                let fallback_script = format!("(() => {{ {body_owned} }})()");
+                let ns_fb = alloc_nsstring(&fallback_script);
+                with_heap_completion_block(
+                    OneshotBlockState::new(tx),
+                    eval_js_completion_invoke as *const c_void,
+                    |blk| {
+                        let _: () = msg_send![
+                            handles.webview,
+                            evaluateJavaScript: ns_fb
+                            completionHandler: blk
+                        ];
+                    },
+                );
+                let _: () = msg_send![ns_fb, release];
+            }
+        });
+    });
+
+    match tokio::time::timeout(DEFAULT_OP_TIMEOUT, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(BotBrowserError::Cdp(
+            "WKWebView callAsyncJavaScript channel closed".to_string(),
+        )),
+        Err(_) => Err(BotBrowserError::Cdp(
+            "WKWebView callAsyncJavaScript timed out".to_string(),
         )),
     }
 }
@@ -7435,6 +7985,10 @@ impl EmbeddedWkWebView {
         self.shared.drain_queued_events()
     }
 
+    pub fn set_session_sandbox(&self, sandbox: Option<Arc<SessionSandbox>>) {
+        *self.shared.session_sandbox.write() = sandbox;
+    }
+
     pub fn destroy(&mut self) {
         self.shared.alive.store(false, Ordering::Release);
         self.shared.ai_controlling.store(false, Ordering::Release);
@@ -7458,6 +8012,9 @@ impl EmbeddedWkWebView {
         self.set_scene_interactive_flag(false);
         self.clear_became_first_responder();
         self.shared.nav_notify.notify_waiters();
+        self.shared.downloads_notify.notify_waiters();
+        self.shared.popup_notify.notify_waiters();
+        self.shared.file_chooser_notify.notify_waiters();
         let pending_dialogs = {
             let mut q = self
                 .shared
@@ -7469,6 +8026,19 @@ impl EmbeddedWkWebView {
         for (_, mut handle) in pending_dialogs {
             unsafe {
                 handle.complete_on_main_thread(false, None);
+            }
+        }
+        let pending_choosers = {
+            let mut q = self
+                .shared
+                .file_chooser_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            q.drain_all()
+        };
+        for (_, mut handle) in pending_choosers {
+            unsafe {
+                handle.complete_on_main_thread(None);
             }
         }
         if self.webview.is_null() {
@@ -8192,6 +8762,8 @@ struct RawWkSnapshot {
     scroll_y: Option<f64>,
     #[serde(default)]
     page_height: Option<f64>,
+    #[serde(default)]
+    media_elements: Vec<BrowserMediaElementInfo>,
 }
 
 fn parse_wk_json_value<T: for<'de> Deserialize<'de>>(
@@ -8233,7 +8805,10 @@ fn is_sensitive_wk_node(node: &RawWkDomNode) -> bool {
     .any(has_sensitive_marker_text)
 }
 
-fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
+fn sanitize_wk_snapshot(
+    raw: RawWkSnapshot,
+    recent_downloads: Vec<SandboxDownloadRecord>,
+) -> BrowserSnapshot {
     let mut redacted_count = 0usize;
     let mut elements = Vec::with_capacity(raw.interactive_elements.len());
     let mut text_excerpt = raw.text_excerpt;
@@ -8325,12 +8900,14 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
         interactive_elements: elements,
         redacted_field_count: redacted_count.max(raw.redacted_field_count),
         viewport: raw.viewport,
-        recent_downloads: Vec::new(),
+        recent_downloads,
         transient_events,
         inline_errors,
         active_dialog: raw.active_dialog,
         observer_seq: raw.observer_seq,
         snapshot_rev: raw.snapshot_rev,
+        media_elements: raw.media_elements,
+        unsupported_video: None,
         ..Default::default()
     }
 }
@@ -8623,12 +9200,34 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     try {
       const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       const style = win.getComputedStyle(el);
-      if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0")) {
+      if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse")) {
         return false;
+      }
+      if (style && style.opacity === "0") {
+        const tag = String(el.tagName || "").toLowerCase();
+        const role = String(el.getAttribute("role") || "").toLowerCase();
+        const isHoverControl = (tag === "button" || tag === "a" || role === "button" || role === "menuitem")
+          && Boolean(
+            el.getAttribute("aria-label") ||
+            el.getAttribute("title") ||
+            el.hasAttribute("download") ||
+            el.getAttribute("data-testid")
+          );
+        if (!isHoverControl) return false;
       }
     } catch (_) {}
     if (!rect || (rect.width <= 0 && rect.height <= 0)) return false;
     return true;
+  }
+
+  function isOpacityZero(el) {
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const st = win.getComputedStyle(el);
+      return Boolean(st && st.opacity === "0");
+    } catch (_) {
+      return false;
+    }
   }
 
   const OVERLAY_CONTAINER_MATCH =
@@ -8698,6 +9297,8 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
 
   const seen = new Set();
   const collected = [];
+  const seenMedia = new Set();
+  const media_elements = [];
   let orderCounter = 0;
 
   function pushCollected(el, ox, oy, forcedInOv) {
@@ -8713,13 +9314,55 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     const inOv = forcedInOv || isInActiveOverlay(el);
     const tier = inOv ? (inVp ? 0 : 1) : (inVp ? 2 : 3);
     collected.push({
-      el, ox, oy, tier, order: orderCounter++, inOv, inVp,
+      el, ox, oy, tier, order: orderCounter++, inOv, inVp, hoverReveal: isOpacityZero(el),
       rect: { x: rx, y: ry, width: rw, height: rh, device_pixel_ratio: dpr }
     });
   }
 
-  function collectFromRoot(container, ox, oy, depth) {
-    if (!container || depth > 4 || collected.length >= 900) return;
+  function collectMediaFromRoot(container, inShadow) {
+    if (!container || media_elements.length >= 16) return;
+    let nodes = [];
+    try { nodes = Array.from(container.querySelectorAll("video, audio")); } catch (_) {}
+    for (const el of nodes) {
+      if (seenMedia.has(el) || media_elements.length >= 16) continue;
+      seenMedia.add(el);
+      let src = String(el.getAttribute("src") || el.src || "").trim();
+      const curSrc = String(el.currentSrc || "").trim();
+      if (!src && el.querySelectorAll) {
+        try {
+          const sources = el.querySelectorAll("source");
+          for (const s of sources) {
+            const u = String(s.getAttribute("src") || s.src || "").trim();
+            if (u) { src = u; break; }
+          }
+        } catch (_) {}
+      }
+      const errObj = el.error || null;
+      const errCode = errObj && typeof errObj.code === "number" ? errObj.code : null;
+      const errMsg = errObj && errObj.message ? String(errObj.message).slice(0, 200) : null;
+      const rawDur = Number(el.duration);
+      const dur = Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : null;
+      media_elements.push({
+        ref_id: "media_" + (media_elements.length + 1),
+        tag: String(el.tagName || "video").toLowerCase(),
+        src: src.slice(0, 1024),
+        current_src: curSrc.slice(0, 1024),
+        ready_state: Number(el.readyState || 0),
+        network_state: Number(el.networkState || 0),
+        error_code: errCode,
+        error_message: errMsg,
+        paused: Boolean(el.paused),
+        duration_secs: dur,
+        video_width: Number(el.videoWidth || 0),
+        video_height: Number(el.videoHeight || 0),
+        in_shadow_dom: Boolean(inShadow)
+      });
+    }
+  }
+
+  function collectFromRoot(container, ox, oy, depth, inShadow) {
+    if (!container || depth > 10 || collected.length >= 900) return;
+    collectMediaFromRoot(container, inShadow);
     let matchedNodes = [];
     try { matchedNodes = Array.from(container.querySelectorAll(INTERACTIVE_SELECTOR)); } catch (_) {}
     for (const el of matchedNodes) {
@@ -8749,13 +9392,13 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     try { allDesc = Array.from(container.querySelectorAll("*")); } catch (_) {}
     for (const node of allDesc) {
       if (collected.length >= 900) break;
-      if (node.shadowRoot) collectFromRoot(node.shadowRoot, ox, oy, depth + 1);
+      if (node.shadowRoot) collectFromRoot(node.shadowRoot, ox, oy, depth + 1, true);
       if (String(node.tagName || "").toLowerCase() === "iframe") {
         try {
           const fdoc = node.contentDocument;
           if (fdoc && fdoc.body) {
             const fr = typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : { x: 0, y: 0 };
-            collectFromRoot(fdoc.body, ox + Number(fr.x || 0), oy + Number(fr.y || 0), depth + 1);
+            collectFromRoot(fdoc.body, ox + Number(fr.x || 0), oy + Number(fr.y || 0), depth + 1, inShadow);
           }
         } catch (_) {}
       }
@@ -8776,7 +9419,7 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     }
   } catch (_) {}
 
-  if (root) collectFromRoot(root, 0, 0, 0);
+  if (root) collectFromRoot(root, 0, 0, 0, false);
   collected.sort((a, b) => (a.tier - b.tier) || (a.order - b.order));
   const selectedItems = collected.slice(0, 220);
 
@@ -8792,7 +9435,16 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     const frameOrigin = (el.ownerDocument && el.ownerDocument.location && el.ownerDocument.location.origin) || pageOrigin || null;
     const tag = String(el.tagName || "").toLowerCase();
     const rawVal = typeof el.value === "string" ? el.value : null;
-    const rawText = cleanElementText(el);
+    let rawText = cleanElementText(el);
+    if (!sensitive && item.hoverReveal) {
+      rawText = rawText ? (rawText + " [hover-reveal]") : "[hover-reveal]";
+    }
+    if (!sensitive && tag === "a") {
+      const hrefVal = String(el.getAttribute("href") || el.href || "").trim();
+      if (hrefVal && /^(https?:|blob:)/i.test(hrefVal) && hrefVal.length <= 512) {
+        rawText = rawText ? (rawText + " (" + hrefVal + ")") : hrefVal;
+      }
+    }
     if (sensitive) {
       if (rawText.length >= 4 && rawText !== "[REDACTED]") {
         textExcerpt = textExcerpt.split(rawText).join("[REDACTED]");
@@ -8805,7 +9457,7 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
       }
     }
     const value = sensitive ? "[REDACTED]" : (rawVal !== null ? rawVal.slice(0, 500) : null);
-    const text = sensitive ? "[REDACTED]" : rawText.slice(0, 200);
+    const text = sensitive ? "[REDACTED]" : rawText.slice(0, 560);
     const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || (el.classList && (el.classList.contains("is-disabled") || el.classList.contains("ant-select-item-option-disabled")));
     const readonly = Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true";
     const expAttr = el.getAttribute("aria-expanded");
@@ -8861,7 +9513,8 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     },
     transient_events,
     inline_errors,
-    observer_seq
+    observer_seq,
+    media_elements
   });
 })()"####;
 
@@ -9331,6 +9984,12 @@ impl BrowserSessionBackend for WkWebViewBackend {
         Box::pin(async move {
             let started = Instant::now();
             self.ensure_alive()?;
+            let recent_downloads = self
+                .shared
+                .download_tracker
+                .lock()
+                .map(|t| t.recent_records(12))
+                .unwrap_or_default();
             let active_dialog = self
                 .shared
                 .pending_dialogs
@@ -9350,9 +10009,12 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     text_excerpt: format!(
                         "Active JavaScript dialog is blocking the page: {dialog_summary}. Call browser_dialog to accept or dismiss it."
                     ),
+                    recent_downloads,
                     active_dialog: Some(dialog_summary),
                     snapshot_rev: 1,
                     scope: options.scope.clone(),
+                    media_elements: Vec::new(),
+                    unsupported_video: None,
                     ..Default::default()
                 };
                 apply_wk_snapshot_v2_fields(&mut snap, options, 1, None, None, None);
@@ -9378,12 +10040,12 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 Err(_) => WK_CAPTURE_SNAPSHOT_JS.to_string(),
             };
             let snapshot_script = format!("{FABUSHI_OBSERVER_BOOT_JS};\n{capture_js}");
-            let res = match self.eval_js(&snapshot_script).await {
+            let mut res = match self.eval_js(&snapshot_script).await {
                 Ok(val) => parse_wk_json_value::<RawWkSnapshot>(val, "snapshot_dom").map(|raw| {
                     let rev = raw.snapshot_rev;
                     let scroll_y = raw.scroll_y;
                     let page_height = raw.page_height;
-                    let mut snap = sanitize_wk_snapshot(raw);
+                    let mut snap = sanitize_wk_snapshot(raw, recent_downloads);
                     apply_wk_snapshot_v2_fields(
                         &mut snap,
                         options,
@@ -9396,6 +10058,13 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 }),
                 Err(e) => Err(e),
             };
+            if let Ok(ref mut snap) = res {
+                if snap.media_elements.is_empty() {
+                    if let Ok(media_val) = self.eval_js(WK_EXTRACT_MEDIA_ELEMENTS_JS).await {
+                        snap.media_elements = parse_wk_media_elements(&media_val);
+                    }
+                }
+            }
             self.record_op(
                 "snapshot_dom",
                 "document",
@@ -9430,6 +10099,9 @@ impl BrowserSessionBackend for WkWebViewBackend {
     {
         Box::pin(async move {
         let started = Instant::now();
+        self.shared
+            .last_action_started_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Release);
         let label = locator.display_label();
         self.ensure_alive()?;
         if locator.is_empty() {
@@ -9919,7 +10591,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
             );
             return Err(err);
         }
-        let js = format!("window.scrollBy({delta_x}, {delta_y}); true");
+        let js = build_wk_scroll_viewport_js(delta_x, delta_y);
         let res = self.eval_js(&js).await.map(|_| ());
         if let Err(e) = res {
             self.record_op(
@@ -10720,6 +11392,980 @@ impl BrowserSessionBackend for WkWebViewBackend {
         }
     }
 
+    fn click_locator_with_options<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        options: &'life2 ClickOptions,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.shared
+                .last_action_started_ms
+                .store(Utc::now().timestamp_millis(), Ordering::Release);
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            if locator.is_empty() {
+                let err = BotBrowserError::LocatorNotFound("empty semantic locator".to_string());
+                self.record_op("click_locator_with_options", &label, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            let js = build_wk_click_with_options_js(locator, options)?;
+            let val = self.eval_js(&js).await?;
+            let resolved: ResolvedWkLocator = parse_wk_json_value(val, "click_locator_with_options")?;
+            if !resolved.found || !resolved.acted {
+                let err = BotBrowserError::LocatorNotFound(label.clone());
+                self.record_op("click_locator_with_options", &label, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            let duration_ms = self.record_op("click_locator_with_options", &label, started, true, None);
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "click_locator_with_options".to_string(),
+                duration_ms,
+                matched_strategy: resolved.strategy,
+                matched_selector: resolved.selector,
+                x: resolved.center_x,
+                y: resolved.center_y,
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn fill_locator_with_options<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        value: &'life2 str,
+        options: &'life3 FillOptions,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            if locator.is_empty() {
+                return Err(BotBrowserError::LocatorNotFound("empty semantic locator".to_string()));
+            }
+            if !options.is_secret && is_sensitive_locator_hint(locator) {
+                return Err(BotBrowserError::Cdp(format!(
+                    "refusing non-secret fill into sensitive locator ({label})"
+                )));
+            }
+            let js = build_wk_locator_fill_js(locator, value, options.is_secret, options.clear_first)?;
+            let val = self.eval_js(&js).await?;
+            let resolved: ResolvedWkLocator = parse_wk_json_value(val, "fill_locator_with_options")?;
+            if !resolved.found {
+                return Err(BotBrowserError::LocatorNotFound(label));
+            }
+            if resolved.refused_sensitive || (!options.is_secret && resolved.is_sensitive) {
+                return Err(BotBrowserError::Cdp(format!(
+                    "refusing non-secret fill into sensitive/password element ({label})"
+                )));
+            }
+            if resolved.refused_disabled {
+                return Err(BotBrowserError::Cdp(format!(
+                    "refusing fill into disabled element ({label})"
+                )));
+            }
+            if resolved.refused_readonly {
+                return Err(BotBrowserError::Cdp(format!(
+                    "refusing fill into readonly element ({label})"
+                )));
+            }
+            if !resolved.acted {
+                return Err(BotBrowserError::Cdp(format!(
+                    "target element ({label}) is not an editable control"
+                )));
+            }
+            let duration_ms = self.record_op("fill_locator_with_options", &label, started, true, None);
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "fill_locator_with_options".to_string(),
+                duration_ms,
+                matched_strategy: resolved.strategy,
+                matched_selector: resolved.selector,
+                x: resolved.center_x,
+                y: resolved.center_y,
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn select_options_multi<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        selections: &'life2 [SelectChoice],
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            let js = build_wk_select_options_multi_js(locator, selections)?;
+            let val = self.eval_js(&js).await?;
+            let resolved: ResolvedWkLocator = parse_wk_json_value(val, "select_options_multi")?;
+            if !resolved.found || !resolved.acted {
+                return Err(BotBrowserError::LocatorNotFound(format!(
+                    "could not match requested select option(s) on {label}"
+                )));
+            }
+            let duration_ms = self.record_op("select_options_multi", &label, started, true, None);
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "select_options_multi".to_string(),
+                duration_ms,
+                matched_strategy: resolved.strategy,
+                matched_selector: resolved.selector,
+                x: resolved.center_x,
+                y: resolved.center_y,
+                extracted_text: resolved.text,
+            })
+        })
+    }
+
+    fn scroll_target_into_view_or_container<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            let js = build_wk_scroll_target_into_view_js(locator)?;
+            let val = self.eval_js(&js).await?;
+            let resolved: ResolvedWkLocator =
+                parse_wk_json_value(val, "scroll_target_into_view_or_container")?;
+            if !resolved.found {
+                return Err(BotBrowserError::LocatorNotFound(label));
+            }
+            let duration_ms = self.record_op(
+                "scroll_target_into_view_or_container",
+                &label,
+                started,
+                true,
+                None,
+            );
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "scroll_target_into_view_or_container".to_string(),
+                duration_ms,
+                matched_strategy: resolved.strategy,
+                matched_selector: resolved.selector,
+                x: resolved.center_x,
+                y: resolved.center_y,
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn drag_locator<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        source: &'life1 SemanticLocator,
+        target: &'life2 SemanticLocator,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let src = self.resolve_locator_internal(source, true, false).await?;
+            let dst = self.resolve_locator_internal(target, true, false).await?;
+            let (Some(fx), Some(fy), Some(tx), Some(ty)) =
+                (src.center_x, src.center_y, dst.center_x, dst.center_y)
+            else {
+                return Err(BotBrowserError::Cdp(
+                    "drag_locator could not resolve bounding coordinates".to_string(),
+                ));
+            };
+            let js = build_wk_drag_coords_js(fx, fy, tx, ty);
+            let _ = self.eval_js(&js).await?;
+            let duration_ms = self.record_op(
+                "drag_locator",
+                format!("{} -> {}", source.display_label(), target.display_label()),
+                started,
+                true,
+                None,
+            );
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "drag_locator".to_string(),
+                duration_ms,
+                matched_strategy: dst.strategy,
+                matched_selector: dst.selector,
+                x: Some(tx),
+                y: Some(ty),
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn drag_coords<'life0, 'async_trait>(
+        &'life0 self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            if !from_x.is_finite() || !from_y.is_finite() || !to_x.is_finite() || !to_y.is_finite()
+            {
+                return Err(BotBrowserError::Cdp(
+                    "drag_coords requires finite coordinates".to_string(),
+                ));
+            }
+            let js = build_wk_drag_coords_js(from_x, from_y, to_x, to_y);
+            let _ = self.eval_js(&js).await?;
+            let duration_ms = self.record_op(
+                "drag_coords",
+                format!("({from_x},{from_y})->({to_x},{to_y})"),
+                started,
+                true,
+                None,
+            );
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "drag_coords".to_string(),
+                duration_ms,
+                matched_strategy: Some("coords".to_string()),
+                matched_selector: None,
+                x: Some(to_x),
+                y: Some(to_y),
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn paste_rich_text<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        text: &'life2 str,
+        html: Option<&'life3 str>,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            if is_sensitive_locator_hint(locator) {
+                return Err(BotBrowserError::Cdp(format!(
+                    "refusing paste_rich_text into sensitive locator ({label})"
+                )));
+            }
+            let js = build_wk_paste_rich_text_js(locator, text, html)?;
+            let val = self.eval_js(&js).await?;
+            let resolved: ResolvedWkLocator = parse_wk_json_value(val, "paste_rich_text")?;
+            if !resolved.found {
+                return Err(BotBrowserError::LocatorNotFound(label));
+            }
+            if resolved.refused_sensitive || resolved.is_sensitive {
+                return Err(BotBrowserError::Cdp(format!(
+                    "refusing paste_rich_text into sensitive element ({label})"
+                )));
+            }
+            if !resolved.acted {
+                return Err(BotBrowserError::Cdp(format!(
+                    "paste_rich_text could not paste into ({label})"
+                )));
+            }
+            let duration_ms = self.record_op("paste_rich_text", &label, started, true, None);
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "paste_rich_text".to_string(),
+                duration_ms,
+                matched_strategy: resolved.strategy,
+                matched_selector: resolved.selector,
+                x: resolved.center_x,
+                y: resolved.center_y,
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn stop_loading_and_probe<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> WkBoxFuture<'async_trait, Result<NavigationRecoveryReport, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            let id = self.shared.id;
+            let shared_clone = Arc::clone(&self.shared);
+            let (tx, rx) = oneshot::channel::<()>();
+            run_on_main_thread(move || {
+                if shared_clone.alive.load(Ordering::Acquire) {
+                    WEBVIEW_REGISTRY.with(|reg| {
+                        if let Some(handles) = reg.borrow().get(&id) {
+                            if !handles.webview.is_null() {
+                                unsafe {
+                                    let _: () = msg_send![handles.webview, stopLoading];
+                                }
+                            }
+                        }
+                    });
+                }
+                shared_clone.is_loading.store(false, Ordering::Release);
+                let _ = tx.send(());
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+            let url = self.current_url().await.unwrap_or_default();
+            let committed = !url.trim().is_empty() && !url.eq_ignore_ascii_case("about:blank");
+            Ok(NavigationRecoveryReport {
+                committed,
+                stopped: true,
+                current_url: url,
+            })
+        })
+    }
+
+    fn evaluate_readonly_isolated<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        expression: &'life1 str,
+    ) -> WkBoxFuture<'async_trait, Result<ReadOnlyEvalResult, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            let wrapped = bot_browser::readonly_eval::build_readonly_proxy_eval_js(expression)?;
+            let body = format!("return ({wrapped});");
+            let raw = match call_async_js_with_shared(&self.shared, &body, true).await {
+                Ok(v) => v,
+                Err(_) => eval_js_with_shared(&self.shared, &wrapped).await?,
+            };
+            bot_browser::readonly_eval::parse_and_sanitize_readonly_eval(raw)
+        })
+    }
+
+    fn page_fetch<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        url: &'life1 str,
+        method: &'life2 str,
+        headers: &'life3 HashMap<String, String>,
+        body: Option<&'life4 str>,
+    ) -> WkBoxFuture<'async_trait, Result<PageFetchResponse, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let trimmed = url.trim();
+            let allow_file = self.shared.allow_file_urls.load(Ordering::Acquire);
+            validate_wk_navigation_url(trimmed, allow_file)?;
+            let policy = self.origin_policy.read().clone();
+            let allows = self.session_allowed_origins.read().clone();
+            let active_url = self.shared.current_url.read().clone();
+            let src_opt = (!active_url.trim().is_empty()).then_some(active_url.as_str());
+            evaluate_wk_page_fetch_origin_policy(trimmed, src_opt, policy.as_ref(), &allows)?;
+            let async_body =
+                build_wk_page_fetch_async_body(trimmed, method, headers, body, 64 * 1024)?;
+            let raw = call_async_js_with_shared(&self.shared, &async_body, false).await?;
+            let resp: PageFetchResponse = parse_wk_json_value(raw, "page_fetch")?;
+            let final_url = resp.url.trim();
+            if final_url.is_empty() {
+                let err = BotBrowserError::OriginDenied {
+                    code: "missing_final_url".to_string(),
+                    reason: "page_fetch response omitted authoritative final URL".to_string(),
+                };
+                self.record_op("page_fetch", trimmed, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            if let Err(err) = validate_wk_navigation_url(final_url, allow_file)
+                .and_then(|_| {
+                    evaluate_wk_page_fetch_origin_policy(
+                        final_url,
+                        src_opt,
+                        policy.as_ref(),
+                        &allows,
+                    )
+                })
+            {
+                self.record_op("page_fetch", final_url, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            self.record_op("page_fetch", trimmed, started, resp.ok, None);
+            Ok(resp)
+        })
+    }
+
+    fn wait_for_locator_state<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        state: WaitElementState,
+        timeout_ms: u64,
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if state == WaitElementState::Visible {
+                return self.wait_for_locator(locator, timeout_ms).await;
+            }
+            let started = Instant::now();
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(timeout_ms.max(1)));
+            loop {
+                let probe = self.resolve_locator_internal(locator, false, false).await;
+                let satisfied = match (state, &probe) {
+                    (WaitElementState::Attached, Ok(_)) => true,
+                    (WaitElementState::Detached, Err(BotBrowserError::LocatorNotFound(_))) => true,
+                    (WaitElementState::Hidden, Ok(r)) => !r.visible,
+                    (WaitElementState::Hidden, Err(BotBrowserError::LocatorNotFound(_))) => true,
+                    (WaitElementState::Visible, Ok(r)) => r.visible,
+                    _ => false,
+                };
+                if satisfied {
+                    let (strategy, selector, cx, cy) = match probe {
+                        Ok(r) => (r.strategy, r.selector, r.center_x, r.center_y),
+                        Err(_) => (None, None, None, None),
+                    };
+                    let duration_ms =
+                        self.record_op("wait_for_locator_state", &label, started, true, None);
+                    return Ok(ActionOutcome {
+                        ok: true,
+                        operation: "wait_for_locator_state".to_string(),
+                        duration_ms,
+                        matched_strategy: strategy,
+                        matched_selector: selector,
+                        x: cx,
+                        y: cy,
+                        extracted_text: None,
+                    });
+                }
+                if let Err(err) = probe {
+                    if !matches!(err, BotBrowserError::LocatorNotFound(_)) {
+                        return Err(err);
+                    }
+                }
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    return Err(BotBrowserError::LocatorNotFound(format!(
+                        "timed out after {timeout_ms}ms waiting for {label} to reach state {state:?}"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    }
+
+    fn wait_for_function<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        expression: &'life1 str,
+        timeout_ms: u64,
+        polling_ms: u64,
+    ) -> WkBoxFuture<'async_trait, Result<ReadOnlyEvalResult, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            let poll = Duration::from_millis(polling_ms.clamp(25, 2_000));
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(timeout_ms.max(1)));
+            loop {
+                let res = self.evaluate_readonly_isolated(expression).await?;
+                let truthy = match &res.value {
+                    Value::Null => false,
+                    Value::Bool(b) => *b,
+                    Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+                    Value::String(s) => !s.is_empty(),
+                    Value::Array(_) | Value::Object(_) => true,
+                };
+                if truthy {
+                    return Ok(res);
+                }
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    return Err(BotBrowserError::SidecarTimeout {
+                        method: "wait_for_function".to_string(),
+                        timeout_ms,
+                    });
+                }
+                tokio::time::sleep(poll).await;
+            }
+        })
+    }
+
+    fn wait_for_url_match<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        pattern: &'life1 str,
+        timeout_ms: u64,
+    ) -> WkBoxFuture<'async_trait, Result<String, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(timeout_ms.max(1)));
+            loop {
+                let cur = self.current_url().await.unwrap_or_default();
+                if url_matches_pattern(&cur, pattern)? {
+                    return Ok(cur);
+                }
+                let Some(d) = deadline else {
+                    return Err(BotBrowserError::SidecarTimeout {
+                        method: "wait_for_url_match".to_string(),
+                        timeout_ms,
+                    });
+                };
+                let now = tokio::time::Instant::now();
+                if now >= d {
+                    return Err(BotBrowserError::SidecarTimeout {
+                        method: "wait_for_url_match".to_string(),
+                        timeout_ms,
+                    });
+                }
+                let step = (d - now).min(Duration::from_millis(120));
+                let notified = self.shared.nav_notify.notified();
+                let _ = tokio::time::timeout(step, notified).await;
+            }
+        })
+    }
+
+    fn intercept_unexpected_file_chooser<'life0, 'async_trait>(
+        &'life0 self,
+        enabled: bool,
+    ) -> WkBoxFuture<'async_trait, Result<(), BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            if let Ok(mut q) = self.shared.file_chooser_queue.lock() {
+                q.set_intercept_enabled(enabled);
+            }
+            Ok(())
+        })
+    }
+
+    fn wait_for_file_chooser<'life0, 'async_trait>(
+        &'life0 self,
+        timeout_ms: u64,
+    ) -> WkBoxFuture<'async_trait, Result<FileChooserEvent, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            if let Ok(mut q) = self.shared.file_chooser_queue.lock() {
+                q.set_intercept_enabled(true);
+                if let Some(ev) = q.peek_latest_event() {
+                    return Ok(ev);
+                }
+            }
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(timeout_ms.max(1)));
+            loop {
+                let notified = self.shared.file_chooser_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Ok(q) = self.shared.file_chooser_queue.lock() {
+                    if let Some(ev) = q.peek_latest_event() {
+                        return Ok(ev);
+                    }
+                }
+                let Some(d) = deadline else {
+                    return Err(BotBrowserError::SidecarTimeout {
+                        method: "wait_for_file_chooser".to_string(),
+                        timeout_ms,
+                    });
+                };
+                let now = tokio::time::Instant::now();
+                if now >= d {
+                    return Err(BotBrowserError::SidecarTimeout {
+                        method: "wait_for_file_chooser".to_string(),
+                        timeout_ms,
+                    });
+                }
+                let _ = tokio::time::timeout((d - now).min(Duration::from_millis(150)), notified).await;
+            }
+        })
+    }
+
+    fn set_file_chooser_files<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        backend_node_id: i64,
+        verified_paths: &'life1 [PathBuf],
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let popped = self
+                .shared
+                .file_chooser_queue
+                .lock()
+                .ok()
+                .and_then(|mut q| q.take_by_node_id(backend_node_id));
+            let Some((_, mut handle)) = popped else {
+                return Err(BotBrowserError::Cdp(
+                    "No intercepted WKWebView file chooser pending".to_string(),
+                ));
+            };
+            let paths_owned = verified_paths.to_vec();
+            let (tx, rx) = oneshot::channel::<()>();
+            run_on_main_thread(move || {
+                unsafe {
+                    handle.complete_on_main_thread(Some(&paths_owned));
+                }
+                let _ = tx.send(());
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+            let duration_ms = self.record_op(
+                "set_file_chooser_files",
+                format!("{} file(s)", verified_paths.len()),
+                started,
+                true,
+                None,
+            );
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "set_file_chooser_files".to_string(),
+                duration_ms,
+                matched_strategy: Some("wk_open_panel".to_string()),
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn upload_sandboxed_files<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        verified_paths: &'life2 [PathBuf],
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            if verified_paths.is_empty() {
+                return Err(BotBrowserError::Cdp(
+                    "upload_sandboxed_files requires at least one verified path".to_string(),
+                ));
+            }
+            if let Ok(drop_js) = build_wk_drop_files_js(locator, verified_paths) {
+                if let Ok(val) = self.eval_js(&drop_js).await {
+                    if let Ok(resolved) = parse_wk_json_value::<ResolvedWkLocator>(val, "upload_sandboxed_files") {
+                        if resolved.found && resolved.acted {
+                            let duration_ms =
+                                self.record_op("upload_sandboxed_files", &label, started, true, None);
+                            return Ok(ActionOutcome {
+                                ok: true,
+                                operation: "upload_sandboxed_files".to_string(),
+                                duration_ms,
+                                matched_strategy: resolved.strategy,
+                                matched_selector: resolved.selector,
+                                x: resolved.center_x,
+                                y: resolved.center_y,
+                                extracted_text: None,
+                            });
+                        }
+                    }
+                }
+            }
+            // Fallback for large files (>16 MiB) or indirect button triggers: pre-arm NSOpenPanel
+            // completion with verified NSURLs and click the upload trigger!
+            if let Ok(mut q) = self.shared.file_chooser_queue.lock() {
+                q.arm_next_paths(verified_paths.to_vec());
+            }
+            let click_res = self.click_locator(locator).await;
+            if click_res.is_err() {
+                if let Ok(mut q) = self.shared.file_chooser_queue.lock() {
+                    let _ = q.take_armed_paths();
+                }
+            }
+            click_res
+        })
+    }
+
+    fn drop_sandboxed_files<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        verified_paths: &'life2 [PathBuf],
+    ) -> WkBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            let label = locator.display_label();
+            self.ensure_alive()?;
+            let js = build_wk_drop_files_js(locator, verified_paths)?;
+            let val = self.eval_js(&js).await?;
+            let resolved: ResolvedWkLocator = parse_wk_json_value(val, "drop_sandboxed_files")?;
+            if !resolved.found || !resolved.acted {
+                return Err(BotBrowserError::LocatorNotFound(label));
+            }
+            let duration_ms = self.record_op("drop_sandboxed_files", &label, started, true, None);
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "drop_sandboxed_files".to_string(),
+                duration_ms,
+                matched_strategy: resolved.strategy,
+                matched_selector: resolved.selector,
+                x: resolved.center_x,
+                y: resolved.center_y,
+                extracted_text: None,
+            })
+        })
+    }
+
+    fn trigger_browser_download<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        url: &'life1 str,
+        suggested_filename: Option<&'life2 str>,
+    ) -> WkBoxFuture<'async_trait, Result<(), BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let trimmed = url.trim();
+            if !browser_policy::download_url_allowed(trimmed) {
+                return Err(BotBrowserError::InvalidOrigin(format!(
+                    "download URL is not allowed: {trimmed}"
+                )));
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                let policy = self.origin_policy.read().clone();
+                let allows = self.session_allowed_origins.read().clone();
+                let active_url = self.shared.current_url.read().clone();
+                let src_opt = (!active_url.trim().is_empty()).then_some(active_url.as_str());
+                evaluate_wk_page_fetch_origin_policy(trimmed, src_opt, policy.as_ref(), &allows)?;
+            }
+            self.shared
+                .last_action_started_ms
+                .store(Utc::now().timestamp_millis(), Ordering::Release);
+            let js = build_wk_trigger_download_js(trimmed, suggested_filename)?;
+            let _ = self.eval_js(&js).await?;
+            self.record_op("trigger_browser_download", trimmed, started, true, None);
+            Ok(())
+        })
+    }
+
+    fn wait_for_download<'life0, 'async_trait>(
+        &'life0 self,
+        timeout_ms: u64,
+    ) -> WkBoxFuture<'async_trait, Result<SandboxDownloadRecord, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let started = Instant::now();
+            self.ensure_alive()?;
+            let now_ms = Utc::now().timestamp_millis();
+            let last_action_ms = self.shared.last_action_started_ms.load(Ordering::Acquire);
+            let recency_cutoff_ms = Some(last_action_ms.max(now_ms.saturating_sub(2_500)));
+
+            let (baseline_completed, baseline_failed, initial_progress_ms) = {
+                let guard = self
+                    .shared
+                    .download_tracker
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(rec) = guard.find_new_completed(&std::collections::HashSet::new(), recency_cutoff_ms) {
+                    self.record_op("wait_for_download", &rec.file_name, started, true, None);
+                    return Ok(rec);
+                }
+                (
+                    guard.snapshot_completed_ids(),
+                    guard.snapshot_failed_ids(),
+                    guard.last_progress_at_ms(),
+                )
+            };
+
+            let stall_window = Duration::from_millis(timeout_ms.max(1));
+            let hard_ceiling = tokio::time::Instant::now()
+                + Duration::from_millis(timeout_ms.saturating_mul(3).clamp(30_000, 300_000));
+            let mut stall_deadline = tokio::time::Instant::now() + stall_window;
+            let mut last_seen_progress_ms = initial_progress_ms;
+
+            loop {
+                let notified = self.shared.downloads_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if !self.shared.alive.load(Ordering::Acquire) {
+                    return Err(BotBrowserError::Cdp(
+                        "WKWebView closed while waiting for download".to_string(),
+                    ));
+                }
+
+                {
+                    let guard = self
+                        .shared
+                        .download_tracker
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(rec) = guard.find_new_completed(&baseline_completed, None) {
+                        self.record_op("wait_for_download", &rec.file_name, started, true, None);
+                        return Ok(rec);
+                    }
+                    if let Some(err_msg) = guard.find_new_failed(&baseline_failed) {
+                        let err = BotBrowserError::Cdp(format!("WKWebView download failed: {err_msg}"));
+                        self.record_op("wait_for_download", "failed", started, false, Some(err.to_string()));
+                        return Err(err);
+                    }
+                    let prog_ms = guard.last_progress_at_ms();
+                    if guard.has_in_progress() && prog_ms > last_seen_progress_ms {
+                        last_seen_progress_ms = prog_ms;
+                        stall_deadline = (tokio::time::Instant::now() + stall_window).min(hard_ceiling);
+                    }
+                }
+
+                let now = tokio::time::Instant::now();
+                let effective_deadline = stall_deadline.min(hard_ceiling);
+                if now >= effective_deadline {
+                    let err = BotBrowserError::SidecarTimeout {
+                        method: "wait_for_download".to_string(),
+                        timeout_ms,
+                    };
+                    self.record_op("wait_for_download", "timeout", started, false, Some(err.to_string()));
+                    return Err(err);
+                }
+                let step = (effective_deadline - now).min(Duration::from_millis(150));
+                let _ = tokio::time::timeout(step, notified).await;
+            }
+        })
+    }
+
+    fn wait_for_popup<'life0, 'async_trait>(
+        &'life0 self,
+        timeout_ms: u64,
+    ) -> WkBoxFuture<'async_trait, Result<PopupEvent, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.ensure_alive()?;
+            let cutoff_ms = Utc::now().timestamp_millis().saturating_sub(1_000);
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(timeout_ms.max(1)));
+            loop {
+                let notified = self.shared.popup_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Ok(mut pq) = self.shared.popup_queue.lock() {
+                    if let Some(ev) = pq.pop_since(cutoff_ms) {
+                        return Ok(ev);
+                    }
+                }
+                let Some(d) = deadline else {
+                    return Err(BotBrowserError::SidecarTimeout {
+                        method: "wait_for_popup".to_string(),
+                        timeout_ms,
+                    });
+                };
+                let now = tokio::time::Instant::now();
+                if now >= d {
+                    return Err(BotBrowserError::SidecarTimeout {
+                        method: "wait_for_popup".to_string(),
+                        timeout_ms,
+                    });
+                }
+                let _ = tokio::time::timeout((d - now).min(Duration::from_millis(150)), notified).await;
+            }
+        })
+    }
+
+    fn active_js_dialog(&self) -> Option<JsDialogState> {
+        let q = self.shared.pending_dialogs.lock().ok()?;
+        let info = q.peek_active()?;
+        Some(JsDialogState {
+            dialog_type: info.kind.as_str().to_string(),
+            message: info.message.clone(),
+            url: Some(self.shared.current_url.read().clone()),
+            default_prompt: info.default_text.clone(),
+            has_browser_handler: true,
+            opened_at_ms: Utc::now().timestamp_millis(),
+        })
+    }
+
+    fn take_recent_popups(&self) -> Vec<PopupEvent> {
+        self.shared
+            .popup_queue
+            .lock()
+            .map(|mut pq| pq.drain_all())
+            .unwrap_or_default()
+    }
+
     fn close<'life0, 'async_trait>(
         &'life0 self,
     ) -> WkBoxFuture<'async_trait, Result<(), BotBrowserError>>
@@ -10731,6 +12377,9 @@ impl BrowserSessionBackend for WkWebViewBackend {
             self.shared.alive.store(false, Ordering::Release);
             self.shared.ai_controlling.store(false, Ordering::Release);
             self.shared.nav_notify.notify_waiters();
+            self.shared.downloads_notify.notify_waiters();
+            self.shared.popup_notify.notify_waiters();
+            self.shared.file_chooser_notify.notify_waiters();
             let pending = {
                 let mut q = self
                     .shared
@@ -10739,11 +12388,24 @@ impl BrowserSessionBackend for WkWebViewBackend {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 q.drain_all()
             };
-            if !pending.is_empty() {
+            let pending_choosers = {
+                let mut q = self
+                    .shared
+                    .file_chooser_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.drain_all()
+            };
+            if !pending.is_empty() || !pending_choosers.is_empty() {
                 run_on_main_thread(move || {
                     for (_, mut handle) in pending {
                         unsafe {
                             handle.complete_on_main_thread(false, None);
+                        }
+                    }
+                    for (_, mut handle) in pending_choosers {
+                        unsafe {
+                            handle.complete_on_main_thread(None);
                         }
                     }
                 });

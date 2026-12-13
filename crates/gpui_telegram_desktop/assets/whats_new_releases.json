@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.63.3",
+    "date": "2026-12-13",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面修复 Fabushi 内置浏览器在线视频无法播放的问题（独立 CEF 156 升级至 `156.0.26.16` / `ENGINE_REVISION = 16`）：修复反检测延迟 `Runtime.enable` 模式下 `media_gate` 与 `notification_gate` 绑定跨导航丢失导致视频降级检测失效的根因，增强深层 Shadow DOM（深度 10）、同源 iframe、MSE（`MediaSource.isTypeSupported`）与无后缀签名 CDN / `blob:` 视频地址识别；在 macOS 非隔离指纹标签页检测到 H.264/MP4 视频时自动按标签页无缝切换至原生 WebKit 硬件解码播放（切换其他标签页不再回弹至 CEF），同时保留带 Cookie 与 `Referer` 校验的「下载并播放」与「原生引擎播放」交互条。",
+            "彻底修复 AI 代理操控内置浏览器时的工具超时与域名白名单审批冲突：审批或人工接管等待期间自动暂停工具执行超时计时（不再在 90 秒提前取消 180 秒域名审批），支持已打开用户标签页来源自动继承、同站配套下载域名策略（如批准 `gemini.google.com` 后自动放行配套的 `contribution.usercontent.google.com` 下载，同时严格维持黑名单/SSRF/危险文件拦截），并修复 `OriginApprovalRequired` 审批恢复与错误提示。",
+            "全面升级内置浏览器下载与代理自动化全链路：`browser_download` 上限提升至 256 MiB 并改用 180 秒专用流式下载通道（每跳重定向前复检 SSRF 与来源策略），新增原子级「点击并下载」及 `blob:` / `data:` / 需登录态资源的浏览器上下文下载回退；修复 CEF 与 macOS `WKWebView` 的 `wait_for_download`、隐藏 `<iframe>` 及 `window.open` 弹窗下载、多标签页切换归属、桌面端 `SingleFlightNavBackend` 方法转发缺失与 `WkWebViewBackend` 全套自动化能力对齐，并在页面快照中补全深层 Shadow DOM、悬停显隐按钮、`<video>`/`<audio>` 诊断信息与 CEF `Network.enable` 网络空闲追踪。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed built-in browser inline video playback across both standalone CEF 156 (`156.0.26.16` / `ENGINE_REVISION = 16`) and macOS Native `WKWebView`: fixed deferred-`Runtime.enable` navigation binding loss in `media_gate` and `notification_gate`, expanded detection across deep Shadow DOM (depth 10), same-origin iframes, MSE (`MediaSource.isTypeSupported`), and extensionless signed CDN / `blob:` video URLs, added seamless per-tab macOS auto-switching to hardware-accelerated native WebKit for non-fingerprint H.264/MP4 video tabs (preventing CEF snap-back on tab switches), and preserved authenticated cookie + `Referer` fallback downloads.",
+            "Fixed AI agent browser automation deadlocks between tool execution timeouts and human domain-approval / takeover prompts: execution timeouts now pause while waiting on user approval (preventing premature cancellation of 180s approvals at 90s), already-open user tabs seed session origin approval safely, first-party companion download hosts (e.g., `contribution.usercontent.google.com` when `gemini.google.com` is approved) are permitted without weakening blocklists, SSRF, or dangerous-file guards, and domain-approval bar errors now surface visibly.",
+            "Overhauled end-to-end browser downloads and agent automation across CEF and `WKWebView`: upgraded `browser_download` to 256 MiB streaming with a dedicated 180s transfer client, per-hop redirect policy checks, atomic click-and-download, and authenticated / `blob:` / `data:` browser-context download fallback; fixed `wait_for_download`, hidden-`<iframe>` and `window.open` popup downloads, active multi-tab routing, `SingleFlightNavBackend` forwarding gaps, and full `WkWebViewBackend` automation parity, while enriching snapshots with deep Shadow DOM traversal, hover-reveal controls, `<video>`/`<audio>` diagnostics, and CEF `Network.enable` inflight tracking."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.63.2",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.2",

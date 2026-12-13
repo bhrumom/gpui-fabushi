@@ -136,6 +136,11 @@ pub struct TabPrompts {
     /// `--disable-popup-blocking`). Set only by the person's click/key; the agent's `Input.*` clears
     /// it, so a page cannot open a tab off the agent's input (official `window-open.ts:78-80,106`).
     pub popup_credit: AtomicBool,
+    /// Dedicated one-shot pop-up credit armed strictly on trusted host CDP mouse clicks
+    /// (`Input.dispatchMouseEvent` `mousePressed`/`mouseReleased`, NEVER `Runtime.evaluate`) so
+    /// Bot clicks on `<a target="_blank">` / `window.open` download links emit `PopupOpen` while
+    /// keeping `frame_guard`, `MAX_POPUP_URL_BYTES`, and host origin policy fully enforced.
+    pub agent_popup_credit: AtomicBool,
     /// Set by the agent's `Input.*`, cleared by the person's next press or key: until then the page
     /// gets no native context menu (official `chromium.ts:2500-2501`, `nativeMenu`).
     pub menu_suppressed: AtomicBool,
@@ -237,19 +242,41 @@ impl TabPrompts {
         true
     }
 
-    /// The agent sent the page input: no pop-up and no native menu off it until the person's own press or key.
+    /// The agent sent non-click input (`mouseMoved`, `mouseWheel`, keys, drag/drop): clears both
+    /// human and agent pop-up credits and suppresses native menus until the person's next input.
     pub fn agent_input(&self) {
         self.popup_credit.store(false, Ordering::Release);
+        self.agent_popup_credit.store(false, Ordering::Release);
         self.menu_suppressed.store(true, Ordering::Release);
     }
 
-    /// Any agent command on the page: a person's earlier click no longer opens a pop-up off what the
-    /// agent's script or upload makes the page do; `input` also suppresses the native menu.
+    /// Trusted host CDP mouse click (`Input.dispatchMouseEvent` `mousePressed`/`mouseReleased`):
+    /// clears human `popup_credit`, suppresses native menus, and arms the one-shot
+    /// `agent_popup_credit` so `<a target="_blank">` / `window.open` download links can proceed
+    /// through `frame_guard` + host origin policy.
+    pub fn agent_mouse_click_input(&self) {
+        self.popup_credit.store(false, Ordering::Release);
+        self.agent_popup_credit.store(true, Ordering::Release);
+        self.menu_suppressed.store(true, Ordering::Release);
+    }
+
+    /// Consumes either the person's one-shot `popup_credit` or a trusted agent click's one-shot
+    /// `agent_popup_credit`, draining both atomically so one gesture never yields two popups.
+    pub fn consume_popup_credit(&self) -> bool {
+        let human = self.popup_credit.swap(false, Ordering::AcqRel);
+        let agent = self.agent_popup_credit.swap(false, Ordering::AcqRel);
+        human || agent
+    }
+
+    /// Any agent command on the page: a person's earlier click (or prior agent click) no longer
+    /// opens a pop-up off what the agent's script or upload makes the page do; `input` also
+    /// suppresses the native menu.
     pub fn agent_command(&self, input: bool) {
         if input {
             self.agent_input();
         } else {
             self.popup_credit.store(false, Ordering::Release);
+            self.agent_popup_credit.store(false, Ordering::Release);
         }
     }
 
@@ -1064,11 +1091,12 @@ wrap_life_span_handler! {
                 }
                 return 1;
             }
-            // A gesture opens one pop-up; a page that opens more from the same click gets the
-            // "Pop-up blocked" notice for the rest.
-            if user_gesture != 0 && self.prompts.popup_credit.swap(false, Ordering::AcqRel) {
+            // A gesture (or trusted agent mouse click) opens one pop-up; a page that opens more
+            // from the same click gets the "Pop-up blocked" notice for the rest.
+            if user_gesture != 0 && self.prompts.consume_popup_credit() {
                 let disp = *target_disposition.as_ref();
                 let background = disp == sys::cef_window_open_disposition_t::CEF_WOD_NEW_BACKGROUND_TAB;
+                let opener_agent_driven = self.prompts.agent_driven.load(Ordering::Acquire);
                 let wants_opener = no_javascript_access.as_deref().copied().unwrap_or(0) == 0
                     || disp == sys::cef_window_open_disposition_t::CEF_WOD_NEW_POPUP;
                 if wants_opener
@@ -1078,6 +1106,7 @@ wrap_life_span_handler! {
                         view_state,
                         url.clone(),
                         background,
+                        opener_agent_driven,
                         window_info,
                         client,
                         settings,
@@ -1825,5 +1854,32 @@ mod tests {
         assert!(prompts.agent_owns_dialogs());
         prompts.user_reclaimed.store(true, Ordering::Release);
         assert!(!prompts.agent_owns_dialogs());
+    }
+
+    #[test]
+    fn agent_popup_credit_is_one_shot_and_cleared_by_non_click_commands() {
+        let prompts = TabPrompts::default();
+        prompts.open_as(true, false);
+        assert!(!prompts.consume_popup_credit());
+
+        // Trusted agent mouse click arms exactly one credit.
+        prompts.agent_mouse_click_input();
+        assert!(prompts.consume_popup_credit());
+        assert!(!prompts.consume_popup_credit());
+
+        // Non-click agent command (`Runtime.evaluate`) MUST clear any unused agent click credit.
+        prompts.agent_mouse_click_input();
+        prompts.agent_command(false);
+        assert!(!prompts.consume_popup_credit());
+
+        // Non-click input (`mouseMoved`/`mouseWheel`/keys) MUST also clear agent click credit.
+        prompts.agent_mouse_click_input();
+        prompts.agent_input();
+        assert!(!prompts.consume_popup_credit());
+
+        // Human click credit still works independently and consumes once.
+        prompts.popup_credit.store(true, Ordering::Release);
+        assert!(prompts.consume_popup_credit());
+        assert!(!prompts.consume_popup_credit());
     }
 }

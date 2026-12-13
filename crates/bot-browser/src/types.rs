@@ -708,6 +708,48 @@ pub struct BrowserDownloadedFile {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrowserMediaElementInfo {
+    #[serde(default)]
+    pub ref_id: Option<String>,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub src: String,
+    #[serde(default)]
+    pub current_src: String,
+    #[serde(default)]
+    pub ready_state: u8,
+    #[serde(default)]
+    pub network_state: u8,
+    #[serde(default)]
+    pub error_code: Option<u8>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub video_width: u32,
+    #[serde(default)]
+    pub video_height: u32,
+    #[serde(default)]
+    pub in_shadow_dom: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserUnsupportedVideoInfo {
+    #[serde(default)]
+    pub src: String,
+    #[serde(default)]
+    pub page_url: String,
+    #[serde(default)]
+    pub codec_hint: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct BrowserSnapshot {
     pub url: String,
@@ -736,6 +778,10 @@ pub struct BrowserSnapshot {
     pub viewport_overflow_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_elements: Vec<BrowserMediaElementInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_video: Option<BrowserUnsupportedVideoInfo>,
 }
 
 impl BrowserSnapshot {
@@ -761,6 +807,22 @@ impl BrowserSnapshot {
     pub fn render_untrusted_fenced_payload(&self) -> String {
         let mut sanitized = self.clone();
         sanitized.url = crate::host_facts::redact_sensitive_url(&self.url);
+        for media in &mut sanitized.media_elements {
+            if !media.src.is_empty() {
+                media.src = crate::host_facts::redact_sensitive_url(&media.src);
+            }
+            if !media.current_src.is_empty() {
+                media.current_src = crate::host_facts::redact_sensitive_url(&media.current_src);
+            }
+        }
+        if let Some(ref mut uv) = sanitized.unsupported_video {
+            if !uv.src.is_empty() {
+                uv.src = crate::host_facts::redact_sensitive_url(&uv.src);
+            }
+            if !uv.page_url.is_empty() {
+                uv.page_url = crate::host_facts::redact_sensitive_url(&uv.page_url);
+            }
+        }
         let body = serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| {
             format!(
                 "url={}\ntitle={}\ntext={}",

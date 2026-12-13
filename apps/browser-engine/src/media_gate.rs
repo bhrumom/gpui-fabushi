@@ -33,16 +33,66 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
     let answer_json = serde_json::to_string(answer).unwrap_or_else(|_| "\"_a\"".to_owned());
     format!(
         r#"(() => {{
-  const gate = globalThis[{binding_json}]
-  if (typeof gate !== "function") return
-  delete globalThis[{binding_json}]
+  const guardSym = Symbol.for({answer_json})
+  if (globalThis[guardSym]) return
+  try {{ Object.defineProperty(globalThis, guardSym, {{ value: 1 }}) }} catch (_) {{}}
   const reflectConstruct = Reflect.construct
   const WeakRefCtor = typeof WeakRef === "function" ? WeakRef : null
   const WeakSetCtor = typeof WeakSet === "function" ? WeakSet : null
+  const WeakMapCtor = typeof WeakMap === "function" ? WeakMap : null
   const MediaCtor = typeof HTMLMediaElement === "function" ? HTMLMediaElement : null
   const nowFn = Date.now
   const setTimer = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout.bind(globalThis) : null
   const clearTimer = typeof globalThis.clearTimeout === "function" ? globalThis.clearTimeout.bind(globalThis) : null
+  let gate = typeof globalThis[{binding_json}] === "function" ? globalThis[{binding_json}] : null
+  if (gate) {{
+    try {{ delete globalThis[{binding_json}] }} catch (_) {{}}
+  }}
+  const pendingCalls = []
+  const flushPending = (fn) => {{
+    while (pendingCalls.length > 0) {{
+      const msg = pendingCalls.shift()
+      try {{ fn(msg) }} catch (_) {{}}
+    }}
+  }}
+  const takeGate = () => {{
+    if (typeof gate === "function") return gate
+    const late = globalThis[{binding_json}]
+    if (typeof late === "function") {{
+      gate = late
+      try {{ delete globalThis[{binding_json}] }} catch (_) {{}}
+      return gate
+    }}
+    return null
+  }}
+  let flushTimerLate = null
+  let flushAttempts = 0
+  const scheduleLateFlush = () => {{
+    if (flushTimerLate !== null || !setTimer) return
+    flushTimerLate = setTimer(() => {{
+      flushTimerLate = null
+      const fn = takeGate()
+      if (fn) {{
+        flushAttempts = 0
+        flushPending(fn)
+      }} else if (pendingCalls.length > 0 && flushAttempts < 25) {{
+        flushAttempts++
+        scheduleLateFlush()
+      }}
+    }}, 80)
+  }}
+  const sendGate = (payload) => {{
+    const fn = takeGate()
+    if (fn) {{
+      flushPending(fn)
+      try {{ fn(payload) }} catch (_) {{}}
+      return true
+    }}
+    if (pendingCalls.length >= 32) pendingCalls.shift()
+    pendingCalls.push(payload)
+    scheduleLateFlush()
+    return false
+  }}
   const proto = globalThis.MediaDevices && MediaDevices.prototype
   if (proto && !Object.getOwnPropertyDescriptor(globalThis, {answer_json})) {{
     const original = proto.getUserMedia
@@ -62,7 +112,7 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
       return new Promise((resolve) => {{
         const id = ++next
         waiting.set(id, resolve)
-        gate(JSON.stringify({{ id, audio, video }}))
+        sendGate(JSON.stringify({{ id, audio, video }}))
       }}).then((allowed) =>
         allowed ? original.call(this, constraints) : Promise.reject(new DOMException("Permission denied", "NotAllowedError")),
       )
@@ -92,9 +142,7 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
     if (active === lastEmitted) return
     lastEmitted = active
     lastEmitMs = nowFn()
-    try {{
-      gate(active ? '{{"playback":true}}' : '{{"playback":false}}')
-    }} catch (_) {{}}
+    sendGate(active ? '{{"playback":true}}' : '{{"playback":false}}')
   }}
   const scheduleEmit = (active) => {{
     desiredPlayback = active
@@ -187,6 +235,30 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
     }} catch (_) {{}}
     recompute()
   }}
+  // Track shadow roots created via `Element.prototype.attachShadow` so Angular/Lit/Gemini
+  // Web Components (open or closed) never hide `<video>` elements from unsupported-codec detection.
+  const shadowRootMap = WeakMapCtor ? new WeakMapCtor() : null
+  const observedRoots = WeakSetCtor ? new WeakSetCtor() : new Set()
+  let onShadowAttached = null
+  if (typeof Element === "function" && Element.prototype && typeof Element.prototype.attachShadow === "function") {{
+    try {{
+      const origAttachShadow = Element.prototype.attachShadow
+      Object.defineProperty(Element.prototype, "attachShadow", {{
+        value: function attachShadow(init) {{
+          const root = origAttachShadow.call(this, init)
+          try {{
+            if (root && (!this || this.getAttribute?.("data-fabushi-video-overlay") !== "1")) {{
+              if (shadowRootMap) shadowRootMap.set(this, root)
+              if (onShadowAttached) onShadowAttached(root)
+            }}
+          }} catch (_) {{}}
+          return root
+        }},
+        writable: true,
+        configurable: true,
+      }})
+    }} catch (_) {{}}
+  }}
   // Unsupported proprietary H.264/MP4 video fallback (only activates when Chromium lacks H.264).
   let supportsH264 = true
   try {{
@@ -209,6 +281,99 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
     let reposRaf = null
     let layoutListenersAttached = false
     let scanTimer = null
+    let mseFallbackTimer = null
+    let lastMseMime = ""
+
+    const getShadowOf = (el) => {{
+      if (!el) return null
+      try {{
+        if (el.shadowRoot) return el.shadowRoot
+        if (shadowRootMap) return shadowRootMap.get(el) || null
+      }} catch (_) {{}}
+      return null
+    }}
+
+    const isNonEmptyText = (s) => {{
+      return String(s || "").replace(/[\u200B\uFEFF\u00A0\s]+/g, "").length > 0
+    }}
+
+    const isEditableControl = (el) => {{
+      if (!el || el.nodeType !== 1) return false
+      const tag = String(el.tagName || "").toUpperCase()
+      if (tag === "TEXTAREA") return !el.disabled && !el.readOnly
+      if (tag === "INPUT") {{
+        if (el.disabled || el.readOnly) return false
+        const tp = String(el.getAttribute("type") || el.type || "text").toLowerCase()
+        return !["hidden", "checkbox", "radio", "submit", "button", "reset", "file", "image", "range", "color"].includes(tp)
+      }}
+      if (el.isContentEditable) return true
+      const role = String(el.getAttribute && el.getAttribute("role") || "").toLowerCase()
+      return role === "textbox" && el.getAttribute("contenteditable") !== "false"
+    }}
+
+    const hasDirtyValue = (el) => {{
+      if (!isEditableControl(el)) return false
+      try {{
+        const tag = String(el.tagName || "").toUpperCase()
+        if (tag === "INPUT" || tag === "TEXTAREA") {{
+          const val = String(el.value || "")
+          const def = String(el.defaultValue || "")
+          return isNonEmptyText(val) && val !== def
+        }}
+        return isNonEmptyText(el.innerText != null ? el.innerText : el.textContent)
+      }} catch (_) {{
+        return false
+      }}
+    }}
+
+    const detectDirtyEditable = () => {{
+      try {{
+        let ae = document.activeElement
+        let guard = 0
+        while (ae && guard < 12) {{
+          guard++
+          if (hasDirtyValue(ae)) return true
+          const sr = getShadowOf(ae)
+          if (sr && sr.activeElement && sr.activeElement !== ae) {{
+            ae = sr.activeElement
+            continue
+          }}
+          if (ae.tagName === "IFRAME") {{
+            try {{
+              const inner = ae.contentDocument && ae.contentDocument.activeElement
+              if (inner && inner !== ae) {{ ae = inner; continue }}
+            }} catch (_) {{}}
+          }}
+          break
+        }}
+        const sel = 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="file"]), textarea, [contenteditable]:not([contenteditable="false"])'
+        const queue = [document]
+        let visited = 0
+        while (queue.length > 0 && visited < 48) {{
+          visited++
+          const root = queue.shift()
+          if (!root || !root.querySelectorAll) continue
+          const inputs = root.querySelectorAll(sel)
+          for (let i = 0; i < inputs.length && i < 64; i++) {{
+            if (hasDirtyValue(inputs[i])) return true
+          }}
+          const all = root.querySelectorAll("*")
+          const cap = Math.min(all.length, 600)
+          for (let i = 0; i < cap; i++) {{
+            const n = all[i]
+            if (n.getAttribute && n.getAttribute("data-fabushi-video-overlay") === "1") continue
+            const sr = getShadowOf(n)
+            if (sr) queue.push(sr)
+            if (n.tagName === "IFRAME") {{
+              try {{
+                if (n.contentDocument) queue.push(n.contentDocument)
+              }} catch (_) {{}}
+            }}
+          }}
+        }}
+      }} catch (_) {{}}
+      return false
+    }}
 
     const extractVideoMeta = (video) => {{
       let src = ""
@@ -244,17 +409,25 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
       }} catch (_) {{}}
       if (!mime) mime = "video/mp4"
       const page_url = String((globalThis.location && globalThis.location.href) || "").slice(0, 2048)
-      return {{ src: src.slice(0, 4096), filename, mime, page_url }}
+      return {{ src: src.slice(0, 4096), filename, mime, page_url, has_dirty_editable: detectDirtyEditable() }}
     }}
 
-    const isLikelyMp4 = (meta) => {{
+    const isLikelyUnsupportedSrc = (meta) => {{
       const m = (meta.mime || "").toLowerCase()
       const s = (meta.src || "").toLowerCase()
       return (
         m.includes("mp4") ||
         m.includes("avc1") ||
         m.includes("h264") ||
-        /\.mp4([?#]|$)|video%2fmp4|video\/mp4/.test(s)
+        m.includes("hvc1") ||
+        m.includes("hev1") ||
+        m.includes("hevc") ||
+        m.includes("quicktime") ||
+        m.includes("m4v") ||
+        m.includes("mp4a") ||
+        /^blob:/i.test(s) ||
+        /\.(mp4|m4v|mov)([?#]|$)|video%2fmp4|video\/mp4/.test(s) ||
+        /contribution\.usercontent\.google\.com|googleusercontent\.com|googlevideo\.com/.test(s)
       )
     }}
 
@@ -338,23 +511,19 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
         }}
       }}
       if (/^https?:/i.test(src)) {{
-        try {{
-          gate(JSON.stringify({{
-            video_action: mode,
-            src,
-            filename: meta.filename || "video.mp4",
-            hint_only: false,
-          }}))
-        }} catch (_) {{}}
+        sendGate(JSON.stringify({{
+          video_action: mode,
+          src,
+          filename: meta.filename || "video.mp4",
+          hint_only: false,
+        }}))
       }} else if (/^(blob|data):/i.test(src)) {{
-        try {{
-          gate(JSON.stringify({{
-            video_action: mode,
-            src,
-            filename: meta.filename || "video.mp4",
-            hint_only: true,
-          }}))
-        }} catch (_) {{}}
+        sendGate(JSON.stringify({{
+          video_action: mode,
+          src,
+          filename: meta.filename || "video.mp4",
+          hint_only: true,
+        }}))
         const fireBlobClick = () => {{
           try {{
             const a = document.createElement("a")
@@ -459,6 +628,14 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
       scheduleReposition()
     }}
 
+    const emitUnsupportedMeta = (meta) => {{
+      const key = meta.src || meta.page_url
+      if (key && !reportedSrcs.has(key)) {{
+        reportedSrcs.add(key)
+        sendGate(JSON.stringify({{ unsupported_video: meta }}))
+      }}
+    }}
+
     const markUnsupportedVideo = (video, forced) => {{
       if (!video || video.tagName !== "VIDEO" || !video.isConnected) return
       if (video.videoWidth > 0 && video.readyState >= 2) {{
@@ -472,15 +649,9 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
         errCode === 4 ||
         errCode === 3 ||
         (video.networkState === 3 && !!meta.src) ||
-        (video.readyState === 0 && video.videoWidth === 0 && !!meta.src && isLikelyMp4(meta) && video.preload !== "none")
+        (video.readyState === 0 && video.videoWidth === 0 && !!meta.src && isLikelyUnsupportedSrc(meta) && video.preload !== "none")
       if (!unsupported) return
-      const key = meta.src || meta.page_url
-      if (key && !reportedSrcs.has(key)) {{
-        reportedSrcs.add(key)
-        try {{
-          gate(JSON.stringify({{ unsupported_video: meta }}))
-        }} catch (_) {{}}
-      }}
+      emitUnsupportedMeta(meta)
       attachOverlay(video, meta)
     }}
 
@@ -488,15 +659,61 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
       markUnsupportedVideo(video, true)
     }}
 
+    const observeNodeTree = (root) => {{
+      if (!root || observedRoots.has(root) || typeof globalThis.MutationObserver !== "function") return
+      observedRoots.add(root)
+      try {{
+        const mo = new globalThis.MutationObserver((muts) => {{
+          for (let i = 0; i < muts.length; i++) {{
+            const m = muts[i]
+            if (m.type === "attributes" && (m.target.tagName === "VIDEO" || m.target.tagName === "SOURCE")) {{
+              scheduleScan(250)
+              return
+            }}
+            if (m.addedNodes && m.addedNodes.length > 0) {{
+              for (let j = 0; j < m.addedNodes.length; j++) {{
+                const n = m.addedNodes[j]
+                if (n && n.nodeType === 1 && n.getAttribute && n.getAttribute("data-fabushi-video-overlay") === "1") continue
+                if (n && n.nodeType === 1) {{
+                  scheduleScan(350)
+                  return
+                }}
+              }}
+            }}
+          }}
+        }})
+        mo.observe(root, {{ childList: true, subtree: true, attributes: true, attributeFilter: ["src"] }})
+      }} catch (_) {{}}
+    }}
+
+    onShadowAttached = (shadowRoot) => {{
+      observeNodeTree(shadowRoot)
+      scheduleScan(300)
+    }}
+
     const collectVideos = (root, out, depth) => {{
-      if (!root || depth > 5 || out.length >= 24) return
+      if (!root || depth > 10 || out.length >= 32) return
       try {{
         if (root.querySelectorAll) {{
           const vids = root.querySelectorAll("video")
-          for (let i = 0; i < vids.length && out.length < 24; i++) out.push(vids[i])
+          for (let i = 0; i < vids.length && out.length < 32; i++) out.push(vids[i])
           const all = root.querySelectorAll("*")
-          for (let i = 0; i < all.length && out.length < 24; i++) {{
-            if (all[i].shadowRoot) collectVideos(all[i].shadowRoot, out, depth + 1)
+          for (let i = 0; i < all.length && out.length < 32; i++) {{
+            const el = all[i]
+            if (el.getAttribute && el.getAttribute("data-fabushi-video-overlay") === "1") continue
+            const sr = getShadowOf(el)
+            if (sr) {{
+              observeNodeTree(sr)
+              collectVideos(sr, out, depth + 1)
+            }}
+            if (el.tagName === "IFRAME") {{
+              try {{
+                if (el.contentDocument) {{
+                  if (el.contentDocument.documentElement) observeNodeTree(el.contentDocument.documentElement)
+                  collectVideos(el.contentDocument, out, depth + 1)
+                }}
+              }} catch (_) {{}}
+            }}
           }}
         }}
       }} catch (_) {{}}
@@ -512,6 +729,22 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
         inspectedVideos.add(video)
         try {{
           video.addEventListener("error", () => markUnsupportedVideo(video, false), {{ passive: true }})
+          video.addEventListener("stalled", () => {{
+            if (setTimer) {{
+              setTimer(() => {{
+                if (video.isConnected && video.videoWidth === 0 && video.readyState === 0) {{
+                  const meta = extractVideoMeta(video)
+                  if (meta.src && isLikelyUnsupportedSrc(meta)) markUnsupportedVideo(video, true)
+                }}
+              }}, 1500)
+            }}
+          }}, {{ passive: true }})
+          video.addEventListener("loadedmetadata", () => {{
+            if (video.videoWidth === 0 && video.readyState <= 1) {{
+              const meta = extractVideoMeta(video)
+              if (meta.src && isLikelyUnsupportedSrc(meta)) markUnsupportedVideo(video, false)
+            }}
+          }}, {{ passive: true }})
           video.addEventListener("loadeddata", () => {{
             if (video.videoWidth > 0) removeOverlay(video)
           }}, {{ passive: true }})
@@ -549,6 +782,49 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
       if (!setTimer) return
       if (scanTimer !== null && clearTimer) clearTimer(scanTimer)
       scanTimer = setTimer(scanVideos, delayMs)
+    }}
+
+    // Hook `MediaSource.isTypeSupported` so MSE players that abort on H.264/AAC probe failure
+    // before setting `<video src>` still trigger UnsupportedVideo detection.
+    if (typeof globalThis.MediaSource === "function" && typeof globalThis.MediaSource.isTypeSupported === "function") {{
+      try {{
+        const origMseSupported = globalThis.MediaSource.isTypeSupported.bind(globalThis.MediaSource)
+        Object.defineProperty(globalThis.MediaSource, "isTypeSupported", {{
+          value: function isTypeSupported(mimeType) {{
+            const ok = origMseSupported(mimeType)
+            if (!ok && /mp4|avc1|h264|hvc1|hev1|hevc|mp4a/i.test(String(mimeType || ""))) {{
+              lastMseMime = String(mimeType || "video/mp4").slice(0, 128)
+              scheduleScan(350)
+              if (mseFallbackTimer === null && setTimer) {{
+                mseFallbackTimer = setTimer(() => {{
+                  mseFallbackTimer = null
+                  const vids = []
+                  collectVideos(document, vids, 0)
+                  const anyPlayable = vids.some((v) => v.videoWidth > 0 && v.readyState >= 2)
+                  if (anyPlayable) return
+                  if (vids.length > 0) {{
+                    for (let i = 0; i < vids.length; i++) markUnsupportedVideo(vids[i], true)
+                    return
+                  }}
+                  const page_url = String((globalThis.location && globalThis.location.href) || "").slice(0, 2048)
+                  if (/^https?:/i.test(page_url)) {{
+                    emitUnsupportedMeta({{
+                      src: "",
+                      filename: "video.mp4",
+                      mime: lastMseMime || "video/mp4",
+                      page_url,
+                      has_dirty_editable: detectDirtyEditable(),
+                    }})
+                  }}
+                }}, 1200)
+              }}
+            }}
+            return ok
+          }},
+          writable: true,
+          configurable: true,
+        }})
+      }} catch (_) {{}}
     }}
 
     document.addEventListener("error", (e) => {{
@@ -589,31 +865,8 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
     }}, {{ capture: true, passive: true }})
 
     const startObserver = () => {{
-      scheduleScan(600)
-      if (typeof globalThis.MutationObserver === "function" && document.documentElement) {{
-        try {{
-          const mo = new globalThis.MutationObserver((muts) => {{
-            for (let i = 0; i < muts.length; i++) {{
-              const m = muts[i]
-              if (m.type === "attributes" && (m.target.tagName === "VIDEO" || m.target.tagName === "SOURCE")) {{
-                scheduleScan(300)
-                return
-              }}
-              if (m.addedNodes && m.addedNodes.length > 0) {{
-                for (let j = 0; j < m.addedNodes.length; j++) {{
-                  const n = m.addedNodes[j]
-                  if (n && n.nodeType === 1 && n.getAttribute && n.getAttribute("data-fabushi-video-overlay") === "1") continue
-                  if (n && n.nodeType === 1) {{
-                    scheduleScan(450)
-                    return
-                  }}
-                }}
-              }}
-            }}
-          }})
-          mo.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, attributeFilter: ["src"] }})
-        }} catch (_) {{}}
-      }}
+      scheduleScan(500)
+      if (document.documentElement) observeNodeTree(document.documentElement)
     }}
 
     if (document.readyState === "loading") {{
@@ -702,6 +955,8 @@ struct UnsupportedVideoWire {
     mime: String,
     #[serde(default)]
     page_url: String,
+    #[serde(default)]
+    has_dirty_editable: bool,
 }
 
 #[derive(Deserialize)]
@@ -745,6 +1000,7 @@ pub struct UnsupportedVideoReport {
     pub filename: String,
     pub mime: String,
     pub page_url: String,
+    pub has_dirty_editable: bool,
 }
 
 /// User clicked Play or Download on the in-page unsupported-video overlay.
@@ -856,11 +1112,11 @@ impl TabMediaGate {
         self.build_cdp("Runtime.addBinding", json!({ "name": self.binding }), session_id)
     }
 
-    /// Triggers an in-page synthetic `<a download>` click for `blob:` / `data:` video URLs whose
+    /// Triggers an in-page synthetic `<a download>` click for `blob:` / `data:` URLs whose
     /// bytes live inside the page's renderer storage key.
     pub fn trigger_blob_download_msg(&self, url: &str, filename: &str) -> String {
         let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_owned());
-        let name_json = serde_json::to_string(filename).unwrap_or_else(|_| "\"video.mp4\"".to_owned());
+        let name_json = serde_json::to_string(filename).unwrap_or_else(|_| "\"download\"".to_owned());
         let expr = format!(
             "(() => {{ try {{ const a = document.createElement('a'); a.href = {url_json}; a.download = {name_json}; a.rel = 'noopener'; a.style.display = 'none'; (document.body || document.documentElement).appendChild(a); a.click(); setTimeout(() => a.remove(), 120); }} catch (_) {{}} }})()"
         );
@@ -882,7 +1138,13 @@ impl TabMediaGate {
 
     /// Observes a CDP event. Returns consumed status, any held `getUserMedia` ask, whether
     /// `snap.audible` or `ExtTab.audible` transitioned, and any unsupported-video signals.
-    pub fn observe_event(&self, method: &str, params: &Value, session_id: Option<&str>) -> MediaGateOutcome {
+    pub fn observe_event(
+        &self,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+        fallback_origin: Option<&str>,
+    ) -> MediaGateOutcome {
         let sid = session_id.unwrap_or("").to_owned();
         match method {
             "Target.detachedFromTarget" => {
@@ -975,7 +1237,8 @@ impl TabMediaGate {
                         if id == 0 || (!audio && !video) {
                             return MediaGateOutcome { consumed: true, ..Default::default() };
                         }
-                        // A call from a context the gate never saw has no origin and is refused.
+                        // Prefer tracked executionContext origin; when `Runtime.enable` is deferred,
+                        // fall back to the ledger's unique session origin (matching `passkeys.rs`).
                         let origin = self
                             .state
                             .lock()
@@ -983,7 +1246,13 @@ impl TabMediaGate {
                             .contexts
                             .get(&(sid.clone(), ctx_id))
                             .cloned()
-                            .filter(|o| !o.is_empty() && o != "null");
+                            .filter(|o| !o.is_empty() && o != "null")
+                            .or_else(|| {
+                                fallback_origin
+                                    .map(str::trim)
+                                    .filter(|o| !o.is_empty() && *o != "null")
+                                    .map(str::to_owned)
+                            });
                         let kinds = [(video, PermissionKind::Camera), (audio, PermissionKind::Microphone)]
                             .into_iter()
                             .filter_map(|(on, k)| on.then_some(k))
@@ -1027,6 +1296,7 @@ impl TabMediaGate {
                                 filename,
                                 mime,
                                 page_url,
+                                has_dirty_editable: unsupported_video.has_dirty_editable,
                             }),
                             ..Default::default()
                         }
@@ -1056,5 +1326,62 @@ impl TabMediaGate {
             }
             _ => MediaGateOutcome::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_gate_script_uses_lazy_late_binding_and_modern_video_hooks() {
+        let script = media_gate_script("_mg_bind", "_mg_ans");
+        assert!(script.contains("const takeGate = () =>"));
+        assert!(script.contains("const sendGate = (payload) =>"));
+        assert!(!script.contains("if (typeof gate !== \"function\") return"));
+        assert!(script.contains("attachShadow"));
+        assert!(script.contains("MediaSource.isTypeSupported"));
+        assert!(script.contains("contribution\\.usercontent\\.google\\.com"));
+        assert!(script.contains("has_dirty_editable: detectDirtyEditable()"));
+        assert!(script.contains("depth > 10"));
+    }
+
+    #[test]
+    fn observe_event_parses_unsupported_video_dirty_flag_and_fallback_origin() {
+        let gate = TabMediaGate::new();
+        let binding = gate.binding.clone();
+
+        // UnsupportedVideo with has_dirty_editable = true
+        let uv_params = json!({
+            "name": binding,
+            "executionContextId": 7,
+            "payload": json!({
+                "unsupported_video": {
+                    "src": "https://contribution.usercontent.google.com/download?id=abc",
+                    "filename": "gemini.mp4",
+                    "mime": "video/mp4",
+                    "page_url": "https://gemini.google.com/app/123",
+                    "has_dirty_editable": true
+                }
+            }).to_string()
+        });
+        let uv = gate.observe_event("Runtime.bindingCalled", &uv_params, None, Some("https://gemini.google.com"));
+        assert!(uv.consumed);
+        let report = uv.unsupported_video.expect("unsupported video report");
+        assert_eq!(report.src, "https://contribution.usercontent.google.com/download?id=abc");
+        assert_eq!(report.filename, "gemini.mp4");
+        assert!(report.has_dirty_editable);
+
+        // getUserMedia Ask resolves fallback_origin when Runtime.enable is deferred
+        let ask_params = json!({
+            "name": gate.binding,
+            "executionContextId": 9,
+            "payload": json!({ "id": 1, "audio": true, "video": false }).to_string()
+        });
+        let ask_out = gate.observe_event("Runtime.bindingCalled", &ask_params, None, Some("https://meet.example.com"));
+        assert!(ask_out.consumed);
+        let ask = ask_out.ask.expect("media ask");
+        assert_eq!(ask.origin.as_deref(), Some("https://meet.example.com"));
+        assert_eq!(ask.kinds, vec![PermissionKind::Microphone]);
     }
 }

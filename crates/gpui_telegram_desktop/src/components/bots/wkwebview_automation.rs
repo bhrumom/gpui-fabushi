@@ -8,12 +8,15 @@
 //! Kept free of `#[cfg(target_os = "macos")]` and `unsafe` so every code path is compiled and
 //! unit-tested on Linux CI as well as macOS arm64.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
 use bot_browser::types::BotBrowserError;
 use bot_browser::{
-    BrowserSnapshot, KeyEventKind, KeyInputEvent, ResolvedKeySpec, SemanticLocator,
-    SnapshotCaptureOptions, ViewportScrollMetrics, format_viewport_overflow_hint, resolve_key_chord,
+    BrowserMediaElementInfo, BrowserSnapshot, ClickOptions, FileChooserEvent, KeyEventKind,
+    KeyInputEvent, PointerButton, PopupEvent, ResolvedKeySpec, SandboxDownloadRecord, SelectChoice,
+    SemanticLocator, SnapshotCaptureOptions, ViewportScrollMetrics, format_viewport_overflow_hint,
+    resolve_key_chord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -345,6 +348,10 @@ impl<H> WkJsDialogQueue<H> {
 
     pub fn active_summary(&self) -> Option<String> {
         self.items.front().map(|(info, _)| info.summary())
+    }
+
+    pub fn peek_active(&self) -> Option<&WkPendingDialogInfo> {
+        self.items.front().map(|(info, _)| info)
     }
 
     pub fn len(&self) -> usize {
@@ -1059,7 +1066,9 @@ pub fn build_wk_dispatch_single_key_event_js(event: &KeyInputEvent) -> String {
 
 /// Core cross-platform locator action JS builder shared by `macos_wkwebview::build_wk_locator_action_js`.
 ///
-/// Supports `action_kind`: `"resolve"`, `"click"`, `"hover"`, `"fill"`, `"focus_for_key"`.
+/// Supports `action_kind`: `"resolve"`, `"click"`, `"hover"`, `"fill"`, `"fill_append"`,
+/// `"focus_for_key"`, `"click_options"`, `"select_multi"`, `"scroll_container"`, `"paste_rich"`,
+/// and `"drop_files"`.
 pub fn build_wk_locator_action_js_core(
     locator: &SemanticLocator,
     scroll_into_view: bool,
@@ -1067,6 +1076,26 @@ pub fn build_wk_locator_action_js_core(
     action_kind: &str,
     fill_value: Option<&str>,
     allow_sensitive: bool,
+) -> Result<String, BotBrowserError> {
+    build_wk_locator_action_js_extended(
+        locator,
+        scroll_into_view,
+        focus,
+        action_kind,
+        fill_value,
+        allow_sensitive,
+        None,
+    )
+}
+
+pub fn build_wk_locator_action_js_extended(
+    locator: &SemanticLocator,
+    scroll_into_view: bool,
+    focus: bool,
+    action_kind: &str,
+    fill_value: Option<&str>,
+    allow_sensitive: bool,
+    extra_json: Option<&str>,
 ) -> Result<String, BotBrowserError> {
     let loc_json = serde_json::to_string(locator)
         .map_err(|e| BotBrowserError::Cdp(format!("failed serializing SemanticLocator: {e}")))?
@@ -1080,9 +1109,15 @@ pub fn build_wk_locator_action_js_core(
         None => "null".to_string(),
     };
     let allow_sensitive_flag = if allow_sensitive { "true" } else { "false" };
+    let extra_lit = extra_json
+        .map(|raw| {
+            raw.replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029")
+        })
+        .unwrap_or_else(|| "null".to_string());
 
     let preamble = format!(
-        "(() => {{\n  const loc = {loc_json};\n  const shouldScroll = {scroll_flag};\n  const shouldFocus = {focus_flag};\n  const actionKind = {action_kind_lit};\n  const fillVal = {fill_val_lit};\n  const allowSensitive = {allow_sensitive_flag};\n"
+        "(() => {{\n  const loc = {loc_json};\n  const shouldScroll = {scroll_flag};\n  const shouldFocus = {focus_flag};\n  const actionKind = {action_kind_lit};\n  const fillVal = {fill_val_lit};\n  const allowSensitive = {allow_sensitive_flag};\n  const extraArg = {extra_lit};\n"
     );
     const BODY: &str = r####"  const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
   const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
@@ -1123,7 +1158,7 @@ pub fn build_wk_locator_action_js_core(
     if (tag === "textarea" || tag === "select") return true;
     if (tag === "input") {
       const tp = String(el.getAttribute("type") || el.type || "text").toLowerCase();
-      return !["hidden", "button", "submit", "reset", "checkbox", "radio", "image", "file", "range", "color"].includes(tp);
+      return !["hidden", "button", "submit", "reset", "checkbox", "radio", "image", "file"].includes(tp);
     }
     if (el.isContentEditable) return true;
     const ce = el.getAttribute("contenteditable");
@@ -1624,7 +1659,8 @@ pub fn build_wk_locator_action_js_core(
     return JSON.stringify({ found: false });
   }
 
-  if (actionKind === "fill" || actionKind === "focus_for_key") {
+  const isFillKind = actionKind === "fill" || actionKind === "fill_append";
+  if (isFillKind || actionKind === "focus_for_key" || actionKind === "paste_rich") {
     matched = unwrapEditableTarget(matched);
   }
 
@@ -1634,7 +1670,7 @@ pub fn build_wk_locator_action_js_core(
   const isDisabled = Boolean(matched.disabled) || matched.getAttribute("aria-disabled") === "true";
   const isReadonly = Boolean(matched.readOnly) || matched.getAttribute("aria-readonly") === "true";
 
-  if (actionKind === "fill" && !allowSensitive && sensitive) {
+  if ((isFillKind || actionKind === "paste_rich") && !allowSensitive && sensitive) {
     return JSON.stringify({
       found: true,
       strategy,
@@ -1644,7 +1680,7 @@ pub fn build_wk_locator_action_js_core(
       refused_sensitive: true
     });
   }
-  if (actionKind === "fill" && (isDisabled || isReadonly)) {
+  if ((isFillKind || actionKind === "paste_rich") && (isDisabled || isReadonly)) {
     return JSON.stringify({
       found: true,
       strategy,
@@ -1709,6 +1745,58 @@ pub fn build_wk_locator_action_js_core(
       }
       acted = true;
     }
+  } else if (actionKind === "click_options") {
+    const opts = extraArg && typeof extraArg === "object" ? extraArg : {};
+    const btnNum = Number(opts.button || 0);
+    const buttonsMask = btnNum === 2 ? 2 : 1;
+    const clickCount = Math.max(1, Math.min(3, Number(opts.click_count || 1)));
+    const clickX = (preRect && typeof opts.pos_x === "number")
+      ? Number(preRect.x || 0) + opts.pos_x
+      : evCx;
+    const clickY = (preRect && typeof opts.pos_y === "number")
+      ? Number(preRect.y || 0) + opts.pos_y
+      : evCy;
+    const baseOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: clickX,
+      clientY: clickY,
+      button: btnNum,
+      buttons: buttonsMask
+    };
+    try {
+      if (typeof PointerEvent === "function") {
+        matched.dispatchEvent(new PointerEvent("pointerover", baseOpts));
+        matched.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, baseOpts, { bubbles: false })));
+      }
+      matched.dispatchEvent(new MouseEvent("mouseover", baseOpts));
+      matched.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, baseOpts, { bubbles: false })));
+      for (let c = 1; c <= clickCount; c++) {
+        const stepOpts = Object.assign({}, baseOpts, { detail: c });
+        if (typeof PointerEvent === "function") {
+          matched.dispatchEvent(new PointerEvent("pointerdown", stepOpts));
+        }
+        matched.dispatchEvent(new MouseEvent("mousedown", stepOpts));
+        if (typeof PointerEvent === "function") {
+          matched.dispatchEvent(new PointerEvent("pointerup", Object.assign({}, stepOpts, { buttons: 0 })));
+        }
+        matched.dispatchEvent(new MouseEvent("mouseup", Object.assign({}, stepOpts, { buttons: 0 })));
+        if (btnNum === 2) {
+          matched.dispatchEvent(new MouseEvent("contextmenu", Object.assign({}, stepOpts, { buttons: 0 })));
+        } else if (c === 1 && clickCount === 1 && typeof matched.click === "function") {
+          matched.click();
+        } else {
+          matched.dispatchEvent(new MouseEvent("click", Object.assign({}, stepOpts, { buttons: 0 })));
+        }
+        if (c === 2 && btnNum === 0) {
+          matched.dispatchEvent(new MouseEvent("dblclick", Object.assign({}, stepOpts, { buttons: 0 })));
+        }
+      }
+      acted = true;
+    } catch (_) {
+      acted = false;
+    }
   } else if (actionKind === "hover") {
     try {
       if (typeof PointerEvent === "function") {
@@ -1726,7 +1814,8 @@ pub fn build_wk_locator_action_js_core(
       if (typeof matched.focus === "function") matched.focus();
     } catch (_) {}
     acted = true;
-  } else if (actionKind === "fill") {
+  } else if (isFillKind) {
+    const clearFirst = actionKind === "fill";
     const val = String(fillVal === null ? "" : fillVal);
     // Activate Material / Google Wiz / Angular combobox wrappers with pointerdown+focus before editing.
     try {
@@ -1756,15 +1845,33 @@ pub fn build_wk_locator_action_js_core(
         if (sel && doc.createRange) {
           const range = doc.createRange();
           range.selectNodeContents(matched);
+          if (!clearFirst) {
+            range.collapse(false);
+          }
           sel.removeAllRanges();
           sel.addRange(range);
         }
-        execOk = Boolean(doc.execCommand("insertText", false, val));
+        if (clearFirst) {
+          const nonWs = String(matched.textContent || "").replace(/[\u200B\uFEFF\s]/g, "");
+          if (nonWs.length > 0) {
+            try { doc.execCommand("delete", false, null); } catch (_) {}
+          }
+        }
+        if (val.length === 0) {
+          execOk = true;
+        } else {
+          execOk = Boolean(doc.execCommand("insertText", false, val));
+        }
         if (!execOk) {
-          matched.textContent = val;
+          const next = clearFirst ? val : (String(matched.textContent || "") + val);
+          const cleanPrev = String(matched.textContent || "").replace(/[\u200B\uFEFF\s]/g, "");
+          if (next.length > 0 || cleanPrev.length > 0) {
+            matched.textContent = next;
+          }
         }
       } catch (_) {
-        matched.textContent = val;
+        const next = clearFirst ? val : (String(matched.textContent || "") + val);
+        matched.textContent = next;
       }
       if (!execOk) {
         emitInput("insertText", val);
@@ -1779,18 +1886,176 @@ pub fn build_wk_locator_action_js_core(
       matched.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       acted = true;
     } else if (tag === "input" || tag === "textarea") {
+      const nextVal = clearFirst ? val : (String(matched.value || "") + val);
       const proto = tag === "input"
         ? (ownerWin.HTMLInputElement ? ownerWin.HTMLInputElement.prototype : null)
         : (ownerWin.HTMLTextAreaElement ? ownerWin.HTMLTextAreaElement.prototype : null);
       const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-      if (desc && typeof desc.set === "function") desc.set.call(matched, val);
-      else matched.value = val;
-      try { matched.setSelectionRange(val.length, val.length); } catch (_) {}
+      if (desc && typeof desc.set === "function") desc.set.call(matched, nextVal);
+      else matched.value = nextVal;
+      try { matched.setSelectionRange(nextVal.length, nextVal.length); } catch (_) {}
       emitInput("insertText", val);
+      const tp = tag === "input" ? String(matched.getAttribute("type") || matched.type || "text").toLowerCase() : "";
+      if (["date", "time", "datetime-local", "month", "week", "color", "range"].includes(tp)) {
+        matched.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+      }
       // Re-assert focus without firing premature `change` so comboboxes stay active for Enter.
       try { if (typeof matched.focus === "function") matched.focus(); } catch (_) {}
       acted = true;
     } else {
+      acted = false;
+    }
+  } else if (actionKind === "select_multi") {
+    const choices = Array.isArray(extraArg) ? extraArg : [];
+    const selEl = tag === "select" ? matched : (matched.querySelector ? matched.querySelector("select") : null);
+    if (selEl && selEl.options) {
+      const optsList = Array.from(selEl.options);
+      for (const opt of optsList) opt.selected = false;
+      let matchedCount = 0;
+      for (const ch of choices) {
+        if (!ch || typeof ch !== "object") continue;
+        let foundOpt = null;
+        if (ch.kind === "index") {
+          const i = Number(ch.index);
+          if (Number.isInteger(i) && i >= 0 && i < optsList.length) foundOpt = optsList[i];
+        } else if (ch.kind === "value") {
+          const want = String(ch.value || "");
+          foundOpt = optsList.find(o => String(o.value) === want) || null;
+        } else if (ch.kind === "label") {
+          const want = String(ch.label || "").trim().toLowerCase();
+          foundOpt = optsList.find(o => String(o.label || o.textContent || "").trim().toLowerCase() === want)
+            || optsList.find(o => String(o.label || o.textContent || "").trim().toLowerCase().includes(want))
+            || null;
+        }
+        if (foundOpt) {
+          foundOpt.selected = true;
+          matchedCount++;
+          if (!selEl.multiple) break;
+        }
+      }
+      if (choices.length === 0 || matchedCount > 0) {
+        selEl.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        selEl.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        acted = true;
+      }
+    }
+  } else if (actionKind === "scroll_container") {
+    let cur = matched.parentElement || (matched.getRootNode && matched.getRootNode().host) || null;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 24) {
+      try {
+        const cWin = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+        const st = cWin.getComputedStyle(cur);
+        const oy = st ? st.overflowY : "";
+        const ox = st ? st.overflowX : "";
+        const canY = (oy === "auto" || oy === "scroll" || oy === "overlay") && (cur.scrollHeight > cur.clientHeight + 2);
+        const canX = (ox === "auto" || ox === "scroll" || ox === "overlay") && (cur.scrollWidth > cur.clientWidth + 2);
+        if (canY || canX) {
+          const cr = cur.getBoundingClientRect();
+          const mr = matched.getBoundingClientRect();
+          const dy = canY ? (mr.top - cr.top - (cr.height - mr.height) / 2) : 0;
+          const dx = canX ? (mr.left - cr.left - (cr.width - mr.width) / 2) : 0;
+          if (typeof cur.scrollBy === "function") cur.scrollBy(dx, dy);
+          else { cur.scrollTop += dy; cur.scrollLeft += dx; }
+          break;
+        }
+      } catch (_) {}
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      depth++;
+    }
+    try {
+      if (typeof matched.scrollIntoView === "function") {
+        matched.scrollIntoView({ block: "center", inline: "nearest" });
+      }
+    } catch (_) {}
+    acted = true;
+  } else if (actionKind === "paste_rich") {
+    const payload = extraArg && typeof extraArg === "object" ? extraArg : {};
+    const plain = String(payload.text || "");
+    const html = typeof payload.html === "string" && payload.html.length > 0 ? payload.html : null;
+    try {
+      if (typeof matched.focus === "function") matched.focus();
+      let prevented = false;
+      if (typeof DataTransfer === "function" && typeof ClipboardEvent === "function") {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", plain);
+        if (html) dt.setData("text/html", html);
+        const pasteEv = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          clipboardData: dt
+        });
+        matched.dispatchEvent(pasteEv);
+        prevented = Boolean(pasteEv.defaultPrevented);
+      }
+      if (!prevented) {
+        const doc = matched.ownerDocument || document;
+        let inserted = false;
+        if (matched.isContentEditable) {
+          if (html) {
+            try { inserted = Boolean(doc.execCommand("insertHTML", false, html)); } catch (_) {}
+          }
+          if (!inserted) {
+            try { inserted = Boolean(doc.execCommand("insertText", false, plain)); } catch (_) {}
+          }
+          if (!inserted) {
+            matched.textContent = String(matched.textContent || "") + plain;
+            matched.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          }
+        } else if (tag === "input" || tag === "textarea") {
+          const curVal = String(matched.value || "");
+          const start = typeof matched.selectionStart === "number" ? matched.selectionStart : curVal.length;
+          const end = typeof matched.selectionEnd === "number" ? matched.selectionEnd : curVal.length;
+          const nextVal = curVal.slice(0, start) + plain + curVal.slice(end);
+          const proto = tag === "input"
+            ? (ownerWin.HTMLInputElement ? ownerWin.HTMLInputElement.prototype : null)
+            : (ownerWin.HTMLTextAreaElement ? ownerWin.HTMLTextAreaElement.prototype : null);
+          const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+          if (desc && typeof desc.set === "function") desc.set.call(matched, nextVal);
+          else matched.value = nextVal;
+          try { matched.setSelectionRange(start + plain.length, start + plain.length); } catch (_) {}
+          matched.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        }
+      }
+      acted = true;
+    } catch (_) {
+      acted = false;
+    }
+  } else if (actionKind === "drop_files") {
+    const filesMeta = Array.isArray(extraArg) ? extraArg : [];
+    try {
+      if (typeof DataTransfer === "function" && typeof File === "function") {
+        const dt = new DataTransfer();
+        for (const f of filesMeta) {
+          const bin = atob(String(f.b64 || ""));
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const fileObj = new File([bytes], String(f.name || "upload.bin"), {
+            type: String(f.mime || "application/octet-stream")
+          });
+          dt.items.add(fileObj);
+        }
+        if (tag === "input" && String(matched.getAttribute("type") || matched.type || "").toLowerCase() === "file") {
+          matched.files = dt.files;
+          matched.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          matched.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        } else {
+          const dropOpts = { bubbles: true, cancelable: true, composed: true, dataTransfer: dt };
+          const DragCtor = ownerWin.DragEvent || (typeof DragEvent === "function" ? DragEvent : null);
+          if (DragCtor) {
+            matched.dispatchEvent(new DragCtor("dragenter", dropOpts));
+            matched.dispatchEvent(new DragCtor("dragover", dropOpts));
+            matched.dispatchEvent(new DragCtor("drop", dropOpts));
+          } else {
+            const ev = new Event("drop", { bubbles: true, cancelable: true, composed: true });
+            try { Object.defineProperty(ev, "dataTransfer", { value: dt }); } catch (_) {}
+            matched.dispatchEvent(ev);
+          }
+        }
+        acted = true;
+      }
+    } catch (_) {
       acted = false;
     }
   }
@@ -2546,5 +2811,985 @@ pub fn parse_wk_passkey_refused_event(
         main_frame: trusted_is_main_frame,
     })
 }
+
+/// Builds a locator click script supporting right-click (`contextmenu`), double/triple click,
+/// element-relative `position`, and `force`. Rejects middle-click paste fail-closed.
+pub fn build_wk_click_with_options_js(
+    locator: &SemanticLocator,
+    options: &ClickOptions,
+) -> Result<String, BotBrowserError> {
+    if options.button == PointerButton::Middle {
+        return Err(BotBrowserError::PermissionDenied(
+            "Middle-click paste is disabled for browser automation.".to_string(),
+        ));
+    }
+    let btn_num: u8 = match options.button {
+        PointerButton::Right => 2,
+        PointerButton::Left | PointerButton::None => 0,
+        PointerButton::Middle => unreachable!(),
+    };
+    let extra = serde_json::json!({
+        "button": btn_num,
+        "click_count": options.click_count.clamp(1, 3),
+        "pos_x": options.position.map(|p| p.x),
+        "pos_y": options.position.map(|p| p.y),
+        "force": options.force,
+    })
+    .to_string();
+    build_wk_locator_action_js_extended(
+        locator,
+        true,
+        false,
+        "click_options",
+        None,
+        false,
+        Some(&extra),
+    )
+}
+
+/// Builds a locator fill script supporting `clear_first = true` (safe rich-editor clear) and
+/// `clear_first = false` (append without wiping existing value/content).
+pub fn build_wk_locator_fill_js(
+    locator: &SemanticLocator,
+    value: &str,
+    allow_sensitive: bool,
+    clear_first: bool,
+) -> Result<String, BotBrowserError> {
+    let kind = if clear_first { "fill" } else { "fill_append" };
+    build_wk_locator_action_js_core(locator, true, true, kind, Some(value), allow_sensitive)
+}
+
+/// Builds a multi-option `<select>` script supporting value, label, and index choices.
+pub fn build_wk_select_options_multi_js(
+    locator: &SemanticLocator,
+    selections: &[SelectChoice],
+) -> Result<String, BotBrowserError> {
+    let choices: Vec<serde_json::Value> = selections
+        .iter()
+        .map(|choice| match choice {
+            SelectChoice::Value(v) => serde_json::json!({ "kind": "value", "value": v }),
+            SelectChoice::Label(l) => serde_json::json!({ "kind": "label", "label": l }),
+            SelectChoice::Index(idx) => serde_json::json!({ "kind": "index", "index": idx }),
+        })
+        .collect();
+    let extra = serde_json::to_string(&choices).map_err(|e| {
+        BotBrowserError::Cdp(format!("failed serializing SelectChoice list: {e}"))
+    })?;
+    build_wk_locator_action_js_extended(
+        locator,
+        true,
+        false,
+        "select_multi",
+        None,
+        false,
+        Some(&extra),
+    )
+}
+
+/// Builds a script that walks composed Shadow DOM ancestors to scroll the nearest scrollable
+/// container and centers `locator` in the viewport.
+pub fn build_wk_scroll_target_into_view_js(
+    locator: &SemanticLocator,
+) -> Result<String, BotBrowserError> {
+    build_wk_locator_action_js_extended(
+        locator,
+        false,
+        false,
+        "scroll_container",
+        None,
+        false,
+        None,
+    )
+}
+
+/// Builds a viewport scroll script that scrolls `window` first and falls back to the active
+/// composed-tree inner scrollable container when `window` cannot scroll (SPA layouts).
+pub fn build_wk_scroll_viewport_js(delta_x: f64, delta_y: f64) -> String {
+    format!(
+        r#"(() => {{
+  const dx = {delta_x};
+  const dy = {delta_y};
+  const beforeX = Number(window.scrollX || window.pageXOffset || 0);
+  const beforeY = Number(window.scrollY || window.pageYOffset || 0);
+  window.scrollBy(dx, dy);
+  const afterX = Number(window.scrollX || window.pageXOffset || 0);
+  const afterY = Number(window.scrollY || window.pageYOffset || 0);
+  if (Math.abs(afterX - beforeX) >= 0.5 || Math.abs(afterY - beforeY) >= 0.5) {{
+    return true;
+  }}
+  const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
+  const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
+  const centerEl = (typeof document.elementFromPoint === "function" && vw > 0 && vh > 0)
+    ? document.elementFromPoint(vw / 2, vh / 2)
+    : (document.activeElement || document.body);
+  let cur = centerEl;
+  let depth = 0;
+  while (cur && cur.nodeType === 1 && depth < 24) {{
+    try {{
+      const st = window.getComputedStyle(cur);
+      const oy = st ? st.overflowY : "";
+      const ox = st ? st.overflowX : "";
+      const canY = Math.abs(dy) > 0 && (oy === "auto" || oy === "scroll" || oy === "overlay") && (cur.scrollHeight > cur.clientHeight + 2);
+      const canX = Math.abs(dx) > 0 && (ox === "auto" || ox === "scroll" || ox === "overlay") && (cur.scrollWidth > cur.clientWidth + 2);
+      if (canY || canX) {{
+        const prevTop = cur.scrollTop;
+        const prevLeft = cur.scrollLeft;
+        if (typeof cur.scrollBy === "function") cur.scrollBy(dx, dy);
+        else {{ cur.scrollTop += dy; cur.scrollLeft += dx; }}
+        if (Math.abs(cur.scrollTop - prevTop) >= 0.5 || Math.abs(cur.scrollLeft - prevLeft) >= 0.5) {{
+          return true;
+        }}
+      }}
+    }} catch (_) {{}}
+    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    depth++;
+  }}
+  return true;
+}})()"#
+    )
+}
+
+/// Builds a coordinate-to-coordinate pointer + HTML5 drag-and-drop JS sequence.
+pub fn build_wk_drag_coords_js(from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> String {
+    format!(
+        r#"(() => {{
+  const fx = {from_x}, fy = {from_y}, tx = {to_x}, ty = {to_y};
+  function deepElementAt(x, y) {{
+    let el = typeof document.elementFromPoint === "function" ? document.elementFromPoint(x, y) : null;
+    let guard = 0;
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === "function" && guard < 10) {{
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+      guard++;
+    }}
+    return el || document.body || document.documentElement;
+  }}
+  const src = deepElementAt(fx, fy);
+  const dst = deepElementAt(tx, ty);
+  if (!src || !dst) return false;
+  const startOpts = {{ bubbles: true, cancelable: true, composed: true, clientX: fx, clientY: fy, button: 0, buttons: 1 }};
+  const endOpts = {{ bubbles: true, cancelable: true, composed: true, clientX: tx, clientY: ty, button: 0, buttons: 0 }};
+  const dt = typeof DataTransfer === "function" ? new DataTransfer() : null;
+  const fireDrag = (target, type, x, y) => {{
+    try {{
+      if (typeof DragEvent === "function") {{
+        target.dispatchEvent(new DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }}));
+      }}
+    }} catch (_) {{}}
+  }};
+  try {{
+    if (typeof PointerEvent === "function") src.dispatchEvent(new PointerEvent("pointerdown", startOpts));
+    src.dispatchEvent(new MouseEvent("mousedown", startOpts));
+    fireDrag(src, "dragstart", fx, fy);
+    for (let i = 1; i <= 4; i++) {{
+      const mx = fx + (tx - fx) * (i / 4);
+      const my = fy + (ty - fy) * (i / 4);
+      const moveOpts = {{ bubbles: true, cancelable: true, composed: true, clientX: mx, clientY: my, button: 0, buttons: 1 }};
+      if (typeof PointerEvent === "function") dst.dispatchEvent(new PointerEvent("pointermove", moveOpts));
+      dst.dispatchEvent(new MouseEvent("mousemove", moveOpts));
+    }}
+    fireDrag(dst, "dragenter", tx, ty);
+    fireDrag(dst, "dragover", tx, ty);
+    fireDrag(dst, "drop", tx, ty);
+    fireDrag(src, "dragend", tx, ty);
+    if (typeof PointerEvent === "function") dst.dispatchEvent(new PointerEvent("pointerup", endOpts));
+    dst.dispatchEvent(new MouseEvent("mouseup", endOpts));
+    return true;
+  }} catch (_) {{
+    return false;
+  }}
+}})()"#
+    )
+}
+
+/// Builds a synthetic `ClipboardEvent("paste")` + rich HTML/plain insertion script (zero OS clipboard).
+pub fn build_wk_paste_rich_text_js(
+    locator: &SemanticLocator,
+    text: &str,
+    html: Option<&str>,
+) -> Result<String, BotBrowserError> {
+    let extra = serde_json::json!({
+        "text": text,
+        "html": html,
+    })
+    .to_string();
+    build_wk_locator_action_js_extended(
+        locator,
+        true,
+        true,
+        "paste_rich",
+        None,
+        false,
+        Some(&extra),
+    )
+}
+
+/// Builds an async JS function body (for `WKWebView.callAsyncJavaScript:`) executing an
+/// authenticated in-page `fetch()` with bounded body capture.
+pub fn build_wk_page_fetch_async_body(
+    url: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&str>,
+    max_bytes: usize,
+) -> Result<String, BotBrowserError> {
+    let method_upper = method.trim().to_ascii_uppercase();
+    let effective_method = if method_upper.is_empty() {
+        "GET".to_string()
+    } else {
+        method_upper
+    };
+    let url_lit = js_str_lit(url);
+    let method_lit = js_str_lit(&effective_method);
+    let headers_json = serde_json::to_string(headers)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch headers: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let body_lit = match body {
+        Some(b) => js_str_lit(b),
+        None => "null".to_string(),
+    };
+    let cap = max_bytes.clamp(1024, 512 * 1024);
+    Ok(format!(
+        r#"const targetUrl = {url_lit};
+const reqMethod = {method_lit};
+const reqHeaders = {headers_json};
+const reqBody = {body_lit};
+const maxBytes = {cap};
+const init = {{
+  method: reqMethod,
+  credentials: "include",
+  redirect: "follow",
+  headers: reqHeaders
+}};
+if (reqBody !== null && reqMethod !== "GET" && reqMethod !== "HEAD") {{
+  init.body = reqBody;
+}}
+const resp = await fetch(targetUrl, init);
+const outHeaders = {{}};
+try {{
+  resp.headers.forEach((v, k) => {{
+    const kl = String(k || "").toLowerCase();
+    if (kl === "set-cookie" || kl === "authorization") return;
+    outHeaders[kl] = String(v || "").slice(0, 512);
+  }});
+}} catch (_) {{}}
+const buf = await resp.arrayBuffer();
+const truncated = buf.byteLength > maxBytes;
+const slice = truncated ? buf.slice(0, maxBytes) : buf;
+const text = new TextDecoder("utf-8", {{ fatal: false }}).decode(slice);
+return JSON.stringify({{
+  status: Number(resp.status || 0),
+  ok: Boolean(resp.ok),
+  url: String(resp.url || targetUrl),
+  content_type: resp.headers.get("content-type"),
+  headers: outHeaders,
+  body: text,
+  truncated
+}});"#
+    ))
+}
+
+/// Builds an in-page download trigger script (`<a href download rel="noopener">`) for
+/// `http(s):`, `blob:`, and safe `data:` URLs after validating `browser_policy::download_url_allowed`.
+pub fn build_wk_trigger_download_js(
+    url: &str,
+    suggested_filename: Option<&str>,
+) -> Result<String, BotBrowserError> {
+    let trimmed = url.trim();
+    if !browser_policy::download_url_allowed(trimmed) {
+        return Err(BotBrowserError::InvalidOrigin(format!(
+            "download URL scheme is not allowed: {trimmed}"
+        )));
+    }
+    let clean_name = suggested_filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(browser_policy::sanitize_download_name)
+        .filter(|s| !s.is_empty() && s != "file")
+        .unwrap_or_else(|| "download".to_string());
+    let url_lit = js_str_lit(trimmed);
+    let name_lit = js_str_lit(&clean_name);
+    Ok(format!(
+        r#"(() => {{
+  const a = document.createElement("a");
+  a.href = {url_lit};
+  a.download = {name_lit};
+  a.rel = "noopener";
+  a.style.display = "none";
+  (document.body || document.documentElement).appendChild(a);
+  a.click();
+  setTimeout(() => {{ try {{ a.remove(); }} catch (_) {{}} }}, 150);
+  return true;
+}})()"#
+    ))
+}
+
+/// Maximum total byte budget encoded into JS `DataTransfer` for WKWebView file drop/upload fallback.
+pub const MAX_WK_DROP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Guesses a safe MIME type for a file path when constructing synthetic HTML5 `File` objects.
+pub fn guess_wk_upload_mime(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("pdf") => "application/pdf",
+        Some("txt") | Some("md") => "text/plain",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("zip") => "application/zip",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Builds a `DataTransfer` HTML5 file-drop / `<input type="file">` assignment script from
+/// physically verified local file paths (capped at [`MAX_WK_DROP_TOTAL_BYTES`]).
+pub fn build_wk_drop_files_js(
+    locator: &SemanticLocator,
+    verified_paths: &[PathBuf],
+) -> Result<String, BotBrowserError> {
+    use base64::Engine as _;
+
+    if verified_paths.is_empty() {
+        return Err(BotBrowserError::Cdp(
+            "drop_sandboxed_files requires at least one verified file path".to_string(),
+        ));
+    }
+    let mut total_bytes = 0usize;
+    let mut encoded_files = Vec::with_capacity(verified_paths.len());
+    for path in verified_paths {
+        let bytes = std::fs::read(path).map_err(|e| {
+            BotBrowserError::Cdp(format!(
+                "failed reading verified upload file `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_WK_DROP_TOTAL_BYTES {
+            return Err(BotBrowserError::Cdp(format!(
+                "total upload payload exceeds WKWebView {} MiB limit",
+                MAX_WK_DROP_TOTAL_BYTES / (1024 * 1024)
+            )));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.bin")
+            .to_string();
+        let mime = guess_wk_upload_mime(path).to_string();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        encoded_files.push(serde_json::json!({
+            "name": name,
+            "mime": mime,
+            "b64": b64,
+        }));
+    }
+    let extra = serde_json::to_string(&encoded_files)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing drop files payload: {e}")))?;
+    build_wk_locator_action_js_extended(
+        locator,
+        true,
+        false,
+        "drop_files",
+        None,
+        false,
+        Some(&extra),
+    )
+}
+
+/// Cross-platform JS snippet that extracts `<video>` and `<audio>` diagnostics across open Shadow
+/// DOM (depth <= 10) and same-origin iframes into [`BrowserMediaElementInfo`] JSON records.
+pub const WK_EXTRACT_MEDIA_ELEMENTS_JS: &str = r####"(() => {
+  const out = [];
+  const seen = new Set();
+  function walk(root, inShadow, depth) {
+    if (!root || depth > 10 || out.length >= 16) return;
+    let mediaNodes = [];
+    try { mediaNodes = Array.from(root.querySelectorAll("video, audio")); } catch (_) {}
+    for (const el of mediaNodes) {
+      if (seen.has(el) || out.length >= 16) continue;
+      seen.add(el);
+      let src = String(el.getAttribute("src") || el.src || "").trim();
+      const curSrc = String(el.currentSrc || "").trim();
+      if (!src && el.querySelectorAll) {
+        try {
+          const srcs = el.querySelectorAll("source");
+          for (const s of srcs) {
+            const u = String(s.getAttribute("src") || s.src || "").trim();
+            if (u) { src = u; break; }
+          }
+        } catch (_) {}
+      }
+      const errObj = el.error || null;
+      const errCode = errObj && typeof errObj.code === "number" ? errObj.code : null;
+      const errMsg = errObj && errObj.message ? String(errObj.message).slice(0, 200) : null;
+      const rawDur = Number(el.duration);
+      const dur = Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : null;
+      out.push({
+        ref_id: "media_" + (out.length + 1),
+        tag: String(el.tagName || "video").toLowerCase(),
+        src: src.slice(0, 1024),
+        current_src: curSrc.slice(0, 1024),
+        ready_state: Number(el.readyState || 0),
+        network_state: Number(el.networkState || 0),
+        error_code: errCode,
+        error_message: errMsg,
+        paused: Boolean(el.paused),
+        duration_secs: dur,
+        video_width: Number(el.videoWidth || 0),
+        video_height: Number(el.videoHeight || 0),
+        in_shadow_dom: Boolean(inShadow)
+      });
+    }
+    let all = [];
+    try { all = Array.from(root.querySelectorAll("*")); } catch (_) {}
+    for (const n of all) {
+      if (out.length >= 16) break;
+      if (n.shadowRoot) walk(n.shadowRoot, true, depth + 1);
+      if (String(n.tagName || "").toLowerCase() === "iframe") {
+        try {
+          if (n.contentDocument) walk(n.contentDocument, inShadow, depth + 1);
+        } catch (_) {}
+      }
+    }
+  }
+  walk(document, false, 0);
+  return JSON.stringify(out);
+})()"####;
+
+/// Parses JSON media elements produced by [`WK_EXTRACT_MEDIA_ELEMENTS_JS`] or snapshot scripts.
+pub fn parse_wk_media_elements(val: &serde_json::Value) -> Vec<BrowserMediaElementInfo> {
+    if let Some(s) = val.as_str() {
+        serde_json::from_str::<Vec<BrowserMediaElementInfo>>(s).unwrap_or_default()
+    } else {
+        serde_json::from_value::<Vec<BrowserMediaElementInfo>>(val.clone()).unwrap_or_default()
+    }
+}
+
+/// Cross-platform download tracker shared between `GPUIDownloadDelegate` and `WkWebViewBackend::wait_for_download`.
+#[derive(Debug, Default)]
+pub struct WkDownloadTracker {
+    in_progress: HashMap<String, (u64, i64)>,
+    completed: VecDeque<(String, SandboxDownloadRecord)>,
+    failed: VecDeque<(String, i64, String)>,
+    last_progress_at_ms: i64,
+}
+
+impl WkDownloadTracker {
+    pub const MAX_RETAINED: usize = 64;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_started(&mut self, download_id: String, now_ms: i64) {
+        self.in_progress.insert(download_id, (0, now_ms));
+        self.last_progress_at_ms = self.last_progress_at_ms.max(now_ms);
+    }
+
+    pub fn record_progress(&mut self, download_id: &str, bytes: u64, now_ms: i64) {
+        let entry = self
+            .in_progress
+            .entry(download_id.to_string())
+            .or_insert((0, now_ms));
+        if bytes > entry.0 {
+            entry.0 = bytes;
+            entry.1 = now_ms;
+            self.last_progress_at_ms = self.last_progress_at_ms.max(now_ms);
+        }
+    }
+
+    pub fn record_completed(&mut self, download_id: String, record: SandboxDownloadRecord) {
+        self.in_progress.remove(&download_id);
+        self.last_progress_at_ms = self.last_progress_at_ms.max(record.downloaded_at_ms);
+        if self.completed.len() >= Self::MAX_RETAINED {
+            self.completed.pop_front();
+        }
+        self.completed.push_back((download_id, record));
+    }
+
+    pub fn record_failed(&mut self, download_id: String, now_ms: i64, error: String) {
+        self.in_progress.remove(&download_id);
+        if self.failed.len() >= Self::MAX_RETAINED {
+            self.failed.pop_front();
+        }
+        self.failed.push_back((download_id, now_ms, error));
+    }
+
+    pub fn snapshot_completed_ids(&self) -> HashSet<String> {
+        self.completed.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    pub fn snapshot_failed_ids(&self) -> HashSet<String> {
+        self.failed.iter().map(|(id, _, _)| id.clone()).collect()
+    }
+
+    pub fn find_new_completed(
+        &self,
+        baseline_ids: &HashSet<String>,
+        recency_cutoff_ms: Option<i64>,
+    ) -> Option<SandboxDownloadRecord> {
+        if let Some((_, rec)) = self
+            .completed
+            .iter()
+            .rev()
+            .find(|(id, _)| !baseline_ids.contains(id))
+        {
+            return Some(rec.clone());
+        }
+        if let Some(cutoff) = recency_cutoff_ms {
+            if let Some((_, rec)) = self
+                .completed
+                .iter()
+                .rev()
+                .find(|(_, r)| r.downloaded_at_ms >= cutoff)
+            {
+                return Some(rec.clone());
+            }
+        }
+        None
+    }
+
+    pub fn find_new_failed(&self, baseline_failed_ids: &HashSet<String>) -> Option<String> {
+        self.failed
+            .iter()
+            .rev()
+            .find(|(id, _, _)| !baseline_failed_ids.contains(id))
+            .map(|(_, _, err)| err.clone())
+    }
+
+    pub fn has_in_progress(&self) -> bool {
+        !self.in_progress.is_empty()
+    }
+
+    pub fn last_progress_at_ms(&self) -> i64 {
+        self.last_progress_at_ms
+    }
+
+    pub fn recent_records(&self, max: usize) -> Vec<SandboxDownloadRecord> {
+        self.completed
+            .iter()
+            .rev()
+            .take(max)
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+}
+
+/// Bounded cross-platform FIFO queue of `WKUIDelegate` popup target events.
+#[derive(Debug, Default)]
+pub struct WkPopupQueue {
+    events: VecDeque<PopupEvent>,
+}
+
+impl WkPopupQueue {
+    pub const MAX_RETAINED: usize = 32;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, ev: PopupEvent) {
+        if self.events.len() >= Self::MAX_RETAINED {
+            self.events.pop_front();
+        }
+        self.events.push_back(ev);
+    }
+
+    pub fn pop_since(&mut self, min_opened_at_ms: i64) -> Option<PopupEvent> {
+        let pos = self
+            .events
+            .iter()
+            .position(|ev| ev.opened_at_ms >= min_opened_at_ms)?;
+        self.events.remove(pos)
+    }
+
+    pub fn drain_all(&mut self) -> Vec<PopupEvent> {
+        self.events.drain(..).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+}
+
+/// Cross-platform file-chooser interception and completion queue for `WKUIDelegate::runOpenPanel`.
+#[derive(Debug)]
+pub struct WkFileChooserQueue<H> {
+    intercept_enabled: bool,
+    next_node_id: i64,
+    armed_paths: Option<Vec<PathBuf>>,
+    pending: VecDeque<(FileChooserEvent, H)>,
+}
+
+impl<H> Default for WkFileChooserQueue<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H> WkFileChooserQueue<H> {
+    pub const MAX_PENDING: usize = 4;
+
+    pub fn new() -> Self {
+        Self {
+            intercept_enabled: false,
+            next_node_id: 1,
+            armed_paths: None,
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub fn set_intercept_enabled(&mut self, enabled: bool) {
+        self.intercept_enabled = enabled;
+    }
+
+    pub fn is_intercept_enabled(&self) -> bool {
+        self.intercept_enabled
+    }
+
+    pub fn arm_next_paths(&mut self, paths: Vec<PathBuf>) {
+        self.armed_paths = Some(paths);
+    }
+
+    pub fn take_armed_paths(&mut self) -> Option<Vec<PathBuf>> {
+        self.armed_paths.take()
+    }
+
+    pub fn push_pending(
+        &mut self,
+        multiple: bool,
+        opened_at_ms: i64,
+        handle: H,
+    ) -> (FileChooserEvent, Option<(FileChooserEvent, H)>) {
+        let displaced = if self.pending.len() >= Self::MAX_PENDING {
+            self.pending.pop_front()
+        } else {
+            None
+        };
+        let node_id = self.next_node_id;
+        self.next_node_id = self.next_node_id.saturating_add(1);
+        let ev = FileChooserEvent {
+            frame_id: "main".to_string(),
+            mode: if multiple {
+                "selectMultiple".to_string()
+            } else {
+                "selectSingle".to_string()
+            },
+            backend_node_id: Some(node_id),
+            session_id: None,
+            opened_at_ms,
+        };
+        self.pending.push_back((ev.clone(), handle));
+        (ev, displaced)
+    }
+
+    pub fn peek_latest_event(&self) -> Option<FileChooserEvent> {
+        self.pending.back().map(|(ev, _)| ev.clone())
+    }
+
+    pub fn take_by_node_id(&mut self, backend_node_id: i64) -> Option<(FileChooserEvent, H)> {
+        if let Some(pos) = self
+            .pending
+            .iter()
+            .position(|(ev, _)| ev.backend_node_id == Some(backend_node_id))
+        {
+            return self.pending.remove(pos);
+        }
+        self.pending.pop_front()
+    }
+
+    pub fn drain_all(&mut self) -> Vec<(FileChooserEvent, H)> {
+        self.pending.drain(..).collect()
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use bot_browser::ClickPosition;
+
+    #[test]
+    fn click_with_options_js_supports_right_click_dblclick_position_and_rejects_middle() {
+        let loc = SemanticLocator {
+            css_selector: Some("#dl-btn".to_string()),
+            ..Default::default()
+        };
+        let mid = ClickOptions {
+            button: PointerButton::Middle,
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_wk_click_with_options_js(&loc, &mid),
+            Err(BotBrowserError::PermissionDenied(_))
+        ));
+
+        let right = ClickOptions {
+            button: PointerButton::Right,
+            click_count: 2,
+            delay_ms: 0,
+            position: Some(ClickPosition { x: 12.0, y: 8.0 }),
+            force: true,
+        };
+        let js = build_wk_click_with_options_js(&loc, &right).expect("right click js");
+        assert!(js.contains("click_options"));
+        assert!(js.contains("contextmenu"));
+        assert!(js.contains("dblclick"));
+        assert!(js.contains("\"pos_x\":12.0"));
+    }
+
+    #[test]
+    fn fill_js_supports_append_mode_and_safe_contenteditable_clear() {
+        let loc = SemanticLocator {
+            role: Some("textbox".to_string()),
+            ..Default::default()
+        };
+        let clear_js = build_wk_locator_fill_js(&loc, "hello", false, true).expect("clear fill");
+        assert!(clear_js.contains("execCommand(\"delete\""));
+        assert!(clear_js.contains("actionKind = \"fill\""));
+
+        let append_js = build_wk_locator_fill_js(&loc, " world", false, false).expect("append fill");
+        assert!(append_js.contains("actionKind = \"fill_append\""));
+        assert!(append_js.contains("range.collapse(false)"));
+    }
+
+    #[test]
+    fn select_multi_scroll_paste_drag_and_download_js_builders_produce_valid_scripts() {
+        let loc = SemanticLocator {
+            css_selector: Some("select#tags".to_string()),
+            ..Default::default()
+        };
+        let sel_js = build_wk_select_options_multi_js(
+            &loc,
+            &[
+                SelectChoice::Value("rust".to_string()),
+                SelectChoice::Label("WebKit".to_string()),
+                SelectChoice::Index(2),
+            ],
+        )
+        .expect("select_multi");
+        assert!(sel_js.contains("select_multi"));
+        assert!(sel_js.contains("\"kind\":\"value\""));
+        assert!(sel_js.contains("\"kind\":\"label\""));
+        assert!(sel_js.contains("\"kind\":\"index\""));
+
+        let scroll_js = build_wk_scroll_target_into_view_js(&loc).expect("scroll_container");
+        assert!(scroll_js.contains("scroll_container"));
+        assert!(scroll_js.contains("getRootNode().host"));
+
+        let vp_scroll = build_wk_scroll_viewport_js(0.0, 420.0);
+        assert!(vp_scroll.contains("window.scrollBy(dx, dy)"));
+        assert!(vp_scroll.contains("getRootNode().host"));
+
+        let paste_js = build_wk_paste_rich_text_js(&loc, "plain", Some("<b>bold</b>"))
+            .expect("paste_rich");
+        assert!(paste_js.contains("ClipboardEvent(\"paste\""));
+        assert!(paste_js.contains("insertHTML"));
+
+        let drag_js = build_wk_drag_coords_js(10.0, 20.0, 100.0, 200.0);
+        assert!(drag_js.contains("dragstart"));
+        assert!(drag_js.contains("drop"));
+
+        let dl_js = build_wk_trigger_download_js(
+            "blob:https://gemini.google.com/1234-5678",
+            Some("veo-clip.mp4"),
+        )
+        .expect("blob download allowed");
+        assert!(dl_js.contains("a.download = \"veo-clip.mp4\""));
+        assert!(build_wk_trigger_download_js("javascript:alert(1)", None).is_err());
+
+        let fetch_body = build_wk_page_fetch_async_body(
+            "https://gemini.google.com/api/status",
+            "GET",
+            &HashMap::new(),
+            None,
+            65_536,
+        )
+        .expect("fetch body");
+        assert!(fetch_body.contains("credentials: \"include\""));
+        assert!(fetch_body.contains("await fetch(targetUrl, init)"));
+    }
+
+    #[test]
+    fn media_elements_parser_and_tracker_queues_work_cross_platform() {
+        let raw = serde_json::json!(r#"[{
+            "ref_id": "media_1",
+            "tag": "video",
+            "src": "https://contribution.usercontent.google.com/download?id=1",
+            "current_src": "https://contribution.usercontent.google.com/download?id=1",
+            "ready_state": 4,
+            "network_state": 1,
+            "error_code": null,
+            "error_message": null,
+            "paused": false,
+            "duration_secs": 8.5,
+            "video_width": 1280,
+            "video_height": 720,
+            "in_shadow_dom": true
+        }]"#);
+        let media = parse_wk_media_elements(&raw);
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].tag, "video");
+        assert_eq!(media[0].video_width, 1280);
+        assert!(media[0].in_shadow_dom);
+
+        let mut dl = WkDownloadTracker::new();
+        dl.record_started("wkdl_1".to_string(), 1000);
+        assert!(dl.has_in_progress());
+        let base_ok = dl.snapshot_completed_ids();
+        let base_fail = dl.snapshot_failed_ids();
+        dl.record_progress("wkdl_1", 4096, 1500);
+        assert_eq!(dl.last_progress_at_ms(), 1500);
+        dl.record_completed(
+            "wkdl_1".to_string(),
+            SandboxDownloadRecord {
+                file_name: "project.zip".to_string(),
+                sandbox_path: PathBuf::from("/tmp/project.zip"),
+                size_bytes: 8192,
+                sha256: "abc123".to_string(),
+                source_origin: Some("https://gemini.google.com".to_string()),
+                downloaded_at_ms: 2000,
+            },
+        );
+        assert!(!dl.has_in_progress());
+        assert!(dl.find_new_failed(&base_fail).is_none());
+        let rec = dl
+            .find_new_completed(&base_ok, None)
+            .expect("completed download detected");
+        assert_eq!(rec.file_name, "project.zip");
+        assert_eq!(dl.recent_records(8).len(), 1);
+
+        let mut pq = WkPopupQueue::new();
+        pq.push(PopupEvent {
+            target_id: "wk_popup_1".to_string(),
+            url: "https://accounts.google.com/o/oauth2/auth".to_string(),
+            title: "Sign in".to_string(),
+            opener_target_id: None,
+            opener_frame_id: None,
+            opened_at_ms: 5000,
+        });
+        assert_eq!(pq.len(), 1);
+        assert!(pq.pop_since(6000).is_none());
+        assert!(pq.pop_since(4500).is_some());
+        assert!(pq.is_empty());
+
+        let mut fc: WkFileChooserQueue<u32> = WkFileChooserQueue::new();
+        fc.set_intercept_enabled(true);
+        assert!(fc.is_intercept_enabled());
+        fc.arm_next_paths(vec![PathBuf::from("/tmp/a.txt")]);
+        assert_eq!(fc.take_armed_paths().unwrap().len(), 1);
+        let (ev, disp) = fc.push_pending(true, 100, 77);
+        assert!(disp.is_none());
+        assert_eq!(ev.mode, "selectMultiple");
+        let node_id = ev.backend_node_id.unwrap();
+        assert_eq!(fc.take_by_node_id(node_id).map(|(_, h)| h), Some(77));
+    }
+
+    #[test]
+    fn page_fetch_post_redirect_policy_blocks_blocklisted_and_unapproved_redirect_targets() {
+        let mut cfg = browser_policy::OriginPolicyConfig::default();
+        cfg.allowlist = vec!["gemini.google.com".to_string()];
+        cfg.blocklist = vec!["blocked.googleusercontent.com".to_string()];
+
+        // Companion download host from approved source origin is permitted.
+        assert!(evaluate_wk_page_fetch_origin_policy(
+            "https://contribution.usercontent.google.com/download?id=1",
+            Some("https://gemini.google.com/app"),
+            Some(&cfg),
+            &[],
+        )
+        .is_ok());
+
+        // Redirect to an unapproved third-party host is blocked with OriginApprovalRequired.
+        assert!(matches!(
+            evaluate_wk_page_fetch_origin_policy(
+                "https://unapproved.example.com/secret",
+                Some("https://gemini.google.com/app"),
+                Some(&cfg),
+                &[],
+            ),
+            Err(BotBrowserError::OriginApprovalRequired { .. })
+        ));
+
+        // Redirect to a blocklisted companion host or cloud metadata IMDS is denied fail-closed.
+        assert!(matches!(
+            evaluate_wk_page_fetch_origin_policy(
+                "https://blocked.googleusercontent.com/payload",
+                Some("https://gemini.google.com/app"),
+                Some(&cfg),
+                &[],
+            ),
+            Err(BotBrowserError::OriginDenied { .. })
+        ));
+        assert!(matches!(
+            evaluate_wk_page_fetch_origin_policy(
+                "http://169.254.169.254/latest/meta-data/",
+                Some("https://gemini.google.com/app"),
+                Some(&cfg),
+                &[],
+            ),
+            Err(BotBrowserError::OriginDenied { .. })
+        ));
+    }
+}
+
+/// Evaluates `browser_policy::evaluate_download_origin_policy` for a `WkWebViewBackend::page_fetch`
+/// request URL or post-redirect `resp.url`, failing closed on empty URLs, unapproved origins,
+/// blocklisted hosts, or SSRF/metadata addresses.
+pub fn evaluate_wk_page_fetch_origin_policy(
+    target_url: &str,
+    source_url: Option<&str>,
+    policy: Option<&browser_policy::OriginPolicyConfig>,
+    session_allowed_origins: &[String],
+) -> Result<(), BotBrowserError> {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() {
+        return Err(BotBrowserError::OriginDenied {
+            code: "missing_final_url".to_string(),
+            reason: "page_fetch URL must not be empty".to_string(),
+        });
+    }
+    let Some(cfg) = policy else {
+        return Ok(());
+    };
+    match browser_policy::evaluate_download_origin_policy(
+        trimmed,
+        source_url,
+        cfg,
+        session_allowed_origins,
+    ) {
+        browser_policy::OriginDecision::Allow { .. } => Ok(()),
+        browser_policy::OriginDecision::NeedsApproval {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        } => Err(BotBrowserError::OriginApprovalRequired {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        }),
+        browser_policy::OriginDecision::Deny { code, reason } => Err(BotBrowserError::OriginDenied {
+            code: bot_browser::origin_deny_code_str(code).to_string(),
+            reason,
+        }),
+    }
+}
+
 
 

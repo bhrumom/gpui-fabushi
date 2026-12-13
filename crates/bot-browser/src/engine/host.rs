@@ -133,6 +133,7 @@ pub struct UnsupportedVideoInfo {
     pub filename: String,
     pub mime: String,
     pub page_url: String,
+    pub has_dirty_editable: bool,
 }
 
 /// Site WebAuthn / Apple Passkey request refused by the CEF passkey gate (e.g. when the running
@@ -3124,8 +3125,26 @@ impl CefEngineHost {
                     }
                 }
                 EngineMsg::PopupBlocked { tab_id, url } => {
+                    let redacted = crate::host_facts::redact_sensitive_url(&url);
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        tab.prompts.popup.record(url, Instant::now());
+                        tab.prompts.popup.record(url.clone(), Instant::now());
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        let entry = obs.entry(tab_id).or_default();
+                        entry.push(
+                            "popup_blocked",
+                            "warning",
+                            &format!("Popup blocked: {redacted}"),
+                            "cef:PopupBlocked",
+                        );
+                        entry.push_popup(crate::types::PopupEvent {
+                            target_id: format!("popup-blocked-{tab_id}"),
+                            url,
+                            title: "[popup_blocked]".to_owned(),
+                            opener_target_id: Some(format!("cef-tab-{tab_id}")),
+                            opener_frame_id: None,
+                            opened_at_ms: chrono::Utc::now().timestamp_millis(),
+                        });
                     }
                 }
                 EngineMsg::PopupOpen {
@@ -3154,13 +3173,32 @@ impl CefEngineHost {
                                 t.space_id.clone(),
                                 t.profile_id.clone(),
                                 t.fingerprint.clone(),
+                                t.prompts.agent_driven,
                             )
                         });
                         if let Some(opener_wire_ctx) = guard.tab_wire_contexts.get(&tab_id).cloned() {
                             guard.tab_wire_contexts.insert(popup_tid, opener_wire_ctx);
                         }
-                        let (opener_ctx, opener_isolated, opener_space, opener_profile, opener_fp) =
-                            opener_meta.unwrap_or((ContextKind::Default, false, None, None, None));
+                        if let Some(opener_sandbox) = guard.tab_sandboxes.get(&tab_id).cloned() {
+                            guard.tab_sandboxes.insert(popup_tid, opener_sandbox);
+                        }
+                        let (
+                            opener_ctx,
+                            opener_isolated,
+                            opener_space,
+                            opener_profile,
+                            opener_fp,
+                            opener_agent_driven,
+                        ) = opener_meta.unwrap_or((
+                            ContextKind::Default,
+                            false,
+                            None,
+                            None,
+                            None,
+                            false,
+                        ));
+                        let mut popup_prompts = TabPromptState::default();
+                        popup_prompts.agent_driven = opener_agent_driven;
                         let mut popup_tab = CefTabState {
                             id: popup_tid,
                             url: url.clone(),
@@ -3181,7 +3219,7 @@ impl CefEngineHost {
                             scale: sc,
                             find: FindState::default(),
                             site_info: SiteInfoState::default(),
-                            prompts: TabPromptState::default(),
+                            prompts: popup_prompts,
                             context_menu: None,
                             downloads: Vec::new(),
                             pending_download_saves: Vec::new(),
@@ -3332,14 +3370,21 @@ impl CefEngineHost {
                             .find(|t| t.id == tab_id)
                             .map(|t| t.prompts.agent_driven)
                             .unwrap_or(true);
-                        let sandbox_opt = if tab_is_agent {
+                        let sandbox_opt = if file.auto_open {
+                            None
+                        } else if tab_is_agent || !file.user_save {
                             guard.tab_sandboxes.get(&tab_id).cloned()
                         } else {
-                            None
+                            guard.tab_sandboxes.get(&tab_id).and_then(|sb| {
+                                (!file.path.is_empty()
+                                    && path_is_inside(Path::new(&file.path), &sb.downloads_dir()))
+                                .then(|| Arc::clone(sb))
+                            })
                         };
                         if let Some(sandbox) = sandbox_opt {
                             // Always enforce sandbox isolation & SHA-256 recording for sandbox-bound
-                            // agent tabs, even when `DownloadSaveRequest` set `user_save: true`.
+                            // agent downloads, while never hijacking human `auto_open: true` video
+                            // downloads.
                             isolate_agent_download_to_sandbox(&sandbox, &mut file);
                         } else if !file.user_save {
                             mirror_agent_download_to_user_dir(&guard.downloads_dir, &mut file);
@@ -3357,7 +3402,20 @@ impl CefEngineHost {
                         }
                     }
                     if let Ok(mut obs) = self.observers.lock() {
-                        obs.entry(tab_id).or_default().upsert_download_event(
+                        let entry = obs.entry(tab_id).or_default();
+                        if file.state == DownloadState::Failed {
+                            let err_detail = file
+                                .error
+                                .as_deref()
+                                .unwrap_or("download failed or canceled");
+                            entry.push(
+                                "download_failed",
+                                "error",
+                                &format!("Download '{}' failed: {err_detail}", file.name),
+                                "cef:Download",
+                            );
+                        }
+                        entry.upsert_download_event(
                             crate::types::CdpDownloadEvent {
                                 guid: file.id.clone(),
                                 url: file.source_url.clone().unwrap_or_default(),
@@ -3386,16 +3444,13 @@ impl CefEngineHost {
                     total_bytes,
                     auto_open,
                 } => {
-                    let tab_is_agent = guard
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == tab_id)
-                        .map(|t| t.prompts.agent_driven)
-                        .unwrap_or(false);
-                    let bound_sandbox = if tab_is_agent {
-                        guard.tab_sandboxes.get(&tab_id).cloned()
-                    } else {
+                    // Never hijack human `auto_open: true` video downloads into an agent sandbox;
+                    // for non-auto-open downloads on a sandbox-bound tab, route into the bound
+                    // sandbox and enforce `is_dangerous_download`.
+                    let bound_sandbox = if auto_open {
                         None
+                    } else {
+                        guard.tab_sandboxes.get(&tab_id).cloned()
                     };
                     if let Some(sandbox) = bound_sandbox {
                         let is_dangerous = executable
@@ -3455,12 +3510,14 @@ impl CefEngineHost {
                     filename,
                     mime,
                     page_url,
+                    has_dirty_editable,
                 } => {
                     let info = UnsupportedVideoInfo {
                         src,
                         filename,
                         mime,
                         page_url,
+                        has_dirty_editable,
                     };
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.unsupported_video = Some(info.clone());
@@ -6011,6 +6068,33 @@ impl CefEngineHost {
             .unwrap_or_default()
     }
 
+    /// Returns downloads recorded on `tab_id`.
+    pub fn tab_downloads(&self, tab_id: u64) -> Vec<DownloadFile> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.tabs.iter().find(|t| t.id == tab_id).map(|t| t.downloads.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Returns downloads recorded on `tab_id` or any adopted popup tab opened by `tab_id`.
+    pub fn tab_or_child_downloads(&self, tab_id: u64) -> Vec<DownloadFile> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for tab in &guard.tabs {
+            if tab.id == tab_id || tab.opener_tab_id == Some(tab_id) {
+                for dl in &tab.downloads {
+                    if !out.iter().any(|existing: &DownloadFile| existing.id == dl.id) {
+                        out.push(dl.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn clear_completed_downloads(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard
@@ -6079,8 +6163,61 @@ impl CefEngineHost {
             url: trimmed.to_owned(),
             filename,
             auto_open,
+            agent_download: false,
         });
         self.wake();
+    }
+
+    /// Triggers an authenticated agent browser download for `url` into the tab's agent staging
+    /// directory / bound [`SessionSandbox`] without auto-opening in an external OS viewer.
+    pub fn start_agent_download(&self, tab_id: u64, url: String, filename: Option<String>) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.send(HostMsg::StartDownload {
+            tab_id,
+            url: trimmed.to_owned(),
+            filename,
+            auto_open: false,
+            agent_download: true,
+        });
+        self.wake();
+    }
+
+    /// Returns any currently reported unsupported-video diagnostic for `tab_id` mapped into the
+    /// cross-crate [`crate::types::BrowserUnsupportedVideoInfo`] snapshot contract.
+    pub fn tab_unsupported_video(
+        &self,
+        tab_id: u64,
+    ) -> Option<crate::types::BrowserUnsupportedVideoInfo> {
+        let guard = self.inner.lock().ok()?;
+        let uv = guard
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)?
+            .unsupported_video
+            .as_ref()?;
+        let codec_hint = if !uv.mime.trim().is_empty() {
+            uv.mime.trim().to_owned()
+        } else {
+            "video/mp4 (H.264/AAC)".to_owned()
+        };
+        let reason = if !uv.filename.trim().is_empty() {
+            format!(
+                "Embedded Chromium engine lacks proprietary H.264/AAC codecs to decode '{}' inline; download via browser_download or switch to native playback",
+                uv.filename.trim()
+            )
+        } else {
+            "Embedded Chromium engine lacks proprietary H.264/AAC codecs to decode this video inline; download via browser_download or switch to native playback"
+                .to_owned()
+        };
+        Some(crate::types::BrowserUnsupportedVideoInfo {
+            src: uv.src.clone(),
+            page_url: uv.page_url.clone(),
+            codec_hint,
+            reason,
+        })
     }
 
     pub fn dismiss_unsupported_video(&self, tab_id: u64) {

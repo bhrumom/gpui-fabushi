@@ -249,6 +249,26 @@ impl LiveBrowserRpcService {
                     .tab_id
                     .as_deref()
                     .expect("validated by parse_tabs_params");
+                if raw_tab.starts_with("chrome:") {
+                    if let Some(hub) = &self.extension_hub {
+                        let shared = hub.list_shared_tabs_for_member(member_id);
+                        if let Some(found) = shared.into_iter().find(|t| {
+                            t.namespaced_tab_id == raw_tab || t.tab.tab_id.to_string() == raw_tab
+                        }) {
+                            return Ok(json!({
+                                "ok": true,
+                                "action": "switch",
+                                "source": "extension",
+                                "tab_id": found.namespaced_tab_id,
+                                "active_tab": found,
+                                "round_status_line": self.spaces.format_round_status_line(parsed.space_id),
+                            }));
+                        }
+                    }
+                    return Err(BrowserRpcError::NotFound(format!(
+                        "shared Chrome extension tab '{raw_tab}' not found"
+                    )));
+                }
                 if let Some(sid) = parsed.space_id.or_else(|| self.spaces.active_space_id()) {
                     let tab = self.spaces.switch_tab(sid, raw_tab)?;
                     return Ok(json!({
@@ -269,6 +289,7 @@ impl LiveBrowserRpcService {
                             "ok": true,
                             "action": "switch",
                             "source": "extension",
+                            "tab_id": found.namespaced_tab_id,
                             "active_tab": found,
                             "round_status_line": self.spaces.format_round_status_line(None),
                         }));
@@ -332,6 +353,7 @@ impl LiveBrowserRpcService {
                         "ok": outcome.ok,
                         "source": "extension",
                         "scope": parsed.scope_name,
+                        "all_frames": parsed.all_frames,
                         "snapshot": outcome.data,
                         "facts": outcome.facts,
                         "error_code": outcome.error_code,
@@ -355,8 +377,12 @@ impl LiveBrowserRpcService {
             .ensure_session_backend(&session_id, None)
             .await
             .map_err(Self::map_bot_error)?;
+        let mut capture_opts = parsed.options.clone();
+        if parsed.all_frames {
+            capture_opts.include_ax_tree = true;
+        }
         let snapshot = backend
-            .snapshot_dom_with_options(&parsed.options)
+            .snapshot_dom_with_options(&capture_opts)
             .await
             .map_err(Self::map_bot_error)?;
         let mut out = serde_json::to_value(&snapshot)
@@ -364,6 +390,7 @@ impl LiveBrowserRpcService {
         if let Some(obj) = out.as_object_mut() {
             obj.insert("source".to_string(), json!("cef"));
             obj.insert("session_id".to_string(), json!(session_id));
+            obj.insert("all_frames".to_string(), json!(parsed.all_frames));
             if let Some(line) = self.spaces.format_round_status_line(parsed.space_id) {
                 obj.insert("round_status_line".to_string(), json!(line));
             }
@@ -436,8 +463,17 @@ impl LiveBrowserRpcService {
             .space_id
             .and_then(|id| self.spaces.get_space(id))
             .map(|s| s.name);
+        let effective_code = if let Some(ref args_val) = parsed.args {
+            let serialized = serde_json::to_string(args_val)
+                .map_err(|e| BrowserRpcError::InvalidArgument(format!("invalid 'args' JSON: {e}")))?
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            format!("const args = {serialized};\n{}", parsed.code)
+        } else {
+            parsed.code
+        };
         let code_req = BrowserCodeRequest {
-            code: parsed.code,
+            code: effective_code,
             timeout_ms: parsed.timeout_ms,
             space_id: parsed.space_id,
             space_name,

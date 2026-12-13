@@ -223,7 +223,8 @@ pub fn is_dangerous_download(name: &str, mime: &str) -> bool {
 ///
 /// Allows only:
 /// - `http:` / `https:` without embedded credentials,
-/// - `data:` URLs,
+/// - safe `data:` URLs (excluding HTML, XHTML, script, active/base64 SVG, control/bidi headers,
+///   and dangerous executable MIME types),
 /// - `blob:` URLs whose inner origin is `null/` or credential-free `http:`/`https:`.
 ///
 /// Unconditionally rejects `file:`, `oc-preview:`, `chrome-extension:`, `chrome:`, `devtools:`,
@@ -236,17 +237,144 @@ pub fn download_url_allowed(url: &str) -> bool {
     if crate::destination_origin(trimmed).is_some() {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:") {
-        return true;
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return is_safe_data_download_url(&trimmed[5..]);
     }
-    if let Some(rest) = trimmed.strip_prefix("blob:").or_else(|| {
-        lower.starts_with("blob:").then(|| &trimmed[5..])
-    }) {
-        let rest_lower = rest.to_ascii_lowercase();
-        return rest_lower.starts_with("null/") || crate::destination_origin(rest).is_some();
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("blob:"))
+    {
+        let rest = &trimmed[5..];
+        let is_null_blob = rest
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("null/"));
+        return is_null_blob || crate::destination_origin(rest).is_some();
     }
     false
+}
+
+/// Maximum byte length scanned for inline non-base64 `data:image/svg+xml` download payloads;
+/// oversized inline SVG `data:` URLs fail closed (legitimate large exports use `blob:` URLs).
+const MAX_INLINE_SVG_DATA_SCAN_BYTES: usize = 256 * 1024;
+
+fn is_safe_data_download_url(after_colon: &str) -> bool {
+    let Some((meta, payload)) = after_colon.split_once(',') else {
+        return false;
+    };
+    if meta.chars().any(|c| is_bidi_control(c) || c.is_control()) {
+        return false;
+    }
+    let mut parts = meta.split(';');
+    let raw_mime = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+
+    // RFC 2397 defaults an omitted media type (`data:,hello`) to `text/plain;charset=US-ASCII`.
+    if raw_mime.is_empty() {
+        return true;
+    }
+    if is_dangerous_download_mime(&raw_mime) {
+        return false;
+    }
+    if matches!(
+        raw_mime.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "text/vbscript"
+            | "application/x-vbscript"
+            | "multipart/related"
+    ) {
+        return false;
+    }
+    if raw_mime == "image/svg+xml" {
+        if is_base64 || payload.len() > MAX_INLINE_SVG_DATA_SCAN_BYTES {
+            return false;
+        }
+        return !svg_data_payload_has_active_content(payload);
+    }
+    true
+}
+
+fn svg_data_payload_has_active_content(payload: &str) -> bool {
+    let decoded = percent_decode_ascii_lower(payload);
+    if decoded.contains("<script")
+        || decoded.contains("<foreignobject")
+        || decoded.contains("<iframe")
+        || decoded.contains("<object")
+        || decoded.contains("<embed")
+        || decoded.contains("javascript:")
+        || decoded.contains("vbscript:")
+        || decoded.contains("data:text/html")
+        || decoded.contains("&#")
+    {
+        return true;
+    }
+    let bytes = decoded.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let boundary = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b'<' | b'/' | b'"' | b'\'');
+        if boundary && bytes[i] == b'o' && bytes[i + 1] == b'n' && bytes[i + 2].is_ascii_alphabetic()
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn percent_decode_ascii_lower(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let b = (hi << 4) | lo;
+            if b.is_ascii() {
+                out.push((b as char).to_ascii_lowercase());
+            } else {
+                out.push(' ');
+            }
+            i += 3;
+            continue;
+        }
+        if bytes[i].is_ascii() {
+            out.push((bytes[i] as char).to_ascii_lowercase());
+        } else {
+            out.push(' ');
+        }
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn tail_bytes(s: &str, max_bytes: usize) -> &str {

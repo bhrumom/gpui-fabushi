@@ -639,7 +639,7 @@ pub(crate) async fn execute_single_step(
             value = Some(eval.value);
         }
         BrowserRunStepAction::WaitForDownload { timeout_ms } => {
-            let t = timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).clamp(50, 30_000);
+            let t = timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).clamp(50, 180_000);
             let rec = backend.wait_for_download(t).await?;
             detail = Some(rec.file_name.clone());
             value = Some(serde_json::to_value(&rec).unwrap_or(Value::Null));

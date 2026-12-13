@@ -305,6 +305,9 @@ pub use security::http_client::{
     is_safe_resolved_ip_for_host, is_tun_fake_ip_v4, read_body_bounded,
     set_desktop_tun_fake_ip_allowed,
 };
+pub use security::http_download::{
+    DEFAULT_DOWNLOAD_HTTP_TIMEOUT_SECS, SafeDownloadFileResult, stream_response_to_writer_bounded,
+};
 pub use security::policy::{
     HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse, UntrustedDataFence,
     ValidatedEndpoint, wrap_untrusted_data,

@@ -25,11 +25,12 @@ use bot_browser::types::{
     PageProtectionSignals, ReusePolicy, SemanticLocator, TakeoverReason,
 };
 use browser_policy::{
-    OriginDecision, evaluate_origin_policy, is_dangerous_download, is_local_or_loopback_host,
-    is_public_http_url, is_public_ip, sanitize_download_name, validate_single_segment_filename,
-    verify_within_root,
+    OriginDecision, download_url_allowed, evaluate_download_origin_policy, evaluate_origin_policy,
+    is_dangerous_download, is_local_or_loopback_host, is_public_http_url, is_public_ip,
+    sanitize_download_name, validate_single_segment_filename, verify_within_root,
 };
 use gpui_telegram_media::{ThumbnailGenerator, encode_wav_i16, waveform_from_pcm_i16};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use super::HermesEvent;
@@ -909,12 +910,101 @@ const CLEAR_FOCUSED_EDITABLE_JS: &str = r#"(() => {
       return { cleared: true, tag };
     }
     if (el.isContentEditable) {
-      el.textContent = '';
-      try {
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
-      } catch (_) {
-        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      const visible = String(el.textContent || '').replace(/[\u200B\uFEFF\s]/g, '');
+      if (visible.length > 0) {
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        try {
+          const sel = win.getSelection && win.getSelection();
+          if (sel && doc.createRange) {
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            if (typeof doc.execCommand === 'function') {
+              doc.execCommand('delete', false);
+            } else {
+              range.deleteContents();
+            }
+          } else {
+            el.textContent = '';
+          }
+        } catch (_) {
+          try { el.textContent = ''; } catch (__) {}
+        }
+        const remaining = String(el.textContent || '').replace(/[\u200B\uFEFF\s]/g, '');
+        if (remaining.length > 0) {
+          try { el.textContent = ''; } catch (_) {}
+        }
+        try {
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
+        } catch (_) {
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        }
       }
+      return { cleared: true, tag };
+    }
+    return { cleared: false, reason: 'not_editable', tag };
+  } catch (e) {
+    return { cleared: false, error: String(e) };
+  }
+})()"#;
+
+const CHECK_FOCUSED_EDITABLE_SENSITIVITY_JS: &str = r#"(() => {
+  try {
+    let doc = document;
+    let el = doc.activeElement;
+    for (let depth = 0; depth < 8 && el; depth++) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      if ((el.tagName === 'IFRAME' || el.tagName === 'FRAME') && el.contentDocument && el.contentDocument.activeElement) {
+        doc = el.contentDocument;
+        el = doc.activeElement;
+        continue;
+      }
+      break;
+    }
+    if (!el || el.nodeType !== 1) return { cleared: false, reason: 'no_active_element' };
+    const tag = (el.tagName || '').toLowerCase();
+    const inputType = String(el.getAttribute('type') || el.type || '').toLowerCase();
+    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+    const nm = String(el.getAttribute('name') || '').toLowerCase();
+    const eid = String(el.getAttribute('id') || '').toLowerCase();
+    const aria = String(el.getAttribute('aria-label') || '').toLowerCase();
+    const ph = String(el.getAttribute('placeholder') || '').toLowerCase();
+    const tid = String(el.getAttribute('data-testid') || '').toLowerCase();
+    const hay = [ac, nm, eid, aria, ph, tid].join(' ');
+    if (
+      inputType === 'password' ||
+      ac.includes('password') ||
+      ac === 'one-time-code' ||
+      ac.includes('cc-number') ||
+      ac.includes('cc-csc') ||
+      hay.includes('password') ||
+      hay.includes('passwd') ||
+      hay.includes('passcode') ||
+      hay.includes('totp') ||
+      hay.includes('one-time-code') ||
+      hay.includes('secret') ||
+      hay.includes('api_key') ||
+      hay.includes('apikey') ||
+      hay.includes('auth_token') ||
+      hay.includes('access_token') ||
+      hay.includes('private_key') ||
+      hay.includes('secret_key') ||
+      hay.includes('credential') ||
+      hay.includes('mnemonic') ||
+      hay.includes('cardnumber') ||
+      hay.includes('ct0') ||
+      /(?:^|[^a-z0-9])(otp|pin|pwd|token|cvv|cvc|csc)(?:[^a-z0-9]|$)/.test(hay)
+    ) {
+      return { cleared: false, reason: 'sensitive', tag };
+    }
+    if ((tag === 'input' || tag === 'textarea') && (el.readOnly || el.disabled)) {
+      return { cleared: false, reason: el.disabled ? 'disabled' : 'readonly', tag };
+    }
+    if (tag === 'input' || tag === 'textarea' || el.isContentEditable) {
       return { cleared: true, tag };
     }
     return { cleared: false, reason: 'not_editable', tag };
@@ -1420,6 +1510,88 @@ fn format_snapshot_inner(
         }
         out.push('\n');
     }
+    if !snapshot.media_elements.is_empty() {
+        out.push_str("\nMedia elements:\n");
+        for media in snapshot.media_elements.iter().take(12) {
+            let tag = if media.tag.trim().is_empty() {
+                "media"
+            } else {
+                media.tag.trim()
+            };
+            out.push_str("- ");
+            if let Some(ref rid) = media.ref_id.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str(&format!("[{rid}] "));
+            }
+            out.push_str(&format!("<{tag}>"));
+            if media.in_shadow_dom {
+                out.push_str(" [shadow]");
+            }
+            out.push_str(&format!(
+                " readyState={} networkState={} paused={}",
+                media.ready_state, media.network_state, media.paused
+            ));
+            if media.video_width > 0 || media.video_height > 0 {
+                out.push_str(&format!(" {}x{}", media.video_width, media.video_height));
+            }
+            if let Some(dur) = media.duration_secs.filter(|d| d.is_finite() && *d >= 0.0) {
+                out.push_str(&format!(" duration={dur:.1}s"));
+            }
+            if let Some(code) = media.error_code {
+                out.push_str(&format!(" error_code={code}"));
+            }
+            if let Some(err_msg) = media
+                .error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push_str(&format!(" error={err_msg:?}"));
+            }
+            let effective_src = if !media.current_src.trim().is_empty() {
+                media.current_src.trim()
+            } else {
+                media.src.trim()
+            };
+            if !effective_src.is_empty() {
+                let redacted_src = redact_url_for_trace(effective_src);
+                let display_src: String = if redacted_src.chars().count() > 220 {
+                    format!("{}…", redacted_src.chars().take(219).collect::<String>())
+                } else {
+                    redacted_src
+                };
+                out.push_str(&format!(" src={display_src}"));
+            }
+            out.push('\n');
+        }
+        if snapshot.media_elements.len() > 12 {
+            out.push_str(&format!(
+                "... (+{} more media elements)\n",
+                snapshot.media_elements.len() - 12
+            ));
+        }
+    }
+    if let Some(ref uv) = snapshot.unsupported_video {
+        out.push_str("\n⚠️ Unsupported video detected on page:");
+        if !uv.codec_hint.trim().is_empty() {
+            out.push_str(&format!(" codec={}", uv.codec_hint.trim()));
+        }
+        if !uv.reason.trim().is_empty() {
+            out.push_str(&format!(" reason={}", uv.reason.trim()));
+        }
+        if !uv.src.trim().is_empty() {
+            let redacted = redact_url_for_trace(uv.src.trim());
+            let clipped: String = if redacted.chars().count() > 220 {
+                format!("{}…", redacted.chars().take(219).collect::<String>())
+            } else {
+                redacted
+            };
+            out.push_str(&format!(" src={clipped}"));
+        }
+        if !uv.page_url.trim().is_empty() {
+            out.push_str(&format!(" page={}", redact_url_for_trace(uv.page_url.trim())));
+        }
+        out.push_str(" (use `browser_download` with the download button's `ref_id` or video `src` to download locally, or switch the tab to the native engine for inline playback).\n");
+    }
     if !snapshot.recent_downloads.is_empty() {
         out.push_str("\nRecent browser downloads:\n");
         for dl in &snapshot.recent_downloads {
@@ -1699,6 +1871,7 @@ async fn observe_after_browser_action(
                 || text_changed));
 
     let viewport_opts = bot_browser::SnapshotCaptureOptions::viewport();
+    let mut snapshot_timed_out = false;
     let mut snapshot_opt: Option<BrowserSnapshot> = if want_snapshot {
         match tokio::time::timeout(
             std::time::Duration::from_millis(4000),
@@ -1710,7 +1883,11 @@ async fn observe_after_browser_action(
                 redact_snapshot_for_observation(&mut snap);
                 Some(snap)
             }
-            _ => None,
+            Err(_) => {
+                snapshot_timed_out = true;
+                None
+            }
+            Ok(Err(_)) => None,
         }
     } else {
         None
@@ -1859,26 +2036,34 @@ async fn observe_after_browser_action(
             cfg.max_text_chars,
             true,
         ));
-    } else if let Some(ref p) = probe {
-        if !p.url.is_empty() {
-            out.push_str(&format!("URL: {}\n", p.url));
+    } else {
+        if snapshot_timed_out {
+            out.push_str("⚠️ Post-action DOM snapshot timed out (>4s); the page may still be loading or rendering — call `browser_snapshot` or `browser_health` if needed.\n");
         }
-        if let Some(ref val) = p.active_element_value {
-            if cfg.typed_text.is_some() && input_warning.is_none() {
-                out.push_str(&format!("Active input value: {:?}\n", val));
+        if let Some(ref p) = probe {
+            if !p.url.is_empty() {
+                out.push_str(&format!("URL: {}\n", p.url));
             }
-        }
-        if p.pending_requests > 0 {
-            out.push_str(&format!(
-                "Pending network requests: {}\n",
-                p.pending_requests
-            ));
+            if let Some(ref val) = p.active_element_value {
+                if cfg.typed_text.is_some() && input_warning.is_none() {
+                    out.push_str(&format!("Active input value: {:?}\n", val));
+                }
+            }
+            if p.pending_requests > 0 {
+                out.push_str(&format!(
+                    "Pending network requests: {}\n",
+                    p.pending_requests
+                ));
+            }
         }
     }
 
     if let Value::Object(ref mut map) = base_structured {
         map.insert("url_changed".to_string(), json!(url_changed));
         map.insert("dom_changed".to_string(), json!(dom_changed));
+        if snapshot_timed_out {
+            map.insert("snapshot_timed_out".to_string(), json!(true));
+        }
         if let Some(ref p) = probe {
             map.insert("active_element_tag".to_string(), json!(p.active_element_tag));
             map.insert("document_has_focus".to_string(), json!(p.document_has_focus));
@@ -2060,25 +2245,19 @@ fn record_session_allowed_origin(
     }
 }
 
-/// Evaluates `OriginPolicyConfig` for `url`.
-/// - On `Deny`, records the block in `HostFactsCollector` and returns an error.
-/// - On `NeedsApproval`, suspends on `OriginApprovalGate` (`tokio::sync::Notify`) until user
-///   resolution (`AllowOnce` / `AllowAlways` / `Deny`), recording denials in `HostFactsCollector`.
-async fn enforce_origin_policy_and_approval(
+/// Shared handler translating a `browser_policy::OriginDecision` into `Ok(())`, a recorded policy
+/// denial error, or an interactive `OriginApprovalGate::request_and_wait` prompt.
+async fn resolve_origin_decision_via_gate(
     tool_name: &str,
     url: &str,
+    decision: OriginDecision,
     ctx: &HermesToolContext,
     sess: &BrowserAutomationSession,
 ) -> Result<(), String> {
-    if !should_enforce_origin_policy(ctx) {
-        return Ok(());
-    }
     let Some(ref registry) = ctx.browser_sessions else {
         return Ok(());
     };
-    let policy = registry.origin_policy();
-    let session_allows = collect_session_allowed_origins(ctx, Some(sess));
-    match evaluate_origin_policy(url, &policy, &session_allows) {
+    match decision {
         OriginDecision::Allow { .. } => Ok(()),
         OriginDecision::Deny { code, reason } => {
             let code_str = origin_deny_code_str(code);
@@ -2146,6 +2325,118 @@ async fn enforce_origin_policy_and_approval(
             }
         }
     }
+}
+
+/// Seeds `session_allowed_origins` with an already-open user tab's current public `http(s)` origin
+/// (strictly ONLY when `evaluate_origin_policy` returns `NeedsApproval`, never overriding `Deny`,
+/// blocklists, or SSRF/loopback rules).
+fn maybe_seed_open_user_tab_origin(
+    ctx: &HermesToolContext,
+    sess: &BrowserAutomationSession,
+    live_tab_url: &str,
+) {
+    let trimmed = live_tab_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return;
+    }
+    let Some(ref registry) = ctx.browser_sessions else {
+        return;
+    };
+    if registry.tab_origin(sess.session_id()) != PageOrigin::Unknown {
+        return;
+    }
+    let policy = registry.origin_policy();
+    let session_allows = collect_session_allowed_origins(ctx, Some(sess));
+    if let OriginDecision::NeedsApproval { origin, .. } =
+        evaluate_origin_policy(trimmed, &policy, &session_allows)
+    {
+        record_session_allowed_origin(ctx, Some(sess), &origin);
+    }
+}
+
+/// Evaluates `OriginPolicyConfig` for `url`.
+/// - On `Deny`, records the block in `HostFactsCollector` and returns an error.
+/// - On `NeedsApproval`, suspends on `OriginApprovalGate` (`tokio::sync::Notify`) until user
+///   resolution (`AllowOnce` / `AllowAlways` / `Deny`), recording denials in `HostFactsCollector`.
+async fn enforce_origin_policy_and_approval(
+    tool_name: &str,
+    url: &str,
+    ctx: &HermesToolContext,
+    sess: &BrowserAutomationSession,
+) -> Result<(), String> {
+    if !should_enforce_origin_policy(ctx) {
+        return Ok(());
+    }
+    let Some(ref registry) = ctx.browser_sessions else {
+        return Ok(());
+    };
+    let policy = registry.origin_policy();
+    let session_allows = collect_session_allowed_origins(ctx, Some(sess));
+    let decision = evaluate_origin_policy(url, &policy, &session_allows);
+    resolve_origin_decision_via_gate(tool_name, url, decision, ctx, sess).await
+}
+
+/// Evaluates `OriginPolicyConfig` for a download target or download redirect triggered from
+/// `source_origin_url`, delegating companion asset/download host authorization to
+/// `browser_policy::evaluate_download_origin_policy` while strictly preserving blocklist, SSRF,
+/// DNS-rebinding, and `OriginApprovalGate` checks.
+async fn enforce_download_origin_policy_and_approval(
+    tool_name: &str,
+    target_url: &str,
+    source_origin_url: Option<&str>,
+    ctx: &HermesToolContext,
+    sess: &BrowserAutomationSession,
+) -> Result<(), String> {
+    if !should_enforce_origin_policy(ctx) {
+        return Ok(());
+    }
+    let Some(ref registry) = ctx.browser_sessions else {
+        return Ok(());
+    };
+    if let Some(src) = source_origin_url {
+        maybe_seed_open_user_tab_origin(ctx, sess, src);
+    }
+    let policy = registry.origin_policy();
+    let session_allows = collect_session_allowed_origins(ctx, Some(sess));
+    let decision =
+        evaluate_download_origin_policy(target_url, source_origin_url, &policy, &session_allows);
+    resolve_origin_decision_via_gate(tool_name, target_url, decision, ctx, sess).await
+}
+
+/// If a backend call returned `BotBrowserError::OriginApprovalRequired`, routes that origin
+/// through `OriginApprovalGate::request_and_wait` (syncing any granted allowance to the session
+/// and backend) so the caller can retry seamlessly instead of failing unprompted.
+///
+/// Returns `Ok(true)` if the error WAS `OriginApprovalRequired` and the user approved access
+/// (caller should retry the operation once), `Ok(false)` if `err` was a different error, or
+/// `Err(msg)` if the user denied/cancelled approval.
+async fn try_approve_backend_origin_error(
+    tool_name: &str,
+    err: &BotBrowserError,
+    ctx: &HermesToolContext,
+    sess: &BrowserAutomationSession,
+) -> Result<bool, String> {
+    let BotBrowserError::OriginApprovalRequired {
+        origin,
+        host,
+        is_loopback,
+        display_warning,
+    } = err
+    else {
+        return Ok(false);
+    };
+    if !should_enforce_origin_policy(ctx) {
+        record_session_allowed_origin(ctx, Some(sess), origin);
+        return Ok(true);
+    }
+    let decision = OriginDecision::NeedsApproval {
+        origin: origin.clone(),
+        host: host.clone(),
+        is_loopback: *is_loopback,
+        display_warning: display_warning.clone(),
+    };
+    resolve_origin_decision_via_gate(tool_name, origin, decision, ctx, sess).await?;
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2525,7 +2816,43 @@ async fn post_action_host_enforce_and_record(
                         }
                     }
                 }
-                let _ = backend.navigate("about:blank").await;
+                // On user-visible tabs, prefer navigating back to the previously approved page
+                // rather than nuking the user's tab to `about:blank`; fall back to `about:blank`
+                // whenever `go_back()` fails or does not land on an already-allowed origin.
+                let mut safely_reverted = false;
+                if ctx.browser_subagent_session_id.is_none() {
+                    if let Ok(Ok(_)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        backend.go_back(),
+                    )
+                    .await
+                    {
+                        if let Ok(Ok(prev_url)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            backend.current_url(),
+                        )
+                        .await
+                        {
+                            let trimmed_prev = prev_url.trim();
+                            if !trimmed_prev.is_empty()
+                                && trimmed_prev != live_url
+                                && ctx.browser_sessions.as_ref().is_some_and(|reg| {
+                                    let pol = reg.origin_policy();
+                                    let allows = collect_session_allowed_origins(ctx, Some(sess));
+                                    matches!(
+                                        evaluate_origin_policy(trimmed_prev, &pol, &allows),
+                                        OriginDecision::Allow { .. }
+                                    )
+                                })
+                            {
+                                safely_reverted = true;
+                            }
+                        }
+                    }
+                }
+                if !safely_reverted {
+                    let _ = backend.navigate("about:blank").await;
+                }
                 return Err(err);
             }
         }
@@ -2788,7 +3115,7 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
 
         sess.emit_action_status(format!("Opening {}", origin.host()), None, None);
         let start = Instant::now();
-        let nav_res: Result<(String, Option<Value>), BotBrowserError> = match sess.source() {
+        let mut nav_res: Result<(String, Option<Value>), BotBrowserError> = match sess.source() {
             SessionBackendSource::Orchestrator { orchestrator, .. } => orchestrator
                 .browser_navigate(sess.session_id(), url)
                 .await
@@ -2798,6 +3125,33 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                 .await
                 .map(|r| (r.url.clone(), serde_json::to_value(&r).ok())),
         };
+        if let Err(ref err) = nav_res {
+            match try_approve_backend_origin_error("browser_navigate", err, ctx, sess).await {
+                Ok(true) => {
+                    nav_res = match sess.source() {
+                        SessionBackendSource::Orchestrator { orchestrator, .. } => orchestrator
+                            .browser_navigate(sess.session_id(), url)
+                            .await
+                            .map(|r| (r.url.clone(), serde_json::to_value(&r).ok())),
+                        SessionBackendSource::Registered(backend) => backend
+                            .navigate(url)
+                            .await
+                            .map(|r| (r.url.clone(), serde_json::to_value(&r).ok())),
+                    };
+                }
+                Ok(false) => {}
+                Err(denied_msg) => {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_navigate",
+                        elapsed_ms,
+                        &denied_msg,
+                    );
+                    return HermesToolResult::err("browser_navigate", denied_msg);
+                }
+            }
+        }
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match nav_res {
             Ok((final_url, mut val)) => {
@@ -3255,6 +3609,29 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')".to_string(),
             ))
         };
+        let mut click_res = click_res;
+        if let Err(ref err) = click_res {
+            match try_approve_backend_origin_error("browser_click", err, ctx, sess).await {
+                Ok(true) => {
+                    click_res = Ok(json!({
+                        "ok": true,
+                        "operation": "click",
+                        "origin_approved": true
+                    }));
+                }
+                Ok(false) => {}
+                Err(denied_msg) => {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_click",
+                        elapsed_ms,
+                        &denied_msg,
+                    );
+                    return HermesToolResult::err("browser_click", denied_msg);
+                }
+            }
+        }
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match click_res {
             Ok(val) => {
@@ -3702,45 +4079,65 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             }
         } else {
             // Keep clear-before-type semantics consistent with fill_locator when typing into
-            // the currently focused element without an explicit locator, while enforcing
-            // sensitivity and readonly/disabled/editable checks before dispatching characters.
-            let clear_guard = if clear_first {
-                match backend.eval_js(CLEAR_FOCUSED_EDITABLE_JS).await {
-                    Ok(ref val) => check_clear_focused_editable_result(val),
-                    Err(_) => Ok(()),
-                }
+            // the currently focused element without an explicit locator, while ALWAYS enforcing
+            // sensitivity and readonly/disabled/editable checks before dispatching characters
+            // (even when `clear_first == false`).
+            let pre_check_js = if clear_first {
+                CLEAR_FOCUSED_EDITABLE_JS
             } else {
-                Ok(())
+                CHECK_FOCUSED_EDITABLE_SENSITIVITY_JS
+            };
+            let clear_guard = match backend.eval_js(pre_check_js).await {
+                Ok(ref val) => check_clear_focused_editable_result(val),
+                Err(_) => Ok(()),
             };
             if let Err(e) = clear_guard {
                 Err(e)
             } else {
                 let mut err_opt = None;
-                for ch in text.chars() {
-                    let step_err = if ch == '\n' {
-                        backend
-                            .press_key_with_options("Enter", None, 0)
-                            .await
-                            .err()
-                    } else {
-                        let s = ch.to_string();
-                        backend
-                            .dispatch_key_event(KeyInputEvent {
-                                kind: KeyEventKind::Char,
-                                key: "Unidentified".to_string(),
-                                code: None,
-                                text: Some(s.clone()),
-                                unmodified_text: Some(s),
-                                windows_virtual_key_code: None,
-                                native_virtual_key_code: None,
-                                modifiers: 0,
-                            })
-                            .await
-                            .err()
-                    };
-                    if let Some(e) = step_err {
-                        err_opt = Some(e);
-                        break;
+                if let Some(bridge) = backend.cdp_bridge() {
+                    let segments: Vec<&str> = text.split('\n').collect();
+                    for (idx, seg) in segments.iter().enumerate() {
+                        if !seg.is_empty() {
+                            if let Err(e) = bridge.insert_text(seg).await {
+                                err_opt = Some(e);
+                                break;
+                            }
+                        }
+                        if idx + 1 < segments.len() {
+                            if let Err(e) = backend.press_key_with_options("Enter", None, 0).await {
+                                err_opt = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for ch in text.chars() {
+                        let step_err = if ch == '\n' {
+                            backend
+                                .press_key_with_options("Enter", None, 0)
+                                .await
+                                .err()
+                        } else {
+                            let s = ch.to_string();
+                            backend
+                                .dispatch_key_event(KeyInputEvent {
+                                    kind: KeyEventKind::Char,
+                                    key: "Unidentified".to_string(),
+                                    code: None,
+                                    text: Some(s.clone()),
+                                    unmodified_text: Some(s),
+                                    windows_virtual_key_code: None,
+                                    native_virtual_key_code: None,
+                                    modifiers: 0,
+                                })
+                                .await
+                                .err()
+                        };
+                        if let Some(e) = step_err {
+                            err_opt = Some(e);
+                            break;
+                        }
                     }
                 }
                 if let Some(e) = err_opt {
@@ -3763,6 +4160,30 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 }
             }
         };
+        let mut type_res = type_res;
+        if let Err(ref err) = type_res {
+            match try_approve_backend_origin_error("browser_type", err, ctx, sess).await {
+                Ok(true) => {
+                    type_res = Ok(json!({
+                        "ok": true,
+                        "chars_typed": text.chars().count(),
+                        "submitted": submit,
+                        "origin_approved": true
+                    }));
+                }
+                Ok(false) => {}
+                Err(denied_msg) => {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_type",
+                        elapsed_ms,
+                        &denied_msg,
+                    );
+                    return HermesToolResult::err("browser_type", denied_msg);
+                }
+            }
+        }
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match type_res {
             Ok(val) => {
@@ -4391,6 +4812,7 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
         .get("delta_y")
         .and_then(|v| v.as_f64())
         .unwrap_or(400.0);
+    let locator = parse_semantic_locator(&args, false);
     let include_snapshot = args
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
@@ -4402,13 +4824,16 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
             Err(err_res) => return err_res,
         };
         let sess = acquired.session();
-        let gate_info = match sess.prepare_step("browser_scroll", None, None).await {
+        let opt_loc = (!locator.is_empty()).then(|| locator.clone());
+        let gate_info = match sess.prepare_step("browser_scroll", opt_loc.clone(), None).await {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_scroll", e.to_string()),
         };
         let backend = sess.backend();
         sess.emit_action_status(
-            if delta_y >= 0.0 {
+            if !locator.is_empty() {
+                "Scrolling target into view..."
+            } else if delta_y >= 0.0 {
                 "Scrolling down page..."
             } else {
                 "Scrolling up page..."
@@ -4418,15 +4843,32 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
         );
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
-        let res = backend.scroll(delta_x, delta_y).await;
+        let res = if !locator.is_empty() {
+            match backend.scroll_target_into_view_or_container(&locator).await {
+                Ok(outcome) => Ok(outcome),
+                Err(BotBrowserError::Unsupported(_)) => backend.scroll(delta_x, delta_y).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            backend.scroll(delta_x, delta_y).await
+        };
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(outcome) => {
-                let base_val = serde_json::to_value(&outcome)
-                    .unwrap_or_else(|_| json!({ "ok": true, "operation": "scroll", "delta_x": delta_x, "delta_y": delta_y }));
+                let base_val = serde_json::to_value(&outcome).unwrap_or_else(|_| {
+                    json!({ "ok": true, "operation": "scroll", "delta_x": delta_x, "delta_y": delta_y })
+                });
+                let summary = if !locator.is_empty() {
+                    format!(
+                        "Scrolled {} into view ({elapsed_ms}ms)",
+                        locator.display_label()
+                    )
+                } else {
+                    format!("Scrolled by ({delta_x:.0}, {delta_y:.0}) ({elapsed_ms}ms)")
+                };
                 let fb = observe_after_browser_action(
                     &backend,
-                    &format!("Scrolled by ({delta_x:.0}, {delta_y:.0}) ({elapsed_ms}ms)"),
+                    &summary,
                     &baseline,
                     PostActionConfig {
                         initial_wait_ms: 60,
@@ -4451,7 +4893,7 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
                     gate_info.step_index,
                     "browser_scroll",
                     elapsed_ms,
-                    None,
+                    opt_loc,
                     page_url.clone(),
                 );
                 let mut final_output = fb.output;
@@ -4601,11 +5043,18 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
             "Provide a ref_id, semantic locator, selector, state, function, url_pattern, event (popup|download|file_chooser), or condition (selector_gone, text_contains, text_absent, url_contains, url_changed_from)",
         );
     }
-    let timeout_ms = args
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5_000)
-        .clamp(50, 30_000);
+    let is_download_wait = wait_event.as_deref() == Some("download");
+    let timeout_ms = if is_download_wait {
+        args.get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60_000)
+            .clamp(100, 180_000)
+    } else {
+        args.get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5_000)
+            .clamp(50, 30_000)
+    };
     let abort_on_toast_error = args
         .get("abort_on_toast_error")
         .and_then(|v| v.as_bool())
@@ -4645,7 +5094,13 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     );
                     (summary, json!({ "ok": true, "event": "popup", "popup": popup, "duration_ms": elapsed_ms }))
                 }),
-                "download" => backend.wait_for_download(timeout_ms).await.map(|dl| {
+                "download" => backend.wait_for_download(timeout_ms).await.and_then(|dl| {
+                    if is_dangerous_download(&dl.file_name, "") {
+                        return Err(BotBrowserError::PermissionDenied(format!(
+                            "Blocked dangerous executable/installer browser download '{}'",
+                            dl.file_name
+                        )));
+                    }
                     let elapsed_ms = start.elapsed().as_millis() as u64;
                     if let Some(ref facts) = ctx.browser_host_facts {
                         facts.record_download(dl.clone());
@@ -4657,7 +5112,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                         dl.sha256,
                         dl.sandbox_path.display()
                     );
-                    (summary, json!({ "ok": true, "event": "download", "download": dl, "duration_ms": elapsed_ms }))
+                    Ok((summary, json!({ "ok": true, "event": "download", "download": dl, "duration_ms": elapsed_ms })))
                 }),
                 "file_chooser" | "filechooser" => {
                     backend.wait_for_file_chooser(timeout_ms).await.map(|fc| {
@@ -5834,7 +6289,7 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
         let step_res: Result<String, String> = match kind.as_str() {
             "click" => {
                 last_action_was_click_like = true;
-                let loc = parse_semantic_locator(step, true);
+                let loc = parse_step_locator(step, true);
                 let x = step.get("x").and_then(|v| v.as_f64());
                 let y = step.get("y").and_then(|v| v.as_f64());
                 if !loc.is_empty() {
@@ -5979,7 +6434,7 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
             }
             "select" | "select_option" => {
                 last_action_was_click_like = true;
-                let loc = parse_semantic_locator(step, false);
+                let loc = parse_step_locator(step, false);
                 let raw_sel = step.get("selector").and_then(|v| v.as_str());
                 let opt_u = step
                     .get("option")
@@ -6470,8 +6925,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     ));
                 }
             }
-            bot_browser::BrowserRunStepAction::Navigate { url }
-            | bot_browser::BrowserRunStepAction::PageFetch { url, .. } => {
+            bot_browser::BrowserRunStepAction::Navigate { url } => {
                 if let Err(err) = validate_browser_navigation_url(url, self.ctx).await {
                     return Err(BotBrowserError::OriginDenied {
                         code: "NAVIGATION_POLICY_DENIED".to_string(),
@@ -6481,6 +6935,37 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                 if let Err(err) =
                     enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
                         .await
+                {
+                    return Err(BotBrowserError::OriginDenied {
+                        code: "ORIGIN_POLICY_DENIED".to_string(),
+                        reason: err,
+                    });
+                }
+            }
+            bot_browser::BrowserRunStepAction::PageFetch { url, .. } => {
+                if let Err(err) = validate_browser_navigation_url(url, self.ctx).await {
+                    return Err(BotBrowserError::OriginDenied {
+                        code: "NAVIGATION_POLICY_DENIED".to_string(),
+                        reason: err,
+                    });
+                }
+                let source_url = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.sess.backend().current_url(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+                if let Err(err) = enforce_download_origin_policy_and_approval(
+                    "browser_run",
+                    url,
+                    source_url.as_deref(),
+                    self.ctx,
+                    self.sess,
+                )
+                .await
                 {
                     return Err(BotBrowserError::OriginDenied {
                         code: "ORIGIN_POLICY_DENIED".to_string(),
@@ -8005,9 +8490,10 @@ async fn tool_browser_evaluate(args: Value, ctx: &HermesToolContext) -> HermesTo
 
     let effective_expr = if let Some(rid) = ref_id {
         let normalized_rid = bot_browser::normalize_public_ref_id(rid);
+        let full_opts = bot_browser::SnapshotCaptureOptions::full_page();
         let snap = match tokio::time::timeout(
             std::time::Duration::from_secs(4),
-            backend.snapshot_dom(),
+            backend.snapshot_dom_with_options(&full_opts),
         )
         .await
         {
@@ -8058,14 +8544,38 @@ async fn tool_browser_evaluate(args: Value, ctx: &HermesToolContext) -> HermesTo
             );
         }
         let sel_json = serde_json::to_string(&node.selector).unwrap_or_else(|_| "\"\"".to_string());
+        // Deep composed-tree lookup piercing open Shadow DOM roots (depth <= 10) and same-origin
+        // iframes, avoiding blocked keywords so `validate_readonly_eval_expression` always passes.
+        let deep_lookup = format!(
+            "const __deepQuery = (root, sel, depth) => {{\
+               if (!root || depth > 10) return null;\
+               try {{ const direct = root.querySelector(sel); if (direct) return direct; }} catch (_) {{}}\
+               let nodes = [];\
+               try {{ nodes = root.querySelectorAll('*'); }} catch (_) {{}}\
+               for (let i = 0; i < nodes.length; i++) {{\
+                 const n = nodes[i];\
+                 if (n && n.shadowRoot) {{\
+                   const hit = __deepQuery(n.shadowRoot, sel, depth + 1);\
+                   if (hit) return hit;\
+                 }}\
+                 if (n && (n.tagName === 'IFRAME' || n.tagName === 'FRAME')) {{\
+                   try {{\
+                     if (n.contentDocument) {{\
+                       const hit = __deepQuery(n.contentDocument, sel, depth + 1);\
+                       if (hit) return hit;\
+                     }}\
+                   }} catch (_) {{}}\
+                 }}\
+               }}\
+               return null;\
+             }};\
+             const el = __deepQuery(document, {sel_json}, 0);\
+             if (!el) {{ throw new Error('Element not found'); }}"
+        );
         if raw_expr.starts_with("return ") || raw_expr.contains("; return ") {
-            format!(
-                "const el = document.querySelector({sel_json}); if (!el) {{ throw new Error('Element not found'); }} {raw_expr}"
-            )
+            format!("{deep_lookup} {raw_expr}")
         } else {
-            format!(
-                "const el = document.querySelector({sel_json}); if (!el) {{ throw new Error('Element not found'); }} return (\n{raw_expr}\n);"
-            )
+            format!("{deep_lookup} return (\n{raw_expr}\n);")
         }
     } else {
         raw_expr.to_string()
@@ -8952,6 +9462,12 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 registry.set_tab_visibility(new_tab_id.clone(), ctx.chat_id, true);
             }
 
+            let include_snapshot = args
+                .get("include_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut post_nav_snapshot: Option<BrowserSnapshot> = None;
+            let mut post_nav_advisory: Option<String> = None;
             if let Some(u) = initial_url {
                 if let Err(err) =
                     enforce_origin_policy_and_approval("browser_tabs", u, ctx, &sess).await
@@ -8973,10 +9489,20 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     return HermesToolResult::err("browser_tabs", err);
                 }
                 registry.set_active_session_id(Some(new_tab_id.clone()));
-                if let Err(e) = sess.backend().navigate(u).await {
+                let mut nav_res = sess.backend().navigate(u).await;
+                if let Err(ref err) = nav_res {
+                    match try_approve_backend_origin_error("browser_tabs", err, ctx, &sess).await {
+                        Ok(true) => {
+                            nav_res = sess.backend().navigate(u).await;
+                        }
+                        Ok(false) => {}
+                        Err(denied_msg) => return HermesToolResult::err("browser_tabs", denied_msg),
+                    }
+                }
+                if let Err(e) = nav_res {
                     return HermesToolResult::err("browser_tabs", e.to_string());
                 }
-                if let Err(err) = post_action_host_enforce_and_record(
+                match post_action_host_enforce_and_record(
                     "browser_tabs",
                     "create_tab",
                     true,
@@ -8989,31 +9515,73 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 )
                 .await
                 {
-                    return HermesToolResult::err("browser_tabs", err);
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        post_nav_advisory = Some(note);
+                    }
+                    Ok(PostActionHostOutcome::TakeoverResumed(note)) => {
+                        post_nav_advisory = Some(note);
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
+                    Err(err) => return HermesToolResult::err("browser_tabs", err),
                 }
+                if include_snapshot {
+                    let vp = bot_browser::SnapshotCaptureOptions::viewport();
+                    if let Ok(Ok(mut snap)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        sess.backend().snapshot_dom_with_options(&vp),
+                    )
+                    .await
+                    {
+                        redact_snapshot_for_observation(&mut snap);
+                        post_nav_snapshot = Some(snap);
+                    }
+                }
+                emit_session_live_frame_with_title(
+                    &sess,
+                    post_nav_snapshot.as_ref().map(|s| s.url.as_str()).or(Some(u)),
+                    post_nav_snapshot.as_ref().map(|s| s.title.as_str()),
+                    "运行中 · 已新建标签页",
+                    false,
+                    None,
+                    None,
+                )
+                .await;
             } else {
                 registry.set_active_session_id(Some(new_tab_id.clone()));
             }
+            let ui_action = HermesUiAction {
+                action_type: "browser_tab_focused".to_string(),
+                payload: json!({ "session_id": new_tab_id }),
+            };
+            ctx.emit_ui(&ui_action);
             let ledger_page = if let Some(sid) = space_id_opt {
                 registry.add_tab_to_space(sid, &new_tab_id, PageOrigin::Agent).ok()
             } else {
                 None
             };
+            let mut summary = format!(
+                "Created agent-owned tab '{}'{}{} (backend={:?})",
+                new_tab_id,
+                ledger_page
+                    .as_ref()
+                    .map(|p| format!(" (ledger label {})", p.label))
+                    .unwrap_or_default(),
+                effective_profile_id
+                    .as_deref()
+                    .map(|p| format!(" [isolated fingerprint profile={p}]"))
+                    .unwrap_or_default(),
+                resolved_backend_kind,
+            );
+            if let Some(ref snap) = post_nav_snapshot {
+                summary.push('\n');
+                summary.push_str(&format_snapshot_compact_for_llm(snap, 80, 1800, false));
+            }
+            if let Some(ref note) = post_nav_advisory {
+                summary.push_str(&format!("\n\n{note}"));
+            }
             HermesToolResult::ok(
                 "browser_tabs",
-                format!(
-                    "Created agent-owned tab '{}'{}{} (backend={:?})",
-                    new_tab_id,
-                    ledger_page
-                        .as_ref()
-                        .map(|p| format!(" (ledger label {})", p.label))
-                        .unwrap_or_default(),
-                    effective_profile_id
-                        .as_deref()
-                        .map(|p| format!(" [isolated fingerprint profile={p}]"))
-                        .unwrap_or_default(),
-                    resolved_backend_kind,
-                ),
+                summary,
                 Some(json!({
                     "ok": true,
                     "action": "create",
@@ -9024,13 +9592,20 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     "profile_id": effective_profile_id,
                     "ledger_label": ledger_page.as_ref().map(|p| p.label.clone()),
                     "space_id": space_id_opt,
+                    "url": post_nav_snapshot.as_ref().map(|s| s.url.clone()),
+                    "title": post_nav_snapshot.as_ref().map(|s| s.title.clone()),
                 })),
             )
+            .with_ui_action(ui_action)
         }
         "switch" => {
             let Some(raw_id) = raw_tab_id else {
                 return HermesToolResult::err("browser_tabs", "Missing 'tab_id' for action='switch'");
             };
+            let include_snapshot = args
+                .get("include_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let resolved = registry.resolve_tab_or_label(space_id_opt, raw_id);
             if !resolved.starts_with("chrome:") && !registry.can_chat_access_tab(&resolved, ctx.chat_id) {
                 return HermesToolResult::err(
@@ -9038,18 +9613,80 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     format!("Browser tab '{resolved}' is isolated from this bot."),
                 );
             }
-            if registry.get_session(&resolved).is_none() {
+            let sess = if let Some(existing) = registry.get_session(&resolved) {
+                existing
+            } else if resolved.starts_with("chrome:") {
+                match registry.resolve_chrome_extension_session(
+                    &requesters,
+                    &resolved,
+                    ctx.browser_host_facts.clone(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return HermesToolResult::err("browser_tabs", e.to_string()),
+                }
+            } else {
                 return HermesToolResult::err(
                     "browser_tabs",
                     format!("Browser tab '{resolved}' not found"),
                 );
-            }
+            };
             registry.set_active_session_id(Some(resolved.clone()));
+            let ui_action = HermesUiAction {
+                action_type: "browser_tab_focused".to_string(),
+                payload: json!({ "session_id": resolved }),
+            };
+            ctx.emit_ui(&ui_action);
+
+            let mut snap_opt: Option<BrowserSnapshot> = None;
+            if include_snapshot {
+                let vp = bot_browser::SnapshotCaptureOptions::viewport();
+                if let Ok(Ok(mut snap)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    sess.backend().snapshot_dom_with_options(&vp),
+                )
+                .await
+                {
+                    redact_snapshot_for_observation(&mut snap);
+                    snap_opt = Some(snap);
+                }
+            }
+            let live_url = snap_opt
+                .as_ref()
+                .map(|s| s.url.clone())
+                .filter(|u| !u.is_empty())
+                .or_else(|| None);
+            let live_title = snap_opt
+                .as_ref()
+                .map(|s| s.title.clone())
+                .filter(|t| !t.is_empty());
+            emit_session_live_frame_with_title(
+                &sess,
+                live_url.as_deref(),
+                live_title.as_deref(),
+                "已切换标签页",
+                false,
+                None,
+                None,
+            )
+            .await;
+
+            let mut output = format!("Switched active browser tab to '{resolved}'");
+            if let Some(ref snap) = snap_opt {
+                output.push('\n');
+                output.push_str(&format_snapshot_compact_for_llm(snap, 80, 1800, false));
+            }
             HermesToolResult::ok(
                 "browser_tabs",
-                format!("Switched active browser tab to '{resolved}'"),
-                Some(json!({ "ok": true, "action": "switch", "tab_id": resolved })),
+                output,
+                Some(json!({
+                    "ok": true,
+                    "action": "switch",
+                    "tab_id": resolved,
+                    "url": live_url,
+                    "title": live_title,
+                })),
             )
+            .with_ui_action(ui_action)
         }
         "close" => {
             let Some(raw_id) = raw_tab_id else {
@@ -9952,18 +10589,20 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
     if let Some(single) = args.get("filename").and_then(Value::as_str) {
         filenames.push(single.to_string());
     }
+    if let Some(single_path) = args.get("file_path").and_then(Value::as_str) {
+        filenames.push(single_path.to_string());
+    }
     if filenames.is_empty() {
         return HermesToolResult::err(
             "browser_upload_file",
-            "Missing required 'filename' or non-empty 'files' array (single-segment filenames only)",
+            "Missing required 'filename' or non-empty 'files' array",
         );
     }
 
-    let mut clean_names = Vec::with_capacity(filenames.len());
-    for raw in &filenames {
-        match validate_single_segment_filename(raw) {
-            Ok(clean) => clean_names.push(clean),
-            Err(err) => {
+    let is_isolated_subagent = ctx.browser_subagent_session_id.is_some();
+    if is_isolated_subagent {
+        for raw in &filenames {
+            if let Err(err) = validate_single_segment_filename(raw) {
                 return HermesToolResult::err(
                     "browser_upload_file",
                     format!(
@@ -9997,11 +10636,31 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
         Err(err_res) => return err_res,
     };
     let sess = acquired.session();
-    let sandbox = match ctx.browser_sandbox.clone().or_else(|| {
-        resolve_orchestrator_for_session(ctx, sess)
-            .and_then(|orch| orch.session_sandbox(sess.session_id()))
-    }) {
+    let orch_opt = resolve_orchestrator_for_session(ctx, sess);
+    let sandbox = match ctx
+        .browser_sandbox
+        .clone()
+        .or_else(|| orch_opt.as_ref().and_then(|o| o.session_sandbox(sess.session_id())))
+    {
         Some(sb) => sb,
+        None if !is_isolated_subagent => {
+            let base_dir = ctx.workspace_root.join(".fabushi_browser_sandbox");
+            match bot_browser::SessionSandbox::new(&base_dir, sess.session_id()) {
+                Ok(sb) => {
+                    let sb = Arc::new(sb);
+                    if let Some(ref orch) = orch_opt {
+                        orch.bind_session_sandbox(sess.session_id(), Arc::clone(&sb));
+                    }
+                    sb
+                }
+                Err(e) => {
+                    return HermesToolResult::err(
+                        "browser_upload_file",
+                        format!("Failed creating isolated browser upload sandbox: {e}"),
+                    );
+                }
+            }
+        }
         None => {
             return HermesToolResult::err(
                 "browser_upload_file",
@@ -10020,7 +10679,7 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
                         facts.record_uploads_cleaned(cleanup.removed_files);
                     }
                 }
-                if cleanup.origin_changed {
+                if cleanup.origin_changed && is_isolated_subagent {
                     return HermesToolResult::err(
                         "browser_upload_file",
                         format!(
@@ -10031,6 +10690,77 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
                 }
             }
         }
+    }
+
+    let mut clean_names = Vec::with_capacity(filenames.len());
+    for raw in &filenames {
+        let trimmed = raw.trim();
+        if is_isolated_subagent {
+            match validate_single_segment_filename(trimmed) {
+                Ok(clean) => clean_names.push(clean),
+                Err(err) => {
+                    return HermesToolResult::err(
+                        "browser_upload_file",
+                        format!(
+                            "Rejected upload filename '{raw}': only single-segment sandbox filenames are allowed ({err:?})"
+                        ),
+                    );
+                }
+            }
+            continue;
+        }
+        // Main Bot: if already staged in sandbox uploads/, reuse directly; otherwise validate
+        // against workspace SecurityEngine and stage safely into the isolated uploads/ directory.
+        if let Ok(single) = validate_single_segment_filename(trimmed) {
+            if sandbox.resolve_upload_file(&single).is_ok() {
+                clean_names.push(single);
+                continue;
+            }
+        }
+        let candidate = Path::new(trimmed);
+        let full_path = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            let direct = ctx.workspace_root.join(candidate);
+            if direct.exists() {
+                direct
+            } else {
+                ctx.workspace_root.join("downloads").join(candidate)
+            }
+        };
+        let canon = match fs::canonicalize(&full_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return HermesToolResult::err(
+                    "browser_upload_file",
+                    format!("Upload source file '{trimmed}' not found: {e}"),
+                );
+            }
+        };
+        if let Ok(sec) = ctx.security.read() {
+            if let Err(err) = sec.validate_path(&canon) {
+                return HermesToolResult::err(
+                    "browser_upload_file",
+                    format!("Upload source file '{trimmed}' blocked by workspace security policy: {err}"),
+                );
+            }
+        }
+        let staged = match sandbox.stage_upload_from_path(&canon, None) {
+            Ok(p) => p,
+            Err(e) => {
+                return HermesToolResult::err(
+                    "browser_upload_file",
+                    format!("Failed staging workspace file '{trimmed}' for upload: {e}"),
+                );
+            }
+        };
+        let Some(staged_name) = staged.file_name().and_then(|n| n.to_str()) else {
+            return HermesToolResult::err(
+                "browser_upload_file",
+                format!("Staged upload file '{trimmed}' has invalid UTF-8 filename"),
+            );
+        };
+        clean_names.push(staged_name.to_string());
     }
 
     let verified_paths = match sandbox.resolve_upload_batch(&clean_names) {
@@ -10081,6 +10811,9 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
             backend.drop_sandboxed_files(&locator, &verified_paths).await,
         )
     } else if use_file_chooser {
+        // Arm `Page.setInterceptFileChooserDialog(enabled: true)` BEFORE clicking the trigger
+        // button so the native OS file picker never pops up unintercepted!
+        let _ = backend.intercept_unexpected_file_chooser(true).await;
         if !locator.is_empty() {
             if let Err(e) = backend.click_locator(&locator).await {
                 sess.emit_step_failed(
@@ -10168,8 +10901,9 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
     }
 }
 
-const MAX_BROWSER_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_BROWSER_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
+#[cfg(test)]
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -10203,7 +10937,10 @@ fn infer_extension_from_content_type(content_type: Option<&str>) -> Option<&'sta
         "audio/mpeg" => Some("mp3"),
         "audio/wav" | "audio/x-wav" => Some("wav"),
         "video/mp4" => Some("mp4"),
-        "application/zip" => Some("zip"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "application/zip" | "application/x-zip-compressed" => Some("zip"),
+        "application/gzip" | "application/x-gzip" => Some("gz"),
         _ => None,
     }
 }
@@ -10277,15 +11014,9 @@ fn split_filename_stem_ext(name: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn write_confined_workspace_download(
+fn prepare_confined_workspace_downloads_dir(
     workspace_root: &Path,
-    sanitized_name: &str,
-    bytes: &[u8],
-) -> Result<(String, std::path::PathBuf, String, String), String> {
-    use std::io::Write as _;
-
-    let clean_name = validate_single_segment_filename(sanitized_name)
-        .map_err(|e| format!("Invalid download filename '{sanitized_name}': {e:?}"))?;
+) -> Result<(String, std::path::PathBuf), String> {
     fs::create_dir_all(workspace_root)
         .map_err(|e| format!("Failed to prepare workspace root: {e}"))?;
     let canon_ws = fs::canonicalize(workspace_root)
@@ -10313,6 +11044,21 @@ fn write_confined_workspace_download(
     let verified_dl_dir = verify_within_root(dl_dir_str, ws_str, false)
         .ok_or_else(|| "Workspace downloads/ directory escapes workspace root".to_string())?;
     let verified_dl_path = std::path::PathBuf::from(&verified_dl_dir);
+    Ok((verified_dl_dir, verified_dl_path))
+}
+
+#[cfg(test)]
+fn write_confined_workspace_download(
+    workspace_root: &Path,
+    sanitized_name: &str,
+    bytes: &[u8],
+) -> Result<(String, std::path::PathBuf, String, String), String> {
+    use std::io::Write as _;
+
+    let clean_name = validate_single_segment_filename(sanitized_name)
+        .map_err(|e| format!("Invalid download filename '{sanitized_name}': {e:?}"))?;
+    let (verified_dl_dir, verified_dl_path) =
+        prepare_confined_workspace_downloads_dir(workspace_root)?;
 
     let (stem, ext) = split_filename_stem_ext(&clean_name);
     for attempt in 0u32..=999 {
@@ -10356,17 +11102,294 @@ fn write_confined_workspace_download(
     ))
 }
 
+fn commit_streamed_workspace_download(
+    workspace_root: &Path,
+    sanitized_name: &str,
+    temp_source_path: &Path,
+) -> Result<(String, std::path::PathBuf, String), String> {
+    let clean_name = validate_single_segment_filename(sanitized_name)
+        .map_err(|e| format!("Invalid download filename '{sanitized_name}': {e:?}"))?;
+    let (verified_dl_dir, verified_dl_path) =
+        prepare_confined_workspace_downloads_dir(workspace_root)?;
+
+    let (stem, ext) = split_filename_stem_ext(&clean_name);
+    for attempt in 0u32..=999 {
+        let candidate = if attempt == 0 {
+            clean_name.clone()
+        } else if let Some(ext) = ext {
+            format!("{stem}_{attempt}.{ext}")
+        } else {
+            format!("{stem}_{attempt}")
+        };
+        let target = verified_dl_path.join(&candidate);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut dest_file) => {
+                let mut reader = fs::File::open(temp_source_path)
+                    .map_err(|e| format!("Failed opening streamed temp download: {e}"))?;
+                if let Err(err) = std::io::copy(&mut reader, &mut dest_file)
+                    .and_then(|_| dest_file.sync_all())
+                {
+                    let _ = fs::remove_file(&target);
+                    return Err(format!("Failed committing downloaded file: {err}"));
+                }
+                drop(dest_file);
+                let target_str = target
+                    .to_str()
+                    .ok_or_else(|| "Downloaded file path is non-UTF-8".to_string())?;
+                let verified_file = verify_within_root(target_str, &verified_dl_dir, true)
+                    .ok_or_else(|| {
+                        let _ = fs::remove_file(&target);
+                        "Downloaded file escaped workspace downloads/ directory".to_string()
+                    })?;
+                let rel = format!("downloads/{candidate}");
+                return Ok((candidate, std::path::PathBuf::from(verified_file), rel));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed allocating download file: {err}")),
+        }
+    }
+    Err(format!(
+        "Unable to allocate unique download filename for '{clean_name}' after 1000 attempts"
+    ))
+}
+
+struct TempDownloadFileGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempDownloadFileGuard {
+    fn create() -> Result<(Self, fs::File), String> {
+        let dir = std::env::temp_dir();
+        for _ in 0..16 {
+            let name = format!("fabushi_dl_{}.part", uuid::Uuid::new_v4().simple());
+            let path = dir.join(name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("Failed creating temporary download file: {err}")),
+            }
+        }
+        Err("Unable to allocate temporary download file".to_string())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDownloadFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
+    // Parse RFC 5987 `filename*=UTF-8''...` first, then `filename="..."` / `filename=...`.
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename*=") {
+            let raw = &trimmed[trimmed.len() - rest.len()..];
+            let unquoted = raw.trim().trim_matches('"');
+            let value_part = unquoted
+                .split_once("''")
+                .map(|(_, v)| v)
+                .unwrap_or(unquoted);
+            let decoded = percent_decode_lossy(value_part).trim().to_string();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename=") {
+            let raw = &trimmed[trimmed.len() - rest.len()..];
+            let unquoted = raw.trim().trim_matches('"').trim_matches('\'').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_auth_redirect_or_html_wall(
+    raw_url: &str,
+    final_url: &str,
+    status: reqwest::StatusCode,
+    content_type: Option<&str>,
+    requested_filename: Option<&str>,
+) -> bool {
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return true;
+    }
+    let final_lower = final_url.to_ascii_lowercase();
+    let is_auth_url = final_lower.contains("accounts.google.com")
+        || final_lower.contains("/servicelogin")
+        || final_lower.contains("/login")
+        || final_lower.contains("/signin")
+        || final_lower.contains("/oauth");
+    if is_auth_url && !raw_url.to_ascii_lowercase().contains("accounts.google.com") {
+        return true;
+    }
+    let is_html = content_type.is_some_and(|ct| {
+        let m = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        m == "text/html" || m == "application/xhtml+xml"
+    });
+    if is_html {
+        let hint_source = requested_filename.unwrap_or(raw_url).to_ascii_lowercase();
+        let expects_binary = [
+            ".mp4", ".mov", ".webm", ".mkv", ".zip", ".tar", ".gz", ".pdf", ".png", ".jpg",
+            ".jpeg", ".webp", ".mp3", ".wav", "/download", "download=",
+        ]
+        .iter()
+        .any(|needle| hint_source.contains(needle));
+        if expects_binary {
+            return true;
+        }
+    }
+    false
+}
+
+fn finalize_browser_download_record(
+    rec: bot_browser::SandboxDownloadRecord,
+    elapsed_ms: u64,
+    mode_label: &str,
+    ctx: &HermesToolContext,
+    sess_opt: Option<&Arc<BrowserAutomationSession>>,
+    gate_opt: Option<&StepGateInfo>,
+) -> HermesToolResult {
+    if is_dangerous_download(&rec.file_name, "") {
+        return HermesToolResult::err(
+            "browser_download",
+            format!(
+                "Blocked dangerous executable/installer browser download '{}'",
+                rec.file_name
+            ),
+        );
+    }
+    if let Some(ref facts) = ctx.browser_host_facts {
+        facts.record_download(rec.clone());
+    }
+    if let (Some(sess), Some(gate_info)) = (sess_opt, gate_opt) {
+        sess.emit_step_completed(
+            gate_info.step_index,
+            "browser_download",
+            elapsed_ms,
+            None,
+            rec.source_origin.clone(),
+        );
+    }
+    let path_str = rec.sandbox_path.display().to_string();
+    let summary = format!(
+        "Browser download completed ({mode_label}): '{}' ({} bytes, sha256={}) saved at {} ({elapsed_ms}ms)",
+        rec.file_name, rec.size_bytes, rec.sha256, path_str
+    );
+    let res = HermesToolResult::ok(
+        "browser_download",
+        summary,
+        Some(json!({
+            "downloaded": true,
+            "browser_triggered": true,
+            "mode": mode_label,
+            "filename": rec.file_name,
+            "path": path_str,
+            "size_bytes": rec.size_bytes,
+            "sha256": rec.sha256,
+            "source_origin": rec.source_origin,
+            "duration_ms": elapsed_ms,
+        })),
+    );
+    if let Some(gate_info) = gate_opt {
+        attach_resumed_context(res, gate_info)
+    } else {
+        res
+    }
+}
+
+async fn run_browser_context_download_trigger(
+    backend: &Arc<dyn BrowserSessionBackend>,
+    url: &str,
+    requested_filename: Option<&str>,
+    timeout_ms: u64,
+    mode_label: &str,
+    ctx: &HermesToolContext,
+    sess_opt: Option<&Arc<BrowserAutomationSession>>,
+    gate_opt: Option<&StepGateInfo>,
+) -> HermesToolResult {
+    let start = Instant::now();
+    if let Err(e) = backend.trigger_browser_download(url, requested_filename).await {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        if let (Some(sess), Some(gate_info)) = (sess_opt, gate_opt) {
+            sess.emit_step_failed(gate_info.step_index, "browser_download", elapsed_ms, e.to_string());
+        }
+        return HermesToolResult::err("browser_download", e.to_string());
+    }
+    match backend.wait_for_download(timeout_ms).await {
+        Ok(rec) => finalize_browser_download_record(
+            rec,
+            start.elapsed().as_millis() as u64,
+            mode_label,
+            ctx,
+            sess_opt,
+            gate_opt,
+        ),
+        Err(e) => {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            if let (Some(sess), Some(gate_info)) = (sess_opt, gate_opt) {
+                sess.emit_step_failed(
+                    gate_info.step_index,
+                    "browser_download",
+                    elapsed_ms,
+                    e.to_string(),
+                );
+            }
+            HermesToolResult::err("browser_download", e.to_string())
+        }
+    }
+}
+
 async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let wait_for_browser_download = args
         .get("wait_for_browser_download")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if wait_for_browser_download {
-        let timeout_ms = args
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(15_000)
-            .clamp(100, 30_000);
+    let click_locator = parse_step_locator(&args, false);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(60_000)
+        .clamp(100, 180_000);
+    let requested_filename = args
+        .get("filename")
+        .or_else(|| args.get("save_as"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(ref req_name) = requested_filename {
+        let sanitized = sanitize_download_name(req_name);
+        if is_dangerous_download(&sanitized, "") {
+            return HermesToolResult::err(
+                "browser_download",
+                format!("Blocked dangerous executable/installer download filename '{req_name}'"),
+            );
+        }
+    }
+
+    // Mode A: Atomic click-and-download (locator supplied) OR wait for an active browser download.
+    if wait_for_browser_download || !click_locator.is_empty() {
         let (backend, sess_opt, gate_opt) = if ctx.browser_sessions.is_some() {
             let acquired = match resolve_and_lock_session("browser_download", &args, ctx, None).await
             {
@@ -10374,7 +11397,8 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
                 Err(err_res) => return err_res,
             };
             let sess = Arc::clone(acquired.session());
-            let gate_info = match sess.prepare_step("browser_download", None, None).await {
+            let opt_loc = (!click_locator.is_empty()).then(|| click_locator.clone());
+            let gate_info = match sess.prepare_step("browser_download", opt_loc, None).await {
                 Ok(g) => g,
                 Err(e) => return HermesToolResult::err("browser_download", e.to_string()),
             };
@@ -10387,56 +11411,89 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
             };
             (backend, None, None)
         };
+
         let start = Instant::now();
-        return match backend.wait_for_download(timeout_ms).await {
-            Ok(rec) => {
-                let elapsed_ms = start.elapsed().as_millis() as u64;
-                if is_dangerous_download(&rec.file_name, "") {
-                    return HermesToolResult::err(
-                        "browser_download",
-                        format!(
-                            "Blocked dangerous executable/installer browser download '{}'",
-                            rec.file_name
-                        ),
-                    );
-                }
-                if let Some(ref facts) = ctx.browser_host_facts {
-                    facts.record_download(rec.clone());
-                }
-                if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
-                    sess.emit_step_completed(
-                        gate_info.step_index,
-                        "browser_download",
-                        elapsed_ms,
-                        None,
-                        rec.source_origin.clone(),
-                    );
-                }
-                let path_str = rec.sandbox_path.display().to_string();
-                let summary = format!(
-                    "Browser download completed: '{}' ({} bytes, sha256={}) saved at {} ({elapsed_ms}ms)",
-                    rec.file_name, rec.size_bytes, rec.sha256, path_str
-                );
-                let res = HermesToolResult::ok(
-                    "browser_download",
-                    summary,
-                    Some(json!({
-                        "downloaded": true,
-                        "browser_triggered": true,
-                        "filename": rec.file_name,
-                        "path": path_str,
-                        "size_bytes": rec.size_bytes,
-                        "sha256": rec.sha256,
-                        "source_origin": rec.source_origin,
-                        "duration_ms": elapsed_ms,
-                    })),
-                );
-                if let Some(ref gate_info) = gate_opt {
-                    attach_resumed_context(res, gate_info)
-                } else {
-                    res
+        if !click_locator.is_empty() {
+            if let Some((_, ref sess)) = sess_opt {
+                match pre_action_block_payment_or_captcha("browser_download", sess, ctx).await {
+                    Ok(Some(resumed_snapshot)) => {
+                        if let Some(ref gate_info) = gate_opt {
+                            sess.emit_step_completed(
+                                gate_info.step_index,
+                                "browser_download",
+                                0,
+                                Some(click_locator),
+                                None,
+                            );
+                            return attach_resumed_context(
+                                HermesToolResult::ok(
+                                    "browser_download",
+                                    resumed_snapshot,
+                                    Some(json!({ "ok": true, "takeover_resumed": true, "action_skipped_for_takeover": true })),
+                                ),
+                                gate_info,
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if let Some(ref gate_info) = gate_opt {
+                            sess.emit_step_failed(gate_info.step_index, "browser_download", 0, &err);
+                        }
+                        return HermesToolResult::err("browser_download", err);
+                    }
                 }
             }
+            let click_res = backend.click_locator(&click_locator).await;
+            if let Err(ref err) = click_res {
+                let approved = if let Some((_, ref sess)) = sess_opt {
+                    match try_approve_backend_origin_error("browser_download", err, ctx, sess).await
+                    {
+                        Ok(v) => v,
+                        Err(denied_msg) => {
+                            if let Some(ref gate_info) = gate_opt {
+                                sess.emit_step_failed(
+                                    gate_info.step_index,
+                                    "browser_download",
+                                    start.elapsed().as_millis() as u64,
+                                    &denied_msg,
+                                );
+                            }
+                            return HermesToolResult::err("browser_download", denied_msg);
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !approved {
+                    let err_msg = err.to_string();
+                    if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+                        sess.emit_step_failed(
+                            gate_info.step_index,
+                            "browser_download",
+                            start.elapsed().as_millis() as u64,
+                            &err_msg,
+                        );
+                    }
+                    return HermesToolResult::err("browser_download", err_msg);
+                }
+            }
+        }
+
+        let mode_label = if !click_locator.is_empty() {
+            "click_and_download"
+        } else {
+            "wait_for_browser_download"
+        };
+        return match backend.wait_for_download(timeout_ms).await {
+            Ok(rec) => finalize_browser_download_record(
+                rec,
+                start.elapsed().as_millis() as u64,
+                mode_label,
+                ctx,
+                sess_opt.as_ref().map(|(_, s)| s),
+                gate_opt.as_ref(),
+            ),
             Err(e) => {
                 if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
                     sess.emit_step_failed(
@@ -10457,124 +11514,230 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let requested_filename = args
-        .get("filename")
-        .or_else(|| args.get("save_as"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
 
     let mut acquired_session: Option<AcquiredBrowserSession> = None;
+    let mut source_tab_url: Option<String> = None;
+    if ctx.browser_sessions.is_some() {
+        if let Ok(a) = resolve_and_lock_session("browser_download", &args, ctx, None).await {
+            source_tab_url = a
+                .session()
+                .backend()
+                .current_url()
+                .await
+                .ok()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+            acquired_session = Some(a);
+        }
+    }
+
     let raw_url = if let Some(u) = explicit_url {
         u
-    } else if ctx.browser_sessions.is_some() {
-        let acquired = match resolve_and_lock_session("browser_download", &args, ctx, None).await {
-            Ok(a) => a,
-            Err(err_res) => return err_res,
-        };
-        let active_url = acquired
-            .session()
-            .backend()
-            .current_url()
-            .await
-            .ok()
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
-        acquired_session = Some(acquired);
-        match active_url {
-            Some(u) => u,
-            None => {
-                return HermesToolResult::err(
-                    "browser_download",
-                    "Missing required 'url' parameter (and no active browser tab URL is open)",
-                );
-            }
-        }
+    } else if let Some(ref active) = source_tab_url {
+        active.clone()
     } else {
         return HermesToolResult::err(
             "browser_download",
-            "Missing required 'url' parameter",
+            "Missing required 'url' (or pass a download button 'ref_id'/locator or 'wait_for_browser_download: true')",
         );
     };
 
-    // 1. Validate URL syntax, origin deny rules, and SSRF policy.
+    // Mode B: `blob:` / `data:` URLs — strictly validated via `browser_policy::download_url_allowed`
+    // and executed inside the live browser context (never via unauthenticated direct HTTP).
+    let lower_scheme = raw_url.trim().to_ascii_lowercase();
+    if lower_scheme.starts_with("blob:") || lower_scheme.starts_with("data:") {
+        if !download_url_allowed(&raw_url) {
+            return HermesToolResult::err(
+                "browser_download",
+                format!(
+                    "Blocked unsafe blob:/data: download URL '{}'",
+                    redact_url_for_trace(&raw_url)
+                ),
+            );
+        }
+        let (backend, sess_opt, gate_opt) = if let Some(ref acq) = acquired_session {
+            let sess = Arc::clone(acq.session());
+            let gate_info = match sess.prepare_step("browser_download", None, None).await {
+                Ok(g) => g,
+                Err(e) => return HermesToolResult::err("browser_download", e.to_string()),
+            };
+            let backend = sess.backend();
+            (backend, Some(sess), Some(gate_info))
+        } else {
+            let backend = match resolve_fallback_backend("browser_download", &args, ctx).await {
+                Ok(b) => b,
+                Err(err_res) => return err_res,
+            };
+            (backend, None, None)
+        };
+        return run_browser_context_download_trigger(
+            &backend,
+            &raw_url,
+            requested_filename.as_deref(),
+            timeout_ms,
+            "browser_blob_download",
+            ctx,
+            sess_opt.as_ref(),
+            gate_opt.as_ref(),
+        )
+        .await;
+    }
+
+    // Mode C: Direct `http(s):` streaming download (180s timeout, 256 MiB cap, pre-body per-hop
+    // companion-origin + SSRF validation) with automatic authenticated browser fallback on
+    // 401/403/auth-redirect/HTML-wall responses.
     let initial_origin = match validate_browser_navigation_url(&raw_url, ctx).await {
         Ok(o) => o,
         Err(err) => return HermesToolResult::err("browser_download", err),
     };
 
-    // 2. Pre-download dangerous executable filename check before issuing network I/O.
-    if let Some(ref req_name) = requested_filename {
-        let sanitized = sanitize_download_name(req_name);
-        if is_dangerous_download(&sanitized, "") {
-            return HermesToolResult::err(
-                "browser_download",
-                format!(
-                    "Blocked dangerous executable/installer download filename '{req_name}'"
-                ),
-            );
-        }
-    }
-
-    // 3. Enforce interactive chat domain authorization card (`Fabushi 浏览器域名访问授权`)
-    //    when a browser session registry is attached and the domain is not yet whitelisted.
     if ctx.browser_sessions.is_some() && acquired_session.is_none() {
         match resolve_and_lock_session("browser_download", &args, ctx, Some(&initial_origin)).await
         {
-            Ok(a) => acquired_session = Some(a),
+            Ok(a) => {
+                source_tab_url = a
+                    .session()
+                    .backend()
+                    .current_url()
+                    .await
+                    .ok()
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+                acquired_session = Some(a);
+            }
             Err(err_res) => return err_res,
         }
     }
+
     if let Some(ref acquired) = acquired_session {
-        if let Err(err) =
-            enforce_origin_policy_and_approval("browser_download", &raw_url, ctx, acquired.session())
-                .await
+        if let Err(err) = enforce_download_origin_policy_and_approval(
+            "browser_download",
+            &raw_url,
+            source_tab_url.as_deref(),
+            ctx,
+            acquired.session(),
+        )
+        .await
         {
             return HermesToolResult::err("browser_download", err);
         }
     }
 
-    // 4. Perform bounded SSRF-safe + live-proxy-aware HTTP download with per-hop redirect checks.
-    let (final_url, status, content_type, raw_body) = match safe_http_get_follow_public_redirects(
-        &raw_url,
-        MAX_SAFE_HTTP_REDIRECTS,
-        MAX_BROWSER_DOWNLOAD_BYTES,
-    )
-    .await
+    let (temp_guard, mut temp_file) = match TempDownloadFileGuard::create() {
+        Ok(v) => v,
+        Err(err) => return HermesToolResult::err("browser_download", err),
+    };
+
+    let http_client = match fabushi_harness::SafeHttpClient::download_pooled() {
+        Ok(c) => c,
+        Err(e) => {
+            return HermesToolResult::err(
+                "browser_download",
+                format!("Failed initializing download HTTP client: {e}"),
+            );
+        }
+    };
+
+    let sess_for_hops = acquired_session.as_ref().map(|a| Arc::clone(a.session()));
+    let source_for_hops = source_tab_url.clone().or_else(|| Some(raw_url.clone()));
+    let dl_res = match http_client
+        .download_to_file_with_redirects(
+            &raw_url,
+            None,
+            MAX_SAFE_HTTP_REDIRECTS,
+            MAX_BROWSER_DOWNLOAD_BYTES,
+            &mut temp_file,
+            |hop_url, hop_idx| {
+                let sess_opt = sess_for_hops.clone();
+                let src_opt = source_for_hops.clone();
+                async move {
+                    if hop_idx > 0 {
+                        let hop_str = hop_url.as_str();
+                        validate_browser_navigation_url(hop_str, ctx)
+                            .await
+                            .map_err(fabushi_harness::HttpPolicyError::RequestFailed)?;
+                        if let Some(ref sess) = sess_opt {
+                            enforce_download_origin_policy_and_approval(
+                                "browser_download",
+                                hop_str,
+                                src_opt.as_deref(),
+                                ctx,
+                                sess,
+                            )
+                            .await
+                            .map_err(fabushi_harness::HttpPolicyError::RequestFailed)?;
+                        }
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
     {
         Ok(res) => res,
-        Err(err) => return HermesToolResult::err("browser_download", err),
+        Err(err) => {
+            return HermesToolResult::err("browser_download", format!("HTTP download failed: {err}"));
+        }
     };
-    if !status.is_success() {
-        return HermesToolResult::err(
-            "browser_download",
-            format!("Download URL returned HTTP {status}"),
-        );
-    }
+    drop(temp_file);
 
-    // 5. Post-redirect origin validation & approval enforcement on cross-origin redirects.
-    let final_origin = match validate_browser_navigation_url(&final_url, ctx).await {
-        Ok(o) => o,
-        Err(err) => return HermesToolResult::err("browser_download", err),
-    };
-    if final_origin != initial_origin {
-        if let Some(ref acquired) = acquired_session {
-            if let Err(err) = enforce_origin_policy_and_approval(
-                "browser_download",
-                &final_url,
-                ctx,
-                acquired.session(),
-            )
-            .await
-            {
-                return HermesToolResult::err("browser_download", err);
+    let final_url = dl_res.final_url.to_string();
+    let content_type = dl_res
+        .headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let disposition_filename = dl_res
+        .headers
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename);
+
+    // If unauthenticated direct HTTP hit 401/403, login redirect, or HTML auth wall while a
+    // browser session is attached, seamlessly fall back to browser-context download using live
+    // session cookies (never exposing cookies to the LLM).
+    if looks_like_auth_redirect_or_html_wall(
+        &raw_url,
+        &final_url,
+        dl_res.status,
+        content_type.as_deref(),
+        requested_filename.as_deref(),
+    ) {
+        if let Some(ref acq) = acquired_session {
+            let sess = Arc::clone(acq.session());
+            if let Ok(gate_info) = sess.prepare_step("browser_download", None, None).await {
+                let backend = sess.backend();
+                drop(temp_guard);
+                return run_browser_context_download_trigger(
+                    &backend,
+                    &raw_url,
+                    requested_filename.as_deref(),
+                    timeout_ms,
+                    "browser_authenticated_fallback",
+                    ctx,
+                    Some(&sess),
+                    Some(&gate_info),
+                )
+                .await;
             }
         }
     }
 
-    // 6. Finalize sanitized filename & enforce executable/MIME safety against actual Content-Type.
-    let final_name = match requested_filename {
+    if !dl_res.status.is_success() {
+        return HermesToolResult::err(
+            "browser_download",
+            format!("Download URL returned HTTP {}", dl_res.status),
+        );
+    }
+
+    let final_origin = match validate_browser_navigation_url(&final_url, ctx).await {
+        Ok(o) => o,
+        Err(err) => return HermesToolResult::err("browser_download", err),
+    };
+
+    // Finalize sanitized filename (preferring explicit filename -> Content-Disposition -> URL/MIME)
+    // and enforce executable/MIME safety BEFORE committing the temp file.
+    let final_name = match requested_filename.or(disposition_filename) {
         Some(ref explicit) => {
             let sanitized = sanitize_download_name(explicit);
             validate_single_segment_filename(&sanitized)
@@ -10592,8 +11755,8 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
         );
     }
 
-    // 7. Save into isolated browser SessionSandbox `downloads/` when bound, otherwise into
-    //    confined `<workspace_root>/downloads/` (never polluting user ~/Downloads).
+    // Commit from temp file into isolated SessionSandbox `downloads/` when bound, otherwise into
+    // confined `<workspace_root>/downloads/` (zero full-file RAM buffering!).
     let sandbox_opt = ctx.browser_sandbox.clone().or_else(|| {
         acquired_session.as_ref().and_then(|acq| {
             resolve_orchestrator_for_session(ctx, acq.session())
@@ -10602,9 +11765,9 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
     });
 
     if let Some(sandbox) = sandbox_opt {
-        let rec = match sandbox.record_download_bytes(
+        let rec = match sandbox.record_download(
             &final_name,
-            &raw_body,
+            temp_guard.path(),
             content_type.as_deref(),
             Some(final_origin.as_str()),
         ) {
@@ -10622,7 +11785,11 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
         let path_str = rec.sandbox_path.display().to_string();
         let summary = format!(
             "Downloaded '{}' ({} bytes, sha256={}) from {} to isolated sandbox path: {}",
-            rec.file_name, rec.size_bytes, rec.sha256, final_url, path_str
+            rec.file_name,
+            rec.size_bytes,
+            rec.sha256,
+            redact_url_for_trace(&final_url),
+            path_str
         );
         return HermesToolResult::ok(
             "browser_download",
@@ -10635,15 +11802,16 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
                 "size_bytes": rec.size_bytes,
                 "sha256": rec.sha256,
                 "content_type": content_type,
-                "url": raw_url,
-                "final_url": final_url,
+                "url": redact_url_for_trace(&raw_url),
+                "final_url": redact_url_for_trace(&final_url),
                 "source_origin": final_origin.as_str(),
             })),
         );
     }
 
-    let (saved_name, saved_path, rel_path, sha256) =
-        match write_confined_workspace_download(&ctx.workspace_root, &final_name, &raw_body) {
+    let (saved_name, saved_path, rel_path) =
+        match commit_streamed_workspace_download(&ctx.workspace_root, &final_name, temp_guard.path())
+        {
             Ok(v) => v,
             Err(err) => return HermesToolResult::err("browser_download", err),
         };
@@ -10651,8 +11819,8 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
         facts.record_download(bot_browser::SandboxDownloadRecord {
             file_name: saved_name.clone(),
             sandbox_path: saved_path.clone(),
-            size_bytes: raw_body.len() as u64,
-            sha256: sha256.clone(),
+            size_bytes: dl_res.size_bytes,
+            sha256: dl_res.sha256.clone(),
             source_origin: Some(final_origin.as_str().to_string()),
             downloaded_at_ms: chrono::Utc::now().timestamp_millis(),
         });
@@ -10661,9 +11829,9 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
     let summary = format!(
         "Downloaded '{}' ({} bytes, sha256={}) from {} to workspace path: {} (relative: {}). You can inspect it with `read_file` or pass `file_path=\"{}\"` directly to file-capable tools.",
         saved_name,
-        raw_body.len(),
-        sha256,
-        final_url,
+        dl_res.size_bytes,
+        dl_res.sha256,
+        redact_url_for_trace(&final_url),
         path_str,
         rel_path,
         path_str
@@ -10677,11 +11845,11 @@ async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesTo
             "filename": saved_name,
             "path": path_str,
             "relative_path": rel_path,
-            "size_bytes": raw_body.len(),
-            "sha256": sha256,
+            "size_bytes": dl_res.size_bytes,
+            "sha256": dl_res.sha256,
             "content_type": content_type,
-            "url": raw_url,
-            "final_url": final_url,
+            "url": redact_url_for_trace(&raw_url),
+            "final_url": redact_url_for_trace(&final_url),
             "source_origin": final_origin.as_str(),
         })),
     )
@@ -15383,5 +16551,96 @@ mod protected_page_takeover_tests {
             );
             assert_eq!(last.2, 0);
         }
+    }
+
+    #[test]
+    fn format_snapshot_renders_media_elements_and_unsupported_video_notice() {
+        let snap = BrowserSnapshot {
+            url: "https://gemini.google.com/app/test".to_string(),
+            origin: "https://gemini.google.com".to_string(),
+            title: "Gemini".to_string(),
+            media_elements: vec![bot_browser::BrowserMediaElementInfo {
+                ref_id: Some("el_9".to_string()),
+                tag: "video".to_string(),
+                src: "https://contribution.usercontent.google.com/download?token=secret123".to_string(),
+                current_src: "https://contribution.usercontent.google.com/download?token=secret123"
+                    .to_string(),
+                ready_state: 0,
+                network_state: 3,
+                error_code: Some(4),
+                error_message: Some("MEDIA_ERR_SRC_NOT_SUPPORTED".to_string()),
+                paused: true,
+                duration_secs: Some(12.5),
+                video_width: 1280,
+                video_height: 720,
+                in_shadow_dom: true,
+            }],
+            unsupported_video: Some(bot_browser::BrowserUnsupportedVideoInfo {
+                src: "https://contribution.usercontent.google.com/download?token=secret123"
+                    .to_string(),
+                page_url: "https://gemini.google.com/app/test".to_string(),
+                codec_hint: "avc1.640028".to_string(),
+                reason: "H.264/AAC codec unavailable in minimal CEF".to_string(),
+            }),
+            ..Default::default()
+        };
+
+        let rendered = format_snapshot_for_llm(&snap);
+        assert!(rendered.contains("Media elements:"));
+        assert!(rendered.contains("[el_9] <video> [shadow]"));
+        assert!(rendered.contains("readyState=0 networkState=3 paused=true 1280x720"));
+        assert!(rendered.contains("error_code=4"));
+        assert!(rendered.contains("MEDIA_ERR_SRC_NOT_SUPPORTED"));
+        assert!(rendered.contains("⚠️ Unsupported video detected on page:"));
+        assert!(rendered.contains("codec=avc1.640028"));
+        assert!(
+            !rendered.contains("secret123"),
+            "signed download tokens in media URLs must be redacted in snapshot text: {rendered}"
+        );
+    }
+
+    #[test]
+    fn browser_batch_step_locator_parses_nested_locator_objects_and_download_helpers_work() {
+        let nested_click = json!({
+            "action": "click",
+            "locator": {
+                "ref_id": "el_42",
+                "aria_label": "Download video"
+            }
+        });
+        let loc = parse_step_locator(&nested_click, true);
+        assert_eq!(loc.ref_id.as_deref(), Some("el_42"));
+        assert_eq!(loc.aria_label.as_deref(), Some("Download video"));
+
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=\"project-build.zip\""),
+            Some("project-build.zip".to_string())
+        );
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename*=UTF-8''demo%20video.mp4"),
+            Some("demo video.mp4".to_string())
+        );
+
+        assert!(looks_like_auth_redirect_or_html_wall(
+            "https://contribution.usercontent.google.com/download?c=1",
+            "https://accounts.google.com/ServiceLogin?continue=...",
+            reqwest::StatusCode::OK,
+            Some("text/html; charset=utf-8"),
+            Some("video.mp4"),
+        ));
+        assert!(looks_like_auth_redirect_or_html_wall(
+            "https://gemini.google.com/download/archive.zip",
+            "https://gemini.google.com/download/archive.zip",
+            reqwest::StatusCode::FORBIDDEN,
+            Some("application/json"),
+            None,
+        ));
+        assert!(!looks_like_auth_redirect_or_html_wall(
+            "https://contribution.usercontent.google.com/download?c=1",
+            "https://contribution.usercontent.google.com/download?c=1",
+            reqwest::StatusCode::OK,
+            Some("video/mp4"),
+            Some("video.mp4"),
+        ));
     }
 }

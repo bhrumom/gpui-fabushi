@@ -334,8 +334,9 @@ pub enum HostMsg {
     /// The app's answer to a human download Save dialog (`EngineMsg::DownloadSaveRequest`); `None` cancels.
     AnswerDownloadSave { tab_id: u64, id: u64, path: Option<String> },
     /// Starts a browser-authenticated download for `url` (e.g. an MP4 video that Chromium cannot
-    /// decode inline without proprietary H.264/AAC codecs), routing it through the human download
-    /// flow with an optional suggested filename and `auto_open` flag.
+    /// decode inline without proprietary H.264/AAC codecs, or an authenticated agent download),
+    /// preserving browser cookies and page Referer with optional filename, `auto_open`, and
+    /// `agent_download` routing.
     StartDownload {
         tab_id: u64,
         url: String,
@@ -343,6 +344,8 @@ pub enum HostMsg {
         filename: Option<String>,
         #[serde(default)]
         auto_open: bool,
+        #[serde(default)]
+        agent_download: bool,
     },
     /// The host app's reply to a host-bridged WebAuthn / Apple Passkey request (`EngineMsg::PasskeyRequest`).
     AnswerPasskey {
@@ -609,6 +612,8 @@ pub enum EngineMsg {
         filename: String,
         mime: String,
         page_url: String,
+        #[serde(default)]
+        has_dirty_editable: bool,
     },
     /// Linux: a tab's new linear ARGB8888 dmabufs, one file descriptor each, sent with this line
     /// (`SCM_RIGHTS`). Frames name them by `pool` and index.

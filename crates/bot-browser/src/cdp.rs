@@ -22,10 +22,10 @@ use zeroize::Zeroizing;
 
 use crate::sandbox::SessionSandbox;
 use crate::types::{
-    BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserSnapshot, BrowserTransientEvent,
-    CdpDownloadEvent, ClickOptions, DecryptedSecret, DomNodeSnapshot, ElementRect,
-    FileChooserEvent, JsDialogState, NormalizedClickPoint, NormalizedOrigin, PageProtectionSignals,
-    PointerButton, PopupEvent, ViewportMetrics,
+    BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserMediaElementInfo, BrowserSnapshot,
+    BrowserTransientEvent, CdpDownloadEvent, ClickOptions, DecryptedSecret, DomNodeSnapshot,
+    ElementRect, FileChooserEvent, JsDialogState, NormalizedClickPoint, NormalizedOrigin,
+    PageProtectionSignals, PointerButton, PopupEvent, ViewportMetrics,
 };
 
 const DEFAULT_CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -107,8 +107,9 @@ pub(crate) const CLEAR_FOCUSED_INPUT_JS: &str = r#"(() => {
   }
 
   if (el.isContentEditable) {
+    const hasVisibleText = (s) => String(s || "").replace(/[\u200B\uFEFF\u00A0\s]/g, "").length > 0;
     const existing = String(el.textContent || "");
-    if (existing.length > 0) {
+    if (hasVisibleText(existing)) {
       try {
         const sel = win.getSelection && win.getSelection();
         if (sel && doc.createRange) {
@@ -127,7 +128,7 @@ pub(crate) const CLEAR_FOCUSED_INPUT_JS: &str = r#"(() => {
       } catch (_) {
         try { el.textContent = ""; } catch (__) {}
       }
-      if (String(el.textContent || "").length > 0) {
+      if (hasVisibleText(el.textContent)) {
         try { el.textContent = ""; } catch (_) {}
       }
       try {
@@ -5324,10 +5325,10 @@ pub fn build_capture_snapshot_js_with_options(
     if (isSensitiveField(rootNode)) return "[REDACTED]";
     const out = [];
     let totalLen = 0;
-    const visitedDocs = new WeakSet();
+    const visitedRoots = new WeakSet();
 
     function walkDoc(startNode, depth) {
-      if (!startNode || totalLen >= maxChars || depth > 4) return;
+      if (!startNode || totalLen >= maxChars || depth > 10) return;
       const doc = startNode.ownerDocument || document;
       if (typeof doc.createTreeWalker !== "function" || typeof NodeFilter === "undefined") {
         const fallback = String(startNode.textContent || "").slice(0, maxChars - totalLen);
@@ -5346,7 +5347,7 @@ pub fn build_capture_snapshot_js_with_options(
               redactedAncestors.add(node);
               return NodeFilter.FILTER_ACCEPT;
             }
-            if (String(node.tagName || "").toLowerCase() === "iframe") {
+            if (String(node.tagName || "").toLowerCase() === "iframe" || node.shadowRoot) {
               return NodeFilter.FILTER_ACCEPT;
             }
             return NodeFilter.FILTER_SKIP;
@@ -5358,18 +5359,25 @@ pub fn build_capture_snapshot_js_with_options(
       while ((cur = walker.nextNode())) {
         if (totalLen >= maxChars) break;
         if (cur.nodeType === 1) {
+          if (redactedAncestors.has(cur) || isSensitiveField(cur)) {
+            out.push("[REDACTED]");
+            totalLen += 11;
+            continue;
+          }
           if (String(cur.tagName || "").toLowerCase() === "iframe") {
             try {
               const fdoc = cur.contentDocument;
-              if (fdoc && fdoc.body && !visitedDocs.has(fdoc)) {
-                visitedDocs.add(fdoc);
+              if (fdoc && fdoc.body && !visitedRoots.has(fdoc)) {
+                visitedRoots.add(fdoc);
                 walkDoc(fdoc.body, depth + 1);
               }
             } catch (_) {}
             continue;
           }
-          out.push("[REDACTED]");
-          totalLen += 11;
+          if (cur.shadowRoot && !visitedRoots.has(cur.shadowRoot)) {
+            visitedRoots.add(cur.shadowRoot);
+            walkDoc(cur.shadowRoot, depth + 1);
+          }
           continue;
         }
         let p = cur.parentElement;
@@ -5389,7 +5397,11 @@ pub fn build_capture_snapshot_js_with_options(
       }
     }
 
-    visitedDocs.add(document);
+    visitedRoots.add(document);
+    if (rootNode.shadowRoot && !visitedRoots.has(rootNode.shadowRoot)) {
+      visitedRoots.add(rootNode.shadowRoot);
+      walkDoc(rootNode.shadowRoot, 1);
+    }
     walkDoc(rootNode, 0);
     return out.join("\n").slice(0, maxChars);
   }
@@ -5406,6 +5418,72 @@ pub fn build_capture_snapshot_js_with_options(
     } catch (_) {}
     if (!rect || (rect.width <= 0 && rect.height <= 0)) return false;
     return true;
+  }
+
+  function composedParent(el) {
+    if (!el) return null;
+    if (el.assignedSlot) return el.assignedSlot;
+    if (el.parentElement) return el.parentElement;
+    const r = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+    return r && r.nodeType === 11 ? r.host : null;
+  }
+
+  const HOVER_REVEAL_CARD_MATCH =
+    'figure, article, [role="article"], [role="listitem"], [class*="media"], [class*="video"], [class*="card"], [class*="image"], [class*="message"], [class*="response"], [class*="player"], [class*="toolbar"], [class*="action"], [class*="download"], [class*="attachment"], [class*="preview"]';
+
+  function isHoverRevealActionable(el, rect) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return false;
+    if (!rect || rect.width < 8 || rect.height < 8) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    const role = String(el.getAttribute("role") || "").toLowerCase();
+    const isControl =
+      tag === "button" ||
+      tag === "a" ||
+      role === "button" ||
+      role === "link" ||
+      role === "menuitem" ||
+      el.hasAttribute("download");
+    if (!isControl) return false;
+    const labelHint =
+      el.getAttribute("aria-label") ||
+      el.getAttribute("title") ||
+      el.getAttribute("data-tooltip") ||
+      el.getAttribute("mattooltip") ||
+      el.getAttribute("data-testid") ||
+      (el.hasAttribute("download") ? "download" : "") ||
+      cleanElementText(el);
+    if (!labelHint || !String(labelHint).trim()) return false;
+    let sawZeroOpacity = false;
+    let inCard = false;
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 10) {
+      if (cur.hidden || cur.getAttribute("aria-hidden") === "true" || cur.hasAttribute("inert")) return false;
+      try {
+        const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+        const st = win.getComputedStyle(cur);
+        if (st && (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse")) {
+          return false;
+        }
+        if (st && st.opacity === "0") {
+          sawZeroOpacity = true;
+        }
+      } catch (_) {}
+      if (!inCard && depth > 0) {
+        try {
+          if (
+            (typeof cur.matches === "function" && cur.matches(HOVER_REVEAL_CARD_MATCH)) ||
+            (typeof cur.querySelector === "function" && cur.querySelector("video, audio, img, canvas"))
+          ) {
+            inCard = true;
+          }
+        } catch (_) {}
+      }
+      cur = composedParent(cur);
+      depth++;
+    }
+    return sawZeroOpacity && inCard;
   }
 
   const OVERLAY_CONTAINER_MATCH =
@@ -5443,7 +5521,7 @@ pub fn build_capture_snapshot_js_with_options(
     if (tag === "button" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary") {
       return !(tag === "input" && String(el.getAttribute("type") || "").toLowerCase() === "hidden");
     }
-    if (tag === "a" && (el.hasAttribute("href") || el.getAttribute("role") || el.getAttribute("tabindex") !== null || el.hasAttribute("onclick"))) {
+    if (tag === "a" && (el.hasAttribute("href") || el.hasAttribute("download") || el.getAttribute("role") || el.getAttribute("tabindex") !== null || el.hasAttribute("onclick"))) {
       return true;
     }
     const ce = el.getAttribute("contenteditable");
@@ -5473,17 +5551,21 @@ pub fn build_capture_snapshot_js_with_options(
   }
 
   const INTERACTIVE_SELECTOR =
-    'a, button, input, select, textarea, summary, [data-testid], [onclick], [ng-click], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="treeitem"], [role="slider"], [role="spinbutton"], [aria-haspopup], [aria-expanded], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"]), ' + ENTERPRISE_ITEM_MATCH;
+    'a, button, input, select, textarea, summary, [download], [data-testid], [onclick], [ng-click], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="treeitem"], [role="slider"], [role="spinbutton"], [aria-haspopup], [aria-expanded], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"]), ' + ENTERPRISE_ITEM_MATCH;
 
   const seen = new Set();
   const collected = [];
+  const seenMedia = new Set();
+  const collectedMedia = [];
   let orderCounter = 0;
 
   function pushCollected(el, ox, oy, forcedInOv) {
     if (seen.has(el) || collected.length >= 900) return;
     seen.add(el);
     const rRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-    if (!isElementVisible(el, rRaw)) return;
+    const vis = isElementVisible(el, rRaw);
+    const hoverReveal = !vis && isHoverRevealActionable(el, rRaw);
+    if (!vis && !hoverReveal) return;
     const rx = Number(rRaw.x || 0) + ox;
     const ry = Number(rRaw.y || 0) + oy;
     const rw = Number(rRaw.width || 0);
@@ -5499,12 +5581,70 @@ pub fn build_capture_snapshot_js_with_options(
       order: orderCounter++,
       inOv,
       inVp,
+      hoverReveal,
       rect: { x: rx, y: ry, width: rw, height: rh, device_pixel_ratio: dpr }
     });
   }
 
-  function collectFromRoot(container, ox, oy, depth) {
-    if (!container || depth > 4 || collected.length >= 900) return;
+  function pushMediaElement(m, ox, oy, inShadow) {
+    if (!m || seenMedia.has(m) || collectedMedia.length >= 32) return;
+    seenMedia.add(m);
+    const tag = String(m.tagName || "").toLowerCase();
+    let src = String(m.getAttribute("src") || m.src || "").trim();
+    if (!src) {
+      try {
+        const srcEl = m.querySelector("source[src]");
+        if (srcEl) {
+          src = String(srcEl.getAttribute("src") || srcEl.src || "").trim();
+        }
+      } catch (_) {}
+    }
+    const currentSrc = String(m.currentSrc || "").trim();
+    const readyState = Number.isFinite(Number(m.readyState)) ? Math.max(0, Math.min(255, Math.floor(Number(m.readyState)))) : 0;
+    const networkState = Number.isFinite(Number(m.networkState)) ? Math.max(0, Math.min(255, Math.floor(Number(m.networkState)))) : 0;
+    let errorCode = null;
+    let errorMessage = null;
+    try {
+      if (m.error) {
+        const ec = Number(m.error.code);
+        if (Number.isFinite(ec) && ec > 0) {
+          errorCode = Math.max(0, Math.min(255, Math.floor(ec)));
+        }
+        const rawMsg = m.error.message ? String(m.error.message).trim() : "";
+        if (rawMsg) {
+          errorMessage = rawMsg.slice(0, 300);
+        } else if (errorCode !== null) {
+          const names = { 1: "MEDIA_ERR_ABORTED", 2: "MEDIA_ERR_NETWORK", 3: "MEDIA_ERR_DECODE", 4: "MEDIA_ERR_SRC_NOT_SUPPORTED" };
+          errorMessage = names[errorCode] || null;
+        }
+      }
+    } catch (_) {}
+    const paused = Boolean(m.paused);
+    const durRaw = Number(m.duration);
+    const durationSecs = (typeof m.duration === "number" && Number.isFinite(durRaw) && durRaw >= 0) ? durRaw : null;
+    const videoWidth = tag === "video" && Number.isFinite(Number(m.videoWidth)) ? Math.max(0, Math.floor(Number(m.videoWidth))) : 0;
+    const videoHeight = tag === "video" && Number.isFinite(Number(m.videoHeight)) ? Math.max(0, Math.floor(Number(m.videoHeight))) : 0;
+    collectedMedia.push({
+      el: m,
+      ox,
+      oy,
+      tag,
+      src,
+      current_src: currentSrc,
+      ready_state: readyState,
+      network_state: networkState,
+      error_code: errorCode,
+      error_message: errorMessage,
+      paused,
+      duration_secs: durationSecs,
+      video_width: videoWidth,
+      video_height: videoHeight,
+      in_shadow_dom: Boolean(inShadow)
+    });
+  }
+
+  function collectFromRoot(container, ox, oy, depth, inShadow) {
+    if (!container || depth > 10 || collected.length >= 900) return;
     let matchedNodes = [];
     try {
       matchedNodes = Array.from(container.querySelectorAll(INTERACTIVE_SELECTOR));
@@ -5517,6 +5657,15 @@ pub fn build_capture_snapshot_js_with_options(
       pushCollected(el, ox, oy, false);
       if (collected.length >= 900) break;
     }
+
+    // Capture `<video>` / `<audio>` elements for media/playback diagnostics.
+    try {
+      const mediaNodes = container.querySelectorAll("video, audio");
+      for (const m of mediaNodes) {
+        if (collectedMedia.length >= 32) break;
+        pushMediaElement(m, ox, oy, inShadow);
+      }
+    } catch (_) {}
 
     // Also capture custom clickable items (e.g. framework-free dropdown <li> or cursor:pointer options)
     // inside any currently visible overlay/popup container.
@@ -5546,9 +5695,9 @@ pub fn build_capture_snapshot_js_with_options(
       allDesc = [];
     }
     for (const node of allDesc) {
-      if (collected.length >= 900) break;
+      if (collected.length >= 900 && collectedMedia.length >= 32) break;
       if (node.shadowRoot) {
-        collectFromRoot(node.shadowRoot, ox, oy, depth + 1);
+        collectFromRoot(node.shadowRoot, ox, oy, depth + 1, true);
       }
       if (String(node.tagName || "").toLowerCase() === "iframe") {
         try {
@@ -5565,7 +5714,7 @@ pub fn build_capture_snapshot_js_with_options(
                 padY += parseFloat(fst.paddingTop || "0") || 0;
               }
             } catch (_) {}
-            collectFromRoot(fdoc.body, ox + Number(fr.x || 0) + padX, oy + Number(fr.y || 0) + padY, depth + 1);
+            collectFromRoot(fdoc.body, ox + Number(fr.x || 0) + padX, oy + Number(fr.y || 0) + padY, depth + 1, inShadow);
           }
         } catch (_) {}
       }
@@ -5583,13 +5732,13 @@ pub fn build_capture_snapshot_js_with_options(
   let textExcerpt = root ? extractReadOnlyRedactedText(root, 12000) : "";
 
   if (root) {
-    collectFromRoot(root, 0, 0, 0);
+    collectFromRoot(root, 0, 0, 0, false);
     // Also ensure active overlay portals appended directly under document.body are captured even when rootSel is narrowed.
     if (rootSel && document.body && root !== document.body) {
       try {
         const portals = document.querySelectorAll(OVERLAY_CONTAINER_MATCH + ', [role="menu"], [role="listbox"], [role="dialog"], dialog[open]');
         for (const p of portals) {
-          collectFromRoot(p, 0, 0, 1);
+          collectFromRoot(p, 0, 0, 1, false);
         }
       } catch (_) {}
     }
@@ -5602,6 +5751,7 @@ pub fn build_capture_snapshot_js_with_options(
   const prevRev = (window.__fabushiSnapshot && Number(window.__fabushiSnapshot.rev)) || 0;
   const nextRev = prevRev + 1;
   const refMap = new Map();
+  const elToRef = new WeakMap();
   let redactedCount = 0;
   const leakedStrings = [];
 
@@ -5609,6 +5759,7 @@ pub fn build_capture_snapshot_js_with_options(
     const el = item.el;
     const refId = "el_" + (idx + 1);
     refMap.set(refId, { el, ox: item.ox, oy: item.oy });
+    try { elToRef.set(el, refId); } catch (_) {}
 
     const sensitive = isSensitiveField(el);
     if (sensitive) {
@@ -5622,7 +5773,14 @@ pub fn build_capture_snapshot_js_with_options(
     const tag = String(el.tagName || "").toLowerCase();
     const rawVal = typeof el.value === "string" ? el.value : null;
     const value = sensitive ? "[REDACTED]" : (rawVal !== null ? rawVal.slice(0, 500) : null);
-    const text = sensitive ? "[REDACTED]" : cleanElementText(el).slice(0, 200);
+    const baseText = cleanElementText(el).slice(0, 200);
+    const elemText = item.hoverReveal
+      ? (baseText ? (baseText + " [hover-reveal]").slice(0, 200) : "[hover-reveal]")
+      : baseText;
+    const text = sensitive ? "[REDACTED]" : elemText;
+    const ariaLabel = item.hoverReveal
+      ? (el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("data-tooltip") || el.getAttribute("mattooltip") || null)
+      : el.getAttribute("aria-label");
     const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || (el.classList && (el.classList.contains("is-disabled") || el.classList.contains("ant-select-item-option-disabled")));
     const readonly = Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true";
     const expAttr = el.getAttribute("aria-expanded");
@@ -5636,8 +5794,18 @@ pub fn build_capture_snapshot_js_with_options(
     let hrefHint = null;
     if (tag === "a" && !sensitive) {
       const rawHref = String(el.getAttribute("href") || "").trim();
-      if (rawHref && !rawHref.startsWith("javascript:") && rawHref.length <= 180) {
-        hrefHint = "loc=href:" + rawHref;
+      if (rawHref && !rawHref.startsWith("javascript:")) {
+        if (rawHref.length <= 512) {
+          hrefHint = "loc=href:" + rawHref;
+        } else {
+          try {
+            const parsedHref = new URL(rawHref, window.location.href);
+            const prefix = (parsedHref.origin && parsedHref.origin !== "null" ? parsedHref.origin : "") + (parsedHref.pathname || "");
+            hrefHint = "loc=href:" + (prefix && prefix.length <= 512 ? prefix : rawHref.slice(0, 512));
+          } catch (_) {
+            hrefHint = "loc=href:" + rawHref.slice(0, 512);
+          }
+        }
       }
     }
 
@@ -5647,7 +5815,7 @@ pub fn build_capture_snapshot_js_with_options(
       input_type: el.getAttribute("type") || (typeof el.type === "string" ? el.type : null),
       name: el.getAttribute("name"),
       id: el.getAttribute("id"),
-      aria_label: el.getAttribute("aria-label"),
+      aria_label: ariaLabel,
       placeholder: el.getAttribute("placeholder"),
       test_id: el.getAttribute("data-testid"),
       role: el.getAttribute("role"),
@@ -5669,6 +5837,29 @@ pub fn build_capture_snapshot_js_with_options(
     };
   });
 
+  const media_elements = collectedMedia.map((m, idx) => {
+    let mediaRefId = elToRef.get(m.el) || null;
+    if (!mediaRefId) {
+      mediaRefId = "media_" + (idx + 1);
+      refMap.set(mediaRefId, { el: m.el, ox: m.ox, oy: m.oy });
+    }
+    return {
+      ref_id: mediaRefId,
+      tag: m.tag,
+      src: m.src,
+      current_src: m.current_src,
+      ready_state: m.ready_state,
+      network_state: m.network_state,
+      error_code: m.error_code,
+      error_message: m.error_message,
+      paused: m.paused,
+      duration_secs: m.duration_secs,
+      video_width: m.video_width,
+      video_height: m.video_height,
+      in_shadow_dom: m.in_shadow_dom
+    };
+  });
+
   try {
     window.__fabushiSnapshot = { rev: nextRev, refs: refMap };
   } catch (_) {}
@@ -5687,6 +5878,7 @@ pub fn build_capture_snapshot_js_with_options(
     title,
     text_excerpt: textExcerpt,
     interactive_elements,
+    media_elements,
     redacted_field_count: redactedCount,
     viewport: {
       width: vw,
@@ -5718,6 +5910,8 @@ struct RawBrowserSnapshot {
     text_excerpt: String,
     #[serde(default)]
     interactive_elements: Vec<RawDomNodeSnapshot>,
+    #[serde(default)]
+    media_elements: Vec<BrowserMediaElementInfo>,
     #[serde(default)]
     redacted_field_count: usize,
     #[serde(default)]
@@ -5789,6 +5983,28 @@ struct RawDomNodeSnapshot {
     frame_id: Option<String>,
     #[serde(default)]
     stable_locator: Option<String>,
+}
+
+fn sanitize_media_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cleaned = if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        parsed.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let cap = if cleaned.to_ascii_lowercase().starts_with("data:") {
+        512
+    } else {
+        2048
+    };
+    cleaned.chars().take(cap).collect()
 }
 
 fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
@@ -5871,6 +6087,23 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
         });
     }
 
+    let mut media_elements: Vec<BrowserMediaElementInfo> = raw
+        .media_elements
+        .into_iter()
+        .take(32)
+        .map(|mut m| {
+            m.tag = m.tag.trim().to_ascii_lowercase();
+            m.src = sanitize_media_url(&m.src);
+            m.current_src = sanitize_media_url(&m.current_src);
+            m.duration_secs = m.duration_secs.filter(|d| d.is_finite() && *d >= 0.0);
+            m.error_message = m
+                .error_message
+                .map(|s| s.trim().chars().take(300).collect::<String>())
+                .filter(|s| !s.is_empty());
+            m
+        })
+        .collect();
+
     // Apply deduplicated redaction needles only when actually present to avoid O(N*M) allocations.
     for needle in &redact_needles {
         if text_excerpt.contains(needle.as_str()) {
@@ -5884,6 +6117,13 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
         for err in &mut inline_errors {
             if err.contains(needle.as_str()) {
                 *err = err.replace(needle.as_str(), "[REDACTED]");
+            }
+        }
+        for media in &mut media_elements {
+            if let Some(ref mut msg) = media.error_message {
+                if msg.contains(needle.as_str()) {
+                    *msg = msg.replace(needle.as_str(), "[REDACTED]");
+                }
             }
         }
     }
@@ -5910,6 +6150,8 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
         scope: crate::types::SnapshotScope::Viewport,
         viewport_overflow_hint: None,
         compact_tree: None,
+        media_elements,
+        unsupported_video: None,
     }
 }
 
@@ -6232,5 +6474,70 @@ mod stealth_removal_tests {
         assert!(ws_empty.resolve_ws_target().await.is_err());
         let ws_bad_scheme = WsCdpTransport::new("ftp://127.0.0.1:9222");
         assert!(ws_bad_scheme.resolve_ws_target().await.is_err());
+    }
+
+    #[test]
+    fn snapshot_js_clear_js_and_sanitization_handle_media_shadow_hover_and_long_hrefs() {
+        // 1. CLEAR_FOCUSED_INPUT_JS guards contenteditable against smashing empty block markup.
+        assert!(CLEAR_FOCUSED_INPUT_JS.contains("hasVisibleText"));
+
+        // 2. Snapshot capture JS pierces Shadow DOM to depth 10, extracts media, hover-reveal, and 512-char hrefs.
+        let snap_js = build_capture_snapshot_js_with_options(None, None, false).unwrap();
+        assert!(snap_js.contains("depth > 10"));
+        assert!(snap_js.contains("isHoverRevealActionable"));
+        assert!(snap_js.contains("[hover-reveal]"));
+        assert!(snap_js.contains("querySelectorAll(\"video, audio\")"));
+        assert!(snap_js.contains("rawHref.length <= 512"));
+
+        // 3. sanitize_snapshot preserves media elements, strips URL credentials, drops non-finite duration,
+        //    and AX fusion surfaces media + unsupported_video in compact_tree.
+        let raw: RawBrowserSnapshot = serde_json::from_value(json!({
+            "url": "https://gemini.google.com/app",
+            "origin": "https://gemini.google.com",
+            "title": "Gemini",
+            "text_excerpt": "Generated video ready",
+            "interactive_elements": [],
+            "media_elements": [
+                {
+                    "ref_id": "media_1",
+                    "tag": "VIDEO",
+                    "src": "https://user:pass@contribution.usercontent.google.com/v.mp4",
+                    "current_src": "https://contribution.usercontent.google.com/v.mp4?token=secret_tok",
+                    "ready_state": 0,
+                    "network_state": 3,
+                    "error_code": 4,
+                    "error_message": "MEDIA_ERR_SRC_NOT_SUPPORTED",
+                    "paused": true,
+                    "duration_secs": null,
+                    "video_width": 0,
+                    "video_height": 0,
+                    "in_shadow_dom": true
+                }
+            ]
+        }))
+        .unwrap();
+        let mut snap = sanitize_snapshot(raw);
+        assert_eq!(snap.media_elements.len(), 1);
+        assert_eq!(snap.media_elements[0].tag, "video");
+        assert!(!snap.media_elements[0].src.contains("user:pass"));
+        assert!(snap.media_elements[0].in_shadow_dom);
+        assert_eq!(snap.media_elements[0].error_code, Some(4));
+
+        snap.unsupported_video = Some(crate::types::BrowserUnsupportedVideoInfo {
+            src: "https://contribution.usercontent.google.com/v.mp4?token=secret_tok".into(),
+            page_url: "https://gemini.google.com/app".into(),
+            codec_hint: "video/mp4".into(),
+            reason: "H.264/AAC codec unavailable".into(),
+        });
+
+        crate::snapshot_v2::fuse_ax_tree_with_snapshot(&mut snap, &[], Some("main"), true, true);
+        let tree = snap.compact_tree.as_deref().expect("compact_tree");
+        assert!(tree.contains("video ") && tree.contains("err=4:MEDIA_ERR_SRC_NOT_SUPPORTED"));
+        assert!(tree.contains("shadow"));
+        assert!(tree.contains("unsupported_video"));
+        assert!(!tree.contains("secret_tok"));
+
+        let fenced = snap.render_untrusted_fenced_payload();
+        assert!(!fenced.contains("secret_tok"));
     }
 }

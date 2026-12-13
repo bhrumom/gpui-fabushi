@@ -660,6 +660,8 @@ pub enum HostMsg {
         filename: Option<String>,
         #[serde(default)]
         auto_open: bool,
+        #[serde(default)]
+        agent_download: bool,
     },
     AnswerPasskey {
         tab_id: u64,
@@ -827,6 +829,8 @@ pub enum EngineMsg {
         filename: String,
         mime: String,
         page_url: String,
+        #[serde(default)]
+        has_dirty_editable: bool,
     },
     DmabufPool { tab_id: u64, pool: u64, buffers: u32, width: u32, height: u32, stride: u32, offset: u32, modifier: u64 },
     DmabufFrame { tab_id: u64, frame_id: u64, pool: u64, slot: u32 },

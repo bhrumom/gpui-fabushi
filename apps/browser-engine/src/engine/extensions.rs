@@ -559,6 +559,7 @@ impl EngineManager {
             Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             self.next_cdp_id.clone(),
             self.permissions.clone(),
+            self.downloads.clone(),
             None,
             diagnostics,
             null_out.clone(),

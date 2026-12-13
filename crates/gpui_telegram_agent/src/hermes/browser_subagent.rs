@@ -1225,6 +1225,39 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         // Reset per-turn host facts while retaining session identity and current page state.
         managed.host_facts.reset_turn_events();
 
+        // When attaching to an already-open user tab (`!owns_browser_tab`), seed `session_allowed_origins`
+        // with the tab's currently loaded public http(s) origin ONLY when `evaluate_origin_policy`
+        // yields `NeedsApproval` (strictly NEVER overriding `Deny`, blocklists, or SSRF/loopback rules).
+        if !managed.owns_browser_tab {
+            if let Some(bs) = registry.get_session(&managed.browser_session_id) {
+                if let Ok(Ok(cur_url)) =
+                    tokio::time::timeout(Duration::from_secs(2), bs.backend().current_url()).await
+                {
+                    let trimmed_url = cur_url.trim();
+                    if !trimmed_url.is_empty() && !trimmed_url.eq_ignore_ascii_case("about:blank") {
+                        let policy = registry.origin_policy();
+                        let existing_allows: Vec<String> = managed
+                            .session_allowed_origins
+                            .read()
+                            .map(|g| g.iter().cloned().collect())
+                            .unwrap_or_default();
+                        if let browser_policy::OriginDecision::NeedsApproval { origin, .. } =
+                            browser_policy::evaluate_origin_policy(
+                                trimmed_url,
+                                &policy,
+                                &existing_allows,
+                            )
+                        {
+                            if let Ok(mut guard) = managed.session_allowed_origins.write() {
+                                guard.insert(origin.clone());
+                            }
+                            bs.allow_session_origin(&origin);
+                        }
+                    }
+                }
+            }
+        }
+
         // Arm RAII uploads cleanup BEFORE projecting any files so partial staging failures,
         // panics, or cancellation can NEVER leave sensitive files stranded in `uploads/`.
         let mut uploads_cleanup_guard = UploadsCleanupGuard::new(

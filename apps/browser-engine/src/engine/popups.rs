@@ -53,6 +53,7 @@ pub(crate) struct PendingAdoptedPopup {
     pub(crate) opener_tab_id: u64,
     pub(crate) url: String,
     pub(crate) background: bool,
+    pub(crate) opener_agent_driven: bool,
     pub(crate) view_state: Arc<Mutex<ViewRectState>>,
     pub(crate) snap: Arc<Mutex<TabSnapshot>>,
     pub(crate) file_roots: Arc<Mutex<Vec<String>>>,
@@ -130,6 +131,7 @@ impl PopupFactory {
         opener_view_state: &Arc<Mutex<ViewRectState>>,
         url: String,
         background: bool,
+        opener_agent_driven: bool,
         window_info: Option<&mut WindowInfo>,
         client: Option<&mut Option<Client>>,
         settings: Option<&mut BrowserSettings>,
@@ -160,7 +162,7 @@ impl PopupFactory {
             favicon: None,
             context: ContextKind::Default,
             preview: None,
-            agent_driven: false,
+            agent_driven: opener_agent_driven,
             document: 0,
             audible: false,
         }));
@@ -201,7 +203,7 @@ impl PopupFactory {
             (),
         );
         let prompts = Arc::new(crate::prompts::TabPrompts::default());
-        prompts.open_as(false, false);
+        prompts.open_as(opener_agent_driven, false);
         let favicon = Arc::new(crate::favicon::TabFavicon::default());
         let diagnostics = Arc::new(crate::diagnostics::TabDiagnostics::default());
         let menu_state = Arc::new(crate::menu::TabMenuState::default());
@@ -254,6 +256,7 @@ impl PopupFactory {
             emulation_scale.clone(),
             self.next_cdp_id.clone(),
             self.permissions.clone(),
+            self.downloads.clone(),
             None,
             diagnostics,
             self.out_tx.clone(),
@@ -364,6 +367,7 @@ impl PopupFactory {
                 opener_tab_id,
                 url,
                 background,
+                opener_agent_driven,
                 view_state,
                 snap,
                 file_roots,
@@ -403,6 +407,18 @@ impl EngineManager {
                 self.downloads.close_tab(tab_id, pending.download_gen);
                 continue;
             };
+            let (opener_agent_driven, opener_fingerprint) = self
+                .tabs
+                .get(&opener_tab_id)
+                .map(|opener| {
+                    (
+                        opener.prompts.agent_driven.load(Ordering::Acquire),
+                        opener.fingerprint.clone(),
+                    )
+                })
+                .unwrap_or((pending.opener_agent_driven, None));
+            pending.prompts.open_as(opener_agent_driven, false);
+            pending.snap.lock().unwrap().agent_driven = opener_agent_driven;
             let cdp_ledger = Arc::new(Mutex::new(
                 crate::cdp_ledger::EngineCdpLedger::with_registered_exts(
                     self.registered_ext_ids.clone(),
@@ -410,14 +426,14 @@ impl EngineManager {
             ));
             let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(
                 tab_id,
-                false,
+                opener_agent_driven,
                 self.host_passkeys,
             ));
             let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
             let clipboard_gate = Arc::new(crate::clipboard_gate::TabClipboardGate::new(
                 false,
                 false,
-                false,
+                opener_agent_driven,
                 false,
                 self.ext_clipboard_write_ids.clone(),
                 None,
@@ -460,15 +476,21 @@ impl EngineManager {
             arm.extend(pending.media_gate.attach_messages(None));
             arm.extend(notification_gate.attach_messages(None));
             arm.extend(clipboard_gate.attach_messages(None));
+            if opener_agent_driven {
+                arm.push(passkeys.file_chooser_intercept_msg(true, None));
+            }
             for raw in arm {
                 host.send_dev_tools_message(Some(raw.as_bytes()));
             }
-            if !passkeys.native() && !passkeys.host_bridge() {
+            if (!passkeys.native() && !passkeys.host_bridge()) || opener_agent_driven {
                 for raw in passkeys.enforce_messages() {
                     if host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
                         passkeys.on_enforce_send_failed();
                     }
                 }
+            }
+            if let Some(ref fp) = opener_fingerprint {
+                Self::apply_tab_fingerprint_cdp(&self.next_cdp_id, &host, fp);
             }
             if let Some(dark) = self.dark {
                 self.send_color_scheme(&host, dark);
@@ -491,7 +513,7 @@ impl EngineManager {
                     #[cfg(target_os = "linux")]
                     preview_spec: None,
                     view_state: pending.view_state,
-                    fingerprint: None,
+                    fingerprint: opener_fingerprint,
                     fingerprint_screen: Arc::new(Mutex::new(None)),
                     snap: pending.snap,
                     cdp_id_map: pending.cdp_id_map,
@@ -526,6 +548,9 @@ impl EngineManager {
                     frames: pending.frames,
                 },
             );
+            if opener_agent_driven {
+                self.unthrottled_tabs.insert(tab_id);
+            }
             // Keep the opener tab visible alongside the popup so `window.opener.postMessage`
             // delivers immediately without background throttling.
             if self.tabs.contains_key(&opener_tab_id) {

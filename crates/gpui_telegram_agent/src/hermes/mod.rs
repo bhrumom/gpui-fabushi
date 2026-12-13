@@ -12361,9 +12361,58 @@ pub(crate) fn resolve_tool_execution_timeout(tool_name: &str) -> Option<Duration
         | "computer_window_manage"
         | "computer_invoke_menu"
         | "computer_verify_state" => Some(Duration::from_secs(60)),
+        // Multi-step scripts and large file downloads need a wider active execution budget.
+        "browser_download" | "browser_code" | "browser_js" | "browser_run" => {
+            Some(Duration::from_secs(180))
+        }
         // Single-step built-in browser tools (excluding takeover/subagent above).
         _ if norm.starts_with("browser_") => Some(Duration::from_secs(90)),
         _ => None,
+    }
+}
+
+/// Runs `fut` with an active execution timeout `limit` that **pauses** while `human_wait_counter`
+/// is non-zero (e.g. while `OriginApprovalGate` or `request_structured_takeover_and_wait` is
+/// waiting on user interaction), bounded overall by `hard_ceiling` for leak safety.
+async fn run_with_pausable_timeout<T, F>(
+    limit: Duration,
+    hard_ceiling: Duration,
+    human_wait_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    fut: F,
+) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    let tick_ms = limit.as_millis().clamp(10, 250) as u64;
+    let tick = Duration::from_millis(tick_ms);
+    let started = tokio::time::Instant::now();
+    let hard_deadline = started + hard_ceiling.max(limit);
+    let mut active_elapsed = Duration::ZERO;
+    let mut last_tick = started;
+    let mut interval = tokio::time::interval(tick);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so the loop ticks at `tick` intervals.
+    interval.tick().await;
+
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            now = interval.tick() => {
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                let waiting_on_human = human_wait_counter
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst) > 0);
+                if !waiting_on_human {
+                    active_elapsed = active_elapsed.saturating_add(delta);
+                }
+                if active_elapsed >= limit || now >= hard_deadline {
+                    return Err(());
+                }
+            }
+        }
     }
 }
 
@@ -12386,14 +12435,30 @@ async fn execute_tool_call_with_timeout_guard(
         return HermesToolExecutor::execute_call(call, ctx).await;
     };
 
+    let human_wait_counter = ctx
+        .browser_sessions
+        .as_ref()
+        .map(|reg| reg.human_wait_counter());
+    let hard_ceiling = limit.saturating_add(Duration::from_secs(600));
     let started = std::time::Instant::now();
-    match tokio::time::timeout(limit, HermesToolExecutor::execute_call(call, ctx)).await {
+    match run_with_pausable_timeout(
+        limit,
+        hard_ceiling,
+        human_wait_counter,
+        HermesToolExecutor::execute_call(call, ctx),
+    )
+    .await
+    {
         Ok(res) => res,
-        Err(_) => {
+        Err(()) => {
             let hint = if effective_name.eq_ignore_ascii_case("computer_window_state") {
                 " Hint: the target window may be busy or slow to answer Accessibility IPC; retry with capture_mode='vision' or include_accessibility_tree=false, or use built-in browser_* tools (`browser_navigate`, `browser_tabs`, `browser_request_takeover`) for web pages."
             } else if effective_name.starts_with("computer_") {
                 " Hint: avoid repeatedly polling external desktop windows; use built-in browser_* tools for websites or inspect window status before retrying."
+            } else if effective_name.eq_ignore_ascii_case("browser_download") {
+                " Hint: for authenticated, blob:, or large media/ZIP downloads, pass the download button's `ref_id`/locator to `browser_download` for atomic click-and-download (or use `wait_for_browser_download=true` with a higher `timeout_ms` up to 180000), or inspect tab state via `browser_health`."
+            } else if effective_name.starts_with("browser_") {
+                " Hint: check tab responsiveness via `browser_health`, verify the active tab via `browser_tabs(action=\"list\")`, or check whether a pending domain approval / user takeover card needs attention before retrying."
             } else {
                 ""
             };
@@ -12969,6 +13034,13 @@ mod tests {
             resolve_tool_execution_timeout("browser_tabs"),
             Some(Duration::from_secs(90))
         );
+        for long_browser in ["browser_download", "browser_code", "browser_js", "browser_run"] {
+            assert_eq!(
+                resolve_tool_execution_timeout(long_browser),
+                Some(Duration::from_secs(180)),
+                "expected 180s active execution budget for '{long_browser}'"
+            );
+        }
         // Interactive takeover / reactive sleep / shell tools manage their own waits/timeouts.
         for untimed in [
             "browser_request_takeover",
@@ -12984,5 +13056,41 @@ mod tests {
                 "expected no outer override timeout for '{untimed}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_run_with_pausable_timeout_pauses_during_human_gate_wait() {
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_for_task = Arc::clone(&counter);
+
+        // Active execution limit is 80ms, but task spends 180ms inside a human wait (counter = 1)
+        // plus only 25ms outside -> must NOT be aborted by the 80ms execution limit!
+        let res = run_with_pausable_timeout(
+            Duration::from_millis(80),
+            Duration::from_secs(5),
+            Some(Arc::clone(&counter)),
+            async move {
+                counter_for_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                counter_for_task.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                "completed_after_human_approval"
+            },
+        )
+        .await;
+        assert_eq!(res, Ok("completed_after_human_approval"));
+
+        // With human_wait_counter == 0, a hung task exceeding 60ms must still time out promptly.
+        let timed_out = run_with_pausable_timeout(
+            Duration::from_millis(60),
+            Duration::from_secs(5),
+            Some(counter),
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                "should_not_finish"
+            },
+        )
+        .await;
+        assert_eq!(timed_out, Err(()));
     }
 }

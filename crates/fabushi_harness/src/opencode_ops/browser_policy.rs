@@ -106,7 +106,15 @@ impl BrowserPolicy {
             return Err(Refusal::Blocked("control_char".to_string()));
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        if lower.contains("%00") {
+            return Err(Refusal::Workspace("encoded_separator_or_nul".to_string()));
+        }
+        let lower_before_query = trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if lower_before_query.contains("%2f") || lower_before_query.contains("%5c") {
             return Err(Refusal::Workspace("encoded_separator_or_nul".to_string()));
         }
         if ::browser_policy::is_file_scheme(trimmed) {
@@ -398,5 +406,37 @@ mod tests {
             policy.validate_cdp_command("Runtime.evaluate", &json!({ "userGesture": true })),
             Err(Refusal::CdpDisallowed(_))
         ));
+    }
+
+    #[test]
+    fn encoded_slashes_allowed_in_https_query_strings_but_blocked_in_paths_and_nul_everywhere() {
+        let policy = BrowserPolicy::new("/tmp/fabushi-workspace", Some(PathBuf::from("/home/tester")));
+        assert!(
+            policy
+                .check_url("https://contribution.usercontent.google.com/download?token=abc%2Fdef%5Cghi&filename=project.zip")
+                .is_ok(),
+            "signed HTTPS query strings containing %2F/%5C must be permitted"
+        );
+        assert!(
+            matches!(
+                policy.check_url("https://example.com/a%2fb/file.zip"),
+                Err(Refusal::Workspace(ref code)) if code == "encoded_separator_or_nul"
+            ),
+            "%2f in path component must remain rejected"
+        );
+        assert!(
+            matches!(
+                policy.check_url("https://example.com/a%5cb/file.zip"),
+                Err(Refusal::Workspace(ref code)) if code == "encoded_separator_or_nul"
+            ),
+            "%5c in path component must remain rejected"
+        );
+        assert!(
+            matches!(
+                policy.check_url("https://example.com/download?token=abc%00def"),
+                Err(Refusal::Workspace(ref code)) if code == "encoded_separator_or_nul"
+            ),
+            "%00 NUL byte must remain rejected even in query string"
+        );
     }
 }

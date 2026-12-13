@@ -811,7 +811,7 @@ impl EngineManager {
                     let _ = self.out_tx.send(EngineMsg::DownloadOnlyTab { tab_id });
                 }
             }
-            HostMsg::StartDownload { tab_id, url, filename, auto_open } => {
+            HostMsg::StartDownload { tab_id, url, filename, auto_open, agent_download } => {
                 if let Some(t) = self.tabs.get(&tab_id)
                     && self.contexts.is_tab_ready(tab_id)
                 {
@@ -827,23 +827,41 @@ impl EngineManager {
                         && browser_policy::download_url_allowed(trimmed)
                         && !browser_policy::extension_origin(trimmed)
                     {
-                        let fallback_name = filename
+                        let default_name = if agent_download { "download" } else { "video.mp4" };
+                        let clean_hint = filename
                             .as_deref()
                             .map(browser_policy::sanitize_download_name)
-                            .filter(|n| !n.is_empty() && n != "file")
-                            .unwrap_or_else(|| "video.mp4".to_owned());
+                            .filter(|n| !n.is_empty() && n != "file");
+                        let fallback_name = clean_hint
+                            .clone()
+                            .unwrap_or_else(|| default_name.to_owned());
+                        let effective_auto_open = !agent_download && auto_open;
                         self.downloads.mark_pending_video_download(
                             tab_id,
                             t.download_gen,
                             Some(trimmed),
-                            Some(fallback_name.clone()),
-                            auto_open,
+                            if agent_download {
+                                clean_hint
+                            } else {
+                                Some(fallback_name.clone())
+                            },
+                            effective_auto_open,
+                            agent_download,
                         );
                         let lower = trimmed.to_ascii_lowercase();
                         if lower.starts_with("blob:") || lower.starts_with("data:") {
                             let cdp = t.media_gate.trigger_blob_download_msg(trimmed, &fallback_name);
                             let _ = t.host.send_dev_tools_message(Some(cdp.as_bytes()));
                         } else {
+                            let page_url = t
+                                .browser
+                                .main_frame()
+                                .map(|f| CefString::from(&f.url()).to_string())
+                                .filter(|u| !u.trim().is_empty())
+                                .unwrap_or_else(|| t.snap.lock().unwrap().url.clone());
+                            if !page_url.trim().is_empty() {
+                                self.downloads.mark_pending_download_referer(tab_id, trimmed, &page_url);
+                            }
                             t.host.start_download(Some(&CefString::from(trimmed)));
                         }
                     }
@@ -1561,6 +1579,7 @@ impl EngineManager {
             emulation_scale.clone(),
             self.next_cdp_id.clone(),
             self.permissions.clone(),
+            self.downloads.clone(),
             scope_id,
             diagnostics,
             self.out_tx.clone(),

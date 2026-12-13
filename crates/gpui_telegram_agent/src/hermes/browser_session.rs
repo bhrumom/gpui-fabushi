@@ -269,10 +269,42 @@ impl Drop for PendingOriginCleanupGuard<'_> {
     }
 }
 
+/// RAII guard incrementing an `Arc<AtomicUsize>` counter while an interactive human approval or
+/// browser takeover gate is actively waiting on user input, allowing outer tool-execution timeouts
+/// to pause instead of prematurely cancelling the prompt.
+pub(crate) struct HumanWaitGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl HumanWaitGuard {
+    pub(crate) fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for HumanWaitGuard {
+    fn drop(&mut self) {
+        let mut cur = self.counter.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.counter.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 /// Unified `tokio::sync::Notify`-based suspend/resume gate for first-visit browser domain approval.
 pub struct OriginApprovalGate {
     pending: SyncMutex<HashMap<String, Arc<PendingOriginEntry>>>,
     allow_always_callbacks: SyncRwLock<Vec<OriginAllowAlwaysCallback>>,
+    active_human_waits: Arc<AtomicUsize>,
 }
 
 impl Default for OriginApprovalGate {
@@ -283,10 +315,19 @@ impl Default for OriginApprovalGate {
 
 impl OriginApprovalGate {
     pub fn new() -> Self {
+        Self::new_with_wait_counter(Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub(crate) fn new_with_wait_counter(active_human_waits: Arc<AtomicUsize>) -> Self {
         Self {
             pending: SyncMutex::new(HashMap::new()),
             allow_always_callbacks: SyncRwLock::new(Vec::new()),
+            active_human_waits,
         }
+    }
+
+    pub fn active_human_waits(&self) -> usize {
+        self.active_human_waits.load(Ordering::SeqCst)
     }
 
     pub fn register_allow_always_callback(&self, cb: OriginAllowAlwaysCallback) {
@@ -338,6 +379,8 @@ impl OriginApprovalGate {
                 "Origin approval cancelled before prompt".into(),
             ));
         }
+
+        let _human_wait_guard = HumanWaitGuard::enter(Arc::clone(&self.active_human_waits));
 
         let approval_id = format!("orig_{}", Uuid::new_v4().simple());
         let browser_session_id = session.session_id().to_string();
@@ -707,6 +750,7 @@ pub struct BrowserAutomationSession {
     safety_policy: SyncRwLock<BrowserPolicy>,
     browser_grant: SyncRwLock<BrowserGrant>,
     session_allowed_origins: SyncRwLock<Vec<String>>,
+    active_human_waits: Arc<AtomicUsize>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
     registry_event_tx: Option<broadcast::Sender<BrowserAutomationEvent>>,
 }
@@ -777,7 +821,7 @@ impl BrowserAutomationSession {
         source: SessionBackendSource,
         config: BrowserSessionConfig,
     ) -> Arc<Self> {
-        Self::new_with_registry_tx(session_id, source, config, None, None, None)
+        Self::new_with_registry_tx(session_id, source, config, None, None, None, None)
     }
 
     pub(crate) fn new_with_registry_tx(
@@ -787,6 +831,7 @@ impl BrowserAutomationSession {
         registry_event_tx: Option<broadcast::Sender<BrowserAutomationEvent>>,
         registry_orchestrator: Option<Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>>,
         safety_policy: Option<BrowserPolicy>,
+        active_human_waits: Option<Arc<AtomicUsize>>,
     ) -> Arc<Self> {
         let sid = session_id.into();
         let cap = config.event_channel_capacity.max(16);
@@ -814,6 +859,8 @@ impl BrowserAutomationSession {
             ),
             browser_grant: SyncRwLock::new(BrowserGrant::None),
             session_allowed_origins: SyncRwLock::new(Vec::new()),
+            active_human_waits: active_human_waits
+                .unwrap_or_else(|| Arc::new(AtomicUsize::new(0))),
             event_tx,
             registry_event_tx,
         })
@@ -1225,6 +1272,8 @@ impl BrowserAutomationSession {
                 );
             }
 
+            let _human_wait_guard =
+                was_paused.then(|| HumanWaitGuard::enter(Arc::clone(&self.active_human_waits)));
             let turn_cancel = self.turn_cancel_flag.lock().clone();
             self.control_gate
                 .wait_if_paused_or_cancelled_with_cancel(
@@ -1442,6 +1491,7 @@ impl BrowserAutomationSession {
             });
         }
 
+        let _human_wait_guard = HumanWaitGuard::enter(Arc::clone(&self.active_human_waits));
         let turn_cancel = self.turn_cancel_flag.lock().clone();
         self.control_gate
             .wait_if_paused_or_cancelled_with_cancel(
@@ -1451,6 +1501,7 @@ impl BrowserAutomationSession {
                 Some(Duration::from_secs(300)),
             )
             .await?;
+        drop(_human_wait_guard);
         wait_guard.disarm();
 
         self.pause_checkpoint_recorded
@@ -2487,6 +2538,7 @@ pub struct BrowserSessionRegistry {
     origin_policy: SyncRwLock<OriginPolicyConfig>,
     origin_policy_explicitly_set: AtomicBool,
     origin_approval_gate: Arc<OriginApprovalGate>,
+    active_human_waits: Arc<AtomicUsize>,
     safety_policy: SyncRwLock<BrowserPolicy>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
 }
@@ -2506,6 +2558,7 @@ impl BrowserSessionRegistry {
         let cap = config.event_channel_capacity.max(16);
         let (event_tx, _) = broadcast::channel(cap);
         let instance_id = format!("inst_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let active_human_waits = Arc::new(AtomicUsize::new(0));
         Self {
             sessions: SyncRwLock::new(HashMap::new()),
             tab_visibility: SyncRwLock::new(HashMap::new()),
@@ -2527,10 +2580,24 @@ impl BrowserSessionRegistry {
             default_config: SyncRwLock::new(config),
             origin_policy: SyncRwLock::new(OriginPolicyConfig::default()),
             origin_policy_explicitly_set: AtomicBool::new(false),
-            origin_approval_gate: Arc::new(OriginApprovalGate::new()),
+            origin_approval_gate: Arc::new(OriginApprovalGate::new_with_wait_counter(Arc::clone(
+                &active_human_waits,
+            ))),
+            active_human_waits,
             safety_policy: SyncRwLock::new(default_browser_safety_policy()),
             event_tx,
         }
+    }
+
+    /// Number of interactive human approval or browser takeover waits currently suspended.
+    pub fn active_human_waits(&self) -> usize {
+        self.active_human_waits.load(Ordering::SeqCst)
+    }
+
+    /// Shared atomic counter incremented while any domain approval or browser takeover gate is
+    /// waiting on the user, used by the tool timeout guard to pause execution timers cleanly.
+    pub fn human_wait_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active_human_waits)
     }
 
     /// Overrides the filesystem directory used by [`PageLedgerStore`] (useful for isolated tests
@@ -3617,6 +3684,7 @@ impl BrowserSessionRegistry {
             Some(self.event_tx.clone()),
             Some(Arc::clone(&self.orchestrator)),
             Some(self.safety_policy()),
+            Some(Arc::clone(&self.active_human_waits)),
         );
         guard.insert(sid, Arc::clone(&session));
         session
@@ -3647,9 +3715,9 @@ impl BrowserSessionRegistry {
         removed
     }
 
-    /// Resolves an existing session (by explicit `session_id`, `ctx_session_id`, or active
-    /// default tab fallback when `explicit_session_id` was omitted) or lazily creates one
-    /// via `ExtensionHub` (for `chrome:` tabs), `BotBrowserOrchestrator::ensure_session_backend`,
+    /// Resolves an existing session (by explicit `session_id`, active tab for this chat when
+    /// `explicit_session_id` was omitted, or `ctx_session_id`) or lazily creates one via
+    /// `ExtensionHub` (for `chrome:` tabs), `BotBrowserOrchestrator::ensure_session_backend`,
     /// or `cdp_url` without duplicating tabs.
     pub async fn resolve_session(
         &self,
@@ -3673,8 +3741,11 @@ impl BrowserSessionRegistry {
     /// Chat-isolated variant of [`Self::resolve_session`]:
     /// - Rejects any explicit `target_id` that is hidden (`bot_visible == false`) or owned by
     ///   another chat (`owner_chat_id != caller_chat_id`).
-    /// - When `explicit_session_id` is omitted, never falls back to another chat's active tab or
-    ///   an unshared user right-sidebar tab.
+    /// - When `explicit_session_id` is omitted, checks the chat's explicitly active tab
+    ///   (`active_session_id`) FIRST before falling back to `ctx_session_id`, so switching or
+    ///   creating tabs (e.g. WeChat MP + Gemini) routes subsequent actions to the active tab
+    ///   instead of silently snapping back to the original tab, while never leaking another
+    ///   chat's tab or an unshared user right-sidebar tab.
     /// - Tags newly created bot automation tabs with `(caller_chat_id, bot_visible = true)`.
     /// - Enforces strict Fingerprint Profile isolation: tabs bound to a fingerprint profile NEVER
     ///   route through the macOS `WKWebView` `native_backend_factory` (which uses a WebKit engine
@@ -3718,6 +3789,29 @@ impl BrowserSessionRegistry {
             )));
         }
 
+        // When the caller omitted `session_id`, prefer the chat's explicitly active tab FIRST
+        // (updated by `browser_tabs(action="switch"|"create")` or user tab focus) before falling
+        // back to `ctx_session_id`.
+        if cleaned_explicit.is_none() {
+            if let Some(active_id) = self
+                .active_session_id()
+                .filter(|id| self.can_chat_access_tab(id, caller_chat_id))
+            {
+                let profile_compatible = bound_profile.is_none()
+                    || self.effective_tab_profile_id(&active_id, orchestrator_override)
+                        == bound_profile;
+                if profile_compatible {
+                    if let Some(active_sess) = self.get_session(&active_id) {
+                        if bound_profile.is_none()
+                            || active_sess.backend().backend_kind() != BrowserBackendKind::WkWebView
+                        {
+                            return Ok(active_sess);
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(existing) = self.get_session(target_id) {
             if !self.can_chat_access_tab(target_id, caller_chat_id) {
                 return Err(BotBrowserError::PermissionDenied(format!(
@@ -3734,9 +3828,8 @@ impl BrowserSessionRegistry {
             return Ok(existing);
         }
 
-        // If caller did not explicitly target a specific tab ID, check active default tab fallback
-        // STRICTLY scoped to tabs this chat is authorized to access. When `target_id` itself is
-        // bound to a fingerprint profile, never fall back to an active tab with a different profile.
+        // Fallback when neither an explicit active tab nor `ctx_session_id` exists yet: check
+        // any accessible tab for this chat, strictly enforcing profile compatibility.
         if cleaned_explicit.is_none() {
             if let Some(active_id) = self.active_session_id_for_chat(caller_chat_id) {
                 let profile_compatible = bound_profile.is_none()
@@ -3814,6 +3907,7 @@ impl BrowserSessionRegistry {
                 Some(self.event_tx.clone()),
                 Some(Arc::clone(&self.orchestrator)),
                 Some(self.safety_policy()),
+                Some(Arc::clone(&self.active_human_waits)),
             );
             guard.insert(target_id.to_string(), Arc::clone(&session));
             drop(guard);
@@ -4611,6 +4705,96 @@ mod native_backend_factory_tests {
             gate_started.elapsed() < std::time::Duration::from_secs(2),
             "OriginApprovalGate cancel should not hang, elapsed={:?}",
             gate_started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_session_for_chat_prefers_switched_active_tab_over_ctx_session_id() {
+        let reg = BrowserSessionRegistry::new();
+        let backend_1: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let backend_2: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let backend_other: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+
+        // Chat 101 first opens a tab keyed by ctx_session_id (e.g. WeChat MP).
+        let _tab1 = reg.register_active_backend("local_chat_101", backend_1);
+        reg.set_tab_visibility("local_chat_101", Some(101), true);
+
+        // Bot opens a second tab (e.g. Gemini) and switches active_session_id to it.
+        let _tab2 = reg.register_backend("atab_gemini_2", backend_2);
+        reg.set_tab_visibility("atab_gemini_2", Some(101), true);
+        reg.set_active_session_id(Some("atab_gemini_2".to_string()));
+
+        // Omitting explicit session_id must route to the switched active tab, NOT snap back to local_chat_101!
+        let resolved = reg
+            .resolve_session_for_chat(None, "local_chat_101", Some(101), None, None, None)
+            .await
+            .expect("resolve active switched tab");
+        assert_eq!(resolved.session_id(), "atab_gemini_2");
+
+        // Explicit session_id still targets tab 1 directly when requested.
+        let explicit = reg
+            .resolve_session_for_chat(Some("local_chat_101"), "local_chat_101", Some(101), None, None, None)
+            .await
+            .expect("resolve explicit tab");
+        assert_eq!(explicit.session_id(), "local_chat_101");
+
+        // If another chat (202) makes its tab active globally, chat 101 must NOT resolve chat 202's tab
+        // and falls back safely to its own accessible ctx_session_id tab.
+        let _other = reg.register_backend("atab_other_202", backend_other);
+        reg.set_tab_visibility("atab_other_202", Some(202), true);
+        reg.set_active_session_id(Some("atab_other_202".to_string()));
+        let isolated = reg
+            .resolve_session_for_chat(None, "local_chat_101", Some(101), None, None, None)
+            .await
+            .expect("chat 101 falls back to its own tab");
+        assert_eq!(isolated.session_id(), "local_chat_101");
+    }
+
+    #[tokio::test]
+    async fn origin_approval_gate_tracks_active_human_waits_counter_cleanly() {
+        let reg = Arc::new(BrowserSessionRegistry::new());
+        let backend: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let sess = reg.register_backend("tab_wait_counter", backend);
+        assert_eq!(reg.active_human_waits(), 0);
+
+        let reg_bg = Arc::clone(&reg);
+        let resolver = tokio::spawn(async move {
+            for _ in 0..40 {
+                let pending = reg_bg.list_pending_origin_approvals();
+                if let Some(p) = pending.first() {
+                    assert_eq!(reg_bg.active_human_waits(), 1);
+                    let _ = reg_bg.resolve_origin_approval(
+                        &p.approval_id,
+                        OriginApprovalDecision::AllowOnce,
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("expected pending origin approval");
+        });
+
+        let gate = reg.origin_approval_gate();
+        let (_, decision) = gate
+            .request_and_wait(
+                &sess,
+                None,
+                "https://contribution.usercontent.google.com".into(),
+                "contribution.usercontent.google.com".into(),
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("approval resolved");
+        resolver.await.expect("resolver joined");
+        assert_eq!(decision, OriginApprovalDecision::AllowOnce);
+        assert_eq!(
+            reg.active_human_waits(),
+            0,
+            "HumanWaitGuard must decrement counter back to 0 on completion"
         );
     }
 }

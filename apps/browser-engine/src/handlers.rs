@@ -829,11 +829,14 @@ wrap_load_handler! {
 
 wrap_resource_request_handler! {
     pub struct TabResourceRequestHandler {
+        tab_id: u64,
         file_roots: Arc<Mutex<Vec<String>>>,
         context_ready: Arc<AtomicBool>,
         prompts: Arc<crate::prompts::TabPrompts>,
+        downloads: Arc<crate::downloads::Downloads>,
         is_main_navigation: bool,
         is_subframe_navigation: bool,
+        is_download: bool,
         isolated: bool,
     }
 
@@ -848,7 +851,7 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            let url = request.map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default();
+            let url = request.as_ref().map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default();
             if !self.context_ready.load(Ordering::Acquire) {
                 return if url.trim().eq_ignore_ascii_case("about:blank") {
                     ReturnValue::CONTINUE
@@ -857,11 +860,20 @@ wrap_resource_request_handler! {
                 };
             }
             let roots = self.file_roots.lock().unwrap().clone();
-            if browser_policy::subresource_allowed(&url, &roots) {
-                ReturnValue::CONTINUE
-            } else {
-                ReturnValue::CANCEL
+            if !browser_policy::subresource_allowed(&url, &roots) {
+                return ReturnValue::CANCEL;
             }
+            if self.is_download
+                && let Some(req) = request
+                && CefString::from(&req.referrer_url()).to_string().trim().is_empty()
+                && let Some(referer) = self.downloads.take_pending_download_referer(self.tab_id, &url)
+            {
+                req.set_referrer(
+                    Some(&CefString::from(referer.as_str())),
+                    sys::cef_referrer_policy_t::REFERRER_POLICY_REDUCE_REFERRER_GRANULARITY_ON_TRANSITION_CROSS_ORIGIN.into(),
+                );
+            }
+            ReturnValue::CONTINUE
         }
 
         fn on_resource_redirect(
@@ -946,6 +958,7 @@ wrap_request_handler! {
         emulation_scale: Arc<std::sync::atomic::AtomicU32>,
         next_cdp_id: Arc<std::sync::atomic::AtomicI32>,
         permissions: Arc<crate::permissions::PermissionTracker>,
+        downloads: Arc<crate::downloads::Downloads>,
         context_scope_id: Option<String>,
         diagnostics: Arc<crate::diagnostics::TabDiagnostics>,
         out_tx: Output,
@@ -1267,7 +1280,7 @@ wrap_request_handler! {
                 return 1;
             }
             if opens_new_tab {
-                if user_gesture != 0 && self.prompts.popup_credit.swap(false, Ordering::AcqRel) {
+                if user_gesture != 0 && self.prompts.consume_popup_credit() {
                     let background = *target_disposition.as_ref() == D::CEF_WOD_NEW_BACKGROUND_TAB;
                     let _ = self.out_tx.send(EngineMsg::PopupOpen {
                         tab_id: self.tab_id,
@@ -1349,7 +1362,7 @@ wrap_request_handler! {
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             is_navigation: ::std::os::raw::c_int,
-            _is_download: ::std::os::raw::c_int,
+            is_download: ::std::os::raw::c_int,
             request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
@@ -1360,11 +1373,14 @@ wrap_request_handler! {
             let is_main_navigation = is_navigation != 0 && is_main;
             let is_subframe_navigation = is_navigation != 0 && !is_main;
             Some(TabResourceRequestHandler::new(
+                self.tab_id,
                 self.file_roots.clone(),
                 self.context_ready.clone(),
                 self.prompts.clone(),
+                self.downloads.clone(),
                 is_main_navigation,
                 is_subframe_navigation,
+                is_download != 0,
                 self.context_scope_id.is_some(),
             ))
         }

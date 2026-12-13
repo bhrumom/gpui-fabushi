@@ -7,17 +7,19 @@ use browser_policy::{
     ALLOWED_CDP_METHODS, MAX_DOWNLOAD_NAME_CHARS, MAX_UPLOAD_FILE_BYTES,
     MAX_UPLOAD_FILES_PER_CALL, MAX_UPLOAD_TOTAL_BYTES, OriginDecision, OriginDenyCode,
     OriginPolicyConfig, PageSignalInput, ProtectedPageKind, ProtectedPageMatch, Refusal,
-    SandboxPathError, SandboxRole, allowed_destination, check_cdp, check_typed_cdp,
-    classify_protected_page, destination_origin, download_url_allowed, evaluate_origin_policy,
-    extension_origin, extension_page_refusal, format_osc8_target, frame_guard, is_bidi_control,
-    is_dangerous_download, is_dangerous_download_extension, is_dangerous_download_mime,
-    is_http_with_credentials, is_local_or_loopback_host, is_public_http_url, is_public_ip,
-    is_public_ipv4, is_public_ipv6, is_strict_loopback_ip, is_valid_origin_rule,
-    is_windows_device_name, loopback_host, matches_url, normalize_origin_rule, normalize_url,
-    osc8_needs_confirm, refusal, resolve_address, resolve_sandbox_file, sanitize_download_mime,
-    sanitize_download_name, searches, subresource_allowed, validate_proxy_endpoint,
-    validate_single_segment_filename, validate_upload_batch_count, validate_upload_file_size,
-    validate_upload_total_size, with_scheme,
+    SandboxPathError, SandboxRole, allowed_destination, canonical_allow_site_rule_for, check_cdp,
+    check_typed_cdp, classify_protected_page, destination_origin, download_url_allowed,
+    evaluate_download_origin_policy, evaluate_origin_policy, extension_origin,
+    extension_page_refusal, format_osc8_target, frame_guard, is_bidi_control,
+    is_companion_download_host_for_origin, is_dangerous_download, is_dangerous_download_extension,
+    is_dangerous_download_mime, is_http_with_credentials, is_local_or_loopback_host,
+    is_public_http_url, is_public_ip, is_public_ipv4, is_public_ipv6, is_strict_loopback_ip,
+    is_valid_origin_rule, is_windows_device_name, loopback_host, matches_url,
+    normalize_origin_rule, normalize_url, osc8_needs_confirm, refusal, registrable_site,
+    resolve_address, resolve_sandbox_file, sanitize_download_mime, sanitize_download_name,
+    searches, subresource_allowed, validate_proxy_endpoint, validate_single_segment_filename,
+    validate_upload_batch_count, validate_upload_file_size, validate_upload_total_size,
+    with_scheme,
 };
 use serde_json::json;
 
@@ -2580,4 +2582,406 @@ fn protected_page_avoids_false_positives_on_docs_and_blogs_without_weakening_rea
         Some(ProtectedPageKind::CaptchaChallenge)
     );
 }
+
+// =============================================================================
+// Registrable Site, Companion Download Origin Policy & Download URL Hardening
+// =============================================================================
+
+#[test]
+fn registrable_site_resolves_multi_label_hosts_and_rejects_ips_and_shared_suffixes() {
+    assert_eq!(registrable_site("gemini.google.com").as_deref(), Some("google.com"));
+    assert_eq!(registrable_site("GEMINI.GOOGLE.COM.").as_deref(), Some("google.com"));
+    assert_eq!(
+        registrable_site("contribution.usercontent.google.com").as_deref(),
+        Some("google.com")
+    );
+    assert_eq!(registrable_site("mp.weixin.qq.com").as_deref(), Some("qq.com"));
+    assert_eq!(registrable_site("www.bbc.co.uk").as_deref(), Some("bbc.co.uk"));
+    assert_eq!(registrable_site("bbc.co.uk").as_deref(), Some("bbc.co.uk"));
+    assert_eq!(registrable_site("portal.tsinghua.edu.cn").as_deref(), Some("tsinghua.edu.cn"));
+    assert_eq!(registrable_site("detail.1688.com").as_deref(), Some("1688.com"));
+
+    // Reject IPs, localhost, internal TLDs, single-label hosts, malformed hosts.
+    for rejected in [
+        "",
+        "localhost",
+        "dev.localhost",
+        "intranet",
+        "127.0.0.1",
+        "8.8.8.8",
+        "127.1",
+        "0x7f000001",
+        "[::1]",
+        "::1",
+        "printer.local",
+        "metadata.google.internal",
+        "metadata.goog",
+        "example..com",
+        ".example.com",
+        "example.com..",
+        "*.google.com",
+        "https://gemini.google.com",
+    ] {
+        assert_eq!(
+            registrable_site(rejected),
+            None,
+            "expected registrable_site({rejected:?}) == None"
+        );
+    }
+
+    // Reject bare public suffixes and shared multi-tenant hosting suffixes.
+    for suffix in [
+        "co.uk",
+        "com.cn",
+        "org.cn",
+        "net.cn",
+        "gov.cn",
+        "edu.cn",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "com.au",
+        "com.br",
+        "com.hk",
+        "com.tw",
+        "com.sg",
+        "co.kr",
+        "co.in",
+        "github.io",
+        "alice.github.io",
+        "githubusercontent.com",
+        "raw.githubusercontent.com",
+        "googleusercontent.com",
+        "lh3.googleusercontent.com",
+        "usercontent.google.com",
+        "googleapis.com",
+        "storage.googleapis.com",
+        "appspot.com",
+        "my-app.appspot.com",
+        "web.app",
+        "demo.web.app",
+        "firebaseapp.com",
+        "pages.dev",
+        "workers.dev",
+        "vercel.app",
+        "bar.vercel.app",
+        "netlify.app",
+        "cloudfront.net",
+        "amazonaws.com",
+        "s3.us-west-2.amazonaws.com",
+        "azurewebsites.net",
+        "herokuapp.com",
+        "blogspot.com",
+        "wordpress.com",
+        "tumblr.com",
+        "fly.dev",
+        "render.com",
+        "railway.app",
+    ] {
+        assert_eq!(
+            registrable_site(suffix),
+            None,
+            "expected shared/public suffix {suffix:?} to return None"
+        );
+    }
+}
+
+#[test]
+fn canonical_allow_site_rule_for_only_wildcards_safe_subdomains() {
+    assert_eq!(
+        canonical_allow_site_rule_for("https://gemini.google.com/app").as_deref(),
+        Some("*.google.com")
+    );
+    assert_eq!(
+        canonical_allow_site_rule_for("https://mp.weixin.qq.com/cgi-bin/home").as_deref(),
+        Some("*.qq.com")
+    );
+    assert_eq!(
+        canonical_allow_site_rule_for("https://www.bbc.co.uk/news").as_deref(),
+        Some("*.bbc.co.uk")
+    );
+
+    for none_case in [
+        "https://google.com/",
+        "https://bbc.co.uk/",
+        "https://foo.github.io/docs",
+        "https://a.b.github.io/",
+        "https://bar.vercel.app/",
+        "https://raw.githubusercontent.com/org/repo/main/README.md",
+        "https://lh3.googleusercontent.com/image",
+        "https://contribution.usercontent.google.com/download?c=1",
+        "https://storage.googleapis.com/bucket/file.zip",
+        "http://localhost:3000/",
+        "http://127.0.0.1:8080/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://1.1.1.1/dns-query",
+        "https://user:pass@gemini.google.com/",
+        "https://sub.xn--80ak6aa92e.com/",
+        "https://\u{FF47}\u{FF45}\u{FF4D}\u{FF49}\u{FF4E}\u{FF49}.google.com/",
+        "https://gemini.google.com/\u{202E}invoice.pdf",
+        "about:blank",
+        "file:///etc/passwd",
+        "chrome-extension://abcdef/popup.html",
+    ] {
+        assert_eq!(
+            canonical_allow_site_rule_for(none_case),
+            None,
+            "expected canonical_allow_site_rule_for({none_case:?}) == None"
+        );
+    }
+}
+
+#[test]
+fn companion_download_host_allows_curated_and_same_site_while_enforcing_security_boundaries() {
+    // Same-site & curated companion pairs that MUST succeed.
+    for (src, dst) in [
+        (
+            "https://gemini.google.com/app",
+            "https://contribution.usercontent.google.com/download?c=Cg123&filename=proj.zip",
+        ),
+        ("https://gemini.google.com/app", "https://drive.google.com/uc?id=123"),
+        ("https://gemini.google.com/app", "https://lh3.googleusercontent.com/video.mp4"),
+        ("https://gemini.google.com/app", "https://rr1---sn.googlevideo.com/videoplayback"),
+        ("https://gemini.google.com/app", "https://storage.googleapis.com/bucket/out.mp4"),
+        ("https://gemini.google.com/app", "https://bucket.storage.googleapis.com/out.zip"),
+        ("https://gemini.google.com/app", "https://storage.cloud.google.com/bucket/out.zip"),
+        ("https://gemini.google.com/app", "https://edgedl.me.gvt1.com/pkg.zip"),
+        ("https://github.com/org/repo", "https://objects.githubusercontent.com/file.zip"),
+        ("https://github.com/org/repo", "https://release-assets.githubusercontent.com/a.tar.gz"),
+        ("https://github.com/org/repo", "https://codeload.github.com/org/repo/zip/main"),
+        ("https://mp.weixin.qq.com/s/abc", "https://mmbiz.qpic.cn/mmbiz_png/123"),
+        ("https://mp.weixin.qq.com/s/abc", "https://cos.ap-guangzhou.myqcloud.com/a.mp4"),
+        ("https://x.com/user/status/1", "https://video.twimg.com/ext_tw_video/1/vid.mp4"),
+        ("https://twitter.com/user/status/1", "https://pbs.twimg.com/media/abc.jpg"),
+        ("https://www.bilibili.com/video/BV1", "https://upos-sz.bilivideo.com/upgcxcode/a.mp4"),
+        ("https://www.bilibili.com/video/BV1", "https://i0.hdslb.com/bfs/archive/a.jpg"),
+        ("https://chatgpt.com/c/1", "https://files.oaiusercontent.com/file-abc.zip"),
+        ("https://claude.ai/chat/1", "https://cdn.claudeusercontent.com/artifact.zip"),
+        ("https://www.figma.com/file/1", "https://s3-alpha.figma.com/img/abc.png"),
+        (
+            "https://www.notion.so/page",
+            "https://prod-files-secure.s3.us-west-2.amazonaws.com/export.zip",
+        ),
+        ("https://team.notion.site/doc", "https://img.notion-static.com/a.png"),
+        ("https://item.taobao.com/item.htm", "https://img.alicdn.com/imgextra/a.jpg"),
+        ("https://docs.feishu.cn/docx/1", "https://internal-api-drive-stream.feishucdn.com/a.zip"),
+        ("https://docs.larksuite.com/docx/1", "https://sf16.byteimg.com/a.png"),
+    ] {
+        assert!(
+            is_companion_download_host_for_origin(src, dst),
+            "expected companion download host allowed: {src} -> {dst}"
+        );
+    }
+
+    // Security rejections: multi-tenant isolation, unrelated domains, downgrade, SSRF, creds, spoofing.
+    for (src, dst) in [
+        ("https://a.github.io/site", "https://b.github.io/file.zip"),
+        ("https://a.vercel.app/site", "https://b.vercel.app/file.zip"),
+        ("https://a.github.io/site", "https://objects.githubusercontent.com/file.zip"),
+        ("https://contribution.usercontent.google.com/a", "https://mail.google.com/inbox"),
+        (
+            "https://contribution.usercontent.google.com/a",
+            "https://other.usercontent.google.com/b",
+        ),
+        ("https://gemini.google.com/app", "https://evil-google.com/file.zip"),
+        ("https://gemini.google.com/app", "https://evilusercontent.google.com.attacker.com/a.zip"),
+        ("https://www.bilibili.com/video/BV1", "https://evil.akamaized.net/a.mp4"),
+        ("https://gemini.google.com/app", "http://contribution.usercontent.google.com/downgrade.zip"),
+        ("https://gemini.google.com/app", "http://169.254.169.254/latest/meta-data/"),
+        ("https://gemini.google.com/app", "http://127.0.0.1:8080/secret.zip"),
+        ("https://gemini.google.com/app", "http://10.0.0.1/internal.zip"),
+        ("https://gemini.google.com/app", "http://0x7f000001/secret.zip"),
+        ("https://gemini.google.com/app", "https://user:pass@contribution.usercontent.google.com/a.zip"),
+        ("https://gemini.google.com/app", "file:///etc/passwd"),
+        ("https://gemini.google.com/app", "chrome-extension://abcdef/x.js"),
+        ("about:blank", "https://contribution.usercontent.google.com/a.zip"),
+        ("https://gemini.google.com/app", "https://contribution.usercontent.google.com/\u{202E}a.zip"),
+        ("https://\u{FF47}\u{FF45}\u{FF4D}\u{FF49}\u{FF4E}\u{FF49}.google.com/", "https://drive.google.com/a.zip"),
+    ] {
+        assert!(
+            !is_companion_download_host_for_origin(src, dst),
+            "expected companion download host REJECTED: {src} -> {dst}"
+        );
+    }
+}
+
+#[test]
+fn evaluate_download_origin_policy_respects_allowlist_session_blocklist_and_ssrf() {
+    let target = "https://contribution.usercontent.google.com/download?c=Cg123&filename=proj.zip";
+    let source = "https://gemini.google.com/app";
+
+    // 1. Source approved in permanent allowlist -> companion target allowed.
+    let allow_cfg = OriginPolicyConfig {
+        allowlist: vec!["gemini.google.com".to_owned()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_download_origin_policy(target, Some(source), &allow_cfg, &[]),
+        OriginDecision::Allow { ref matched_rule } if matched_rule.starts_with("companion:")
+    ));
+
+    // 2. Source approved in session (AllowOnce / tab-seeded) -> companion target allowed.
+    let empty_cfg = OriginPolicyConfig::default();
+    let session = vec!["https://gemini.google.com".to_owned()];
+    assert!(matches!(
+        evaluate_download_origin_policy(target, Some(source), &empty_cfg, &session),
+        OriginDecision::Allow { ref matched_rule } if matched_rule.starts_with("companion:")
+    ));
+
+    // 3. Source NOT approved -> target still requires approval.
+    assert!(matches!(
+        evaluate_download_origin_policy(target, Some(source), &empty_cfg, &[]),
+        OriginDecision::NeedsApproval { ref host, .. } if host == "contribution.usercontent.google.com"
+    ));
+
+    // 4. Blocklist ALWAYS takes precedence even when source is permanently approved!
+    let blocked_cfg = OriginPolicyConfig {
+        allowlist: vec!["gemini.google.com".to_owned()],
+        blocklist: vec!["contribution.usercontent.google.com".to_owned()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_download_origin_policy(target, Some(source), &blocked_cfg, &session),
+        OriginDecision::Deny {
+            code: OriginDenyCode::ExplicitBlocklist,
+            ..
+        }
+    ));
+
+    // 5. Wildcard blocklist on usercontent.google.com also overrides companion allowance.
+    let wildcard_blocked_cfg = OriginPolicyConfig {
+        allowlist: vec!["gemini.google.com".to_owned()],
+        blocklist: vec!["*.usercontent.google.com".to_owned()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_download_origin_policy(target, Some(source), &wildcard_blocked_cfg, &session),
+        OriginDecision::Deny {
+            code: OriginDenyCode::ExplicitBlocklist,
+            ..
+        }
+    ));
+
+    // 6. SSRF / IMDS / loopback / credentials NEVER bypassed even with approved source.
+    for denied in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/internal.zip",
+        "http://127.0.0.1:8080/local.zip",
+        "http://0x7f000001/local.zip",
+        "https://user:pass@contribution.usercontent.google.com/a.zip",
+        "chrome-extension://abcdef/x.js",
+    ] {
+        assert!(
+            matches!(
+                evaluate_download_origin_policy(denied, Some(source), &allow_cfg, &session),
+                OriginDecision::Deny { .. }
+            ),
+            "expected Deny for {denied}"
+        );
+    }
+
+    // 7. Multi-tenant isolation: approving a.github.io MUST NOT allow downloads from b.github.io.
+    let mt_cfg = OriginPolicyConfig {
+        allowlist: vec!["a.github.io".to_owned()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_download_origin_policy(
+            "https://b.github.io/payload.zip",
+            Some("https://a.github.io/"),
+            &mt_cfg,
+            &[],
+        ),
+        OriginDecision::NeedsApproval { ref host, .. } if host == "b.github.io"
+    ));
+
+    // 8. Unrelated third-party target still requires approval.
+    assert!(matches!(
+        evaluate_download_origin_policy(
+            "https://untrusted.example.org/file.zip",
+            Some(source),
+            &allow_cfg,
+            &[],
+        ),
+        OriginDecision::NeedsApproval { ref host, .. } if host == "untrusted.example.org"
+    ));
+}
+
+#[test]
+fn download_policy_allows_media_archives_and_safe_data_urls_while_blocking_active_payloads() {
+    for (name, mime) in [
+        ("video.mp4", "video/mp4"),
+        ("clip.mov", "video/quicktime"),
+        ("stream.webm", "video/webm"),
+        ("movie.mkv", "video/x-matroska"),
+        ("project.zip", "application/zip"),
+        ("archive.tar.gz", "application/gzip"),
+        ("config.json", "application/json"),
+        ("doc.pdf", "application/pdf"),
+        ("shot.png", "image/png"),
+        ("photo.jpg", "image/jpeg"),
+    ] {
+        assert!(
+            !is_dangerous_download(name, mime),
+            "expected safe download ({name}, {mime}) to be allowed"
+        );
+    }
+
+    for (name, mime) in [
+        ("setup.exe", "application/octet-stream"),
+        ("pkg.dmg", "application/x-apple-diskimage"),
+        ("install.pkg", "application/octet-stream"),
+        ("run.sh", "text/plain"),
+        ("safe.zip", "application/x-msdownload"),
+        ("safe.mp4", "application/x-sh"),
+    ] {
+        assert!(
+            is_dangerous_download(name, mime),
+            "expected dangerous download ({name}, {mime}) to be blocked"
+        );
+    }
+
+    // Safe download URLs (http, https, blob:http(s), safe data:).
+    for ok_url in [
+        "http://example.com/archive.zip",
+        "https://contribution.usercontent.google.com/download?c=123",
+        "blob:https://gemini.google.com/550e8400-e29b-41d4-a716-446655440000",
+        "blob:http://example.com/550e8400-e29b-41d4-a716-446655440000",
+        "data:,hello",
+        "data:text/plain;charset=utf-8,hello",
+        "data:application/zip;base64,UEsDBAoAAAAA",
+        "data:video/mp4;base64,AAAAIGZ0eXBpc29t",
+        "data:application/json,%7B%22ok%22%3Atrue%7D",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>",
+    ] {
+        assert!(
+            download_url_allowed(ok_url),
+            "expected download_url_allowed({ok_url:?}) == true"
+        );
+    }
+
+    // Unsafe data: URLs (HTML, XHTML, scripts, SVG scripts, base64 SVG, dangerous MIMEs, malformed).
+    for bad_url in [
+        "data:text/plain",
+        "data:text/html,<script>alert(1)</script>",
+        "data:text/html;base64,PGh0bWw+PC9odG1sPg==",
+        "data:application/xhtml+xml,<html/>",
+        "data:text/javascript,alert(1)",
+        "data:application/javascript,alert(1)",
+        "data:image/svg+xml,<svg onload=alert(1)></svg>",
+        "data:image/svg+xml,<svg><script>alert(1)</script></svg>",
+        "data:image/svg+xml;charset=utf-8,%3Csvg%20onload%3Dalert(1)%3E",
+        "data:image/svg+xml,<svg><a href=\"javascript:alert(1)\">x</a></svg>",
+        "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+",
+        "data:application/x-msdownload;base64,TVqQ",
+        "data:application/x-sh,rm%20-rf%20/",
+    ] {
+        assert!(
+            !download_url_allowed(bad_url),
+            "expected download_url_allowed({bad_url:?}) == false"
+        );
+    }
+}
+
 

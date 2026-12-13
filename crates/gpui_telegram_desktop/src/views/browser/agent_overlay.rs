@@ -1146,10 +1146,14 @@ impl BrowserWorkspace {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            let _ = this.resolve_pending_domain_approval_from_bar(
+                            if let Err(err) = this.resolve_pending_domain_approval_from_bar(
                                 OriginApprovalDecision::AllowOnce,
                                 cx,
-                            );
+                            ) {
+                                eprintln!("[FabushiBrowser] domain approval bar AllowOnce failed: {err}");
+                                this.status_banner = Some(err);
+                                cx.notify();
+                            }
                         }),
                     );
                 allow_always = allow_always
@@ -1159,10 +1163,14 @@ impl BrowserWorkspace {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            let _ = this.resolve_pending_domain_approval_from_bar(
+                            if let Err(err) = this.resolve_pending_domain_approval_from_bar(
                                 OriginApprovalDecision::AllowAlways,
                                 cx,
-                            );
+                            ) {
+                                eprintln!("[FabushiBrowser] domain approval bar AllowAlways failed: {err}");
+                                this.status_banner = Some(err);
+                                cx.notify();
+                            }
                         }),
                     );
                 deny_btn = deny_btn
@@ -1172,10 +1180,14 @@ impl BrowserWorkspace {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            let _ = this.resolve_pending_domain_approval_from_bar(
+                            if let Err(err) = this.resolve_pending_domain_approval_from_bar(
                                 OriginApprovalDecision::Deny { note: None },
                                 cx,
-                            );
+                            ) {
+                                eprintln!("[FabushiBrowser] domain approval bar Deny failed: {err}");
+                                this.status_banner = Some(err);
+                                cx.notify();
+                            }
                         }),
                     );
             } else {

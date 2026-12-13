@@ -2304,8 +2304,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_tabs",
             ToolsetId::Browser,
-            "List, create, switch, close, adopt, or release browser tabs and manage isolated Agent TaskSpaces (`create_space`, `list_spaces`, `hand_off`, `take_over`, `finish` with `keep` policy, `popups`) backed by PageLedgerStore so user-opened tabs are never accidentally closed. Pass optional `profile_id` (`fp_...`) on `create` / `create_space` to run inside an isolated persistent Fingerprint Profile. Appends a compact trailing round status summary line.",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "create", "switch", "close", "adopt", "release", "create_space", "list_spaces", "hand_off", "take_over", "finish", "popups"], "description": "Tab or TaskSpace lifecycle operation"}, "tab_id": {"type": "string", "description": "Target tab session_id or PageLedger label (e.g. 'p1')"}, "session_id": {"type": "string", "description": "Alias for tab_id"}, "url": {"type": "string", "description": "Optional initial http/https URL when creating a tab or TaskSpace"}, "space_id": {"type": "string", "description": "TaskSpace identifier"}, "space_name": {"type": "string", "description": "Human-readable TaskSpace name"}, "profile_id": {"type": "string", "description": "Optional persistent Fingerprint Profile ID (fp_...) binding this tab or TaskSpace to an isolated OS/hardware fingerprint, cookie jar, and vault-sealed proxy"}, "keep": {"type": "string", "enum": ["none", "results", "all"], "description": "Tab retention policy on TaskSpace finish (user-opened tabs are ALWAYS preserved)"}, "keep_tab_ids": {"type": "array", "items": {"type": "string"}, "description": "Explicit tab IDs or ledger labels to keep open when finishing a TaskSpace"}, "reason": {"type": "string", "description": "Optional reason when handing off to the user"}}, "required": ["action"]}),
+            "List, create, switch, close, adopt, or release browser tabs and manage isolated Agent TaskSpaces (`create_space`, `list_spaces`, `hand_off`, `take_over`, `finish` with `keep` policy, `popups`) backed by PageLedgerStore so user-opened tabs are never accidentally closed. Pass optional `profile_id` (`fp_...`) on `create` / `create_space` to run inside an isolated persistent Fingerprint Profile. Returns a compact inline snapshot on `switch` and `create` (when `url` is given) and appends a trailing round status summary line.",
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "create", "switch", "close", "adopt", "release", "create_space", "list_spaces", "hand_off", "take_over", "finish", "popups"], "description": "Tab or TaskSpace lifecycle operation"}, "tab_id": {"type": "string", "description": "Target tab session_id or PageLedger label (e.g. 'p1')"}, "session_id": {"type": "string", "description": "Alias for tab_id"}, "url": {"type": "string", "description": "Optional initial http/https URL when creating a tab or TaskSpace"}, "space_id": {"type": "string", "description": "TaskSpace identifier"}, "space_name": {"type": "string", "description": "Human-readable TaskSpace name"}, "profile_id": {"type": "string", "description": "Optional persistent Fingerprint Profile ID (fp_...) binding this tab or TaskSpace to an isolated OS/hardware fingerprint, cookie jar, and vault-sealed proxy"}, "keep": {"type": "string", "enum": ["none", "results", "all"], "description": "Tab retention policy on TaskSpace finish (user-opened tabs are ALWAYS preserved)"}, "keep_tab_ids": {"type": "array", "items": {"type": "string"}, "description": "Explicit tab IDs or ledger labels to keep open when finishing a TaskSpace"}, "reason": {"type": "string", "description": "Optional reason when handing off to the user"}, "include_snapshot": {"type": "boolean", "description": "Attach compact snapshot after switch or create with url (default true)"}}, "required": ["action"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2328,7 +2328,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_evaluate",
             ToolsetId::Browser,
-            "Evaluate a short, strictly read-only JavaScript expression in an isolated read-only DOM Proxy sandbox (no `new Function`, blocks cookies, web storage, indexedDB, credentials, fetch/XHR, and password inputs; redacts secrets from output). Pass optional `ref_id` to inspect that DOM element as `el`.",
+            "Evaluate a short, strictly read-only JavaScript expression in an isolated read-only DOM Proxy sandbox (no `new Function`, blocks cookies, web storage, indexedDB, credentials, fetch/XHR, and password inputs; redacts secrets from output). Pass optional `ref_id` to inspect that DOM element (including inside open Shadow DOM / same-origin iframes) as `el`.",
             json!({"type": "object", "properties": {"session_id": {"type": "string"}, "expression": {"type": "string", "description": "Read-only JavaScript expression to evaluate inside isolated proxy sandbox (receives optional `el` when ref_id is provided)"}, "ref_id": {"type": "string", "description": "Optional element reference from latest snapshot passed into script as `el`"}, "cdp_url": {"type": "string"}}, "required": ["expression"]}),
             ToolRiskLevel::Medium,
             false,
@@ -2353,16 +2353,16 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_scroll",
             ToolsetId::Browser,
-            "Scroll the active browser viewport by delta_x and delta_y pixels, returning a refreshed compact snapshot inline.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "delta_x": {"type": "number"}, "delta_y": {"type": "number"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}}),
+            "Scroll the active browser viewport by delta_x and delta_y pixels — OR pass a `ref_id`/locator to scroll that target element (or its nearest scrollable container, piercing Shadow DOM) into view, returning a refreshed compact snapshot inline.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "delta_x": {"type": "number"}, "delta_y": {"type": "number"}, "ref_id": {"type": "string", "description": "Optional element reference to scroll into view (scrolls inner scrollable containers too)"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "browser_wait_for",
             ToolsetId::Browser,
-            "Wait briefly (up to 30s, default 5s) for a UI condition or browser event in the active tab: element state (`visible`, `hidden`, `attached`, `detached`), `selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_pattern` (glob `*`/`**` or `regex:`), `url_changed_from`, read-only isolated `function` predicate, or `event`: `'popup' | 'download' | 'file_chooser'`. With `abort_on_toast_error` (default true), returns IMMEDIATELY if an error/warning toast fires.",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"], "description": "Desired element state when waiting for a locator (default 'visible')"}, "selector_gone": {"type": "string", "description": "Wait until this CSS selector disappears (e.g. loading spinner)"}, "text_contains": {"type": "string", "description": "Wait until page text or a transient toast contains this text"}, "text_absent": {"type": "string", "description": "Wait until this text disappears from page"}, "url_contains": {"type": "string"}, "url_pattern": {"type": "string", "description": "Exact URL, glob (* / **), or regex: pattern to wait for"}, "url_changed_from": {"type": "string"}, "function": {"type": "string", "description": "Read-only isolated JS predicate expression to poll until truthy"}, "expression": {"type": "string", "description": "Alias for function"}, "polling_ms": {"type": "integer", "minimum": 25, "maximum": 5000, "description": "Polling interval in milliseconds for function wait (default 150)"}, "event": {"type": "string", "enum": ["popup", "download", "file_chooser"], "description": "Wait for a live browser popup, download completion, or dynamic file chooser"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean", "description": "Stop waiting immediately if an error/warning toast appears (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot on return (default true)"}, "cdp_url": {"type": "string"}}}),
+            "Wait briefly (up to 30s, default 5s; or up to 180s, default 60s for `event: 'download'`) for a UI condition or browser event in the active tab: element state (`visible`, `hidden`, `attached`, `detached`), `selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_pattern` (glob `*`/`**` or `regex:`), `url_changed_from`, read-only isolated `function` predicate, or `event`: `'popup' | 'download' | 'file_chooser'`. With `abort_on_toast_error` (default true), returns IMMEDIATELY if an error/warning toast fires.",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"], "description": "Desired element state when waiting for a locator (default 'visible')"}, "selector_gone": {"type": "string", "description": "Wait until this CSS selector disappears (e.g. loading spinner)"}, "text_contains": {"type": "string", "description": "Wait until page text or a transient toast contains this text"}, "text_absent": {"type": "string", "description": "Wait until this text disappears from page"}, "url_contains": {"type": "string"}, "url_pattern": {"type": "string", "description": "Exact URL, glob (* / **), or regex: pattern to wait for"}, "url_changed_from": {"type": "string"}, "function": {"type": "string", "description": "Read-only isolated JS predicate expression to poll until truthy"}, "expression": {"type": "string", "description": "Alias for function"}, "polling_ms": {"type": "integer", "minimum": 25, "maximum": 5000, "description": "Polling interval in milliseconds for function wait (default 150)"}, "event": {"type": "string", "enum": ["popup", "download", "file_chooser"], "description": "Wait for a live browser popup, download completion, or dynamic file chooser"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 180000}, "abort_on_toast_error": {"type": "boolean", "description": "Stop waiting immediately if an error/warning toast appears (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot on return (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2451,8 +2451,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_wait",
             ToolsetId::Browser,
-            "Wait briefly (up to 30s) for a DOM locator state (`visible`/`hidden`/`attached`/`detached`), UI condition (`selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_pattern`, `url_changed_from`), isolated `function` predicate, or `event` (`popup`/`download`/`file_chooser`).",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"]}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "url_contains": {"type": "string"}, "url_pattern": {"type": "string"}, "url_changed_from": {"type": "string"}, "function": {"type": "string"}, "expression": {"type": "string"}, "polling_ms": {"type": "integer", "minimum": 25, "maximum": 5000}, "event": {"type": "string", "enum": ["popup", "download", "file_chooser"]}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}}}),
+            "Wait briefly (up to 30s; or up to 180s for `event: 'download'`) for a DOM locator state (`visible`/`hidden`/`attached`/`detached`), UI condition (`selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_pattern`, `url_changed_from`), isolated `function` predicate, or `event` (`popup`/`download`/`file_chooser`).",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "state": {"type": "string", "enum": ["visible", "hidden", "attached", "detached"]}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "url_contains": {"type": "string"}, "url_pattern": {"type": "string"}, "url_changed_from": {"type": "string"}, "function": {"type": "string"}, "expression": {"type": "string"}, "polling_ms": {"type": "integer", "minimum": 25, "maximum": 5000}, "event": {"type": "string", "enum": ["popup", "download", "file_chooser"]}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 180000}, "abort_on_toast_error": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2460,16 +2460,16 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_upload_file",
             ToolsetId::Browser,
-            "Upload one or more host-staged files from the session `uploads/` sandbox to a `<input type=\"file\">` element (including Shadow DOM/iframe inputs), via HTML5 drag-and-drop (`drop: true`), or via intercepted dynamic `FileChooser` (`use_file_chooser: true`). ONLY accepts single-segment filenames (no path separators or `..`).",
-            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "name_attr": {"type": "string"}, "filename": {"type": "string", "description": "Single-segment filename inside session uploads/"}, "files": {"type": "array", "items": {"type": "string"}, "description": "List of single-segment filenames inside session uploads/"}, "drop": {"type": "boolean", "description": "Dispatch sandboxed files via HTML5 drag-drop onto the target dropzone"}, "use_file_chooser": {"type": "boolean", "description": "Intercept a dynamic FileChooser (optionally clicking the locator first) and attach sandboxed files"}, "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 30000, "description": "Timeout for dynamic FileChooser interception (default 5000)"}}}),
+            "Upload one or more workspace-validated (or subagent `uploads/`-staged) files to a `<input type=\"file\">` element (including Shadow DOM/iframe inputs), via HTML5 drag-and-drop (`drop: true`), or via intercepted dynamic `FileChooser` (`use_file_chooser: true`, arming interception before clicking).",
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "name_attr": {"type": "string"}, "filename": {"type": "string", "description": "Single-segment sandbox filename (or workspace-relative filename/path for main Bot)"}, "file_path": {"type": "string", "description": "Workspace-confined file path to stage and upload (main Bot only; subagent must pass single-segment uploads/ filenames)"}, "files": {"type": "array", "items": {"type": "string"}, "description": "List of filenames/paths to upload"}, "drop": {"type": "boolean", "description": "Dispatch sandboxed files via HTML5 drag-drop onto the target dropzone"}, "use_file_chooser": {"type": "boolean", "description": "Arm FileChooser interception BEFORE clicking the locator and attach sandboxed files"}, "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 30000, "description": "Timeout for dynamic FileChooser interception (default 5000)"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
             "browser_download",
             ToolsetId::Browser,
-            "Download a non-executable remote file from a public http/https URL into the isolated browser sandbox or workspace `downloads/` directory with SSRF protection, interactive chat domain authorization card enforcement, dangerous-executable blocking, and SHA-256 verification — OR pass `wait_for_browser_download: true` to await an active browser-initiated download via CDP and return its verified local path.",
-            json!({"type": "object", "properties": {"url": {"type": "string", "description": "Public http/https URL to download (if omitted and wait_for_browser_download is false, falls back to the active browser tab's current URL)"}, "filename": {"type": "string", "description": "Optional single-segment filename (e.g. 'T13n0423.xml'); sanitized automatically"}, "wait_for_browser_download": {"type": "boolean", "description": "When true, wait for a browser-triggered download (via backend.wait_for_download) instead of direct HTTP GET"}, "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 30000, "description": "Timeout when waiting for a browser-triggered download (default 15000)"}, "session_id": {"type": "string"}}}),
+            "Download a non-executable file (up to 256 MiB, 180s streaming timeout) into the isolated browser sandbox or workspace `downloads/` directory with SSRF/companion-origin protection, dangerous-executable blocking, and SHA-256 verification. Supports 3 modes: (1) pass a download button's `ref_id`/locator for atomic click-and-download; (2) pass `url` (public `http(s):`, `blob:`, or `data:` — automatically falls back to authenticated browser-context download on 401/403/login redirect without exposing cookies); or (3) pass `wait_for_browser_download: true` to await an active browser-initiated download.",
+            json!({"type": "object", "properties": {"url": {"type": "string", "description": "http(s), blob:, or data: URL to download (automatically uses authenticated browser session for blob:/data: or 401/403 URLs)"}, "filename": {"type": "string", "description": "Optional single-segment filename (e.g. 'demo.mp4' or 'project.zip'); sanitized automatically"}, "ref_id": {"type": "string", "description": "Download button element reference from latest snapshot for atomic click-and-download"}, "locator": {"type": "object", "description": "Optional semantic locator object for atomic click-and-download"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "wait_for_browser_download": {"type": "boolean", "description": "When true, wait for an active browser-triggered download (via backend.wait_for_download) instead of direct HTTP GET"}, "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 180000, "description": "Timeout when waiting for a browser-triggered download (default 60000, max 180000)"}, "session_id": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -4691,6 +4691,8 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_subagent",
     "browser_subagent_close",
     "browser_navigate",
+    "browser_back",
+    "browser_reload",
     "browser_snapshot",
     "browser_code",
     "browser_run",
@@ -4703,6 +4705,7 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_screenshot",
     "browser_select_option",
     "browser_wait_for",
+    "browser_extract_text",
     "browser_evaluate",
     "browser_dialog",
     "browser_drag",
@@ -4713,6 +4716,7 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_profile_create",
     "browser_profile_manage",
     "browser_profile_audit",
+    "browser_upload_file",
     "browser_download",
     "browser_request_takeover",
     "distill_browser_script_app",
@@ -5304,6 +5308,12 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         || lower.contains("proxy")
         || lower.contains("webrtc")
         || lower.contains("stealth")
+        || lower.contains("download")
+        || lower.contains("video")
+        || lower.contains(".mp4")
+        || lower.contains("mp4")
+        || lower.contains(".zip")
+        || lower.contains("browser tab")
         || prompt.contains("浏览器")
         || prompt.contains("指纹")
         || prompt.contains("指纹浏览器")
@@ -5327,7 +5337,11 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         || prompt.contains("微信公众号")
         || prompt.contains("公众号")
         || prompt.contains("公众平台")
-        || prompt.contains("截图");
+        || prompt.contains("截图")
+        || prompt.contains("下载")
+        || prompt.contains("视频")
+        || prompt.contains("标签页")
+        || prompt.contains("播放");
     if has_active_browser || mentions_browser {
         scenes.push("browser");
     }

@@ -643,6 +643,339 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.paste_rich_text(locator, text, html)
     }
 
+    fn sync_origin_policy(&self, policy: Option<browser_policy::OriginPolicyConfig>) {
+        self.inner.sync_origin_policy(policy);
+    }
+
+    fn grant_session_allowed_origin(&self, origin: &str) {
+        self.inner.grant_session_allowed_origin(origin);
+    }
+
+    fn stop_loading_and_probe<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> NavBoxFuture<'async_trait, Result<bot_browser::NavigationRecoveryReport, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.stop_loading_and_probe()
+    }
+
+    fn intercept_unexpected_file_chooser<'life0, 'async_trait>(
+        &'life0 self,
+        enabled: bool,
+    ) -> NavBoxFuture<'async_trait, Result<(), BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.intercept_unexpected_file_chooser(enabled)
+    }
+
+    fn page_fetch<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        url: &'life1 str,
+        method: &'life2 str,
+        headers: &'life3 std::collections::HashMap<String, String>,
+        body: Option<&'life4 str>,
+    ) -> NavBoxFuture<'async_trait, Result<bot_browser::PageFetchResponse, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.page_fetch(url, method, headers, body)
+    }
+
+    fn evaluate_readonly_isolated<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        expression: &'life1 str,
+    ) -> NavBoxFuture<'async_trait, Result<bot_browser::ReadOnlyEvalResult, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.evaluate_readonly_isolated(expression)
+    }
+
+    fn click_locator_with_options<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        options: &'life2 bot_browser::ClickOptions,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.click_locator_with_options(locator, options)
+    }
+
+    fn click_coords_with_options<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        x: f64,
+        y: f64,
+        options: &'life1 bot_browser::ClickOptions,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.click_coords_with_options(x, y, options)
+    }
+
+    fn mouse_move_steps<'life0, 'async_trait>(
+        &'life0 self,
+        x: f64,
+        y: f64,
+        steps: u32,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.mouse_move_steps(x, y, steps)
+    }
+
+    fn mouse_down<'life0, 'async_trait>(
+        &'life0 self,
+        x: f64,
+        y: f64,
+        button: bot_browser::PointerButton,
+        click_count: u8,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.mouse_down(x, y, button, click_count)
+    }
+
+    fn mouse_up<'life0, 'async_trait>(
+        &'life0 self,
+        x: f64,
+        y: f64,
+        button: bot_browser::PointerButton,
+        click_count: u8,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.mouse_up(x, y, button, click_count)
+    }
+
+    fn mouse_wheel_at<'life0, 'async_trait>(
+        &'life0 self,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.mouse_wheel_at(x, y, delta_x, delta_y)
+    }
+
+    fn fill_locator_with_options<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        value: &'life2 str,
+        options: &'life3 bot_browser::FillOptions,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.fill_locator_with_options(locator, value, options)
+    }
+
+    fn keyboard_down<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 str,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.keyboard_down(key)
+    }
+
+    fn keyboard_up<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 str,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.keyboard_up(key)
+    }
+
+    fn keyboard_type<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        text: &'life1 str,
+        delay_ms: u64,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.keyboard_type(text, delay_ms)
+    }
+
+    fn select_options_multi<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        selections: &'life2 [bot_browser::SelectChoice],
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.select_options_multi(locator, selections)
+    }
+
+    fn wait_for_locator_state<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        state: bot_browser::WaitElementState,
+        timeout_ms: u64,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.wait_for_locator_state(locator, state, timeout_ms)
+    }
+
+    fn wait_for_function<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        expression: &'life1 str,
+        timeout_ms: u64,
+        polling_ms: u64,
+    ) -> NavBoxFuture<'async_trait, Result<bot_browser::ReadOnlyEvalResult, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.wait_for_function(expression, timeout_ms, polling_ms)
+    }
+
+    fn wait_for_url_match<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        pattern: &'life1 str,
+        timeout_ms: u64,
+    ) -> NavBoxFuture<'async_trait, Result<String, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.wait_for_url_match(pattern, timeout_ms)
+    }
+
+    fn wait_for_file_chooser<'life0, 'async_trait>(
+        &'life0 self,
+        timeout_ms: u64,
+    ) -> NavBoxFuture<'async_trait, Result<bot_browser::FileChooserEvent, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.wait_for_file_chooser(timeout_ms)
+    }
+
+    fn set_file_chooser_files<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        backend_node_id: i64,
+        verified_paths: &'life1 [PathBuf],
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner
+            .set_file_chooser_files(backend_node_id, verified_paths)
+    }
+
+    fn wait_for_download<'life0, 'async_trait>(
+        &'life0 self,
+        timeout_ms: u64,
+    ) -> NavBoxFuture<'async_trait, Result<bot_browser::SandboxDownloadRecord, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.wait_for_download(timeout_ms)
+    }
+
+    fn trigger_browser_download<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        url: &'life1 str,
+        suggested_filename: Option<&'life2 str>,
+    ) -> NavBoxFuture<'async_trait, Result<(), BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.trigger_browser_download(url, suggested_filename)
+    }
+
+    fn wait_for_popup<'life0, 'async_trait>(
+        &'life0 self,
+        timeout_ms: u64,
+    ) -> NavBoxFuture<'async_trait, Result<bot_browser::PopupEvent, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.wait_for_popup(timeout_ms)
+    }
+
+    fn active_js_dialog(&self) -> Option<bot_browser::JsDialogState> {
+        self.inner.active_js_dialog()
+    }
+
+    fn take_recent_popups(&self) -> Vec<bot_browser::PopupEvent> {
+        self.inner.take_recent_popups()
+    }
+
+    fn drop_sandboxed_files<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+        verified_paths: &'life2 [PathBuf],
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.drop_sandboxed_files(locator, verified_paths)
+    }
+
     fn close<'life0, 'async_trait>(
         &'life0 self,
     ) -> NavBoxFuture<'async_trait, Result<(), BotBrowserError>>
@@ -795,6 +1128,8 @@ pub struct BrowserWorkspace {
     pub(crate) cef_surface: Option<Entity<CefEngineSurface>>,
     pub(crate) tab_cef_ids: BTreeMap<String, u64>,
     pub(crate) tab_cef_hosts: BTreeMap<String, Arc<CefEngineHost>>,
+    pub(crate) tab_wkwebview_override: std::collections::HashSet<String>,
+    pub(crate) tab_auto_wkwebview_attempted: std::collections::HashSet<String>,
     _cef_surface_subscription: Option<gpui::Subscription>,
     _cef_focus_subscription: Option<(EntityId, WindowId, gpui::Subscription)>,
     pub opencode_ui: OpenCodeBrowserUiState,
@@ -816,6 +1151,8 @@ pub struct BrowserWorkspace {
     cef_cookie_migration_started: bool,
     pub(crate) wkwebview_zooms: BTreeMap<String, f64>,
     pub(crate) wkwebview_passkey_refused: BTreeMap<String, bot_browser::engine::PasskeyRefusedInfo>,
+    pub(crate) wkwebview_latest_download: BTreeMap<String, bot_browser::engine::DownloadFile>,
+    pub(crate) dismissed_wk_download_banner: Option<(String, bot_browser::engine::DownloadState)>,
     #[cfg(target_os = "macos")]
     pending_profile_cookie_restore: bool,
     #[cfg(target_os = "macos")]
@@ -977,6 +1314,10 @@ impl BrowserWorkspace {
                 this.wkwebview_last_warm_snap_attempt.clear();
             }
             this.wkwebview_passkey_refused.clear();
+            this.wkwebview_latest_download.clear();
+            this.tab_wkwebview_override.clear();
+            this.tab_auto_wkwebview_attempted.clear();
+            this.dismissed_wk_download_banner = None;
             this.session_registry.unregister_backend(&this.active_session_id);
         })
         .detach();
@@ -1162,6 +1503,8 @@ impl BrowserWorkspace {
             cef_surface: Some(cef_surface),
             tab_cef_ids,
             tab_cef_hosts: BTreeMap::new(),
+            tab_wkwebview_override: std::collections::HashSet::new(),
+            tab_auto_wkwebview_attempted: std::collections::HashSet::new(),
             _cef_surface_subscription: Some(cef_sub),
             _cef_focus_subscription: None,
             opencode_ui: OpenCodeBrowserUiState::default(),
@@ -1183,6 +1526,8 @@ impl BrowserWorkspace {
             cef_cookie_migration_started: false,
             wkwebview_zooms: BTreeMap::new(),
             wkwebview_passkey_refused: BTreeMap::new(),
+            wkwebview_latest_download: BTreeMap::new(),
+            dismissed_wk_download_banner: None,
             #[cfg(target_os = "macos")]
             pending_profile_cookie_restore: false,
             #[cfg(target_os = "macos")]
@@ -4547,6 +4892,8 @@ impl BrowserWorkspace {
             }
         }
         let mut bg_tabs_changed = false;
+        #[cfg(target_os = "macos")]
+        let mut auto_switch_wk_url: Option<String> = None;
         let bg_pairs: Vec<(String, Arc<CefEngineHost>, u64)> = self
             .tab_cef_ids
             .iter()
@@ -4891,8 +5238,61 @@ impl BrowserWorkspace {
                     cx.emit(BrowserWorkspaceEvent::DownloadUpdated(file));
                     fields_changed = true;
                 }
-                CefHostUiEvent::UnsupportedVideoDetected { .. } => {
+                CefHostUiEvent::UnsupportedVideoDetected { tab_id, info } => {
                     fields_changed = true;
+                    #[cfg(target_os = "macos")]
+                    if !Self::is_headless_or_offline_env() && !info.has_dirty_editable {
+                        let matched_ui_key = self.tab_cef_ids.iter().find_map(|(k, &v)| {
+                            (v == tab_id
+                                && Arc::ptr_eq(&self.cef_host_for_tab(k), &surface_host))
+                            .then(|| k.clone())
+                        });
+                        let active_ui_key = self
+                            .session
+                            .active_tab_id
+                            .clone()
+                            .unwrap_or_else(|| self.active_session_id.clone());
+                        if let Some(ui_key) = matched_ui_key {
+                            let is_active_tab = ui_key == active_ui_key;
+                            let is_fp = self.is_tab_isolated_fingerprint(&ui_key);
+                            let already_tried =
+                                self.tab_auto_wkwebview_attempted.contains(&ui_key);
+                            let has_active_agent_turn = matches!(
+                                self.control_mode,
+                                BrowserControlMode::AiControlling { .. }
+                            ) || self
+                                .session_registry
+                                .get_session(&ui_key)
+                                .is_some_and(|s| {
+                                    matches!(
+                                        s.control_mode(),
+                                        BrowserControlMode::AiControlling { .. }
+                                    )
+                                });
+                            let candidate_url = if !info.page_url.trim().is_empty() {
+                                info.page_url.trim().to_string()
+                            } else {
+                                surface_host
+                                    .tab(tab_id)
+                                    .map(|t| t.url)
+                                    .filter(|u| !u.trim().is_empty())
+                                    .unwrap_or_else(|| self.current_url.clone())
+                            };
+                            if is_active_tab
+                                && !is_fp
+                                && !already_tried
+                                && !has_active_agent_turn
+                                && candidate_url.starts_with("https://")
+                            {
+                                self.tab_auto_wkwebview_attempted.insert(ui_key);
+                                auto_switch_wk_url = Some(candidate_url);
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = (tab_id, info);
+                    }
                 }
                 CefHostUiEvent::CopiedImage { png_bytes, .. } => {
                     if !png_bytes.is_empty() {
@@ -4902,6 +5302,20 @@ impl BrowserWorkspace {
                 }
                 CefHostUiEvent::DownloadSaveRequested { .. } => {}
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(wk_url) = auto_switch_wk_url {
+            self.status_banner = Some(
+                tr_str(
+                    &self.language_id,
+                    "检测到 H.264/MP4 视频，已自动切换至原生 WebKit 引擎硬件播放。",
+                    "Detected H.264/MP4 video; switched this tab to Native WebKit for hardware playback.",
+                )
+                .to_string(),
+            );
+            self.switch_to_native_wkwebview_with_cookies(Some(wk_url.clone()), cx);
+            cx.emit(BrowserWorkspaceEvent::SwitchToNativeWkWebView { url: wk_url });
+            return;
         }
         if fields_changed {
             self.sync_active_tab_from_fields(cx);
@@ -4948,46 +5362,155 @@ impl BrowserWorkspace {
         }
     }
 
-    /// Exports active CEF cookies and switches to macOS native `WKWebView` (with full hardware
-    /// H.264/AAC/MP4 playback) so the user stays signed in without re-authenticating.
+    /// Dismisses the active macOS `WKWebView` download status banner for `(id, state)`.
+    pub fn dismiss_wkwebview_download_banner(
+        &mut self,
+        id: String,
+        state: bot_browser::engine::DownloadState,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismissed_wk_download_banner = Some((id, state));
+        cx.notify();
+    }
+
+    /// Retries a browser download on the currently active tab (supports default CEF, pooled
+    /// fingerprint CEF, and macOS native `WKWebView` tabs).
+    pub fn retry_browser_download(
+        &mut self,
+        url: &str,
+        filename: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = url.trim();
+        if !browser_policy::download_url_allowed(trimmed) {
+            return false;
+        }
+        if self.active_engine == BrowserEngineKind::CefEngine {
+            let active_key = self
+                .session
+                .active_tab_id
+                .clone()
+                .unwrap_or_else(|| self.active_session_id.clone());
+            if let Some(&cef_tab_id) = self.tab_cef_ids.get(&active_key) {
+                let host = self.cef_host_for_tab(&active_key);
+                host.start_video_download(
+                    cef_tab_id,
+                    trimmed.to_string(),
+                    filename.map(ToString::to_string),
+                    false,
+                );
+                return true;
+            }
+            if let Some(cef_tab_id) = self.active_cef_tab_id() {
+                self.active_cef_host().start_video_download(
+                    cef_tab_id,
+                    trimmed.to_string(),
+                    filename.map(ToString::to_string),
+                    false,
+                );
+                return true;
+            }
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if self.active_engine == BrowserEngineKind::WkWebView {
+            let active_key = self.active_wkwebview_tab_key();
+            if let Some(wv) = self.wkwebviews.get(&active_key) {
+                self.dismissed_wk_download_banner = None;
+                let backend = wv.backend();
+                let url_owned = trimmed.to_string();
+                let fname_owned = filename.map(ToString::to_string);
+                let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+                cx.spawn(async move |_, _| {
+                    let _ = run_on_tokio(&handle, async move {
+                        let _ = backend
+                            .trigger_browser_download(&url_owned, fname_owned.as_deref())
+                            .await;
+                    })
+                    .await;
+                })
+                .detach();
+                return true;
+            }
+        }
+        let _ = cx;
+        false
+    }
+
+    /// Exports active CEF cookies and switches the active non-fingerprint tab to macOS native
+    /// `WKWebView` (with full hardware H.264/AAC/MP4 playback) while preserving cookies and
+    /// per-tab engine isolation so switching tabs never snaps back to CEF.
     pub fn switch_to_native_wkwebview_with_cookies(
         &mut self,
         url: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let active_key = self
+            .session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone());
+        if self.is_tab_isolated_fingerprint(&active_key) {
+            self.status_banner = Some(
+                tr_str(
+                    &self.language_id,
+                    "当前标签页运行在隔离指纹环境中，无法切换至原生 WebKit；请使用“下载并播放”或在系统浏览器打开。",
+                    "Isolated fingerprint tabs must stay on Fabushi Chromium; use Download & Play or open externally.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let target_url = url
             .filter(|u| !u.trim().is_empty())
             .or_else(|| (!self.current_url.trim().is_empty()).then(|| self.current_url.clone()));
         #[cfg(target_os = "macos")]
         {
-            let cef_host = Arc::clone(&self.cef_host);
+            self.tab_wkwebview_override.insert(active_key.clone());
+            let cef_host = self.cef_host_for_tab(&active_key);
+            let old_cef_tid = self.tab_cef_ids.remove(&active_key);
+            let old_cef_host = self.tab_cef_hosts.remove(&active_key);
             let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+            let tab_key_owned = active_key;
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                 let cookies = if cef_host.is_connected() {
+                    let h = Arc::clone(&cef_host);
                     run_on_tokio(&handle, async move {
-                        cef_host.list_profile_cookies_async().await.unwrap_or_default()
+                        h.list_profile_cookies_async().await.unwrap_or_default()
                     })
                     .await
                     .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
+                if let Some(tid) = old_cef_tid {
+                    let close_host = old_cef_host.unwrap_or(cef_host);
+                    close_host.set_tab_ui_attached(tid, false);
+                    close_host.close_tab(tid);
+                }
                 let converted: Vec<bot_browser::BrowserCookie> = cookies
                     .iter()
                     .map(Self::wire_cookie_to_browser_cookie)
                     .collect();
                 let _ = weak.update(app, |this, cx| {
+                    if this.is_tab_isolated_fingerprint(&tab_key_owned) {
+                        this.tab_wkwebview_override.remove(&tab_key_owned);
+                        return;
+                    }
                     if let Some(ref u) = target_url {
                         this.current_url = u.clone();
                         this.url_input = u.clone();
+                        if let Some(tab) = this.session.tab_by_id_mut(&tab_key_owned) {
+                            tab.url = u.clone();
+                        }
                     }
-                    let tab_key = this.active_wkwebview_tab_key();
-                    if this.wkwebviews.contains_key(&tab_key) {
+                    if this.wkwebviews.contains_key(&tab_key_owned) {
                         this.set_engine_kind(BrowserEngineKind::WkWebView, cx);
-                        if let Some(wv) = this.wkwebviews.get(&tab_key) {
+                        if let Some(wv) = this.wkwebviews.get(&tab_key_owned) {
                             let backend = wv.backend();
                             let url_after = target_url.clone();
-                            let tab_key_after = tab_key.clone();
+                            let tab_key_after = tab_key_owned.clone();
                             let handle_imp =
                                 resolve_browser_tokio_handle(this.tokio_handle.as_ref());
                             cx.spawn(async move |weak2: WeakEntity<Self>, app2: &mut AsyncApp| {
@@ -5011,7 +5534,7 @@ impl BrowserWorkspace {
                         }
                     } else {
                         this.pending_wkwebview_cookies = Some((converted, target_url.clone()));
-                        this.wkwebview_pending_urls.remove(&tab_key);
+                        this.wkwebview_pending_urls.remove(&tab_key_owned);
                         this.set_engine_kind(BrowserEngineKind::WkWebView, cx);
                     }
                 });
@@ -5093,6 +5616,7 @@ impl BrowserWorkspace {
                     .active_tab_id
                     .clone()
                     .unwrap_or_else(|| self.active_session_id.clone());
+                self.tab_wkwebview_override.remove(&tab_key);
                 let cur_url = if !self.current_url.is_empty() {
                     self.current_url.clone()
                 } else {
@@ -6634,8 +7158,12 @@ impl BrowserWorkspace {
             self.can_go_back = tab.can_go_back;
             self.can_go_forward = tab.can_go_forward;
             self.is_loading = tab.loading;
-            let force_cef_for_tab =
-                tab_is_isolated_fp || self.tab_cef_ids.contains_key(tab_id);
+            let tab_override_wk = cfg!(target_os = "macos")
+                && !Self::is_headless_or_offline_env()
+                && !tab_is_isolated_fp
+                && self.tab_wkwebview_override.contains(tab_id);
+            let force_cef_for_tab = tab_is_isolated_fp
+                || (!tab_override_wk && self.tab_cef_ids.contains_key(tab_id));
             let preferred_is_wkwebview = cfg!(target_os = "macos")
                 && !Self::is_headless_or_offline_env()
                 && BrowserEngineKind::from_preference_with_cef_available(
@@ -6648,8 +7176,8 @@ impl BrowserWorkspace {
                 !Self::is_headless_or_offline_env() && self.wkwebviews.contains_key(tab_id);
             #[cfg(not(target_os = "macos"))]
             let has_live_wkwebview = false;
-            let prefer_wkwebview_for_tab =
-                !force_cef_for_tab && (has_live_wkwebview || preferred_is_wkwebview);
+            let prefer_wkwebview_for_tab = !force_cef_for_tab
+                && (tab_override_wk || has_live_wkwebview || preferred_is_wkwebview);
 
             if force_cef_for_tab && self.active_engine != BrowserEngineKind::CefEngine {
                 self.set_native_webview_hidden(true);
@@ -6832,6 +7360,9 @@ impl BrowserWorkspace {
             }
             self.wkwebview_zooms.remove(id);
             self.wkwebview_passkey_refused.remove(id);
+            self.wkwebview_latest_download.remove(id);
+            self.tab_wkwebview_override.remove(id);
+            self.tab_auto_wkwebview_attempted.remove(id);
             self.session_registry.unregister_backend(id);
             if let Some(ref orch) = self.orchestrator {
                 orch.unbind_session_profile(id);
@@ -8960,6 +9491,15 @@ impl BrowserWorkspace {
                         user_save: false,
                         auto_open: false,
                     };
+                    self.wkwebview_latest_download
+                        .insert(tab_id.to_string(), file.clone());
+                    if self
+                        .dismissed_wk_download_banner
+                        .as_ref()
+                        .is_some_and(|(did, st)| did == &file.id && *st != file.state)
+                    {
+                        self.dismissed_wk_download_banner = None;
+                    }
                     cx.emit(BrowserWorkspaceEvent::DownloadUpdated(file));
                     notify_shell_tabs = true;
                 }
@@ -9074,6 +9614,13 @@ impl BrowserWorkspace {
             .ok_or_else(|| "failed to attach macOS WKWebView to host window".to_string())?;
         let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
         wv.set_dom_recording(self.recorder.is_dom_recording);
+        if let Some(sb) = self
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.session_sandbox(trimmed_sid))
+        {
+            wv.set_session_sandbox(Some(sb));
+        }
         if let Some(&z) = self.wkwebview_zooms.get(trimmed_sid) {
             let mut wv_mut = wv;
             wv_mut.set_page_zoom(z);
@@ -9175,6 +9722,13 @@ impl BrowserWorkspace {
                 let backend_for_handoff = Arc::clone(&backend);
                 let backend_for_migration = Arc::clone(&backend);
                 wv.set_dom_recording(self.recorder.is_dom_recording);
+                if let Some(sb) = self
+                    .orchestrator
+                    .as_ref()
+                    .and_then(|o| o.session_sandbox(&active_key))
+                {
+                    wv.set_session_sandbox(Some(sb));
+                }
                 if let Some(&zoom) = self.wkwebview_zooms.get(&active_key) {
                     wv.set_page_zoom(zoom);
                 }

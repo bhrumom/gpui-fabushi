@@ -933,13 +933,14 @@ fn test_download_and_video_wire_protocol_backwards_compat() {
         other => panic!("unexpected EngineMsg: {other:?}"),
     }
 
-    // Round-trip Rev 5 UnsupportedVideo & StartDownload messages.
+    // Round-trip Rev 5+ UnsupportedVideo & StartDownload messages (including legacy default-false).
     let uv = EngineMsg::UnsupportedVideo {
         tab_id: 3,
         src: "https://lh3.googleusercontent.com/video.mp4".to_string(),
         filename: "gemini-clip.mp4".to_string(),
         mime: "video/mp4".to_string(),
         page_url: "https://gemini.google.com/app".to_string(),
+        has_dirty_editable: true,
     };
     let uv_back: EngineMsg =
         serde_json::from_str(&serde_json::to_string(&uv).unwrap()).unwrap();
@@ -950,12 +951,14 @@ fn test_download_and_video_wire_protocol_backwards_compat() {
             filename,
             mime,
             page_url,
+            has_dirty_editable,
         } => {
             assert_eq!(tab_id, 3);
             assert!(src.contains("video.mp4"));
             assert_eq!(filename, "gemini-clip.mp4");
             assert_eq!(mime, "video/mp4");
             assert_eq!(page_url, "https://gemini.google.com/app");
+            assert!(has_dirty_editable);
         }
         other => panic!("unexpected round-trip: {other:?}"),
     }
@@ -965,6 +968,7 @@ fn test_download_and_video_wire_protocol_backwards_compat() {
         url: "https://example.com/v.mp4".to_string(),
         filename: Some("clip.mp4".to_string()),
         auto_open: true,
+        agent_download: false,
     };
     let sd_back: HostMsg =
         serde_json::from_str(&serde_json::to_string(&sd).unwrap()).unwrap();
@@ -974,14 +978,35 @@ fn test_download_and_video_wire_protocol_backwards_compat() {
             url,
             filename,
             auto_open,
+            agent_download,
         } => {
             assert_eq!(tab_id, 3);
             assert_eq!(url, "https://example.com/v.mp4");
             assert_eq!(filename.as_deref(), Some("clip.mp4"));
             assert!(auto_open);
+            assert!(!agent_download);
         }
         other => panic!("unexpected round-trip: {other:?}"),
     }
+
+    let sd_agent = HostMsg::StartDownload {
+        tab_id: 4,
+        url: "https://contribution.usercontent.google.com/dl/project.zip".to_string(),
+        filename: Some("project.zip".to_string()),
+        auto_open: false,
+        agent_download: true,
+    };
+    let sd_agent_back: HostMsg =
+        serde_json::from_str(&serde_json::to_string(&sd_agent).unwrap()).unwrap();
+    assert!(matches!(
+        sd_agent_back,
+        HostMsg::StartDownload {
+            tab_id: 4,
+            auto_open: false,
+            agent_download: true,
+            ..
+        }
+    ));
 }
 
 #[cfg(unix)]
@@ -1001,7 +1026,7 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
     let listener = UnixListener::bind(&sock_path).unwrap();
     let recorded_answers: Arc<Mutex<Vec<(u64, u64, Option<String>)>>> =
         Arc::new(Mutex::new(Vec::new()));
-    let recorded_start_downloads: Arc<Mutex<Vec<(u64, String, Option<String>, bool)>>> =
+    let recorded_start_downloads: Arc<Mutex<Vec<(u64, String, Option<String>, bool, bool)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let answers_srv = Arc::clone(&recorded_answers);
     let start_dl_srv = Arc::clone(&recorded_start_downloads);
@@ -1143,6 +1168,7 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
                             filename: "veo.mp4".to_string(),
                             mime: "video/mp4".to_string(),
                             page_url: url,
+                            has_dirty_editable: false,
                         },
                     );
                 }
@@ -1154,11 +1180,12 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
                     url,
                     filename,
                     auto_open,
+                    agent_download,
                 } => {
                     start_dl_srv
                         .lock()
                         .unwrap()
-                        .push((tab_id, url, filename, auto_open));
+                        .push((tab_id, url, filename, auto_open, agent_download));
                 }
                 HostMsg::Shutdown => break,
                 _ => {}
@@ -1262,29 +1289,47 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
     );
     assert_eq!(std::fs::read(mirrored_path).unwrap(), b"fake-mp4-data-1234");
 
-    // 4) Verify UnsupportedVideo state + start_video_download + dismiss
+    // 4) Verify UnsupportedVideo state + tab_unsupported_video + start_video_download + start_agent_download + dismiss
     let uv = host
         .tab(tab_id)
         .and_then(|t| t.unsupported_video)
         .expect("unsupported_video must be populated");
     assert_eq!(uv.filename, "veo.mp4");
+    assert!(!uv.has_dirty_editable);
+    let snap_uv = host
+        .tab_unsupported_video(tab_id)
+        .expect("tab_unsupported_video must map UnsupportedVideoInfo");
+    assert_eq!(snap_uv.src, "https://gemini.google.com/media/veo.mp4");
+    assert_eq!(snap_uv.codec_hint, "video/mp4");
     host.start_video_download(tab_id, uv.src.clone(), Some(uv.filename.clone()), true);
+    host.start_agent_download(
+        tab_id,
+        "https://gemini.google.com/media/export.zip".to_string(),
+        Some("export.zip".to_string()),
+    );
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if !recorded_start_downloads.lock().unwrap().is_empty() {
+        if recorded_start_downloads.lock().unwrap().len() >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     let starts = recorded_start_downloads.lock().unwrap().clone();
-    assert_eq!(starts.len(), 1);
+    assert_eq!(starts.len(), 2);
     assert_eq!(starts[0].0, tab_id);
     assert_eq!(starts[0].1, "https://gemini.google.com/media/veo.mp4");
     assert_eq!(starts[0].2.as_deref(), Some("veo.mp4"));
     assert!(starts[0].3, "auto_open must be true");
+    assert!(!starts[0].4, "human video download must have agent_download=false");
+    assert_eq!(starts[1].0, tab_id);
+    assert_eq!(starts[1].1, "https://gemini.google.com/media/export.zip");
+    assert_eq!(starts[1].2.as_deref(), Some("export.zip"));
+    assert!(!starts[1].3, "agent download must have auto_open=false");
+    assert!(starts[1].4, "agent download must have agent_download=true");
 
     host.dismiss_unsupported_video(tab_id);
     assert!(host.tab(tab_id).unwrap().unsupported_video.is_none());
+    assert!(host.tab_unsupported_video(tab_id).is_none());
 
     host.shutdown();
     let _ = server_handle.join();

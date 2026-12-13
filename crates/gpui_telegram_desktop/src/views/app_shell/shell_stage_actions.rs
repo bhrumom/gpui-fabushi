@@ -6609,20 +6609,26 @@ impl AppShell {
                 if let Some(it) = item {
                     if it.transfer_id.starts_with("browser:") {
                         let url = it.file_id.trim();
-                        if url.starts_with("http://") || url.starts_with("https://") {
+                        if browser_policy::download_url_allowed(url) {
                             if let Some(ref bw) = self.browser_workspace {
                                 let url_owned = url.to_string();
                                 let fname_owned = it.file_name.clone();
-                                bw.update(cx, |w, _| {
-                                    if let Some(cef_tab_id) = w.active_cef_tab_id() {
-                                        w.cef_host.start_video_download(
-                                            cef_tab_id,
-                                            url_owned,
-                                            Some(fname_owned),
-                                            false,
-                                        );
-                                    }
+                                let retried = bw.update(cx, |w, wcx| {
+                                    w.retry_browser_download(
+                                        &url_owned,
+                                        (!fname_owned.trim().is_empty())
+                                            .then_some(fname_owned.as_str()),
+                                        wcx,
+                                    )
                                 });
+                                if !retried {
+                                    let msg = if self.active_lang_id().starts_with("zh") {
+                                        "未找到可重试下载的活动浏览器标签页"
+                                    } else {
+                                        "No active browser tab available to retry download"
+                                    };
+                                    self.show_non_chat_toast(msg.to_string(), 2400, cx);
+                                }
                             }
                         }
                     } else {

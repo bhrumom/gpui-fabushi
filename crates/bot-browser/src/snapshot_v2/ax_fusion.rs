@@ -234,6 +234,8 @@ fn is_preserved_structural_role(role: &str) -> bool {
     matches!(
         role,
         "iframe"
+            | "video"
+            | "audio"
             | "canvas"
             | "svg_root"
             | "svgroot"
@@ -988,6 +990,7 @@ fn build_semantic_snapshot_tree(
             }
         }
 
+        append_media_tree_lines(snapshot, &mut ctx.lines);
         return ctx.lines.join("\n");
     }
 
@@ -1043,5 +1046,76 @@ fn build_semantic_snapshot_tree(
         }
     }
 
+    append_media_tree_lines(snapshot, &mut lines);
     lines.join("\n")
+}
+
+fn append_media_tree_lines(snapshot: &BrowserSnapshot, lines: &mut Vec<String>) {
+    for media in &snapshot.media_elements {
+        if lines.len() >= MAX_TREE_LINES {
+            break;
+        }
+        let tag = if media.tag.trim().is_empty() {
+            "media"
+        } else {
+            media.tag.trim()
+        };
+        let mut meta = Vec::new();
+        if let Some(ref rid) = media.ref_id {
+            if !rid.trim().is_empty() {
+                meta.push(format!("ref={}", rid.trim()));
+            }
+        }
+        meta.push(format!("ready={}", media.ready_state));
+        meta.push(format!("net={}", media.network_state));
+        if let Some(code) = media.error_code {
+            if let Some(ref msg) = media.error_message {
+                meta.push(format!("err={code}:{}", sanitize_tree_text(msg, 60)));
+            } else {
+                meta.push(format!("err={code}"));
+            }
+        }
+        if media.video_width > 0 || media.video_height > 0 {
+            meta.push(format!("{}x{}", media.video_width, media.video_height));
+        }
+        if media.paused {
+            meta.push("paused".to_string());
+        }
+        if media.in_shadow_dom {
+            meta.push("shadow".to_string());
+        }
+        let raw_src = if !media.current_src.trim().is_empty() {
+            media.current_src.trim()
+        } else {
+            media.src.trim()
+        };
+        if raw_src.is_empty() {
+            lines.push(format!("  {tag} [{}]", meta.join(", ")));
+        } else {
+            let redacted = crate::host_facts::redact_sensitive_url(raw_src);
+            let clean = sanitize_tree_text(&redacted, 120);
+            let q = serde_json::to_string(&clean).unwrap_or_else(|_| "\"\"".to_string());
+            lines.push(format!("  {tag} {q} [{}]", meta.join(", ")));
+        }
+    }
+
+    if let Some(ref uv) = snapshot.unsupported_video {
+        if lines.len() < MAX_TREE_LINES {
+            let mut parts = Vec::new();
+            if !uv.codec_hint.trim().is_empty() {
+                parts.push(format!("codec={}", sanitize_tree_text(&uv.codec_hint, 64)));
+            }
+            if !uv.src.trim().is_empty() {
+                let redacted = crate::host_facts::redact_sensitive_url(uv.src.trim());
+                parts.push(format!("src={}", sanitize_tree_text(&redacted, 120)));
+            }
+            let reason = sanitize_tree_text(&uv.reason, 140);
+            let q = serde_json::to_string(&reason).unwrap_or_else(|_| "\"\"".to_string());
+            if parts.is_empty() {
+                lines.push(format!("  unsupported_video {q}"));
+            } else {
+                lines.push(format!("  unsupported_video {q} [{}]", parts.join(", ")));
+            }
+        }
+    }
 }

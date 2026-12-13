@@ -1973,9 +1973,10 @@ impl CefEngineSurface {
     ) -> AnyElement {
         let ob = self.palette.openbot_palette();
         let tab_id = self.tab_id;
-        let has_src = !info.src.trim().is_empty();
-        let src_play = info.src.clone();
-        let src_dl = info.src.clone();
+        let trimmed_src = info.src.trim();
+        let has_src = !trimmed_src.is_empty() && browser_policy::download_url_allowed(trimmed_src);
+        let src_play = trimmed_src.to_string();
+        let src_dl = trimmed_src.to_string();
         let fname_play = if info.filename.trim().is_empty() {
             "video.mp4".to_string()
         } else {
@@ -2081,16 +2082,35 @@ impl CefEngineSurface {
                     .h(px(26.0))
                     .px(px(9.0))
                     .rounded(px(6.0))
-                    .bg(ob.bg_control())
+                    .bg(if has_src { ob.bg_control() } else { ob.accent() })
                     .border_1()
-                    .border_color(ob.border_hairline())
-                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .border_color(if has_src {
+                        ob.border_hairline()
+                    } else {
+                        ob.accent()
+                    })
+                    .hover(|s| {
+                        if has_src {
+                            s.bg(ob.bg_control_hover())
+                        } else {
+                            s.bg(ob.accent_hover())
+                        }
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
                     .text_size(px(11.5))
-                    .text_color(ob.text_primary())
+                    .font_weight(if has_src {
+                        FontWeight::NORMAL
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if has_src {
+                        ob.text_primary()
+                    } else {
+                        rgb(0xffffff).into()
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |_, _, _, cx| {
@@ -2159,6 +2179,32 @@ impl CefEngineSurface {
                 )),
         );
 
+        let subtitle = if has_src {
+            if is_zh {
+                format!(
+                    "点击“下载并播放”会自动保存 {} 并用系统播放器打开",
+                    info.filename
+                )
+            } else {
+                format!(
+                    "Saves {} to Downloads and opens in your native video player",
+                    info.filename
+                )
+            }
+        } else if cfg!(target_os = "macos") {
+            if is_zh {
+                "点击“原生引擎播放”可直接在内置原生播放器中播放此视频，或在系统浏览器打开"
+                    .to_string()
+            } else {
+                "Click 'Native WebKit' to play inline with hardware H.264 decoding, or open externally"
+                    .to_string()
+            }
+        } else if is_zh {
+            "请点击“系统浏览器”打开以播放此 H.264/MP4 视频".to_string()
+        } else {
+            "Open in your system browser to play this H.264/MP4 video".to_string()
+        };
+
         div()
             .id("browser-cef-unsupported-video-bar")
             .w_full()
@@ -2200,11 +2246,7 @@ impl CefEngineSurface {
                             .text_size(px(11.0))
                             .text_color(ob.text_secondary())
                             .truncate()
-                            .child(if is_zh {
-                                format!("点击“下载并播放”会自动保存 {} 并用系统播放器打开", info.filename)
-                            } else {
-                                format!("Saves {} to Downloads and opens in your native video player", info.filename)
-                            }),
+                            .child(subtitle),
                     ),
             )
             .child(actions)

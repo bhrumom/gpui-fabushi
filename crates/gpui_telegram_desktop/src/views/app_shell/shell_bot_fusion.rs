@@ -18938,12 +18938,16 @@ impl AppShell {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        bw_once.update(cx, |w, wcx| {
-                                            let _ = w.resolve_pending_domain_approval_from_bar(
+                                        let res = bw_once.update(cx, |w, wcx| {
+                                            w.resolve_pending_domain_approval_from_bar(
                                                 gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowOnce,
                                                 wcx,
-                                            );
+                                            )
                                         });
+                                        if let Err(err) = res {
+                                            eprintln!("[FabushiBrowser] side-panel domain approval AllowOnce failed: {err}");
+                                            this.show_non_chat_toast(err, 2800, cx);
+                                        }
                                         this.sync_side_browser_pane_from_workspace(cx);
                                         cx.notify();
                                     }),
@@ -18956,12 +18960,16 @@ impl AppShell {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        bw_always.update(cx, |w, wcx| {
-                                            let _ = w.resolve_pending_domain_approval_from_bar(
+                                        let res = bw_always.update(cx, |w, wcx| {
+                                            w.resolve_pending_domain_approval_from_bar(
                                                 gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowAlways,
                                                 wcx,
-                                            );
+                                            )
                                         });
+                                        if let Err(err) = res {
+                                            eprintln!("[FabushiBrowser] side-panel domain approval AllowAlways failed: {err}");
+                                            this.show_non_chat_toast(err, 2800, cx);
+                                        }
                                         this.sync_side_browser_pane_from_workspace(cx);
                                         cx.notify();
                                     }),
@@ -18974,12 +18982,16 @@ impl AppShell {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        bw_deny.update(cx, |w, wcx| {
-                                            let _ = w.resolve_pending_domain_approval_from_bar(
+                                        let res = bw_deny.update(cx, |w, wcx| {
+                                            w.resolve_pending_domain_approval_from_bar(
                                                 gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::Deny { note: None },
                                                 wcx,
-                                            );
+                                            )
                                         });
+                                        if let Err(err) = res {
+                                            eprintln!("[FabushiBrowser] side-panel domain approval Deny failed: {err}");
+                                            this.show_non_chat_toast(err, 2800, cx);
+                                        }
                                         this.sync_side_browser_pane_from_workspace(cx);
                                         cx.notify();
                                     }),
@@ -19147,6 +19159,368 @@ impl AppShell {
                         None
                     };
 
+                let wk_side_top_banners: Option<AnyElement> = if is_live_side_wkwebview {
+                    self.browser_workspace.as_ref().and_then(|bw| {
+                        let w = bw.read(cx);
+                        let tab_key = active_tab_id
+                            .clone()
+                            .or_else(|| w.session.active_tab_id.clone())
+                            .unwrap_or_else(|| w.active_session_id.clone());
+                        let pk_opt = w.wkwebview_passkey_refused.get(&tab_key).cloned();
+                        let dl_opt = w.wkwebview_latest_download.get(&tab_key).cloned().filter(
+                            |dl| {
+                                !w.dismissed_wk_download_banner
+                                    .as_ref()
+                                    .is_some_and(|(id, st)| id == &dl.id && *st == dl.state)
+                            },
+                        );
+                        if pk_opt.is_none() && dl_opt.is_none() {
+                            return None;
+                        }
+                        let mut stack = div()
+                            .id("openbot-sp-wk-top-banners")
+                            .w_full()
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .bg(ob.bg_surface())
+                            .border_b_1()
+                            .border_color(ob.border_hairline())
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0));
+
+                        if let Some(pk) = pk_opt {
+                            let open_url = if pk.page_url.starts_with("http://")
+                                || pk.page_url.starts_with("https://")
+                            {
+                                Some(pk.page_url.clone())
+                            } else {
+                                pk.origin
+                                    .as_deref()
+                                    .filter(|u| {
+                                        u.starts_with("http://") || u.starts_with("https://")
+                                    })
+                                    .map(ToString::to_string)
+                            };
+                            let mut actions = div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0();
+                            if let Some(ext_url) = open_url {
+                                actions = actions.child(
+                                    div()
+                                        .id("openbot-sp-wk-passkey-open-ext")
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(ob.accent())
+                                        .hover(|s| s.bg(ob.accent_hover()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xffffff))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&ext_url);
+                                            cx.stop_propagation();
+                                        })
+                                        .child(if is_zh {
+                                            "系统浏览器验证"
+                                        } else {
+                                            "System browser"
+                                        }),
+                                );
+                            }
+                            let bw_imp = bw.clone();
+                            let bw_dismiss = bw.clone();
+                            let dismiss_tab_key = tab_key.clone();
+                            actions = actions
+                                .child(
+                                    div()
+                                        .id("openbot-sp-wk-passkey-import")
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(ob.bg_control())
+                                        .border_1()
+                                        .border_color(ob.border_hairline())
+                                        .hover(|s| s.bg(ob.bg_control_hover()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_primary())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.stop_propagation();
+                                                bw_imp.update(cx, |w, wcx| {
+                                                    w.import_external_browser_sign_in_cookies(wcx);
+                                                });
+                                            }),
+                                        )
+                                        .child(if is_zh {
+                                            "导入 Chrome 登录"
+                                        } else {
+                                            "Import Chrome"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("openbot-sp-wk-passkey-dismiss")
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(ob.bg_control_hover()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.stop_propagation();
+                                                bw_dismiss.update(cx, |w, wcx| {
+                                                    w.dismiss_wkwebview_passkey_refused(
+                                                        &dismiss_tab_key,
+                                                        wcx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .child(crate::views::browser::openbot_browser_icon(
+                                            crate::views::browser::OpenBotBrowserIcon::CloseX,
+                                            11.0,
+                                            ob.text_muted(),
+                                        )),
+                                );
+                            stack = stack.child(
+                                div()
+                                    .id("openbot-sp-wk-passkey-refused-bar")
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_canvas())
+                                    .border_1()
+                                    .border_color(ob.accent())
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ob.text_primary())
+                                            .truncate()
+                                            .child(if is_zh {
+                                                "通行密钥受限已跳过，请改用密码/验证码或导入 Chrome 登录"
+                                            } else {
+                                                "Passkey unavailable; use password/2FA or import Chrome sign-in"
+                                            }),
+                                    )
+                                    .child(actions),
+                            );
+                        }
+
+                        if let Some(dl) = dl_opt {
+                            let border_col = match dl.state {
+                                bot_browser::engine::DownloadState::Pending => ob.accent(),
+                                bot_browser::engine::DownloadState::Completed => ob.success(),
+                                bot_browser::engine::DownloadState::Failed => ob.warning(),
+                            };
+                            let status_txt = match dl.state {
+                                bot_browser::engine::DownloadState::Pending => {
+                                    if is_zh {
+                                        format!("正在下载 {}", dl.name)
+                                    } else {
+                                        format!("Downloading {}", dl.name)
+                                    }
+                                }
+                                bot_browser::engine::DownloadState::Completed => {
+                                    if is_zh {
+                                        format!("已下载 {}", dl.name)
+                                    } else {
+                                        format!("Downloaded {}", dl.name)
+                                    }
+                                }
+                                bot_browser::engine::DownloadState::Failed => {
+                                    let reason = dl.error.as_deref().unwrap_or("");
+                                    if is_zh {
+                                        format!("下载失败 {} {}", dl.name, reason)
+                                    } else {
+                                        format!("Download failed {} {}", dl.name, reason)
+                                    }
+                                }
+                            };
+                            let mut dl_actions = div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0();
+                            if dl.state == bot_browser::engine::DownloadState::Completed
+                                && !dl.path.trim().is_empty()
+                            {
+                                let open_path = dl.path.clone();
+                                let reveal_path = dl.path.clone();
+                                dl_actions = dl_actions
+                                    .child(
+                                        div()
+                                            .id("openbot-sp-wk-dl-open")
+                                            .h(px(22.0))
+                                            .px(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(ob.accent())
+                                            .hover(|s| s.bg(ob.accent_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xffffff))
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                crate::views::app_shell::shell_stage_actions::open_path_with_os(
+                                                    std::path::Path::new(&open_path),
+                                                    false,
+                                                );
+                                                cx.stop_propagation();
+                                            })
+                                            .child(if is_zh { "打开" } else { "Open" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("openbot-sp-wk-dl-reveal")
+                                            .h(px(22.0))
+                                            .px(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(ob.bg_control())
+                                            .border_1()
+                                            .border_color(ob.border_hairline())
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.0))
+                                            .text_color(ob.text_primary())
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                crate::views::app_shell::shell_stage_actions::open_path_with_os(
+                                                    std::path::Path::new(&reveal_path),
+                                                    true,
+                                                );
+                                                cx.stop_propagation();
+                                            })
+                                            .child(if is_zh { "显示" } else { "Reveal" }),
+                                    );
+                            } else if dl.state == bot_browser::engine::DownloadState::Failed {
+                                if let Some(src_u) = dl.source_url.clone() {
+                                    let retry_name = dl.name.clone();
+                                    let bw_retry = bw.clone();
+                                    dl_actions = dl_actions.child(
+                                        div()
+                                            .id("openbot-sp-wk-dl-retry")
+                                            .h(px(22.0))
+                                            .px(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(ob.bg_control())
+                                            .border_1()
+                                            .border_color(ob.border_hairline())
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.0))
+                                            .text_color(ob.text_primary())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    bw_retry.update(cx, |w, wcx| {
+                                                        let _ = w.retry_browser_download(
+                                                            &src_u,
+                                                            Some(retry_name.as_str()),
+                                                            wcx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                            .child(if is_zh { "重试" } else { "Retry" }),
+                                    );
+                                }
+                            }
+                            let bw_dismiss_dl = bw.clone();
+                            let dl_id = dl.id.clone();
+                            let dl_st = dl.state;
+                            dl_actions = dl_actions.child(
+                                div()
+                                    .id("openbot-sp-wk-dl-dismiss")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            bw_dismiss_dl.update(cx, |w, wcx| {
+                                                w.dismiss_wkwebview_download_banner(
+                                                    dl_id.clone(),
+                                                    dl_st,
+                                                    wcx,
+                                                );
+                                            });
+                                        }),
+                                    )
+                                    .child(crate::views::browser::openbot_browser_icon(
+                                        crate::views::browser::OpenBotBrowserIcon::CloseX,
+                                        11.0,
+                                        ob.text_muted(),
+                                    )),
+                            );
+                            stack = stack.child(
+                                div()
+                                    .id("openbot-sp-wk-download-status-bar")
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_canvas())
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(100.0))
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_primary())
+                                            .truncate()
+                                            .child(status_txt),
+                                    )
+                                    .child(dl_actions),
+                            );
+                        }
+
+                        Some(stack.into_any_element())
+                    })
+                } else {
+                    None
+                };
+
                 div()
                     .id("openbot-sp-pane-browser-inline")
                     .relative()
@@ -19159,6 +19533,7 @@ impl AppShell {
                     .bg(ob.bg_canvas())
                     .child(toolbar)
                     .when_some(domain_approval_banner, |el, banner| el.child(banner))
+                    .when_some(wk_side_top_banners, |el, banners| el.child(banners))
                     .child(
                         div()
                             .id("openbot-sp-br-live-viewport")

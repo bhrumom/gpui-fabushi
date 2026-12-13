@@ -5,6 +5,7 @@ pub mod approval;
 pub mod bot_policy;
 pub mod capability;
 pub mod http_client;
+pub mod http_download;
 pub mod policy;
 pub mod sandbox;
 pub mod udp_egress;
@@ -17,6 +18,9 @@ pub use http_client::{
     SafeHttpClient, SafePublicDnsResolver, is_desktop_tun_fake_ip_allowed,
     is_safe_resolved_ip_for_host, is_tun_fake_ip_v4, read_body_bounded,
     set_desktop_tun_fake_ip_allowed,
+};
+pub use http_download::{
+    DEFAULT_DOWNLOAD_HTTP_TIMEOUT_SECS, SafeDownloadFileResult, stream_response_to_writer_bounded,
 };
 pub use udp_egress::{
     BoundUdpSocket, PhysicalEgressInterface, UDP_BYPASS_TUN_ENV_VAR, UdpEgressSocketPool,

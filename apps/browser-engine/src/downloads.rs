@@ -88,8 +88,12 @@ struct PendingVideoDownload {
     url: Option<String>,
     filename: Option<String>,
     auto_open: bool,
+    agent_download: bool,
     at: Instant,
 }
+
+/// Maximum queued per-tab download Referer hints for `HostMsg::StartDownload`.
+const MAX_PENDING_DOWNLOAD_REFERERS: usize = 16;
 
 /// Engine-wide download state across all tabs and `CefRequestContext`s.
 pub struct Downloads {
@@ -115,8 +119,12 @@ pub struct Downloads {
     pending_saves: Mutex<HashMap<(u64, u64), PendingSave>>,
     /// Verified right-click `SaveImage` URLs keyed by `(tab_id, tab_gen)`.
     pending_save_images: Mutex<HashMap<(u64, u64), VecDeque<(String, Instant)>>>,
-    /// Pending video Play/Download triggers keyed by `(tab_id, tab_gen)`.
+    /// Pending video Play/Download or explicit agent `StartDownload` triggers keyed by `(tab_id, tab_gen)`.
     pending_video_downloads: Mutex<HashMap<(u64, u64), VecDeque<PendingVideoDownload>>>,
+    /// Pending `Referer` URLs recorded on `HostMsg::StartDownload` keyed by `tab_id` so
+    /// `TabResourceRequestHandler::on_before_resource_load` can attach a strict-origin-when-cross-origin
+    /// Referer header when `CefBrowserHost::StartDownload` sends an empty referrer.
+    pending_download_referers: Mutex<HashMap<u64, VecDeque<(String, String, Instant)>>>,
 }
 
 impl Downloads {
@@ -151,6 +159,7 @@ impl Downloads {
             pending_saves: Mutex::new(HashMap::new()),
             pending_save_images: Mutex::new(HashMap::new()),
             pending_video_downloads: Mutex::new(HashMap::new()),
+            pending_download_referers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -208,9 +217,8 @@ impl Downloads {
         matched
     }
 
-    /// Records an explicit video Play/Download action so the resulting download always routes
-    /// through the human save path (even on `agent_driven` tabs), preserves a clean `.mp4`
-    /// filename when Chromium suggests a generic name, and propagates `auto_open`.
+    /// Records an explicit video Play/Download or agent `StartDownload` trigger so `on_before_download`
+    /// preserves a clean filename hint and routes human video actions vs explicit agent downloads cleanly.
     pub fn mark_pending_video_download(
         &self,
         tab_id: u64,
@@ -218,6 +226,7 @@ impl Downloads {
         url: Option<&str>,
         filename: Option<String>,
         auto_open: bool,
+        agent_download: bool,
     ) {
         let now = Instant::now();
         let norm_url = url
@@ -238,7 +247,8 @@ impl Downloads {
         queue.push_back(PendingVideoDownload {
             url: norm_url,
             filename: clean_filename,
-            auto_open,
+            auto_open: !agent_download && auto_open,
+            agent_download,
             at: now,
         });
     }
@@ -249,7 +259,7 @@ impl Downloads {
         tab_gen: u64,
         orig_url: &str,
         url: &str,
-    ) -> Option<(Option<String>, bool)> {
+    ) -> Option<(Option<String>, bool, bool)> {
         let now = Instant::now();
         let orig = strip_url_fragment(orig_url);
         let cur = strip_url_fragment(url);
@@ -268,7 +278,52 @@ impl Downloads {
         if queue.is_empty() {
             map.remove(&(tab_id, tab_gen));
         }
-        matched.map(|e| (e.filename, e.auto_open))
+        matched.map(|e| (e.filename, e.auto_open, e.agent_download))
+    }
+
+    /// Records the tab's HTTP(S) page URL as a one-shot Referer hint for `HostMsg::StartDownload`
+    /// so `TabResourceRequestHandler::on_before_resource_load` can preserve `Referer` under
+    /// `strict-origin-when-cross-origin` when `CefBrowserHost::StartDownload` sends an empty referrer.
+    pub fn mark_pending_download_referer(&self, tab_id: u64, url: &str, referer: &str) {
+        let norm_url = strip_url_fragment(url.trim());
+        let ref_trimmed = referer.trim();
+        if norm_url.is_empty()
+            || ref_trimmed.is_empty()
+            || browser_policy::extension_origin(ref_trimmed)
+            || browser_policy::destination_origin(ref_trimmed).is_none()
+        {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self.pending_download_referers.lock().unwrap();
+        let queue = map.entry(tab_id).or_default();
+        while queue.front().is_some_and(|(_, _, at)| now.duration_since(*at) > SAVE_IMAGE_TTL) {
+            queue.pop_front();
+        }
+        if queue.len() >= MAX_PENDING_DOWNLOAD_REFERERS {
+            queue.pop_front();
+        }
+        queue.push_back((norm_url.to_owned(), ref_trimmed.to_owned(), now));
+    }
+
+    /// Consumes a matching pending download Referer hint for `(tab_id, url)`.
+    pub fn take_pending_download_referer(&self, tab_id: u64, url: &str) -> Option<String> {
+        let norm_url = strip_url_fragment(url.trim());
+        if norm_url.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut map = self.pending_download_referers.lock().unwrap();
+        let queue = map.get_mut(&tab_id)?;
+        while queue.front().is_some_and(|(_, _, at)| now.duration_since(*at) > SAVE_IMAGE_TTL) {
+            queue.pop_front();
+        }
+        let pos = queue.iter().position(|(u, _, _)| u == norm_url);
+        let matched = pos.and_then(|i| queue.remove(i)).map(|(_, r, _)| r);
+        if queue.is_empty() {
+            map.remove(&tab_id);
+        }
+        matched
     }
 
     /// Lazily creates `<isolated_base>/pid-<pid>` with lock + marker and `0o700` permissions.
@@ -430,6 +485,7 @@ impl Downloads {
             .retain(|&(tid, _), p| !(tid == tab_id && p.tab_gen == tab_gen));
         self.pending_save_images.lock().unwrap().remove(&(tab_id, tab_gen));
         self.pending_video_downloads.lock().unwrap().remove(&(tab_id, tab_gen));
+        self.pending_download_referers.lock().unwrap().remove(&tab_id);
         if let Some(dir) = &self.default_dir {
             let _ = std::fs::remove_dir(dir.join(tab_id.to_string()));
         }
@@ -444,6 +500,7 @@ impl Downloads {
         self.pending_saves.lock().unwrap().clear();
         self.pending_save_images.lock().unwrap().clear();
         self.pending_video_downloads.lock().unwrap().clear();
+        self.pending_download_referers.lock().unwrap().clear();
         self.user_saves.lock().unwrap().clear();
         let drained: Vec<String> = self
             .files
@@ -701,7 +758,7 @@ wrap_download_handler! {
             let is_save_image = self.downloads.take_pending_save_image(self.tab_id, self.tab_gen, &orig_url, &url);
             let video_hint = self.downloads.take_pending_video_download(self.tab_id, self.tab_gen, &orig_url, &url);
             let is_video_action = video_hint.is_some();
-            let (hint_filename, auto_open) = video_hint.unwrap_or((None, false));
+            let (hint_filename, auto_open, force_agent_download) = video_hint.unwrap_or((None, false, false));
             if let Some(hint) = hint_filename {
                 let lower = clean_name.to_ascii_lowercase();
                 let is_generic = lower == "file"
@@ -716,20 +773,7 @@ wrap_download_handler! {
                 }
             }
             if !clean_name.contains('.') {
-                let base_mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-                let ext = match base_mime.as_str() {
-                    "video/mp4" => Some("mp4"),
-                    "video/webm" => Some("webm"),
-                    "video/quicktime" => Some("mov"),
-                    "audio/mpeg" => Some("mp3"),
-                    "audio/mp4" => Some("m4a"),
-                    "image/png" => Some("png"),
-                    "image/jpeg" => Some("jpg"),
-                    "image/webp" => Some("webp"),
-                    "application/pdf" => Some("pdf"),
-                    _ => None,
-                };
-                if let Some(ext) = ext {
+                if let Some(ext) = extension_for_mime(&mime) {
                     clean_name = browser_policy::sanitize_download_name(&format!("{clean_name}.{ext}"));
                 }
             }
@@ -744,13 +788,17 @@ wrap_download_handler! {
                     .filter(|u| !u.is_empty())
             };
             // Official `policy.ts:166-177`: the agent owns a download only while it drives the tab;
-            // the person's own input reclaims it (`TabPrompts::user_reclaimed`).
-            let is_agent = self.prompts.agent_driven.load(Ordering::Acquire)
-                && !self.prompts.user_reclaimed.load(Ordering::Acquire);
+            // the person's own input reclaims it (`TabPrompts::user_reclaimed`). Explicit
+            // `HostMsg::StartDownload { agent_download: true }` overrides reclamation so Bot
+            // downloads always isolate into the agent staging directory.
+            let is_human_video_action = is_video_action && !force_agent_download;
+            let is_agent = force_agent_download
+                || (self.prompts.agent_driven.load(Ordering::Acquire)
+                    && !self.prompts.user_reclaimed.load(Ordering::Acquire));
 
-            // The person's downloads, right-click "Save image as…", and explicit video Play/Download
+            // The person's downloads, right-click "Save image as…", and human video Play/Download
             // triggers go through `DownloadSaveRequest` -> user's Downloads folder.
-            if !is_agent || is_save_image || is_video_action {
+            if (!is_agent || is_save_image || is_human_video_action) && !force_agent_download {
                 if !self.downloads.download_save_enabled() {
                     return 1;
                 }
@@ -811,6 +859,9 @@ wrap_download_handler! {
                 self.send(file);
                 1
             };
+            if dangerous {
+                return fail(file, "dangerous_blocked");
+            }
             if u64::try_from(item.total_bytes()).is_ok_and(|total| total > MAX_FILE_BYTES) {
                 return fail(file, "too_large");
             }
@@ -967,9 +1018,109 @@ impl TabDownloadHandler {
     }
 }
 
+fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    let base_mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    match base_mime.as_str() {
+        "video/mp4" => Some("mp4"),
+        "video/x-m4v" => Some("m4v"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/mp4" => Some("m4a"),
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "application/pdf" => Some("pdf"),
+        "application/zip" | "application/x-zip-compressed" => Some("zip"),
+        "application/json" => Some("json"),
+        "text/csv" => Some("csv"),
+        _ => None,
+    }
+}
+
 /// Chromium's interrupt reason, by its `DownloadInterruptReason` name in snake case.
 fn reason(reason: DownloadInterruptReason) -> String {
     let debug = format!("{:?}", reason.as_ref());
     let name = debug.rsplit("CEF_DOWNLOAD_INTERRUPT_REASON_").next().unwrap_or(&debug);
     name.to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_downloads() -> Arc<Downloads> {
+        let base = std::env::temp_dir().join(format!(
+            "fabushi-engine-dl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        Downloads::open(&DownloadRoots {
+            profile: base.join("profile"),
+            lasting_profile: base.join("profile"),
+            isolated_base: base.join("isolated"),
+        })
+    }
+
+    #[test]
+    fn extension_for_mime_covers_zip_json_csv_pdf_and_video() {
+        assert_eq!(extension_for_mime("video/mp4"), Some("mp4"));
+        assert_eq!(extension_for_mime("video/x-m4v"), Some("m4v"));
+        assert_eq!(extension_for_mime("application/zip"), Some("zip"));
+        assert_eq!(extension_for_mime("application/x-zip-compressed"), Some("zip"));
+        assert_eq!(extension_for_mime("application/json; charset=utf-8"), Some("json"));
+        assert_eq!(extension_for_mime("text/csv; charset=utf-8"), Some("csv"));
+        assert_eq!(extension_for_mime("application/pdf"), Some("pdf"));
+        assert_eq!(extension_for_mime("application/octet-stream"), None);
+    }
+
+    #[test]
+    fn pending_download_referer_tracks_and_consumes_once_and_rejects_extension_referers() {
+        let dl = test_downloads();
+        let target = "https://contribution.usercontent.google.com/download?id=123#frag";
+        dl.mark_pending_download_referer(7, target, "https://gemini.google.com/app/abc");
+        assert_eq!(
+            dl.take_pending_download_referer(7, "https://contribution.usercontent.google.com/download?id=123").as_deref(),
+            Some("https://gemini.google.com/app/abc")
+        );
+        // One-shot consumption
+        assert_eq!(
+            dl.take_pending_download_referer(7, "https://contribution.usercontent.google.com/download?id=123"),
+            None
+        );
+
+        // Extension and non-web referers are ignored.
+        dl.mark_pending_download_referer(7, target, "chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.html");
+        dl.mark_pending_download_referer(7, target, "file:///etc/passwd");
+        assert_eq!(
+            dl.take_pending_download_referer(7, "https://contribution.usercontent.google.com/download?id=123"),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_video_download_distinguishes_agent_download_from_human_auto_open() {
+        let dl = test_downloads();
+        let url = "https://contribution.usercontent.google.com/dl/project.zip";
+        dl.mark_pending_video_download(3, 1, Some(url), Some("project.zip".into()), true, true);
+        let (fname, auto_open, agent_dl) = dl
+            .take_pending_video_download(3, 1, url, url)
+            .expect("matched agent download");
+        assert_eq!(fname.as_deref(), Some("project.zip"));
+        assert!(!auto_open, "agent_download must force auto_open=false");
+        assert!(agent_dl);
+
+        let video_url = "https://contribution.usercontent.google.com/dl/clip.mp4";
+        dl.mark_pending_video_download(3, 1, Some(video_url), Some("clip.mp4".into()), true, false);
+        let (fname2, auto_open2, agent_dl2) = dl
+            .take_pending_video_download(3, 1, video_url, video_url)
+            .expect("matched human video download");
+        assert_eq!(fname2.as_deref(), Some("clip.mp4"));
+        assert!(auto_open2);
+        assert!(!agent_dl2);
+    }
 }

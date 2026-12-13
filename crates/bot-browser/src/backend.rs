@@ -1,8 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -1242,6 +1242,18 @@ pub trait BrowserSessionBackend: Send + Sync {
         )))
     }
 
+    /// Triggers an authenticated browser-context download for `url` (supporting `http(s):`,
+    /// `blob:`, and safe `data:` URLs under host download/origin policies).
+    async fn trigger_browser_download(
+        &self,
+        _url: &str,
+        _suggested_filename: Option<&str>,
+    ) -> Result<(), BotBrowserError> {
+        Err(BotBrowserError::Unsupported(
+            "trigger_browser_download is not supported by this backend".to_string(),
+        ))
+    }
+
     /// Waits for a newly opened child popup page target event.
     async fn wait_for_popup(&self, timeout_ms: u64) -> Result<PopupEvent, BotBrowserError> {
         let _ = timeout_ms;
@@ -1404,6 +1416,8 @@ pub struct CdpBrowserBackend {
     session_allowed_origins: Arc<parking_lot::RwLock<Vec<String>>>,
     sandbox: Arc<parking_lot::RwLock<Option<Arc<SessionSandbox>>>>,
     sandbox_download_configured: Arc<AtomicBool>,
+    last_action_started_ms: Arc<AtomicI64>,
+    consumed_download_paths: Arc<Mutex<HashSet<PathBuf>>>,
     host_facts: Arc<parking_lot::RwLock<Option<Arc<HostFactsCollector>>>>,
     ref_registry: Arc<Mutex<PageRefRegistry>>,
     last_mouse_pos: Arc<Mutex<(f64, f64)>>,
@@ -1424,6 +1438,8 @@ impl CdpBrowserBackend {
             session_allowed_origins: Arc::new(parking_lot::RwLock::new(Vec::new())),
             sandbox: Arc::new(parking_lot::RwLock::new(None)),
             sandbox_download_configured: Arc::new(AtomicBool::new(false)),
+            last_action_started_ms: Arc::new(AtomicI64::new(0)),
+            consumed_download_paths: Arc::new(Mutex::new(HashSet::new())),
             host_facts: Arc::new(parking_lot::RwLock::new(None)),
             ref_registry: Arc::new(Mutex::new(PageRefRegistry::new())),
             last_mouse_pos: Arc::new(Mutex::new((0.0, 0.0))),
@@ -1525,12 +1541,35 @@ impl CdpBrowserBackend {
                 None => host.unbind_tab_sandbox(tab_id),
             }
         }
+        let dl_dir = sandbox.as_ref().map(|sb| sb.downloads_dir());
         *self.sandbox.write() = sandbox;
         self.sandbox_download_configured.store(false, Ordering::Release);
+        // Eagerly configure Chrome CDP download behavior on bind so clicks triggered before
+        // `wait_for_download` already land inside `sandbox.downloads_dir()`.
+        if let Some(dir) = dl_dir {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let transport = Arc::clone(self.bridge.transport());
+                let configured = Arc::clone(&self.sandbox_download_configured);
+                handle.spawn(async move {
+                    if transport.configure_sandbox_download_dir(&dir).await.is_ok() {
+                        configured.store(true, Ordering::Release);
+                    }
+                });
+            }
+        }
     }
 
     pub fn sandbox(&self) -> Option<Arc<SessionSandbox>> {
         self.sandbox.read().clone()
+    }
+
+    pub(crate) fn mark_action_started(&self) {
+        self.last_action_started_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Release);
+    }
+
+    pub(crate) fn last_action_started_ms(&self) -> i64 {
+        self.last_action_started_ms.load(Ordering::Acquire)
     }
 
     pub fn with_host_facts(self, collector: Arc<HostFactsCollector>) -> Self {
@@ -1566,6 +1605,59 @@ impl CdpBrowserBackend {
         let policy_opt = self.origin_policy.read().clone();
         let allows = self.session_allowed_origins.read().clone();
         validate_and_canonicalize_navigation_url(url, policy_opt.as_ref(), &allows)
+    }
+
+    pub(crate) fn validate_and_canonicalize_download_target_url(
+        &self,
+        url: &str,
+        source_origin_url: Option<&str>,
+    ) -> Result<(String, Option<NormalizedOrigin>), BotBrowserError> {
+        let policy_opt = self.origin_policy.read().clone();
+        let allows = self.session_allowed_origins.read().clone();
+        validate_and_canonicalize_download_url(
+            url,
+            source_origin_url,
+            policy_opt.as_ref(),
+            &allows,
+        )
+    }
+
+    pub(crate) async fn validate_download_or_fetch_url(
+        &self,
+        target: &str,
+        cached_src: &mut Option<Option<String>>,
+    ) -> Result<(String, Option<NormalizedOrigin>), BotBrowserError> {
+        match self.validate_and_canonicalize_target_url(target) {
+            Ok(pair) => Ok(pair),
+            Err(err @ BotBrowserError::OriginApprovalRequired { .. })
+                if self.origin_policy().is_some() =>
+            {
+                let src = match cached_src {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let resolved = self
+                            .bridge
+                            .authoritative_main_frame_url()
+                            .await
+                            .ok()
+                            .filter(|u| {
+                                let t = u.trim();
+                                !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
+                            })
+                            .or_else(|| self.sandbox().and_then(|s| s.active_origin()))
+                            .or_else(|| self.host_facts().and_then(|f| f.current_origin()));
+                        *cached_src = Some(resolved.clone());
+                        resolved
+                    }
+                };
+                if src.is_some() {
+                    self.validate_and_canonicalize_download_target_url(target, src.as_deref())
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn record_blocked_if_facts(&self, attempted_url: &str, err: &BotBrowserError) {
@@ -2390,24 +2482,72 @@ impl CdpBrowserBackend {
         extract_eval_value(&res).and_then(Value::as_bool)
     }
 
-    /// Reads the viewport center `(vw / 2, vh / 2)` and current `(scrollX, scrollY)` for wheel
-    /// dispatch so `scroll()` targets the main viewport rather than a fixed top-left sidebar/header.
-    async fn read_viewport_center_and_scroll(&self) -> (f64, f64, Option<(f64, f64)>) {
-        let script = r#"(() => ({
-  vw: Number(window.innerWidth || document.documentElement.clientWidth || 0),
-  vh: Number(window.innerHeight || document.documentElement.clientHeight || 0),
-  sx: Number(window.scrollX || window.pageXOffset || 0),
-  sy: Number(window.scrollY || window.pageYOffset || 0)
-}))()"#;
+    /// Reads the viewport center `(vw / 2, vh / 2)` and current scroll offsets for BOTH `window`
+    /// and the composed-tree scrollable ancestor under viewport center (piercing open Shadow DOM),
+    /// so `scroll()` never double-scrolls inner SPA containers after a successful `mouseWheel`.
+    async fn read_viewport_center_and_scroll_state(
+        &self,
+    ) -> (f64, f64, Option<(f64, f64, f64, f64)>) {
+        let script = r#"(() => {
+  const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
+  const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
+  const sx = Number(window.scrollX || window.pageXOffset || 0);
+  const sy = Number(window.scrollY || window.pageYOffset || 0);
+  function deepElementFromPoint(x, y) {
+    let el = (typeof document.elementFromPoint === "function") ? document.elementFromPoint(x, y) : null;
+    let depth = 0;
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === "function" && depth < 12) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+      depth++;
+    }
+    return el;
+  }
+  function composedParent(el) {
+    if (!el) return null;
+    if (el.assignedSlot) return el.assignedSlot;
+    if (el.parentElement) return el.parentElement;
+    const r = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+    return r && r.nodeType === 11 ? r.host : null;
+  }
+  let sc = null;
+  let el = deepElementFromPoint(vw / 2, vh / 2);
+  let guard = 0;
+  while (el && el !== document.body && el !== document.documentElement && guard < 32) {
+    guard++;
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const st = win.getComputedStyle(el);
+      const canY = /^(auto|scroll|overlay)$/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1;
+      const canX = /^(auto|scroll|overlay)$/.test(st.overflowX) && el.scrollWidth > el.clientWidth + 1;
+      if (canY || canX) {
+        sc = el;
+        break;
+      }
+    } catch (_) {}
+    el = composedParent(el);
+  }
+  return {
+    vw,
+    vh,
+    sx,
+    sy,
+    csx: sc ? Number(sc.scrollLeft || 0) : 0,
+    csy: sc ? Number(sc.scrollTop || 0) : 0
+  };
+})()"#;
         if let Ok(res) = self.bridge.evaluate_script(script).await {
             if let Some(obj) = extract_eval_value(&res).and_then(Value::as_object) {
                 let vw = obj.get("vw").and_then(Value::as_f64).unwrap_or(0.0);
                 let vh = obj.get("vh").and_then(Value::as_f64).unwrap_or(0.0);
                 let sx = obj.get("sx").and_then(Value::as_f64).unwrap_or(0.0);
                 let sy = obj.get("sy").and_then(Value::as_f64).unwrap_or(0.0);
+                let csx = obj.get("csx").and_then(Value::as_f64).unwrap_or(0.0);
+                let csy = obj.get("csy").and_then(Value::as_f64).unwrap_or(0.0);
                 let cx = if vw.is_finite() && vw > 2.0 { vw / 2.0 } else { 320.0 };
                 let cy = if vh.is_finite() && vh > 2.0 { vh / 2.0 } else { 240.0 };
-                return (cx, cy, Some((sx, sy)));
+                return (cx, cy, Some((sx, sy, csx, csy)));
             }
         }
         (320.0, 240.0, None)
@@ -2476,6 +2616,10 @@ const WAIT_FOR_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WAIT_FOR_TRANSIENT_CDP_BACKOFF: Duration = Duration::from_millis(25);
 const MAX_CONSECUTIVE_TRANSIENT_CDP_RETRIES: u32 = 20;
 
+fn is_transient_input_target_changed_error(err: &BotBrowserError) -> bool {
+    matches!(err, BotBrowserError::Cdp(msg) if msg.contains("Input target changed"))
+}
+
 fn is_transient_navigation_cdp_error(err: &BotBrowserError) -> bool {
     let BotBrowserError::Cdp(msg) = err else {
         return false;
@@ -2511,6 +2655,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
     async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
         let started = Instant::now();
+        self.mark_action_started();
         let (canonical_url, origin_opt) = match self.validate_and_canonicalize_target_url(url) {
             Ok(pair) => pair,
             Err(e) => {
@@ -2966,6 +3111,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         options: &ClickOptions,
     ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
+        self.mark_action_started();
+        if self.sandbox().is_some() && !self.sandbox_download_configured.load(Ordering::Acquire) {
+            let _ = self.configure_sandbox_download_dir().await;
+        }
         let label = locator.display_label();
         if options.button == PointerButton::Middle {
             let err = BotBrowserError::PermissionDenied(
@@ -3100,13 +3249,75 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                             Err(timeout_err)
                         }
                     }
+                    Err(err) if is_transient_input_target_changed_error(&err) => {
+                        // Bounded 1x safe retry when InputGuard rejects a transient SPA hover/layout
+                        // shift; re-resolves coordinates and still dispatches through InputGuard.
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let (retry_cx, retry_cy) =
+                            match self.resolve_locator_internal(locator, false, false).await {
+                                Ok(r2) => {
+                                    let r2_rect = r2.rect.as_ref();
+                                    match (options.position, r2_rect) {
+                                        (Some(pos), Some(r)) => (r.x + pos.x, r.y + pos.y),
+                                        _ => (
+                                            r2.center_x.unwrap_or_else(|| {
+                                                r2_rect.map_or(cx, |r| r.x + r.width / 2.0)
+                                            }),
+                                            r2.center_y.unwrap_or_else(|| {
+                                                r2_rect.map_or(cy, |r| r.y + r.height / 2.0)
+                                            }),
+                                        ),
+                                    }
+                                }
+                                Err(_) => (cx, cy),
+                            };
+                        clicked_x = Some(retry_cx);
+                        clicked_y = Some(retry_cy);
+                        *self.last_mouse_pos.lock() = (retry_cx, retry_cy);
+                        self.bridge
+                            .click_coords(retry_cx, retry_cy)
+                            .await
+                            .map(|_| ())
+                    }
                     Err(other) => Err(other),
                 }
             } else {
-                self.bridge
+                match self
+                    .bridge
                     .click_coords_with_options(cx, cy, options)
                     .await
-                    .map(|_| ())
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_transient_input_target_changed_error(&err) => {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let (retry_cx, retry_cy) =
+                            match self.resolve_locator_internal(locator, false, false).await {
+                                Ok(r2) => {
+                                    let r2_rect = r2.rect.as_ref();
+                                    match (options.position, r2_rect) {
+                                        (Some(pos), Some(r)) => (r.x + pos.x, r.y + pos.y),
+                                        _ => (
+                                            r2.center_x.unwrap_or_else(|| {
+                                                r2_rect.map_or(cx, |r| r.x + r.width / 2.0)
+                                            }),
+                                            r2.center_y.unwrap_or_else(|| {
+                                                r2_rect.map_or(cy, |r| r.y + r.height / 2.0)
+                                            }),
+                                        ),
+                                    }
+                                }
+                                Err(_) => (cx, cy),
+                            };
+                        clicked_x = Some(retry_cx);
+                        clicked_y = Some(retry_cy);
+                        *self.last_mouse_pos.lock() = (retry_cx, retry_cy);
+                        self.bridge
+                            .click_coords_with_options(retry_cx, retry_cy, options)
+                            .await
+                            .map(|_| ())
+                    }
+                    Err(other) => Err(other),
+                }
             }
         } else if !options.force
             && resolved
@@ -3721,7 +3932,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
         let is_real = self.bridge.transport().is_real_browser_transport();
         let (wheel_x, wheel_y, before_scroll) = if is_real {
-            self.read_viewport_center_and_scroll().await
+            self.read_viewport_center_and_scroll_state().await
         } else {
             (320.0, 240.0, None)
         };
@@ -3741,26 +3952,49 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
         let res = match wheel_res {
             Ok(()) => {
-                // On real browsers, if wheel at viewport center caused zero window scroll delta
-                // (e.g., overlay or inner container), try scrolling the largest scrollable container
-                // under the viewport center or `window.scrollBy`.
+                // On real browsers, check BOTH window scroll offsets AND the composed-tree
+                // scrollable ancestor under viewport center so inner SPA scrollers (Gemini/Slack/
+                // WeChat MP) are never double-scrolled after a successful wheel dispatch.
                 if is_real && (delta_x.abs() >= 1.0 || delta_y.abs() >= 1.0) {
-                    if let Some((bx, by)) = before_scroll {
-                        let (_, _, after_scroll) = self.read_viewport_center_and_scroll().await;
-                        let moved = after_scroll.is_some_and(|(ax, ay)| {
-                            (ax - bx).abs() >= 1.0 || (ay - by).abs() >= 1.0
+                    if let Some((bx, by, bcx, bcy)) = before_scroll {
+                        let (_, _, after_scroll) =
+                            self.read_viewport_center_and_scroll_state().await;
+                        let moved = after_scroll.is_some_and(|(ax, ay, acx, acy)| {
+                            (ax - bx).abs() >= 1.0
+                                || (ay - by).abs() >= 1.0
+                                || (acx - bcx).abs() >= 1.0
+                                || (acy - bcy).abs() >= 1.0
                         });
                         if !moved {
                             let fallback_js = format!(
                                 r#"(() => {{
   const dx = {delta_x}, dy = {delta_y};
   const vw = Number(window.innerWidth || 0), vh = Number(window.innerHeight || 0);
-  let el = (typeof document.elementFromPoint === "function") ? document.elementFromPoint(vw / 2, vh / 2) : null;
+  function deepElementFromPoint(x, y) {{
+    let el = (typeof document.elementFromPoint === "function") ? document.elementFromPoint(x, y) : null;
+    let depth = 0;
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === "function" && depth < 12) {{
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+      depth++;
+    }}
+    return el;
+  }}
+  function composedParent(el) {{
+    if (!el) return null;
+    if (el.assignedSlot) return el.assignedSlot;
+    if (el.parentElement) return el.parentElement;
+    const r = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+    return r && r.nodeType === 11 ? r.host : null;
+  }}
+  let el = deepElementFromPoint(vw / 2, vh / 2);
   let guard = 0;
-  while (el && el !== document.body && el !== document.documentElement && guard < 24) {{
+  while (el && el !== document.body && el !== document.documentElement && guard < 32) {{
     guard++;
     try {{
-      const st = window.getComputedStyle(el);
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const st = win.getComputedStyle(el);
       const canY = Math.abs(dy) >= 1 && /^(auto|scroll|overlay)$/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1;
       const canX = Math.abs(dx) >= 1 && /^(auto|scroll|overlay)$/.test(st.overflowX) && el.scrollWidth > el.clientWidth + 1;
       if (canY || canX) {{
@@ -3769,7 +4003,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         if (Math.abs(el.scrollTop - prevY) >= 1 || Math.abs(el.scrollLeft - prevX) >= 1) return true;
       }}
     }} catch (_) {{}}
-    el = el.parentElement;
+    el = composedParent(el);
   }}
   window.scrollBy(dx, dy);
   return true;
@@ -5021,7 +5255,11 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         const MAX_PAGE_FETCH_BODY_BYTES: usize = 64 * 1024;
         let started = Instant::now();
 
-        let (canonical_url, _) = match self.validate_and_canonicalize_target_url(url) {
+        let mut cached_source_origin: Option<Option<String>> = None;
+        let (canonical_url, _) = match self
+            .validate_download_or_fetch_url(url, &mut cached_source_origin)
+            .await
+        {
             Ok(pair) => pair,
             Err(err) => {
                 self.record_blocked_if_facts(url, &err);
@@ -5126,7 +5364,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             raw_resp.url.trim().to_string()
         };
         if final_url != canonical_url {
-            if let Err(err) = self.validate_and_canonicalize_target_url(&final_url) {
+            if let Err(err) = self
+                .validate_download_or_fetch_url(&final_url, &mut cached_source_origin)
+                .await
+            {
                 self.record_blocked_if_facts(&final_url, &err);
                 self.record_op("page_fetch", &final_url, started, false, Some(err.to_string()));
                 return Err(err);
@@ -5169,6 +5410,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         options: &ClickOptions,
     ) -> Result<ActionOutcome, BotBrowserError> {
         let started = Instant::now();
+        self.mark_action_started();
+        if self.sandbox().is_some() && !self.sandbox_download_configured.load(Ordering::Acquire) {
+            let _ = self.configure_sandbox_download_dir().await;
+        }
         let label = format!("({x:.1},{y:.1})");
         if !x.is_finite() || !y.is_finite() {
             let err = BotBrowserError::Cdp(format!(
@@ -6048,17 +6293,77 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         if !self.sandbox_download_configured.load(Ordering::Acquire) {
             let _ = self.configure_sandbox_download_dir().await;
         }
-        let seen_guids: std::collections::HashSet<String> = self
+        let call_started_ms = Utc::now().timestamp_millis();
+        let last_action_ms = self.last_action_started_ms();
+        let recent_cutoff_ms = if last_action_ms > 0
+            && call_started_ms.saturating_sub(last_action_ms) <= 15_000
+        {
+            last_action_ms.saturating_sub(500)
+        } else {
+            call_started_ms.saturating_sub(3_000)
+        };
+        let baseline_paths: HashSet<PathBuf> = {
+            let consumed = self.consumed_download_paths.lock();
+            sandbox
+                .downloads()
+                .into_iter()
+                .filter(|rec| {
+                    consumed.contains(&rec.sandbox_path)
+                        || rec.downloaded_at_ms < recent_cutoff_ms
+                })
+                .map(|rec| rec.sandbox_path)
+                .collect()
+        };
+        let seen_failed_guids: HashSet<String> = self
             .bridge
             .recent_download_events()
             .into_iter()
-            .filter(|ev| ev.state == "canceled")
+            .filter(|ev| matches!(ev.state.as_str(), "canceled" | "failed" | "interrupted"))
             .map(|ev| ev.guid)
             .collect();
-        let deadline = tokio::time::Instant::now()
-            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+        let mut last_progress_bytes: HashMap<String, u64> = HashMap::new();
+        let base_timeout = Duration::from_millis(timeout_ms.max(1));
+        let now_tok = tokio::time::Instant::now();
+        let hard_deadline = now_tok
+            + Duration::from_millis(
+                timeout_ms
+                    .max(1)
+                    .saturating_mul(4)
+                    .clamp(timeout_ms.max(1), 600_000),
+            );
+        let mut stall_deadline = now_tok + base_timeout;
 
         loop {
+            // 1. Check `sandbox.downloads()` for newly recorded entries (immediately catches CEF
+            //    `isolate_agent_download_to_sandbox` and Chrome CDP post-action ingest!).
+            let newly_recorded = {
+                let consumed = self.consumed_download_paths.lock();
+                sandbox
+                    .downloads()
+                    .into_iter()
+                    .rev()
+                    .find(|rec| {
+                        !baseline_paths.contains(&rec.sandbox_path)
+                            && !consumed.contains(&rec.sandbox_path)
+                    })
+            };
+            if let Some(record) = newly_recorded {
+                self.consumed_download_paths
+                    .lock()
+                    .insert(record.sandbox_path.clone());
+                if let Some(facts) = self.host_facts() {
+                    facts.record_download(record.clone());
+                }
+                self.record_op(
+                    "wait_for_download",
+                    &record.file_name,
+                    started,
+                    true,
+                    None,
+                );
+                return Ok(record);
+            }
+
             let source_origin = self
                 .current_url()
                 .await
@@ -6068,28 +6373,46 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 .or_else(|| sandbox.active_origin());
 
             let cdp_events = self.bridge.recent_download_events();
-            let has_in_progress = cdp_events.iter().any(|ev| ev.state == "inProgress");
-            if let Some(canceled) = cdp_events
-                .iter()
-                .find(|ev| ev.state == "canceled" && !seen_guids.contains(&ev.guid))
-            {
+            let mut has_in_progress = false;
+            let mut progress_advanced = false;
+            for ev in &cdp_events {
+                if ev.state == "inProgress" {
+                    has_in_progress = true;
+                    let prev = last_progress_bytes.get(&ev.guid).copied().unwrap_or(0);
+                    if ev.received_bytes > prev {
+                        last_progress_bytes.insert(ev.guid.clone(), ev.received_bytes);
+                        progress_advanced = true;
+                    }
+                }
+            }
+            if progress_advanced {
+                stall_deadline = (tokio::time::Instant::now() + base_timeout).min(hard_deadline);
+            }
+
+            if let Some(failed) = cdp_events.iter().find(|ev| {
+                matches!(ev.state.as_str(), "canceled" | "failed" | "interrupted")
+                    && !seen_failed_guids.contains(&ev.guid)
+            }) {
+                let name = if failed.suggested_filename.trim().is_empty() {
+                    failed.guid.as_str()
+                } else {
+                    failed.suggested_filename.as_str()
+                };
                 let err = BotBrowserError::Cdp(format!(
-                    "download '{}' was canceled",
-                    canceled.suggested_filename
+                    "download '{}' {} (received {} bytes)",
+                    name, failed.state, failed.received_bytes
                 ));
-                self.record_op(
-                    "wait_for_download",
-                    &canceled.suggested_filename,
-                    started,
-                    false,
-                    Some(err.to_string()),
-                );
+                self.record_op("wait_for_download", name, started, false, Some(err.to_string()));
                 return Err(err);
             }
 
+            // 2. Also ingest any files landed directly in `sandbox.downloads_dir()` (Chrome CDP).
             if !has_in_progress {
                 if let Ok(records) = sandbox.ingest_downloads_dir(source_origin.as_deref()) {
                     if let Some(record) = records.into_iter().next() {
+                        self.consumed_download_paths
+                            .lock()
+                            .insert(record.sandbox_path.clone());
                         if let Some(facts) = self.host_facts() {
                             facts.record_download(record.clone());
                         }
@@ -6105,7 +6428,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 }
             }
 
-            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            if tokio::time::Instant::now() >= stall_deadline {
                 let err = BotBrowserError::SidecarTimeout {
                     method: "wait_for_download".to_string(),
                     timeout_ms,
@@ -6114,6 +6437,155 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 return Err(err);
             }
             tokio::time::sleep(WAIT_FOR_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn trigger_browser_download(
+        &self,
+        url: &str,
+        suggested_filename: Option<&str>,
+    ) -> Result<(), BotBrowserError> {
+        let started = Instant::now();
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            let err = BotBrowserError::OriginDenied {
+                code: "invalid_scheme_or_credentials".to_string(),
+                reason: "trigger_browser_download requires a non-empty URL".to_string(),
+            };
+            self.record_op("trigger_browser_download", url, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        if let Some(name) = suggested_filename.map(str::trim).filter(|s| !s.is_empty()) {
+            if browser_policy::is_dangerous_download(name, "") {
+                let err = BotBrowserError::PermissionDenied(format!(
+                    "trigger_browser_download refused dangerous filename '{name}'"
+                ));
+                self.record_op("trigger_browser_download", name, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+        }
+        if !browser_policy::download_url_allowed(trimmed) {
+            let err = BotBrowserError::OriginDenied {
+                code: "invalid_scheme_or_credentials".to_string(),
+                reason: "download URL scheme or credentials are not permitted".to_string(),
+            };
+            self.record_blocked_if_facts(trimmed, &err);
+            self.record_op("trigger_browser_download", trimmed, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        if is_unsafe_data_download_url(trimmed) {
+            let err = BotBrowserError::PermissionDenied(
+                "trigger_browser_download refused executable/HTML/script data: URL".to_string(),
+            );
+            self.record_op("trigger_browser_download", "data:", started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        if self.sandbox().is_some() && !self.sandbox_download_configured.load(Ordering::Acquire) {
+            let _ = self.configure_sandbox_download_dir().await;
+        }
+        self.mark_action_started();
+
+        let lower = trimmed.to_ascii_lowercase();
+        let target_url = if lower.starts_with("blob:") {
+            let inner = &trimmed[5..];
+            if !inner.to_ascii_lowercase().starts_with("null/") {
+                let mut cached_src = None;
+                if let Err(err) = self
+                    .validate_download_or_fetch_url(inner, &mut cached_src)
+                    .await
+                {
+                    self.record_blocked_if_facts(inner, &err);
+                    self.record_op(
+                        "trigger_browser_download",
+                        trimmed,
+                        started,
+                        false,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            }
+            trimmed.to_string()
+        } else if lower.starts_with("data:") {
+            trimmed.to_string()
+        } else {
+            let mut cached_src = None;
+            let (canon, _) = match self
+                .validate_download_or_fetch_url(trimmed, &mut cached_src)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.record_blocked_if_facts(trimmed, &err);
+                    self.record_op(
+                        "trigger_browser_download",
+                        trimmed,
+                        started,
+                        false,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            };
+            if canon.eq_ignore_ascii_case("about:blank") {
+                let err = BotBrowserError::OriginDenied {
+                    code: "invalid_scheme_or_credentials".to_string(),
+                    reason: "trigger_browser_download cannot download about:blank".to_string(),
+                };
+                self.record_op("trigger_browser_download", trimmed, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+            if self.bridge.transport().is_real_browser_transport() {
+                let policy_opt = self.origin_policy();
+                if let Err(err) = validate_navigation_dns_ips_with_offline_opt_in(
+                    &canon,
+                    policy_opt.as_ref(),
+                    self.effective_allow_offline_dns(),
+                )
+                .await
+                {
+                    self.record_blocked_if_facts(&canon, &err);
+                    self.record_op(
+                        "trigger_browser_download",
+                        &canon,
+                        started,
+                        false,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            }
+            canon
+        };
+
+        let script = build_in_page_download_trigger_js(&target_url, suggested_filename)?;
+        let eval_res = self
+            .bridge
+            .send_guarded_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "returnByValue": true
+                }),
+            )
+            .await;
+        match eval_res {
+            Ok(val) => {
+                check_eval_exception(&val, "trigger_browser_download")?;
+                self.record_op("trigger_browser_download", &target_url, started, true, None);
+                Ok(())
+            }
+            Err(err) => {
+                self.record_op(
+                    "trigger_browser_download",
+                    &target_url,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                Err(err)
+            }
         }
     }
 
@@ -8408,6 +8880,231 @@ pub fn validate_and_canonicalize_navigation_url(
     }
 }
 
+pub(crate) fn is_unsafe_data_download_url(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("data:") else {
+        return false;
+    };
+    let header = rest.split(',').next().unwrap_or("");
+    let mime = header.split(';').next().unwrap_or("").trim();
+    if mime.is_empty() {
+        return false;
+    }
+    browser_policy::is_dangerous_download_mime(mime)
+        || matches!(
+            mime,
+            "text/html"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+                | "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+        )
+}
+
+fn build_in_page_download_trigger_js(
+    url: &str,
+    suggested_filename: Option<&str>,
+) -> Result<String, BotBrowserError> {
+    let url_json = serde_json::to_string(url)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing download url: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let clean_name = suggested_filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let name_json = serde_json::to_string(clean_name)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing download filename: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    Ok(format!(
+        r####"(() => {{
+  const dlUrl = {url_json};
+  const dlName = {name_json};
+  const a = document.createElement("a");
+  a.href = dlUrl;
+  a.setAttribute("download", dlName);
+  a.rel = "noopener noreferrer";
+  a.style.display = "none";
+  const host = document.body || document.documentElement;
+  if (!host) return false;
+  host.appendChild(a);
+  try {{ a.click(); }} finally {{
+    setTimeout(() => {{ try {{ a.remove(); }} catch (_) {{}} }}, 100);
+  }}
+  return true;
+}})()"####
+    ))
+}
+
+fn evaluate_single_download_url_policy(
+    candidate: &str,
+    source_origin_url: Option<&str>,
+    config: &browser_policy::OriginPolicyConfig,
+    session_allowed_origins: &[String],
+) -> Result<Option<NormalizedOrigin>, BotBrowserError> {
+    let trimmed = candidate.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(None);
+    }
+
+    if browser_policy::extension_origin(trimmed) {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::ExtensionOrigin).to_string(),
+            reason: browser_policy::extension_page_refusal(trimmed),
+        });
+    }
+
+    if let Some(refusal) = browser_policy::frame_guard(trimmed, true, &[]) {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+                .to_string(),
+            reason: refusal.agent_message(false).to_string(),
+        });
+    }
+
+    match browser_policy::evaluate_download_origin_policy(
+        trimmed,
+        source_origin_url,
+        config,
+        session_allowed_origins,
+    ) {
+        browser_policy::OriginDecision::Allow { .. } => {
+            let parsed = NormalizedOrigin::parse(trimmed)?;
+            Ok(Some(parsed))
+        }
+        browser_policy::OriginDecision::NeedsApproval {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        } => Err(BotBrowserError::OriginApprovalRequired {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        }),
+        browser_policy::OriginDecision::Deny { code, reason } => {
+            Err(BotBrowserError::OriginDenied {
+                code: origin_deny_code_str(code).to_string(),
+                reason,
+            })
+        }
+    }
+}
+
+fn evaluate_download_url_policy(
+    url: &str,
+    source_origin_url: Option<&str>,
+    config: &browser_policy::OriginPolicyConfig,
+    session_allowed_origins: &[String],
+) -> Result<Option<NormalizedOrigin>, BotBrowserError> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(None);
+    }
+
+    let raw_res = evaluate_single_download_url_policy(
+        trimmed,
+        source_origin_url,
+        config,
+        session_allowed_origins,
+    );
+    let canonical_url = match canonicalize_navigation_url(trimmed) {
+        Ok(canon) => canon,
+        Err(canon_err) => {
+            return match raw_res {
+                Err(raw_err @ BotBrowserError::OriginDenied { .. }) => Err(raw_err),
+                _ => Err(canon_err),
+            };
+        }
+    };
+    let canon_res = evaluate_single_download_url_policy(
+        &canonical_url,
+        source_origin_url,
+        config,
+        session_allowed_origins,
+    );
+
+    // Combine raw and canonical decisions strictly: Deny > NeedsApproval > Allow.
+    match (raw_res, canon_res) {
+        (Err(e @ BotBrowserError::OriginDenied { .. }), _) => Err(e),
+        (_, Err(e @ BotBrowserError::OriginDenied { .. })) => Err(e),
+        (
+            Err(BotBrowserError::OriginApprovalRequired {
+                display_warning: raw_warn,
+                ..
+            }),
+            Err(BotBrowserError::OriginApprovalRequired {
+                origin,
+                host,
+                is_loopback,
+                display_warning: canon_warn,
+            }),
+        ) => Err(BotBrowserError::OriginApprovalRequired {
+            origin,
+            host,
+            is_loopback,
+            display_warning: raw_warn.or(canon_warn),
+        }),
+        (Err(e @ BotBrowserError::OriginApprovalRequired { .. }), Ok(_)) => Err(e),
+        (Ok(_), Err(e @ BotBrowserError::OriginApprovalRequired { .. })) => Err(e),
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        (Ok(_), Ok(canon_origin)) => Ok(canon_origin),
+    }
+}
+
+/// Validates and canonicalizes a download / fetch target URL, consulting
+/// [`browser_policy::evaluate_download_origin_policy`] so companion download hosts (e.g.
+/// `contribution.usercontent.google.com` from an approved `gemini.google.com` page) succeed while
+/// preserving all SSRF, blocklist, credential, and extension hard blocks.
+pub(crate) fn validate_and_canonicalize_download_url(
+    url: &str,
+    source_origin_url: Option<&str>,
+    config: Option<&browser_policy::OriginPolicyConfig>,
+    session_allowed_origins: &[String],
+) -> Result<(String, Option<NormalizedOrigin>), BotBrowserError> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(("about:blank".to_string(), None));
+    }
+
+    let policy_owned;
+    let (policy_ref, allows_ref, allow_approval_passthrough) = match config {
+        Some(cfg) => (cfg, session_allowed_origins, false),
+        None => {
+            policy_owned = browser_policy::OriginPolicyConfig::default();
+            (&policy_owned, &[][..], true)
+        }
+    };
+
+    let policy_outcome =
+        evaluate_download_url_policy(trimmed, source_origin_url, policy_ref, allows_ref);
+    let canonical_url = match canonicalize_navigation_url(trimmed) {
+        Ok(canon) => canon,
+        Err(canon_err) => {
+            return match policy_outcome {
+                Err(raw_err @ BotBrowserError::OriginDenied { .. }) => Err(raw_err),
+                _ => Err(canon_err),
+            };
+        }
+    };
+
+    match policy_outcome {
+        Ok(origin_opt) => Ok((canonical_url, origin_opt)),
+        Err(BotBrowserError::OriginApprovalRequired { origin, .. })
+            if allow_approval_passthrough =>
+        {
+            let parsed = NormalizedOrigin::parse(&origin)
+                .or_else(|_| NormalizedOrigin::parse(&canonical_url))?;
+            Ok((canonical_url, Some(parsed)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 static DESKTOP_TUN_FAKE_IP_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// Enables or disables tolerating RFC 2544 `198.18.0.0/15` TUN Fake-IP DNS answers for public
@@ -10670,6 +11367,152 @@ mod native_viewport_tests {
 
         host.shutdown();
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn download_origin_policy_allows_companion_hosts_and_preserves_blocklist_and_ssrf() {
+        let policy = browser_policy::OriginPolicyConfig {
+            allowlist: vec!["gemini.google.com".to_string()],
+            blocklist: vec!["evil.usercontent.google.com".to_string()],
+            ..Default::default()
+        };
+
+        // Companion download host from approved `gemini.google.com` is permitted.
+        let allowed = validate_and_canonicalize_download_url(
+            "https://contribution.usercontent.google.com/dl/video.mp4",
+            Some("https://gemini.google.com/app"),
+            Some(&policy),
+            &[],
+        )
+        .expect("companion host for approved google.com origin must be allowed");
+        assert_eq!(
+            allowed.0,
+            "https://contribution.usercontent.google.com/dl/video.mp4"
+        );
+
+        // Explicit blocklist MUST still deny even for a companion host!
+        let blocked = validate_and_canonicalize_download_url(
+            "https://evil.usercontent.google.com/dl/video.mp4",
+            Some("https://gemini.google.com/app"),
+            Some(&policy),
+            &[],
+        )
+        .expect_err("blocklist must always take precedence over companion host matching");
+        assert!(matches!(
+            blocked,
+            BotBrowserError::OriginDenied { ref code, .. } if code == "explicit_blocklist"
+        ));
+
+        // IMDS / SSRF MUST still deny!
+        let ssrf = validate_and_canonicalize_download_url(
+            "http://169.254.169.254/latest/meta-data/",
+            Some("https://gemini.google.com/app"),
+            Some(&policy),
+            &[],
+        )
+        .expect_err("SSRF IMDS must always be denied");
+        assert!(matches!(
+            ssrf,
+            BotBrowserError::OriginDenied { ref code, .. } if code == "private_or_metadata_network"
+        ));
+
+        // Unrelated third-party host still requires approval!
+        let third_party = validate_and_canonicalize_download_url(
+            "https://unapproved.attacker.org/file.zip",
+            Some("https://gemini.google.com/app"),
+            Some(&policy),
+            &[],
+        )
+        .expect_err("unrelated third-party host must still require approval");
+        assert!(matches!(
+            third_party,
+            BotBrowserError::OriginApprovalRequired { ref host, .. }
+                if host == "unapproved.attacker.org"
+        ));
+    }
+
+    #[test]
+    fn unsafe_data_download_url_and_input_guard_helpers_classify_accurately() {
+        assert!(is_unsafe_data_download_url("data:text/html;base64,PGh0bWw+"));
+        assert!(is_unsafe_data_download_url("data:image/svg+xml,<svg/>"));
+        assert!(is_unsafe_data_download_url(
+            "data:application/x-apple-diskimage;base64,AAAA"
+        ));
+        assert!(!is_unsafe_data_download_url("data:video/mp4;base64,AAAA"));
+        assert!(!is_unsafe_data_download_url(
+            "data:application/zip;base64,UEsDBA=="
+        ));
+
+        assert!(is_transient_input_target_changed_error(
+            &BotBrowserError::Cdp(
+                "CEF CDP Input.dispatchMouseEvent: Input target changed or could not be verified."
+                    .to_string()
+            )
+        ));
+        assert!(!is_transient_input_target_changed_error(
+            &BotBrowserError::Cdp("CEF CDP DOM.querySelector: node not found".to_string())
+        ));
+    }
+
+    #[tokio::test]
+    async fn cdp_trigger_browser_download_enforces_policy_and_triggers_in_page_anchor() {
+        let transport = Arc::new(RecordingCdpTransport::new());
+        let policy = browser_policy::OriginPolicyConfig {
+            allowlist: vec!["gemini.google.com".to_string()],
+            ..Default::default()
+        };
+        let backend = CdpBrowserBackend::new_mock(transport.clone()).with_origin_policy(policy);
+
+        // Dangerous filename, disallowed schemes, and unsafe data: HTML must be blocked before CDP.
+        assert!(
+            backend
+                .trigger_browser_download("https://gemini.google.com/a.dmg", Some("a.dmg"))
+                .await
+                .is_err()
+        );
+        assert!(
+            backend
+                .trigger_browser_download("javascript:alert(1)", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            backend
+                .trigger_browser_download("file:///etc/passwd", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            backend
+                .trigger_browser_download("data:text/html;base64,PGh0bWw+", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            transport.calls.lock().unwrap().is_empty(),
+            "rejected download triggers must never dispatch CDP Runtime.evaluate"
+        );
+
+        // Allowed blob: and safe data: downloads dispatch Runtime.evaluate without forbidden userGesture.
+        backend
+            .trigger_browser_download(
+                "blob:https://gemini.google.com/550e8400-e29b-41d4-a716-446655440000",
+                Some("project.zip"),
+            )
+            .await
+            .expect("allowed blob download must succeed");
+        backend
+            .trigger_browser_download("data:application/zip;base64,UEsDBA==", Some("a.zip"))
+            .await
+            .expect("safe data:zip download must succeed");
+
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "Runtime.evaluate");
+        assert_eq!(calls[0].1.get("returnByValue").and_then(Value::as_bool), Some(true));
+        assert!(calls[0].1.get("userGesture").is_none());
+        let expr = calls[0].1.get("expression").and_then(Value::as_str).unwrap_or("");
+        assert!(expr.contains("project.zip") && expr.contains("blob:https://gemini.google.com/"));
     }
 }
 

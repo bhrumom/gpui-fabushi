@@ -237,10 +237,12 @@ impl Default for BrowserSyncPreferences {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserPreferences {
     /// Preferred built-in browser rendering engine:
-    /// - `"auto"` (default): macOS Native WebKit (`WKWebView`, hardware H.264/HEVC/AAC; third-party
-    ///   iCloud Passkeys require Apple's restricted browser entitlement and fail fast to fallback),
-    ///   Windows/Linux standalone CEF 156 Chromium engine.
-    /// - `"wkwebview"`: macOS Native WebKit (`WKWebView`).
+    /// - `"auto"` (default): standalone CEF 156 Chromium sidecar engine across macOS/Windows/Linux
+    ///   (temporarily falls back to macOS Native `WKWebView` before CEF finishes installing, and
+    ///   seamlessly switches non-fingerprint macOS tabs to `WKWebView` for hardware H.264/HEVC/AAC
+    ///   video playback when needed).
+    /// - `"wkwebview"`: macOS Native WebKit (`WKWebView`, hardware H.264/HEVC/AAC; third-party
+    ///   iCloud Passkeys require Apple's restricted browser entitlement and fail fast to fallback).
     /// - `"cef"`: standalone CEF 156 Chromium sidecar engine.
     #[serde(default = "default_preferred_browser_engine")]
     pub preferred_engine: String,
@@ -298,15 +300,18 @@ impl Default for BrowserPreferences {
 }
 
 impl BrowserPreferences {
-    /// Resolves the normalized engine identifier for the current platform (`"wkwebview"` or `"cef"`).
+    /// Resolves the normalized engine identifier for the current platform (`"wkwebview"` or `"cef"`),
+    /// matching [`crate::views::browser::BrowserEngineKind::from_preference_with_cef_available`]
+    /// when CEF is available (`"auto"` selects `"cef"` across all platforms; explicit
+    /// `"wkwebview"`/`"webkit"`/`"safari"` selects `"wkwebview"` on macOS).
     pub fn resolved_engine_id(&self) -> &'static str {
         let normalized = self.preferred_engine.trim().to_ascii_lowercase();
         #[cfg(target_os = "macos")]
         {
-            if normalized == "cef" || normalized == "chromium" {
-                "cef"
-            } else {
+            if matches!(normalized.as_str(), "wkwebview" | "webkit" | "safari") {
                 "wkwebview"
+            } else {
+                "cef"
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -316,7 +321,7 @@ impl BrowserPreferences {
         }
     }
 
-    /// Returns `true` when this platform should use macOS native `WKWebView` by preference.
+    /// Returns `true` when this platform explicitly prefers macOS native `WKWebView`.
     pub fn prefers_native_wkwebview(&self) -> bool {
         self.resolved_engine_id() == "wkwebview"
     }
@@ -787,17 +792,12 @@ mod browser_engine_preference_tests {
         let legacy_json = r#"{"open_links_in_builtin_browser":true,"default_search_engine":"google"}"#;
         let parsed: BrowserPreferences = serde_json::from_str(legacy_json).expect("legacy json");
         assert_eq!(parsed.preferred_engine, "auto");
-        if cfg!(target_os = "macos") {
-            assert_eq!(parsed.resolved_engine_id(), "wkwebview");
-            assert!(parsed.prefers_native_wkwebview());
-        } else {
-            assert_eq!(parsed.resolved_engine_id(), "cef");
-            assert!(!parsed.prefers_native_wkwebview());
-        }
+        assert_eq!(parsed.resolved_engine_id(), "cef");
+        assert!(!parsed.prefers_native_wkwebview());
     }
 
     #[test]
-    fn preferred_engine_respects_explicit_cef_override() {
+    fn preferred_engine_respects_explicit_cef_and_wkwebview_overrides() {
         let mut prefs = BrowserPreferences::default();
         prefs.preferred_engine = "cef".to_string();
         assert_eq!(prefs.resolved_engine_id(), "cef");
@@ -806,6 +806,17 @@ mod browser_engine_preference_tests {
         prefs.preferred_engine = "chromium".to_string();
         assert_eq!(prefs.resolved_engine_id(), "cef");
         assert!(!prefs.prefers_native_wkwebview());
+
+        for explicit_wk in ["wkwebview", "webkit", "safari"] {
+            prefs.preferred_engine = explicit_wk.to_string();
+            if cfg!(target_os = "macos") {
+                assert_eq!(prefs.resolved_engine_id(), "wkwebview");
+                assert!(prefs.prefers_native_wkwebview());
+            } else {
+                assert_eq!(prefs.resolved_engine_id(), "cef");
+                assert!(!prefs.prefers_native_wkwebview());
+            }
+        }
     }
 }
 

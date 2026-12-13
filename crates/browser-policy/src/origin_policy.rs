@@ -320,6 +320,319 @@ pub fn evaluate_origin_policy(
     }
 }
 
+/// Multi-part public suffixes whose registrable site requires three DNS labels (e.g. `bbc.co.uk`).
+const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
+    "com.cn", "org.cn", "net.cn", "gov.cn", "edu.cn", "ac.cn", "mil.cn",
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+    "com.br", "net.br", "org.br", "gov.br", "edu.br",
+    "com.hk", "org.hk", "net.hk", "gov.hk", "edu.hk", "idv.hk",
+    "com.tw", "org.tw", "net.tw", "gov.tw", "edu.tw", "idv.tw",
+    "com.sg", "org.sg", "net.sg", "gov.sg", "edu.sg",
+    "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr", "re.kr",
+    "co.in", "net.in", "org.in", "gen.in", "firm.in", "ind.in", "gov.in", "ac.in", "edu.in",
+    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+    "co.za", "org.za", "net.za", "gov.za", "ac.za",
+    "com.mx", "org.mx", "gob.mx", "edu.mx",
+    "com.my", "net.my", "org.my", "gov.my", "edu.my",
+    "com.ar", "com.tr", "com.ua", "com.vn", "co.id", "co.th", "co.il",
+];
+
+/// Shared multi-tenant hosting, PaaS, CDN, and user-content apex suffixes whose subdomains belong
+/// to independent tenants and must never share a registrable site or wildcard allowlist rule.
+const SHARED_MULTI_TENANT_APEXES: &[&str] = &[
+    "github.io",
+    "gitlab.io",
+    "bitbucket.io",
+    "githubusercontent.com",
+    "googleusercontent.com",
+    "googleapis.com",
+    "appspot.com",
+    "web.app",
+    "firebaseapp.com",
+    "pages.dev",
+    "workers.dev",
+    "r2.dev",
+    "vercel.app",
+    "netlify.app",
+    "cloudfront.net",
+    "amazonaws.com",
+    "azurewebsites.net",
+    "herokuapp.com",
+    "blogspot.com",
+    "wordpress.com",
+    "tumblr.com",
+    "fly.dev",
+    "render.com",
+    "onrender.com",
+    "railway.app",
+    "replit.app",
+    "glitch.me",
+    "surge.sh",
+    "deno.dev",
+    "hf.space",
+    "ngrok.io",
+    "ngrok-free.app",
+    "trycloudflare.com",
+    "myshopify.com",
+    "pythonanywhere.com",
+];
+
+/// Subdomains of otherwise single-party registrable sites that isolate untrusted user content
+/// (e.g. `contribution.usercontent.google.com` resolves `registrable_site` to `Some("google.com")`,
+/// while bare `usercontent.google.com` returns `None`, and neither can generate `*.google.com` or
+/// grant companion trust to sibling hosts).
+const SHARED_USERCONTENT_SUBDOMAINS: &[&str] = &["usercontent.google.com"];
+
+fn is_shared_multi_tenant_host(host: &str) -> bool {
+    SHARED_MULTI_TENANT_APEXES
+        .iter()
+        .any(|&suffix| host_matches_domain(host, suffix))
+        || SHARED_USERCONTENT_SUBDOMAINS
+            .iter()
+            .any(|&suffix| host_matches_domain(host, suffix))
+}
+
+/// Resolves a public DNS hostname to its registrable site (eTLD+1), normalizing trailing dots and
+/// ASCII case.
+///
+/// Returns `None` for IP literals (IPv4/IPv6/obfuscated), `localhost`, private/internal TLDs,
+/// single-label hosts, bare public suffixes (`co.uk`, `com.cn`, ...), and shared multi-tenant
+/// hosting suffixes (`github.io`, `githubusercontent.com`, `googleusercontent.com`,
+/// `googleapis.com`, `vercel.app`, `amazonaws.com`, etc.).
+pub fn registrable_site(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\', '?', '#', '@', ':', '[', ']', '*', '%'])
+        || has_unsafe_host_char(trimmed)
+    {
+        return None;
+    }
+    let (ascii_host, _) = normalize_host_unicode_to_ascii(trimmed)?;
+    let normalized = ascii_host.strip_suffix('.').unwrap_or(&ascii_host);
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || normalized.starts_with('.')
+        || normalized.ends_with('.')
+        || normalized.contains("..")
+    {
+        return None;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_dns_label(l)) {
+        return None;
+    }
+    if labels.last().is_some_and(|l| looks_like_ipv4_number(l)) {
+        return None;
+    }
+    if !is_public_http_url(&format!("https://{normalized}/")) {
+        return None;
+    }
+    if SHARED_MULTI_TENANT_APEXES
+        .iter()
+        .any(|&suffix| host_matches_domain(normalized, suffix))
+    {
+        return None;
+    }
+    if SHARED_USERCONTENT_SUBDOMAINS.contains(&normalized) {
+        return None;
+    }
+
+    let suffix_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if MULTI_PART_PUBLIC_SUFFIXES.contains(&suffix_two.as_str()) {
+        if labels.len() < 3 {
+            return None;
+        }
+        return Some(format!("{}.{suffix_two}", labels[labels.len() - 3]));
+    }
+
+    Some(suffix_two)
+}
+
+fn parse_safe_public_http_target(raw_url: &str) -> Option<CanonicalTarget> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || extension_origin(trimmed)
+        || is_http_with_credentials(trimmed)
+    {
+        return None;
+    }
+    let target = canonicalize_http_target(trimmed)?;
+    if target.is_obfuscated_ip
+        || target.embedded_ipv4.is_some()
+        || target.had_idn_or_fullwidth
+        || !is_public_http_url(&target.origin)
+        || format_osc8_target(trimmed).had_unsafe_chars
+    {
+        return None;
+    }
+    if target.host.starts_with('[')
+        || target
+            .host
+            .rsplit('.')
+            .next()
+            .is_some_and(looks_like_ipv4_number)
+    {
+        return None;
+    }
+    Some(target)
+}
+
+/// Computes a safe wildcard site rule (`"*.<registrable_site>"`) for a public HTTP(S) subdomain
+/// URL (for example `"https://gemini.google.com/app"` -> `Some("*.google.com")`,
+/// `"https://mp.weixin.qq.com/"` -> `Some("*.qq.com")`).
+///
+/// Returns `None` for bare apex domains (`"https://google.com/"`), IP literals, `localhost`,
+/// loopback/private/IMDS URLs, URLs with embedded credentials, IDN/fullwidth/bidi-spoofed URLs,
+/// and shared multi-tenant hosting/user-content hosts (`foo.github.io`, `bar.vercel.app`,
+/// `raw.githubusercontent.com`, `contribution.usercontent.google.com`).
+pub fn canonical_allow_site_rule_for(url: &str) -> Option<String> {
+    let target = parse_safe_public_http_target(url)?;
+    if is_shared_multi_tenant_host(&target.host) {
+        return None;
+    }
+    let site = registrable_site(&target.host)?;
+    if host_is_strict_subdomain(&target.host, &site) {
+        Some(format!("*.{site}"))
+    } else {
+        None
+    }
+}
+
+fn curated_companion_download_patterns(source_site: &str) -> &'static [&'static str] {
+    match source_site {
+        "google.com" => &[
+            "*.usercontent.google.com",
+            "usercontent.google.com",
+            "*.googleusercontent.com",
+            "googleusercontent.com",
+            "*.googlevideo.com",
+            "storage.googleapis.com",
+            "*.storage.googleapis.com",
+            "storage.cloud.google.com",
+            "*.gvt1.com",
+        ],
+        "github.com" => &[
+            "*.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "codeload.github.com",
+        ],
+        "qq.com" => &[
+            "*.qpic.cn",
+            "*.qlogo.cn",
+            "*.gtimg.cn",
+            "*.gtimg.com",
+            "*.myqcloud.com",
+        ],
+        "x.com" | "twitter.com" => &["*.twimg.com", "video.twimg.com", "pbs.twimg.com"],
+        "bilibili.com" => &["*.hdslb.com", "*.bilivideo.com", "*.bilivideo.cn"],
+        "openai.com" | "chatgpt.com" => &[
+            "*.oaiusercontent.com",
+            "*.oaistatic.com",
+            "files.oaiusercontent.com",
+        ],
+        "anthropic.com" | "claude.ai" => &[
+            "*.anthropic.com",
+            "*.claude.ai",
+            "*.claudeusercontent.com",
+        ],
+        "figma.com" => &["*.figma.com", "s3-alpha.figma.com"],
+        "notion.so" | "notion.site" => &[
+            "*.notion-static.com",
+            "file.notion.so",
+            "prod-files-secure.s3.us-west-2.amazonaws.com",
+        ],
+        "taobao.com" | "tmall.com" | "1688.com" => &["*.alicdn.com", "*.tbcdn.cn", "*.mmcdn.cn"],
+        "feishu.cn" | "larksuite.com" => &["*.feishucdn.com", "*.larkcdn.com", "*.byteimg.com"],
+        _ => &[],
+    }
+}
+
+fn companion_pattern_matches(target_host: &str, pattern: &str) -> bool {
+    if let Some(base) = pattern.strip_prefix("*.") {
+        host_is_strict_subdomain(target_host, base)
+    } else {
+        target_host == pattern
+    }
+}
+
+/// Returns `true` when `target_url` is a validated companion asset/download host for a download
+/// initiated from `source_origin_url`.
+///
+/// Enforces:
+/// - Both URLs are credential-free public `http(s)` DNS URLs (never IP literals, loopback,
+///   RFC 1918, CGNAT, IMDS, `.local`/`.internal`, obfuscated IPs, extensions, IDN/fullwidth
+///   lookalikes, or bidi-spoofed URLs).
+/// - No silent `https -> http` downgrade.
+/// - Multi-tenant / shared user-content source origins never grant companion trust.
+/// - Matches either (a) same safe non-multi-tenant registrable site or (b) curated first-party
+///   companion asset/download hosts for the source site.
+pub fn is_companion_download_host_for_origin(source_origin_url: &str, target_url: &str) -> bool {
+    let Some(src) = parse_safe_public_http_target(source_origin_url) else {
+        return false;
+    };
+    let Some(dst) = parse_safe_public_http_target(target_url) else {
+        return false;
+    };
+    if src.scheme == "https" && dst.scheme != "https" {
+        return false;
+    }
+    if is_shared_multi_tenant_host(&src.host) {
+        return false;
+    }
+    let Some(src_site) = registrable_site(&src.host) else {
+        return false;
+    };
+
+    if !is_shared_multi_tenant_host(&dst.host)
+        && registrable_site(&dst.host).as_deref() == Some(src_site.as_str())
+    {
+        return true;
+    }
+
+    curated_companion_download_patterns(&src_site)
+        .iter()
+        .any(|&pattern| companion_pattern_matches(&dst.host, pattern))
+}
+
+/// Evaluates origin policy for a download target URL, allowing companion asset/download hosts for
+/// an already-approved `source_origin_url` ONLY when `target_url` would otherwise be
+/// `OriginDecision::NeedsApproval` (NEVER overriding `OriginDecision::Deny`, blocklists, SSRF,
+/// loopback, credential, or extension checks).
+pub fn evaluate_download_origin_policy(
+    target_url: &str,
+    source_origin_url: Option<&str>,
+    config: &OriginPolicyConfig,
+    session_allowed_origins: &[String],
+) -> OriginDecision {
+    let decision = evaluate_origin_policy(target_url, config, session_allowed_origins);
+    let OriginDecision::NeedsApproval { ref host, .. } = decision else {
+        return decision;
+    };
+
+    let Some(src) = source_origin_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return decision;
+    };
+
+    if matches!(
+        evaluate_origin_policy(src, config, session_allowed_origins),
+        OriginDecision::Allow { .. }
+    ) && is_companion_download_host_for_origin(src, target_url)
+    {
+        let src_host = parse_safe_public_http_target(src)
+            .map(|t| t.host)
+            .unwrap_or_default();
+        return OriginDecision::Allow {
+            matched_rule: format!("companion:{src_host}->{host}"),
+        };
+    }
+
+    decision
+}
+
 fn match_any_domain(host: &str, domains: &[&'static str]) -> Option<&'static str> {
     domains.iter().copied().find(|&domain| host_matches_domain(host, domain))
 }

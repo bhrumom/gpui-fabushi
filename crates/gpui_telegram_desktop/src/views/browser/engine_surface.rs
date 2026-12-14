@@ -12,6 +12,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bot_browser::backend::BrowserHealthState;
+use bot_browser::engine::frame::FrameTransportStats;
 use bot_browser::engine::{
     BgraFrame, CefEngineHost, ContextMenuCommand, CursorKind, Device, DownloadFile, DownloadState,
     EngineStatus, ExtensionMenuItem, ExtensionMenuItemKind, PageContextMenu, PasskeyRefusedInfo,
@@ -29,6 +30,87 @@ use crate::views::app_shell::shell_stage_actions::open_path_with_os;
 use crate::views::browser::openbot_browser_chrome::{openbot_browser_icon, OpenBotBrowserIcon};
 use crate::views::browser::openbot_session::browser_search_url;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
+
+/// Maximum time a scheduled vsync `cx.notify()` coalesces subsequent frame arrivals before
+/// falling back (handles headless tests or momentarily unmounted surfaces without stalling).
+const VSYNC_NOTIFY_COALESCE_WINDOW: Duration = Duration::from_millis(100);
+/// Upper bound on measured vsync render cadence indicating a >= 100 Hz (120/144/240 Hz) display.
+const HIGH_REFRESH_VSYNC_MAX_INTERVAL: Duration = Duration::from_micros(10_500);
+/// Lower bound ignoring synthetic sub-3ms double renders when auto-detecting high-refresh displays.
+const HIGH_REFRESH_VSYNC_MIN_INTERVAL: Duration = Duration::from_micros(3_000);
+
+#[cfg(target_os = "macos")]
+fn query_os_display_refresh_fps() -> Option<u32> {
+    use objc::rc::autoreleasepool;
+    use objc::runtime::{Object, BOOL, YES};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    autoreleasepool(|| unsafe {
+        let screen: *mut Object = msg_send![class!(NSScreen), mainScreen];
+        if screen.is_null() {
+            return None;
+        }
+        let responds: BOOL =
+            msg_send![screen, respondsToSelector: sel!(maximumFramesPerSecond)];
+        if responds != YES {
+            return None;
+        }
+        let fps: isize = msg_send![screen, maximumFramesPerSecond];
+        if (30..=240).contains(&fps) {
+            Some(fps as u32)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_os_display_refresh_fps() -> Option<u32> {
+    None
+}
+
+/// Detects the current display refresh rate (`FABUSHI_DISPLAY_FPS` override -> OS query -> 60 Hz).
+pub(crate) fn detect_display_refresh_fps() -> u32 {
+    if let Ok(raw) = std::env::var("FABUSHI_DISPLAY_FPS") {
+        if let Ok(parsed) = raw.trim().parse::<u32>() {
+            return parsed.clamp(30, 240);
+        }
+    }
+    query_os_display_refresh_fps()
+        .unwrap_or(60)
+        .clamp(30, 240)
+}
+
+/// Computes the target CEF offscreen frame rate for a surface's visibility and interaction mode.
+/// Active `direct_game_input` (Swipe Feed / 3D stage) requests full display-matched refresh rate
+/// (`60..=120` Hz), while hidden or passive AI-watch surfaces throttle to `15` FPS.
+pub(crate) fn desired_cef_frame_rate_fps(
+    visible: bool,
+    interactive_enabled: bool,
+    direct_game_input: bool,
+    display_refresh_fps: u32,
+) -> u32 {
+    let display_clamped = display_refresh_fps.clamp(60, 120);
+    if !visible {
+        15
+    } else if direct_game_input {
+        display_clamped
+    } else if !interactive_enabled {
+        15
+    } else {
+        60
+    }
+}
+
+/// Returns `true` while an already-scheduled vsync render notification should coalesce incoming
+/// frame arrivals so we never pile multiple `cx.notify()` calls within one display vsync.
+pub(crate) fn should_coalesce_vsync_notify(
+    pending_notify_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    pending_notify_at
+        .is_some_and(|at| now.saturating_duration_since(at) < VSYNC_NOTIFY_COALESCE_WINDOW)
+}
 
 fn validate_bgra_frame_len(width: u32, height: u32, len: usize) -> Result<(), String> {
     if width == 0 || height == 0 {
@@ -59,6 +141,37 @@ fn bgra_bytes_to_render_image(
     Ok((Arc::new(RenderImage::new(vec![img_frame])), (width, height)))
 }
 
+/// Converts an owned CEF native BGRA8 [`BgraFrame`] directly into a GPUI [`RenderImage`],
+/// recycling invalid buffers back to `surface` and satisfying shared-`Arc` clones from `surface`'s
+/// bounded recycled buffer pool instead of cold 8–20 MB heap allocations.
+pub fn bgra_frame_into_render_image_with_surface(
+    frame: BgraFrame,
+    surface: Option<&TabSurfaceFrame>,
+) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
+    if let Err(err) = validate_bgra_frame_len(frame.width, frame.height, frame.bgra.len()) {
+        if let Some(sf) = surface {
+            let _ = sf.recycle_frame(frame);
+        }
+        return Err(err);
+    }
+    let width = frame.width;
+    let height = frame.height;
+    let expected = frame.bgra.len();
+    let bytes = match Arc::try_unwrap(frame.bgra) {
+        Ok(vec) => vec,
+        Err(shared) => {
+            if let Some(sf) = surface {
+                let mut buf = sf.acquire_buffer(expected);
+                buf.extend_from_slice(shared.as_ref());
+                buf
+            } else {
+                shared.as_ref().clone()
+            }
+        }
+    };
+    bgra_bytes_to_render_image(width, height, bytes)
+}
+
 /// Converts an owned CEF native BGRA8 [`BgraFrame`] directly into a GPUI [`RenderImage`].
 ///
 /// When this caller holds the sole remaining `Arc` reference to `frame.bgra`, ownership of the
@@ -66,11 +179,7 @@ fn bgra_bytes_to_render_image(
 pub fn bgra_frame_into_render_image(
     frame: BgraFrame,
 ) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
-    validate_bgra_frame_len(frame.width, frame.height, frame.bgra.len())?;
-    let width = frame.width;
-    let height = frame.height;
-    let bytes = Arc::try_unwrap(frame.bgra).unwrap_or_else(|shared| shared.as_ref().clone());
-    bgra_bytes_to_render_image(width, height, bytes)
+    bgra_frame_into_render_image_with_surface(frame, None)
 }
 
 /// Converts a CEF native BGRA8 [`BgraFrame`] directly into a GPUI [`RenderImage`] with
@@ -666,11 +775,28 @@ impl CachedFrameKey {
     }
 }
 
+/// Staged unrendered BGRA8 frame awaiting promotion to a GPUI [`RenderImage`] on the next vsync.
+/// Holding the raw [`BgraFrame`] until paint lets superseded frames recycle their 8–20 MB `Vec<u8>`
+/// straight back into [`TabSurfaceFrame`]'s bounded buffer pool instead of freeing every burst frame.
+type StagedBgraFrame = (Arc<TabSurfaceFrame>, u64, CachedFrameKey, BgraFrame);
+
+fn replace_staged_bgra_frame(
+    slot: &mut Option<StagedBgraFrame>,
+    next: Option<StagedBgraFrame>,
+) -> bool {
+    let prev = match next {
+        Some(entry) => slot.replace(entry),
+        None => slot.take(),
+    };
+    prev.is_some_and(|(old_sf, _, _, old_frame)| old_sf.recycle_frame(old_frame))
+}
+
 /// Interactive GPUI viewport backed by OpenCode's out-of-process CEF 156 sidecar (`CefEngineHost`).
 pub struct CefEngineSurface {
     host: Arc<CefEngineHost>,
     tab_id: u64,
     surface_frame: Option<Arc<TabSurfaceFrame>>,
+    pending_bgra_frame: Option<StagedBgraFrame>,
     rendered_frame: Option<Arc<RenderImage>>,
     cached_frame_key: Option<CachedFrameKey>,
     fallback_preview: Option<Arc<RenderImage>>,
@@ -694,6 +820,11 @@ pub struct CefEngineSurface {
     waker_slot_id: u64,
     last_host_state_generation: u64,
     last_frame_notify_at: Instant,
+    pending_vsync_notify_at: Option<Instant>,
+    display_refresh_fps: u32,
+    last_render_vsync_at: Option<Instant>,
+    high_refresh_vsync_streak: u8,
+    last_requested_host_fps: Option<u32>,
     visible: bool,
     last_user_input_at: Instant,
     dismissed_download_banner: Option<(String, DownloadState)>,
@@ -722,10 +853,12 @@ impl CefEngineSurface {
         let surface_frame = host.tab_surface(tab_id);
         let initial_ready = host.status().is_ready();
         let initial_state_gen = host.state_generation();
+        let display_refresh_fps = detect_display_refresh_fps();
         let waker_slot_id =
             NEXT_CEF_SURFACE_WAKER_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cx.on_release(|this: &mut Self, cx: &mut App| {
             this.host.unregister_waker(this.waker_slot_id);
+            this.recycle_pending_frame();
             if let Some(prev) = this.rendered_frame.take() {
                 crate::ui::drop_exclusive_image_app(cx, prev);
             }
@@ -738,6 +871,7 @@ impl CefEngineSurface {
             host,
             tab_id,
             surface_frame,
+            pending_bgra_frame: None,
             rendered_frame: None,
             cached_frame_key: None,
             fallback_preview: None,
@@ -761,6 +895,11 @@ impl CefEngineSurface {
             waker_slot_id,
             last_host_state_generation: initial_state_gen,
             last_frame_notify_at: Instant::now() - Duration::from_secs(1),
+            pending_vsync_notify_at: None,
+            display_refresh_fps,
+            last_render_vsync_at: None,
+            high_refresh_vsync_streak: 0,
+            last_requested_host_fps: None,
             visible: true,
             last_user_input_at: Instant::now() - Duration::from_secs(10),
             dismissed_download_banner: None,
@@ -776,6 +915,105 @@ impl CefEngineSurface {
         this
     }
 
+    fn recycle_pending_frame(&mut self) {
+        let _ = replace_staged_bgra_frame(&mut self.pending_bgra_frame, None);
+    }
+
+    fn is_vsync_notify_pending(&self) -> bool {
+        should_coalesce_vsync_notify(self.pending_vsync_notify_at, Instant::now())
+    }
+
+    /// Returns `true` strictly when this tab's surface has a frame generation strictly newer than
+    /// what is currently rendered (or a surface rebind/clear is needed), preventing wasted GPUI
+    /// re-renders when sibling background pooled tabs paint or duplicate wakes arrive.
+    fn has_newer_surface_frame(&self) -> bool {
+        if let Some((ref staged_sf, staged_gen, _, _)) = self.pending_bgra_frame {
+            let same_surface = self
+                .surface_frame
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, staged_sf));
+            if same_surface
+                && (self.rendered_frame.is_none() || staged_gen > self.rendered_generation)
+            {
+                return true;
+            }
+        }
+        let Some(host_sf) = self.host.tab_surface(self.tab_id) else {
+            return self.surface_frame.is_some() && self.rendered_frame.is_some();
+        };
+        let same_surface = self
+            .surface_frame
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &host_sf));
+        let cur_gen = host_sf.generation();
+        if cur_gen == 0 {
+            return !same_surface && self.rendered_frame.is_some();
+        }
+        if !same_surface || self.rendered_frame.is_none() {
+            return true;
+        }
+        let latest_known_gen = self
+            .pending_bgra_frame
+            .as_ref()
+            .filter(|(sf, _, _, _)| Arc::ptr_eq(sf, &host_sf))
+            .map(|(_, g, _, _)| (*g).max(self.rendered_generation))
+            .unwrap_or(self.rendered_generation);
+        cur_gen > latest_known_gen
+    }
+
+    /// Synchronizes the CEF sidecar's offscreen frame rate with this surface's visibility,
+    /// interaction mode, and detected display refresh rate (`60..=120` Hz in `direct_game_input`
+    /// Swipe Feed mode; throttles hidden Swipe Feed hosts cleanly without affecting shared hosts).
+    fn sync_host_frame_rate(&mut self) {
+        if self.visible {
+            let target = desired_cef_frame_rate_fps(
+                true,
+                self.interactive_enabled,
+                self.direct_game_input,
+                self.display_refresh_fps,
+            );
+            if self.last_requested_host_fps != Some(target) {
+                self.last_requested_host_fps = Some(target);
+                self.host.set_frame_rate(target);
+            }
+        } else if self.direct_game_input {
+            let target = desired_cef_frame_rate_fps(
+                false,
+                self.interactive_enabled,
+                true,
+                self.display_refresh_fps,
+            );
+            if self.last_requested_host_fps != Some(target) {
+                self.last_requested_host_fps = Some(target);
+                self.host.set_frame_rate(target);
+            }
+            self.host.sleep_pooled_tab(self.tab_id);
+        }
+    }
+
+    /// Updates the detected display refresh rate (e.g. 60 or 120 Hz) and pushes the matched
+    /// `HostMsg::SetFrameRate` when this surface is active.
+    pub fn set_display_refresh_fps(&mut self, fps: u32) {
+        let clamped = fps.clamp(30, 240);
+        if self.display_refresh_fps != clamped {
+            self.display_refresh_fps = clamped;
+            self.sync_host_frame_rate();
+        }
+    }
+
+    pub fn display_refresh_fps(&self) -> u32 {
+        self.display_refresh_fps
+    }
+
+    /// Returns live transport, coalescing, decode-latency, delivery FPS, and buffer-pool stats
+    /// for the active tab's [`TabSurfaceFrame`].
+    pub fn transport_stats(&self) -> Option<FrameTransportStats> {
+        self.surface_frame
+            .as_ref()
+            .map(|sf| sf.transport_stats())
+            .or_else(|| self.host.tab_frame_stats(self.tab_id))
+    }
+
     /// Updates whether this browser surface is currently shown and unoccluded. When hidden,
     /// pure video frame uploads are paused to save Metal/GPU texture allocation and CPU copies.
     pub fn is_visible(&self) -> bool {
@@ -787,6 +1025,8 @@ impl CefEngineSurface {
             return;
         }
         self.visible = visible;
+        self.pending_vsync_notify_at = None;
+        self.sync_host_frame_rate();
         if visible {
             self.last_sent_viewport = (0, 0, 0);
             self.last_aspect_repair_at = None;
@@ -796,6 +1036,7 @@ impl CefEngineSurface {
             }
             cx.notify();
         } else {
+            self.recycle_pending_frame();
             self.resize_watchdog_generation = self.resize_watchdog_generation.wrapping_add(1);
             self.pending_resize_target = None;
         }
@@ -821,17 +1062,73 @@ impl CefEngineSurface {
 
     fn frame_sync_interval(&self) -> Duration {
         if !self.interactive_enabled {
-            // AI-watching mode: 10 FPS live preview is plenty smooth and cuts Metal uploads 6x.
+            // AI-watching mode: 10 FPS live preview is plenty smooth and cuts GPU uploads 6x.
             Duration::from_millis(100)
         } else if self.direct_game_input
             || self.last_user_input_at.elapsed() < Duration::from_millis(1500)
         {
-            // Active human input or live interactive game/3D stage: continuous 60 FPS.
-            Duration::from_millis(16)
+            // Active human input or live interactive Swipe Feed / 3D stage: zero artificial timer
+            // delay — rely directly on GPUI vsync coalescing (`pending_vsync_notify_at` +
+            // `window.request_animation_frame()`) for minimum-latency 60–120 FPS delivery!
+            Duration::ZERO
         } else {
             // Passive visible browsing (no recent user input): 30 FPS saves half the GPU copies.
             Duration::from_millis(33)
         }
+    }
+
+    /// Pulls the latest unrendered [`BgraFrame`] into `pending_bgra_frame`, immediately recycling
+    /// any superseded staged pixel buffer back to [`TabSurfaceFrame`]'s bounded buffer pool.
+    fn stage_latest_frame(&mut self) -> bool {
+        let host_sf = self.host.tab_surface(self.tab_id);
+        match (&self.surface_frame, &host_sf) {
+            (Some(cur), Some(latest)) if Arc::ptr_eq(cur, latest) => {}
+            (_, Some(latest)) => {
+                self.recycle_pending_frame();
+                self.surface_frame = Some(Arc::clone(latest));
+                self.rendered_generation = 0;
+                self.last_aspect_repair_at = None;
+            }
+            (Some(_), None) => {
+                self.recycle_pending_frame();
+                self.surface_frame = None;
+                return self.rendered_frame.is_some();
+            }
+            (None, None) => return false,
+        }
+        let Some(sf) = self.surface_frame.as_ref().cloned() else {
+            return false;
+        };
+        let staged_gen = self
+            .pending_bgra_frame
+            .as_ref()
+            .filter(|(s, _, _, _)| Arc::ptr_eq(s, &sf))
+            .map(|(_, g, _, _)| *g)
+            .unwrap_or(0);
+        let min_gen = if self.rendered_frame.is_some() {
+            self.rendered_generation.max(staged_gen)
+        } else {
+            staged_gen
+        };
+        let Some((frame_gen, frame)) = sf.take_latest_if_newer(min_gen) else {
+            return self.pending_bgra_frame.is_some();
+        };
+        if self.rendered_frame.is_some()
+            && self
+                .cached_frame_key
+                .as_ref()
+                .is_some_and(|k| k.matches_frame(&sf, &frame))
+        {
+            let _ = sf.recycle_frame(frame);
+            self.rendered_generation = frame_gen;
+            return false;
+        }
+        let key = CachedFrameKey::from_surface_frame(&sf, &frame);
+        let _ = replace_staged_bgra_frame(
+            &mut self.pending_bgra_frame,
+            Some((sf, frame_gen, key, frame)),
+        );
+        true
     }
 
     fn attach_host_waker(&mut self, cx: &mut Context<Self>) {
@@ -848,26 +1145,38 @@ impl CefEngineSurface {
                 // Coalesce burst wakes in the channel.
                 while rx.try_recv().is_ok() {}
 
-                // Pace pure video frame updates adaptively (60 FPS during active user input or
-                // direct game mode, 30 FPS when visible & idle, 10 FPS during AI watch, paused
-                // when hidden) while letting tab/engine state transitions pass through immediately.
+                // Gate wakes on actual state or active-tab frame_gen changes, and coalesce
+                // within a single display vsync so we never trigger redundant GPUI re-renders
+                // or pile multiple `cx.notify()` calls per vsync.
                 let decision = weak
                     .read_with(app, |this, _| {
+                        if this.wake_generation != gen_id {
+                            return (false, false, None);
+                        }
                         let state_changed =
                             this.host.state_generation() != this.last_host_state_generation;
                         if state_changed {
-                            (true, None)
-                        } else if !this.visible {
-                            (false, None)
-                        } else {
-                            let interval = this.frame_sync_interval();
-                            (true, interval.checked_sub(this.last_frame_notify_at.elapsed()))
+                            return (true, true, None);
                         }
+                        if !this.visible || !this.has_newer_surface_frame() {
+                            return (true, false, None);
+                        }
+                        if this.is_vsync_notify_pending() {
+                            // A vsync render is already pending and will claim the freshest frame
+                            // directly in `render()`, recycling any intermediate frames in-place.
+                            return (true, false, None);
+                        }
+                        let interval = this.frame_sync_interval();
+                        let wait = interval.checked_sub(this.last_frame_notify_at.elapsed());
+                        (true, true, wait)
                     })
                     .ok();
-                let Some((should_proceed, wait_dur)) = decision else {
+                let Some((alive_check, should_proceed, wait_dur)) = decision else {
                     break;
                 };
+                if !alive_check {
+                    break;
+                }
                 if !should_proceed {
                     continue;
                 }
@@ -877,64 +1186,6 @@ impl CefEngineSurface {
                         while rx.try_recv().is_ok() {}
                     }
                 }
-
-                // Atomically take ownership of the latest BGRA8 frame on the background path so
-                // `Arc::try_unwrap` hands the 8-20 MB pixel buffer straight to `RenderImage` with
-                // zero duplicate memcpy and never stalls the GPUI main UI thread.
-                let Some((still_alive, pending_build)) = weak
-                    .read_with(app, |this, _| {
-                        if this.wake_generation != gen_id {
-                            return (false, None);
-                        }
-                        if !this.visible {
-                            return (true, None);
-                        }
-                        let Some(host_sf) = this.host.tab_surface(this.tab_id) else {
-                            return (true, None);
-                        };
-                        let same_surface = this
-                            .surface_frame
-                            .as_ref()
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &host_sf));
-                        let min_gen = if same_surface && this.rendered_frame.is_some() {
-                            this.rendered_generation
-                        } else {
-                            0
-                        };
-                        let Some((frame_gen, frame)) = host_sf.take_latest_if_newer(min_gen) else {
-                            return (true, None);
-                        };
-                        if same_surface
-                            && this.rendered_frame.is_some()
-                            && this
-                                .cached_frame_key
-                                .as_ref()
-                                .is_some_and(|k| k.matches_frame(&host_sf, &frame))
-                        {
-                            return (true, None);
-                        }
-                        let key = CachedFrameKey::from_surface_frame(&host_sf, &frame);
-                        (true, Some((this.tab_id, host_sf, frame_gen, key, frame)))
-                    })
-                    .ok()
-                else {
-                    break;
-                };
-                if !still_alive {
-                    break;
-                }
-
-                let prebuilt = if let Some((built_tab_id, built_sf, built_gen, built_key, frame)) =
-                    pending_build
-                {
-                    let built = app
-                        .background_executor()
-                        .spawn(async move { bgra_frame_into_render_image(frame) })
-                        .await;
-                    Some((built_tab_id, built_sf, built_gen, built_key, built))
-                } else {
-                    None
-                };
 
                 let alive = weak
                     .update(app, |this, cx| {
@@ -946,57 +1197,27 @@ impl CefEngineSurface {
                         if state_changed {
                             this.last_host_state_generation = cur_state_gen;
                         }
-                        let frame_updated = if this.visible {
-                            match prebuilt {
-                                Some((
-                                    built_tab_id,
-                                    built_sf,
-                                    built_gen,
-                                    built_key,
-                                    Ok((img, dims)),
-                                )) => {
-                                    let matches_current_tab = this.tab_id == built_tab_id
-                                        && this
-                                            .host
-                                            .tab_surface(this.tab_id)
-                                            .is_some_and(|cur| Arc::ptr_eq(&cur, &built_sf));
-                                    if matches_current_tab {
-                                        let same_surface = this
-                                            .surface_frame
-                                            .as_ref()
-                                            .is_some_and(|cur| Arc::ptr_eq(cur, &built_sf));
-                                        if !same_surface {
-                                            this.surface_frame = Some(Arc::clone(&built_sf));
-                                            this.rendered_generation = 0;
-                                            this.last_aspect_repair_at = None;
-                                        }
-                                        if built_gen > this.rendered_generation
-                                            || this.rendered_frame.is_none()
-                                        {
-                                            if let Some(prev) = this.install_rendered_frame(
-                                                img,
-                                                dims,
-                                                built_gen,
-                                                built_key,
-                                            ) {
-                                                crate::ui::drop_exclusive_image_app(cx, prev);
-                                            }
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        this.sync_latest_frame(cx)
-                                    }
-                                }
-                                Some((_, _, _, _, Err(_))) => false,
-                                None => this.sync_latest_frame(cx),
+                        let frame_ready = if this.visible && this.has_newer_surface_frame() {
+                            if !state_changed && this.is_vsync_notify_pending() {
+                                false
+                            } else if this.rendered_frame.is_none() {
+                                // First frame: promote synchronously so `BrowserWorkspace`
+                                // observers see the initial tab preview immediately on `notify`.
+                                this.sync_latest_frame(cx)
+                            } else {
+                                // Steady state: stage raw `BgraFrame` and convert once on vsync
+                                // `render()`, recycling superseded frames back to the pool.
+                                this.stage_latest_frame()
                             }
                         } else {
                             false
                         };
-                        if frame_updated || state_changed {
-                            this.last_frame_notify_at = Instant::now();
+                        if frame_ready || state_changed {
+                            let now = Instant::now();
+                            this.last_frame_notify_at = now;
+                            if frame_ready {
+                                this.pending_vsync_notify_at = Some(now);
+                            }
                             cx.notify();
                         }
                         true
@@ -1032,11 +1253,15 @@ impl CefEngineSurface {
         if self.ime_preedit.take().is_some_and(|p| !p.is_empty()) && self.interactive_enabled {
             self.host.send_ime(prev_tab_id, None, Some(String::new()));
         }
+        self.recycle_pending_frame();
+        self.pending_vsync_notify_at = None;
+        self.last_requested_host_fps = None;
         self.host.unregister_waker(self.waker_slot_id);
         self.host = host;
         self.last_host_state_generation = self.host.state_generation();
         self.last_engine_ready = self.host.status().is_ready();
         self.host.set_ui_visible(self.visible);
+        self.sync_host_frame_rate();
         self.attach_host_waker(cx);
         // Force `set_tab_id` to rebind surface frames and viewport even when both hosts
         // share the same numeric tab ID (e.g. `tab_id == 1`).
@@ -1065,6 +1290,8 @@ impl CefEngineSurface {
         if self.ime_preedit.take().is_some_and(|p| !p.is_empty()) && self.interactive_enabled {
             self.host.send_ime(prev_tab_id, None, Some(String::new()));
         }
+        self.recycle_pending_frame();
+        self.pending_vsync_notify_at = None;
         self.ime_selected_range = None;
         self.last_ime_commit_at = None;
         self.last_pointer_down_pos = None;
@@ -1082,6 +1309,9 @@ impl CefEngineSurface {
         }
         self.cached_frame_key = None;
         self.frame_pixel_size = None;
+        if self.visible && self.direct_game_input {
+            self.sync_host_frame_rate();
+        }
         // Proactively push our known desktop pane size to the newly selected tab BEFORE first
         // paint so tab opens/switches never flash a wide `1280x800` letterboxed window — unless a
         // layout view transition is already pending (in which case `viewport_bounds` belongs to
@@ -1133,6 +1363,7 @@ impl CefEngineSurface {
     }
 
     pub fn set_interactive_enabled(&mut self, enabled: bool) {
+        let changed = self.interactive_enabled != enabled;
         self.interactive_enabled = enabled;
         if !enabled {
             self.pressed_buttons_mask = 0;
@@ -1142,6 +1373,9 @@ impl CefEngineSurface {
             self.ime_selected_range = None;
             self.last_ime_commit_at = None;
         }
+        if changed {
+            self.sync_host_frame_rate();
+        }
     }
 
     pub fn is_direct_game_input(&self) -> bool {
@@ -1150,9 +1384,10 @@ impl CefEngineSurface {
 
     /// Enables or disables direct gameplay keyboard mode: bypasses IME deferral for gameplay keys
     /// (Arrows, WASD, Space, Enter, Escape, digits, punctuation) with paired KeyDown/KeyUp +
-    /// `stop_propagation()`, disables macOS Press-and-Hold accent popups, and keeps frame pacing
-    /// pinned at continuous 60 FPS (`16ms`) with no 30 FPS idle drop.
+    /// `stop_propagation()`, disables macOS Press-and-Hold accent popups, and requests full
+    /// display-matched CEF frame rate (`60..=120` Hz) synced directly to GPUI vsync.
     pub fn set_direct_game_input(&mut self, enabled: bool) {
+        let changed = self.direct_game_input != enabled;
         self.direct_game_input = enabled;
         if enabled {
             self.ime_preedit = None;
@@ -1160,11 +1395,16 @@ impl CefEngineSurface {
             self.last_ime_commit_at = None;
             self.last_plain_key_mods = 0;
         }
+        if changed || enabled {
+            self.sync_host_frame_rate();
+        }
     }
 
     /// Immediately clears the displayed frame and enqueues its GPU atlas texture for deferred
     /// release so switching to a cold slide never leaves a previous game frame visible.
     pub fn clear_rendered_frame(&mut self) {
+        self.recycle_pending_frame();
+        self.pending_vsync_notify_at = None;
         if let Some(prev) = self.rendered_frame.take() {
             crate::ui::enqueue_evicted_render_image(prev);
         }
@@ -1234,8 +1474,9 @@ impl CefEngineSurface {
             (Some(cur), Some(latest)) if Arc::ptr_eq(cur, latest) => {}
             (_, Some(latest)) => {
                 // Tab surface was newly created or replaced by `respawn_tab` on the exact same
-                // `tab_id`: rebind immediately, clear any stale/blank previous frame so the
-                // loading state and `missing_frame_kick` watchdog work cleanly.
+                // `tab_id`: rebind immediately, recycle any staged buffer, and clear any stale
+                // previous frame so loading state and `missing_frame_kick` watchdog work cleanly.
+                self.recycle_pending_frame();
                 self.surface_frame = Some(Arc::clone(latest));
                 self.rendered_generation = 0;
                 self.last_aspect_repair_at = None;
@@ -1244,6 +1485,7 @@ impl CefEngineSurface {
                 self.frame_pixel_size = None;
             }
             (Some(_), None) => {
+                self.recycle_pending_frame();
                 self.surface_frame = None;
                 replaced_stale_frame = self.rendered_frame.take();
                 self.cached_frame_key = None;
@@ -1252,28 +1494,51 @@ impl CefEngineSurface {
             }
             (None, None) => return (false, None),
         }
-        let Some(sf) = self.surface_frame.as_ref() else {
+        let Some(sf) = self.surface_frame.as_ref().cloned() else {
             return (replaced_stale_frame.is_some(), replaced_stale_frame);
         };
+        let staged_gen = self
+            .pending_bgra_frame
+            .as_ref()
+            .filter(|(s, _, _, _)| Arc::ptr_eq(s, &sf))
+            .map(|(_, g, _, _)| *g)
+            .unwrap_or(0);
         let min_gen = if self.rendered_frame.is_some() {
-            self.rendered_generation
+            self.rendered_generation.max(staged_gen)
         } else {
-            0
+            staged_gen
         };
-        let Some((generation, frame)) = sf.take_latest_if_newer(min_gen) else {
+        let next_frame = if let Some((generation, frame)) = sf.take_latest_if_newer(min_gen) {
+            // A fresher frame arrived since staging; recycle the superseded staged buffer first!
+            self.recycle_pending_frame();
+            let key = CachedFrameKey::from_surface_frame(&sf, &frame);
+            Some((generation, key, frame))
+        } else if let Some((staged_sf, generation, key, frame)) = self.pending_bgra_frame.take() {
+            if !Arc::ptr_eq(&staged_sf, &sf)
+                || (self.rendered_frame.is_some() && generation <= self.rendered_generation)
+            {
+                let _ = staged_sf.recycle_frame(frame);
+                None
+            } else {
+                Some((generation, key, frame))
+            }
+        } else {
+            None
+        };
+        let Some((generation, key, frame)) = next_frame else {
             return (replaced_stale_frame.is_some(), replaced_stale_frame);
         };
         if self.rendered_frame.is_some()
             && self
                 .cached_frame_key
                 .as_ref()
-                .is_some_and(|cached| cached.matches_frame(sf, &frame))
+                .is_some_and(|cached| cached.matches_frame(&sf, &frame))
         {
+            let _ = sf.recycle_frame(frame);
             self.rendered_generation = generation;
             return (false, None);
         }
-        let key = CachedFrameKey::from_surface_frame(sf, &frame);
-        match bgra_frame_into_render_image(frame) {
+        match bgra_frame_into_render_image_with_surface(frame, Some(&sf)) {
             Ok((img, dims)) => (
                 true,
                 self.install_rendered_frame(img, dims, generation, key)
@@ -4139,9 +4404,38 @@ impl InputHandler for CefSurfaceInputHandler {
 
 impl Render for CefEngineSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let was_vsync_frame_notify = self.pending_vsync_notify_at.take().is_some();
+        if was_vsync_frame_notify {
+            if let Some(prev_at) = self.last_render_vsync_at {
+                let dt = now.saturating_duration_since(prev_at);
+                if self.direct_game_input
+                    && dt >= HIGH_REFRESH_VSYNC_MIN_INTERVAL
+                    && dt <= HIGH_REFRESH_VSYNC_MAX_INTERVAL
+                {
+                    self.high_refresh_vsync_streak =
+                        self.high_refresh_vsync_streak.saturating_add(1);
+                    if self.high_refresh_vsync_streak >= 3 && self.display_refresh_fps < 120 {
+                        self.display_refresh_fps = 120;
+                        self.sync_host_frame_rate();
+                    }
+                } else if dt > Duration::from_millis(12) {
+                    self.high_refresh_vsync_streak = 0;
+                }
+            }
+            self.last_render_vsync_at = Some(now);
+        }
+
         let (_, prev_frame) = self.sync_latest_frame_inner();
         if let Some(prev) = prev_frame {
             crate::ui::defer_drop_exclusive_images(window, [prev]);
+        }
+
+        // If a newer frame arrived while syncing this paint, schedule exactly one next-vsync
+        // animation frame directly on the compositor (0.00 Hz when idle, zero stacked notifies).
+        if self.visible && self.has_newer_surface_frame() && !self.is_vsync_notify_pending() {
+            self.pending_vsync_notify_at = Some(now);
+            window.request_animation_frame();
         }
 
         let status = self.host.status();
@@ -5481,6 +5775,113 @@ mod download_ui_helper_tests {
             "device emulation menu must offset by letterbox x origin, got {left_dev}"
         );
         assert!(top_dev > 190.0 && top_dev < 250.0);
+    }
+
+    #[std::prelude::v1::test]
+    fn test_staged_frame_replacement_recycles_buffers_to_surface_pool() {
+        use super::{
+            bgra_frame_into_render_image_with_surface, replace_staged_bgra_frame, CachedFrameKey,
+        };
+        use bot_browser::engine::TabSurfaceFrame;
+        use std::sync::Arc;
+
+        let sf = Arc::new(TabSurfaceFrame::new());
+        let frame_bytes = 32 * 32 * 4;
+
+        // 1. Frame 1 is acquired, pushed, taken, and staged in CefEngineSurface's pending slot.
+        let mut buf1 = sf.acquire_buffer(frame_bytes);
+        let ptr1 = buf1.as_ptr() as usize;
+        buf1.resize(frame_bytes, 0x11);
+        sf.push_bgra_with_decode_us(1, 32, 32, buf1, Some(150));
+        let (gen1, frame1) = sf.take_latest_if_newer(0).expect("frame 1");
+        let key1 = CachedFrameKey::from_surface_frame(&sf, &frame1);
+        let mut staged = None;
+        assert!(!replace_staged_bgra_frame(
+            &mut staged,
+            Some((Arc::clone(&sf), gen1, key1, frame1)),
+        ));
+
+        // 2. Frame 2 arrives BEFORE vsync paint and replaces the staged frame ->
+        //    Frame 1's pixel Vec<u8> MUST be recycled back into `TabSurfaceFrame`'s buffer pool!
+        let mut buf2 = sf.acquire_buffer(frame_bytes);
+        buf2.resize(frame_bytes, 0x22);
+        sf.push_bgra_with_decode_us(2, 32, 32, buf2, Some(120));
+        let (gen2, frame2) = sf.take_latest_if_newer(gen1).expect("frame 2");
+        let key2 = CachedFrameKey::from_surface_frame(&sf, &frame2);
+        assert!(
+            replace_staged_bgra_frame(&mut staged, Some((Arc::clone(&sf), gen2, key2, frame2))),
+            "replacing an unrendered staged frame must recycle its pixel buffer to TabSurfaceFrame"
+        );
+        let stats_mid = sf.transport_stats();
+        assert_eq!(stats_mid.buffers_recycled, 1);
+        assert_eq!(stats_mid.pool_available, 1);
+
+        // 3. Next acquire_buffer hits the recycled Frame 1 allocation at the exact same address!
+        let recycled_buf = sf.acquire_buffer(frame_bytes);
+        assert_eq!(
+            recycled_buf.as_ptr() as usize,
+            ptr1,
+            "TabSurfaceFrame must hand back the exact recycled buffer from CefEngineSurface"
+        );
+        assert_eq!(sf.transport_stats().pool_hits, 1);
+        sf.recycle_buffer(recycled_buf);
+
+        // 4. Shared-Arc fallback in `bgra_frame_into_render_image_with_surface` draws from pool.
+        let (_s_sf, _s_gen, _s_key, staged_frame2) = staged.take().expect("staged frame 2");
+        let shared_clone = staged_frame2.clone();
+        let hits_before = sf.transport_stats().pool_hits;
+        let (_img, dims) = bgra_frame_into_render_image_with_surface(shared_clone, Some(&sf))
+            .expect("shared clone converts via recycled pool buffer");
+        assert_eq!(dims, (32, 32));
+        assert_eq!(sf.transport_stats().pool_hits, hits_before + 1);
+
+        // 5. Invalid frame passed to `bgra_frame_into_render_image_with_surface` still recycles!
+        let bad_frame = bot_browser::engine::BgraFrame {
+            frame_id: 99,
+            width: 32,
+            height: 32,
+            bgra: Arc::new(vec![0u8; 64]),
+            captured_at: std::time::Instant::now(),
+        };
+        let recycled_before = sf.transport_stats().buffers_recycled;
+        assert!(bgra_frame_into_render_image_with_surface(bad_frame, Some(&sf)).is_err());
+        assert_eq!(sf.transport_stats().buffers_recycled, recycled_before + 1);
+        // Cleanly recycle `staged_frame2` too.
+        assert!(sf.recycle_frame(staged_frame2));
+    }
+
+    #[std::prelude::v1::test]
+    fn test_desired_frame_rate_and_vsync_notify_coalescing() {
+        use super::{desired_cef_frame_rate_fps, should_coalesce_vsync_notify};
+        use std::time::{Duration, Instant};
+
+        // Active Swipe Feed direct_game_input requests full display-matched rate (60..=120 Hz).
+        assert_eq!(desired_cef_frame_rate_fps(true, true, true, 120), 120);
+        assert_eq!(desired_cef_frame_rate_fps(true, true, true, 144), 120);
+        assert_eq!(desired_cef_frame_rate_fps(true, true, true, 60), 60);
+        // Standard interactive browsing stays capped at 60 Hz; AI-watch & hidden throttle to 15 Hz.
+        assert_eq!(desired_cef_frame_rate_fps(true, true, false, 120), 60);
+        assert_eq!(desired_cef_frame_rate_fps(true, false, false, 120), 15);
+        assert_eq!(desired_cef_frame_rate_fps(false, true, true, 120), 15);
+        assert_eq!(desired_cef_frame_rate_fps(false, true, false, 60), 15);
+
+        // Vsync coalescing suppresses duplicate `cx.notify()` calls while a vsync render is pending
+        // and immediately re-arms once `render()` clears `pending_vsync_notify_at` (None) or
+        // after the 100ms headless fallback window elapses.
+        let t0 = Instant::now();
+        assert!(!should_coalesce_vsync_notify(None, t0));
+        assert!(should_coalesce_vsync_notify(
+            Some(t0),
+            t0 + Duration::from_millis(4)
+        ));
+        assert!(should_coalesce_vsync_notify(
+            Some(t0),
+            t0 + Duration::from_millis(16)
+        ));
+        assert!(!should_coalesce_vsync_notify(
+            Some(t0),
+            t0 + Duration::from_millis(105)
+        ));
     }
 }
 

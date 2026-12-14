@@ -174,7 +174,9 @@ impl RamMountedApp {
         if let Some(hit) = map.get(&clean) { return Some(hit.clone()); }
         if let Some((parent, _)) = self.entry_rel_path.rsplit_once('/')
             && !parent.is_empty()
-            && !clean.starts_with(&format!("{parent}/"))
+            && !clean
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
             && let Some(hit) = map.get(&format!("{parent}/{clean}"))
         {
             return Some(hit.clone());
@@ -239,6 +241,10 @@ struct StoreInner {
     max_bytes: usize,
 }
 
+/// Callback invoked immediately after a `.fapp` finishes RAM mounting or disk hydration so
+/// [`super::runtime_server::LocalSceneRuntimeServer`] can schedule background AOT HTML pre-prepare.
+pub(super) type RamMountWarmupHook = Arc<dyn Fn(Arc<RamMountedApp>) + Send + Sync>;
+
 /// Thread-safe bounded `64 MiB` LRU store holding ephemeral Swipe Feed apps purely in RAM,
 /// with pinned active/next-slot protection and optional single-RTT archive + disk cache backing.
 pub struct RamFappMountStore {
@@ -246,6 +252,7 @@ pub struct RamFappMountStore {
     archive_fetcher: RwLock<Option<RemoteFappArchiveFetcher>>,
     disk_cache: RwLock<Option<SceneDiskCache>>,
     verification_policy: RwLock<FappVerificationPolicy>,
+    on_mount_hook: RwLock<Option<RamMountWarmupHook>>,
 }
 
 impl Default for RamFappMountStore {
@@ -266,6 +273,7 @@ impl RamFappMountStore {
             archive_fetcher: RwLock::new(None),
             disk_cache: RwLock::new(None),
             verification_policy: RwLock::new(FappVerificationPolicy::default().allow_self_signed_community(true)),
+            on_mount_hook: RwLock::new(None),
         }
     }
 
@@ -276,6 +284,12 @@ impl RamFappMountStore {
     pub fn disk_cache(&self) -> Option<SceneDiskCache> { self.disk_cache.read().clone() }
     pub fn set_verification_policy(&self, policy: FappVerificationPolicy) { *self.verification_policy.write() = policy; }
     pub fn verification_policy(&self) -> FappVerificationPolicy { self.verification_policy.read().clone() }
+    pub(super) fn set_on_mount_hook(&self, hook: Option<RamMountWarmupHook>) { *self.on_mount_hook.write() = hook; }
+    pub(super) fn notify_mounted(&self, entry: &Arc<RamMountedApp>) {
+        if let Some(hook) = self.on_mount_hook.read().clone() {
+            (hook)(Arc::clone(entry));
+        }
+    }
 
     /// Protects the active and next-slot mounts from LRU eviction while stale entries can be evicted.
     pub fn set_pinned_apps(&self, app_ids: &[&str]) {
@@ -325,15 +339,18 @@ impl RamFappMountStore {
     fn insert_entry(&self, entry: Arc<RamMountedApp>) {
         let key = Self::normalize_key(&entry.app_id);
         let sz = entry.total_bytes();
-        let mut guard = self.inner.lock();
-        if let Some(prev) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(prev.total_bytes());
+        {
+            let mut guard = self.inner.lock();
+            if let Some(prev) = guard.entries.remove(&key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(prev.total_bytes());
+            }
+            Self::evict_to_fit(&mut guard, &key, sz, true);
+            guard.tick = guard.tick.wrapping_add(1);
+            entry.last_used_tick.store(guard.tick, Ordering::Relaxed);
+            guard.total_bytes = guard.total_bytes.saturating_add(sz);
+            guard.entries.insert(key, Arc::clone(&entry));
         }
-        Self::evict_to_fit(&mut guard, &key, sz, true);
-        guard.tick = guard.tick.wrapping_add(1);
-        entry.last_used_tick.store(guard.tick, Ordering::Relaxed);
-        guard.total_bytes = guard.total_bytes.saturating_add(sz);
-        guard.entries.insert(key, entry);
+        self.notify_mounted(&entry);
     }
 
     pub(super) fn account_growth(&self, keep_app_id: &str, added_bytes: usize) {
@@ -506,6 +523,205 @@ impl RamFappMountStore {
         let policy = FappVerificationPolicy::default().allow_self_signed_community(true);
         self.mount_ram_fapp_bytes_with_policy(expected_app_id, raw_fapp_bytes, &policy)
     }
+}
+
+struct AotInFlightGuard {
+    state: Arc<super::runtime_server::RuntimeServerState>,
+    keys: Vec<super::fapp_cache::PreparedHtmlCacheKey>,
+}
+
+impl Drop for AotInFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut set = self.state.aot_in_flight.lock();
+            for k in &self.keys {
+                set.remove(k);
+            }
+        }
+        if self.state.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.aot_idle_notify.notify_waiters();
+        }
+    }
+}
+
+fn run_aot_batch_blocking(
+    state: &super::runtime_server::RuntimeServerState,
+    source: super::fapp_serve::HtmlCapabilitySource,
+    app_id: String,
+    slug: String,
+    raw_bytes: Bytes,
+    keys: Vec<super::fapp_cache::PreparedHtmlCacheKey>,
+) {
+    use super::fapp_serve::{build_fapp_head_bridge_script, resolve_html_source_meta, rewrite_fapp_html_root_paths_cow};
+    use super::runtime_html::{
+        PREPARED_TOKEN_PLACEHOLDER, PreScannedSceneHtml, build_fapp_html_etag, epoch_etag_tag,
+        finalize_prepared_html, is_patchable_session_token,
+    };
+    use super::tour_bridge::SceneHostBridgeConfig;
+
+    let mut missing = Vec::with_capacity(keys.len());
+    for key in keys {
+        if state.response_cache.get_html(&key).is_some()
+            || state.response_cache.get_html_disk_sync(&key, &state.token).is_some()
+        {
+            continue;
+        }
+        missing.push(key);
+    }
+    if missing.is_empty() {
+        return;
+    }
+
+    let epoch = state.response_cache.cache_epoch();
+    let epoch_tag = epoch_etag_tag(&epoch);
+    let want_disk = state.response_cache.has_disk_cache();
+    let raw_html = String::from_utf8_lossy(&raw_bytes);
+    let (capability, is_playable_game, tour_hint, csp) = resolve_html_source_meta(&source, &raw_html);
+    let use_placeholder = want_disk
+        && is_patchable_session_token(&state.token)
+        && !raw_html.contains(PREPARED_TOKEN_PLACEHOLDER);
+    let active_tok = if use_placeholder { PREPARED_TOKEN_PLACEHOLDER } else { state.token.as_str() };
+
+    let app_prefix = format!("/s/{active_tok}/fapp/{app_id}");
+    let rpc_url = format!("/s/{active_tok}/fapp-rpc/{app_id}");
+    let vendor_url = format!("/s/{active_tok}/vendor/three@0.180.0/three.module.js");
+    let events_url = format!("/s/{active_tok}/events");
+
+    let rewritten = rewrite_fapp_html_root_paths_cow(&raw_html, &app_prefix);
+    let head_bridge = build_fapp_head_bridge_script(&app_prefix, &rpc_url);
+    let scanned = PreScannedSceneHtml::scan(rewritten.as_ref(), &vendor_url, true);
+
+    for key in missing {
+        #[cfg(test)]
+        super::fapp_serve::record_test_html_prepare(&app_id);
+
+        let prepared = scanned.render_variant(
+            Some(&head_bridge),
+            &SceneHostBridgeConfig {
+                scene_slug: &slug,
+                events_url: &events_url,
+                autoplay_tour: key.autoplay_tour,
+                interaction_mode: key.interaction,
+                tour_hint: tour_hint.clone(),
+                is_playable_game,
+                initial_muted: key.muted,
+                preload: key.preload,
+                dpr_mode: key.dpr,
+                capability,
+            },
+        );
+        let etag = build_fapp_html_etag(
+            "fapp-html", &key.sha256, &epoch_tag, key.interaction, key.autoplay_tour, key.muted, key.preload, key.dpr,
+        );
+        let out = finalize_prepared_html(prepared, &state.token, use_placeholder, etag, csp.clone());
+        if let Some(tpl) = out.disk_template {
+            state.response_cache.put_html_disk_sync(
+                &key, &epoch, &out.cached.etag, &tpl.csp, &tpl.template_bytes, &tpl.token_offsets,
+            );
+        }
+        state.response_cache.insert_html(key, out.cached);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_aot_batch(
+    state: Arc<super::runtime_server::RuntimeServerState>,
+    source: super::fapp_serve::HtmlCapabilitySource,
+    slot: &'static str,
+    app_id: String,
+    slug: String,
+    sha256: String,
+    raw_bytes: Bytes,
+    interaction: SceneInteractionMode,
+    autoplay_tour: bool,
+) {
+    use super::fapp_cache::PreparedHtmlCacheKey;
+
+    if !state.is_aot_preprepare_enabled() { return; }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return; };
+    let dpr = state.active_dpr_mode();
+    let active_muted = state.active_muted();
+    let candidates = [
+        PreparedHtmlCacheKey {
+            app_or_slug: app_id.clone(), slot, sha256: sha256.clone(), interaction, autoplay_tour,
+            muted: true, preload: true, dpr,
+        },
+        PreparedHtmlCacheKey {
+            app_or_slug: app_id.clone(), slot, sha256, interaction, autoplay_tour,
+            muted: active_muted, preload: false, dpr,
+        },
+    ];
+    let mut claimed = Vec::with_capacity(2);
+    {
+        let mut inflight = state.aot_in_flight.lock();
+        for key in candidates {
+            if state.response_cache.get_html(&key).is_none() && inflight.insert(key.clone()) {
+                claimed.push(key);
+            }
+        }
+    }
+    if claimed.is_empty() { return; }
+    state.aot_active_count.fetch_add(1, Ordering::AcqRel);
+    let guard = AotInFlightGuard { state: Arc::clone(&state), keys: claimed.clone() };
+    handle.spawn(async move {
+        let _guard = guard;
+        tokio::task::yield_now().await;
+        let Ok(_permit) = state.aot_semaphore.acquire().await else { return; };
+        let state_bg = Arc::clone(&state);
+        let _ = tokio::task::spawn_blocking(move || {
+            run_aot_batch_blocking(&state_bg, source, app_id, slug, raw_bytes, claimed);
+        })
+        .await;
+    });
+}
+
+/// Schedules a low-priority background AOT pre-prepare for a RAM-mounted `.fapp` (`preload=1` & `0`).
+pub(super) fn schedule_ram_app_aot_preprepare(
+    state: Arc<super::runtime_server::RuntimeServerState>,
+    ram_app: Arc<RamMountedApp>,
+) {
+    let Some(asset) = ram_app.entry_asset() else { return; };
+    let (interaction, autoplay_tour) = ram_app.resolve_playback(None, None);
+    let (app_id, slug) = (ram_app.app_id.clone(), ram_app.slug.clone());
+    schedule_aot_batch(
+        state,
+        super::fapp_serve::HtmlCapabilitySource::Ram(ram_app),
+        "ram",
+        app_id,
+        slug,
+        asset.sha256,
+        asset.bytes,
+        interaction,
+        autoplay_tour,
+    );
+}
+
+/// Schedules a low-priority background AOT pre-prepare for a RAM-mounted OR installed `.fapp`.
+pub(super) fn schedule_fapp_aot_preprepare(
+    state: Arc<super::runtime_server::RuntimeServerState>,
+    app_id: &str,
+) {
+    if !state.is_aot_preprepare_enabled() { return; }
+    if let Some(ram_app) = state.ram_store.get(app_id) {
+        schedule_ram_app_aot_preprepare(state, ram_app);
+        return;
+    }
+    let Some(inst) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer)) else { return; };
+    let Some(rec) = inst.get_installed_arc(app_id) else { return; };
+    let web_index = rec.manifest.entry.web_index.as_deref().unwrap_or("ui/web/index.html");
+    let Ok(asset) = inst.resolve_verified_asset_arc(&rec.app_id, web_index) else { return; };
+    let (interaction, autoplay_tour) = resolve_effective_fapp_playback(&rec.manifest, None, None);
+    schedule_aot_batch(
+        state,
+        super::fapp_serve::HtmlCapabilitySource::Installed(Arc::clone(&rec)),
+        rec.active_slot.dir_name(),
+        rec.app_id.clone(),
+        rec.manifest.slug.clone(),
+        asset.sha256.clone(),
+        asset.to_shared_bytes(),
+        interaction,
+        autoplay_tour,
+    );
 }
 
 #[cfg(test)]

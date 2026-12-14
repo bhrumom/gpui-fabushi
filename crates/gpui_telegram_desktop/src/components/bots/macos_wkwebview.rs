@@ -6088,12 +6088,17 @@ pub struct EmbeddedWkWebView {
     has_fabushi_host_bridge: bool,
     is_hosted_url_isolated: bool,
     is_scene_slot: bool,
+    disable_inactive_throttling: bool,
     profile_id: Option<String>,
     bring_to_front_on_show: bool,
     is_hidden: Cell<bool>,
     appkit_hidden: Cell<bool>,
     last_frame: Cell<Option<(f64, f64, f64, f64)>>,
     last_alpha: Cell<Option<f64>>,
+    last_z_position: Cell<Option<f64>>,
+    last_layer_opaque: Cell<Option<bool>>,
+    last_scene_interactive: Cell<Option<bool>>,
+    last_inactive_policy: Cell<Option<isize>>,
     last_scene_presentation: Cell<Option<SceneSlotPresentation>>,
     last_zoom: Option<f64>,
     media_suspended: AtomicBool,
@@ -6187,8 +6192,10 @@ impl EmbeddedWkWebView {
                 let _: () = msg_send![wk_config, setAllowsAirPlayForMediaPlayback: YES];
             }
 
-            // Enable HTML5 fullscreen video, JS window.open popups, and (when configured)
-            // macOS 14+ `WKInactiveSchedulingPolicyNone` so prewarming scenes never throttle.
+            // Enable HTML5 fullscreen video, JS window.open popups, safe hardware-accelerated WebKit
+            // scene preferences (strictly `respondsToSelector:`-guarded for older macOS), and
+            // macOS 14+ `WKInactiveSchedulingPolicy` management so parked scene slots suspend cleanly.
+            let mut initial_inactive_policy: Option<isize> = None;
             let prefs: *mut Object = msg_send![wk_config, preferences];
             if !prefs.is_null() {
                 let responds_fs: BOOL =
@@ -6203,6 +6210,42 @@ impl EmbeddedWkWebView {
                 if responds_pop != NO {
                     let _: () = msg_send![prefs, setJavaScriptCanOpenWindowsAutomatically: YES];
                 }
+                if config.is_scene_slot {
+                    let responds_webgpu: BOOL =
+                        msg_send![prefs, respondsToSelector: sel!(_setWebGPUEnabled:)];
+                    if responds_webgpu != NO {
+                        let _: () = msg_send![prefs, _setWebGPUEnabled: YES];
+                    }
+                    let responds_accel: BOOL = msg_send![
+                        prefs,
+                        respondsToSelector: sel!(_setAcceleratedDrawingEnabled:)
+                    ];
+                    if responds_accel != NO {
+                        let _: () = msg_send![prefs, _setAcceleratedDrawingEnabled: YES];
+                    }
+                    let responds_canvas_accel: BOOL = msg_send![
+                        prefs,
+                        respondsToSelector: sel!(_setCanvasUsesAcceleratedDrawing:)
+                    ];
+                    if responds_canvas_accel != NO {
+                        let _: () = msg_send![prefs, _setCanvasUsesAcceleratedDrawing: YES];
+                    }
+                    let responds_gpu_webgl: BOOL = msg_send![
+                        prefs,
+                        respondsToSelector: sel!(_setUseGPUProcessForWebGLEnabled:)
+                    ];
+                    if responds_gpu_webgl != NO {
+                        let _: () = msg_send![prefs, _setUseGPUProcessForWebGLEnabled: YES];
+                    }
+                    let responds_gpu_canvas: BOOL = msg_send![
+                        prefs,
+                        respondsToSelector: sel!(_setUseGPUProcessForCanvasRenderingEnabled:)
+                    ];
+                    if responds_gpu_canvas != NO {
+                        let _: () =
+                            msg_send![prefs, _setUseGPUProcessForCanvasRenderingEnabled: YES];
+                    }
+                }
                 if config.disable_inactive_throttling {
                     let responds_inactive: BOOL = msg_send![
                         prefs,
@@ -6210,8 +6253,11 @@ impl EmbeddedWkWebView {
                     ];
                     if responds_inactive != NO {
                         // macOS 14+: WKInactiveSchedulingPolicyNone = 2 (Suspend = 0, Throttle = 1, None = 2).
-                        let policy_none: isize = 2;
-                        let _: () = msg_send![prefs, setInactiveSchedulingPolicy: policy_none];
+                        // Scene slots start Suspended (0) while initially Parked hidden, switching
+                        // dynamically to None (2) on Active/Prewarming and back to Suspend (0) on Parked.
+                        let policy: isize = if config.is_scene_slot { 0 } else { 2 };
+                        let _: () = msg_send![prefs, setInactiveSchedulingPolicy: policy];
+                        initial_inactive_policy = Some(policy);
                     }
                 }
             }
@@ -6669,6 +6715,7 @@ impl EmbeddedWkWebView {
                     has_fabushi_host_bridge: config.enable_fabushi_host_bridge,
                     is_hosted_url_isolated: config.require_isolated_data_store,
                     is_scene_slot: config.is_scene_slot,
+                    disable_inactive_throttling: config.disable_inactive_throttling,
                     profile_id: config
                         .profile_id
                         .as_deref()
@@ -6680,6 +6727,14 @@ impl EmbeddedWkWebView {
                     appkit_hidden: Cell::new(true),
                     last_frame: Cell::new(None),
                     last_alpha: Cell::new(Some(if config.is_scene_slot { 0.0 } else { 1.0 })),
+                    last_z_position: Cell::new(if config.is_scene_slot {
+                        Some(-20.0)
+                    } else {
+                        None
+                    }),
+                    last_layer_opaque: Cell::new(None),
+                    last_scene_interactive: Cell::new(Some(!config.is_scene_slot)),
+                    last_inactive_policy: Cell::new(initial_inactive_policy),
                     last_scene_presentation: Cell::new(None),
                     last_zoom: None,
                     media_suspended: AtomicBool::new(false),
@@ -7391,6 +7446,10 @@ impl EmbeddedWkWebView {
     }
 
     fn set_scene_interactive_flag(&self, interactive: bool) {
+        if self.last_scene_interactive.get() == Some(interactive) {
+            return;
+        }
+        self.last_scene_interactive.set(Some(interactive));
         self.shared
             .scene_interactive
             .store(interactive, Ordering::Release);
@@ -7408,12 +7467,80 @@ impl EmbeddedWkWebView {
         }
     }
 
+    /// Dynamically updates macOS 14+ `WKPreferences.inactiveSchedulingPolicy` for scene slots:
+    /// `2` (`None`) while Active/Prewarming, `0` (`Suspend`) when Parked so parked slots suspend
+    /// WebKit timers and consume zero GPU cycles. Repeated calls with the same policy are a no-op.
+    fn apply_inactive_scheduling_policy(&self, policy: isize) {
+        if !self.is_scene_slot || !self.disable_inactive_throttling || self.webview.is_null() {
+            return;
+        }
+        if self.last_inactive_policy.get() == Some(policy) {
+            return;
+        }
+        unsafe {
+            let cfg: *mut Object = msg_send![self.webview, configuration];
+            if cfg.is_null() {
+                return;
+            }
+            let prefs: *mut Object = msg_send![cfg, preferences];
+            if prefs.is_null() {
+                return;
+            }
+            let responds_inactive: BOOL =
+                msg_send![prefs, respondsToSelector: sel!(setInactiveSchedulingPolicy:)];
+            if responds_inactive != NO {
+                let _: () = msg_send![prefs, setInactiveSchedulingPolicy: policy];
+                self.last_inactive_policy.set(Some(policy));
+            }
+        }
+    }
+
+    /// Updates `CALayer` zPosition, opaqueness (allowing WindowServer occlusion culling behind an
+    /// opaque Active scene), and asynchronous compositing only when values actually changed.
+    fn apply_scene_layer_properties(&self, z: f64, opaque: bool, draws_async: bool) {
+        if self.webview.is_null() {
+            return;
+        }
+        let need_z = self.last_z_position.get() != Some(z);
+        let need_opaque = self.is_scene_slot && self.last_layer_opaque.get() != Some(opaque);
+        if !need_z && !need_opaque && !draws_async {
+            return;
+        }
+        unsafe {
+            let layer: *mut Object = msg_send![self.webview, layer];
+            if layer.is_null() {
+                return;
+            }
+            if need_z {
+                let _: () = msg_send![layer, setZPosition: z];
+                self.last_z_position.set(Some(z));
+            }
+            if need_opaque {
+                let responds_opaque: BOOL =
+                    msg_send![layer, respondsToSelector: sel!(setOpaque:)];
+                if responds_opaque != NO {
+                    let flag: BOOL = if opaque { YES } else { NO };
+                    let _: () = msg_send![layer, setOpaque: flag];
+                }
+                self.last_layer_opaque.set(Some(opaque));
+            }
+            if draws_async {
+                let responds_async: BOOL =
+                    msg_send![layer, respondsToSelector: sel!(setDrawsAsynchronously:)];
+                if responds_async != NO {
+                    let _: () = msg_send![layer, setDrawsAsynchronously: YES];
+                }
+            }
+        }
+    }
+
     /// Applies `presentation` transitions to `self.webview` using pure Core Animation layer /
     /// visibility / interactivity updates (zero `addSubview:` / `removeFromSuperview` churn).
     /// Caller MUST invoke inside [`with_disabled_ca_actions`] with non-null `self.webview`.
     fn apply_scene_presentation_inner(&self, presentation: SceneSlotPresentation) {
         match presentation {
             SceneSlotPresentation::Active => {
+                self.apply_inactive_scheduling_policy(2);
                 self.set_scene_interactive_flag(true);
                 self.shared.ignore_hit_test.store(false, Ordering::Release);
                 self.is_hidden.set(false);
@@ -7428,17 +7555,13 @@ impl EmbeddedWkWebView {
                         let _: () = msg_send![self.webview, setAlphaValue: alpha];
                         self.last_alpha.set(Some(alpha));
                     }
-                    // zPosition 0.0 orders Active strictly above Prewarming (-10.0) and Parked
-                    // (-20.0) without eclipsing sibling floating MiniApp/Browser WKWebViews (0.0,
-                    // added above scene slots) or BotDockOverlay (10_000.0).
-                    let layer: *mut Object = msg_send![self.webview, layer];
-                    if !layer.is_null() {
-                        let z: f64 = 0.0;
-                        let _: () = msg_send![layer, setZPosition: z];
-                    }
                 }
+                // zPosition 0.0 + opaque = YES orders Active strictly above Prewarming (-10.0) and
+                // Parked (-20.0) while letting WindowServer skip blending hidden layers behind it.
+                self.apply_scene_layer_properties(0.0, true, false);
             }
             SceneSlotPresentation::Prewarming => {
+                self.apply_inactive_scheduling_policy(2);
                 self.set_scene_interactive_flag(false);
                 self.shared.ignore_hit_test.store(true, Ordering::Release);
                 self.shared
@@ -7453,7 +7576,7 @@ impl EmbeddedWkWebView {
                 unsafe {
                     // Keep AppKit `isHidden == NO` so macOS `DisplayRefreshMonitor` continues
                     // ticking `requestAnimationFrame` through WebGL shader compilation and loader
-                    // dismissal while completely non-interactive behind Active (`zPosition = -10.0`).
+                    // dismissal while completely non-interactive behind opaque Active (`zPosition = -10.0`).
                     if self.appkit_hidden.get() {
                         let flag: BOOL = NO;
                         let _: () = msg_send![self.webview, setHidden: flag];
@@ -7464,12 +7587,8 @@ impl EmbeddedWkWebView {
                         let _: () = msg_send![self.webview, setAlphaValue: alpha];
                         self.last_alpha.set(Some(alpha));
                     }
-                    let layer: *mut Object = msg_send![self.webview, layer];
-                    if !layer.is_null() {
-                        let z: f64 = -10.0;
-                        let _: () = msg_send![layer, setZPosition: z];
-                    }
                 }
+                self.apply_scene_layer_properties(-10.0, false, true);
                 // Intentionally do NOT unsuspend media during Prewarming.
             }
             SceneSlotPresentation::Parked => {
@@ -7495,12 +7614,9 @@ impl EmbeddedWkWebView {
                         let _: () = msg_send![self.webview, setAlphaValue: alpha];
                         self.last_alpha.set(Some(alpha));
                     }
-                    let layer: *mut Object = msg_send![self.webview, layer];
-                    if !layer.is_null() {
-                        let z: f64 = -20.0;
-                        let _: () = msg_send![layer, setZPosition: z];
-                    }
                 }
+                self.apply_scene_layer_properties(-20.0, false, false);
+                self.apply_inactive_scheduling_policy(0);
                 self.force_set_media_suspended(true);
             }
         }
@@ -7596,6 +7712,7 @@ impl EmbeddedWkWebView {
             self.shared.ignore_hit_test.store(true, Ordering::Release);
             if self.is_scene_slot {
                 self.set_scene_interactive_flag(false);
+                self.apply_inactive_scheduling_policy(0);
             }
             if had_pending_fr {
                 self.clear_became_first_responder();
@@ -7630,23 +7747,22 @@ impl EmbeddedWkWebView {
         self.shared.ignore_hit_test.store(false, Ordering::Release);
         let was_logically_hidden = self.is_hidden.replace(false);
         if self.is_scene_slot {
+            self.apply_inactive_scheduling_policy(2);
             self.set_scene_interactive_flag(true);
-            with_disabled_ca_actions(|| unsafe {
-                if self.appkit_hidden.get() {
-                    self.appkit_hidden.set(false);
-                    let flag: BOOL = NO;
-                    let _: () = msg_send![self.webview, setHidden: flag];
+            with_disabled_ca_actions(|| {
+                unsafe {
+                    if self.appkit_hidden.get() {
+                        self.appkit_hidden.set(false);
+                        let flag: BOOL = NO;
+                        let _: () = msg_send![self.webview, setHidden: flag];
+                    }
+                    let alpha: f64 = 1.0;
+                    if self.last_alpha.get() != Some(alpha) {
+                        let _: () = msg_send![self.webview, setAlphaValue: alpha];
+                        self.last_alpha.set(Some(alpha));
+                    }
                 }
-                let alpha: f64 = 1.0;
-                if self.last_alpha.get() != Some(alpha) {
-                    let _: () = msg_send![self.webview, setAlphaValue: alpha];
-                    self.last_alpha.set(Some(alpha));
-                }
-                let layer: *mut Object = msg_send![self.webview, layer];
-                if !layer.is_null() {
-                    let z: f64 = 0.0;
-                    let _: () = msg_send![layer, setZPosition: z];
-                }
+                self.apply_scene_layer_properties(0.0, true, false);
             });
         } else if self.appkit_hidden.get() {
             self.appkit_hidden.set(false);
@@ -8153,6 +8269,10 @@ impl EmbeddedWkWebView {
         self.appkit_hidden.set(true);
         self.last_frame.set(None);
         self.last_alpha.set(Some(1.0));
+        self.last_z_position.set(None);
+        self.last_layer_opaque.set(None);
+        self.last_scene_interactive.set(None);
+        self.last_inactive_policy.set(None);
         self.last_scene_presentation.set(None);
         self.last_zoom = None;
         self.media_suspended.store(false, Ordering::Release);

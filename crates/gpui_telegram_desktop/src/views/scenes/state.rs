@@ -1047,6 +1047,31 @@ requestAnimationFrame(loop);
 </body>
 </html>"#;
 
+/// Stabilizes displayed FPS to 2-FPS buckets above 20 FPS so minor 59/60 jitter never causes
+/// redundant GPUI redraws during steady playback while genuine FPS drops surface immediately.
+#[inline]
+pub const fn displayed_fps_bucket(fps: u32) -> u32 {
+    if fps >= 20 {
+        ((fps + 1) / 2) * 2
+    } else {
+        fps
+    }
+}
+
+/// Quantized snapshot of all HUD-visible telemetry and tour fields. Comparing fingerprints before
+/// and after `TourStateChanged` lets `ScenesWorkspace` suppress redundant `cx.notify()` redraws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetryDisplayFingerprint {
+    pub fps_bucket: Option<u32>,
+    pub frame_ms_half_step: Option<u32>,
+    pub drs_scale_5pct: Option<u32>,
+    pub governor_active: bool,
+    pub tour_supported: bool,
+    pub tour_state: TourPlaybackState,
+    pub interaction_mode: SceneInteractionMode,
+    pub is_paused: bool,
+}
+
 /// Full pure state machine for the unified "刷一刷" Interactive UI Plugin & 3D World Swipe Feed.
 pub struct ScenesWorkspaceState {
     pub active_filter: ImmersiveFeedFilter,
@@ -1067,7 +1092,12 @@ pub struct ScenesWorkspaceState {
     pub is_muted: bool,
     pub perf_tier: ScenePerfTier,
     pub live_fps: Option<u32>,
+    pub live_frame_ms: Option<f32>,
     pub live_dpr_scale: Option<f32>,
+    pub live_drs_scale: Option<f32>,
+    pub governor_active: bool,
+    pub native_engine_enabled: bool,
+    pub native_boot_ms: Option<f32>,
     pub active_capability: Option<String>,
     pub cinema_mode: bool,
     pub keycaps_visible: bool,
@@ -1129,7 +1159,12 @@ impl ScenesWorkspaceState {
             is_muted: false,
             perf_tier: ScenePerfTier::Auto,
             live_fps: None,
+            live_frame_ms: None,
             live_dpr_scale: None,
+            live_drs_scale: None,
+            governor_active: false,
+            native_engine_enabled: false,
+            native_boot_ms: None,
             active_capability: None,
             cinema_mode: false,
             keycaps_visible: true,
@@ -1792,12 +1827,50 @@ impl ScenesWorkspaceState {
         self.tour_elapsed_secs = None;
         self.tour_duration_secs = duration_secs;
         self.live_fps = None;
+        self.live_frame_ms = None;
         self.live_dpr_scale = None;
+        self.live_drs_scale = None;
+        self.governor_active = false;
+        self.native_boot_ms = None;
         self.keycaps_visible = true;
         self.scene_ready = false;
         self.stage_error = None;
         self.caption_expanded = false;
         self.active_media_slide = 0;
+    }
+
+    /// Stabilized FPS value for top-bar/bottom-bar HUD rendering.
+    pub fn displayed_fps(&self) -> Option<u32> {
+        self.live_fps.filter(|&v| v > 0).map(displayed_fps_bucket)
+    }
+
+    /// Effective live DRS / DPR render scale reported by the WebGL2 Governor.
+    pub fn effective_drs_scale(&self) -> Option<f32> {
+        self.live_drs_scale
+            .or(self.live_dpr_scale)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Computes a quantized display fingerprint so steady-state `TourStateChanged` telemetry packets
+    /// with unchanged FPS bucket, frame-time bucket, DRS scale, and tour state skip `cx.notify()`.
+    pub fn telemetry_display_fingerprint(&self) -> TelemetryDisplayFingerprint {
+        let frame_ms_half_step = self
+            .live_frame_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|ms| (ms * 2.0).round().max(1.0) as u32);
+        let drs_scale_5pct = self
+            .effective_drs_scale()
+            .map(|s| ((s * 20.0).round().max(1.0) as u32) * 5);
+        TelemetryDisplayFingerprint {
+            fps_bucket: self.displayed_fps(),
+            frame_ms_half_step,
+            drs_scale_5pct,
+            governor_active: self.governor_active,
+            tour_supported: self.tour_supported,
+            tour_state: self.tour_state,
+            interaction_mode: self.interaction_mode,
+            is_paused: self.is_paused,
+        }
     }
 
     /// Updates live tour playback telemetry received from `SceneBridgeEventKind::TourStateChanged`.

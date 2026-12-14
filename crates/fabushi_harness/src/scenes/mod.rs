@@ -23,6 +23,9 @@ pub mod tour_bridge;
 mod tour_bridge_js;
 mod tour_bridge_shim_js;
 pub mod vendor;
+pub mod webgl_governor_js;
+#[cfg(test)]
+mod webgl_governor_tests;
 
 pub use disk_cache::{
     DEFAULT_SCENE_DISK_CACHE_MAX_BYTES, DEFAULT_SCENE_DISK_CACHE_MAX_ENTRIES,
@@ -70,6 +73,7 @@ pub use vendor::{
     bundled_three_r180_module_js, prewarm_vendor_three_assets, resolve_vendor_three_addon,
     resolve_vendor_three_asset, three_core_js_bytes, three_module_js_bytes,
 };
+pub use webgl_governor_js::{WEBGL_GOVERNOR_CACHE_EPOCH, build_webgl_governor_script};
 
 /// Maximum accepted scene HTML bundle size (2 MiB).
 pub const MAX_SCENE_HTML_BUNDLE_BYTES: usize = 2 * 1024 * 1024;

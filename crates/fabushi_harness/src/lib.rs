@@ -42,6 +42,7 @@ pub mod vault;
 pub mod web_search;
 pub mod workflows;
 pub mod workspace;
+pub mod world_engine;
 
 #[cfg(test)]
 mod perf_proof_tests;
@@ -370,6 +371,16 @@ pub use workflows::{
 pub use workspace::{
     OrphanCleanupReport, WorkspaceError, WorkspaceLease, WorkspaceLeaseKind, WorkspaceManager,
     WorktreeEntry,
+};
+pub use world_engine::{
+    CameraKeyframe, CameraPose, DistillError, DistillResult, DrsPidController, FbWorldArchive,
+    GaussianSplatChunk, GovernorProfile, MeshletChunk, MeshletCullResult, NativeWorldSession,
+    NativeWorldStats, RadianceCell, RawGaussianInput, RawTriangleMesh, RecommendedGovernorTier,
+    RenderedWorldFrame, ScenePerfProfile, SceneSnapshotMeta, ShaderArchiveSection,
+    ShaderBackendKind, ShaderKernelKind, SpatialRadianceCache, WorldCacheTelemetry,
+    WorldEngineStore, WorldFormatError, WorldHeader, WorldStoreConfig, WorldStoreError,
+    distill_fapp_bytes, distill_fapp_dir, distill_mesh_and_splats, profile_scene_html,
+    spacewarp_reproject,
 };
 
 #[cfg(test)]

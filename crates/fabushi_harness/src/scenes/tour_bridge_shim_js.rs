@@ -8,11 +8,33 @@
 //!   routes `destination` through a per-context `masterGain` + soft `DynamicsCompressorNode` limiter,
 //!   ramps gain smoothly (20–25ms) before suspend/after resume, and gates `AudioContext.prototype.resume()`
 //!   so scenes & `visibilitychange` handlers cannot bypass mute/parked state
-//! - Non-destructive `window.devicePixelRatio` capping (`auto` <= 1.25x, `turbo` 1.0x, `crisp` native)
+//! - Non-destructive `window.devicePixelRatio` capping (`auto` <= 1.25x, `turbo`/`extreme` 1.0x, `crisp` native)
 //!   with zero mid-playback `resize` churn
+//! - Deep WebGL2/Three.js Runtime Driver & Shader Governor (`window.__FABUSHI_WEBGL_GOVERNOR__`)
+//!   injected immediately after the preload shim in `<head>` before any scene/Three.js script
 //! - Virtualized `requestAnimationFrame` + `performance.now()` + parked-only timer freezing
-//! - Honest post-ready FPS sampling (never reports fake `60 FPS` on loading screens)
+//! - Honest post-ready FPS sampling & real frame-time feed to the WebGL2 Governor PID DRS loop
 //! - Clean `document.hidden` / `visibilitychange` emulation & WebGL context eviction helper
+
+use std::sync::OnceLock;
+
+use super::webgl_governor_js::WEBGL_GOVERNOR_SCRIPT_BODY;
+
+/// Returns the combined `<head>` preload shim + WebGL2/Three.js Governor script payload.
+pub(super) fn runtime_preload_shim_with_governor() -> &'static str {
+    static COMBINED: OnceLock<String> = OnceLock::new();
+    COMBINED
+        .get_or_init(|| {
+            let mut out = String::with_capacity(
+                RUNTIME_PRELOAD_SHIM_BODY.len() + WEBGL_GOVERNOR_SCRIPT_BODY.len() + 2,
+            );
+            out.push_str(RUNTIME_PRELOAD_SHIM_BODY);
+            out.push('\n');
+            out.push_str(WEBGL_GOVERNOR_SCRIPT_BODY);
+            out
+        })
+        .as_str()
+}
 
 pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
 (function() {
@@ -41,16 +63,23 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
   const frameWaiters = [];
 
   const nativeDpr = Math.max(1, Number(window.devicePixelRatio) || 1);
-  let dprMode = (cfg.dprMode === 'turbo' || cfg.dprMode === 'crisp') ? cfg.dprMode : 'auto';
+  function normalizeDprMode(raw) {
+    const m = String(raw || 'auto').trim().toLowerCase();
+    if (m === 'extreme' || m === 'drs' || m === 'max_fps' || m === 'maxfps') return 'extreme';
+    if (m === 'turbo' || m === '1x' || m === 'fast') return 'turbo';
+    if (m === 'crisp' || m === 'native' || m === '2x') return 'crisp';
+    return 'auto';
+  }
+  let dprMode = normalizeDprMode(cfg.dprMode);
   let currentDpr = computeEffectiveDpr();
-  let fpsWindowStart = nativePerfNow(), fpsWindowFrames = 0, rollingFps = null;
+  let fpsWindowStart = nativePerfNow(), fpsWindowFrames = 0, rollingFps = null, prevPaintedNow = 0;
 
   function computeEffectiveDpr() {
-    if (dprMode === 'turbo') return 1;
+    if (dprMode === 'turbo' || dprMode === 'extreme') return 1;
     if (dprMode === 'crisp') return nativeDpr;
     return Math.min(nativeDpr, 1.25);
   }
-  function applyDprOverride(emitResize) {
+  function applyDprOverride(emitResize, forceResize) {
     const next = computeEffectiveDpr();
     const changed = Math.abs(next - currentDpr) > 0.01;
     currentDpr = next;
@@ -60,12 +89,12 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
         get: function() { return currentDpr; }
       });
     } catch (_) {}
-    if (changed && emitResize) {
+    if ((changed || forceResize) && emitResize) {
       try { window.dispatchEvent(new Event('resize')); } catch (_) {}
     }
     return changed;
   }
-  applyDprOverride(false);
+  applyDprOverride(false, false);
 
   // Define document.hidden / visibilityState upfront as visible during prewarm boot so
   // setDocumentHidden(true) always transitions cleanly when parking after True Visual Ready.
@@ -429,7 +458,13 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     const sameVsync = typeof ts === 'number' && lastFrameTs >= 0 && Math.abs(ts - lastFrameTs) < 1.0;
     if (!sameVsync) {
       if (typeof ts === 'number') lastFrameTs = ts;
+      const frameDt = prevPaintedNow > 0 ? (now - prevPaintedNow) : 0;
+      prevPaintedNow = now;
       paintedFrames += 1;
+      const gov = window.__FABUSHI_WEBGL_GOVERNOR__;
+      if (gov && typeof gov.recordFrame === 'function') {
+        try { gov.recordFrame(frameDt); } catch (_) {}
+      }
       if (visualReadyMarked && !rafFrozen) {
         postReadyFrames += 1;
         fpsWindowFrames += 1;
@@ -491,6 +526,9 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
   function freezeRaf(freeze) {
     const next = !!freeze;
     if (next === rafFrozen) return;
+    prevPaintedNow = 0;
+    const gov = window.__FABUSHI_WEBGL_GOVERNOR__;
+    if (gov && typeof gov.resetTiming === 'function') { try { gov.resetTiming(); } catch (_) {} }
     if (next) {
       rafFrozen = true;
       rafFrozenAt = nativePerfNow();
@@ -558,11 +596,14 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     },
     isVisualReadyMarked: function() { return visualReadyMarked; },
     setDprMode: function(mode) {
-      const m = String(mode || 'auto').toLowerCase();
-      dprMode = (m === 'turbo' || m === 'crisp') ? m : 'auto';
-      applyDprOverride(true);
+      const prevMode = dprMode;
+      dprMode = normalizeDprMode(mode);
+      const gov = window.__FABUSHI_WEBGL_GOVERNOR__;
+      if (gov && typeof gov.setMode === 'function') { try { gov.setMode(dprMode); } catch (_) {} }
+      applyDprOverride(true, prevMode !== dprMode);
     },
     getDprMode: function() { return dprMode; },
+    getNativeDpr: function() { return nativeDpr; },
     getCurrentDpr: function() { return currentDpr; },
     getRollingFps: function() { return (visualReadyMarked && !rafFrozen) ? rollingFps : null; },
     getPaintedFrames: function() { return paintedFrames; },

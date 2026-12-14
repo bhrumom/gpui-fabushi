@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.64.0",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.64.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增 Fabushi WebGL2 / Three.js 运行时驱动与着色器调度器（WebGL2 Governor，100% 本地实时渲染，零云端串流、零视频降级）：在 `<head>` 预注入 `window.__FABUSHI_WEBGL_GOVERNOR__`，提供 `Auto / Turbo / 🔥 极限锁帧 (Extreme) / Crisp` 四档调度策略；强制 `preserveDrawingBuffer: false` 与非 `crisp` 模式 `desynchronized: true`，集成闭环 PID 动态分辨率缩放（DRS `0.55..1.0`）与一致性 FBO 附件缩放（杜绝 `FRAMEBUFFER_INCOMPLETE_ATTACHMENT`）、全屏 `RGBA32F -> RGBA16F` 自动降级、MSAA 与 4K/2K 阴影贴图钳制、远景级联阴影时域缓存（`1-in-4` / `1-in-6` 帧并在用户交互时立即刷新），以及带 `COMPILE_STATUS` 自动回退保护的精准 GLSL 循环限幅（SSAO / 体积云 / 水面 SSR），大幅提升离线电影级 `.fapp` 3D 场景实时帧率。",
+            "新增纯本地原生 3D 世界引擎（Native World Engine）与 AOT `.fbworld` 蒸馏器（`fabushi_harness::world_engine`，100% 安全 Rust 零 WebView 实现）：定义 64 字节缓存行对齐的 `.fbworld` v1（`FBWLD001`）二进制归档格式（32B 量化 3DGS 高斯泼溅、48B 带背面圆锥剔除 Meshlet、32B O(1) 空间辐射场探针与 SHA-256 校验），内置离线 `.fapp` GPU 负载剖析与确定性蒸馏器、16×16 分块 3DGS 原生 BGRA8 + 深度 + 运动矢量光栅化器、`<1ms` 120Hz 深度重投影（Spacewarp）6DoF 实时交互渲染、5 组可编译 MSL / WGSL GPU 计算着色器内核，以及 `~/.fabushi/world_cache/` 持久化零拷贝 LRU 缓存（热读取 `<2ms`）。",
+            "升级 GPUI「刷一刷」为 120Hz 物理弹簧滑屏合成器并新增「⚡ 原生引擎」一键切换（`NativeWorldStage`）：滑屏采用 180ms 120Hz 临界阻尼弹簧动画并在稳态严格归零至 0-FPS 空闲；邻居预热引入 `1200ms` 稳定期与活跃 `FPS >= 42` 帧率门控（附 `2500ms` 防死锁兜底）消除 GPU 争抢；顶栏新增 WebGL2 Governor 四档状态与原生 120Hz 遥测胶囊（配合 `TelemetryDisplayFingerprint` 消除稳态无效重绘），同时优化 macOS `WKWebView` 停泊槽 `WKInactiveSchedulingPolicySuspend`、活跃不透明图层与属性变更缓存。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面提速本地 `.fapp` 加载与回环管线：新增 `~/.fabushi/cache/scenes_prepared/` 持久化 L2 预处理 HTML 与改写 JS 原子磁盘缓存（`.fprep` 128 MiB / 128 项 LRU、硬件加速 `ring::digest::SHA256` 校验、`WEBGL_GOVERNOR_CACHE_EPOCH` 盐化 ETag 失效与 O(K) 原地 32 字节会话令牌修补），并在后台 `spawn_blocking` 主动预编译即将滑入场景的 `preload=1` / `preload=0` 双变体实现首次 HTTP GET 0 次实时改写；不可变资产头升级为 `public, max-age=31536000, immutable`，并开放 `/s/{tok}/world-meta/{app_id}` 与 `/s/{tok}/fbworld/{app_id}` 本地回环接口。",
+            "全面重构跨平台 CEF OSR 帧传输链路（与预编译 CEF 156 `156.0.26.16` 引擎 100% 协议兼容）：引入每标签页 1 槽解码前最新帧覆盖合并（`CpuFrameCoalescer`）与活跃标签页优先解码线程，在高频帧突发下直接于 Base64 解码前丢弃过时帧消除延迟积压；新增每标签页 3 块复用 BGRA8 像素缓冲环（同步接入 macOS `MachReceiver`）与单调 `FrameTransportStats` 遥测，并启用显示刷新率自适应 `SetFrameRate`（活跃 60–120Hz / 隐藏 15Hz）与垂直同步合并的 GPUI `RenderImage` 上传。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the Fabushi WebGL2 / Three.js Runtime Driver & Shader Governor (100% local real-time rendering — zero cloud streaming, zero video fallback): pre-injects `window.__FABUSHI_WEBGL_GOVERNOR__` in `<head>` with 4 performance tiers (`Auto / Turbo / Extreme DRS / Crisp`), enforcing `preserveDrawingBuffer: false` and `desynchronized: true` (outside `crisp`), closed-loop PID Dynamic Resolution Scaling (`0.55..1.0`) with coherent per-FBO attachment scaling (zero `FRAMEBUFFER_INCOMPLETE_ATTACHMENT`), automatic full-screen `RGBA32F -> RGBA16F` RT downgrade, offscreen MSAA & 4K/2K shadow clamping, temporal far-shadow cascade caching (`1-in-4` / `1-in-6` frames with instant flush on interaction), and crash-proof surgical GLSL fragment loop caps (SSAO / volumetric clouds / water SSR) with automatic `COMPILE_STATUS` fallback.",
+            "Added the pure-local Native 3D World Engine & AOT `.fbworld` Distiller (`fabushi_harness::world_engine`, 100% safe Rust, zero WebView): defines the 64-byte cache-line aligned `.fbworld` v1 (`FBWLD001`) binary archive (32B quantized 3DGS splats, 48B meshlets with backface cones, 32B O(1) spatial radiance probes, hardware-accelerated SHA-256 integrity), offline `.fapp` GPU profiler & deterministic distiller, 16x16 tiled 3DGS BGRA8 + depth + motion-vector rasterizer, `<1ms` 120Hz Depth-Warp Spacewarp 6DoF interaction, 5 compilable MSL & WGSL compute kernels, and persistent `~/.fabushi/world_cache/` zero-copy LRU caching with `<2ms` warm opens.",
+            "Upgraded the GPUI Swipe Feed to a 120Hz critically-damped spring compositor (`180ms` transition settling to strict 0-FPS idle) with FPS-gated adaptive neighbor prewarm (`1200ms` settle + active `FPS >= 42` gate + `2500ms` anti-deadlock fallback), a one-click Native Engine toggle (`NativeWorldStage`), a 4-tier WebGL2 Governor & 120Hz telemetry HUD with `TelemetryDisplayFingerprint` steady-state redraw suppression, and macOS `WKWebView` parked-slot suspension (`WKInactiveSchedulingPolicySuspend`), opaque active layers, and cached ObjC property updates."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Accelerated local `.fapp` loopback serving with a persistent L2 prepared-HTML & rewritten-JS disk cache under `~/.fabushi/cache/scenes_prepared/` (atomic `.fprep` 128 MiB / 128-entry LRU, hardware-accelerated `ring::digest::SHA256` verification, `WEBGL_GOVERNOR_CACHE_EPOCH`-salted ETag invalidation, O(K) in-place 32-byte token patching) and proactive background AOT pre-prepare compiling both `preload=1` and `preload=0` variants before WebView navigation (`0` prepares on first HTTP GET); upgraded immutable asset headers to `public, max-age=31536000, immutable` and added `/s/{tok}/world-meta/{app_id}` & `/s/{tok}/fbworld/{app_id}` endpoints.",
+            "Re-engineered cross-platform CEF OSR frame transport while maintaining 100% wire compatibility with prebuilt CEF 156 `156.0.26.16`: added per-tab 1-slot pre-decode latest-frame coalescing (`CpuFrameCoalescer`) with active-tab priority decoding so superseded Base64 `CpuFrame`s are dropped before decoding, a bounded 3-buffer recycled BGRA8 pixel ring (also wired into macOS `MachReceiver`) with monotonic `FrameTransportStats`, and display-matched `SetFrameRate` (60–120Hz active / 15Hz hidden) paired with vsync-coalesced GPUI `RenderImage` uploads."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.63.6",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.6",

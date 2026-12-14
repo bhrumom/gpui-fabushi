@@ -13,14 +13,16 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bot_browser::engine::CefEngineHost;
 #[cfg(not(target_os = "macos"))]
 use bot_browser::engine::{EngineStatus, OpenTabOptions};
 use fabushi_harness::scenes::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
-    SceneInteractionMode,
+    SceneDprMode, SceneInteractionMode,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -41,29 +43,45 @@ use crate::theme::{IconName, TdesktopThemePalette};
 use crate::views::browser::engine_surface::CefEngineSurface;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
 
+use super::native_world_stage::{
+    NativeWorldStage, distill_or_load_world_for_item_blocking, render_native_world_stage,
+};
 #[cfg(target_os = "macos")]
 use super::pool::should_loading_finished_mark_warm_ready;
 #[cfg(target_os = "macos")]
 use super::pool::StageSlot;
 use super::pool::{
-    LiveStagePool, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus, PREWARM_STABILIZE_DELAY_MS,
-    PooledSlotMeta, SCENE_FOCUS_JS, SCENE_RELEASE_WEBGL_JS, SCENE_SUSPEND_JS,
+    LiveStagePool, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus, PREWARM_RETRY_POLL_MS,
+    PREWARM_STABILIZE_DELAY_MS, PooledSlotMeta, SCENE_FOCUS_JS, SCENE_RELEASE_WEBGL_JS,
+    SCENE_SUSPEND_JS, SWIPE_TRANSITION_FRAME_MS, ScenePerfTier, SwipeSpringTransition,
     append_loopback_runtime_params, build_scene_resume_and_focus_js_with_tour,
-    build_scene_set_dpr_js, build_scene_set_muted_js, should_reload_slot_on_plugin_installed,
+    build_scene_set_dpr_js, build_scene_set_muted_js, cover_card_accent_colors,
+    is_fps_gated_prewarm_eligible, should_reload_slot_on_plugin_installed,
 };
 use super::render_overlays::{
     format_scene_count, render_comments_drawer, render_immersive_author_avatar,
     render_publish_scene_modal,
 };
 use super::render_stage::{
-    render_code_scene_status_overlay, render_douyin_bottom_caption_bar, render_empty_stage,
-    render_expanded_caption_sheet, render_polymorphic_gpui_stage, resolve_stage_image_source,
+    OutgoingSlideSnapshot, render_code_scene_status_overlay, render_douyin_bottom_caption_bar,
+    render_empty_stage, render_expanded_caption_sheet, render_outgoing_swipe_snapshot,
+    render_polymorphic_gpui_stage, resolve_stage_image_source,
 };
 use super::state::{
     ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload,
-    MAX_CONCURRENT_CLOUD_PREFETCHES, PublishTargetMode, SceneInputField, ScenesWorkspaceState,
-    TourPlaybackState,
+    MAX_CONCURRENT_CLOUD_PREFETCHES, PublishTargetMode, STARTER_THREE_SCENE_TEMPLATE,
+    SceneInputField, ScenesWorkspaceState, TourPlaybackState,
 };
+
+#[inline]
+const fn scene_perf_tier_to_dpr_mode(tier: ScenePerfTier) -> SceneDprMode {
+    match tier {
+        ScenePerfTier::Auto => SceneDprMode::Auto,
+        ScenePerfTier::Turbo => SceneDprMode::Turbo,
+        ScenePerfTier::Extreme => SceneDprMode::Extreme,
+        ScenePerfTier::Crisp => SceneDprMode::Crisp,
+    }
+}
 
 /// Last-resort safety fallback timeout (ms) for an active loopback page that never emits
 /// `first_frame_ready` (e.g., a broken or non-bridge custom HTML bundle).
@@ -237,6 +255,11 @@ pub struct ScenesWorkspace {
     prewarm_generation: u64,
     prewarm_timer_gen: Option<u64>,
     prewarm_ready_for_gen: Option<u64>,
+    active_ready_at: Option<Instant>,
+    swipe_spring: SwipeSpringTransition,
+    outgoing_slide_snapshot: Option<OutgoingSlideSnapshot>,
+    pub(super) latest_stage_height_px: f32,
+    pub(super) native_world_stage: NativeWorldStage,
     cover_image_cache: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
     fetching_cover_ids: HashSet<String>,
     #[cfg(target_os = "macos")]
@@ -262,6 +285,7 @@ pub struct ScenesWorkspace {
 
 impl Drop for ScenesWorkspace {
     fn drop(&mut self) {
+        self.native_world_stage.clear();
         #[cfg(target_os = "macos")]
         for mut handle in self.wk_pool.drain_all_handles() {
             handle.set_allow_first_responder(false);
@@ -310,6 +334,11 @@ impl ScenesWorkspace {
             prewarm_generation: 1,
             prewarm_timer_gen: None,
             prewarm_ready_for_gen: None,
+            active_ready_at: None,
+            swipe_spring: SwipeSpringTransition::new(),
+            outgoing_slide_snapshot: None,
+            latest_stage_height_px: 640.0,
+            native_world_stage: NativeWorldStage::new(),
             cover_image_cache: RefCell::new(HashMap::new()),
             fetching_cover_ids: HashSet::new(),
             #[cfg(target_os = "macos")]
@@ -365,30 +394,46 @@ impl ScenesWorkspace {
         }
     }
 
-    /// Cancels any pending 500ms staggered neighbor prewarm window (called on every swipe, reload,
-    /// or panel hide so rapid swiping dedicates 100% GPU/CPU strictly to the active slide).
+    /// Cancels any pending FPS-gated staggered neighbor prewarm window (called on every swipe,
+    /// reload, or panel hide so rapid swiping dedicates 100% GPU/CPU strictly to the active slide).
     fn cancel_pending_prewarm(&mut self) {
         self.prewarm_generation = self.prewarm_generation.wrapping_add(1).max(1);
         self.prewarm_timer_gen = None;
         self.prewarm_ready_for_gen = None;
+        self.active_ready_at = None;
     }
 
     #[inline]
     fn can_start_neighbor_prewarm(&self) -> bool {
-        self.active_slot_is_warm_ready()
-            && !self.is_stage_occluded()
-            && self.prewarm_ready_for_gen == Some(self.prewarm_generation)
+        if self.state.native_engine_enabled {
+            return false;
+        }
+        if self.prewarm_ready_for_gen != Some(self.prewarm_generation) {
+            return false;
+        }
+        let elapsed_ms = self
+            .active_ready_at
+            .map_or(0, |t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        is_fps_gated_prewarm_eligible(
+            self.active_slot_is_warm_ready(),
+            self.is_stage_occluded(),
+            elapsed_ms,
+            self.state.live_fps,
+        )
     }
 
-    /// Starts a 500ms stabilization timer once the active slide reaches True Visual Ready so `N+1`
-    /// only begins invisible GPU prewarming after `N`'s WebGL + WebAudio pipelines settle cleanly.
+    /// Starts an FPS-gated adaptive stabilization timer once the active slide reaches True Visual
+    /// Ready: waits at least `PREWARM_STABILIZE_DELAY_MS` (1200ms) and checks active FPS health
+    /// (`>= 42 FPS`, with a `2500ms` upper fallback) before allowing `N+1` GPU prewarming.
     fn schedule_staggered_prewarm(&mut self, cx: &mut Context<Self>) {
         if is_headless_test_env()
+            || self.state.native_engine_enabled
             || !self.active_slot_is_warm_ready()
             || self.is_stage_occluded()
         {
             return;
         }
+        self.active_ready_at.get_or_insert_with(Instant::now);
         let target_gen = self.prewarm_generation;
         if self.prewarm_ready_for_gen == Some(target_gen)
             || self.prewarm_timer_gen == Some(target_gen)
@@ -400,21 +445,360 @@ impl ScenesWorkspace {
             app.background_executor()
                 .timer(std::time::Duration::from_millis(PREWARM_STABILIZE_DELAY_MS))
                 .await;
+            loop {
+                let mut should_retry = false;
+                let alive = weak
+                    .update(app, |this, cx| {
+                        if this.prewarm_generation != target_gen
+                            || this.state.native_engine_enabled
+                            || !this.active_slot_is_warm_ready()
+                            || this.is_stage_occluded()
+                        {
+                            return;
+                        }
+                        let elapsed_ms = this.active_ready_at.map_or(PREWARM_STABILIZE_DELAY_MS, |t| {
+                            t.elapsed().as_millis().min(u64::MAX as u128) as u64
+                        });
+                        if is_fps_gated_prewarm_eligible(
+                            true,
+                            false,
+                            elapsed_ms,
+                            this.state.live_fps,
+                        ) {
+                            this.prewarm_ready_for_gen = Some(target_gen);
+                            this.mark_native_sync_dirty();
+                            #[cfg(not(target_os = "macos"))]
+                            this.prewarm_neighbor_cef_if_applicable(cx);
+                            cx.notify();
+                        } else {
+                            should_retry = true;
+                        }
+                    })
+                    .is_ok();
+                if !alive || !should_retry {
+                    break;
+                }
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(PREWARM_RETRY_POLL_MS))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Captures the outgoing slide's live frame or cover before stepping to the next/prev slide
+    /// so the 180ms 120Hz damped-spring compositor glides smoothly between cards.
+    fn capture_outgoing_slide_snapshot(&self, cx: &App) -> Option<OutgoingSlideSnapshot> {
+        let item = self.state.active_item()?;
+        let (accent_rgb, glow_rgba) = cover_card_accent_colors(&item.id, item.is_playable_game());
+        let image = if self.state.native_engine_enabled {
+            self.native_world_stage
+                .current_image()
+                .map(ImageSource::Render)
+                .or_else(|| self.resolve_item_cover_image(&item))
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = cx;
+                self.wkwebview_freeze_image
+                    .clone()
+                    .map(ImageSource::Render)
+                    .or_else(|| self.resolve_item_cover_image(&item))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.cef_surface
+                    .as_ref()
+                    .and_then(|surf| surf.read(cx).rendered_image().cloned())
+                    .map(ImageSource::Render)
+                    .or_else(|| self.resolve_item_cover_image(&item))
+            }
+        };
+        let icon_emoji = item.icon_emoji().to_string();
+        Some(OutgoingSlideSnapshot {
+            title: item.title,
+            icon_emoji,
+            accent_rgb,
+            glow_rgba,
+            image,
+        })
+    }
+
+    /// Drives the 180ms 120Hz damped-spring vertical swipe transition, settling strictly to
+    /// 0-FPS idle (async task exits completely) once finished or cancelled.
+    fn begin_swipe_spring_transition(
+        &mut self,
+        dir: i8,
+        outgoing: Option<OutgoingSlideSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if dir == 0 || is_headless_test_env() {
+            self.swipe_spring.cancel();
+            self.outgoing_slide_snapshot = None;
+            return;
+        }
+        self.outgoing_slide_snapshot = outgoing;
+        let target_gen = self.swipe_spring.start(dir, self.latest_stage_height_px);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(SWIPE_TRANSITION_FRAME_MS))
+                    .await;
+                let mut keep_running = false;
+                let alive = weak
+                    .update(app, |this, cx| {
+                        if this.swipe_spring.generation() != target_gen {
+                            return;
+                        }
+                        if this.swipe_spring.sample_at(Instant::now()) {
+                            keep_running = true;
+                            cx.notify();
+                        } else {
+                            this.outgoing_slide_snapshot = None;
+                            this.mark_native_sync_dirty();
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive || !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles between the local zero-WebView Native World Engine (`⚡ 原生引擎`) and the WebGL2
+    /// Governor runtime so users can compare live FPS and `<5ms` boot latency side-by-side.
+    pub fn toggle_native_engine_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.native_engine_enabled = !self.state.native_engine_enabled;
+        self.swipe_spring.cancel();
+        self.outgoing_slide_snapshot = None;
+        if self.state.native_engine_enabled {
+            self.cancel_pending_prewarm();
+            self.suspend_active_scene_media();
+            self.suspend_non_active_slots();
+            self.hide_all_wk_pool_slots();
+            self.load_active_item_into_native_world(cx);
+        } else {
+            self.native_world_stage.clear();
+            self.state.native_boot_ms = None;
+            self.loaded_stage_url.clear();
+            self.pending_focus_claim = true;
+            self.mark_native_sync_dirty();
+            self.sync_active_stage(cx);
+        }
+        cx.notify();
+    }
+
+    fn load_active_item_into_native_world(&mut self, cx: &mut Context<Self>) {
+        if !self.state.native_engine_enabled {
+            return;
+        }
+        let Some(item) = self.state.active_item() else {
+            self.native_world_stage.clear();
+            return;
+        };
+        if self.native_world_stage.is_loaded_for(&item.id) {
+            self.ensure_native_world_tick_loop(cx);
+            return;
+        }
+
+        let cache_key = item
+            .ui_plugin_app_id()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(item.id.as_str())
+            .to_string();
+        if let Ok(Some(tel)) = self.native_world_stage.open_cached_world(&item.id, &cache_key) {
+            self.state.native_boot_ms = Some(tel.boot_latency_ms);
+            self.state.scene_ready = true;
+            self.state.stage_loading = false;
+            self.state.stage_error = None;
+            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
+            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
+            self.state.live_drs_scale = Some(tel.drs_scale);
+            self.ensure_native_world_tick_loop(cx);
+            cx.notify();
+            return;
+        }
+
+        let installed_dir = item
+            .ui_plugin_app_id()
+            .and_then(|aid| self.fapp_host.as_ref()?.installer_arc().active_slot_dir(aid).ok());
+        let local_fapp_path = match &item.payload {
+            ImmersiveItemPayload::UiPlugin {
+                local_fapp_path: Some(raw),
+                ..
+            } => {
+                let candidate = PathBuf::from(raw);
+                if candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let fallback_html = STARTER_THREE_SCENE_TEMPLATE.to_string();
+        let store = self.native_world_stage.store_arc();
+        let item_id = item.id.clone();
+        let slug = item.stage_slug();
+        let title = item.title.clone();
+        let expected_slide_gen = self.state.active_slide_gen;
+        self.state.stage_loading = true;
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let result = app
+                .background_executor()
+                .spawn(async move {
+                    distill_or_load_world_for_item_blocking(
+                        store,
+                        cache_key,
+                        slug,
+                        title,
+                        installed_dir,
+                        local_fapp_path,
+                        fallback_html,
+                    )
+                })
+                .await;
             let _ = weak.update(app, |this, cx| {
-                if this.prewarm_generation != target_gen
-                    || !this.active_slot_is_warm_ready()
-                    || this.is_stage_occluded()
+                if !this.state.native_engine_enabled
+                    || this.state.active_slide_gen != expected_slide_gen
                 {
                     return;
                 }
-                this.prewarm_ready_for_gen = Some(target_gen);
-                this.mark_native_sync_dirty();
-                #[cfg(not(target_os = "macos"))]
-                this.prewarm_neighbor_cef_if_applicable(cx);
+                match result {
+                    Ok((archive, profile, boot_ms)) => {
+                        let tel = this.native_world_stage.open_from_distilled_archive(
+                            &item_id, archive, profile, boot_ms,
+                        );
+                        this.state.native_boot_ms = Some(tel.boot_latency_ms);
+                        this.state.scene_ready = true;
+                        this.state.stage_loading = false;
+                        this.state.stage_error = None;
+                        this.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
+                        this.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
+                        this.state.live_drs_scale = Some(tel.drs_scale);
+                        this.ensure_native_world_tick_loop(cx);
+                    }
+                    Err(err) => {
+                        this.state.stage_loading = false;
+                        this.native_world_stage.set_loading_error(&item_id, err);
+                    }
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn ensure_native_world_tick_loop(&mut self, cx: &mut Context<Self>) {
+        if is_headless_test_env()
+            || !self.state.native_engine_enabled
+            || !self
+                .native_world_stage
+                .should_keep_ticking(self.state.is_paused, self.is_stage_occluded())
+        {
+            return;
+        }
+        let target_gen = self.native_world_stage.session_gen();
+        if !self.native_world_stage.mark_tick_loop_active(target_gen) {
+            return;
+        }
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(SWIPE_TRANSITION_FRAME_MS))
+                    .await;
+                let mut keep_running = false;
+                let alive = weak
+                    .update(app, |this, cx| {
+                        if !this.state.native_engine_enabled
+                            || this.native_world_stage.session_gen() != target_gen
+                            || !this
+                                .native_world_stage
+                                .should_keep_ticking(this.state.is_paused, this.is_stage_occluded())
+                        {
+                            this.native_world_stage.clear_tick_loop_if(target_gen);
+                            return;
+                        }
+                        if let Some(tel) = this.native_world_stage.step_120hz_tick() {
+                            this.state.live_fps =
+                                Some(tel.estimated_fps.round().max(1.0) as u32);
+                            this.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
+                            this.state.live_drs_scale = Some(tel.drs_scale);
+                            cx.notify();
+                        }
+                        keep_running = true;
+                    })
+                    .is_ok();
+                if !alive || !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn handle_native_world_pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        secondary: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.swipe_spring.cancel();
+        self.outgoing_slide_snapshot = None;
+        self.native_world_stage.handle_pointer_down(x, y, secondary);
+        self.state.apply_auto_takeover();
+        self.state.keycaps_visible = false;
+        cx.notify();
+    }
+
+    pub(super) fn handle_native_world_pointer_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tel) = self.native_world_stage.handle_pointer_move(x, y) {
+            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
+            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
+            self.state.live_drs_scale = Some(tel.drs_scale);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_native_world_pointer_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(tel) = self.native_world_stage.handle_pointer_up() {
+            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
+            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
+            self.state.live_drs_scale = Some(tel.drs_scale);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_native_world_zoom(&mut self, delta_lines: f32, cx: &mut Context<Self>) {
+        if let Some(tel) = self.native_world_stage.handle_zoom_wheel(delta_lines) {
+            self.state.apply_auto_takeover();
+            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
+            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
+            self.state.live_drs_scale = Some(tel.drs_scale);
+            cx.notify();
+        }
+    }
+
+    pub fn reset_native_world_camera(&mut self, cx: &mut Context<Self>) {
+        if let Some(tel) = self.native_world_stage.reset_camera() {
+            self.state.interaction_mode = SceneInteractionMode::Browse;
+            self.state.tour_state = TourPlaybackState::Playing;
+            self.state.is_paused = false;
+            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
+            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
+            self.ensure_native_world_tick_loop(cx);
+            cx.notify();
+        }
     }
 
     /// Attaches the Desktop `.fapp` host so `LocalSceneRuntimeServer` serves verified multi-file
@@ -452,12 +836,14 @@ impl ScenesWorkspace {
 
     /// Returns `true` on macOS when an unoccluded, visually-ready active `WKWebView` inside Swipe
     /// Feed should retain AppKit `NSWindow.firstResponder` so arrow keys, WASD, and Space drive
-    /// the game directly. Returns `false` while a cold active slide is still `Prewarming` so GPUI
-    /// shortcuts (`PageDown`/`Down`/`Esc`) stay responsive over the loading cover card.
+    /// the game directly. Returns `false` while Native World Engine is active, while a swipe
+    /// transition is animating, or while a cold active slide is still `Prewarming`.
     pub fn should_native_webview_own_keyboard(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            if self.is_stage_occluded()
+            if self.state.native_engine_enabled
+                || self.swipe_spring.is_active()
+                || self.is_stage_occluded()
                 || self.popover_passthrough
                 || self.state.active_input != SceneInputField::None
                 || self.state.stage_error.is_some()
@@ -481,7 +867,8 @@ impl ScenesWorkspace {
     pub fn is_live_cef_stage_focused(&self, window: &Window, cx: &App) -> bool {
         #[cfg(not(target_os = "macos"))]
         {
-            if self.is_stage_occluded()
+            if self.state.native_engine_enabled
+                || self.is_stage_occluded()
                 || self.state.active_input != SceneInputField::None
                 || self.state.stage_error.is_some()
             {
@@ -501,11 +888,12 @@ impl ScenesWorkspace {
     /// Returns the GPUI `FocusHandle` that `AppShell::render()` should keep focused while
     /// `ActiveWorkspacePanel::Scenes` is active:
     /// - Linux/Windows live game/scene: `CefEngineSurface`'s focus handle (zero-click gameplay!)
-    /// - Modals/drawers/loading/macOS GPUI fallback: `ScenesWorkspace`'s own focus handle.
+    /// - Native World Engine / Modals / Drawers / Loading / macOS GPUI fallback: `ScenesWorkspace`'s handle.
     pub fn preferred_focus_handle(&self, cx: &App) -> FocusHandle {
         #[cfg(not(target_os = "macos"))]
         {
-            if !self.is_stage_occluded()
+            if !self.state.native_engine_enabled
+                && !self.is_stage_occluded()
                 && self.state.active_input == SceneInputField::None
                 && self.state.stage_error.is_none()
                 && self
@@ -859,7 +1247,8 @@ impl ScenesWorkspace {
     }
 
     fn should_display_native_webview(&self) -> bool {
-        !self.is_stage_occluded()
+        !self.state.native_engine_enabled
+            && !self.is_stage_occluded()
             && self.state.stage_error.is_none()
             && self.active_stage_target().is_some()
     }
@@ -894,10 +1283,15 @@ impl ScenesWorkspace {
         let now_occluded = self.is_stage_occluded();
         if now_occluded {
             self.cancel_pending_prewarm();
+            self.native_world_stage.bump_session_gen();
         }
         self.apply_native_occlusion_transition(was_occluded, now_occluded, popover_passthrough);
-        if !now_occluded && self.active_slot_is_warm_ready() {
-            self.schedule_staggered_prewarm(cx);
+        if !now_occluded {
+            if self.state.native_engine_enabled {
+                self.ensure_native_world_tick_loop(cx);
+            } else if self.active_slot_is_warm_ready() {
+                self.schedule_staggered_prewarm(cx);
+            }
         }
         cx.notify();
     }
@@ -919,6 +1313,8 @@ impl ScenesWorkspace {
                 .as_ref()
                 .is_some_and(ImmersiveFeedItem::should_autoplay_tour);
             let show_active = !now_occluded
+                && !self.state.native_engine_enabled
+                && !self.swipe_spring.is_active()
                 && self.state.stage_error.is_none()
                 && self.active_stage_target().is_some()
                 && self.active_slot_is_warm_ready();
@@ -929,9 +1325,10 @@ impl ScenesWorkspace {
 
             for slot in self.wk_pool.iter_mut() {
                 let is_active = active_id.as_deref() == Some(slot.meta.item_id.as_str());
-                if now_occluded {
+                if now_occluded || self.state.native_engine_enabled {
                     if is_active
                         && !was_occluded
+                        && !self.state.native_engine_enabled
                         && slot.meta.warm_ready
                         && !slot.is_prewarming
                         && !slot.handle.is_hidden()
@@ -1022,6 +1419,9 @@ impl ScenesWorkspace {
 
     pub fn hide_native_surfaces(&mut self, cx: &mut Context<Self>) {
         self.cancel_pending_prewarm();
+        self.swipe_spring.cancel();
+        self.outgoing_slide_snapshot = None;
+        self.native_world_stage.bump_session_gen();
         self.suspend_active_scene_media();
         #[cfg(target_os = "macos")]
         {
@@ -1058,6 +1458,12 @@ impl ScenesWorkspace {
         self.externally_occluded = false;
         self.pending_focus_claim = true;
         self.ensure_runtime_server_started(cx);
+        if self.state.native_engine_enabled {
+            self.hide_all_wk_pool_slots();
+            self.load_active_item_into_native_world(cx);
+            cx.notify();
+            return;
+        }
         self.mark_native_sync_dirty();
         let active_item = self.state.active_item();
         let auto_tour = active_item
@@ -1144,6 +1550,8 @@ impl ScenesWorkspace {
                     server_arc.set_scene_disk_cache(
                         fabushi_harness::scenes::SceneDiskCache::open_default(),
                     );
+                    server_arc.set_active_dpr_mode(scene_perf_tier_to_dpr_mode(this.state.perf_tier));
+                    server_arc.set_world_engine_store(this.native_world_stage.store_arc());
                     // Flush all bundles that arrived while the server was starting (zero drops!).
                     for (scene_id, entry) in this.state.drain_pending_dynamic_bundles() {
                         server_arc.register_dynamic_scene(entry);
@@ -1183,6 +1591,8 @@ impl ScenesWorkspace {
     ///   ONLY on True Visual Ready (`FirstFrameReady`) and immediately park at ~0% CPU/GPU/audio
     ///   without ever mutating the active slide's HUD.
     /// - Late events from outgoing slides are dropped cleanly (zero cross-slide contamination).
+    /// - Steady-state `TourStateChanged` telemetry suppresses redundant `cx.notify()` redraws when
+    ///   displayed FPS bucket, frame-time bucket, DRS scale, and tour state are unchanged.
     fn handle_scene_bridge_event(&mut self, ev: SceneBridgeEvent, cx: &mut Context<Self>) {
         let ev_slug = ev.slug.trim().to_ascii_lowercase();
         let active_item = self.state.active_item();
@@ -1241,12 +1651,28 @@ impl ScenesWorkspace {
             return;
         }
 
-        // Only record measured FPS once the scene is actually visually ready (never report a fake
-        // 60 FPS while a loading bar like `SHAPING EIGHT WORLDS` is still running).
-        if (self.state.scene_ready || ev.kind == SceneBridgeEventKind::FirstFrameReady)
-            && let Some(fps) = ev.fps.filter(|&v| v > 0)
-        {
-            self.state.live_fps = Some(fps);
+        if self.state.native_engine_enabled {
+            return;
+        }
+
+        let before_fp = self.state.telemetry_display_fingerprint();
+        let prev_capability = self.state.active_capability.clone();
+
+        // Only record measured FPS / Governor metrics once the scene is actually visually ready
+        // (never report a fake 60 FPS while a loading bar like `SHAPING EIGHT WORLDS` is running).
+        if self.state.scene_ready || ev.kind == SceneBridgeEventKind::FirstFrameReady {
+            if let Some(fps) = ev.fps.filter(|&v| v > 0) {
+                self.state.live_fps = Some(fps);
+            }
+            if let Some(ms) = ev.frame_ms.filter(|v| v.is_finite() && *v > 0.0) {
+                self.state.live_frame_ms = Some(ms);
+            }
+            if let Some(drs) = ev.drs_scale.filter(|v| v.is_finite() && *v > 0.0) {
+                self.state.live_drs_scale = Some(drs);
+            }
+            if let Some(active) = ev.governor_active {
+                self.state.governor_active = active;
+            }
         }
         if let Some(scale) = ev.dpr_scale.filter(|v| v.is_finite() && *v > 0.0) {
             self.state.live_dpr_scale = Some(scale);
@@ -1304,11 +1730,13 @@ impl ScenesWorkspace {
                 }
                 self.state.scene_ready = true;
                 self.state.stage_loading = false;
+                self.active_ready_at = Some(Instant::now());
                 self.pending_focus_claim = true;
 
                 #[cfg(target_os = "macos")]
                 {
                     let occluded = self.is_stage_occluded();
+                    let spring_active = self.swipe_spring.is_active();
                     let is_muted = self.state.is_muted;
                     let popover = self.popover_passthrough;
                     let allow_input =
@@ -1316,7 +1744,7 @@ impl ScenesWorkspace {
                     let stage_bounds = self.latest_stage_bounds;
                     if let Some(ref item) = active_item {
                         if let Some(slot) = self.wk_pool.get_mut(&item.id) {
-                            if !occluded {
+                            if !occluded && !spring_active {
                                 if let Some(bounds) = stage_bounds {
                                     // Strict activation order:
                                     // 2. Sync exact bounds + reveal Active
@@ -1338,6 +1766,9 @@ impl ScenesWorkspace {
                                     // and reveal at exact bounds before running `resumeView`.
                                     slot.meta.preloaded_paused = true;
                                 }
+                            } else if !occluded {
+                                // Swipe spring still gliding (<=180ms): hold reveal cleanly until settle.
+                                slot.meta.preloaded_paused = true;
                             } else {
                                 slot.meta.preloaded_paused = true;
                                 slot.handle.set_allow_first_responder(false);
@@ -1354,7 +1785,7 @@ impl ScenesWorkspace {
                     self.eval_scene_js(&resume_js);
                 }
 
-                // Begin the 500ms stabilization timer before prewarming `N+1`.
+                // Begin FPS-gated adaptive stabilization timer (1200ms base, >=42 FPS gate, 2500ms fallback).
                 self.schedule_staggered_prewarm(cx);
                 cx.notify();
             }
@@ -1363,7 +1794,10 @@ impl ScenesWorkspace {
                     self.state.interaction_mode = SceneInteractionMode::parse_str(&ev.detail);
                 }
                 #[cfg(target_os = "macos")]
-                if !self.is_stage_occluded() && self.state.active_input == SceneInputField::None {
+                if !self.is_stage_occluded()
+                    && !self.swipe_spring.is_active()
+                    && self.state.active_input == SceneInputField::None
+                {
                     if let Some(ref item) = active_item {
                         if let Some(slot) = self.wk_pool.get(&item.id) {
                             if slot.meta.warm_ready
@@ -1384,7 +1818,10 @@ impl ScenesWorkspace {
                     ev.tour_elapsed_secs,
                     ev.tour_duration_secs,
                 );
-                cx.notify();
+                let after_fp = self.state.telemetry_display_fingerprint();
+                if before_fp != after_fp || prev_capability != self.state.active_capability {
+                    cx.notify();
+                }
             }
             SceneBridgeEventKind::InteractionAutoTakeover => {
                 if self.state.is_active_passive_cinema() {
@@ -1881,14 +2318,43 @@ impl ScenesWorkspace {
         srv.set_ram_pinned_apps(&refs);
     }
 
+    /// Unified slide transition handler with optional 180ms 120Hz damped-spring vertical glide.
+    fn transition_to_current_slide_with_spring(
+        &mut self,
+        outgoing: Option<OutgoingSlideSnapshot>,
+        dir: i8,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_swipe_spring_transition(dir, outgoing, cx);
+        self.transition_to_current_slide(cx);
+    }
+
+    /// Processes a wheel-to-swipe gesture over the live stage (`Browse` mode / passive cinema)
+    /// capturing the outgoing frame/cover before stepping so the 120Hz spring glides seamlessly.
+    pub(super) fn handle_stage_wheel_swipe(&mut self, delta_y: f32, cx: &mut Context<Self>) -> bool {
+        let outgoing = self.capture_outgoing_slide_snapshot(cx);
+        if self.state.handle_wheel_step(delta_y) {
+            let dir = self.state.last_transition_dir;
+            self.transition_to_current_slide_with_spring(outgoing, dir, cx);
+            return true;
+        }
+        false
+    }
+
     /// Unified slide transition handler: cancels any pending neighbor prewarm, parks outgoing
     /// slots, promotes an already-warm pooled slot in `<16ms` with strict bounds-first activation
     /// ordering (or shows instant cover + shimmer while booting cold), and starts hydration.
-    fn transition_to_current_slide(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn transition_to_current_slide(&mut self, cx: &mut Context<Self>) {
         self.cancel_pending_prewarm();
         self.sync_ram_pinned_window();
         self.suspend_non_active_slots();
         self.pending_focus_claim = true;
+        if self.state.native_engine_enabled {
+            self.hide_all_wk_pool_slots();
+            self.load_active_item_into_native_world(cx);
+            cx.notify();
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             self.wkwebview_freeze_image = None;
@@ -1903,6 +2369,7 @@ impl ScenesWorkspace {
             #[cfg(target_os = "macos")]
             {
                 let occluded = self.is_stage_occluded();
+                let spring_active = self.swipe_spring.is_active();
                 let is_muted = self.state.is_muted;
                 let popover = self.popover_passthrough;
                 let allow_input =
@@ -1916,7 +2383,8 @@ impl ScenesWorkspace {
                         self.state.scene_ready = true;
                         self.state.stage_loading = false;
                         self.state.stage_error = None;
-                        if !occluded {
+                        self.active_ready_at = Some(Instant::now());
+                        if !occluded && !spring_active {
                             if let Some(bounds) = stage_bounds {
                                 // Strict activation order:
                                 // 2. Sync bounds + reveal Active (never unhide at 1280x800!)
@@ -1938,6 +2406,14 @@ impl ScenesWorkspace {
                                 // Defer reveal + resumeView until post-paint knows stage bounds.
                                 slot.meta.preloaded_paused = true;
                             }
+                        } else if !occluded {
+                            // 180ms GPUI 120Hz spring transition gliding: keep warm view parked
+                            // until settle so AppKit NSView never hard-cuts over the spring glide.
+                            slot.meta.preloaded_paused = true;
+                            slot.handle.set_allow_first_responder(false);
+                            slot.handle.force_set_media_suspended(true);
+                            slot.handle
+                                .set_scene_presentation(SceneSlotPresentation::Parked);
                         } else {
                             slot.meta.preloaded_paused = true;
                             slot.handle.set_allow_first_responder(false);
@@ -1964,6 +2440,7 @@ impl ScenesWorkspace {
                     self.state.scene_ready = true;
                     self.state.stage_loading = false;
                     self.state.stage_error = None;
+                    self.active_ready_at = Some(Instant::now());
                     self.cef_pool.touch(&active.id);
                     self.activate_cef_pool_tab(active_tid, true, Some(&resume_js), cx);
                     self.request_active_item_hydration(cx);
@@ -1980,6 +2457,11 @@ impl ScenesWorkspace {
 
     pub fn sync_active_stage(&mut self, cx: &mut Context<Self>) {
         self.sync_ram_pinned_window();
+        if self.state.native_engine_enabled {
+            self.hide_all_wk_pool_slots();
+            self.load_active_item_into_native_world(cx);
+            return;
+        }
         let Some(item) = self.state.active_item() else {
             self.hide_all_wk_pool_slots();
             return;
@@ -2024,6 +2506,7 @@ impl ScenesWorkspace {
             self.wkwebview_freeze_image = None;
             self.native_sync_dirty = true;
             if already_warm {
+                self.active_ready_at.get_or_insert_with(Instant::now);
                 self.schedule_staggered_prewarm(cx);
             }
             // All AppKit `WKWebView` sizing, recycling, loading, and presentation updates run
@@ -2044,13 +2527,24 @@ impl ScenesWorkspace {
     /// user reloads so cache is bypassed only on demand).
     pub fn reload_active_stage(&mut self, cx: &mut Context<Self>) {
         self.cancel_pending_prewarm();
+        self.swipe_spring.cancel();
+        self.outgoing_slide_snapshot = None;
         self.state.bump_slide_gen();
         self.state.stage_error = None;
         self.state.scene_ready = false;
         self.state.stage_loading = true;
         self.state.live_fps = None;
+        self.state.live_frame_ms = None;
+        self.state.live_drs_scale = None;
         self.loaded_stage_url.clear();
         self.pending_focus_claim = true;
+
+        if self.state.native_engine_enabled {
+            self.native_world_stage.clear();
+            self.load_active_item_into_native_world(cx);
+            cx.notify();
+            return;
+        }
 
         if let Some(item) = self.state.active_item() {
             #[cfg(target_os = "macos")]
@@ -2283,6 +2777,7 @@ impl ScenesWorkspace {
         }
 
         if is_warm {
+            self.active_ready_at.get_or_insert_with(Instant::now);
             self.schedule_staggered_prewarm(cx);
         }
     }
@@ -2473,6 +2968,7 @@ impl ScenesWorkspace {
                         slot.meta.preloaded_paused = true;
                         this.state.scene_ready = true;
                         this.state.stage_loading = false;
+                        this.active_ready_at = Some(Instant::now());
                         this.pending_focus_claim = true;
                         this.native_sync_dirty = true;
                         this.schedule_staggered_prewarm(cx);
@@ -2736,7 +3232,8 @@ impl ScenesWorkspace {
             }
 
             active_is_warm = slot.meta.warm_ready;
-            if !load_failed && active_is_warm {
+            let spring_active = self.swipe_spring.is_active();
+            if !load_failed && active_is_warm && !spring_active {
                 // Strict activation order:
                 // 2. Sync bounds + reveal Active
                 // 3. Explicit media suspension
@@ -2758,6 +3255,15 @@ impl ScenesWorkspace {
                         build_scene_resume_and_focus_js_with_tour(is_muted, dpr_param, auto_tour);
                     slot.handle.evaluate_js(&resume_js);
                 }
+            } else if !load_failed && active_is_warm {
+                // Warm slide held parked strictly for the <=180ms GPUI 120Hz spring glide,
+                // revealing immediately on settle without AppKit frame-resize churn.
+                slot.is_prewarming = false;
+                slot.handle.set_popover_passthrough(true);
+                slot.handle.set_allow_first_responder(false);
+                slot.handle
+                    .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+                slot.handle.force_set_media_suspended(true);
             } else if !load_failed {
                 // Cold active slide booting toward True Visual Ready: keep in `Prewarming`
                 // (`alpha = 0.001, hitTest = nil`) so WebKit renders WebGL behind the GPUI cover.
@@ -2778,11 +3284,11 @@ impl ScenesWorkspace {
             return;
         }
 
-        // 4. Staggered Neighbor Prewarm (Single-Active-GPU Invariant):
-        //    Only AFTER active `N` has reached True Visual Ready AND stayed settled for 500ms,
-        //    recycle a spare slot to invisibly prewarm `N+1` (`SceneSlotPresentation::Prewarming`,
-        //    audio suspended, `load_url_cached`).
+        // 4. FPS-Gated Adaptive Neighbor Prewarm (Single-Active-GPU Invariant):
+        //    Only AFTER active `N` has reached True Visual Ready, settled >=1200ms, AND holds
+        //    healthy FPS (>=42 FPS, or 2500ms fallback), recycle a spare slot to prewarm `N+1`.
         if active_is_warm {
+            self.active_ready_at.get_or_insert_with(Instant::now);
             self.schedule_staggered_prewarm(cx);
             if self.can_start_neighbor_prewarm() {
                 if let Some(ref next) = next_item {
@@ -2854,6 +3360,7 @@ impl ScenesWorkspace {
                         if is_active {
                             self.state.scene_ready = true;
                             self.state.stage_loading = false;
+                            self.active_ready_at = Some(Instant::now());
                             self.pending_focus_claim = true;
                             self.native_sync_dirty = true;
                             self.schedule_staggered_prewarm(cx);
@@ -2946,16 +3453,18 @@ impl ScenesWorkspace {
     }
 
     pub fn go_next_item(&mut self, cx: &mut Context<Self>) {
+        let outgoing = self.capture_outgoing_slide_snapshot(cx);
         self.suspend_active_scene_media();
         if self.state.step_next() {
-            self.transition_to_current_slide(cx);
+            self.transition_to_current_slide_with_spring(outgoing, 1, cx);
         }
     }
 
     pub fn go_prev_item(&mut self, cx: &mut Context<Self>) {
+        let outgoing = self.capture_outgoing_slide_snapshot(cx);
         self.suspend_active_scene_media();
         if self.state.step_prev() {
-            self.transition_to_current_slide(cx);
+            self.transition_to_current_slide_with_spring(outgoing, -1, cx);
         }
     }
 
@@ -2965,8 +3474,10 @@ impl ScenesWorkspace {
         if self.is_stage_occluded() {
             return false;
         }
+        let outgoing = self.capture_outgoing_slide_snapshot(cx);
         if self.state.handle_wheel_step_with_mode(delta_y, true) {
-            self.transition_to_current_slide(cx);
+            let dir = self.state.last_transition_dir;
+            self.transition_to_current_slide_with_spring(outgoing, dir, cx);
             return true;
         }
         false
@@ -3022,10 +3533,13 @@ impl ScenesWorkspace {
         cx.notify();
     }
 
-    /// Cycles adaptive WebGL DPR performance tier (`Auto 1.5x -> Turbo 1x -> Crisp 2x`) live and
-    /// returns keyboard focus straight back to the game.
+    /// Cycles adaptive WebGL2 Governor performance tier (`Auto -> Turbo -> Extreme -> Crisp`) live,
+    /// updates proactive AOT pre-prepare DPR mode, and returns keyboard focus straight back to the game.
     pub fn cycle_perf_tier(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.state.perf_tier = self.state.perf_tier.next_cycle();
+        if let Some(ref srv) = self.runtime_server {
+            srv.set_active_dpr_mode(scene_perf_tier_to_dpr_mode(self.state.perf_tier));
+        }
         let js = build_scene_set_dpr_js(self.state.perf_tier.as_dpr_param());
         self.eval_scene_js(&js);
         self.focus_active_stage_surface(window, cx);
@@ -3051,6 +3565,11 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Explore;
         self.state.tour_state = TourPlaybackState::Interactive;
         self.state.is_paused = false;
+        if self.state.native_engine_enabled {
+            self.native_world_stage.set_auto_tour(false);
+            cx.notify();
+            return;
+        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){if(typeof window.__FABUSHI_SCENE_HOST__.interact==='function'){window.__FABUSHI_SCENE_HOST__.interact();}else{window.__FABUSHI_SCENE_HOST__.command('tour_pause');window.__FABUSHI_SCENE_HOST__.setInteractionMode('explore');}}",
         );
@@ -3062,6 +3581,12 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
+        if self.state.native_engine_enabled {
+            self.native_world_stage.set_auto_tour(true);
+            self.ensure_native_world_tick_loop(cx);
+            cx.notify();
+            return;
+        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){window.__FABUSHI_SCENE_HOST__.setInteractionMode('browse');window.__FABUSHI_SCENE_HOST__.command('tour_resume');}",
         );
@@ -3073,6 +3598,10 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
+        if self.state.native_engine_enabled {
+            self.reset_native_world_camera(cx);
+            return;
+        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){window.__FABUSHI_SCENE_HOST__.setInteractionMode('browse');window.__FABUSHI_SCENE_HOST__.command('tour_restart');}",
         );
@@ -3113,6 +3642,15 @@ impl ScenesWorkspace {
                 SceneInteractionMode::Browse => TourPlaybackState::Playing,
             };
         }
+        if self.state.native_engine_enabled {
+            let browse = self.state.interaction_mode == SceneInteractionMode::Browse;
+            self.native_world_stage.set_auto_tour(browse);
+            if browse {
+                self.ensure_native_world_tick_loop(cx);
+            }
+            cx.notify();
+            return;
+        }
         let mode_str = self.state.interaction_mode.as_str();
         self.eval_scene_js(&format!(
             "window.__FABUSHI_SCENE_HOST__ && window.__FABUSHI_SCENE_HOST__.setInteractionMode('{mode_str}');"
@@ -3138,6 +3676,27 @@ impl ScenesWorkspace {
                 self.state.interaction_mode = SceneInteractionMode::Browse;
             }
             _ => {}
+        }
+        if self.state.native_engine_enabled {
+            match cmd {
+                "replay" | "restart" | "tour_restart" => {
+                    self.reset_native_world_camera(cx);
+                    return;
+                }
+                "explore" | "interact" => self.native_world_stage.set_auto_tour(false),
+                "browse" => {
+                    self.native_world_stage.set_auto_tour(true);
+                    self.ensure_native_world_tick_loop(cx);
+                }
+                "toggle_pause" | "tour_toggle" => {
+                    if !self.state.is_paused {
+                        self.ensure_native_world_tick_loop(cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
         }
         if let Ok(cmd_lit) = serde_json::to_string(cmd) {
             self.eval_scene_js(&format!(
@@ -3800,7 +4359,14 @@ impl ScenesWorkspace {
     ) -> AnyElement {
         let lang = &self.language_id;
         let active_idx = self.state.active_index;
-        let next_prewarm_status = self.next_slot_prewarm_status();
+        let native_mode = self.state.native_engine_enabled;
+        let is_hosted = active_item.is_some_and(ImmersiveFeedItem::is_hosted_url_plugin);
+        let can_toggle_native = active_item.is_some() && !is_hosted;
+        let next_prewarm_status = if native_mode {
+            NextSlotPrewarmStatus::Idle
+        } else {
+            self.next_slot_prewarm_status()
+        };
 
         let (icon_str, title_str, kind_badge) = if let Some(item) = active_item {
             (
@@ -3819,6 +4385,47 @@ impl ScenesWorkspace {
                 .to_string(),
                 None,
             )
+        };
+
+        // Compact real-time Governor / Native 120Hz HUD telemetry pill.
+        let telemetry_badge: Option<(u32, String)> = if native_mode {
+            let text = if let Some(t) = self.native_world_stage.telemetry() {
+                format!(
+                    "Native 120Hz · {:.0} FPS · {:.1}ms · Boot {:.1}ms",
+                    t.estimated_fps.max(1.0),
+                    t.render_us as f32 / 1000.0,
+                    t.boot_latency_ms
+                )
+            } else {
+                "Native 120Hz".to_string()
+            };
+            Some((0x25F4EE, text))
+        } else if self.state.scene_ready && !is_hosted {
+            if let Some(fps) = self.state.displayed_fps() {
+                let dot_rgb = if fps >= 50 {
+                    0x34D399
+                } else if fps >= 35 {
+                    0xFBBF24
+                } else {
+                    0xFB7185
+                };
+                let mut parts = vec![format!("{fps} FPS")];
+                if let Some(ms) = self
+                    .state
+                    .live_frame_ms
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    parts.push(format!("{ms:.1}ms"));
+                }
+                if let Some(drs) = self.state.effective_drs_scale() {
+                    parts.push(format!("DRS {drs:.2}x"));
+                }
+                Some((dot_rgb, parts.join(" · ")))
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         div()
@@ -3870,12 +4477,92 @@ impl ScenesWorkspace {
                     }),
             )
             .child(
-                // Right: Honest next-up pre-warm indicator + accurate counter + + 发布 CTA
+                // Right: Live Governor / Native 120Hz HUD + Native Engine Toggle + Prewarm + Counter + Publish
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(7.0))
+                    .when_some(telemetry_badge, |row, (dot_rgb, label)| {
+                        row.child(
+                            div()
+                                .id("scenes-governor-telemetry-pill")
+                                .px(px(8.5))
+                                .py(px(2.5))
+                                .rounded(px(999.0))
+                                .bg(if native_mode {
+                                    rgba(0x25F4EE18)
+                                } else {
+                                    rgba(0xFFFFFF0D)
+                                })
+                                .border_1()
+                                .border_color(if native_mode {
+                                    rgba(0x25F4EE55)
+                                } else {
+                                    rgba(0xFFFFFF18)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgb(dot_rgb)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if native_mode {
+                                            rgb(0x5EEAD4)
+                                        } else {
+                                            rgb(0xE2E8F0)
+                                        })
+                                        .child(label),
+                                ),
+                        )
+                    })
+                    .when(can_toggle_native, |row| {
+                        row.child(
+                            div()
+                                .id("scenes-native-engine-toggle-btn")
+                                .px(px(9.0))
+                                .h(px(26.0))
+                                .rounded(px(999.0))
+                                .bg(if native_mode {
+                                    rgba(0x25F4EE2B)
+                                } else {
+                                    rgba(0xFFFFFF10)
+                                })
+                                .border_1()
+                                .border_color(if native_mode {
+                                    rgba(0x25F4EE88)
+                                } else {
+                                    rgba(0xFFFFFF1E)
+                                })
+                                .hover(|s| s.bg(rgba(0x25F4EE38)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if native_mode {
+                                    rgb(0x5EEAD4)
+                                } else {
+                                    rgb(0xCBD5E1)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_native_engine_mode(cx);
+                                }))
+                                .child(if native_mode {
+                                    tr_str(lang, "⚡ 原生引擎 · 切 WebGL2", "⚡ Native · WebGL2")
+                                } else {
+                                    tr_str(lang, "⚡ 原生引擎", "⚡ Native Engine")
+                                }),
+                        )
+                    })
                     .when(next_prewarm_status == NextSlotPrewarmStatus::Ready, |row| {
                         row.child(
                             div()
@@ -4262,12 +4949,53 @@ impl ScenesWorkspace {
     }
 
     fn render_live_stage(&self, item: &ImmersiveFeedItem, cx: &mut Context<Self>) -> AnyElement {
+        let native_mode = self.state.native_engine_enabled;
+        let spring_active = self.swipe_spring.is_active();
+        let incoming_offset_y = if spring_active {
+            self.swipe_spring.incoming_offset_y_px()
+        } else {
+            0.0
+        };
+        let outgoing_layer = if spring_active {
+            self.outgoing_slide_snapshot.as_ref().map(|snap| {
+                render_outgoing_swipe_snapshot(
+                    snap,
+                    self.swipe_spring.outgoing_offset_y_px(),
+                    self.swipe_spring.outgoing_opacity(),
+                )
+            })
+        } else {
+            None
+        };
+
+        if native_mode {
+            return div()
+                .id("scenes-fullscreen-live-stage")
+                .size_full()
+                .relative()
+                .bg(rgb(0x04060D))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(incoming_offset_y))
+                        .left_0()
+                        .w_full()
+                        .h_full()
+                        .child(render_native_world_stage(self, item, cx)),
+                )
+                .when_some(outgoing_layer, |el, outgoing| el.child(outgoing))
+                .into_any_element();
+        }
+
         let show_native = self.should_display_native_webview();
         let has_ready_url = self.active_stage_target().is_some();
         let active_warm = self.active_slot_is_warm_ready();
         let stage_error = self.state.stage_error.clone();
-        let show_cover_card =
-            stage_error.is_some() || !has_ready_url || (!active_warm && self.state.stage_loading);
+        let show_cover_card = stage_error.is_some()
+            || !has_ready_url
+            || (!active_warm && self.state.stage_loading)
+            || (cfg!(target_os = "macos") && spring_active);
         let download_hint = item
             .ui_plugin_app_id()
             .and_then(|aid| self.state.plugin_download_status.get(aid))
@@ -4304,13 +5032,33 @@ impl ScenesWorkspace {
                         .object_fit(ObjectFit::Cover),
                 )
             })
+            .when(cfg!(not(target_os = "macos")) && !is_headless_test_env(), |el| {
+                let entity_for_height = entity.clone();
+                el.child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, _, cx| {
+                            let h = f32::from(bounds.size.height);
+                            if h.is_finite() && h > 40.0 {
+                                entity_for_height.update(cx, |this, _| {
+                                    this.latest_stage_height_px = h;
+                                });
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .when(cfg!(not(target_os = "macos")) && stage_error.is_none(), |el| {
                 if let Some(ref cef_surf) = self.cef_surface {
                     el.child(
                         div()
                             .absolute()
-                            .inset_0()
-                            .size_full()
+                            .top(px(incoming_offset_y))
+                            .left_0()
+                            .w_full()
+                            .h_full()
                             .child(cef_surf.clone()),
                     )
                 } else {
@@ -4321,7 +5069,10 @@ impl ScenesWorkspace {
                 el.child(
                     div()
                         .absolute()
-                        .inset_0()
+                        .top(px(incoming_offset_y))
+                        .left_0()
+                        .w_full()
+                        .h_full()
                         .child(render_code_scene_status_overlay(
                             self,
                             item,
@@ -4332,6 +5083,7 @@ impl ScenesWorkspace {
                         )),
                 )
             })
+            .when_some(outgoing_layer, |el, outgoing| el.child(outgoing))
             .when(
                 cfg!(target_os = "macos") && !is_headless_test_env(),
                 |el| {
@@ -4347,6 +5099,10 @@ impl ScenesWorkspace {
                                 #[cfg(target_os = "macos")]
                                 {
                                     let should_defer = entity_for_canvas.update(cx, |this, _| {
+                                        let h = f32::from(bounds.size.height);
+                                        if h.is_finite() && h > 40.0 {
+                                            this.latest_stage_height_px = h;
+                                        }
                                         let bounds_changed =
                                             this.latest_stage_bounds.is_none_or(|prev| {
                                                 (f32::from(prev.origin.x)
@@ -4421,6 +5177,7 @@ impl Render for ScenesWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(not(target_os = "macos"))]
         if self.pending_focus_claim
+            && !self.state.native_engine_enabled
             && !self.is_stage_occluded()
             && self.state.active_input == SceneInputField::None
             && self.state.stage_error.is_none()
@@ -4470,8 +5227,7 @@ impl Render for ScenesWorkspace {
                     ScrollDelta::Pixels(pt) => -f32::from(pt.y),
                     ScrollDelta::Lines(pt) => -pt.y * 42.0,
                 };
-                if this.state.handle_wheel_step(dy) {
-                    this.transition_to_current_slide(cx);
+                if this.handle_stage_wheel_swipe(dy, cx) {
                     cx.stop_propagation();
                 }
             }))

@@ -656,9 +656,15 @@ fn game_key_protection_controls_keycap_extraction_and_perf_tier_params() {
     assert!(world_caps.iter().any(|c| c.contains("Tour")));
 
     assert_eq!(ScenePerfTier::Auto.as_dpr_param(), "auto");
+    assert_eq!(ScenePerfTier::Turbo.as_dpr_param(), "turbo");
+    assert_eq!(ScenePerfTier::Extreme.as_dpr_param(), "extreme");
+    assert_eq!(ScenePerfTier::Crisp.as_dpr_param(), "crisp");
     assert_eq!(ScenePerfTier::Auto.next_cycle(), ScenePerfTier::Turbo);
-    assert_eq!(ScenePerfTier::Turbo.next_cycle(), ScenePerfTier::Crisp);
+    assert_eq!(ScenePerfTier::Turbo.next_cycle(), ScenePerfTier::Extreme);
+    assert_eq!(ScenePerfTier::Extreme.next_cycle(), ScenePerfTier::Crisp);
     assert_eq!(ScenePerfTier::Crisp.next_cycle(), ScenePerfTier::Auto);
+    assert!(ScenePerfTier::Extreme.localized_label("zh-CN").contains("极限锁帧"));
+    assert!(ScenePerfTier::Extreme.localized_label("en").contains("Extreme DRS"));
 
     let url = append_loopback_runtime_params(
         "http://127.0.0.1:1234/s/tok/fapp/foo/?interaction=explore",
@@ -667,6 +673,14 @@ fn game_key_protection_controls_keycap_extraction_and_perf_tier_params() {
         ScenePerfTier::Turbo,
     );
     assert!(url.contains("&muted=1&preload=1&dpr=turbo"));
+
+    let extreme_url = append_loopback_runtime_params(
+        "http://127.0.0.1:1234/s/tok/fapp/foo/?interaction=browse",
+        false,
+        false,
+        ScenePerfTier::Extreme,
+    );
+    assert!(extreme_url.contains("&muted=0&preload=0&dpr=extreme"));
 }
 
 #[test]
@@ -878,7 +892,7 @@ fn staggered_prewarm_cancellation_contract_b_js_and_cross_platform_presentation(
         NextSlotPrewarmStatus, PREWARM_STABILIZE_DELAY_MS,
     };
 
-    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 500);
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 1200);
     assert_eq!(NextSlotPrewarmStatus::default(), NextSlotPrewarmStatus::Idle);
     assert_ne!(SceneSlotPresentation::Active, SceneSlotPresentation::Prewarming);
     assert_ne!(SceneSlotPresentation::Prewarming, SceneSlotPresentation::Parked);
@@ -888,7 +902,7 @@ fn staggered_prewarm_cancellation_contract_b_js_and_cross_platform_presentation(
     let mut prewarm_ready_for_gen: Option<u64> = Some(prewarm_generation);
     assert_eq!(prewarm_ready_for_gen, Some(1));
     let timer1_gen = prewarm_generation;
-    // User swipes rapidly before 500ms elapses -> cancel pending prewarm.
+    // User swipes rapidly before 1200ms elapses -> cancel pending prewarm.
     prewarm_generation = prewarm_generation.wrapping_add(1);
     prewarm_ready_for_gen = None;
     let timer2_gen = prewarm_generation;
@@ -960,6 +974,217 @@ fn external_js_swipe_arms_trackpad_inertia_cooldown_preventing_double_jump() {
     // Decaying momentum event immediately after JS swipe must NOT jump from index 1 -> 2.
     assert!(!state.handle_wheel_step(42.0));
     assert_eq!(state.active_index, 1);
+}
+
+#[test]
+fn fps_gated_adaptive_prewarm_prevents_gpu_contention_and_avoids_deadlock() {
+    use gpui_telegram_desktop::views::scenes::{
+        PREWARM_FPS_HEALTH_THRESHOLD, PREWARM_MAX_DEFER_FALLBACK_MS, PREWARM_STABILIZE_DELAY_MS,
+        is_fps_gated_prewarm_eligible,
+    };
+
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 1200);
+    assert_eq!(PREWARM_FPS_HEALTH_THRESHOLD, 42);
+    assert_eq!(PREWARM_MAX_DEFER_FALLBACK_MS, 2500);
+
+    // Never eligible before 1200ms settle window (prevents the 500ms shader-compile contention bug!).
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 0, Some(60)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 500, Some(60)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 1199, Some(60)));
+
+    // Never eligible when active slide is cold or occluded, even past 2500ms.
+    assert!(!is_fps_gated_prewarm_eligible(false, false, 5000, Some(60)));
+    assert!(!is_fps_gated_prewarm_eligible(true, true, 5000, Some(60)));
+
+    // Between 1200ms and 2499ms: requires healthy active FPS (>= 42) or unreported (None).
+    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, Some(60)));
+    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, Some(42)));
+    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, None));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 1200, Some(41)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 1800, Some(28)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 2499, Some(30)));
+
+    // At >= 2500ms fallback: permits prewarm so slow scenes never permanently deadlock prewarm.
+    assert!(is_fps_gated_prewarm_eligible(true, false, 2500, Some(28)));
+    assert!(is_fps_gated_prewarm_eligible(true, false, 3000, Some(15)));
+}
+
+#[test]
+fn damped_spring_swipe_transition_runs_120hz_and_settles_to_zero_fps_idle() {
+    use std::time::{Duration, Instant};
+
+    use gpui_telegram_desktop::views::scenes::{
+        SWIPE_TRANSITION_DURATION_MS, SWIPE_TRANSITION_FRAME_MS, SwipeSpringTransition,
+    };
+
+    assert_eq!(SWIPE_TRANSITION_DURATION_MS, 180);
+    assert_eq!(SWIPE_TRANSITION_FRAME_MS, 8);
+
+    let mut spring = SwipeSpringTransition::new();
+    assert!(!spring.is_active());
+    assert_eq!(spring.incoming_offset_y_px(), 0.0);
+    assert_eq!(spring.outgoing_opacity(), 0.0);
+
+    let t0 = Instant::now();
+    let gen1 = spring.start_at(1, 720.0, t0);
+    assert!(spring.is_active());
+    assert_eq!(spring.dir(), 1);
+    assert!(spring.incoming_offset_y_px() > 100.0);
+    assert!((spring.outgoing_opacity() - 1.0).abs() < 1e-4);
+
+    let mut prev_progress = 0.0f32;
+    let mut prev_incoming_abs = spring.incoming_offset_y_px().abs();
+    for step in 1..22u64 {
+        let now = t0 + Duration::from_millis(step * SWIPE_TRANSITION_FRAME_MS);
+        let active = spring.sample_at(now);
+        assert!(active, "spring should remain active at {}ms", step * 8);
+        assert!(
+            spring.progress() > prev_progress,
+            "spring progress must increase monotonically"
+        );
+        assert!(
+            spring.incoming_offset_y_px().abs() < prev_incoming_abs,
+            "incoming offset must decay smoothly toward 0"
+        );
+        assert!(
+            spring.outgoing_offset_y_px() < 0.0,
+            "outgoing layer must translate upward on +1 swipe"
+        );
+        prev_progress = spring.progress();
+        prev_incoming_abs = spring.incoming_offset_y_px().abs();
+    }
+
+    // At 180ms: settles strictly to 0-FPS idle with 0.0px incoming offset and 0.0 outgoing opacity.
+    assert!(!spring.sample_at(t0 + Duration::from_millis(SWIPE_TRANSITION_DURATION_MS)));
+    assert!(!spring.is_active());
+    assert_eq!(spring.incoming_offset_y_px(), 0.0);
+    assert_eq!(spring.outgoing_opacity(), 0.0);
+    assert!(!spring.sample_at(t0 + Duration::from_millis(500)));
+
+    // Reverse (-1) swipe starts negative; cancel bumps generation and immediately settles idle.
+    let gen2 = spring.start_at(-1, 720.0, t0);
+    assert!(gen2 > gen1);
+    assert!(spring.incoming_offset_y_px() < -100.0);
+    spring.cancel();
+    assert!(!spring.is_active());
+    assert_eq!(spring.incoming_offset_y_px(), 0.0);
+    assert!(spring.generation() > gen2);
+}
+
+#[test]
+fn telemetry_display_fingerprint_suppresses_redundant_redraws_during_steady_playback() {
+    use gpui_telegram_desktop::views::scenes::displayed_fps_bucket;
+
+    assert_eq!(displayed_fps_bucket(59), 60);
+    assert_eq!(displayed_fps_bucket(60), 60);
+    assert_eq!(displayed_fps_bucket(15), 15);
+
+    let mut state = ScenesWorkspaceState::new();
+    state.scene_ready = true;
+    state.live_fps = Some(60);
+    state.live_frame_ms = Some(16.4);
+    state.live_drs_scale = Some(1.0);
+    state.governor_active = true;
+    state.apply_tour_state_event(Some(true), Some("playing"), Some(10.0), Some(60.0));
+    let fp1 = state.telemetry_display_fingerprint();
+
+    // Minor steady-state jitter (59 FPS, 16.5ms, elapsed advancing) keeps identical fingerprint -> 0 redraws!
+    state.live_fps = Some(59);
+    state.live_frame_ms = Some(16.5);
+    state.apply_tour_state_event(Some(true), Some("playing"), Some(11.0), Some(60.0));
+    let fp2 = state.telemetry_display_fingerprint();
+    assert_eq!(fp1, fp2);
+
+    // Real DRS adjustment or FPS drop changes fingerprint so HUD updates promptly.
+    state.live_fps = Some(46);
+    state.live_drs_scale = Some(0.75);
+    let fp3 = state.telemetry_display_fingerprint();
+    assert_ne!(fp2, fp3);
+
+    // Tour state takeover also changes fingerprint immediately.
+    state.apply_tour_state_event(Some(true), Some("interactive"), Some(12.0), Some(60.0));
+    let fp4 = state.telemetry_display_fingerprint();
+    assert_ne!(fp3, fp4);
+}
+
+#[test]
+fn native_world_stage_distills_renders_bgra_render_image_and_spacewarps_on_drag() {
+    use std::sync::Arc;
+
+    use fabushi_harness::world_engine::mmap_store::WorldEngineStore;
+    use gpui_telegram_desktop::views::scenes::{NativeWorldStage, STARTER_THREE_SCENE_TEMPLATE};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "fabushi-native-stage-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = Arc::new(WorldEngineStore::open_at(&tmp_dir).expect("open temp world store"));
+
+    let mut draft = PublishSceneDraft::default();
+    draft.load_starter_template();
+    draft.html_bundle = STARTER_THREE_SCENE_TEMPLATE.to_string();
+    let pkg_input = draft
+        .build_interactive_package_input("Test Creator")
+        .expect("package input");
+    let built = fabushi_harness::apps::build_interactive_fapp_package(&pkg_input)
+        .expect("build starter fapp");
+
+    let mut stage = NativeWorldStage::new_with_store(Some(Arc::clone(&store)));
+    assert!(stage.set_viewport_size(1280.0, 720.0));
+    let (rw, rh) = stage.render_dimensions();
+    assert!(rw >= 240 && rw <= 768 && rw % 2 == 0);
+    assert!(rh >= 160 && rh <= 480 && rh % 2 == 0);
+
+    // 1. Distill & render first live Core frame into a zero-copy GPUI RenderImage.
+    let first = stage
+        .open_for_fapp_bytes("item-native-1", &built.fapp_bytes)
+        .expect("open native session from fapp bytes");
+    assert!(stage.is_loaded_for("item-native-1"));
+    assert!(stage.current_image().is_some());
+    assert_eq!(first.width, rw);
+    assert_eq!(first.height, rh);
+    assert!(!first.is_spacewarped);
+    assert!(first.total_splats > 0);
+    assert!(stage.should_keep_ticking(false, false));
+    assert!(!stage.should_keep_ticking(true, false));
+    assert!(!stage.should_keep_ticking(false, true));
+
+    // 2. Pointer orbit drag immediately synthesizes a 120Hz Spacewarp Depth-Warp frame.
+    stage.handle_pointer_down(200.0, 150.0, false);
+    assert!(!stage.is_auto_tour());
+    assert!(stage.is_dragging());
+    let warped = stage
+        .handle_pointer_move(236.0, 134.0)
+        .expect("spacewarp frame on pointer drag");
+    assert!(warped.is_spacewarped);
+    assert!(warped.frame_id > first.frame_id);
+    assert!(stage.current_image().is_some());
+
+    // 3. Releasing drag resolves a crisp Core frame and settles to 0-FPS idle while resting.
+    let settled = stage
+        .handle_pointer_up()
+        .expect("core refresh on pointer up");
+    assert!(!settled.is_spacewarped);
+    assert!(!stage.is_dragging());
+    assert!(!stage.should_keep_ticking(false, false));
+
+    // 4. Wheel zoom triggers instant Spacewarp; camera reset restores auto-tour ticking.
+    let zoomed = stage
+        .handle_zoom_wheel(1.5)
+        .expect("spacewarp frame on zoom");
+    assert!(zoomed.is_spacewarped);
+    let reset = stage.reset_camera().expect("core frame on camera reset");
+    assert!(!reset.is_spacewarped);
+    assert!(stage.is_auto_tour());
+    assert!(stage.should_keep_ticking(false, false));
+
+    // 5. Clean teardown releases state cleanly.
+    stage.clear();
+    assert!(stage.current_image().is_none());
+    assert!(!stage.should_keep_ticking(false, false));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 

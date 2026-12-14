@@ -10,19 +10,22 @@ use serde_json::json;
 use super::fapp_serve_helpers::SceneRuntimeCapability;
 use super::runtime_html::SceneInteractionMode;
 use super::tour_bridge_js::SCENE_HOST_BRIDGE_BODY;
-use super::tour_bridge_shim_js::RUNTIME_PRELOAD_SHIM_BODY;
+use super::tour_bridge_shim_js::runtime_preload_shim_with_governor;
 
-/// Adaptive `window.devicePixelRatio` budget injected before WebGL/Canvas boot.
+/// Adaptive `window.devicePixelRatio` & WebGL2 Governor budget injected before WebGL/Canvas boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneDprMode {
-    /// Caps DPR at `1.25` non-destructively (no mid-playback `resize` churn on heavy WebGL targets).
+    /// Caps DPR at `1.25`, enables balanced WebGL2 Governor (anti-SS, 2K shadow cap, 2x MSAA, PID DRS).
     #[default]
     Auto,
-    /// Preserves native display DPR (e.g. `2.0` on Retina).
+    /// Preserves native display DPR (e.g. `2.0` on Retina) and disables WebGL2 Governor downgrades.
     Crisp,
-    /// Forces `1.0` DPR for maximum WebGL frame rate and minimal GPU fill-rate load.
+    /// Forces `1.0` DPR with aggressive WebGL2 Governor (0x MSAA, 1K shadow cap, 1-in-6 far shadow).
     Turbo,
+    /// Maximum theoretical-limit FPS mode: `1.0` DPR + 0.78x initial DRS (down to 0.55x), 0x MSAA,
+    /// 1K shadow cap, 1-in-6 far shadow caching, and strict GLSL raymarch/SSR/AO step caps.
+    Extreme,
 }
 
 impl SceneDprMode {
@@ -31,6 +34,7 @@ impl SceneDprMode {
             Self::Auto => "auto",
             Self::Crisp => "crisp",
             Self::Turbo => "turbo",
+            Self::Extreme => "extreme",
         }
     }
 
@@ -38,6 +42,7 @@ impl SceneDprMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "crisp" | "native" | "2x" => Self::Crisp,
             "turbo" | "1x" | "fast" => Self::Turbo,
+            "extreme" | "drs" | "max_fps" | "maxfps" => Self::Extreme,
             _ => Self::Auto,
         }
     }
@@ -162,19 +167,21 @@ fn to_script_safe_json<T: Serialize>(value: &T, fallback: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// Returns the default idempotent preload shim injected immediately after `<head>`.
+/// Returns the default idempotent preload shim + WebGL2 Governor injected immediately after `<head>`.
 pub fn build_runtime_preload_shim_script() -> &'static str {
-    RUNTIME_PRELOAD_SHIM_BODY
+    runtime_preload_shim_with_governor()
 }
 
-/// Builds the preload shim configured with pre-boot mute, adaptive DPR mode, and preload flag.
+/// Builds the preload shim + WebGL2 Governor configured with pre-boot mute, adaptive DPR mode,
+/// and preload flag.
 pub fn build_runtime_preload_shim_script_with_options(
     initial_muted: bool,
     dpr_mode: SceneDprMode,
     preload: bool,
 ) -> String {
+    let body = runtime_preload_shim_with_governor();
     if !initial_muted && dpr_mode == SceneDprMode::Auto && !preload {
-        return RUNTIME_PRELOAD_SHIM_BODY.to_string();
+        return body.to_string();
     }
     let cfg = json!({
         "muted": initial_muted,
@@ -182,11 +189,11 @@ pub fn build_runtime_preload_shim_script_with_options(
         "preload": preload,
     });
     let cfg_json = to_script_safe_json(&cfg, "{}");
-    let mut out = String::with_capacity(RUNTIME_PRELOAD_SHIM_BODY.len() + cfg_json.len() + 48);
+    let mut out = String::with_capacity(body.len() + cfg_json.len() + 48);
     out.push_str("<script>window.__FABUSHI_SHIM_CFG__=");
     out.push_str(&cfg_json);
     out.push_str(";</script>\n");
-    out.push_str(RUNTIME_PRELOAD_SHIM_BODY);
+    out.push_str(body);
     out
 }
 
@@ -223,6 +230,7 @@ mod tests {
         let shim = build_runtime_preload_shim_script();
         for needle in [
             "window.__FABUSHI_RUNTIME_SHIM__",
+            "window.__FABUSHI_WEBGL_GOVERNOR__",
             "window.__FABUSHI_CMD_QUEUE__",
             "window.__FABUSHI_SCENE_HOST__",
             "__isEarlyStub",
@@ -260,6 +268,19 @@ mod tests {
         assert!(configured.contains(r#""muted":true"#));
         assert!(configured.contains(r#""dprMode":"turbo""#));
         assert!(configured.contains(r#""preload":true"#));
+        assert!(configured.contains("window.__FABUSHI_WEBGL_GOVERNOR__"));
+
+        let extreme =
+            build_runtime_preload_shim_script_with_options(false, SceneDprMode::Extreme, false);
+        assert!(extreme.contains(r#""dprMode":"extreme""#));
+        assert_eq!(SceneDprMode::parse_str("extreme"), SceneDprMode::Extreme);
+        assert_eq!(SceneDprMode::parse_str("drs"), SceneDprMode::Extreme);
+        assert_eq!(SceneDprMode::Extreme.as_str(), "extreme");
+        assert!(
+            SceneControlCommand::SetDprMode("extreme".into())
+                .to_host_eval_js()
+                .contains("setDprMode(\"extreme\")")
+        );
     }
 
     #[test]

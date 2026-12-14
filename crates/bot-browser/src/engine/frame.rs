@@ -5,13 +5,27 @@
 //! (`IOSurface` over Mach ports on macOS, BGRA `CpuFrame` on Linux/Windows) avoids all PNG
 //! encode/decode and R/B channel swaps on the live rendering hot path!
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::{DynamicImage, ImageFormat, RgbaImage};
+
+/// Maximum number of recycled BGRA8 pixel buffers retained per active tab surface.
+/// Bounded to 3 buffers (~25 MB max at 1080p) so steady-state frame delivery runs with zero
+/// repeated `mmap`/`munmap` page-fault storms while capping memory footprint per tab.
+pub const MAX_POOLED_BUFFERS_PER_TAB: usize = 3;
+
+/// Hard upper bound on a single pooled BGRA buffer (64 MiB covers 4K+ frames).
+const MAX_RECYCLABLE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Sliding window for measuring real frame delivery FPS.
+const FPS_WINDOW: Duration = Duration::from_secs(1);
+
+/// Maximum timestamp entries kept in the 1-second delivery FPS window.
+const MAX_FPS_WINDOW_SAMPLES: usize = 512;
 
 /// Immutable native BGRA8 frame delivered by the CEF 156 sidecar.
 #[derive(Clone, Debug)]
@@ -56,12 +70,103 @@ impl BgraFrame {
 
 pub type FrameWaker = Arc<dyn Fn() + Send + Sync>;
 
+/// Monotonic transport, coalescing, decode-latency, and buffer-pool telemetry for a
+/// [`TabSurfaceFrame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTransportStats {
+    /// Total decoded BGRA frames published into this surface.
+    pub frames_pushed: u64,
+    /// Total frames claimed by a consumer via [`TabSurfaceFrame::take_latest_if_newer`].
+    pub frames_consumed: u64,
+    /// Encoded/IOSurface frames coalesced and dropped BEFORE Base64 decode or pixel copy.
+    pub dropped_pre_decode: u64,
+    /// Decoded frames overwritten in `latest` before a UI consumer claimed them.
+    pub dropped_unconsumed: u64,
+    /// Most recent decode/copy duration in microseconds.
+    pub last_decode_us: u64,
+    /// Cumulative mean decode/copy duration in microseconds across recorded samples.
+    pub avg_decode_us: u64,
+    /// Peak observed decode/copy duration in microseconds.
+    pub max_decode_us: u64,
+    /// Real frame delivery rate measured over the trailing 1-second monotonic window.
+    pub delivery_fps: u32,
+    /// Buffer requests fulfilled from the recycled pool with zero heap allocation.
+    pub pool_hits: u64,
+    /// Buffer requests that required a fresh heap allocation.
+    pub pool_misses: u64,
+    /// Recycled buffers currently sitting warm in this tab's pool.
+    pub pool_available: usize,
+    /// Total pixel buffers returned to this tab's recycle pool.
+    pub buffers_recycled: u64,
+}
+
+impl FrameTransportStats {
+    /// Total frames dropped across both pre-decode coalescing and unconsumed overwrites.
+    pub fn total_dropped(&self) -> u64 {
+        self.dropped_pre_decode.saturating_add(self.dropped_unconsumed)
+    }
+
+    /// Ratio `[0.0, 1.0]` of buffer acquisitions satisfied by the recycled pool.
+    pub fn pool_hit_rate(&self) -> f64 {
+        let total = self.pool_hits.saturating_add(self.pool_misses);
+        if total == 0 {
+            0.0
+        } else {
+            self.pool_hits as f64 / total as f64
+        }
+    }
+}
+
+#[derive(Default)]
+struct FrameTimingState {
+    last_frame_at: Option<Instant>,
+    recent_pushes: VecDeque<Instant>,
+}
+
+impl FrameTimingState {
+    fn prune(&mut self, now: Instant) {
+        while let Some(&front) = self.recent_pushes.front() {
+            if now.saturating_duration_since(front) > FPS_WINDOW {
+                self.recent_pushes.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_push(&mut self, now: Instant) {
+        self.last_frame_at = Some(now);
+        self.prune(now);
+        if self.recent_pushes.len() >= MAX_FPS_WINDOW_SAMPLES {
+            self.recent_pushes.pop_front();
+        }
+        self.recent_pushes.push_back(now);
+    }
+
+    fn delivery_fps(&mut self, now: Instant) -> u32 {
+        self.prune(now);
+        self.recent_pushes.len().min(u32::MAX as usize) as u32
+    }
+}
+
 /// Per-tab latest BGRA8 surface updated by the engine reader or macOS Mach IOSurface thread.
 pub struct TabSurfaceFrame {
     latest: Mutex<Option<BgraFrame>>,
+    /// Bounded pool of reusable pixel `Vec<u8>` allocations (`<= MAX_POOLED_BUFFERS_PER_TAB`).
+    buffer_pool: Mutex<Vec<Vec<u8>>>,
     generation: AtomicU64,
     frame_count: AtomicU64,
-    last_frame_at: Mutex<Option<Instant>>,
+    frames_consumed: AtomicU64,
+    dropped_pre_decode: AtomicU64,
+    dropped_unconsumed: AtomicU64,
+    last_decode_us: AtomicU64,
+    total_decode_us: AtomicU64,
+    decode_samples: AtomicU64,
+    max_decode_us: AtomicU64,
+    pool_hits: AtomicU64,
+    pool_misses: AtomicU64,
+    buffers_recycled: AtomicU64,
+    timing: Mutex<FrameTimingState>,
     /// Epoch milliseconds of the most recent direct human interaction on this tab (lock-free).
     last_user_activity_ms: AtomicI64,
     waker: Mutex<Option<FrameWaker>>,
@@ -73,6 +178,14 @@ impl std::fmt::Debug for TabSurfaceFrame {
         f.debug_struct("TabSurfaceFrame")
             .field("generation", &self.generation.load(Ordering::Relaxed))
             .field("frame_count", &self.frame_count.load(Ordering::Relaxed))
+            .field(
+                "dropped_pre_decode",
+                &self.dropped_pre_decode.load(Ordering::Relaxed),
+            )
+            .field(
+                "dropped_unconsumed",
+                &self.dropped_unconsumed.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -88,12 +201,133 @@ impl TabSurfaceFrame {
         let (frame_watch, _) = tokio::sync::watch::channel(0u64);
         Self {
             latest: Mutex::new(None),
+            buffer_pool: Mutex::new(Vec::with_capacity(MAX_POOLED_BUFFERS_PER_TAB)),
             generation: AtomicU64::new(0),
             frame_count: AtomicU64::new(0),
-            last_frame_at: Mutex::new(None),
+            frames_consumed: AtomicU64::new(0),
+            dropped_pre_decode: AtomicU64::new(0),
+            dropped_unconsumed: AtomicU64::new(0),
+            last_decode_us: AtomicU64::new(0),
+            total_decode_us: AtomicU64::new(0),
+            decode_samples: AtomicU64::new(0),
+            max_decode_us: AtomicU64::new(0),
+            pool_hits: AtomicU64::new(0),
+            pool_misses: AtomicU64::new(0),
+            buffers_recycled: AtomicU64::new(0),
+            timing: Mutex::new(FrameTimingState::default()),
             last_user_activity_ms: AtomicI64::new(0),
             waker: Mutex::new(None),
             frame_watch,
+        }
+    }
+
+    /// Acquires a cleared `Vec<u8>` with capacity `>= min_capacity` from this tab's bounded
+    /// recycle pool when a suitably sized buffer is available, avoiding repeated 8–20 MB
+    /// `mmap`/`munmap` page-fault storms on the hot frame delivery path.
+    pub fn acquire_buffer(&self, min_capacity: usize) -> Vec<u8> {
+        if min_capacity == 0 {
+            return Vec::new();
+        }
+        let max_acceptable = min_capacity
+            .saturating_mul(2)
+            .max(min_capacity.saturating_add(256 * 1024));
+        if let Ok(mut pool) = self.buffer_pool.lock() {
+            let mut best_idx: Option<usize> = None;
+            let mut best_cap = usize::MAX;
+            for (idx, buf) in pool.iter().enumerate() {
+                let cap = buf.capacity();
+                if cap >= min_capacity && cap <= max_acceptable && cap < best_cap {
+                    best_cap = cap;
+                    best_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = best_idx {
+                let mut buf = pool.swap_remove(idx);
+                buf.clear();
+                drop(pool);
+                self.pool_hits.fetch_add(1, Ordering::Relaxed);
+                return buf;
+            }
+        }
+        self.pool_misses.fetch_add(1, Ordering::Relaxed);
+        Vec::with_capacity(min_capacity)
+    }
+
+    /// Returns a pixel `Vec<u8>` back to this tab's bounded recycle pool (`<= 3` buffers)
+    /// while preserving its heap allocation (`len = 0`, unchanged `capacity`).
+    pub fn recycle_buffer(&self, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap == 0 || cap > MAX_RECYCLABLE_BUFFER_BYTES {
+            return;
+        }
+        buf.clear();
+        if let Ok(mut pool) = self.buffer_pool.lock() {
+            if pool.len() >= MAX_POOLED_BUFFERS_PER_TAB {
+                pool.remove(0);
+            }
+            pool.push(buf);
+            drop(pool);
+            self.buffers_recycled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Attempts to reclaim the underlying `Vec<u8>` from an `Arc<Vec<u8>>` if this caller holds
+    /// the sole strong reference, recycling it into the bounded buffer pool.
+    pub fn recycle_arc_buffer(&self, bgra: Arc<Vec<u8>>) -> bool {
+        match Arc::try_unwrap(bgra) {
+            Ok(vec) => {
+                self.recycle_buffer(vec);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Reclaims and recycles a superseded [`BgraFrame`]'s pixel buffer if uniquely owned.
+    pub fn recycle_frame(&self, frame: BgraFrame) -> bool {
+        self.recycle_arc_buffer(frame.bgra)
+    }
+
+    /// Records `count` frames coalesced/dropped prior to Base64 decode or IOSurface pixel copy.
+    pub fn record_dropped_pre_decode(&self, count: u64) {
+        if count > 0 {
+            self.dropped_pre_decode.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a single frame decode/copy duration in microseconds.
+    pub fn record_decode_us(&self, decode_us: u64) {
+        self.last_decode_us.store(decode_us, Ordering::Relaxed);
+        self.total_decode_us.fetch_add(decode_us, Ordering::Relaxed);
+        self.decode_samples.fetch_add(1, Ordering::Relaxed);
+        self.max_decode_us.fetch_max(decode_us, Ordering::Relaxed);
+    }
+
+    /// Returns a point-in-time snapshot of monotonic transport, coalescing, decode latency,
+    /// delivery FPS, and buffer-pool reuse metrics for this tab.
+    pub fn transport_stats(&self) -> FrameTransportStats {
+        let now = Instant::now();
+        let delivery_fps = self
+            .timing
+            .lock()
+            .map(|mut t| t.delivery_fps(now))
+            .unwrap_or(0);
+        let pool_available = self.buffer_pool.lock().map(|p| p.len()).unwrap_or(0);
+        let samples = self.decode_samples.load(Ordering::Relaxed);
+        let total_us = self.total_decode_us.load(Ordering::Relaxed);
+        FrameTransportStats {
+            frames_pushed: self.frame_count.load(Ordering::Relaxed),
+            frames_consumed: self.frames_consumed.load(Ordering::Relaxed),
+            dropped_pre_decode: self.dropped_pre_decode.load(Ordering::Relaxed),
+            dropped_unconsumed: self.dropped_unconsumed.load(Ordering::Relaxed),
+            last_decode_us: self.last_decode_us.load(Ordering::Relaxed),
+            avg_decode_us: if samples > 0 { total_us / samples } else { 0 },
+            max_decode_us: self.max_decode_us.load(Ordering::Relaxed),
+            delivery_fps,
+            pool_hits: self.pool_hits.load(Ordering::Relaxed),
+            pool_misses: self.pool_misses.load(Ordering::Relaxed),
+            pool_available,
+            buffers_recycled: self.buffers_recycled.load(Ordering::Relaxed),
         }
     }
 
@@ -133,10 +367,10 @@ impl TabSurfaceFrame {
     }
 
     pub fn last_frame_age_ms(&self) -> Option<u64> {
-        self.last_frame_at
+        self.timing
             .lock()
             .ok()
-            .and_then(|g| g.map(|ts| ts.elapsed().as_millis() as u64))
+            .and_then(|g| g.last_frame_at.map(|ts| ts.elapsed().as_millis() as u64))
     }
 
     pub fn latest(&self) -> Option<BgraFrame> {
@@ -145,7 +379,7 @@ impl TabSurfaceFrame {
 
     /// Takes ownership of the latest BGRA8 frame if its generation is strictly newer than
     /// `last_gen`, transferring the sole `Arc<Vec<u8>>` to the caller so [`Arc::try_unwrap`]
-    /// succeeds with zero 8-20 MB pixel buffer memcpy on the 60 FPS rendering hot path.
+    /// succeeds with zero 8-20 MB pixel buffer memcpy on the 60-120 FPS rendering hot path.
     pub fn take_latest_if_newer(&self, last_gen: u64) -> Option<(u64, BgraFrame)> {
         let cur_gen = self.generation.load(Ordering::Acquire);
         if cur_gen == 0 || cur_gen <= last_gen {
@@ -157,31 +391,59 @@ impl TabSurfaceFrame {
             return None;
         }
         let frame = guard.take()?;
+        drop(guard);
+        self.frames_consumed.fetch_add(1, Ordering::Relaxed);
         Some((verified_gen, frame))
     }
 
     pub fn push_bgra(&self, frame_id: u64, width: u32, height: u32, bgra: Vec<u8>) {
+        self.push_bgra_with_decode_us(frame_id, width, height, bgra, None);
+    }
+
+    /// Publishes a decoded BGRA8 frame into this surface, optionally recording its decode/copy
+    /// latency in microseconds and recycling any superseded unconsumed frame buffer back into the
+    /// bounded per-tab pool.
+    pub fn push_bgra_with_decode_us(
+        &self,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        decode_us: Option<u64>,
+    ) {
         let expected = match (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
         {
             Some(n) if n > 0 && bgra.len() >= n => n,
-            _ => return,
+            _ => {
+                self.recycle_buffer(bgra);
+                return;
+            }
         };
         let mut trimmed = bgra;
         trimmed.truncate(expected);
+        if let Some(us) = decode_us {
+            self.record_decode_us(us);
+        }
         let now = Instant::now();
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = Some(BgraFrame {
+        let replaced = if let Ok(mut guard) = self.latest.lock() {
+            guard.replace(BgraFrame {
                 frame_id,
                 width,
                 height,
                 bgra: Arc::new(trimmed),
                 captured_at: now,
-            });
+            })
+        } else {
+            None
+        };
+        if let Some(old_frame) = replaced {
+            self.dropped_unconsumed.fetch_add(1, Ordering::Relaxed);
+            let _ = self.recycle_frame(old_frame);
         }
-        if let Ok(mut ts) = self.last_frame_at.lock() {
-            *ts = Some(now);
+        if let Ok(mut timing) = self.timing.lock() {
+            timing.record_push(now);
         }
         self.frame_count.fetch_add(1, Ordering::Relaxed);
         let next_gen = self.generation.fetch_add(1, Ordering::Release).wrapping_add(1);
@@ -193,8 +455,9 @@ impl TabSurfaceFrame {
     }
 
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = None;
+        let old = self.latest.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(old_frame) = old {
+            let _ = self.recycle_frame(old_frame);
         }
         let next_gen = self.generation.fetch_add(1, Ordering::Release).wrapping_add(1);
         let _ = self.frame_watch.send(next_gen);
@@ -214,6 +477,7 @@ pub mod mach_pipe {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::{self, JoinHandle};
+    use std::time::Instant;
 
     pub type MachPort = u32;
     type KernReturn = i32;
@@ -491,6 +755,7 @@ pub mod mach_pipe {
                 .name("fabushi-browser-mach".into())
                 .spawn(move || {
                     let mut latest_by_tab: HashMap<u64, (u64, MachPort)> = HashMap::new();
+                    let mut dropped_by_tab: HashMap<u64, u64> = HashMap::new();
                     while !stop_flag.load(Ordering::Acquire) {
                         let (tab_id, frame_id, port) = match recv_one_frame_msg(recv_port, None) {
                             RecvFrameOutcome::Frame(t, f, p) => (t, f, p),
@@ -504,6 +769,7 @@ pub mod mach_pipe {
                             break;
                         }
                         latest_by_tab.clear();
+                        dropped_by_tab.clear();
                         latest_by_tab.insert(tab_id, (frame_id, port));
 
                         // Non-blocking drain & coalesce: if CEF queued multiple frames while we
@@ -520,6 +786,7 @@ pub mod mach_pipe {
                                 }
                             };
                             if let Some((_, old_port)) = latest_by_tab.insert(t_id, (f_id, p)) {
+                                *dropped_by_tab.entry(t_id).or_insert(0) += 1;
                                 unsafe {
                                     let _ = mach_port_deallocate(mach_task_self(), old_port);
                                 }
@@ -536,22 +803,26 @@ pub mod mach_pipe {
                         }
 
                         for (t_id, (f_id, p)) in latest_by_tab.drain() {
-                            let target = surfaces
+                            let Some(surface) = surfaces
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .get(&t_id)
-                                .cloned();
-                            if target.is_none() {
+                                .cloned()
+                            else {
                                 unsafe {
                                     let _ = mach_port_deallocate(mach_task_self(), p);
                                 }
                                 continue;
+                            };
+                            if let Some(dropped) = dropped_by_tab.remove(&t_id) {
+                                surface.record_dropped_pre_decode(dropped);
                             }
                             let surface_ptr = unsafe { IOSurfaceLookupFromMachPort(p) };
                             unsafe { mach_port_deallocate(mach_task_self(), p) };
                             if surface_ptr.is_null() {
                                 continue;
                             }
+                            let copy_start = Instant::now();
                             let copied = unsafe {
                                 let lock_kr = IOSurfaceLock(
                                     surface_ptr,
@@ -592,7 +863,10 @@ pub mod mach_pipe {
                                             && h <= 16384
                                             && n > 0
                                     }) {
-                                        let mut bgra = Vec::<u8>::with_capacity(total_bytes);
+                                        let mut bgra = surface.acquire_buffer(total_bytes);
+                                        if bgra.capacity() < total_bytes {
+                                            bgra.reserve(total_bytes);
+                                        }
                                         if bpr == row_bytes {
                                             std::ptr::copy_nonoverlapping(
                                                 base,
@@ -629,8 +903,9 @@ pub mod mach_pipe {
                                 CFRelease(surface_ptr);
                                 out
                             };
-                            if let (Some((w, h, bgra)), Some(surface)) = (copied, target) {
-                                surface.push_bgra(f_id, w, h, bgra);
+                            if let Some((w, h, bgra)) = copied {
+                                let copy_us = copy_start.elapsed().as_micros() as u64;
+                                surface.push_bgra_with_decode_us(f_id, w, h, bgra, Some(copy_us));
                             }
                         }
                     }
@@ -690,5 +965,117 @@ mod frame_tests {
         assert_eq!(gen2, 2);
         assert_eq!(frame2.frame_id, 2);
         assert_eq!(Arc::strong_count(&frame2.bgra), 1);
+    }
+
+    #[test]
+    fn test_buffer_pool_reuses_exact_allocation_in_steady_state() {
+        let sf = TabSurfaceFrame::new();
+        let frame_bytes = 64 * 64 * 4;
+
+        // First acquire is a cold miss that allocates once.
+        let mut first = sf.acquire_buffer(frame_bytes);
+        let original_ptr = first.as_ptr() as usize;
+        assert!(first.capacity() >= frame_bytes);
+        first.resize(frame_bytes, 0x11);
+        sf.push_bgra_with_decode_us(1, 64, 64, first, Some(420));
+
+        // Consumer takes frame and recycles its buffer back to the surface pool.
+        let (mut last_gen, frame) = sf.take_latest_if_newer(0).expect("frame 1");
+        assert!(sf.recycle_frame(frame));
+
+        let stats_after_first = sf.transport_stats();
+        assert_eq!(stats_after_first.pool_misses, 1);
+        assert_eq!(stats_after_first.pool_hits, 0);
+        assert_eq!(stats_after_first.pool_available, 1);
+        assert_eq!(stats_after_first.buffers_recycled, 1);
+
+        // Steady state: 20 frames reuse the exact same heap allocation with zero new misses!
+        for i in 2..=21u64 {
+            let mut buf = sf.acquire_buffer(frame_bytes);
+            assert_eq!(
+                buf.as_ptr() as usize,
+                original_ptr,
+                "steady-state frame {i} must reuse the exact recycled Vec<u8> allocation"
+            );
+            assert_eq!(buf.len(), 0);
+            buf.resize(frame_bytes, (i & 0xFF) as u8);
+            sf.push_bgra_with_decode_us(i, 64, 64, buf, Some(300 + i * 10));
+            let (next_gen, taken) = sf.take_latest_if_newer(last_gen).expect("frame taken");
+            assert_eq!(taken.frame_id, i);
+            last_gen = next_gen;
+            assert!(sf.recycle_frame(taken));
+        }
+
+        let stats = sf.transport_stats();
+        assert_eq!(stats.pool_misses, 1, "zero repeated heap allocs in steady state");
+        assert_eq!(stats.pool_hits, 20);
+        assert!(stats.pool_hit_rate() > 0.95);
+        assert_eq!(stats.frames_pushed, 21);
+        assert_eq!(stats.frames_consumed, 21);
+        assert_eq!(stats.delivery_fps, 21);
+        assert_eq!(stats.last_decode_us, 510);
+        assert_eq!(stats.max_decode_us, 510);
+        assert!(stats.avg_decode_us >= 300 && stats.avg_decode_us <= 510);
+        assert!(stats.pool_available <= MAX_POOLED_BUFFERS_PER_TAB);
+    }
+
+    #[test]
+    fn test_push_bgra_overwrite_recycles_superseded_buffer_and_bounds_pool() {
+        let sf = TabSurfaceFrame::new();
+        let frame_bytes = 32 * 32 * 4;
+
+        // Push 6 frames without consuming: 5 superseded frames are recycled automatically,
+        // and the bounded pool caps retained buffers at MAX_POOLED_BUFFERS_PER_TAB (3).
+        for id in 1..=6u64 {
+            sf.push_bgra_with_decode_us(id, 32, 32, vec![id as u8; frame_bytes], Some(id * 100));
+        }
+        sf.record_dropped_pre_decode(9);
+
+        let stats = sf.transport_stats();
+        assert_eq!(stats.frames_pushed, 6);
+        assert_eq!(stats.frames_consumed, 0);
+        assert_eq!(stats.dropped_unconsumed, 5);
+        assert_eq!(stats.dropped_pre_decode, 9);
+        assert_eq!(stats.total_dropped(), 14);
+        assert_eq!(stats.buffers_recycled, 5);
+        assert_eq!(stats.pool_available, MAX_POOLED_BUFFERS_PER_TAB);
+        assert_eq!(stats.last_decode_us, 600);
+        assert_eq!(stats.max_decode_us, 600);
+        assert_eq!(stats.avg_decode_us, 350);
+        assert_eq!(stats.delivery_fps, 6);
+
+        let (_gen, latest) = sf.take_latest_if_newer(0).expect("latest frame present");
+        assert_eq!(latest.frame_id, 6);
+        assert_eq!(sf.transport_stats().frames_consumed, 1);
+
+        // Shared Arc clone must not recycle until unique ownership is restored.
+        let shared_copy = latest.clone();
+        assert!(!sf.recycle_frame(shared_copy));
+        assert!(sf.recycle_frame(latest));
+        assert_eq!(sf.transport_stats().pool_available, MAX_POOLED_BUFFERS_PER_TAB);
+    }
+
+    #[test]
+    fn test_buffer_pool_rejects_grossly_oversized_buffer_after_shrink() {
+        let sf = TabSurfaceFrame::new();
+        // Recycle a 4 MiB buffer (e.g. from 4K viewport).
+        sf.recycle_buffer(Vec::with_capacity(4 * 1024 * 1024));
+        assert_eq!(sf.transport_stats().pool_available, 1);
+
+        // Requesting a tiny 4 KiB buffer should NOT reuse a 4 MiB allocation.
+        let small = sf.acquire_buffer(4 * 1024);
+        assert!(small.capacity() < 4 * 1024 * 1024);
+        assert_eq!(sf.transport_stats().pool_misses, 1);
+        assert_eq!(sf.transport_stats().pool_hits, 0);
+
+        // Recycling 3 small buffers flushes out the old 4 MiB buffer from the bounded pool.
+        sf.recycle_buffer(small);
+        for _ in 0..MAX_POOLED_BUFFERS_PER_TAB {
+            sf.recycle_buffer(Vec::with_capacity(4 * 1024));
+        }
+        assert_eq!(sf.transport_stats().pool_available, MAX_POOLED_BUFFERS_PER_TAB);
+        let reused = sf.acquire_buffer(4 * 1024);
+        assert!(reused.capacity() >= 4 * 1024 && reused.capacity() < 1024 * 1024);
+        assert_eq!(sf.transport_stats().pool_hits, 1);
     }
 }

@@ -6,10 +6,74 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use crate::apps::package::sha256_hex;
+
 use super::tour_bridge::{
     SceneDprMode, SceneHostBridgeConfig, build_runtime_preload_shim_script_with_options,
     build_scene_host_bridge_script,
 };
+
+/// Exact 32-byte ASCII sentinel substituted for the 128-bit hex loopback token when persisting
+/// prepared HTML / rewritten JS to L2 disk cache, patched back in-place in O(K) nanoseconds.
+pub(super) const PREPARED_TOKEN_PLACEHOLDER: &str = "FABUSHITOKEN00000000000000000000";
+const PREPARED_PIPELINE_EPOCH: &str = "fprep-v2";
+
+/// Returns the default version-salted runtime cache epoch tied to the WebGL2 Governor & shim.
+pub(super) fn default_runtime_cache_epoch() -> String {
+    format!("{PREPARED_PIPELINE_EPOCH}:{}", super::WEBGL_GOVERNOR_CACHE_EPOCH)
+}
+
+/// Returns a compact 8-hex digest of `epoch` for strong ETag epoch salting.
+pub(super) fn epoch_etag_tag(epoch: &str) -> String {
+    let full = sha256_hex(epoch.as_bytes());
+    full[..8].to_string()
+}
+
+/// Returns `true` when `token` matches the 32-byte ASCII hex CSPRNG loopback token format.
+pub(super) fn is_patchable_session_token(token: &str) -> bool {
+    token.len() == PREPARED_TOKEN_PLACEHOLDER.len()
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Finds every byte offset of [`PREPARED_TOKEN_PLACEHOLDER`] inside `haystack`.
+pub(super) fn find_placeholder_offsets(haystack: &str) -> Vec<u32> {
+    let mut offsets = Vec::with_capacity(8);
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(PREPARED_TOKEN_PLACEHOLDER) {
+        let pos = cursor + rel;
+        if let Ok(off) = u32::try_from(pos) {
+            offsets.push(off);
+        }
+        cursor = pos + PREPARED_TOKEN_PLACEHOLDER.len();
+    }
+    offsets
+}
+
+/// Patches every recorded placeholder slot in `buf` with `session_token` in-place (O(K) ns).
+/// Returns `false` fail-closed if any offset is out of bounds or does not match the placeholder.
+pub(super) fn patch_token_offsets_in_place(
+    buf: &mut [u8],
+    offsets: &[u32],
+    session_token: &str,
+) -> bool {
+    if !is_patchable_session_token(session_token) {
+        return false;
+    }
+    let needle = PREPARED_TOKEN_PLACEHOLDER.as_bytes();
+    let tok_bytes = session_token.as_bytes();
+    for &off in offsets {
+        let start = off as usize;
+        let end = start.saturating_add(needle.len());
+        if end > buf.len() || &buf[start..end] != needle {
+            return false;
+        }
+    }
+    for &off in offsets {
+        let start = off as usize;
+        buf[start..start + tok_bytes.len()].copy_from_slice(tok_bytes);
+    }
+    true
+}
 
 /// Determines whether wheel/scroll gestures over the live WebView stage switch vertical
 /// Douyin items (`Browse`) or pass straight into the interactive scene (`Explore`).
@@ -254,6 +318,81 @@ pub fn rewrite_threejs_vendor_urls(raw: &str, vendor_three_url: &str) -> String 
     rewrite_threejs_vendor_urls_cow(raw, vendor_three_url).into_owned()
 }
 
+/// Pre-scanned scene HTML holding the Three.js-rewritten document and exact `<head>` / `</body>`
+/// splice offsets so multiple runtime variants (e.g. `preload=1` and `preload=0`) can be generated
+/// in one pass without re-scanning multi-megabyte HTML bundles.
+pub(super) struct PreScannedSceneHtml<'a> {
+    rewritten: Cow<'a, str>,
+    head_insert_pos: Option<usize>,
+    tail_insert_pos: usize,
+}
+
+impl<'a> PreScannedSceneHtml<'a> {
+    pub(super) fn scan(raw_html: &'a str, vendor_three_url: &str, has_extra_head: bool) -> Self {
+        let rewritten = rewrite_threejs_vendor_urls_cow(raw_html, vendor_three_url);
+        let html: &str = rewritten.as_ref();
+        let head_insert_pos = find_head_open_end(html)
+            .or_else(|| find_ascii_ignore_case(html, "</head>"))
+            .or_else(|| find_ascii_ignore_case(html, "<body"))
+            .or_else(|| has_extra_head.then_some(0usize));
+        let tail_insert_pos = rfind_ascii_ignore_case(html, "</body>")
+            .or_else(|| rfind_ascii_ignore_case(html, "</html>"))
+            .unwrap_or(html.len());
+        Self {
+            rewritten,
+            head_insert_pos,
+            tail_insert_pos,
+        }
+    }
+
+    pub(super) fn render_variant(
+        &self,
+        head_inject: Option<&str>,
+        bridge_cfg: &SceneHostBridgeConfig<'_>,
+    ) -> String {
+        let html: &str = self.rewritten.as_ref();
+        let preload_shim = build_runtime_preload_shim_script_with_options(
+            bridge_cfg.initial_muted,
+            bridge_cfg.dpr_mode,
+            bridge_cfg.preload,
+        );
+        let extra_head = head_inject.filter(|s| !s.trim().is_empty());
+        let mut head_payload =
+            String::with_capacity(preload_shim.len() + extra_head.map_or(0, |s| s.len() + 2));
+        if let Some(extra) = extra_head {
+            head_payload.push_str(extra);
+            head_payload.push('\n');
+        }
+        head_payload.push_str(&preload_shim);
+        head_payload.push('\n');
+
+        let host_bridge = build_scene_host_bridge_script(bridge_cfg);
+        let tail_insert_pos = self.tail_insert_pos;
+        let mut out =
+            String::with_capacity(html.len() + head_payload.len() + host_bridge.len() + 4);
+        if let Some(hpos) = self.head_insert_pos {
+            if hpos <= tail_insert_pos {
+                out.push_str(&html[..hpos]);
+                out.push_str(&head_payload);
+                out.push_str(&html[hpos..tail_insert_pos]);
+                out.push_str(&host_bridge);
+                out.push_str(&html[tail_insert_pos..]);
+            } else {
+                out.push_str(&html[..tail_insert_pos]);
+                out.push_str(&head_payload);
+                out.push_str(&host_bridge);
+                out.push_str(&html[tail_insert_pos..]);
+            }
+        } else {
+            out.push_str(&html[..tail_insert_pos]);
+            out.push_str(&head_payload);
+            out.push_str(&host_bridge);
+            out.push_str(&html[tail_insert_pos..]);
+        }
+        out
+    }
+}
+
 /// Prepares an HTML scene or `.fapp` entrypoint for sandboxed loopback execution in a single
 /// linear allocation pass:
 /// 1. Fast-path rewrites Three.js CDN/canonical vendor URLs to the loopback vendor route.
@@ -268,55 +407,9 @@ pub fn prepare_scene_html_with_options(
     head_inject: Option<&str>,
     bridge_cfg: &SceneHostBridgeConfig<'_>,
 ) -> String {
-    let rewritten = rewrite_threejs_vendor_urls_cow(raw_html, vendor_three_url);
-    let html: &str = rewritten.as_ref();
-    let preload_shim = build_runtime_preload_shim_script_with_options(
-        bridge_cfg.initial_muted,
-        bridge_cfg.dpr_mode,
-        bridge_cfg.preload,
-    );
-
     let extra_head = head_inject.filter(|s| !s.trim().is_empty());
-    let mut head_payload =
-        String::with_capacity(preload_shim.len() + extra_head.map_or(0, |s| s.len() + 2));
-    if let Some(extra) = extra_head {
-        head_payload.push_str(extra);
-        head_payload.push('\n');
-    }
-    head_payload.push_str(&preload_shim);
-    head_payload.push('\n');
-
-    let head_insert_pos = find_head_open_end(html)
-        .or_else(|| find_ascii_ignore_case(html, "</head>"))
-        .or_else(|| find_ascii_ignore_case(html, "<body"))
-        .or_else(|| extra_head.map(|_| 0usize));
-
-    let host_bridge = build_scene_host_bridge_script(bridge_cfg);
-    let tail_insert_pos = rfind_ascii_ignore_case(html, "</body>")
-        .or_else(|| rfind_ascii_ignore_case(html, "</html>"))
-        .unwrap_or(html.len());
-
-    let mut out = String::with_capacity(html.len() + head_payload.len() + host_bridge.len() + 4);
-    if let Some(hpos) = head_insert_pos {
-        if hpos <= tail_insert_pos {
-            out.push_str(&html[..hpos]);
-            out.push_str(&head_payload);
-            out.push_str(&html[hpos..tail_insert_pos]);
-            out.push_str(&host_bridge);
-            out.push_str(&html[tail_insert_pos..]);
-        } else {
-            out.push_str(&html[..tail_insert_pos]);
-            out.push_str(&head_payload);
-            out.push_str(&host_bridge);
-            out.push_str(&html[tail_insert_pos..]);
-        }
-    } else {
-        out.push_str(&html[..tail_insert_pos]);
-        out.push_str(&head_payload);
-        out.push_str(&host_bridge);
-        out.push_str(&html[tail_insert_pos..]);
-    }
-    out
+    let scanned = PreScannedSceneHtml::scan(raw_html, vendor_three_url, extra_head.is_some());
+    scanned.render_variant(extra_head, bridge_cfg)
 }
 
 /// Prepares a registered scene HTML document with full playback, mute, preload, and DPR options.
@@ -426,6 +519,126 @@ pub fn render_video_stage_html(
         true,
         SceneInteractionMode::Browse,
     )
+}
+
+pub(super) struct DiskTemplatePayload {
+    pub template_bytes: Vec<u8>,
+    pub token_offsets: Vec<u32>,
+    pub csp: String,
+}
+
+pub(super) struct PreparedHtmlOutput {
+    pub cached: super::fapp_cache::CachedPreparedHtml,
+    pub disk_template: Option<DiskTemplatePayload>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_fapp_html_etag(
+    prefix: &str,
+    sha256: &str,
+    epoch_tag: &str,
+    interaction_mode: SceneInteractionMode,
+    autoplay_tour: bool,
+    muted: bool,
+    preload: bool,
+    dpr: SceneDprMode,
+) -> String {
+    format!(
+        "\"{prefix}-{}-{}-{}-{}-{}-{}-{}\"",
+        &sha256[..sha256.len().min(16)],
+        epoch_tag,
+        interaction_mode.as_str(),
+        u8::from(autoplay_tour),
+        u8::from(muted),
+        u8::from(preload),
+        dpr.as_str(),
+    )
+}
+
+pub(super) fn finalize_prepared_html(
+    prepared: String,
+    session_token: &str,
+    used_placeholder: bool,
+    etag: String,
+    csp: String,
+) -> PreparedHtmlOutput {
+    use axum::body::Bytes;
+    use super::fapp_cache::CachedPreparedHtml;
+
+    if used_placeholder {
+        let offsets = find_placeholder_offsets(&prepared);
+        let template_bytes = prepared.into_bytes();
+        let mut live_bytes = template_bytes.clone();
+        if patch_token_offsets_in_place(&mut live_bytes, &offsets, session_token) {
+            return PreparedHtmlOutput {
+                cached: CachedPreparedHtml::new(Bytes::from(live_bytes), etag, csp.clone()),
+                disk_template: Some(DiskTemplatePayload {
+                    template_bytes,
+                    token_offsets: offsets,
+                    csp,
+                }),
+            };
+        }
+        let fallback = String::from_utf8_lossy(&template_bytes)
+            .replace(PREPARED_TOKEN_PLACEHOLDER, session_token);
+        return PreparedHtmlOutput {
+            cached: CachedPreparedHtml::new(Bytes::from(fallback.into_bytes()), etag, csp),
+            disk_template: None,
+        };
+    }
+    PreparedHtmlOutput {
+        cached: CachedPreparedHtml::new(Bytes::from(prepared.into_bytes()), etag, csp),
+        disk_template: None,
+    }
+}
+
+pub(super) struct RewrittenJsResult {
+    pub live_bytes: axum::body::Bytes,
+    pub did_rewrite: bool,
+    pub disk_template: Option<(Vec<u8>, Vec<u32>)>,
+}
+
+pub(super) fn rewrite_js_vendor_if_needed(
+    raw_bytes: axum::body::Bytes,
+    session_token: &str,
+    want_disk_template: bool,
+) -> RewrittenJsResult {
+    use axum::body::Bytes;
+
+    if let Ok(js_str) = std::str::from_utf8(&raw_bytes)
+        && (js_str.contains("three@") || js_str.contains("/api/v1/fabushi/scenes/vendor/"))
+    {
+        let use_placeholder = want_disk_template
+            && is_patchable_session_token(session_token)
+            && !js_str.contains(PREPARED_TOKEN_PLACEHOLDER);
+        let active_tok = if use_placeholder { PREPARED_TOKEN_PLACEHOLDER } else { session_token };
+        let vendor_url = format!("/s/{active_tok}/vendor/three@0.180.0/three.module.js");
+        if let Cow::Owned(rewritten) = rewrite_threejs_vendor_urls_cow(js_str, &vendor_url) {
+            if use_placeholder {
+                let offsets = find_placeholder_offsets(&rewritten);
+                let tpl = rewritten.into_bytes();
+                let mut live = tpl.clone();
+                if patch_token_offsets_in_place(&mut live, &offsets, session_token) {
+                    return RewrittenJsResult {
+                        live_bytes: Bytes::from(live),
+                        did_rewrite: true,
+                        disk_template: Some((tpl, offsets)),
+                    };
+                }
+            } else {
+                return RewrittenJsResult {
+                    live_bytes: Bytes::from(rewritten.into_bytes()),
+                    did_rewrite: true,
+                    disk_template: None,
+                };
+            }
+        }
+    }
+    RewrittenJsResult {
+        live_bytes: raw_bytes,
+        did_rewrite: false,
+        disk_template: None,
+    }
 }
 
 #[cfg(test)]

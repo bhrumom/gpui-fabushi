@@ -783,6 +783,71 @@ pub(super) fn render_code_scene_status_overlay(
         .into_any_element()
 }
 
+/// Lightweight outgoing slide visual retained strictly during the 180ms 120Hz damped-spring swipe
+/// transition so vertical slide switches glide physically like TikTok instead of hard-cutting.
+#[derive(Clone)]
+pub(super) struct OutgoingSlideSnapshot {
+    pub title: String,
+    pub icon_emoji: String,
+    pub accent_rgb: u32,
+    pub glow_rgba: u32,
+    pub image: Option<ImageSource>,
+}
+
+/// Composites the outgoing slide visual at `offset_y_px` and `opacity` inside the stage container
+/// during the 180ms damped-spring transition.
+pub(super) fn render_outgoing_swipe_snapshot(
+    snap: &OutgoingSlideSnapshot,
+    offset_y_px: f32,
+    opacity: f32,
+) -> AnyElement {
+    let has_img = snap.image.is_some();
+    div()
+        .id("scenes-outgoing-swipe-layer")
+        .absolute()
+        .top(px(offset_y_px))
+        .left_0()
+        .w_full()
+        .h_full()
+        .overflow_hidden()
+        .bg(rgb(0x05060C))
+        .opacity(opacity.clamp(0.0, 1.0))
+        .when(!has_img, |el| {
+            el.child(div().absolute().inset_0().bg(rgba(snap.glow_rgba)).opacity(0.26))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(3.0))
+                        .bg(rgb(snap.accent_rgb))
+                        .opacity(0.75),
+                )
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.0))
+                        .child(div().text_size(px(36.0)).child(snap.icon_emoji.clone()))
+                        .child(
+                            div()
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xF8FAFC))
+                                .child(snap.title.clone()),
+                        ),
+                )
+        })
+        .when_some(snap.image.clone(), |el, src| {
+            el.child(img(src).size_full().object_fit(ObjectFit::Cover))
+        })
+        .into_any_element()
+}
+
 /// Renders the sleek bottom caption & Auto-Tour / Seamless Interactive Takeover control bar
 /// positioned strictly outside the macOS `WKWebView` rect so it is never occluded.
 /// Supports wheel-to-swipe over the dock even during gameplay (`Explore` mode).
@@ -791,6 +856,7 @@ pub(super) fn render_douyin_bottom_caption_bar(
     item: &ImmersiveFeedItem,
     cx: &mut Context<ScenesWorkspace>,
 ) -> AnyElement {
+    use super::pool::ScenePerfTier;
     use super::state::TourPlaybackState;
 
     let lang = &ws.language_id;
@@ -825,7 +891,9 @@ pub(super) fn render_douyin_bottom_caption_bar(
     let tour_state = ws.state.tour_state;
     let is_muted = ws.state.is_muted;
     let perf_tier = ws.state.perf_tier;
-    let live_fps = ws.state.live_fps;
+    let displayed_fps = ws.state.displayed_fps();
+    let drs_scale = ws.state.effective_drs_scale();
+    let native_mode = ws.state.native_engine_enabled;
     let cinema_mode = ws.state.cinema_mode;
     let show_keycaps = ws.state.keycaps_visible && !is_passive_cinema;
     let keycaps = if is_passive_cinema {
@@ -834,14 +902,20 @@ pub(super) fn render_douyin_bottom_caption_bar(
         super::pool::extract_keycap_chips(item.controls_hint(), is_keyboard_game, lang)
     };
 
-    let perf_badge_label = if !ws.state.scene_ready {
+    let perf_badge_label = if native_mode {
+        tr_str(lang, "↺ 重置原生视角", "↺ Reset Native Cam").to_string()
+    } else if !ws.state.scene_ready {
         format!(
             "{} · {}",
             perf_tier.localized_label(lang),
             tr_str(lang, "加载中...", "Loading...")
         )
-    } else if let Some(fps) = live_fps.filter(|&v| v > 0) {
-        format!("{} · {fps} FPS", perf_tier.localized_label(lang))
+    } else if let Some(fps) = displayed_fps {
+        if let Some(drs) = drs_scale.filter(|&s| s < 0.98 || perf_tier == ScenePerfTier::Extreme) {
+            format!("{} · {fps} FPS · DRS {drs:.2}x", perf_tier.localized_label(lang))
+        } else {
+            format!("{} · {fps} FPS", perf_tier.localized_label(lang))
+        }
     } else {
         perf_tier.localized_label(lang).to_string()
     };
@@ -1226,24 +1300,47 @@ pub(super) fn render_douyin_bottom_caption_bar(
                     )
                 })
                 .when(!is_hosted, |row| {
+                    let is_extreme = !native_mode && perf_tier == ScenePerfTier::Extreme;
                     row.child(
                         div()
                             .id("scenes-caption-perf-tier-btn")
                             .px(px(9.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
-                            .bg(rgba(0xFFFFFF10))
+                            .bg(if native_mode {
+                                rgba(0x25F4EE20)
+                            } else if is_extreme {
+                                rgba(0xF9731628)
+                            } else {
+                                rgba(0xFFFFFF10)
+                            })
                             .border_1()
-                            .border_color(rgba(0xFFFFFF1A))
+                            .border_color(if native_mode {
+                                rgba(0x25F4EE66)
+                            } else if is_extreme {
+                                rgba(0xF9731677)
+                            } else {
+                                rgba(0xFFFFFF1A)
+                            })
                             .hover(|s| s.bg(rgba(0xFFFFFF20)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xE2E8F0))
+                            .text_color(if native_mode {
+                                rgb(0x5EEAD4)
+                            } else if is_extreme {
+                                rgb(0xFDBA74)
+                            } else {
+                                rgb(0xE2E8F0)
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.cycle_perf_tier(Some(window), cx);
+                                if this.state.native_engine_enabled {
+                                    this.reset_native_world_camera(cx);
+                                } else {
+                                    this.cycle_perf_tier(Some(window), cx);
+                                }
                             }))
                             .child(perf_badge_label),
                     )

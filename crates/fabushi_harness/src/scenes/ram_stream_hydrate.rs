@@ -318,6 +318,7 @@ impl RamFappMountStore {
                     .package_sha256
                     .eq_ignore_ascii_case(req.package_sha256.trim());
             if ver_ok && sha_ok {
+                self.notify_mounted(&existing);
                 return Ok(existing.summary());
             }
         }
@@ -415,4 +416,222 @@ impl RamFappMountStore {
             )),
         }
     }
+}
+
+const WORLD_META_CACHE_CONTROL: &str = "private, max-age=30";
+
+struct WorldSourceHtml {
+    slug: String,
+    title: String,
+    source_sha256: String,
+    tour_duration_secs: f32,
+    raw_html_bytes: Bytes,
+}
+
+fn resolve_world_source_html(
+    state: &super::runtime_server::RuntimeServerState,
+    app_id: &str,
+) -> Option<WorldSourceHtml> {
+    if let Some(ram_app) = state.ram_store.get(app_id)
+        && let Some(asset) = ram_app.entry_asset()
+    {
+        let title = ram_app
+            .manifest
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| ram_app.slug.clone());
+        let tour_secs = ram_app.tour_hint().and_then(|t| t.duration_secs).unwrap_or(0.0);
+        return Some(WorldSourceHtml {
+            slug: ram_app.slug.clone(),
+            title,
+            source_sha256: asset.sha256,
+            tour_duration_secs: tour_secs,
+            raw_html_bytes: asset.bytes,
+        });
+    }
+    if let Some(inst) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer))
+        && let Some(rec) = inst.get_installed_arc(app_id)
+    {
+        let web_index = rec.manifest.entry.web_index.as_deref().unwrap_or("ui/web/index.html");
+        if let Ok(asset) = inst.resolve_verified_asset_arc(app_id, web_index) {
+            let tour_secs = rec
+                .manifest
+                .interactive
+                .as_ref()
+                .and_then(|i| i.tour.as_ref())
+                .and_then(|t| t.duration_secs)
+                .unwrap_or(0.0);
+            return Some(WorldSourceHtml {
+                slug: rec.manifest.slug.clone(),
+                title: rec.manifest.name.clone(),
+                source_sha256: asset.sha256.clone(),
+                tour_duration_secs: tour_secs,
+                raw_html_bytes: asset.to_shared_bytes(),
+            });
+        }
+    }
+    let clean_slug = super::sanitize_scene_slug(app_id);
+    state
+        .scene_html_snapshot(&clean_slug)
+        .map(|(slug, title, sha, html)| WorldSourceHtml {
+            slug,
+            title,
+            source_sha256: sha,
+            tour_duration_secs: 0.0,
+            raw_html_bytes: Bytes::from(html.into_bytes()),
+        })
+}
+
+fn lookup_world_store_sync(
+    store: &crate::world_engine::WorldEngineStore,
+    app_id: &str,
+    sha_opt: Option<&str>,
+) -> (bool, Option<String>, Option<crate::world_engine::ScenePerfProfile>) {
+    let ready_key = [sha_opt, Some(app_id)]
+        .into_iter()
+        .flatten()
+        .find(|k| store.contains_world(k))
+        .map(str::to_string);
+    let profile = [sha_opt, Some(app_id)]
+        .into_iter()
+        .flatten()
+        .find_map(|k| store.get_perf_profile(k).ok().flatten());
+    (ready_key.is_some(), ready_key, profile)
+}
+
+/// Serves local AOT `ScenePerfProfile` & `.fbworld` readiness metadata (`GET /s/{tok}/world-meta/{app_id}`).
+pub(super) async fn serve_world_meta(
+    axum::extract::State(state): axum::extract::State<Arc<super::runtime_server::RuntimeServerState>>,
+    axum::extract::Path((token, app_id)): axum::extract::Path<(String, String)>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if !state.verify_token(&token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let clean_id = app_id.trim().to_string();
+    if clean_id.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let source_opt = resolve_world_source_html(&state, &clean_id);
+    let world_store = state.world_store.read().clone();
+    let sha_opt = source_opt.as_ref().map(|s| s.source_sha256.clone());
+
+    let (fbworld_ready, world_key, cached_profile) = if let Some(ref store) = world_store {
+        let (store_bg, id_bg, sha_bg) = (Arc::clone(store), clean_id.clone(), sha_opt.clone());
+        tokio::task::spawn_blocking(move || {
+            lookup_world_store_sync(&store_bg, &id_bg, sha_bg.as_deref())
+        })
+        .await
+        .unwrap_or((false, None, None))
+    } else {
+        (false, None, None)
+    };
+
+    let mut profile = match cached_profile {
+        Some(mut p) => {
+            p.fbworld_ready = p.fbworld_ready || fbworld_ready;
+            Some(p)
+        }
+        None => match source_opt {
+            Some(src) => {
+                let raw_html_len = src.raw_html_bytes.len();
+                let (id_bg, store_bg) = (clean_id.clone(), world_store.clone());
+                let compute = move || {
+                    let html = String::from_utf8_lossy(&src.raw_html_bytes);
+                    let mut p = crate::world_engine::profile_scene_html(
+                        &id_bg,
+                        &src.slug,
+                        &src.title,
+                        &src.source_sha256,
+                        &html,
+                        src.tour_duration_secs,
+                    );
+                    p.fbworld_ready = fbworld_ready;
+                    if let Some(ref store) = store_bg {
+                        let _ = store.put_perf_profile(&src.source_sha256, &p);
+                        let _ = store.put_perf_profile(&id_bg, &p);
+                    }
+                    p
+                };
+                if raw_html_len
+                    >= super::fapp_serve::HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES
+                    || world_store.is_some()
+                {
+                    tokio::task::spawn_blocking(compute).await.ok()
+                } else {
+                    Some(compute())
+                }
+            }
+            None => None,
+        },
+    };
+    if profile.is_none() && !fbworld_ready {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(ref mut p) = profile {
+        p.fbworld_ready = p.fbworld_ready || fbworld_ready;
+    }
+
+    let payload = serde_json::json!({
+        "ok": true,
+        "appId": clean_id,
+        "fbworldReady": fbworld_ready,
+        "worldCacheKey": world_key.or(sha_opt),
+        "preparedCacheEpoch": state.response_cache.cache_epoch(),
+        "activeDprMode": state.active_dpr_mode().as_str(),
+        "profile": profile,
+        "storeTelemetry": world_store.as_ref().map(|s| s.telemetry()),
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    super::fapp_cache::security_headers_bytes_response(
+        StatusCode::OK,
+        "application/json; charset=utf-8",
+        Bytes::from(bytes),
+        None,
+        None,
+        Some(WORLD_META_CACHE_CONTROL),
+    )
+}
+
+/// Serves a cached `.fbworld` zero-copy binary archive (`GET /s/{tok}/fbworld/{app_id}`).
+pub(super) async fn serve_fbworld_binary(
+    axum::extract::State(state): axum::extract::State<Arc<super::runtime_server::RuntimeServerState>>,
+    axum::extract::Path((token, app_id)): axum::extract::Path<(String, String)>,
+    req_headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if !state.verify_token(&token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(store) = state.world_store.read().clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let clean_id = app_id.trim().to_string();
+    let sha_opt = resolve_world_source_html(&state, &clean_id).map(|s| s.source_sha256);
+    let archive = tokio::task::spawn_blocking(move || {
+        [sha_opt.as_deref(), Some(clean_id.as_str())]
+            .into_iter()
+            .flatten()
+            .find_map(|k| store.get_world(k).ok().flatten())
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(archive) = archive else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let sha = archive.content_sha256_hex();
+    let etag = format!("\"fbworld-{}\"", &sha[..sha.len().min(24)]);
+    super::fapp_cache::cached_immutable_asset_response(
+        Bytes::copy_from_slice(archive.as_bytes()),
+        "application/octet-stream",
+        &etag,
+        &req_headers,
+    )
 }

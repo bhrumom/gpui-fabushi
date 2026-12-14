@@ -3,14 +3,12 @@
 //!
 //! Serves SHA-256 verified offline & RAM-mounted `.fapp` bundles on
 //! `http://127.0.0.1:<port>/s/<token>/fapp/<app_id>/` (and canonical `/apps/<app_id>/` aliases):
-//! - Checks `PreparedResponseCache::get_html` **before** UTF-8 decoding or capability scanning
-//!   (eliminating up to 11.67 MB HTML scans on cache hits)
-//! - Offloads multi-MB HTML/JS rewriting & capability scanning (`>= 128 KiB`) onto
-//!   `tokio::task::spawn_blocking` so Tokio workers stay 100% responsive under burst load
-//! - Emits strong `ETag` + `Cache-Control` headers (`304 Not Modified` on revalidation) so
-//!   WebKit HTTP caching works seamlessly with `load_url_cached`
+//! - Checks L1 RAM (`PreparedResponseCache::get_html`) then L2 persistent disk cache
+//!   (`~/.fabushi/cache/scenes_prepared/`) **before** UTF-8 decoding or capability scanning
+//! - Cooperates with proactive background AOT pre-prepare in [`super::ram_stream`] so WebView
+//!   navigation achieves 100% L1 RAM hits (~0.1 ms)
+//! - Emits strong `ETag` + `Cache-Control: public, max-age=31536000, immutable` on static assets
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,9 +26,9 @@ use crate::apps::installer::{
 };
 
 use super::fapp_cache::{
-    CachedLoopbackCover, CachedPreparedHtml, HTML_CACHE_CONTROL, IMMUTABLE_ASSET_CACHE_CONTROL,
-    PreparedHtmlCacheKey, RewrittenJsCacheKey, if_none_match_matches, not_modified_response,
-    parse_bool_query, security_headers_bytes_response,
+    CachedLoopbackCover, IMMUTABLE_ASSET_CACHE_CONTROL, PreparedHtmlCacheKey, RewrittenJsCacheKey,
+    cached_html_response, cached_immutable_asset_response, if_none_match_matches,
+    not_modified_response, parse_bool_query, security_headers_bytes_response,
 };
 pub use super::fapp_serve_helpers::{
     SceneRuntimeCapability, build_fapp_head_bridge_script, build_fapp_loopback_csp,
@@ -39,7 +37,9 @@ pub use super::fapp_serve_helpers::{
 };
 use super::ram_stream::{RamMountedApp, RamMountedAsset};
 use super::runtime_html::{
-    SceneInteractionMode, prepare_scene_html_with_options, rewrite_threejs_vendor_urls_cow,
+    PREPARED_TOKEN_PLACEHOLDER, PreScannedSceneHtml, PreparedHtmlOutput, SceneInteractionMode,
+    build_fapp_html_etag, epoch_etag_tag, finalize_prepared_html, is_patchable_session_token,
+    rewrite_js_vendor_if_needed,
 };
 use super::runtime_server::RuntimeServerState;
 use super::tour_bridge::{SceneDprMode, SceneHostBridgeConfig};
@@ -55,6 +55,15 @@ fn test_html_prepare_counts()
         parking_lot::Mutex<std::collections::HashMap<String, (usize, usize)>>,
     > = std::sync::OnceLock::new();
     COUNTS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(super) fn record_test_html_prepare(app_id: &str) {
+    test_html_prepare_counts()
+        .lock()
+        .entry(app_id.to_string())
+        .or_default()
+        .0 += 1;
 }
 
 /// Async JSON-RPC handler invoked for `POST /s/{token}/fapp-rpc/{app_id}` (`fabushi.host.v1`).
@@ -93,6 +102,25 @@ impl FappServeQuery {
     fn effective_autoplay(&self) -> Option<&str> {
         self.autoplay_tour.as_deref().or(self.autoplay.as_deref())
     }
+
+    fn parse_runtime_flags(&self) -> (bool, bool, SceneDprMode) {
+        let muted = parse_bool_query(self.muted.as_deref(), false);
+        let preload = parse_bool_query(self.preload.as_deref(), false);
+        let dpr = self
+            .dpr
+            .as_deref()
+            .map(SceneDprMode::parse_str)
+            .unwrap_or(SceneDprMode::Auto);
+        (muted, preload, dpr)
+    }
+}
+
+fn installed_web_index(rec: &InstalledAppRecord) -> &str {
+    rec.manifest
+        .entry
+        .web_index
+        .as_deref()
+        .unwrap_or("ui/web/index.html")
 }
 
 fn map_installer_err_status(err: &InstallerError) -> StatusCode {
@@ -125,7 +153,9 @@ fn resolve_fapp_asset_with_fallback(
             if let Some(web_index) = rec.manifest.entry.web_index.as_deref()
                 && let Some((parent, _)) = web_index.rsplit_once('/')
                 && !parent.is_empty()
-                && !clean.starts_with(&format!("{parent}/"))
+                && !clean
+                    .strip_prefix(parent)
+                    .is_some_and(|rest| rest.starts_with('/'))
             {
                 let candidate = format!("{parent}/{clean}");
                 if let Ok(asset) = installer.resolve_verified_asset_arc(&rec.app_id, &candidate) {
@@ -147,7 +177,8 @@ fn resolve_fapp_asset_with_fallback(
     }
 }
 
-enum HtmlCapabilitySource {
+#[derive(Clone)]
+pub(super) enum HtmlCapabilitySource {
     Installed(Arc<InstalledAppRecord>),
     Ram(Arc<RamMountedApp>),
 }
@@ -166,20 +197,18 @@ struct PreparedHtmlJob {
     dpr: SceneDprMode,
 }
 
-fn execute_prepared_html_job(job: PreparedHtmlJob) -> CachedPreparedHtml {
-    #[cfg(test)]
-    {
-        test_html_prepare_counts()
-            .lock()
-            .entry(job.app_id.clone())
-            .or_default()
-            .0 += 1;
-    }
-
-    let raw_html = String::from_utf8_lossy(&job.raw_bytes);
-    let (capability, is_playable_game, tour_hint, csp) = match &job.source {
+pub(super) fn resolve_html_source_meta(
+    source: &HtmlCapabilitySource,
+    raw_html: &str,
+) -> (
+    SceneRuntimeCapability,
+    bool,
+    Option<super::tour_bridge::SceneTourBridgeHint>,
+    String,
+) {
+    match source {
         HtmlCapabilitySource::Installed(rec) => {
-            let cap = detect_scene_runtime_capability(&raw_html, Some(&rec.manifest));
+            let cap = detect_scene_runtime_capability(raw_html, Some(&rec.manifest));
             let is_game = cap == SceneRuntimeCapability::KeyboardGame
                 || rec
                     .manifest
@@ -194,24 +223,43 @@ fn execute_prepared_html_job(job: PreparedHtmlJob) -> CachedPreparedHtml {
             )
         }
         HtmlCapabilitySource::Ram(ram_app) => {
-            let cap = ram_app.detect_capability(&raw_html);
+            let cap = ram_app.detect_capability(raw_html);
             let is_game =
                 cap == SceneRuntimeCapability::KeyboardGame || ram_app.is_playable_game();
             (cap, is_game, ram_app.tour_hint(), ram_app.csp_header())
         }
+    }
+}
+
+fn execute_prepared_html_job(
+    job: PreparedHtmlJob,
+    epoch: &str,
+    want_disk_template: bool,
+) -> PreparedHtmlOutput {
+    #[cfg(test)]
+    record_test_html_prepare(&job.app_id);
+
+    let raw_html = String::from_utf8_lossy(&job.raw_bytes);
+    let (capability, is_playable_game, tour_hint, csp) =
+        resolve_html_source_meta(&job.source, &raw_html);
+    let use_placeholder = want_disk_template
+        && is_patchable_session_token(&job.token)
+        && !raw_html.contains(PREPARED_TOKEN_PLACEHOLDER);
+    let active_tok = if use_placeholder {
+        PREPARED_TOKEN_PLACEHOLDER
+    } else {
+        job.token.as_str()
     };
 
-    let app_prefix = format!("/s/{}/fapp/{}", job.token, job.app_id);
-    let rpc_url = format!("/s/{}/fapp-rpc/{}", job.token, job.app_id);
-    let vendor_url = format!("/s/{}/vendor/three@0.180.0/three.module.js", job.token);
-    let events_url = format!("/s/{}/events", job.token);
+    let app_prefix = format!("/s/{active_tok}/fapp/{}", job.app_id);
+    let rpc_url = format!("/s/{active_tok}/fapp-rpc/{}", job.app_id);
+    let vendor_url = format!("/s/{active_tok}/vendor/three@0.180.0/three.module.js");
+    let events_url = format!("/s/{active_tok}/events");
 
     let rewritten = rewrite_fapp_html_root_paths_cow(&raw_html, &app_prefix);
     let head_bridge = build_fapp_head_bridge_script(&app_prefix, &rpc_url);
-
-    let prepared = prepare_scene_html_with_options(
-        rewritten.as_ref(),
-        &vendor_url,
+    let scanned = PreScannedSceneHtml::scan(rewritten.as_ref(), &vendor_url, true);
+    let prepared = scanned.render_variant(
         Some(&head_bridge),
         &SceneHostBridgeConfig {
             scene_slug: &job.slug,
@@ -226,24 +274,21 @@ fn execute_prepared_html_job(job: PreparedHtmlJob) -> CachedPreparedHtml {
             capability,
         },
     );
-    let etag = format!(
-        "\"fapp-html-{}-{}-{}-{}-{}-{}\"",
-        &job.sha256[..job.sha256.len().min(16)],
-        job.interaction_mode.as_str(),
-        u8::from(job.autoplay_tour),
-        u8::from(job.muted),
-        u8::from(job.preload),
-        job.dpr.as_str(),
+    let etag = build_fapp_html_etag(
+        "fapp-html",
+        &job.sha256,
+        &epoch_etag_tag(epoch),
+        job.interaction_mode,
+        job.autoplay_tour,
+        job.muted,
+        job.preload,
+        job.dpr,
     );
-    CachedPreparedHtml {
-        body: Bytes::from(prepared.into_bytes()),
-        etag,
-        csp,
-    }
+    finalize_prepared_html(prepared, &job.token, use_placeholder, etag, csp)
 }
 
 async fn render_prepared_fapp_html(
-    state: &RuntimeServerState,
+    state: &Arc<RuntimeServerState>,
     slot: &'static str,
     job: PreparedHtmlJob,
     req_headers: &HeaderMap,
@@ -259,22 +304,18 @@ async fn render_prepared_fapp_html(
         dpr: job.dpr,
     };
 
-    // Fast path: check prepared HTML cache BEFORE UTF-8 decoding or capability scanning.
+    // L1 RAM fast path: zero UTF-8 decode, zero capability scan, zero HTML rewrite.
     if let Some(cached) = state.response_cache.get_html(&cache_key) {
-        if if_none_match_matches(req_headers, &cached.etag) {
-            return not_modified_response(&cached.etag, HTML_CACHE_CONTROL);
-        }
-        return security_headers_bytes_response(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            cached.body,
-            Some(&cached.csp),
-            Some(&cached.etag),
-            Some(HTML_CACHE_CONTROL),
-        );
+        return cached_html_response(cached, req_headers);
+    }
+    // L2 persistent disk fast path (`~/.fabushi/cache/scenes_prepared/`): < 1 ms, zero HTML scan!
+    if let Some(cached) = state.response_cache.get_html_disk(&cache_key, &job.token).await {
+        return cached_html_response(cached, req_headers);
     }
 
-    let prepared = if job.raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
+    let epoch = state.response_cache.cache_epoch();
+    let want_disk = state.response_cache.has_disk_cache();
+    let cached = if job.raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
         #[cfg(test)]
         {
             test_html_prepare_counts()
@@ -283,30 +324,51 @@ async fn render_prepared_fapp_html(
                 .or_default()
                 .1 += 1;
         }
-        match tokio::task::spawn_blocking(move || execute_prepared_html_job(job)).await {
+        let state_bg = Arc::clone(state);
+        let key_bg = cache_key.clone();
+        match tokio::task::spawn_blocking(move || {
+            let out = execute_prepared_html_job(job, &epoch, want_disk);
+            if let Some(tpl) = out.disk_template {
+                state_bg.response_cache.put_html_disk_sync(
+                    &key_bg,
+                    &epoch,
+                    &out.cached.etag,
+                    &tpl.csp,
+                    &tpl.template_bytes,
+                    &tpl.token_offsets,
+                );
+            }
+            out.cached
+        })
+        .await
+        {
             Ok(res) => res,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
-        execute_prepared_html_job(job)
+        let out = execute_prepared_html_job(job, &epoch, want_disk);
+        if let Some(tpl) = out.disk_template {
+            state
+                .response_cache
+                .put_html_disk(
+                    cache_key.clone(),
+                    epoch,
+                    out.cached.etag.clone(),
+                    tpl.csp,
+                    tpl.template_bytes,
+                    tpl.token_offsets,
+                )
+                .await;
+        }
+        out.cached
     };
 
-    state.response_cache.insert_html(cache_key, prepared.clone());
-    if if_none_match_matches(req_headers, &prepared.etag) {
-        return not_modified_response(&prepared.etag, HTML_CACHE_CONTROL);
-    }
-    security_headers_bytes_response(
-        StatusCode::OK,
-        "text/html; charset=utf-8",
-        prepared.body,
-        Some(&prepared.csp),
-        Some(&prepared.etag),
-        Some(HTML_CACHE_CONTROL),
-    )
+    state.response_cache.insert_html(cache_key, cached.clone());
+    cached_html_response(cached, req_headers)
 }
 
 async fn render_fapp_html_response(
-    state: &RuntimeServerState,
+    state: &Arc<RuntimeServerState>,
     rec: &Arc<InstalledAppRecord>,
     asset: &Arc<VerifiedAsset>,
     query: &FappServeQuery,
@@ -317,13 +379,12 @@ async fn render_fapp_html_response(
         query.effective_interaction(),
         query.effective_autoplay(),
     );
-    let muted = parse_bool_query(query.muted.as_deref(), false);
-    let preload = parse_bool_query(query.preload.as_deref(), false);
-    let dpr = query
-        .dpr
-        .as_deref()
-        .map(SceneDprMode::parse_str)
-        .unwrap_or(SceneDprMode::Auto);
+    let (muted, preload, dpr) = query.parse_runtime_flags();
+    state.observe_request_prefs(
+        query.dpr.is_some().then_some(dpr),
+        query.muted.is_some().then_some(muted),
+        preload,
+    );
 
     render_prepared_fapp_html(
         state,
@@ -347,7 +408,7 @@ async fn render_fapp_html_response(
 }
 
 async fn render_ram_app_html_response(
-    state: &RuntimeServerState,
+    state: &Arc<RuntimeServerState>,
     ram_app: &Arc<RamMountedApp>,
     asset: &RamMountedAsset,
     query: &FappServeQuery,
@@ -357,13 +418,12 @@ async fn render_ram_app_html_response(
         query.effective_interaction(),
         query.effective_autoplay(),
     );
-    let muted = parse_bool_query(query.muted.as_deref(), false);
-    let preload = parse_bool_query(query.preload.as_deref(), false);
-    let dpr = query
-        .dpr
-        .as_deref()
-        .map(SceneDprMode::parse_str)
-        .unwrap_or(SceneDprMode::Auto);
+    let (muted, preload, dpr) = query.parse_runtime_flags();
+    state.observe_request_prefs(
+        query.dpr.is_some().then_some(dpr),
+        query.muted.is_some().then_some(muted),
+        preload,
+    );
 
     render_prepared_fapp_html(
         state,
@@ -386,19 +446,7 @@ async fn render_ram_app_html_response(
     .await
 }
 
-fn rewrite_js_vendor_if_needed(raw_bytes: Bytes, vendor_url: &str) -> (Bytes, bool) {
-    if let Ok(js_str) = std::str::from_utf8(&raw_bytes)
-        && (js_str.contains("three@") || js_str.contains("/api/v1/fabushi/scenes/vendor/"))
-    {
-        match rewrite_threejs_vendor_urls_cow(js_str, vendor_url) {
-            Cow::Owned(rewritten) => (Bytes::from(rewritten.into_bytes()), true),
-            Cow::Borrowed(_) => (raw_bytes, false),
-        }
-    } else {
-        (raw_bytes, false)
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn serve_js_or_raw_asset(
     state: &RuntimeServerState,
     app_id: &str,
@@ -409,12 +457,22 @@ async fn serve_js_or_raw_asset(
     raw_bytes: Bytes,
     req_headers: &HeaderMap,
 ) -> Response {
-    let etag = format!("\"fapp-asset-{}\"", &sha256[..sha256.len().min(24)]);
+    let is_js = rel_path.ends_with(".js") || rel_path.ends_with(".mjs");
+    let epoch = state.response_cache.cache_epoch();
+    let etag = if is_js {
+        format!(
+            "\"fapp-asset-{}-{}\"",
+            &sha256[..sha256.len().min(24)],
+            epoch_etag_tag(&epoch),
+        )
+    } else {
+        format!("\"fapp-asset-{}\"", &sha256[..sha256.len().min(24)])
+    };
     if if_none_match_matches(req_headers, &etag) {
         return not_modified_response(&etag, IMMUTABLE_ASSET_CACHE_CONTROL);
     }
 
-    let body_bytes = if rel_path.ends_with(".js") || rel_path.ends_with(".mjs") {
+    let body_bytes = if is_js {
         let js_key = RewrittenJsCacheKey {
             app_id: app_id.to_string(),
             slot,
@@ -422,25 +480,34 @@ async fn serve_js_or_raw_asset(
         };
         if let Some(cached_js) = state.response_cache.get_js(&js_key) {
             cached_js
+        } else if let Some(disk_js) = state.response_cache.get_js_disk(&js_key, &state.token).await
+        {
+            disk_js
         } else {
-            let vendor_url = format!("/s/{}/vendor/three@0.180.0/three.module.js", state.token);
-            let (out_bytes, did_rewrite) =
-                if raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
-                    match tokio::task::spawn_blocking(move || {
-                        rewrite_js_vendor_if_needed(raw_bytes, &vendor_url)
-                    })
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                    }
-                } else {
-                    rewrite_js_vendor_if_needed(raw_bytes, &vendor_url)
-                };
-            if did_rewrite {
-                state.response_cache.insert_js(js_key, out_bytes.clone());
+            let want_disk = state.response_cache.has_disk_cache();
+            let tok = state.token.clone();
+            let res = if raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
+                match tokio::task::spawn_blocking(move || {
+                    rewrite_js_vendor_if_needed(raw_bytes, &tok, want_disk)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            } else {
+                rewrite_js_vendor_if_needed(raw_bytes, &tok, want_disk)
+            };
+            if res.did_rewrite {
+                if let Some((tpl, offsets)) = res.disk_template {
+                    state
+                        .response_cache
+                        .put_js_disk(js_key.clone(), epoch, etag.clone(), tpl, offsets)
+                        .await;
+                }
+                state.response_cache.insert_js(js_key, res.live_bytes.clone());
             }
-            out_bytes
+            res.live_bytes
         }
     } else {
         raw_bytes
@@ -476,13 +543,7 @@ pub(super) async fn serve_fapp_index(
     let Some(rec) = installer.get_installed_arc(&app_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let web_index = rec
-        .manifest
-        .entry
-        .web_index
-        .as_deref()
-        .unwrap_or("ui/web/index.html");
-    let asset = match installer.resolve_verified_asset_arc(&app_id, web_index) {
+    let asset = match installer.resolve_verified_asset_arc(&app_id, installed_web_index(&rec)) {
         Ok(asset) => asset,
         Err(err) => return map_installer_err_status(&err).into_response(),
     };
@@ -504,17 +565,7 @@ pub(super) async fn serve_fapp_cover(
         && let Some(asset) = ram_app.resolve_or_fetch_asset(rel, &state.ram_store).await
     {
         let etag = format!("\"fapp-cover-{}\"", &asset.sha256[..asset.sha256.len().min(24)]);
-        if if_none_match_matches(&req_headers, &etag) {
-            return not_modified_response(&etag, IMMUTABLE_ASSET_CACHE_CONTROL);
-        }
-        return security_headers_bytes_response(
-            StatusCode::OK,
-            &asset.mime_type,
-            asset.bytes,
-            None,
-            Some(&etag),
-            Some(IMMUTABLE_ASSET_CACHE_CONTROL),
-        );
+        return cached_immutable_asset_response(asset.bytes, &asset.mime_type, &etag, &req_headers);
     }
 
     let installer = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer));
@@ -531,16 +582,11 @@ pub(super) async fn serve_fapp_cover(
             .filter(|s| !s.is_empty());
         if let Some(rel) = cover_rel {
             if let Some(cached) = state.response_cache.get_cover(&app_id, &rec.package_sha256) {
-                if if_none_match_matches(&req_headers, &cached.etag) {
-                    return not_modified_response(&cached.etag, IMMUTABLE_ASSET_CACHE_CONTROL);
-                }
-                return security_headers_bytes_response(
-                    StatusCode::OK,
-                    &cached.mime_type,
+                return cached_immutable_asset_response(
                     cached.body,
-                    None,
-                    Some(&cached.etag),
-                    Some(IMMUTABLE_ASSET_CACHE_CONTROL),
+                    &cached.mime_type,
+                    &cached.etag,
+                    &req_headers,
                 );
             }
             if let Ok(asset) = resolve_fapp_asset_with_fallback(&inst, &rec, rel) {
@@ -556,17 +602,7 @@ pub(super) async fn serve_fapp_cover(
                         etag: etag.clone(),
                     },
                 );
-                if if_none_match_matches(&req_headers, &etag) {
-                    return not_modified_response(&etag, IMMUTABLE_ASSET_CACHE_CONTROL);
-                }
-                return security_headers_bytes_response(
-                    StatusCode::OK,
-                    &mime,
-                    body,
-                    None,
-                    Some(&etag),
-                    Some(IMMUTABLE_ASSET_CACHE_CONTROL),
-                );
+                return cached_immutable_asset_response(body, &mime, &etag, &req_headers);
             }
         }
     }
@@ -622,13 +658,8 @@ pub(super) async fn serve_fapp_asset(
         return StatusCode::NOT_FOUND.into_response();
     };
 
+    let web_index = installed_web_index(&rec);
     if clean_rel.is_empty() {
-        let web_index = rec
-            .manifest
-            .entry
-            .web_index
-            .as_deref()
-            .unwrap_or("ui/web/index.html");
         return match installer.resolve_verified_asset_arc(&app_id, web_index) {
             Ok(asset) => {
                 render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await
@@ -641,13 +672,6 @@ pub(super) async fn serve_fapp_asset(
         Ok(asset) => asset,
         Err(err) => return map_installer_err_status(&err).into_response(),
     };
-
-    let web_index = rec
-        .manifest
-        .entry
-        .web_index
-        .as_deref()
-        .unwrap_or("ui/web/index.html");
     if asset.rel_path == web_index || asset.mime_type.starts_with("text/html") {
         return render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await;
     }

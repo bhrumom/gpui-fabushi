@@ -40,7 +40,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   let tourState = (interactionMode === 'explore') ? 'interactive' : 'none';
   let tourDurationSecs = (TOUR_HINT && typeof TOUR_HINT.durationSecs === 'number' && TOUR_HINT.durationSecs > 0) ? TOUR_HINT.durationSecs : null;
   let tourElapsedSecs = 0, tourStartedAtMs = 0, userTookOver = false, lastTakeoverAt = 0;
-  let tourMonitorTimer = null, tourProbeTimer = null, lastEmittedKey = '', lastFpsEmitMs = 0;
+  let tourMonitorTimer = null, tourProbeTimer = null, lastEmittedKey = '', lastEmittedStateKey = '', lastFpsEmitMs = 0;
   let preSuspendTourState = 'none', playBtnPaused = false, playBtnActivated = false;
   const tourLoops = !(TOUR_HINT && TOUR_HINT.loops === false);
   const stopsOnUserInput = !IS_PASSIVE_CINEMA && !(TOUR_HINT && TOUR_HINT.stopsOnUserInput === false);
@@ -48,22 +48,18 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   function isStillPreloading() { return PRELOAD && !hostResumedFromPreload; }
   function currentFps() { return SHIM && typeof SHIM.getRollingFps === 'function' ? SHIM.getRollingFps() : null; }
   function currentDpr() { return SHIM && typeof SHIM.getCurrentDpr === 'function' ? Math.round(SHIM.getCurrentDpr() * 100) / 100 : null; }
+  function currentGovStats() { const g = window.__FABUSHI_WEBGL_GOVERNOR__; return (g && typeof g.getStats === 'function') ? g.getStats() : null; }
+  function flushGovShadows() { const g = window.__FABUSHI_WEBGL_GOVERNOR__; if (g && typeof g.flushShadows === 'function') { try { g.flushShadows(); } catch (_) {} } }
 
   function applyShimActiveState(active) {
     if (!SHIM) return;
     if (active) {
-      SHIM.setSuspendedState(false);
-      SHIM.setDocumentHidden(false);
-      SHIM.freezeRaf(false);
-      SHIM.setTimersFrozen(false);
-      SHIM.setMuted(muted);
+      SHIM.setSuspendedState(false); SHIM.setDocumentHidden(false);
+      SHIM.freezeRaf(false); SHIM.setTimersFrozen(false); SHIM.setMuted(muted);
       if (!muted) SHIM.resumeAllAudio();
     } else {
-      SHIM.setSuspendedState(true);
-      SHIM.setDocumentHidden(true);
-      SHIM.freezeRaf(true);
-      SHIM.setTimersFrozen(true);
-      SHIM.suspendAllAudio();
+      SHIM.setSuspendedState(true); SHIM.setDocumentHidden(true);
+      SHIM.freezeRaf(true); SHIM.setTimersFrozen(true); SHIM.suspendAllAudio();
     }
   }
   let lastAudioWakeMs = -1000;
@@ -95,10 +91,17 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     errorCount += 1;
     emit('error', message || 'Unknown scene runtime error');
   }
+  function govTelemetryFields(gs) {
+    return {
+      frame_ms: (gs && typeof gs.frameMs === 'number') ? gs.frameMs : null,
+      drs_scale: (gs && typeof gs.drsScale === 'number') ? gs.drsScale : null,
+      governor_active: !!(gs && gs.active)
+    };
+  }
   function signalReady(detail) {
     if (readyEmitted) return;
     readyEmitted = true;
-    emit('ready', detail || 'live', { fps: currentFps(), dpr_scale: currentDpr(), capability: CAPABILITY });
+    emit('ready', detail || 'live', Object.assign({ fps: currentFps(), dpr_scale: currentDpr(), capability: CAPABILITY }, govTelemetryFields(currentGovStats())));
     if (!isStillPreloading() && !suspended) focusStage();
   }
   function signalFirstFrameReady(reason) {
@@ -108,42 +111,45 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     const tag = String(reason || (isStillPreloading() ? 'preload' : 'live'));
     const bootMs = Math.max(0, Math.round(rawNow() - bootOriginMs));
     signalReady(tag);
-    emit('first_frame_ready', tag, {
+    emit('first_frame_ready', tag, Object.assign({
       visualReady: true, reason: tag, bootMs: bootMs,
       fps: currentFps(), dpr_scale: currentDpr(), capability: CAPABILITY
-    });
+    }, govTelemetryFields(currentGovStats())));
     if (isStillPreloading()) { suspendStage(); return; }
     if (suspended) return;
-    applyShimActiveState(true);
-    wakeSceneAudioHooks();
-    focusStage();
-    ensureTourAutoStarted();
+    applyShimActiveState(true); wakeSceneAudioHooks(); focusStage(); ensureTourAutoStarted();
   }
   function emitTourState(force) {
-    const now = rawNow(), fps = currentFps(), dpr = currentDpr();
+    const now = rawNow(), fps = currentFps(), dpr = currentDpr(), gs = currentGovStats();
+    const frameMs = (gs && typeof gs.frameMs === 'number') ? gs.frameMs : null;
+    const drsScale = (gs && typeof gs.drsScale === 'number') ? gs.drsScale : null;
+    const govActive = !!(gs && gs.active);
     const fpsBucket = typeof fps === 'number' ? Math.round(fps / 5) * 5 : 0;
+    const drsBucket = typeof drsScale === 'number' ? Math.round(drsScale * 20) : 0;
+    const msBucket = typeof frameMs === 'number' ? Math.round(frameMs / 2) * 2 : 0;
     const elapsedVal = (tourSupported && typeof tourElapsedSecs === 'number' && isFinite(tourElapsedSecs))
       ? Math.round(Math.max(0, tourElapsedSecs) * 10) / 10 : null;
     const durationVal = (typeof tourDurationSecs === 'number' && isFinite(tourDurationSecs) && tourDurationSecs > 0)
       ? Math.round(tourDurationSecs * 10) / 10 : null;
-    const stateKey = String(tourSupported) + '|' + tourState + '|' + String(muted) + '|' + String(suspended) + '|' + String(dpr);
-    const fullKey = stateKey + '|' + String(fpsBucket);
+    const stateKey = String(tourSupported) + '|' + tourState + '|' + String(muted) + '|' + String(suspended) + '|' + String(dpr) + '|' + String(govActive);
+    const fullKey = stateKey + '|' + String(fpsBucket) + '|' + String(drsBucket) + '|' + String(msBucket);
     if (!force) {
       if (fullKey === lastEmittedKey) return;
-      if (stateKey === lastEmittedKey.split('|').slice(0, 5).join('|') && (now - lastFpsEmitMs) < 2000) return;
+      if (stateKey === lastEmittedStateKey && (now - lastFpsEmitMs) < 2500) return;
     }
-    lastEmittedKey = fullKey;
-    lastFpsEmitMs = now;
+    lastEmittedKey = fullKey; lastEmittedStateKey = stateKey; lastFpsEmitMs = now;
     postBridgeEvent({
       slug: SLUG, kind: 'tour_state_changed', detail: tourState,
       supported: !IS_PASSIVE_CINEMA && !!tourSupported, state: IS_PASSIVE_CINEMA ? 'none' : tourState,
-      elapsed_secs: elapsedVal, duration_secs: durationVal, fps: fps, dpr_scale: dpr, capability: CAPABILITY
+      elapsed_secs: elapsedVal, duration_secs: durationVal, fps: fps, dpr_scale: dpr,
+      frame_ms: frameMs, drs_scale: drsScale, governor_active: govActive, capability: CAPABILITY
     });
     try {
       window.dispatchEvent(new CustomEvent('fabushi:tour-state', {
         detail: {
           slug: SLUG, supported: !IS_PASSIVE_CINEMA && !!tourSupported, state: IS_PASSIVE_CINEMA ? 'none' : tourState,
-          elapsedSecs: elapsedVal, durationSecs: durationVal, driver: tourDriver, fps: fps, dprScale: dpr, capability: CAPABILITY
+          elapsedSecs: elapsedVal, durationSecs: durationVal, driver: tourDriver, fps: fps, dprScale: dpr,
+          frameMs: frameMs, drsScale: drsScale, governorActive: govActive, governorStats: gs, capability: CAPABILITY
         }
       }));
     } catch (_) {}
@@ -404,7 +410,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
         if (playBtnPaused) { const pBtn = findPauseButton(); if (pBtn) pBtn.click(); playBtnPaused = false; }
       }
     } catch (_) {}
-    userTookOver = true; interactionMode = 'explore'; tourState = 'interactive';
+    userTookOver = true; interactionMode = 'explore'; tourState = 'interactive'; flushGovShadows();
     emit('mode_changed', 'explore'); dispatchSceneCommand('interact');
     if (emitTakeoverSignal) emitAutoTakeover(reason || 'canvas_pointer');
     emitTourState(true); focusStage();
@@ -479,9 +485,10 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
         else if (wasSuspended || preSuspendTourState === 'playing' || tourState === 'paused') invokeTourResume();
       }
     }
-    emitTourState(true); focusStage();
+    flushGovShadows(); emitTourState(true); focusStage();
   }
   function restartStage() {
+    flushGovShadows();
     const vid = document.querySelector('video');
     if (vid) { vid.currentTime = 0; vid.play().catch(function() {}); return; }
     if (tourSupported && !IS_GAME) { invokeTourStart(true); return; }
@@ -611,10 +618,13 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
       if (interactionMode === 'explore') { if (tourState === 'playing') stopTourForTakeover('host_mode_explore', false); else focusStage(); }
     },
     getState: function() {
+      const gs = currentGovStats();
       return {
         slug: SLUG, interactionMode: interactionMode, tourSupported: !IS_PASSIVE_CINEMA && tourSupported,
         tourState: IS_PASSIVE_CINEMA ? 'none' : tourState, driver: tourDriver, muted: muted, suspended: suspended,
         fps: currentFps(), dprMode: SHIM ? SHIM.getDprMode() : 'auto', dprScale: currentDpr(),
+        frameMs: gs ? gs.frameMs : null, drsScale: gs ? gs.drsScale : null,
+        governorActive: !!(gs && gs.active), governorStats: gs,
         firstFrameReady: firstFrameEmitted, visualReady: visualReadyComplete, capability: CAPABILITY
       };
     },
@@ -635,7 +645,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
       else if (cmd === 'suspend') suspendStage();
       else if (cmd === 'resume_view') resumeStageView();
       else if (cmd === 'evict') releaseWebGlStage();
-      else if (cmd === 'dpr_auto' || cmd === 'dpr_crisp' || cmd === 'dpr_turbo') { if (SHIM) SHIM.setDprMode(cmd.slice(4)); emitTourState(true); }
+      else if (cmd === 'dpr_auto' || cmd === 'dpr_crisp' || cmd === 'dpr_turbo' || cmd === 'dpr_extreme') { if (SHIM) SHIM.setDprMode(cmd.slice(4)); emitTourState(true); }
       else if (cmd.startsWith('set_dpr:')) { if (SHIM) SHIM.setDprMode(cmd.slice(8)); emitTourState(true); }
       else if (cmd === 'pause') { if (vid) { vid.pause(); return; } if (tourSupported) { invokeTourPause(); return; } if (SHIM) SHIM.freezeRaf(true); dispatchSceneKey(' ', 'Space'); }
       else if (cmd === 'resume' || cmd === 'play') { if (vid) { vid.play().catch(function() {}); return; } if (tourSupported) { invokeTourResume(); return; } if (SHIM) SHIM.freezeRaf(false); dispatchSceneKey(' ', 'Space'); }

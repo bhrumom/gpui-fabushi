@@ -6,9 +6,29 @@ use std::time::Instant;
 /// Maximum simultaneously warm live WebView / CEF tab slots (`N-1`, `N`, `N+1`).
 pub const MAX_LIVE_POOL_SLOTS: usize = 3;
 
-/// Stabilization window (ms) after active slide `N` reaches True Visual Ready before prewarming
-/// neighbor `N+1`, ensuring active WebGL + WebAudio gets 100% GPU/CPU during boot and swipes.
-pub const PREWARM_STABILIZE_DELAY_MS: u64 = 500;
+/// Base stabilization window (ms) after active slide `N` reaches True Visual Ready before
+/// considering neighbor `N+1` prewarming, ensuring active WebGL shader compilation + WebAudio
+/// get 100% GPU/CPU during boot and swipes without contention.
+pub const PREWARM_STABILIZE_DELAY_MS: u64 = 1200;
+
+/// Minimum active slide FPS required between `PREWARM_STABILIZE_DELAY_MS` (1.2s) and
+/// `PREWARM_MAX_DEFER_FALLBACK_MS` (2.5s) before allowing `N+1` background GPU prewarming.
+pub const PREWARM_FPS_HEALTH_THRESHOLD: u32 = 42;
+
+/// Maximum deferral window (ms) after active slide `N` reaches True Visual Ready before allowing
+/// `N+1` prewarm even on heavy/slow scenes so neighbor prewarm never deadlocks permanently.
+pub const PREWARM_MAX_DEFER_FALLBACK_MS: u64 = 2500;
+
+/// Re-check interval (ms) when active slide FPS is below `PREWARM_FPS_HEALTH_THRESHOLD` between
+/// 1.2s and 2.5s after visual ready.
+pub const PREWARM_RETRY_POLL_MS: u64 = 350;
+
+/// Duration (ms) of the TikTok-grade 120Hz damped-spring vertical swipe transition before settling
+/// strictly to 0-FPS idle.
+pub const SWIPE_TRANSITION_DURATION_MS: u64 = 180;
+
+/// Target frame interval (ms) during an active 180ms swipe transition (~120Hz cadence).
+pub const SWIPE_TRANSITION_FRAME_MS: u64 = 8;
 
 /// Cumulative vertical scroll threshold (in logical pixels) required to trigger one slide switch.
 pub const SWIPE_WHEEL_THRESHOLD_PX: f32 = 40.0;
@@ -28,6 +48,35 @@ pub enum NextSlotPrewarmStatus {
     Ready,
 }
 
+/// Evaluates whether neighbor `N+1` prewarming is permitted without stealing GPU cycles from the
+/// active slide `N`:
+/// - Never prewarms while `N` is cold or occluded.
+/// - Always holds off for at least [`PREWARM_STABILIZE_DELAY_MS`] (1200ms).
+/// - Between 1200ms and [`PREWARM_MAX_DEFER_FALLBACK_MS`] (2500ms), requires healthy active FPS
+///   (`live_fps.is_none_or(|f| f >= PREWARM_FPS_HEALTH_THRESHOLD)`).
+/// - After 2500ms, permits prewarm as a bounded fallback so slow scenes never deadlock prewarm.
+#[inline]
+pub const fn is_fps_gated_prewarm_eligible(
+    active_warm_ready: bool,
+    stage_occluded: bool,
+    elapsed_since_ready_ms: u64,
+    live_fps: Option<u32>,
+) -> bool {
+    if !active_warm_ready || stage_occluded {
+        return false;
+    }
+    if elapsed_since_ready_ms < PREWARM_STABILIZE_DELAY_MS {
+        return false;
+    }
+    if elapsed_since_ready_ms >= PREWARM_MAX_DEFER_FALLBACK_MS {
+        return true;
+    }
+    match live_fps {
+        None => true,
+        Some(fps) => fps >= PREWARM_FPS_HEALTH_THRESHOLD,
+    }
+}
+
 /// Returns `true` ONLY when `WkWebViewEvent::LoadingChanged { is_loading: false }` may mark a
 /// slot `warm_ready`. Third-party `HostedUrl` websites have no injected `tour_bridge_js` and rely
 /// on navigation finish; all loopback `.fapp`/scene slides MUST wait for True Visual Ready
@@ -45,15 +94,18 @@ pub fn should_reload_slot_on_plugin_installed(slot_warm_ready: bool, slot_url: &
     !slot_warm_ready && slot_url.trim().is_empty()
 }
 
-/// Performance / devicePixelRatio tier passed to the loopback scene runtime (`?dpr=auto|turbo|crisp`).
+/// Performance / WebGL2 Governor tier passed to the loopback scene runtime
+/// (`?dpr=auto|turbo|extreme|crisp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ScenePerfTier {
-    /// Smart adaptive cap (`1.5x` default on Retina, auto-steps down to `1.0x` below 45 FPS).
+    /// Default smart WebGL2 Governor (`1.5x` cap, PID DRS, shadow clamp, no preserveDrawingBuffer).
     #[default]
     Auto,
-    /// Maximum FPS (`1.0x` DPR cap, 4x lower WebGL fragment shader load on Retina displays).
+    /// High FPS (`1.0x` DPR cap, 4x lower WebGL fragment shader load on Retina displays).
     Turbo,
-    /// Native Retina clarity (`devicePixelRatio` uncapped).
+    /// Extreme 60–120 FPS lock (aggressive PID DRS `0.55x–1.0x`, 1024 shadow clamp, 0x MSAA, shader cap).
+    Extreme,
+    /// Native Retina clarity (`devicePixelRatio` uncapped, shader governor bypassed).
     Crisp,
 }
 
@@ -62,6 +114,7 @@ impl ScenePerfTier {
         match self {
             Self::Auto => "auto",
             Self::Turbo => "turbo",
+            Self::Extreme => "extreme",
             Self::Crisp => "crisp",
         }
     }
@@ -69,7 +122,8 @@ impl ScenePerfTier {
     pub const fn next_cycle(self) -> Self {
         match self {
             Self::Auto => Self::Turbo,
-            Self::Turbo => Self::Crisp,
+            Self::Turbo => Self::Extreme,
+            Self::Extreme => Self::Crisp,
             Self::Crisp => Self::Auto,
         }
     }
@@ -81,9 +135,156 @@ impl ScenePerfTier {
             (Self::Auto, false) => "⚡ Auto 1.5x",
             (Self::Turbo, true) => "🚀 极速 1x",
             (Self::Turbo, false) => "🚀 Turbo 1x",
+            (Self::Extreme, true) => "🔥 极限锁帧",
+            (Self::Extreme, false) => "🔥 Extreme DRS",
             (Self::Crisp, true) => "✨ 高清 2x",
             (Self::Crisp, false) => "✨ Crisp 2x",
         }
+    }
+}
+
+/// 120Hz critically-damped spring vertical swipe transition controller.
+///
+/// Animates outgoing/incoming slide vertical offsets over [`SWIPE_TRANSITION_DURATION_MS`] (180ms)
+/// and settles strictly to `is_active() == false` (`0.0px` offset, **0-FPS idle**) once finished.
+#[derive(Debug, Clone)]
+pub struct SwipeSpringTransition {
+    active: bool,
+    dir: i8,
+    generation: u64,
+    started_at: Option<Instant>,
+    initial_distance_px: f32,
+    progress: f32,
+    incoming_offset_y_px: f32,
+    outgoing_offset_y_px: f32,
+}
+
+impl Default for SwipeSpringTransition {
+    fn default() -> Self {
+        Self {
+            active: false,
+            dir: 0,
+            generation: 0,
+            started_at: None,
+            initial_distance_px: 0.0,
+            progress: 1.0,
+            incoming_offset_y_px: 0.0,
+            outgoing_offset_y_px: 0.0,
+        }
+    }
+}
+
+impl SwipeSpringTransition {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a new 180ms damped-spring vertical transition in direction `dir` (`+1` next, `-1` prev)
+    /// across `stage_height_px`, returning its monotonic generation ID.
+    pub fn start(&mut self, dir: i8, stage_height_px: f32) -> u64 {
+        self.start_at(dir, stage_height_px, Instant::now())
+    }
+
+    /// Deterministic timestamped variant of [`Self::start`] for physics & 0-FPS idle tests.
+    pub fn start_at(&mut self, dir: i8, stage_height_px: f32, now: Instant) -> u64 {
+        let step = if dir >= 0 { 1 } else { -1 };
+        let dist = if stage_height_px.is_finite() && stage_height_px > 40.0 {
+            (stage_height_px * 0.42).clamp(120.0, 380.0)
+        } else {
+            240.0
+        };
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.active = true;
+        self.dir = step;
+        self.started_at = Some(now);
+        self.initial_distance_px = dist;
+        self.progress = 0.0;
+        self.incoming_offset_y_px = (step as f32) * dist;
+        self.outgoing_offset_y_px = 0.0;
+        self.generation
+    }
+
+    /// Immediately settles the transition to 0-FPS idle and bumps generation so any pending timer exits.
+    pub fn cancel(&mut self) {
+        if self.active || self.incoming_offset_y_px != 0.0 || self.outgoing_offset_y_px != 0.0 {
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+        self.active = false;
+        self.started_at = None;
+        self.progress = 1.0;
+        self.incoming_offset_y_px = 0.0;
+        self.outgoing_offset_y_px = 0.0;
+    }
+
+    /// Advances the spring curve to `now`. Returns `true` while still animating, or `false` once
+    /// settled strictly at `0.0px` (0-FPS idle).
+    pub fn sample_at(&mut self, now: Instant) -> bool {
+        if !self.active {
+            return false;
+        }
+        let Some(start) = self.started_at else {
+            self.cancel();
+            return false;
+        };
+        let elapsed_ms = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        let duration_ms = SWIPE_TRANSITION_DURATION_MS as f32;
+        if elapsed_ms >= duration_ms {
+            self.active = false;
+            self.started_at = None;
+            self.progress = 1.0;
+            self.incoming_offset_y_px = 0.0;
+            self.outgoing_offset_y_px = -(self.dir as f32) * self.initial_distance_px;
+            return false;
+        }
+        let u = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+        // Normalized critically-damped spring: s(u) = (1 - (1 + w*u) * exp(-w*u)) / norm
+        const OMEGA: f32 = 7.5;
+        let end_decay = (1.0 + OMEGA) * (-OMEGA).exp();
+        let norm = (1.0 - end_decay).max(0.0001);
+        let eased = ((1.0 - (1.0 + OMEGA * u) * (-OMEGA * u).exp()) / norm).clamp(0.0, 1.0);
+        self.progress = eased;
+        let sign = self.dir as f32;
+        self.incoming_offset_y_px = sign * self.initial_distance_px * (1.0 - eased);
+        self.outgoing_offset_y_px = -sign * self.initial_distance_px * eased;
+        true
+    }
+
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub const fn dir(&self) -> i8 {
+        self.dir
+    }
+
+    #[inline]
+    pub const fn progress(&self) -> f32 {
+        self.progress
+    }
+
+    #[inline]
+    pub const fn incoming_offset_y_px(&self) -> f32 {
+        self.incoming_offset_y_px
+    }
+
+    #[inline]
+    pub const fn outgoing_offset_y_px(&self) -> f32 {
+        self.outgoing_offset_y_px
+    }
+
+    #[inline]
+    pub fn outgoing_opacity(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        (1.0 - self.progress).clamp(0.0, 1.0).powf(1.25)
     }
 }
 

@@ -80,8 +80,8 @@ pub mod macos_wkwebview {
 
         pub fn scene_slot_isolated(slot_idx: usize) -> Self {
             Self {
-                profile_id: Some(format!("fabushi:scenes-slot-{slot_idx}")),
-                ephemeral: true,
+                profile_id: Some(format!("fabushi:scenes-slot-v2-{slot_idx}")),
+                ephemeral: false,
                 inject_telegram_proxy: false,
                 enable_fabushi_host_bridge: false,
                 inject_observer_scripts: false,
@@ -93,7 +93,7 @@ pub mod macos_wkwebview {
                 is_dark_mode: true,
                 downloads_dir: None,
                 disable_navigation_gestures: true,
-                non_persistent_data_store: true,
+                non_persistent_data_store: false,
                 disable_inactive_throttling: true,
                 is_scene_slot: true,
             }
@@ -189,13 +189,14 @@ pub mod macos_wkwebview {
         #[test]
         fn non_macos_scene_slot_stub_tracks_presentation_and_media_suspension() {
             let cfg = WkWebViewConfig::scene_slot_isolated(2);
-            assert!(cfg.non_persistent_data_store);
+            assert!(!cfg.non_persistent_data_store);
+            assert!(!cfg.ephemeral);
             assert!(cfg.disable_inactive_throttling);
             assert!(cfg.is_scene_slot);
             assert!(!cfg.require_isolated_data_store);
             assert!(!cfg.inject_telegram_proxy);
             assert!(cfg.disable_navigation_gestures);
-            assert_eq!(cfg.profile_id.as_deref(), Some("fabushi:scenes-slot-2"));
+            assert_eq!(cfg.profile_id.as_deref(), Some("fabushi:scenes-slot-v2-2"));
 
             let pooled = WkWebViewConfig::scene_loopback_pooled();
             assert!(!pooled.non_persistent_data_store);

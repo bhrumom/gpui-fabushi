@@ -4608,7 +4608,7 @@ impl BrowserWorkspace {
             } else if let Some(ref surface) = self.cef_surface {
                 let img_for_surf = Arc::clone(&render_img);
                 surface.update(cx, |s, scx| {
-                    if s.rendered_image().is_none() {
+                    if !s.has_rendered_frame() {
                         s.set_fallback_preview(Some(img_for_surf), scx);
                     }
                 });
@@ -4642,7 +4642,7 @@ impl BrowserWorkspace {
                 let cached = tab.preview.image.clone();
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| {
-                        if s.rendered_image().is_none() {
+                        if !s.has_rendered_frame() {
                             s.set_fallback_preview(cached, scx);
                         }
                     });
@@ -4762,7 +4762,7 @@ impl BrowserWorkspace {
             let host_clone = Arc::clone(&host);
             surface.update(cx, |s, scx| {
                 s.set_host_and_tab(host_clone, tid, scx);
-                if s.rendered_image().is_none() {
+                if !s.has_rendered_frame() {
                     s.set_fallback_preview(cached_preview, scx);
                 }
             });
@@ -9532,6 +9532,7 @@ impl BrowserWorkspace {
                 }
                 WkWebViewEvent::BridgeMessage { .. }
                 | WkWebViewEvent::FabushiHostRpc { .. }
+                | WkWebViewEvent::SceneBridgeJson { .. }
                 | WkWebViewEvent::FabushiAppCrashed { .. } => {}
             }
         }

@@ -32,10 +32,10 @@ pub use super::ram_stream_hydrate::{
 use super::runtime_html::SceneInteractionMode;
 use super::tour_bridge::SceneTourBridgeHint;
 
-/// Hard RAM ceiling for ephemeral Swipe Feed apps (64 MiB).
-pub const MAX_RAM_FAPP_STORE_BYTES: usize = 64 * 1024 * 1024;
+/// Hard RAM ceiling for ephemeral Swipe Feed apps (128 MiB).
+pub const MAX_RAM_FAPP_STORE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum number of simultaneously mounted ephemeral feed apps in RAM.
-pub const MAX_RAM_FAPP_ENTRIES: usize = 48;
+pub const MAX_RAM_FAPP_ENTRIES: usize = 64;
 /// Maximum single lazily-streamed sub-asset size (16 MiB).
 pub const MAX_RAM_STREAM_ASSET_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PINNED_RAM_APPS: usize = 8;
@@ -226,7 +226,7 @@ impl RamMountedApp {
         let mime_type = fetched.content_type.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| infer_mime_type(&clean).to_string());
         if let Some(ref cache) = disk_cache {
             let key = SceneDiskCacheKey::new(&self.app_id, &self.version, format!("{sha256}:{clean}"));
-            let _ = cache.put(key, fetched.bytes.clone(), None, Some(mime_type.clone()), Some(clean.clone())).await;
+            cache.put_writeback(key, fetched.bytes.clone(), None, Some(mime_type.clone()), Some(clean.clone()));
         }
         Some(self.insert_asset(clean, fetched.bytes, mime_type, sha256, store))
     }
@@ -527,15 +527,26 @@ impl RamFappMountStore {
 
 struct AotInFlightGuard {
     state: Arc<super::runtime_server::RuntimeServerState>,
-    keys: Vec<super::fapp_cache::PreparedHtmlCacheKey>,
+    claims: Vec<(super::fapp_cache::PreparedHtmlCacheKey, tokio::sync::watch::Sender<bool>)>,
+}
+
+impl AotInFlightGuard {
+    fn finish_key(&mut self, key: &super::fapp_cache::PreparedHtmlCacheKey) {
+        self.state.aot_in_flight.lock().remove(key);
+        if let Some(pos) = self.claims.iter().position(|(k, _)| k == key) {
+            let (_, tx) = self.claims.swap_remove(pos);
+            let _ = tx.send(true);
+        }
+    }
 }
 
 impl Drop for AotInFlightGuard {
     fn drop(&mut self) {
-        {
-            let mut set = self.state.aot_in_flight.lock();
-            for k in &self.keys {
-                set.remove(k);
+        if !self.claims.is_empty() {
+            let mut map = self.state.aot_in_flight.lock();
+            for (k, tx) in self.claims.drain(..) {
+                map.remove(&k);
+                let _ = tx.send(true);
             }
         }
         if self.state.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -545,7 +556,8 @@ impl Drop for AotInFlightGuard {
 }
 
 fn run_aot_batch_blocking(
-    state: &super::runtime_server::RuntimeServerState,
+    state: &Arc<super::runtime_server::RuntimeServerState>,
+    guard: &mut AotInFlightGuard,
     source: super::fapp_serve::HtmlCapabilitySource,
     app_id: String,
     slug: String,
@@ -564,6 +576,7 @@ fn run_aot_batch_blocking(
         if state.response_cache.get_html(&key).is_some()
             || state.response_cache.get_html_disk_sync(&key, &state.token).is_some()
         {
+            guard.finish_key(&key);
             continue;
         }
         missing.push(key);
@@ -591,6 +604,7 @@ fn run_aot_batch_blocking(
     let head_bridge = build_fapp_head_bridge_script(&app_prefix, &rpc_url);
     let scanned = PreScannedSceneHtml::scan(rewritten.as_ref(), &vendor_url, true);
 
+    let mut disk_writes = Vec::with_capacity(missing.len());
     for key in missing {
         #[cfg(test)]
         super::fapp_serve::record_test_html_prepare(&app_id);
@@ -614,12 +628,18 @@ fn run_aot_batch_blocking(
             "fapp-html", &key.sha256, &epoch_tag, key.interaction, key.autoplay_tour, key.muted, key.preload, key.dpr,
         );
         let out = finalize_prepared_html(prepared, &state.token, use_placeholder, etag, csp.clone());
+        let etag_copy = out.cached.etag.clone();
+        // Publish to L1 RAM and wake any waiting HTTP GET BEFORE performing L2 disk fsync!
+        state.response_cache.insert_html(key.clone(), out.cached);
+        guard.finish_key(&key);
         if let Some(tpl) = out.disk_template {
-            state.response_cache.put_html_disk_sync(
-                &key, &epoch, &out.cached.etag, &tpl.csp, &tpl.template_bytes, &tpl.token_offsets,
-            );
+            disk_writes.push((key, etag_copy, tpl));
         }
-        state.response_cache.insert_html(key, out.cached);
+    }
+    for (key, etag, tpl) in disk_writes {
+        state.response_cache.put_html_disk_sync(
+            &key, &epoch, &etag, &tpl.csp, &tpl.template_bytes, &tpl.token_offsets,
+        );
     }
 }
 
@@ -651,25 +671,32 @@ fn schedule_aot_batch(
             muted: active_muted, preload: false, dpr,
         },
     ];
-    let mut claimed = Vec::with_capacity(2);
+    let mut claimed_keys = Vec::with_capacity(2);
+    let mut claims = Vec::with_capacity(2);
     {
         let mut inflight = state.aot_in_flight.lock();
         for key in candidates {
-            if state.response_cache.get_html(&key).is_none() && inflight.insert(key.clone()) {
-                claimed.push(key);
+            if state.response_cache.get_html(&key).is_none() && !inflight.contains_key(&key) {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                inflight.insert(key.clone(), rx);
+                claimed_keys.push(key.clone());
+                claims.push((key, tx));
             }
         }
     }
-    if claimed.is_empty() { return; }
+    if claimed_keys.is_empty() { return; }
     state.aot_active_count.fetch_add(1, Ordering::AcqRel);
-    let guard = AotInFlightGuard { state: Arc::clone(&state), keys: claimed.clone() };
+    let mut guard = AotInFlightGuard { state: Arc::clone(&state), claims };
     handle.spawn(async move {
-        let _guard = guard;
         tokio::task::yield_now().await;
-        let Ok(_permit) = state.aot_semaphore.acquire().await else { return; };
+        let Ok(_permit) = state.aot_semaphore.acquire().await else {
+            drop(guard);
+            return;
+        };
         let state_bg = Arc::clone(&state);
         let _ = tokio::task::spawn_blocking(move || {
-            run_aot_batch_blocking(&state_bg, source, app_id, slug, raw_bytes, claimed);
+            run_aot_batch_blocking(&state_bg, &mut guard, source, app_id, slug, raw_bytes, claimed_keys);
+            drop(guard);
         })
         .await;
     });
@@ -697,6 +724,7 @@ pub(super) fn schedule_ram_app_aot_preprepare(
 }
 
 /// Schedules a low-priority background AOT pre-prepare for a RAM-mounted OR installed `.fapp`.
+/// Disk asset loading for installed apps runs completely off-thread via `spawn_blocking`.
 pub(super) fn schedule_fapp_aot_preprepare(
     state: Arc<super::runtime_server::RuntimeServerState>,
     app_id: &str,
@@ -706,22 +734,32 @@ pub(super) fn schedule_fapp_aot_preprepare(
         schedule_ram_app_aot_preprepare(state, ram_app);
         return;
     }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return; };
     let Some(inst) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer)) else { return; };
     let Some(rec) = inst.get_installed_arc(app_id) else { return; };
-    let web_index = rec.manifest.entry.web_index.as_deref().unwrap_or("ui/web/index.html");
-    let Ok(asset) = inst.resolve_verified_asset_arc(&rec.app_id, web_index) else { return; };
-    let (interaction, autoplay_tour) = resolve_effective_fapp_playback(&rec.manifest, None, None);
-    schedule_aot_batch(
-        state,
-        super::fapp_serve::HtmlCapabilitySource::Installed(Arc::clone(&rec)),
-        rec.active_slot.dir_name(),
-        rec.app_id.clone(),
-        rec.manifest.slug.clone(),
-        asset.sha256.clone(),
-        asset.to_shared_bytes(),
-        interaction,
-        autoplay_tour,
-    );
+    let web_index = rec.manifest.entry.web_index.as_deref().unwrap_or("ui/web/index.html").to_string();
+    let app_id_owned = rec.app_id.clone();
+    handle.spawn(async move {
+        let Ok(Ok(asset)) = tokio::task::spawn_blocking(move || {
+            inst.resolve_verified_asset_arc(&app_id_owned, &web_index)
+        })
+        .await
+        else {
+            return;
+        };
+        let (interaction, autoplay_tour) = resolve_effective_fapp_playback(&rec.manifest, None, None);
+        schedule_aot_batch(
+            state,
+            super::fapp_serve::HtmlCapabilitySource::Installed(Arc::clone(&rec)),
+            rec.active_slot.dir_name(),
+            rec.app_id.clone(),
+            rec.manifest.slug.clone(),
+            asset.sha256.clone(),
+            asset.to_shared_bytes(),
+            interaction,
+            autoplay_tour,
+        );
+    });
 }
 
 #[cfg(test)]

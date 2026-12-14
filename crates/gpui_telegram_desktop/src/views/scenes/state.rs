@@ -346,6 +346,31 @@ impl ImmersiveFeedItem {
         }
     }
 
+    /// Stable cache key used by `fabushi_harness::scenes::ScenePosterCache` to persist
+    /// auto-captured first-frame JPEG posters across restarts.
+    pub fn poster_cache_key(&self) -> String {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                app_id, version, ..
+            } => format!(
+                "fapp:{}@{}",
+                app_id.trim().to_ascii_lowercase(),
+                version.trim()
+            ),
+            ImmersiveItemPayload::CodeScene(scene) => {
+                format!("scene:{}@{}", scene.id.trim(), scene.updated_at_ms)
+            }
+            ImmersiveItemPayload::Game { id, app_id, .. } => {
+                if let Some(aid) = app_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    format!("game:{}", aid.to_ascii_lowercase())
+                } else {
+                    format!("game:{}", id.trim())
+                }
+            }
+            _ => format!("item:{}", self.id.trim()),
+        }
+    }
+
     pub fn icon_emoji(&self) -> &str {
         match &self.payload {
             ImmersiveItemPayload::UiPlugin {
@@ -1047,23 +1072,23 @@ requestAnimationFrame(loop);
 </body>
 </html>"#;
 
-/// Stabilizes displayed FPS to 2-FPS buckets above 20 FPS so minor 59/60 jitter never causes
-/// redundant GPUI redraws during steady playback while genuine FPS drops surface immediately.
+/// Stabilizes displayed FPS to coarse 5-FPS buckets above 10 FPS so steady-state frame jitter
+/// never triggers redundant GPUI `AppShell` re-renders while genuine FPS drops surface cleanly.
 #[inline]
 pub const fn displayed_fps_bucket(fps: u32) -> u32 {
-    if fps >= 20 {
-        ((fps + 1) / 2) * 2
+    if fps >= 10 {
+        ((fps + 2) / 5) * 5
     } else {
         fps
     }
 }
 
 /// Quantized snapshot of all HUD-visible telemetry and tour fields. Comparing fingerprints before
-/// and after `TourStateChanged` lets `ScenesWorkspace` suppress redundant `cx.notify()` redraws.
+/// and after `TourStateChanged` lets `ScenesWorkspace` suppress redundant `cx.notify()` redraws
+/// (eliminating sub-millisecond `frame_ms` redraw jitter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TelemetryDisplayFingerprint {
     pub fps_bucket: Option<u32>,
-    pub frame_ms_half_step: Option<u32>,
     pub drs_scale_5pct: Option<u32>,
     pub governor_active: bool,
     pub tour_supported: bool,
@@ -1096,8 +1121,6 @@ pub struct ScenesWorkspaceState {
     pub live_dpr_scale: Option<f32>,
     pub live_drs_scale: Option<f32>,
     pub governor_active: bool,
-    pub native_engine_enabled: bool,
-    pub native_boot_ms: Option<f32>,
     pub active_capability: Option<String>,
     pub cinema_mode: bool,
     pub keycaps_visible: bool,
@@ -1163,8 +1186,6 @@ impl ScenesWorkspaceState {
             live_dpr_scale: None,
             live_drs_scale: None,
             governor_active: false,
-            native_engine_enabled: false,
-            native_boot_ms: None,
             active_capability: None,
             cinema_mode: false,
             keycaps_visible: true,
@@ -1470,6 +1491,45 @@ impl ScenesWorkspaceState {
         (prev_item, next_item)
     }
 
+    /// Returns the immediate upcoming neighbor in the user's current swipe direction
+    /// (`N + 1` when `dir >= 0`, `N - 1` when `dir < 0`).
+    pub fn directional_neighbor_item(&self, dir: i8) -> Option<ImmersiveFeedItem> {
+        let (prev, next) = self.neighbor_items();
+        if dir < 0 {
+            prev.or(next)
+        } else {
+            next.or(prev)
+        }
+    }
+
+    /// Returns items in `[N, N + dir, N + 2*dir, N - dir]` so `ScenePosterCache` can warm
+    /// cached JPEG posters from disk into RAM off-thread before the user swipes.
+    pub fn poster_prefetch_targets(&self, dir: i8) -> Vec<ImmersiveFeedItem> {
+        let items = self.visible_items_arc();
+        let len = items.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let cur = self.active_index.min(len - 1);
+        let step_by = |offset: isize| -> usize {
+            let n = len as isize;
+            (((cur as isize + offset) % n) + n) as usize % len
+        };
+        let sign: isize = if dir < 0 { -1 } else { 1 };
+        let mut seen = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(4);
+        for off in [0isize, sign, sign * 2, -sign] {
+            let idx = step_by(off);
+            if !seen.contains(&idx) {
+                seen.push(idx);
+                if let Some(it) = items.get(idx) {
+                    out.push(it.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn active_scene(&self) -> Option<CodeSceneDto> {
         self.active_item().and_then(|item| match item.payload {
             ImmersiveItemPayload::CodeScene(scene) => Some(scene),
@@ -1741,6 +1801,46 @@ impl ScenesWorkspaceState {
         self.restore_focus_by_id(prev_id.as_deref());
     }
 
+    /// Atomically updates bot avatars, publish identities, UI plugins, and external items in a
+    /// single cache invalidation + focus preservation pass (eliminating 4× redundant redraws).
+    pub fn apply_feed_batch(
+        &mut self,
+        bot_avatars: Vec<ImmersiveAuthorInfo>,
+        publish_identities: Vec<ImmersiveAuthorInfo>,
+        active_actor_id: Option<&str>,
+        ui_plugins: Vec<ImmersiveFeedItem>,
+        external_items: Vec<ImmersiveFeedItem>,
+    ) {
+        let prev = self.active_item();
+        let prev_id = prev.as_ref().map(|i| i.id.clone());
+        let prev_app_id = prev
+            .as_ref()
+            .and_then(|i| i.ui_plugin_app_id().map(ToString::to_string));
+
+        self.bot_avatar_by_id.clear();
+        self.bot_avatar_by_actor_id.clear();
+        for entry in bot_avatars {
+            if let Some(bid) = entry.bot_id {
+                self.bot_avatar_by_id.insert(bid, entry.clone());
+            }
+            if !entry.actor_id.trim().is_empty() {
+                self.bot_avatar_by_actor_id
+                    .insert(entry.actor_id.clone(), entry);
+            }
+        }
+        self.set_publish_identities(publish_identities, active_actor_id);
+        self.ui_plugins = ui_plugins;
+        self.external_items = external_items;
+        self.invalidate_visible_cache();
+
+        if let Some(aid) = prev_app_id.as_deref() {
+            if self.focus_by_id_or_app_id_preserving_playback(aid) {
+                return;
+            }
+        }
+        self.restore_focus_by_id(prev_id.as_deref());
+    }
+
     /// Authoritatively replaces the server-fetched Code Scenes list with zero fake re-injection.
     pub fn merge_server_scenes(&mut self, server_scenes: Vec<CodeSceneDto>) {
         let prev_id = self.active_item().map(|i| i.id);
@@ -1831,7 +1931,6 @@ impl ScenesWorkspaceState {
         self.live_dpr_scale = None;
         self.live_drs_scale = None;
         self.governor_active = false;
-        self.native_boot_ms = None;
         self.keycaps_visible = true;
         self.scene_ready = false;
         self.stage_error = None;
@@ -1852,18 +1951,13 @@ impl ScenesWorkspaceState {
     }
 
     /// Computes a quantized display fingerprint so steady-state `TourStateChanged` telemetry packets
-    /// with unchanged FPS bucket, frame-time bucket, DRS scale, and tour state skip `cx.notify()`.
+    /// with unchanged coarse 5-FPS bucket, DPR/DRS scale, and tour state skip `cx.notify()`.
     pub fn telemetry_display_fingerprint(&self) -> TelemetryDisplayFingerprint {
-        let frame_ms_half_step = self
-            .live_frame_ms
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|ms| (ms * 2.0).round().max(1.0) as u32);
         let drs_scale_5pct = self
             .effective_drs_scale()
             .map(|s| ((s * 20.0).round().max(1.0) as u32) * 5);
         TelemetryDisplayFingerprint {
             fps_bucket: self.displayed_fps(),
-            frame_ms_half_step,
             drs_scale_5pct,
             governor_active: self.governor_active,
             tour_supported: self.tour_supported,

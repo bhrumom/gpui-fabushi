@@ -4990,10 +4990,14 @@ impl AppShell {
         let (external_items, publish_identities, bot_resolver_entries, active_actor_id) =
             self.build_immersive_moments_payloads(cx);
         sw.update(cx, |w, wcx| {
-            w.set_bot_avatar_resolver_entries(bot_resolver_entries, wcx);
-            w.set_available_publish_identities(publish_identities, active_actor_id, wcx);
-            w.set_ui_plugins(ui_plugins, wcx);
-            w.set_external_moments_items(external_items, wcx);
+            w.apply_feed_snapshot(
+                bot_resolver_entries,
+                publish_identities,
+                active_actor_id,
+                ui_plugins,
+                external_items,
+                wcx,
+            );
         });
     }
 

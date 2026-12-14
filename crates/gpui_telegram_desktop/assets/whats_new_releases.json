@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.65.0",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "重塑 Fabushi macOS「刷一刷」为原生 120Hz CoreAnimation 硬件滑屏合成台（`FabushiSceneDeckView` / `MacSceneDeck`）：使用 WindowServer 硬件 `CASpringAnimation` 与原子 `CATransaction` 完成上下滑屏（零 GPUI 重绘帧、彻底消除冷/热切页闪黑与 8ms 动画打断），新增不透明硬件 `coverLayer`（90ms 淡出衔接首帧与 GPU 微光骨架屏）、`WKScriptMessageHandler` 亚毫秒级 XPC 场景桥接通道，以及 `ScenePosterCache` 首帧自动 JPEG 截帧封面与方向预读缓存（64 MiB 内存 LRU + 256 MiB 磁盘 LRU）。",
+            "新增静态启动期 AOT 场景剖析与零闪烁 WebGL2 Turbo 调度器（`ScenePerfProfile` / `AotGovernorConfig`）：按场景真实复杂度在 `<head>` 一次性锁定初始 `devicePixelRatio`（重度 1.0x / 中度 1.25x / 轻度 1.5x）与阴影分辨率，彻底移除导致黑闪与撕裂的 `desynchronized: true`、绘制后 `canvas.width/height` 动态改写、远景阴影跳帧与同步 `getShaderParameter(COMPILE_STATUS)` 阻塞，并将 `gl.finish()` 替换为非阻塞 `gl.flush()` 以恢复浏览器并行异步着色器编译。",
+            "打通 GPUI 零拷贝 macOS `32BGRA` `IOSurface` 硬件渲染表面（`SurfaceSource::from_iosurface_ptr` + Metal `bgra_surface_fragment` 预乘着色管线），CEF 浏览器标签页在 macOS 端直接零 CPU 拷贝呈现硬件帧并保留热切页上一帧防止闪白。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面提速本地 `.fapp` 与场景加载链路：macOS 每个场景槽位切换至持久化独立 `WKWebsiteDataStore`（复用 HTTP、JSC 字节码与 ANGLE Metal 着色器缓存）；邻居预热由 1200ms + 42 FPS 门槛优化为 250ms 方向感知预热；`PreparedDiskCache` 采用内存索引消除读取路径 2× `fsync` 阻塞，L2 写盘异步化并引入 `tokio::sync::watch` 单飞防重复 HTML 改写；后端 `/scenes/{id}/bundle` 下沉 `spawn_blocking` 并支持强 `ETag`/`304` 与长期不可变 vendor 缓存；合并 Feed 批量更新并延后遮挡状态同步，消除 `AppShell` 重排风暴与遥测高频重绘。",
+            "彻底移除无法真实还原 3D 场景的 `world_engine` 合成器与「原生引擎」开关，统一质量档位为诚实标签（流畅 / 极速 / 极限锁帧 / 原画）。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 GPUI 主窗口 `MetalAtlas` / `BladeAtlas` / `DirectXAtlas` 显存泄漏：`defer_drop_exclusive_images` 显式传入当前窗口句柄，三端图集 `remove()` 归还底层图块分配器空间，同时修复 `CVMetalTextureCache` 帧末 `flush(0)` 释放与桌面端冻结截帧图像显存回收，杜绝长时间浏览或刷屏后的显存持续上涨。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Rebuilt Fabushi's macOS Swipe Feed around a native 120Hz CoreAnimation hardware slide deck (`FabushiSceneDeckView` / `MacSceneDeck`): drives vertical swipes via WindowServer `CASpringAnimation` and atomic `CATransaction` slot roles (zero GPUI redraws during swipes and zero warm/cold blank flashes), pairs an opaque hardware `coverLayer` (90ms crossfade reveal on first frame with GPU shimmer fallback), introduces a sub-millisecond `WKScriptMessageHandler` XPC bridge, and adds persistent auto-captured first-frame JPEG posters (`ScenePosterCache`, 64 MiB RAM + 256 MiB disk LRU) with directional prefetch.",
+            "Introduced the static-at-boot AOT Scene Profiler & Zero-Flicker WebGL2 Turbo Governor (`ScenePerfProfile` / `AotGovernorConfig`): profiles `.fapp` complexity once before launch to lock coherent initial `devicePixelRatio` (1.0x heavy / 1.25x medium / 1.5x light) and shadow caps, removing flicker- and stall-inducing `desynchronized: true`, post-draw PID `canvas.width/height` clears, shadow pass skips, and synchronous `getShaderParameter(COMPILE_STATUS)` pipeline flushes while mapping `gl.finish()` to non-blocking `gl.flush()` for parallel async shader compilation.",
+            "Implemented zero-copy macOS `32BGRA` `IOSurface` rendering in GPUI (`SurfaceSource::from_iosurface_ptr` + premultiplied Metal `bgra_surface_fragment` pipeline), streaming CEF browser tabs straight to GPU without CPU lock/memcpy readback while preserving the prior tab frame across warm switches to eliminate blank flashes."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Eliminated data and scheduling stalls across the local `.fapp` pipeline: switched macOS scene slots to persistent per-slot `WKWebsiteDataStore` profiles (preserving HTTP, JSC bytecode, and ANGLE Metal shader caches), tightened neighbor prewarm from 1200ms + 42 FPS gating to 250ms directional lookahead, removed 2x read-path `fsync` calls via an in-memory `PreparedDiskCache` index with async writeback and `tokio::sync::watch` singleflight AOT preparation, moved server `/scenes/{id}/bundle` SQLite reads to `spawn_blocking` with strong `ETag`/`304` + immutable vendor caching, and coalesced feed batch snapshots and deferred occlusion updates to stop `AppShell` re-layout storms.",
+            "Removed the synthetic `world_engine` stage and misleading Native Engine toggle in favor of honest real-time WebGL2 quality tiers (Smooth / Turbo / Extreme / Crisp)."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed main-window GPU VRAM leaks across GPUI `MetalAtlas`, `BladeAtlas`, and `DirectXAtlas`: `defer_drop_exclusive_images` now passes `Some(win)` so active-window images actually release, all three atlas backends reclaim allocator tile space in `remove()`, macOS `metal_renderer` flushes `CVMetalTextureCache` after encoding, and frozen occlusion snapshots properly enqueue GPU eviction."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.64.1",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.64.1",

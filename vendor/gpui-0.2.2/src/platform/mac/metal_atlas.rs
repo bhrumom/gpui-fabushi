@@ -67,9 +67,10 @@ impl PlatformAtlas for MetalAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
-        let Some(id) = lock.tiles_by_key.remove(key).map(|v| v.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
 
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
@@ -85,6 +86,7 @@ impl PlatformAtlas for MetalAtlas {
         };
 
         if let Some(mut texture) = texture_slot.take() {
+            texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
 
             if texture.is_unreferenced() {
@@ -374,5 +376,61 @@ mod tests {
             kind: AtlasTextureKind::Polychrome,
         };
         assert!(atlas.try_metal_texture(invalid).is_none());
+    }
+
+    #[test]
+    fn remove_reclaims_tile_space_in_shared_texture() {
+        let Some(device) = metal::Device::system_default() else {
+            return;
+        };
+        let atlas = MetalAtlas::new(device);
+        let pin_size = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+        let big_size = Size {
+            width: DevicePixels(768),
+            height: DevicePixels(480),
+        };
+        let pin_pixels = vec![0u8; 32 * 32 * 4];
+        let big_pixels = vec![0u8; 768 * 480 * 4];
+
+        // Pin a small sibling tile in texture 0 so the backing texture never hits refcount 0.
+        let pin_key = test_image_key(100);
+        let pin_tile = atlas
+            .get_or_insert_with(&pin_key, &mut || {
+                Ok(Some((pin_size, Cow::Borrowed(&pin_pixels))))
+            })
+            .unwrap()
+            .unwrap();
+
+        let first_big_key = test_image_key(101);
+        let first_big = atlas
+            .get_or_insert_with(&first_big_key, &mut || {
+                Ok(Some((big_size, Cow::Borrowed(&big_pixels))))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_big.texture_id, pin_tile.texture_id);
+
+        // Repeatedly removing and re-inserting large tiles must reuse the same texture instead
+        // of allocating unbounded new 1024x1024 Metal textures.
+        atlas.remove(&first_big_key);
+        for id in 102..112 {
+            let key = test_image_key(id);
+            let tile = atlas
+                .get_or_insert_with(&key, &mut || {
+                    Ok(Some((big_size, Cow::Borrowed(&big_pixels))))
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                tile.texture_id, pin_tile.texture_id,
+                "deallocated tile rect must be reused in texture 0 on iteration {id}"
+            );
+            atlas.remove(&key);
+        }
+
+        atlas.remove(&pin_key);
     }
 }

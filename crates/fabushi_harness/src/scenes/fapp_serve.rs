@@ -287,6 +287,19 @@ fn execute_prepared_html_job(
     finalize_prepared_html(prepared, &job.token, use_placeholder, etag, csp)
 }
 
+struct SingleflightHtmlGuard {
+    state: Arc<RuntimeServerState>,
+    key: PreparedHtmlCacheKey,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for SingleflightHtmlGuard {
+    fn drop(&mut self) {
+        self.state.aot_in_flight.lock().remove(&self.key);
+        let _ = self.tx.send(true);
+    }
+}
+
 async fn render_prepared_fapp_html(
     state: &Arc<RuntimeServerState>,
     slot: &'static str,
@@ -308,14 +321,54 @@ async fn render_prepared_fapp_html(
     if let Some(cached) = state.response_cache.get_html(&cache_key) {
         return cached_html_response(cached, req_headers);
     }
+
+    // Lost-wakeup-proof singleflight: if a background AOT worker or concurrent HTTP GET is
+    // already preparing this exact key, await its watch completion and serve from L1 RAM!
+    let sf_guard = loop {
+        enum ClaimResult {
+            Hit(super::fapp_cache::CachedPreparedHtml),
+            Wait(tokio::sync::watch::Receiver<bool>),
+            Claimed(tokio::sync::watch::Sender<bool>),
+        }
+        let outcome = {
+            let mut inflight = state.aot_in_flight.lock();
+            if let Some(cached) = state.response_cache.get_html(&cache_key) {
+                ClaimResult::Hit(cached)
+            } else if let Some(rx) = inflight.get(&cache_key) {
+                ClaimResult::Wait(rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                inflight.insert(cache_key.clone(), rx);
+                ClaimResult::Claimed(tx)
+            }
+        };
+        match outcome {
+            ClaimResult::Hit(cached) => return cached_html_response(cached, req_headers),
+            ClaimResult::Wait(mut rx) => {
+                let _ = rx.wait_for(|&done| done).await;
+                if let Some(cached) = state.response_cache.get_html(&cache_key) {
+                    return cached_html_response(cached, req_headers);
+                }
+            }
+            ClaimResult::Claimed(tx) => {
+                break SingleflightHtmlGuard {
+                    state: Arc::clone(state),
+                    key: cache_key.clone(),
+                    tx,
+                };
+            }
+        }
+    };
+
     // L2 persistent disk fast path (`~/.fabushi/cache/scenes_prepared/`): < 1 ms, zero HTML scan!
     if let Some(cached) = state.response_cache.get_html_disk(&cache_key, &job.token).await {
+        drop(sf_guard);
         return cached_html_response(cached, req_headers);
     }
 
     let epoch = state.response_cache.cache_epoch();
     let want_disk = state.response_cache.has_disk_cache();
-    let cached = if job.raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
+    let out = if job.raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
         #[cfg(test)]
         {
             test_html_prepare_counts()
@@ -324,47 +377,39 @@ async fn render_prepared_fapp_html(
                 .or_default()
                 .1 += 1;
         }
-        let state_bg = Arc::clone(state);
-        let key_bg = cache_key.clone();
-        match tokio::task::spawn_blocking(move || {
-            let out = execute_prepared_html_job(job, &epoch, want_disk);
-            if let Some(tpl) = out.disk_template {
-                state_bg.response_cache.put_html_disk_sync(
-                    &key_bg,
-                    &epoch,
-                    &out.cached.etag,
-                    &tpl.csp,
-                    &tpl.template_bytes,
-                    &tpl.token_offsets,
-                );
-            }
-            out.cached
-        })
-        .await
+        let epoch_bg = epoch.clone();
+        match tokio::task::spawn_blocking(move || execute_prepared_html_job(job, &epoch_bg, want_disk))
+            .await
         {
             Ok(res) => res,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
-        let out = execute_prepared_html_job(job, &epoch, want_disk);
-        if let Some(tpl) = out.disk_template {
-            state
-                .response_cache
-                .put_html_disk(
-                    cache_key.clone(),
-                    epoch,
-                    out.cached.etag.clone(),
-                    tpl.csp,
-                    tpl.template_bytes,
-                    tpl.token_offsets,
-                )
-                .await;
-        }
-        out.cached
+        execute_prepared_html_job(job, &epoch, want_disk)
     };
 
-    state.response_cache.insert_html(cache_key, cached.clone());
-    cached_html_response(cached, req_headers)
+    state
+        .response_cache
+        .insert_html(cache_key.clone(), out.cached.clone());
+    drop(sf_guard);
+
+    // Fire-and-forget L2 `.fprep` persistence AFTER serving from L1 RAM (zero fsync blocking HTTP!).
+    if let Some(tpl) = out.disk_template {
+        let state_bg = Arc::clone(state);
+        let etag_bg = out.cached.etag.clone();
+        state.spawn_background_disk_write(move || {
+            state_bg.response_cache.put_html_disk_sync(
+                &cache_key,
+                &epoch,
+                &etag_bg,
+                &tpl.csp,
+                &tpl.template_bytes,
+                &tpl.token_offsets,
+            );
+        });
+    }
+
+    cached_html_response(out.cached, req_headers)
 }
 
 async fn render_fapp_html_response(
@@ -448,7 +493,7 @@ async fn render_ram_app_html_response(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_js_or_raw_asset(
-    state: &RuntimeServerState,
+    state: &Arc<RuntimeServerState>,
     app_id: &str,
     slot: &'static str,
     rel_path: &str,
@@ -499,13 +544,16 @@ async fn serve_js_or_raw_asset(
                 rewrite_js_vendor_if_needed(raw_bytes, &tok, want_disk)
             };
             if res.did_rewrite {
+                state.response_cache.insert_js(js_key.clone(), res.live_bytes.clone());
                 if let Some((tpl, offsets)) = res.disk_template {
-                    state
-                        .response_cache
-                        .put_js_disk(js_key.clone(), epoch, etag.clone(), tpl, offsets)
-                        .await;
+                    let state_bg = Arc::clone(state);
+                    let etag_bg = etag.clone();
+                    state.spawn_background_disk_write(move || {
+                        state_bg.response_cache.put_js_disk_sync(
+                            &js_key, &epoch, &etag_bg, &tpl, &offsets,
+                        );
+                    });
                 }
-                state.response_cache.insert_js(js_key, res.live_bytes.clone());
             }
             res.live_bytes
         }
@@ -523,15 +571,31 @@ async fn serve_js_or_raw_asset(
     )
 }
 
+async fn load_installed_asset_blocking(
+    installer: Arc<FabushiAppInstaller>,
+    rec: Arc<InstalledAppRecord>,
+    rel_path: String,
+    with_fallback: bool,
+) -> Result<Arc<VerifiedAsset>, StatusCode> {
+    tokio::task::spawn_blocking(move || {
+        if with_fallback {
+            resolve_fapp_asset_with_fallback(&installer, &rec, &rel_path)
+        } else {
+            installer.resolve_verified_asset_arc(&rec.app_id, &rel_path)
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|err| map_installer_err_status(&err))
+}
+
 pub(super) async fn serve_fapp_index(
     State(state): State<Arc<RuntimeServerState>>,
     Path((token, app_id)): Path<(String, String)>,
     Query(query): Query<FappServeQuery>,
     req_headers: HeaderMap,
 ) -> Response {
-    if !state.verify_token(&token) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+    if !state.verify_token(&token) { return StatusCode::FORBIDDEN.into_response(); }
     if let Some(ram_app) = state.ram_store.get(&app_id)
         && let Some(asset) = ram_app.entry_asset()
     {
@@ -543,11 +607,11 @@ pub(super) async fn serve_fapp_index(
     let Some(rec) = installer.get_installed_arc(&app_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let asset = match installer.resolve_verified_asset_arc(&app_id, installed_web_index(&rec)) {
-        Ok(asset) => asset,
-        Err(err) => return map_installer_err_status(&err).into_response(),
-    };
-    render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await
+    let web_index = installed_web_index(&rec).to_string();
+    match load_installed_asset_blocking(installer, Arc::clone(&rec), web_index, false).await {
+        Ok(asset) => render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await,
+        Err(status) => status.into_response(),
+    }
 }
 
 /// Serves a cached cover thumbnail for a RAM-mounted or locally installed `.fapp` at
@@ -557,9 +621,7 @@ pub(super) async fn serve_fapp_cover(
     Path((token, app_id)): Path<(String, String)>,
     req_headers: HeaderMap,
 ) -> Response {
-    if !state.verify_token(&token) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+    if !state.verify_token(&token) { return StatusCode::FORBIDDEN.into_response(); }
     if let Some(ram_app) = state.ram_store.get(&app_id)
         && let Some(rel) = ram_app.cover_rel_path()
         && let Some(asset) = ram_app.resolve_or_fetch_asset(rel, &state.ram_store).await
@@ -569,44 +631,25 @@ pub(super) async fn serve_fapp_cover(
     }
 
     let installer = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer));
-    if let Some(inst) = installer
-        && let Some(rec) = inst.get_installed_arc(&app_id)
-    {
-        let cover_rel = rec
-            .manifest
-            .interactive
-            .as_ref()
-            .and_then(|i| i.cover_asset.as_deref())
+    if let Some(inst) = installer && let Some(rec) = inst.get_installed_arc(&app_id) {
+        let cover_rel = rec.manifest.interactive.as_ref().and_then(|i| i.cover_asset.as_deref())
             .or(rec.manifest.icon.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(rel) = cover_rel {
             if let Some(cached) = state.response_cache.get_cover(&app_id, &rec.package_sha256) {
-                return cached_immutable_asset_response(
-                    cached.body,
-                    &cached.mime_type,
-                    &cached.etag,
-                    &req_headers,
-                );
+                return cached_immutable_asset_response(cached.body, &cached.mime_type, &cached.etag, &req_headers);
             }
-            if let Ok(asset) = resolve_fapp_asset_with_fallback(&inst, &rec, rel) {
+            if let Ok(asset) = load_installed_asset_blocking(inst, Arc::clone(&rec), rel, true).await {
                 let etag = format!("\"fapp-cover-{}\"", &asset.sha256[..asset.sha256.len().min(24)]);
-                let body = asset.to_shared_bytes();
-                let mime = asset.mime_type.clone();
+                let (body, mime) = (asset.to_shared_bytes(), asset.mime_type.clone());
                 state.response_cache.insert_cover(
-                    app_id.clone(),
-                    rec.package_sha256.clone(),
-                    CachedLoopbackCover {
-                        body: body.clone(),
-                        mime_type: mime.clone(),
-                        etag: etag.clone(),
-                    },
+                    app_id.clone(), rec.package_sha256.clone(),
+                    CachedLoopbackCover { body: body.clone(), mime_type: mime.clone(), etag: etag.clone() },
                 );
                 return cached_immutable_asset_response(body, &mime, &etag, &req_headers);
             }
         }
     }
-
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -616,39 +659,26 @@ pub(super) async fn serve_fapp_asset(
     Query(query): Query<FappServeQuery>,
     req_headers: HeaderMap,
 ) -> Response {
-    if !state.verify_token(&token) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let clean_rel = rel_path.trim().trim_start_matches('/');
+    if !state.verify_token(&token) { return StatusCode::FORBIDDEN.into_response(); }
+    let clean_rel = rel_path.trim().trim_start_matches('/').to_string();
 
     if let Some(ram_app) = state.ram_store.get(&app_id) {
         if clean_rel.is_empty() {
             return match ram_app.entry_asset() {
-                Some(asset) => {
-                    render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers)
-                        .await
-                }
+                Some(asset) => render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers).await,
                 None => StatusCode::NOT_FOUND.into_response(),
             };
         }
-        let Some(asset) = ram_app.resolve_or_fetch_asset(clean_rel, &state.ram_store).await else {
+        let Some(asset) = ram_app.resolve_or_fetch_asset(&clean_rel, &state.ram_store).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
         if asset.rel_path == ram_app.entry_rel_path || asset.mime_type.starts_with("text/html") {
-            return render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers)
-                .await;
+            return render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers).await;
         }
         return serve_js_or_raw_asset(
-            &state,
-            &ram_app.app_id,
-            "ram",
-            &asset.rel_path,
-            &asset.sha256,
-            &asset.mime_type,
-            asset.bytes,
-            &req_headers,
-        )
-        .await;
+            &state, &ram_app.app_id, "ram", &asset.rel_path, &asset.sha256,
+            &asset.mime_type, asset.bytes, &req_headers,
+        ).await;
     }
 
     let Some(installer) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer)) else {
@@ -657,36 +687,19 @@ pub(super) async fn serve_fapp_asset(
     let Some(rec) = installer.get_installed_arc(&app_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-
-    let web_index = installed_web_index(&rec);
-    if clean_rel.is_empty() {
-        return match installer.resolve_verified_asset_arc(&app_id, web_index) {
-            Ok(asset) => {
-                render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await
-            }
-            Err(err) => map_installer_err_status(&err).into_response(),
-        };
-    }
-
-    let asset = match resolve_fapp_asset_with_fallback(&installer, &rec, clean_rel) {
+    let web_index = installed_web_index(&rec).to_string();
+    let (target_rel, use_fallback) = if clean_rel.is_empty() { (web_index.clone(), false) } else { (clean_rel, true) };
+    let asset = match load_installed_asset_blocking(installer, Arc::clone(&rec), target_rel, use_fallback).await {
         Ok(asset) => asset,
-        Err(err) => return map_installer_err_status(&err).into_response(),
+        Err(status) => return status.into_response(),
     };
     if asset.rel_path == web_index || asset.mime_type.starts_with("text/html") {
         return render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await;
     }
-
     serve_js_or_raw_asset(
-        &state,
-        &rec.app_id,
-        rec.active_slot.dir_name(),
-        &asset.rel_path,
-        &asset.sha256,
-        &asset.mime_type,
-        asset.to_shared_bytes(),
-        &req_headers,
-    )
-    .await
+        &state, &rec.app_id, rec.active_slot.dir_name(), &asset.rel_path, &asset.sha256,
+        &asset.mime_type, asset.to_shared_bytes(), &req_headers,
+    ).await
 }
 
 pub(super) async fn handle_fapp_rpc(

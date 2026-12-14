@@ -2,7 +2,7 @@ use super::metal_atlas::MetalAtlas;
 use crate::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface,
     Path, Point, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
-    Surface, Underline, point, size,
+    Underline, point, size,
 };
 use anyhow::Result;
 use block::ConcreteBlock;
@@ -37,6 +37,7 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
 const PATH_SAMPLE_COUNT: u32 = 4;
+const K_CV_PIXEL_FORMAT_TYPE_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -109,6 +110,7 @@ pub(crate) struct MetalRenderer {
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
+    bgra_surfaces_pipeline_state: metal::RenderPipelineState,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -248,6 +250,14 @@ impl MetalRenderer {
             "surface_fragment",
             MTLPixelFormat::BGRA8Unorm,
         );
+        let bgra_surfaces_pipeline_state = build_path_sprite_pipeline_state(
+            &device,
+            &library,
+            "bgra_surfaces",
+            "surface_vertex",
+            "bgra_surface_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
 
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone()));
@@ -267,6 +277,7 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            bgra_surfaces_pipeline_state,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -539,6 +550,9 @@ impl MetalRenderer {
         }
 
         command_encoder.end_encoding();
+        // Periodically evict completed CoreVideo Metal textures whose command buffers finished
+        // so superseded CEF IOSurfaces are returned to the swapchain pool promptly.
+        self.core_video_texture_cache.flush(0);
 
         instance_buffer.metal_buffer.did_modify_range(NSRange {
             location: 0,
@@ -1076,7 +1090,6 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
     ) -> bool {
-        command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state);
         command_encoder.set_vertex_buffer(
             SurfaceInputIndex::Vertices as u64,
             Some(&self.unit_vertices),
@@ -1088,46 +1101,138 @@ impl MetalRenderer {
             &viewport_size as *const Size<DevicePixels> as *const _,
         );
 
+        let mut last_is_bgra: Option<bool> = None;
+
         for surface in surfaces {
+            let width = surface.image_buffer.get_width();
+            let height = surface.image_buffer.get_height();
+            if width == 0 || height == 0 {
+                continue;
+            }
             let texture_size = size(
-                DevicePixels::from(surface.image_buffer.get_width() as i32),
-                DevicePixels::from(surface.image_buffer.get_height() as i32),
+                DevicePixels::from(width as i32),
+                DevicePixels::from(height as i32),
             );
+            let pixel_format = surface.image_buffer.get_pixel_format();
 
-            assert_eq!(
-                surface.image_buffer.get_pixel_format(),
-                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            );
-
-            let y_texture = self
-                .core_video_texture_cache
-                .create_texture_from_image(
+            if pixel_format == K_CV_PIXEL_FORMAT_TYPE_32BGRA {
+                let Ok(bgra_texture) = self.core_video_texture_cache.create_texture_from_image(
                     surface.image_buffer.as_concrete_TypeRef(),
                     None,
-                    MTLPixelFormat::R8Unorm,
-                    surface.image_buffer.get_width_of_plane(0),
-                    surface.image_buffer.get_height_of_plane(0),
+                    MTLPixelFormat::BGRA8Unorm,
+                    width,
+                    height,
                     0,
-                )
-                .unwrap();
-            let cb_cr_texture = self
-                .core_video_texture_cache
-                .create_texture_from_image(
-                    surface.image_buffer.as_concrete_TypeRef(),
-                    None,
-                    MTLPixelFormat::RG8Unorm,
-                    surface.image_buffer.get_width_of_plane(1),
-                    surface.image_buffer.get_height_of_plane(1),
-                    1,
-                )
-                .unwrap();
+                ) else {
+                    log::warn!(
+                        "skipping BGRA surface ({width}x{height}): CVMetalTextureCache creation failed"
+                    );
+                    continue;
+                };
+                let raw_texture =
+                    unsafe { CVMetalTextureGetTexture(bgra_texture.as_concrete_TypeRef()) };
+                if raw_texture.is_null() {
+                    log::warn!(
+                        "skipping BGRA surface ({width}x{height}): CVMetalTextureGetTexture returned null"
+                    );
+                    continue;
+                }
+
+                align_offset(instance_offset);
+                let next_offset = *instance_offset + mem::size_of::<SurfaceBounds>();
+                if next_offset > instance_buffer.size {
+                    return false;
+                }
+
+                if last_is_bgra != Some(true) {
+                    command_encoder.set_render_pipeline_state(&self.bgra_surfaces_pipeline_state);
+                    last_is_bgra = Some(true);
+                }
+                command_encoder.set_vertex_buffer(
+                    SurfaceInputIndex::Surfaces as u64,
+                    Some(&instance_buffer.metal_buffer),
+                    *instance_offset as u64,
+                );
+                command_encoder.set_vertex_bytes(
+                    SurfaceInputIndex::TextureSize as u64,
+                    mem::size_of_val(&texture_size) as u64,
+                    &texture_size as *const Size<DevicePixels> as *const _,
+                );
+                command_encoder.set_fragment_texture(SurfaceInputIndex::YTexture as u64, unsafe {
+                    Some(metal::TextureRef::from_ptr(raw_texture as *mut _))
+                });
+
+                unsafe {
+                    let buffer_contents = (instance_buffer.metal_buffer.contents() as *mut u8)
+                        .add(*instance_offset)
+                        as *mut SurfaceBounds;
+                    ptr::write(
+                        buffer_contents,
+                        SurfaceBounds {
+                            bounds: surface.bounds,
+                            content_mask: surface.content_mask.clone(),
+                        },
+                    );
+                }
+
+                command_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
+                *instance_offset = next_offset;
+                continue;
+            }
+
+            if pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+                log::warn!(
+                    "skipping unsupported CVPixelBuffer pixel format {pixel_format:#010x} ({width}x{height})"
+                );
+                continue;
+            }
+
+            let Ok(y_texture) = self.core_video_texture_cache.create_texture_from_image(
+                surface.image_buffer.as_concrete_TypeRef(),
+                None,
+                MTLPixelFormat::R8Unorm,
+                surface.image_buffer.get_width_of_plane(0),
+                surface.image_buffer.get_height_of_plane(0),
+                0,
+            ) else {
+                log::warn!(
+                    "skipping NV12 surface ({width}x{height}): Y plane CVMetalTexture creation failed"
+                );
+                continue;
+            };
+            let Ok(cb_cr_texture) = self.core_video_texture_cache.create_texture_from_image(
+                surface.image_buffer.as_concrete_TypeRef(),
+                None,
+                MTLPixelFormat::RG8Unorm,
+                surface.image_buffer.get_width_of_plane(1),
+                surface.image_buffer.get_height_of_plane(1),
+                1,
+            ) else {
+                log::warn!(
+                    "skipping NV12 surface ({width}x{height}): CbCr plane CVMetalTexture creation failed"
+                );
+                continue;
+            };
+            let raw_y = unsafe { CVMetalTextureGetTexture(y_texture.as_concrete_TypeRef()) };
+            let raw_cb_cr =
+                unsafe { CVMetalTextureGetTexture(cb_cr_texture.as_concrete_TypeRef()) };
+            if raw_y.is_null() || raw_cb_cr.is_null() {
+                log::warn!(
+                    "skipping NV12 surface ({width}x{height}): CVMetalTextureGetTexture returned null"
+                );
+                continue;
+            }
 
             align_offset(instance_offset);
-            let next_offset = *instance_offset + mem::size_of::<Surface>();
+            let next_offset = *instance_offset + mem::size_of::<SurfaceBounds>();
             if next_offset > instance_buffer.size {
                 return false;
             }
 
+            if last_is_bgra != Some(false) {
+                command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state);
+                last_is_bgra = Some(false);
+            }
             command_encoder.set_vertex_buffer(
                 SurfaceInputIndex::Surfaces as u64,
                 Some(&instance_buffer.metal_buffer),
@@ -1138,14 +1243,11 @@ impl MetalRenderer {
                 mem::size_of_val(&texture_size) as u64,
                 &texture_size as *const Size<DevicePixels> as *const _,
             );
-            // let y_texture = y_texture.get_texture().unwrap().
             command_encoder.set_fragment_texture(SurfaceInputIndex::YTexture as u64, unsafe {
-                let texture = CVMetalTextureGetTexture(y_texture.as_concrete_TypeRef());
-                Some(metal::TextureRef::from_ptr(texture as *mut _))
+                Some(metal::TextureRef::from_ptr(raw_y as *mut _))
             });
             command_encoder.set_fragment_texture(SurfaceInputIndex::CbCrTexture as u64, unsafe {
-                let texture = CVMetalTextureGetTexture(cb_cr_texture.as_concrete_TypeRef());
-                Some(metal::TextureRef::from_ptr(texture as *mut _))
+                Some(metal::TextureRef::from_ptr(raw_cb_cr as *mut _))
             });
 
             unsafe {

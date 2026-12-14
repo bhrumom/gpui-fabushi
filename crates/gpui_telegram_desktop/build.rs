@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/macos_speech.m");
     println!("cargo:rerun-if-changed=native/macos_global_hotkey.m");
     println!("cargo:rerun-if-changed=native/macos_keep_awake.m");
+    println!("cargo:rerun-if-changed=native/macos_scene_deck.m");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         #[cfg(target_os = "macos")]
@@ -18,6 +19,7 @@ fn main() {
                 .file("native/macos_speech.m")
                 .file("native/macos_global_hotkey.m")
                 .file("native/macos_keep_awake.m")
+                .file("native/macos_scene_deck.m")
                 .flag("-fobjc-arc")
                 .flag("-Wno-deprecated-declarations")
                 .compile("fabushi_macos_permission_hud");
@@ -27,7 +29,9 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=Speech");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");
+            println!("cargo:rustc-link-lib=framework=ImageIO");
             println!("cargo:rustc-link-lib=framework=QuartzCore");
+            println!("cargo:rustc-link-lib=framework=WebKit");
             println!("cargo:rustc-link-lib=framework=AuthenticationServices");
             println!("cargo:rustc-link-lib=framework=LocalAuthentication");
             println!("cargo:rustc-link-lib=framework=Security");

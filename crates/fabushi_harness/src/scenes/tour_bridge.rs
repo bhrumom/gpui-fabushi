@@ -179,15 +179,34 @@ pub fn build_runtime_preload_shim_script_with_options(
     dpr_mode: SceneDprMode,
     preload: bool,
 ) -> String {
+    build_runtime_preload_shim_script_with_aot(initial_muted, dpr_mode, preload, None)
+}
+
+/// Builds the preload shim + WebGL2 Governor configured with pre-boot mute, DPR mode, preload flag,
+/// and optional static-at-boot [`super::scene_profiler::AotGovernorConfig`].
+pub fn build_runtime_preload_shim_script_with_aot(
+    initial_muted: bool,
+    dpr_mode: SceneDprMode,
+    preload: bool,
+    aot: Option<&super::scene_profiler::AotGovernorConfig>,
+) -> String {
     let body = runtime_preload_shim_with_governor();
-    if !initial_muted && dpr_mode == SceneDprMode::Auto && !preload {
+    if !initial_muted && dpr_mode == SceneDprMode::Auto && !preload && aot.is_none() {
         return body.to_string();
     }
-    let cfg = json!({
-        "muted": initial_muted,
-        "dprMode": dpr_mode.as_str(),
-        "preload": preload,
-    });
+    let cfg = match aot {
+        Some(aot_cfg) => json!({
+            "muted": initial_muted,
+            "dprMode": dpr_mode.as_str(),
+            "preload": preload,
+            "aot": aot_cfg,
+        }),
+        None => json!({
+            "muted": initial_muted,
+            "dprMode": dpr_mode.as_str(),
+            "preload": preload,
+        }),
+    };
     let cfg_json = to_script_safe_json(&cfg, "{}");
     let mut out = String::with_capacity(body.len() + cfg_json.len() + 48);
     out.push_str("<script>window.__FABUSHI_SHIM_CFG__=");

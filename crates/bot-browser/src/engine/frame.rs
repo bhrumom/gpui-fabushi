@@ -27,6 +27,66 @@ const FPS_WINDOW: Duration = Duration::from_secs(1);
 /// Maximum timestamp entries kept in the 1-second delivery FPS window.
 const MAX_FPS_WINDOW_SAMPLES: usize = 512;
 
+/// Thread-safe RAII handle owning a CoreFoundation-retained macOS `IOSurfaceRef` with a balanced
+/// `IOSurfaceIncrementUseCount` / `IOSurfaceDecrementUseCount` hold so Chromium/CEF never reuses
+/// the backing GPU surface while GPUI is compositing it zero-copy.
+#[cfg(target_os = "macos")]
+pub struct RetainedIoSurface {
+    ptr: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for RetainedIoSurface {}
+
+#[cfg(target_os = "macos")]
+unsafe impl Sync for RetainedIoSurface {}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for RetainedIoSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetainedIoSurface")
+            .field("ptr", &(self.ptr as usize))
+            .finish()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl RetainedIoSurface {
+    /// Wraps an already-owned (`+1` retain count, e.g. from `IOSurfaceLookupFromMachPort`)
+    /// `IOSurfaceRef` and increments its in-use count. Returns `None` if `ptr` is null.
+    ///
+    /// # Safety
+    /// `ptr` must be a valid owned `IOSurfaceRef` (or null). Ownership transfers to `Self`, which
+    /// decrements its use count and calls `CFRelease` on `Drop`.
+    pub unsafe fn from_owned_ptr(ptr: *mut std::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            mach_pipe::increment_use_count(ptr);
+        }
+        Some(Self { ptr })
+    }
+
+    /// Returns the raw `IOSurfaceRef` pointer (`*mut c_void`), valid while `self` is alive.
+    #[inline]
+    pub fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.ptr
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RetainedIoSurface {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                mach_pipe::decrement_use_count(self.ptr);
+                mach_pipe::cf_release(self.ptr);
+            }
+        }
+    }
+}
+
 /// Immutable native BGRA8 frame delivered by the CEF 156 sidecar.
 #[derive(Clone, Debug)]
 pub struct BgraFrame {
@@ -34,7 +94,13 @@ pub struct BgraFrame {
     pub width: u32,
     pub height: u32,
     /// Tightly packed `width * height * 4` bytes in native BGRA8 order.
+    /// On macOS zero-copy `IOSurface` frames (`io_surface.is_some()`), this is intentionally empty
+    /// to eliminate GPU->CPU `memcpy` on the live 60–120 FPS hot path; callers needing CPU bytes
+    /// should call [`BgraFrame::readback_bgra_pixels`] or [`BgraFrame::to_png_bytes`].
     pub bgra: Arc<Vec<u8>>,
+    /// Retained macOS GPU `IOSurfaceRef` for zero-copy Metal `CVPixelBuffer` compositing.
+    #[cfg(target_os = "macos")]
+    pub io_surface: Option<Arc<RetainedIoSurface>>,
     /// Monotonic capture timestamp used for frame-stall and freeze detection.
     pub captured_at: Instant,
 }
@@ -45,16 +111,60 @@ impl BgraFrame {
         self.captured_at.elapsed().as_millis() as u64
     }
 
+    /// Returns the raw macOS `IOSurfaceRef` pointer (`*mut c_void`) when this frame is backed by
+    /// a zero-copy GPU `IOSurface`, or `None` on CPU-backed frames / non-macOS platforms.
+    #[inline]
+    pub fn io_surface_ptr(&self) -> Option<*mut std::ffi::c_void> {
+        #[cfg(target_os = "macos")]
+        {
+            self.io_surface.as_ref().map(|s| s.as_ptr())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// Returns tightly packed `width * height * 4` BGRA8 pixel bytes for this frame.
+    ///
+    /// Returns a clone of `self.bgra` if CPU bytes are already populated; otherwise on macOS
+    /// performs an on-demand `IOSurfaceLock(READ_ONLY)` readback from `self.io_surface`.
+    pub fn readback_bgra_pixels(&self) -> Option<Vec<u8>> {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)?;
+        if self.width == 0 || self.height == 0 || expected == 0 {
+            return None;
+        }
+        if self.bgra.len() >= expected {
+            return Some(self.bgra[..expected].to_vec());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref surface) = self.io_surface {
+            return mach_pipe::readback_iosurface_bgra(surface.as_ptr(), self.width, self.height);
+        }
+        None
+    }
+
     /// Encodes the BGRA8 frame as RGBA8 PNG bytes on demand (for agent tools / chat thumbnails).
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
         let expected = (self.width as usize)
             .checked_mul(self.height as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| "frame dimensions overflow".to_string())?;
-        if self.bgra.len() < expected || self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 {
             return Err("invalid BGRA frame dimensions".to_string());
         }
-        let mut rgba = self.bgra[..expected].to_vec();
+        let mut rgba = if self.bgra.len() >= expected {
+            self.bgra[..expected].to_vec()
+        } else if let Some(pixels) = self.readback_bgra_pixels() {
+            pixels
+        } else {
+            return Err("invalid BGRA frame dimensions".to_string());
+        };
+        if rgba.len() != expected {
+            return Err("invalid BGRA frame dimensions".to_string());
+        }
         for px in rgba.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
@@ -433,6 +543,53 @@ impl TabSurfaceFrame {
                 width,
                 height,
                 bgra: Arc::new(trimmed),
+                #[cfg(target_os = "macos")]
+                io_surface: None,
+                captured_at: now,
+            })
+        } else {
+            None
+        };
+        if let Some(old_frame) = replaced {
+            self.dropped_unconsumed.fetch_add(1, Ordering::Relaxed);
+            let _ = self.recycle_frame(old_frame);
+        }
+        if let Ok(mut timing) = self.timing.lock() {
+            timing.record_push(now);
+        }
+        self.frame_count.fetch_add(1, Ordering::Relaxed);
+        let next_gen = self.generation.fetch_add(1, Ordering::Release).wrapping_add(1);
+        let _ = self.frame_watch.send(next_gen);
+        let waker = self.waker.lock().ok().and_then(|g| g.clone());
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+
+    /// Publishes a zero-copy macOS GPU `IOSurface`-backed frame with zero CPU pixel copy.
+    #[cfg(target_os = "macos")]
+    pub fn push_io_surface_with_decode_us(
+        &self,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        io_surface: Arc<RetainedIoSurface>,
+        decode_us: Option<u64>,
+    ) {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return;
+        }
+        if let Some(us) = decode_us {
+            self.record_decode_us(us);
+        }
+        let now = Instant::now();
+        let replaced = if let Ok(mut guard) = self.latest.lock() {
+            guard.replace(BgraFrame {
+                frame_id,
+                width,
+                height,
+                bgra: Arc::new(Vec::new()),
+                io_surface: Some(io_surface),
                 captured_at: now,
             })
         } else {
@@ -471,7 +628,7 @@ impl TabSurfaceFrame {
 
 #[cfg(target_os = "macos")]
 pub mod mach_pipe {
-    use super::TabSurfaceFrame;
+    use super::{RetainedIoSurface, TabSurfaceFrame};
     use std::collections::HashMap;
     use std::ffi::{CString, c_char, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -503,6 +660,7 @@ pub mod mach_pipe {
     const MACH_WAKE_MSG_ID: i32 = 0x5741_4B45;
     const TASK_BOOTSTRAP_PORT: i32 = 4;
     const K_IOSURFACE_LOCK_READ_ONLY: u32 = 0x0000_0001;
+    const K_PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -551,6 +709,8 @@ pub mod mach_pipe {
     #[link(name = "IOSurface", kind = "framework")]
     unsafe extern "C" {
         fn IOSurfaceLookupFromMachPort(port: MachPort) -> *mut c_void;
+        fn IOSurfaceIncrementUseCount(buffer: *mut c_void);
+        fn IOSurfaceDecrementUseCount(buffer: *mut c_void);
         fn IOSurfaceLock(buffer: *mut c_void, options: u32, seed: *mut u32) -> KernReturn;
         fn IOSurfaceUnlock(buffer: *mut c_void, options: u32, seed: *mut u32) -> KernReturn;
         fn IOSurfaceGetWidth(buffer: *mut c_void) -> usize;
@@ -564,6 +724,88 @@ pub mod mach_pipe {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+    }
+
+    pub(super) unsafe fn increment_use_count(buffer: *mut c_void) {
+        unsafe { IOSurfaceIncrementUseCount(buffer) };
+    }
+
+    pub(super) unsafe fn decrement_use_count(buffer: *mut c_void) {
+        unsafe { IOSurfaceDecrementUseCount(buffer) };
+    }
+
+    pub(super) unsafe fn cf_release(ptr: *mut c_void) {
+        unsafe { CFRelease(ptr as *const c_void) };
+    }
+
+    /// On-demand CPU readback of a retained `IOSurfaceRef` into tightly packed BGRA8 bytes
+    /// (used only for lazy screenshots or non-Metal fallbacks, never on the live 60–120 FPS path).
+    pub(super) fn readback_iosurface_bgra(
+        surface_ptr: *mut c_void,
+        expected_w: u32,
+        expected_h: u32,
+    ) -> Option<Vec<u8>> {
+        if surface_ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let lock_kr = IOSurfaceLock(
+                surface_ptr,
+                K_IOSURFACE_LOCK_READ_ONLY,
+                std::ptr::null_mut(),
+            );
+            if lock_kr != 0 {
+                return None;
+            }
+            let w = IOSurfaceGetWidth(surface_ptr);
+            let h = IOSurfaceGetHeight(surface_ptr);
+            let bpr = IOSurfaceGetBytesPerRow(surface_ptr);
+            let bpe = IOSurfaceGetBytesPerElement(surface_ptr);
+            let pix_fmt = IOSurfaceGetPixelFormat(surface_ptr);
+            let base = IOSurfaceGetBaseAddress(surface_ptr);
+            let row_bytes = w.saturating_mul(4);
+            let total_bytes = row_bytes.checked_mul(h);
+            let needs_rb_swap = pix_fmt == u32::from_be_bytes(*b"RGBA");
+            let bpe_ok = bpe == 4 || bpe == 0;
+            let dims_ok = w == expected_w as usize && h == expected_h as usize;
+            let out = if let Some(total_bytes) = total_bytes.filter(|&n| {
+                bpe_ok
+                    && dims_ok
+                    && !base.is_null()
+                    && w > 0
+                    && h > 0
+                    && bpr >= row_bytes
+                    && w <= 16384
+                    && h <= 16384
+                    && n > 0
+            }) {
+                let mut bgra = Vec::with_capacity(total_bytes);
+                if bpr == row_bytes {
+                    std::ptr::copy_nonoverlapping(base, bgra.as_mut_ptr(), total_bytes);
+                } else {
+                    for row in 0..h {
+                        let src = base.add(row * bpr);
+                        let dst = bgra.as_mut_ptr().add(row * row_bytes);
+                        std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+                    }
+                }
+                bgra.set_len(total_bytes);
+                if needs_rb_swap {
+                    for px in bgra.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                }
+                Some(bgra)
+            } else {
+                None
+            };
+            let _ = IOSurfaceUnlock(
+                surface_ptr,
+                K_IOSURFACE_LOCK_READ_ONLY,
+                std::ptr::null_mut(),
+            );
+            out
+        }
     }
 
     #[repr(C)]
@@ -773,7 +1015,7 @@ pub mod mach_pipe {
                         latest_by_tab.insert(tab_id, (frame_id, port));
 
                         // Non-blocking drain & coalesce: if CEF queued multiple frames while we
-                        // copied the prior frame, drop superseded IOSurface ports immediately
+                        // handled the prior frame, drop superseded IOSurface ports immediately
                         // without locking or copying them so we never fall behind or stall CEF.
                         for _ in 0..64 {
                             if stop_flag.load(Ordering::Acquire) {
@@ -823,6 +1065,35 @@ pub mod mach_pipe {
                                 continue;
                             }
                             let copy_start = Instant::now();
+                            let (w, h, bpe, pix_fmt) = unsafe {
+                                (
+                                    IOSurfaceGetWidth(surface_ptr),
+                                    IOSurfaceGetHeight(surface_ptr),
+                                    IOSurfaceGetBytesPerElement(surface_ptr),
+                                    IOSurfaceGetPixelFormat(surface_ptr),
+                                )
+                            };
+                            let bpe_ok = bpe == 4 || bpe == 0;
+                            let dims_ok = w > 0 && h > 0 && w <= 16384 && h <= 16384;
+                            if pix_fmt == K_PIXEL_FORMAT_BGRA && bpe_ok && dims_ok {
+                                // Zero-copy GPU->GPU handoff: retain IOSurface directly for
+                                // GPUI `CVPixelBuffer`/`MetalRenderer` with zero CPU memcpy!
+                                if let Some(retained) =
+                                    unsafe { RetainedIoSurface::from_owned_ptr(surface_ptr) }
+                                {
+                                    let handoff_us = copy_start.elapsed().as_micros() as u64;
+                                    surface.push_io_surface_with_decode_us(
+                                        f_id,
+                                        w as u32,
+                                        h as u32,
+                                        Arc::new(retained),
+                                        Some(handoff_us),
+                                    );
+                                } else {
+                                    unsafe { CFRelease(surface_ptr) };
+                                }
+                                continue;
+                            }
                             let copied = unsafe {
                                 let lock_kr = IOSurfaceLock(
                                     surface_ptr,
@@ -830,17 +1101,12 @@ pub mod mach_pipe {
                                     std::ptr::null_mut(),
                                 );
                                 let out = if lock_kr == 0 {
-                                    let w = IOSurfaceGetWidth(surface_ptr);
-                                    let h = IOSurfaceGetHeight(surface_ptr);
                                     let bpr = IOSurfaceGetBytesPerRow(surface_ptr);
-                                    let bpe = IOSurfaceGetBytesPerElement(surface_ptr);
-                                    let pix_fmt = IOSurfaceGetPixelFormat(surface_ptr);
                                     let base = IOSurfaceGetBaseAddress(surface_ptr);
                                     let row_bytes = w.saturating_mul(4);
                                     let total_bytes = row_bytes.checked_mul(h);
                                     // kCVPixelFormatType_32RGBA ('RGBA' = 0x52474241) needs R<->B swap to BGRA.
                                     let needs_rb_swap = pix_fmt == u32::from_be_bytes(*b"RGBA");
-                                    let bpe_ok = bpe == 4 || bpe == 0;
                                     if !bpe_ok {
                                         tracing::warn!(
                                             tab_id = t_id,
@@ -855,12 +1121,9 @@ pub mod mach_pipe {
                                     }
                                     let res = if let Some(total_bytes) = total_bytes.filter(|&n| {
                                         bpe_ok
+                                            && dims_ok
                                             && !base.is_null()
-                                            && w > 0
-                                            && h > 0
                                             && bpr >= row_bytes
-                                            && w <= 16384
-                                            && h <= 16384
                                             && n > 0
                                     }) {
                                         let mut bgra = surface.acquire_buffer(total_bytes);
@@ -1077,5 +1340,17 @@ mod frame_tests {
         let reused = sf.acquire_buffer(4 * 1024);
         assert!(reused.capacity() >= 4 * 1024 && reused.capacity() < 1024 * 1024);
         assert_eq!(sf.transport_stats().pool_hits, 1);
+    }
+
+    #[test]
+    fn test_bgra_frame_readback_and_io_surface_accessors() {
+        let sf = TabSurfaceFrame::new();
+        let bgra = vec![0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF, 0x70, 0x80, 0x90, 0xFF, 0xA0, 0xB0, 0xC0, 0xFF];
+        sf.push_bgra(10, 2, 2, bgra.clone());
+        let (_gen, frame) = sf.take_latest_if_newer(0).expect("frame present");
+        assert!(frame.io_surface_ptr().is_none());
+        assert_eq!(frame.readback_bgra_pixels().as_deref(), Some(bgra.as_slice()));
+        let png = frame.to_png_bytes().expect("png encoding succeeds");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 }

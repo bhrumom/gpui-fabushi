@@ -412,6 +412,7 @@ async fn persistent_l2_prepared_cache_hits_across_fresh_servers_and_invalidates_
     );
     let js1_body = js1.text().await.unwrap();
     assert!(js1_body.contains(&format!("/s/{tok1}/vendor/three@0.180.0/three.module.js")));
+    srv1.wait_for_aot_idle().await;
     drop(srv1);
 
     // Verify atomic .fprep files exist with zero leftover .tmp- files.
@@ -562,21 +563,16 @@ async fn proactive_background_aot_preprepare_warms_l1_and_l2_before_first_http_r
 }
 
 #[tokio::test]
-async fn dpr_extreme_world_meta_fbworld_and_bridge_event_backcompat() {
-    let tmp = TempDir::new().unwrap();
-    let world_store = Arc::new(
-        crate::world_engine::WorldEngineStore::open_at(tmp.path().join("world_cache")).unwrap(),
-    );
+async fn dpr_extreme_aot_profile_injection_singleflight_and_bridge_event_backcompat() {
     let srv = LocalSceneRuntimeServer::start().await.unwrap();
-    srv.set_world_engine_store(Some(Arc::clone(&world_store)));
     let client = reqwest::Client::new();
 
     let (sk, vk) = generate_ed25519_keypair().unwrap();
     let policy = FappVerificationPolicy::default().with_trusted_key("w-k1", vk);
     let mut manifest = FabushiAppManifestV1::default();
-    manifest.id = "io.fabushi.scene.world-meta-demo".into();
-    manifest.slug = "world-meta-demo".into();
-    manifest.name = "World Meta Demo".into();
+    manifest.id = "io.fabushi.scene.aot-profile-demo".into();
+    manifest.slug = "aot-profile-demo".into();
+    manifest.name = "AOT Profile Demo".into();
     manifest.version = "1.0.0".into();
     manifest.author = AppAuthorSpec { name: "Fabushi".into(), ..Default::default() };
     manifest.trust_tier = AppTrustTier::Verified;
@@ -592,74 +588,44 @@ async fn dpr_extreme_world_meta_fbworld_and_bridge_event_backcompat() {
             "ui/web/index.html",
             br#"<!doctype html><html><head></head><body><canvas></canvas><script>
                 const r = new THREE.WebGLRenderer({ preserveDrawingBuffer: true, antialias: true });
-                r.shadowMap.enabled = true; const shadowSize = 4096; const t = THREE.FloatType;
+                r.shadowMap.enabled = true; const dr = new G1(4096, 4096, { depthTexture: new Go(4096, 4096) });
+                const t = THREE.FloatType; const bloom = 1; function traceViewRay(){} gl.finish();
             </script></body></html>"#
                 .to_vec(),
         )
         .unwrap();
     let fapp_bytes = builder.build_signed(&sk, "w-k1").unwrap();
-    srv.mount_ram_fapp_bytes_with_policy(Some("io.fabushi.scene.world-meta-demo"), &fapp_bytes, &policy)
-        .unwrap();
+    srv.mount_ram_fapp_bytes_with_policy(
+        Some("io.fabushi.scene.aot-profile-demo"),
+        &fapp_bytes,
+        &policy,
+    )
+    .unwrap();
 
-    // 1. `?dpr=extreme` query handling sets extreme DPR mode & injects it into the shim config.
+    // 1. `?dpr=extreme` injects static AOT profile (DPR 0.75, shadow 512, finishToFlush: true).
     let extreme_url = format!(
-        "{}/s/{}/fapp/io.fabushi.scene.world-meta-demo/?dpr=extreme",
+        "{}/s/{}/fapp/io.fabushi.scene.aot-profile-demo/?dpr=extreme",
         srv.base_url(),
         srv.token()
     );
     let html = client.get(&extreme_url).send().await.unwrap().text().await.unwrap();
     assert!(html.contains(r#""dprMode":"extreme""#));
+    assert!(html.contains(r#""staticDprCap":0.75"#));
+    assert!(html.contains(r#""shadowMapCap":512"#));
+    assert!(html.contains(r#""finishToFlush":true"#));
     assert_eq!(srv.active_dpr_mode(), SceneDprMode::Extreme);
 
-    // 2. `GET /s/{tok}/world-meta/{app_id}` returns local AOT ScenePerfProfile before .fbworld exists.
-    let meta_url = srv.fapp_world_meta_url("io.fabushi.scene.world-meta-demo");
-    let meta1: Value = client.get(&meta_url).send().await.unwrap().json().await.unwrap();
-    assert_eq!(meta1["ok"], json!(true));
-    assert_eq!(meta1["fbworldReady"], json!(false));
-    assert_eq!(meta1["activeDprMode"], json!("extreme"));
-    assert_eq!(meta1["profile"]["hasPreserveDrawingBuffer"], json!(true));
-    assert_eq!(meta1["profile"]["usesThreeJs"], json!(true));
-
-    // 3. Persist distilled `.fbworld` archive -> world-meta reports `fbworldReady: true` and `/fbworld/{id}` serves it!
-    let distilled = crate::world_engine::distill_fapp_bytes(&fapp_bytes).unwrap();
-    world_store
-        .put_world("io.fabushi.scene.world-meta-demo", &distilled.archive)
-        .unwrap();
-    let meta2: Value = client.get(&meta_url).send().await.unwrap().json().await.unwrap();
-    assert_eq!(meta2["fbworldReady"], json!(true));
-
-    let fbworld_url = srv.fapp_fbworld_url("io.fabushi.scene.world-meta-demo");
-    let fw_resp = client.get(&fbworld_url).send().await.unwrap();
-    assert_eq!(fw_resp.status(), StatusCode::OK);
-    assert_eq!(
-        fw_resp.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-        Some(IMMUTABLE_ASSET_CACHE_CONTROL)
-    );
-    let fw_etag = fw_resp.headers().get(reqwest::header::ETAG).unwrap().to_str().unwrap().to_string();
-    let fw_bytes = fw_resp.bytes().await.unwrap();
-    assert_eq!(&fw_bytes[..8], &crate::world_engine::FBWORLD_MAGIC);
-    assert_eq!(
-        client
-            .get(&fbworld_url)
-            .header(reqwest::header::IF_NONE_MATCH, &fw_etag)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-
-    // 4. SceneBridgeEvent backwards-compatible deserialization (missing vs present governor fields).
+    // 2. SceneBridgeEvent backwards-compatible deserialization (missing vs present governor fields).
     let legacy: crate::scenes::SceneBridgeEvent =
         serde_json::from_str(r#"{"slug":"demo","kind":"ready","detail":"live"}"#).unwrap();
     assert_eq!(legacy.frame_ms, None);
     assert_eq!(legacy.drs_scale, None);
     assert_eq!(legacy.governor_active, None);
     let gov: crate::scenes::SceneBridgeEvent = serde_json::from_str(
-        r#"{"slug":"demo","kind":"tour_state_changed","detail":"playing","frame_ms":14.2,"drs_scale":0.78,"governor_active":true}"#,
+        r#"{"slug":"demo","kind":"tour_state_changed","detail":"playing","frame_ms":14.2,"drs_scale":1.0,"governor_active":true}"#,
     )
     .unwrap();
     assert_eq!(gov.frame_ms, Some(14.2));
-    assert_eq!(gov.drs_scale, Some(0.78));
+    assert_eq!(gov.drs_scale, Some(1.0));
     assert_eq!(gov.governor_active, Some(true));
 }

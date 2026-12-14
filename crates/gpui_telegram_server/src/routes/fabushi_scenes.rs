@@ -522,9 +522,16 @@ async fn scenes_list(
     Query(query): Query<ScenesListQuery>,
 ) -> Response {
     let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
-    match state.db.list_code_scenes(&query, viewer_uid) {
-        Ok((scenes, total)) => Json(ScenesListResponse { scenes, total }).into_response(),
-        Err(err) => map_telegram_err(err),
+    let state_bg = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || state_bg.db.list_code_scenes(&query, viewer_uid)).await
+    {
+        Ok(Ok((scenes, total))) => Json(ScenesListResponse { scenes, total }).into_response(),
+        Ok(Err(err)) => map_telegram_err(err),
+        Err(_) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scene_list_failed",
+            "Code scenes list task failed",
+        ),
     }
 }
 
@@ -535,10 +542,18 @@ async fn scenes_get(
     Path(scene_id): Path<String>,
 ) -> Response {
     let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
-    match state.db.get_code_scene(&scene_id, viewer_uid) {
-        Ok(Some(scene)) => Json(SceneMutationResponse { scene }).into_response(),
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
-        Err(err) => map_telegram_err(err),
+    let state_bg = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || state_bg.db.get_code_scene(&scene_id, viewer_uid))
+        .await
+    {
+        Ok(Ok(Some(scene))) => Json(SceneMutationResponse { scene }).into_response(),
+        Ok(Ok(None)) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Ok(Err(err)) => map_telegram_err(err),
+        Err(_) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scene_get_failed",
+            "Code scene lookup task failed",
+        ),
     }
 }
 
@@ -547,18 +562,62 @@ async fn scenes_bundle(
     State(state): State<Arc<AppState>>,
     OptionalAuthBearer(opt_auth): OptionalAuthBearer,
     Path(scene_id): Path<String>,
+    req_headers: axum::http::HeaderMap,
 ) -> Response {
     let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
-    match state
-        .db
-        .get_code_scene_html_bundle_for_viewer(&scene_id, viewer_uid)
-    {
-        Ok(Some((_slug, html))) => {
+    let state_bg = Arc::clone(&state);
+    let loaded = tokio::task::spawn_blocking(move || {
+        state_bg
+            .db
+            .get_code_scene_html_bundle_for_viewer(&scene_id, viewer_uid)
+    })
+    .await;
+    match loaded {
+        Ok(Ok(Some((_slug, html)))) => {
+            let digest = fabushi_harness::apps::package::sha256_hex(html.as_bytes());
+            let etag = format!("\"scene-bundle-{}\"", &digest[..digest.len().min(24)]);
+            let cache_control = if viewer_uid.is_some() {
+                "private, max-age=300"
+            } else {
+                "public, max-age=300"
+            };
+            let matches_etag = req_headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|raw| {
+                    raw.split(',').any(|cand| {
+                        let c = cand
+                            .trim()
+                            .trim_start_matches("W/")
+                            .trim_start_matches("w/")
+                            .trim();
+                        c == "*" || c == etag
+                    })
+                });
+            if matches_etag {
+                let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                let headers = resp.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(&etag) {
+                    headers.insert(header::ETAG, v);
+                }
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(cache_control),
+                );
+                return resp;
+            }
             let mut resp = (StatusCode::OK, html).into_response();
             let headers = resp.headers_mut();
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                headers.insert(header::ETAG, v);
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(cache_control),
             );
             headers.insert(
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -570,8 +629,13 @@ async fn scenes_bundle(
             );
             resp
         }
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene bundle not found"),
-        Err(err) => map_telegram_err(err),
+        Ok(Ok(None)) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene bundle not found"),
+        Ok(Err(err)) => map_telegram_err(err),
+        Err(_) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scene_bundle_failed",
+            "Code scene bundle task failed",
+        ),
     }
 }
 
@@ -590,7 +654,7 @@ async fn scenes_vendor_asset(Path(file): Path<String>) -> Response {
     );
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -819,15 +883,24 @@ async fn scenes_comments_list(
     Path(scene_id): Path<String>,
 ) -> Response {
     let viewer_uid = opt_auth.map(|a| uid_i64(a.user_id));
-    match state
-        .db
-        .list_code_scene_comments_for_viewer(&scene_id, viewer_uid)
+    let state_bg = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || {
+        state_bg
+            .db
+            .list_code_scene_comments_for_viewer(&scene_id, viewer_uid)
+    })
+    .await
     {
-        Ok(Some((comments, total))) => {
+        Ok(Ok(Some((comments, total)))) => {
             Json(SceneCommentsResponse { comments, total }).into_response()
         }
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
-        Err(err) => map_telegram_err(err),
+        Ok(Ok(None)) => err_resp(StatusCode::NOT_FOUND, "not_found", "Code scene not found"),
+        Ok(Err(err)) => map_telegram_err(err),
+        Err(_) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scene_comments_failed",
+            "Code scene comments task failed",
+        ),
     }
 }
 

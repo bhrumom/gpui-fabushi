@@ -892,8 +892,6 @@ pub(super) fn render_douyin_bottom_caption_bar(
     let is_muted = ws.state.is_muted;
     let perf_tier = ws.state.perf_tier;
     let displayed_fps = ws.state.displayed_fps();
-    let drs_scale = ws.state.effective_drs_scale();
-    let native_mode = ws.state.native_engine_enabled;
     let cinema_mode = ws.state.cinema_mode;
     let show_keycaps = ws.state.keycaps_visible && !is_passive_cinema;
     let keycaps = if is_passive_cinema {
@@ -902,20 +900,14 @@ pub(super) fn render_douyin_bottom_caption_bar(
         super::pool::extract_keycap_chips(item.controls_hint(), is_keyboard_game, lang)
     };
 
-    let perf_badge_label = if native_mode {
-        tr_str(lang, "↺ 重置原生视角", "↺ Reset Native Cam").to_string()
-    } else if !ws.state.scene_ready {
+    let perf_badge_label = if !ws.state.scene_ready {
         format!(
             "{} · {}",
             perf_tier.localized_label(lang),
             tr_str(lang, "加载中...", "Loading...")
         )
     } else if let Some(fps) = displayed_fps {
-        if let Some(drs) = drs_scale.filter(|&s| s < 0.98 || perf_tier == ScenePerfTier::Extreme) {
-            format!("{} · {fps} FPS · DRS {drs:.2}x", perf_tier.localized_label(lang))
-        } else {
-            format!("{} · {fps} FPS", perf_tier.localized_label(lang))
-        }
+        format!("{} · {fps} FPS", perf_tier.localized_label(lang))
     } else {
         perf_tier.localized_label(lang).to_string()
     };
@@ -1300,24 +1292,20 @@ pub(super) fn render_douyin_bottom_caption_bar(
                     )
                 })
                 .when(!is_hosted, |row| {
-                    let is_extreme = !native_mode && perf_tier == ScenePerfTier::Extreme;
+                    let is_extreme = perf_tier == ScenePerfTier::Extreme;
                     row.child(
                         div()
                             .id("scenes-caption-perf-tier-btn")
                             .px(px(9.0))
                             .h(px(28.0))
                             .rounded(px(999.0))
-                            .bg(if native_mode {
-                                rgba(0x25F4EE20)
-                            } else if is_extreme {
+                            .bg(if is_extreme {
                                 rgba(0xF9731628)
                             } else {
                                 rgba(0xFFFFFF10)
                             })
                             .border_1()
-                            .border_color(if native_mode {
-                                rgba(0x25F4EE66)
-                            } else if is_extreme {
+                            .border_color(if is_extreme {
                                 rgba(0xF9731677)
                             } else {
                                 rgba(0xFFFFFF1A)
@@ -1328,19 +1316,13 @@ pub(super) fn render_douyin_bottom_caption_bar(
                             .items_center()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if native_mode {
-                                rgb(0x5EEAD4)
-                            } else if is_extreme {
+                            .text_color(if is_extreme {
                                 rgb(0xFDBA74)
                             } else {
                                 rgb(0xE2E8F0)
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.state.native_engine_enabled {
-                                    this.reset_native_world_camera(cx);
-                                } else {
-                                    this.cycle_perf_tier(Some(window), cx);
-                                }
+                                this.cycle_perf_tier(Some(window), cx);
                             }))
                             .child(perf_badge_label),
                     )

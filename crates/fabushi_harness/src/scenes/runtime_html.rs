@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::apps::package::sha256_hex;
 
 use super::tour_bridge::{
-    SceneDprMode, SceneHostBridgeConfig, build_runtime_preload_shim_script_with_options,
+    SceneDprMode, SceneHostBridgeConfig, build_runtime_preload_shim_script_with_aot,
     build_scene_host_bridge_script,
 };
 
@@ -323,12 +323,14 @@ pub fn rewrite_threejs_vendor_urls(raw: &str, vendor_three_url: &str) -> String 
 /// in one pass without re-scanning multi-megabyte HTML bundles.
 pub(super) struct PreScannedSceneHtml<'a> {
     rewritten: Cow<'a, str>,
+    profile: super::scene_profiler::ScenePerfProfile,
     head_insert_pos: Option<usize>,
     tail_insert_pos: usize,
 }
 
 impl<'a> PreScannedSceneHtml<'a> {
     pub(super) fn scan(raw_html: &'a str, vendor_three_url: &str, has_extra_head: bool) -> Self {
+        let profile = super::scene_profiler::profile_scene_html(raw_html);
         let rewritten = rewrite_threejs_vendor_urls_cow(raw_html, vendor_three_url);
         let html: &str = rewritten.as_ref();
         let head_insert_pos = find_head_open_end(html)
@@ -340,6 +342,7 @@ impl<'a> PreScannedSceneHtml<'a> {
             .unwrap_or(html.len());
         Self {
             rewritten,
+            profile,
             head_insert_pos,
             tail_insert_pos,
         }
@@ -351,10 +354,15 @@ impl<'a> PreScannedSceneHtml<'a> {
         bridge_cfg: &SceneHostBridgeConfig<'_>,
     ) -> String {
         let html: &str = self.rewritten.as_ref();
-        let preload_shim = build_runtime_preload_shim_script_with_options(
+        let aot = super::scene_profiler::compute_aot_governor_config(
+            &self.profile,
+            bridge_cfg.dpr_mode.as_str(),
+        );
+        let preload_shim = build_runtime_preload_shim_script_with_aot(
             bridge_cfg.initial_muted,
             bridge_cfg.dpr_mode,
             bridge_cfg.preload,
+            Some(&aot),
         );
         let extra_head = head_inject.filter(|s| !s.trim().is_empty());
         let mut head_payload =

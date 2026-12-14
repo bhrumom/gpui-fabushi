@@ -1,21 +1,18 @@
 //! Unified Douyin-style Immersive Browse Stage & Code Scenes Runtime Host.
 //!
 //! Powered by `fabushi_harness::scenes::LocalSceneRuntimeServer` (sandboxed loopback runtime with
-//! offline Three.js r180 module + core pair), native `EmbeddedWkWebView` on macOS (with z-order
-//! safe rails + BGRA8 freeze-frame occlusion), and `CefEngineSurface` on Windows/Linux.
+//! offline Three.js r180 module + core pair and static-at-boot AOT WebGL2 Turbo Governor),
+//! macOS hardware CoreAnimation `MacSceneDeck` + `EmbeddedWkWebView`, persistent `ScenePosterCache`,
+//! and zero-copy `CefEngineSurface` on Windows/Linux.
 //! Surfaces real published Code Scenes, Games, Books, and Moments posts bound to their publishing
 //! Bots — with zero hardcoded fake/seed data.
 
-pub mod native_world_stage;
 pub mod pool;
 pub mod render_overlays;
 pub mod render_stage;
 pub mod state;
 pub mod workspace;
 
-pub use native_world_stage::{
-    NativeWorldFrameTelemetry, NativeWorldStage, rendered_world_frame_into_render_image,
-};
 pub use pool::{
     LiveStagePool, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus, PREWARM_FPS_HEALTH_THRESHOLD,
     PREWARM_MAX_DEFER_FALLBACK_MS, PREWARM_RETRY_POLL_MS, PREWARM_STABILIZE_DELAY_MS,
@@ -28,4 +25,7 @@ pub use state::{
     ImmersiveItemPayload, PublishSceneDraft, STARTER_THREE_SCENE_TEMPLATE, SceneInputField,
     ScenesWorkspaceState, TelemetryDisplayFingerprint, displayed_fps_bucket,
 };
-pub use workspace::{ScenesWorkspace, ScenesWorkspaceEvent};
+pub use workspace::{
+    ScenesWorkspace, ScenesWorkspaceEvent, encode_bgra_snapshot_to_poster_jpeg,
+    parse_scene_bridge_event_json,
+};

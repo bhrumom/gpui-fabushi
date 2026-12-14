@@ -6180,23 +6180,29 @@ impl Render for AppShell {
                         || r.language_id != lang
                 };
                 if needs_update {
-                    sw.update(cx, |w, wcx| {
-                        w.set_authenticated(is_authed);
-                        if w.palette != pal {
-                            w.set_palette(pal, wcx);
-                        }
-                        if w.language_id != lang {
-                            w.set_language(lang, wcx);
-                        }
-                        w.set_externally_occluded(occluded, false, wcx);
+                    let weak_sw = sw.downgrade();
+                    window.defer(cx, move |_win, app| {
+                        let _ = weak_sw.update(app, |w, wcx| {
+                            w.set_authenticated(is_authed);
+                            if w.palette != pal {
+                                w.set_palette(pal, wcx);
+                            }
+                            if w.language_id != lang {
+                                w.set_language(lang, wcx);
+                            }
+                            w.set_externally_occluded(occluded, false, wcx);
+                        });
                     });
                 }
             } else {
                 let needs_hide = !sw.read(cx).externally_occluded;
                 if needs_hide {
-                    sw.update(cx, |w, wcx| {
-                        w.set_externally_occluded(true, false, wcx);
-                        w.hide_native_surfaces(wcx);
+                    let weak_sw = sw.downgrade();
+                    window.defer(cx, move |_win, app| {
+                        let _ = weak_sw.update(app, |w, wcx| {
+                            w.set_externally_occluded(true, false, wcx);
+                            w.hide_native_surfaces(wcx);
+                        });
                     });
                 }
             }

@@ -663,8 +663,11 @@ fn game_key_protection_controls_keycap_extraction_and_perf_tier_params() {
     assert_eq!(ScenePerfTier::Turbo.next_cycle(), ScenePerfTier::Extreme);
     assert_eq!(ScenePerfTier::Extreme.next_cycle(), ScenePerfTier::Crisp);
     assert_eq!(ScenePerfTier::Crisp.next_cycle(), ScenePerfTier::Auto);
+    assert!(ScenePerfTier::Auto.localized_label("zh-CN").contains("流畅"));
+    assert!(ScenePerfTier::Turbo.localized_label("zh-CN").contains("极速"));
+    assert!(ScenePerfTier::Crisp.localized_label("zh-CN").contains("原画"));
     assert!(ScenePerfTier::Extreme.localized_label("zh-CN").contains("极限锁帧"));
-    assert!(ScenePerfTier::Extreme.localized_label("en").contains("Extreme DRS"));
+    assert!(ScenePerfTier::Extreme.localized_label("en").contains("Extreme"));
 
     let url = append_loopback_runtime_params(
         "http://127.0.0.1:1234/s/tok/fapp/foo/?interaction=explore",
@@ -892,7 +895,7 @@ fn staggered_prewarm_cancellation_contract_b_js_and_cross_platform_presentation(
         NextSlotPrewarmStatus, PREWARM_STABILIZE_DELAY_MS,
     };
 
-    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 1200);
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 250);
     assert_eq!(NextSlotPrewarmStatus::default(), NextSlotPrewarmStatus::Idle);
     assert_ne!(SceneSlotPresentation::Active, SceneSlotPresentation::Prewarming);
     assert_ne!(SceneSlotPresentation::Prewarming, SceneSlotPresentation::Parked);
@@ -902,7 +905,7 @@ fn staggered_prewarm_cancellation_contract_b_js_and_cross_platform_presentation(
     let mut prewarm_ready_for_gen: Option<u64> = Some(prewarm_generation);
     assert_eq!(prewarm_ready_for_gen, Some(1));
     let timer1_gen = prewarm_generation;
-    // User swipes rapidly before 1200ms elapses -> cancel pending prewarm.
+    // User swipes rapidly before 250ms elapses -> cancel pending prewarm.
     prewarm_generation = prewarm_generation.wrapping_add(1);
     prewarm_ready_for_gen = None;
     let timer2_gen = prewarm_generation;
@@ -977,36 +980,30 @@ fn external_js_swipe_arms_trackpad_inertia_cooldown_preventing_double_jump() {
 }
 
 #[test]
-fn fps_gated_adaptive_prewarm_prevents_gpu_contention_and_avoids_deadlock() {
+fn fast_250ms_prewarm_eliminates_fps_deadlock_while_respecting_active_readiness_and_occlusion() {
     use gpui_telegram_desktop::views::scenes::{
         PREWARM_FPS_HEALTH_THRESHOLD, PREWARM_MAX_DEFER_FALLBACK_MS, PREWARM_STABILIZE_DELAY_MS,
         is_fps_gated_prewarm_eligible,
     };
 
-    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 1200);
-    assert_eq!(PREWARM_FPS_HEALTH_THRESHOLD, 42);
-    assert_eq!(PREWARM_MAX_DEFER_FALLBACK_MS, 2500);
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 250);
+    assert_eq!(PREWARM_FPS_HEALTH_THRESHOLD, 0);
+    assert_eq!(PREWARM_MAX_DEFER_FALLBACK_MS, 250);
 
-    // Never eligible before 1200ms settle window (prevents the 500ms shader-compile contention bug!).
+    // Never eligible before 250ms settle window.
     assert!(!is_fps_gated_prewarm_eligible(true, false, 0, Some(60)));
-    assert!(!is_fps_gated_prewarm_eligible(true, false, 500, Some(60)));
-    assert!(!is_fps_gated_prewarm_eligible(true, false, 1199, Some(60)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 120, Some(60)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 249, Some(60)));
 
-    // Never eligible when active slide is cold or occluded, even past 2500ms.
+    // Never eligible when active slide is cold or occluded, even well past 250ms.
     assert!(!is_fps_gated_prewarm_eligible(false, false, 5000, Some(60)));
     assert!(!is_fps_gated_prewarm_eligible(true, true, 5000, Some(60)));
 
-    // Between 1200ms and 2499ms: requires healthy active FPS (>= 42) or unreported (None).
-    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, Some(60)));
-    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, Some(42)));
-    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, None));
-    assert!(!is_fps_gated_prewarm_eligible(true, false, 1200, Some(41)));
-    assert!(!is_fps_gated_prewarm_eligible(true, false, 1800, Some(28)));
-    assert!(!is_fps_gated_prewarm_eligible(true, false, 2499, Some(30)));
-
-    // At >= 2500ms fallback: permits prewarm so slow scenes never permanently deadlock prewarm.
-    assert!(is_fps_gated_prewarm_eligible(true, false, 2500, Some(28)));
-    assert!(is_fps_gated_prewarm_eligible(true, false, 3000, Some(15)));
+    // At >= 250ms: immediately eligible regardless of active FPS (no 42 FPS / 2500ms stall!),
+    // because prewarmed neighbors render Frame 1 and immediately halt `rAF` at 0% GPU.
+    assert!(is_fps_gated_prewarm_eligible(true, false, 250, Some(60)));
+    assert!(is_fps_gated_prewarm_eligible(true, false, 250, Some(28)));
+    assert!(is_fps_gated_prewarm_eligible(true, false, 250, None));
 }
 
 #[test]
@@ -1072,30 +1069,36 @@ fn damped_spring_swipe_transition_runs_120hz_and_settles_to_zero_fps_idle() {
 }
 
 #[test]
-fn telemetry_display_fingerprint_suppresses_redundant_redraws_during_steady_playback() {
+fn telemetry_display_fingerprint_uses_coarse_5fps_buckets_and_suppresses_frame_ms_jitter() {
     use gpui_telegram_desktop::views::scenes::displayed_fps_bucket;
 
+    assert_eq!(displayed_fps_bucket(58), 60);
     assert_eq!(displayed_fps_bucket(59), 60);
     assert_eq!(displayed_fps_bucket(60), 60);
+    assert_eq!(displayed_fps_bucket(62), 60);
+    assert_eq!(displayed_fps_bucket(53), 55);
+    assert_eq!(displayed_fps_bucket(46), 45);
     assert_eq!(displayed_fps_bucket(15), 15);
+    assert_eq!(displayed_fps_bucket(7), 7);
 
     let mut state = ScenesWorkspaceState::new();
     state.scene_ready = true;
     state.live_fps = Some(60);
-    state.live_frame_ms = Some(16.4);
+    state.live_frame_ms = Some(16.2);
     state.live_drs_scale = Some(1.0);
     state.governor_active = true;
     state.apply_tour_state_event(Some(true), Some("playing"), Some(10.0), Some(60.0));
     let fp1 = state.telemetry_display_fingerprint();
 
-    // Minor steady-state jitter (59 FPS, 16.5ms, elapsed advancing) keeps identical fingerprint -> 0 redraws!
-    state.live_fps = Some(59);
-    state.live_frame_ms = Some(16.5);
+    // Steady-state jitter (58 FPS, 18.9ms frame_ms swing, elapsed advancing) keeps IDENTICAL
+    // fingerprint -> 0 redundant AppShell redraws!
+    state.live_fps = Some(58);
+    state.live_frame_ms = Some(18.9);
     state.apply_tour_state_event(Some(true), Some("playing"), Some(11.0), Some(60.0));
     let fp2 = state.telemetry_display_fingerprint();
     assert_eq!(fp1, fp2);
 
-    // Real DRS adjustment or FPS drop changes fingerprint so HUD updates promptly.
+    // Genuine FPS bucket drop or DRS change updates fingerprint cleanly.
     state.live_fps = Some(46);
     state.live_drs_scale = Some(0.75);
     let fp3 = state.telemetry_display_fingerprint();
@@ -1108,82 +1111,97 @@ fn telemetry_display_fingerprint_suppresses_redundant_redraws_during_steady_play
 }
 
 #[test]
-fn native_world_stage_distills_renders_bgra_render_image_and_spacewarps_on_drag() {
-    use std::sync::Arc;
+fn atomic_feed_batch_coalescing_directional_lookahead_xpc_json_and_poster_cache_roundtrip() {
+    use fabushi_harness::scenes::{SceneBridgeEventKind, ScenePosterCache};
+    use gpui_telegram_desktop::views::scenes::{
+        encode_bgra_snapshot_to_poster_jpeg, parse_scene_bridge_event_json,
+    };
 
-    use fabushi_harness::world_engine::mmap_store::WorldEngineStore;
-    use gpui_telegram_desktop::views::scenes::{NativeWorldStage, STARTER_THREE_SCENE_TEMPLATE};
+    // 1. Atomic batch feed update coalesces avatars, identities, plugins & external items cleanly
+    //    while preserving focused item and computing directional neighbors & poster targets.
+    let mut state = ScenesWorkspaceState::new();
+    let bot = sample_bot_author(4001, "Fabushi Studio", "@fabushi_studio");
+    let plugins = vec![
+        sample_ui_plugin_item("p1", "slide-1", "Slide 1", true, Some(1), InteractiveAssetKind::Scene3d, None),
+        sample_ui_plugin_item("p2", "slide-2", "Slide 2", true, Some(2), InteractiveAssetKind::Scene3d, None),
+        sample_ui_plugin_item("p3", "slide-3", "Slide 3", true, Some(3), InteractiveAssetKind::Scene3d, None),
+        sample_ui_plugin_item("p4", "world-slices-xxl", "世界切片 XXL", true, Some(4), InteractiveAssetKind::Scene3d, None),
+    ];
+    state.apply_feed_batch(
+        vec![bot.clone()],
+        vec![bot.clone()],
+        Some(&bot.actor_id),
+        plugins.clone(),
+        Vec::new(),
+    );
+    assert_eq!(state.visible_count(), 4);
+    assert!(state.focus_by_id_or_app_id("p2"));
+    assert_eq!(state.active_index, 1);
+
+    // Directional neighbor respects swipe direction (+1 -> p3, -1 -> p1).
+    assert_eq!(state.directional_neighbor_item(1).unwrap().id, "p3");
+    assert_eq!(state.directional_neighbor_item(-1).unwrap().id, "p1");
+    let poster_targets_fwd: Vec<String> = state
+        .poster_prefetch_targets(1)
+        .into_iter()
+        .map(|it| it.id)
+        .collect();
+    assert_eq!(poster_targets_fwd, vec!["p2", "p3", "p4", "p1"]);
+
+    // Re-applying batch preserves active focus on p2 without jumping back to index 0.
+    state.apply_feed_batch(
+        vec![bot.clone()],
+        vec![bot.clone()],
+        Some(&bot.actor_id),
+        plugins,
+        Vec::new(),
+    );
+    assert_eq!(state.active_item().unwrap().id, "p2");
+
+    // 2. Sub-ms XPC `WKScriptMessageHandler` (`fabushiScene`) JSON bridge parser parity.
+    let ev = parse_scene_bridge_event_json(
+        r#"{"slug":"world-slices-xxl","kind":"first_frame_ready","detail":"boot","fps":60,"dpr_scale":1.0,"capability":"interactive_3d","frame_ms":14.2,"drs_scale":1.0,"governor_active":true}"#,
+    )
+    .expect("valid XPC first_frame_ready payload");
+    assert_eq!(ev.slug, "world-slices-xxl");
+    assert_eq!(ev.kind, SceneBridgeEventKind::FirstFrameReady);
+    assert_eq!(ev.fps, Some(60));
+    assert_eq!(ev.capability.as_deref(), Some("interactive_3d"));
+    assert!(parse_scene_bridge_event_json(r#"{"slug":"x","kind":"unknown_event"}"#).is_none());
+
+    // 3. Off-thread BGRA8 -> JPEG poster encoder & lazy `ScenePosterCache` RAM/disk roundtrip.
+    let w = 64u32;
+    let h = 36u32;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px[0] = 220; // B
+        px[1] = 120; // G
+        px[2] = 40; // R
+        px[3] = 255; // A
+    }
+    let jpeg = encode_bgra_snapshot_to_poster_jpeg(w, h, bgra).expect("encode JPEG poster");
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]), "encoded poster must be valid JPEG");
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "fabushi-native-stage-test-{}",
+        "fabushi-poster-cache-desktop-test-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    let store = Arc::new(WorldEngineStore::open_at(&tmp_dir).expect("open temp world store"));
+    let cache = ScenePosterCache::new_at(&tmp_dir, 4 * 1024 * 1024, 16 * 1024 * 1024);
+    let key = state.active_item().unwrap().poster_cache_key();
+    assert!(!cache.has_ram(&key));
+    cache.put_poster_jpeg(&key, jpeg.clone());
+    assert!(cache.has_ram(&key));
+    assert_eq!(cache.get_ram(&key).unwrap().as_slice(), jpeg.as_slice());
 
-    let mut draft = PublishSceneDraft::default();
-    draft.load_starter_template();
-    draft.html_bundle = STARTER_THREE_SCENE_TEMPLATE.to_string();
-    let pkg_input = draft
-        .build_interactive_package_input("Test Creator")
-        .expect("package input");
-    let built = fabushi_harness::apps::build_interactive_fapp_package(&pkg_input)
-        .expect("build starter fapp");
-
-    let mut stage = NativeWorldStage::new_with_store(Some(Arc::clone(&store)));
-    assert!(stage.set_viewport_size(1280.0, 720.0));
-    let (rw, rh) = stage.render_dimensions();
-    assert!(rw >= 240 && rw <= 768 && rw % 2 == 0);
-    assert!(rh >= 160 && rh <= 480 && rh % 2 == 0);
-
-    // 1. Distill & render first live Core frame into a zero-copy GPUI RenderImage.
-    let first = stage
-        .open_for_fapp_bytes("item-native-1", &built.fapp_bytes)
-        .expect("open native session from fapp bytes");
-    assert!(stage.is_loaded_for("item-native-1"));
-    assert!(stage.current_image().is_some());
-    assert_eq!(first.width, rw);
-    assert_eq!(first.height, rh);
-    assert!(!first.is_spacewarped);
-    assert!(first.total_splats > 0);
-    assert!(stage.should_keep_ticking(false, false));
-    assert!(!stage.should_keep_ticking(true, false));
-    assert!(!stage.should_keep_ticking(false, true));
-
-    // 2. Pointer orbit drag immediately synthesizes a 120Hz Spacewarp Depth-Warp frame.
-    stage.handle_pointer_down(200.0, 150.0, false);
-    assert!(!stage.is_auto_tour());
-    assert!(stage.is_dragging());
-    let warped = stage
-        .handle_pointer_move(236.0, 134.0)
-        .expect("spacewarp frame on pointer drag");
-    assert!(warped.is_spacewarped);
-    assert!(warped.frame_id > first.frame_id);
-    assert!(stage.current_image().is_some());
-
-    // 3. Releasing drag resolves a crisp Core frame and settles to 0-FPS idle while resting.
-    let settled = stage
-        .handle_pointer_up()
-        .expect("core refresh on pointer up");
-    assert!(!settled.is_spacewarped);
-    assert!(!stage.is_dragging());
-    assert!(!stage.should_keep_ticking(false, false));
-
-    // 4. Wheel zoom triggers instant Spacewarp; camera reset restores auto-tour ticking.
-    let zoomed = stage
-        .handle_zoom_wheel(1.5)
-        .expect("spacewarp frame on zoom");
-    assert!(zoomed.is_spacewarped);
-    let reset = stage.reset_camera().expect("core frame on camera reset");
-    assert!(!reset.is_spacewarped);
-    assert!(stage.is_auto_tour());
-    assert!(stage.should_keep_ticking(false, false));
-
-    // 5. Clean teardown releases state cleanly.
-    stage.clear();
-    assert!(stage.current_image().is_none());
-    assert!(!stage.should_keep_ticking(false, false));
-
+    // Fresh cache instance loads persisted JPEG cleanly from disk via `load_or_read_disk`.
+    let cold_cache = ScenePosterCache::new_at(&tmp_dir, 4 * 1024 * 1024, 16 * 1024 * 1024);
+    assert!(!cold_cache.has_ram(&key));
+    let from_disk = cold_cache
+        .load_or_read_disk(&key)
+        .expect("reload poster from disk");
+    assert_eq!(from_disk.as_slice(), jpeg.as_slice());
+    assert!(cold_cache.has_ram(&key));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 

@@ -177,7 +177,13 @@ impl AppShell {
         }
 
         let fapp_host = self.ensure_fapp_host();
-        let installed_fapps = fapp_host.list_installed();
+        let installed_fapps = if !self.miniapps.fapp_installed_records.is_empty() {
+            self.miniapps.fapp_installed_records.clone()
+        } else {
+            let loaded = fapp_host.list_installed();
+            self.miniapps.fapp_installed_records = loaded.clone();
+            loaded
+        };
         let installed_hosted = fapp_host.list_hosted_installed_records();
         let remote_catalog = self.content_hub.read(cx).remote_fapp_catalog.clone();
 
@@ -835,6 +841,14 @@ impl AppShell {
                             srv.set_remote_fapp_archive_fetcher(Some(Arc::clone(&archive_fetcher)));
                             srv.set_ram_verification_policy(verification_policy.clone());
 
+                            let estimated_file_count = if archive_size_bytes.is_some() {
+                                None
+                            } else {
+                                // Every valid `.fapp` bundle packs manifest.json, integrity.sha256,
+                                // signature.ed25519, and ui/web/index.html (>= 4 files), so single-RTT
+                                // archive hydration should be preferred when size_bytes isn't reported.
+                                Some(4)
+                            };
                             let hydrate_res = srv
                                 .hydrate_remote_fapp(
                                     fabushi_harness::scenes::RemoteFappMountRequest {
@@ -842,7 +856,7 @@ impl AppShell {
                                         version: ver_bg.clone(),
                                         slug: catalog_slug,
                                         package_sha256: expected_sha256.unwrap_or_default(),
-                                        file_count: None,
+                                        file_count: estimated_file_count,
                                         archive_size_bytes,
                                         manifest: catalog_manifest,
                                         interactive: catalog_interactive,
@@ -971,7 +985,9 @@ impl AppShell {
         let clean_id = app_id.trim().to_string();
         if !is_valid_app_id(&clean_id) {
             if let Some(sw) = self.scenes_workspace.clone() {
-                sw.update(cx, |w, wcx| w.on_plugin_cover_loaded(&item_id, None, true, wcx));
+                sw.update(cx, |w, wcx| {
+                    w.on_plugin_cover_loaded(&item_id, None, None, true, wcx)
+                });
             }
             return;
         }
@@ -984,7 +1000,9 @@ impl AppShell {
             .to_string();
         if base_url.is_empty() {
             if let Some(sw) = self.scenes_workspace.clone() {
-                sw.update(cx, |w, wcx| w.on_plugin_cover_loaded(&item_id, None, false, wcx));
+                sw.update(cx, |w, wcx| {
+                    w.on_plugin_cover_loaded(&item_id, None, None, false, wcx)
+                });
             }
             return;
         }
@@ -993,32 +1011,35 @@ impl AppShell {
         let handle = resolve_browser_tokio_handle(None);
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let fetch_res: Result<(Option<Arc<RenderImage>>, bool), tokio::task::JoinError> = handle
+            let fetch_res: Result<
+                (Option<Arc<RenderImage>>, Option<Arc<Vec<u8>>>, bool),
+                tokio::task::JoinError,
+            > = handle
                 .spawn(async move {
                     let Ok(_permit) = Arc::clone(cloud_cover_semaphore()).acquire_owned().await else {
-                        return (None, false);
+                        return (None, None, false);
                     };
                     let mut req = cloud_cover_http_client().get(&url);
                     if let Some(ref tok) = token {
                         req = req.bearer_auth(tok);
                     }
                     let Ok(mut resp) = req.send().await else {
-                        return (None, false);
+                        return (None, None, false);
                     };
                     let status = resp.status();
                     if status == reqwest::StatusCode::NOT_FOUND
                         || status == reqwest::StatusCode::GONE
                     {
-                        return (None, true);
+                        return (None, None, true);
                     }
                     if !status.is_success() {
-                        return (None, false);
+                        return (None, None, false);
                     }
                     if resp
                         .content_length()
                         .is_some_and(|n| n > MAX_REMOTE_COVER_BYTES as u64)
                     {
-                        return (None, true);
+                        return (None, None, true);
                     }
                     let mut bytes = Vec::with_capacity(
                         resp.content_length()
@@ -1028,28 +1049,31 @@ impl AppShell {
                     );
                     while let Ok(Some(chunk)) = resp.chunk().await {
                         if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_COVER_BYTES {
-                            return (None, true);
+                            return (None, None, true);
                         }
                         bytes.extend_from_slice(&chunk);
                     }
                     if bytes.is_empty() {
-                        return (None, true);
+                        return (None, None, true);
                     }
+                    let raw_arc = Arc::new(bytes);
+                    let raw_for_decode = Arc::clone(&raw_arc);
                     let decoded = tokio::task::spawn_blocking(move || {
-                        decode_image_bytes_to_render_image(&bytes)
+                        decode_image_bytes_to_render_image(&raw_for_decode)
                     })
                     .await
                     .ok()
                     .flatten();
-                    (decoded, true)
+                    let raw_opt = decoded.is_some().then_some(raw_arc);
+                    (decoded, raw_opt, true)
                 })
                 .await;
 
-            let (decoded, cache_result) = fetch_res.unwrap_or((None, false));
+            let (decoded, raw_bytes, cache_result) = fetch_res.unwrap_or((None, None, false));
             let _ = weak.update(app, |shell, cx| {
                 if let Some(sw) = shell.scenes_workspace.clone() {
                     sw.update(cx, |w, wcx| {
-                        w.on_plugin_cover_loaded(&item_id, decoded, cache_result, wcx);
+                        w.on_plugin_cover_loaded(&item_id, decoded, raw_bytes, cache_result, wcx);
                     });
                 }
             });

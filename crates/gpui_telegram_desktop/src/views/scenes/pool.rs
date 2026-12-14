@@ -7,24 +7,24 @@ use std::time::Instant;
 pub const MAX_LIVE_POOL_SLOTS: usize = 3;
 
 /// Base stabilization window (ms) after active slide `N` reaches True Visual Ready before
-/// considering neighbor `N+1` prewarming, ensuring active WebGL shader compilation + WebAudio
-/// get 100% GPU/CPU during boot and swipes without contention.
-pub const PREWARM_STABILIZE_DELAY_MS: u64 = 1200;
+/// starting directional neighbor (`N + dir`) single-frame GPU prewarm. Once the neighbor renders
+/// Frame 1 it immediately self-pauses `rAF` at 0% GPU while retaining compiled VRAM state.
+pub const PREWARM_STABILIZE_DELAY_MS: u64 = 250;
 
-/// Minimum active slide FPS required between `PREWARM_STABILIZE_DELAY_MS` (1.2s) and
-/// `PREWARM_MAX_DEFER_FALLBACK_MS` (2.5s) before allowing `N+1` background GPU prewarming.
-pub const PREWARM_FPS_HEALTH_THRESHOLD: u32 = 42;
+/// Legacy compatibility constant (retained for API stability; v2.65.0 prewarm no longer stalls
+/// behind a 42 FPS / 2500ms gate because prewarmed neighbors self-pause after Frame 1).
+pub const PREWARM_FPS_HEALTH_THRESHOLD: u32 = 0;
 
-/// Maximum deferral window (ms) after active slide `N` reaches True Visual Ready before allowing
-/// `N+1` prewarm even on heavy/slow scenes so neighbor prewarm never deadlocks permanently.
-pub const PREWARM_MAX_DEFER_FALLBACK_MS: u64 = 2500;
+/// Maximum deferral window (ms) matching [`PREWARM_STABILIZE_DELAY_MS`] so heavy scenes never
+/// suffer 0% neighbor prewarm hit rates during normal browsing.
+pub const PREWARM_MAX_DEFER_FALLBACK_MS: u64 = PREWARM_STABILIZE_DELAY_MS;
 
-/// Re-check interval (ms) when active slide FPS is below `PREWARM_FPS_HEALTH_THRESHOLD` between
-/// 1.2s and 2.5s after visual ready.
-pub const PREWARM_RETRY_POLL_MS: u64 = 350;
+/// Re-check interval (ms) retained for API compatibility.
+pub const PREWARM_RETRY_POLL_MS: u64 = 120;
 
 /// Duration (ms) of the TikTok-grade 120Hz damped-spring vertical swipe transition before settling
-/// strictly to 0-FPS idle.
+/// strictly to 0-FPS idle (used on Linux/Windows CEF; macOS runs hardware `CASpringAnimation` in
+/// `MacSceneDeck` at 120Hz with zero GPUI re-renders).
 pub const SWIPE_TRANSITION_DURATION_MS: u64 = 180;
 
 /// Target frame interval (ms) during an active 180ms swipe transition (~120Hz cadence).
@@ -36,25 +36,22 @@ pub const SWIPE_WHEEL_THRESHOLD_PX: f32 = 40.0;
 /// Minimum quiet gap (ms) after which a trackpad momentum gesture is considered finished.
 pub const SWIPE_INERTIA_GAP_RESET_MS: u128 = 150;
 
-/// Honest pre-warm lifecycle state of the upcoming (`N+1`) slide for top-bar UI telemetry.
+/// Honest pre-warm lifecycle state of the upcoming (`N + dir`) slide for top-bar UI telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NextSlotPrewarmStatus {
-    /// Stagger delay has not elapsed yet or `N+1` is not eligible for live prewarming.
+    /// Stagger delay has not elapsed yet or `N + dir` is not eligible for live prewarming.
     #[default]
     Idle,
-    /// `N+1` is actively rendering invisibly in `Prewarming` presentation toward True Visual Ready.
+    /// `N + dir` is actively rendering invisibly in `Prewarming` presentation toward Frame 1.
     Prewarming,
-    /// `N+1` reached True Visual Ready (`FirstFrameReady`) and is parked at 0% GPU/audio.
+    /// `N + dir` reached True Visual Ready (`FirstFrameReady`) and is parked at 0% GPU/audio.
     Ready,
 }
 
-/// Evaluates whether neighbor `N+1` prewarming is permitted without stealing GPU cycles from the
-/// active slide `N`:
+/// Evaluates whether directional neighbor (`N + dir`) prewarming is permitted:
 /// - Never prewarms while `N` is cold or occluded.
-/// - Always holds off for at least [`PREWARM_STABILIZE_DELAY_MS`] (1200ms).
-/// - Between 1200ms and [`PREWARM_MAX_DEFER_FALLBACK_MS`] (2500ms), requires healthy active FPS
-///   (`live_fps.is_none_or(|f| f >= PREWARM_FPS_HEALTH_THRESHOLD)`).
-/// - After 2500ms, permits prewarm as a bounded fallback so slow scenes never deadlock prewarm.
+/// - Holds off for [`PREWARM_STABILIZE_DELAY_MS`] (250ms) so active slide `N`'s first few frames
+///   settle cleanly, then immediately prewarms `N + dir` (which halts `rAF` at 0% GPU on Frame 1).
 #[inline]
 pub const fn is_fps_gated_prewarm_eligible(
     active_warm_ready: bool,
@@ -62,19 +59,8 @@ pub const fn is_fps_gated_prewarm_eligible(
     elapsed_since_ready_ms: u64,
     live_fps: Option<u32>,
 ) -> bool {
-    if !active_warm_ready || stage_occluded {
-        return false;
-    }
-    if elapsed_since_ready_ms < PREWARM_STABILIZE_DELAY_MS {
-        return false;
-    }
-    if elapsed_since_ready_ms >= PREWARM_MAX_DEFER_FALLBACK_MS {
-        return true;
-    }
-    match live_fps {
-        None => true,
-        Some(fps) => fps >= PREWARM_FPS_HEALTH_THRESHOLD,
-    }
+    let _ = live_fps;
+    active_warm_ready && !stage_occluded && elapsed_since_ready_ms >= PREWARM_STABILIZE_DELAY_MS
 }
 
 /// Returns `true` ONLY when `WkWebViewEvent::LoadingChanged { is_loading: false }` may mark a
@@ -94,18 +80,18 @@ pub fn should_reload_slot_on_plugin_installed(slot_warm_ready: bool, slot_url: &
     !slot_warm_ready && slot_url.trim().is_empty()
 }
 
-/// Performance / WebGL2 Governor tier passed to the loopback scene runtime
+/// Performance / Static-at-Boot AOT WebGL2 Turbo Governor tier passed to the loopback runtime
 /// (`?dpr=auto|turbo|extreme|crisp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ScenePerfTier {
-    /// Default smart WebGL2 Governor (`1.5x` cap, PID DRS, shadow clamp, no preserveDrawingBuffer).
+    /// Default smart static-at-boot AOT profile (`1.0x` heavy / `1.25x` medium / `1.5x` light).
     #[default]
     Auto,
-    /// High FPS (`1.0x` DPR cap, 4x lower WebGL fragment shader load on Retina displays).
+    /// High FPS static-at-boot profile (`0.85x–1.0x` DPR cap, 1024 shadow cap, 0x MSAA).
     Turbo,
-    /// Extreme 60–120 FPS lock (aggressive PID DRS `0.55x–1.0x`, 1024 shadow clamp, 0x MSAA, shader cap).
+    /// Extreme FPS lock static-at-boot profile (`0.75x–0.9x` DPR cap, 512 shadow cap, 0x MSAA).
     Extreme,
-    /// Native Retina clarity (`devicePixelRatio` uncapped, shader governor bypassed).
+    /// Native Retina clarity (`devicePixelRatio` uncapped, creation-time downgrades bypassed).
     Crisp,
 }
 
@@ -131,14 +117,14 @@ impl ScenePerfTier {
     pub fn localized_label(self, lang: &str) -> &'static str {
         let is_zh = lang.starts_with("zh");
         match (self, is_zh) {
-            (Self::Auto, true) => "⚡ 流畅 1.5x",
-            (Self::Auto, false) => "⚡ Auto 1.5x",
-            (Self::Turbo, true) => "🚀 极速 1x",
-            (Self::Turbo, false) => "🚀 Turbo 1x",
+            (Self::Auto, true) => "⚡ 流畅",
+            (Self::Auto, false) => "⚡ Smooth",
+            (Self::Turbo, true) => "🚀 极速",
+            (Self::Turbo, false) => "🚀 Turbo",
             (Self::Extreme, true) => "🔥 极限锁帧",
-            (Self::Extreme, false) => "🔥 Extreme DRS",
-            (Self::Crisp, true) => "✨ 高清 2x",
-            (Self::Crisp, false) => "✨ Crisp 2x",
+            (Self::Extreme, false) => "🔥 Extreme",
+            (Self::Crisp, true) => "✨ 原画",
+            (Self::Crisp, false) => "✨ Native",
         }
     }
 }

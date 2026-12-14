@@ -75,6 +75,13 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   }
 
   function postBridgeEvent(payload) {
+    try {
+      const mh = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.fabushiScene;
+      if (mh && typeof mh.postMessage === 'function') {
+        mh.postMessage(JSON.stringify(payload));
+        return;
+      }
+    } catch (_) {}
     if (!EVENTS_URL) return;
     try {
       fetch(EVENTS_URL, {
@@ -125,14 +132,12 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     const drsScale = (gs && typeof gs.drsScale === 'number') ? gs.drsScale : null;
     const govActive = !!(gs && gs.active);
     const fpsBucket = typeof fps === 'number' ? Math.round(fps / 5) * 5 : 0;
-    const drsBucket = typeof drsScale === 'number' ? Math.round(drsScale * 20) : 0;
-    const msBucket = typeof frameMs === 'number' ? Math.round(frameMs / 2) * 2 : 0;
     const elapsedVal = (tourSupported && typeof tourElapsedSecs === 'number' && isFinite(tourElapsedSecs))
       ? Math.round(Math.max(0, tourElapsedSecs) * 10) / 10 : null;
     const durationVal = (typeof tourDurationSecs === 'number' && isFinite(tourDurationSecs) && tourDurationSecs > 0)
       ? Math.round(tourDurationSecs * 10) / 10 : null;
     const stateKey = String(tourSupported) + '|' + tourState + '|' + String(muted) + '|' + String(suspended) + '|' + String(dpr) + '|' + String(govActive);
-    const fullKey = stateKey + '|' + String(fpsBucket) + '|' + String(drsBucket) + '|' + String(msBucket);
+    const fullKey = stateKey + '|' + String(fpsBucket);
     if (!force) {
       if (fullKey === lastEmittedKey) return;
       if (stateKey === lastEmittedStateKey && (now - lastFpsEmitMs) < 2500) return;
@@ -647,9 +652,9 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
       else if (cmd === 'evict') releaseWebGlStage();
       else if (cmd === 'dpr_auto' || cmd === 'dpr_crisp' || cmd === 'dpr_turbo' || cmd === 'dpr_extreme') { if (SHIM) SHIM.setDprMode(cmd.slice(4)); emitTourState(true); }
       else if (cmd.startsWith('set_dpr:')) { if (SHIM) SHIM.setDprMode(cmd.slice(8)); emitTourState(true); }
-      else if (cmd === 'pause') { if (vid) { vid.pause(); return; } if (tourSupported) { invokeTourPause(); return; } if (SHIM) SHIM.freezeRaf(true); dispatchSceneKey(' ', 'Space'); }
-      else if (cmd === 'resume' || cmd === 'play') { if (vid) { vid.play().catch(function() {}); return; } if (tourSupported) { invokeTourResume(); return; } if (SHIM) SHIM.freezeRaf(false); dispatchSceneKey(' ', 'Space'); }
-      else if (cmd === 'toggle_pause') { if (vid) { if (vid.paused) vid.play().catch(function() {}); else vid.pause(); return; } if (tourSupported) { if (tourState === 'playing') invokeTourPause(); else invokeTourResume(); return; } if (SHIM) SHIM.freezeRaf(!SHIM.isRafFrozen()); dispatchSceneKey(' ', 'Space'); }
+      else if (cmd === 'pause') { if (vid) { vid.pause(); return; } if (tourSupported) { invokeTourPause(); } if (SHIM) SHIM.freezeRaf(true); if (!tourSupported) dispatchSceneKey(' ', 'Space'); }
+      else if (cmd === 'resume' || cmd === 'play') { if (vid) { vid.play().catch(function() {}); return; } if (SHIM) SHIM.freezeRaf(false); if (tourSupported) { invokeTourResume(); return; } dispatchSceneKey(' ', 'Space'); }
+      else if (cmd === 'toggle_pause') { if (vid) { if (vid.paused) vid.play().catch(function() {}); else vid.pause(); return; } if (tourSupported) { if (tourState === 'playing') { invokeTourPause(); if (SHIM) SHIM.freezeRaf(true); } else { if (SHIM) SHIM.freezeRaf(false); invokeTourResume(); } return; } if (SHIM) SHIM.freezeRaf(!SHIM.isRafFrozen()); dispatchSceneKey(' ', 'Space'); }
       else if (cmd === 'restart' || cmd === 'replay') restartStage();
       else if (cmd === 'gesture') dispatchSceneKey('g', 'KeyG');
     }
@@ -667,8 +672,8 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     }
   }
 
-  // Deterministic True Visual-Ready Detector:
-  // 1) Module settle turn -> 2) window.ready/__ready/READY -> 3) loader overlays dismissed -> 4) 3 real post-ready rAFs.
+  // Deterministic Fast True Visual-Ready Detector:
+  // 1) Immediate microtask check -> 2) window.ready/__ready/READY -> 3) loader overlays dismissed -> 4) 1 real post-ready rAF.
   function getReadySignal() {
     if (window.ready && typeof window.ready.then === 'function') return { kind: 'promise', value: window.ready };
     if (window.ready === true || window.__ready === true || window.READY === true) return { kind: 'done' };
@@ -712,21 +717,21 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     const hardDeadline = rawNow() + 18000;
     let settled = false;
 
-    function commitThreePostReadyFrames(reason) {
+    function commitPostReadyFrame(reason) {
       if (settled || firstFrameEmitted) return;
       settled = true;
       if (SHIM && typeof SHIM.markVisualReady === 'function') SHIM.markVisualReady();
-      if (typeof rawRaf === 'function') rawRaf(function() { rawRaf(function() { rawRaf(function() { signalFirstFrameReady(reason); }); }); });
+      if (typeof rawRaf === 'function') rawRaf(function() { signalFirstFrameReady(reason); });
       else signalFirstFrameReady(reason);
     }
     function waitLoaderDismissThenPaint(reason) {
       if (settled || firstFrameEmitted) return;
-      if (!hasVisibleLoadingOverlay()) { commitThreePostReadyFrames(reason); return; }
+      if (!hasVisibleLoadingOverlay()) { commitPostReadyFrame(reason); return; }
       const poll = rawSetInterval(function() {
         if (settled || firstFrameEmitted) { rawClearInterval(poll); return; }
         if (!hasVisibleLoadingOverlay() || rawNow() >= hardDeadline) {
           rawClearInterval(poll);
-          commitThreePostReadyFrames(hasVisibleLoadingOverlay() ? 'loader_timeout' : reason);
+          commitPostReadyFrame(hasVisibleLoadingOverlay() ? 'loader_timeout' : reason);
         }
       }, 60);
     }
@@ -761,13 +766,9 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
         }
       }, 50);
     }
-    const kick = function() {
-      if (typeof rawRaf === 'function') rawRaf(function() { rawRaf(awaitReadyThenLoader); });
-      else rawSetTimeout(awaitReadyThenLoader, 32);
-    };
-    if (typeof queueMicrotask === 'function') queueMicrotask(kick);
-    else rawSetTimeout(kick, 0);
-    rawSetTimeout(function() { if (!firstFrameEmitted) commitThreePostReadyFrames('safety_timeout'); }, 18000);
+    if (typeof queueMicrotask === 'function') queueMicrotask(awaitReadyThenLoader);
+    else rawSetTimeout(awaitReadyThenLoader, 0);
+    rawSetTimeout(function() { if (!firstFrameEmitted) commitPostReadyFrame('safety_timeout'); }, 18000);
   }
 
   function onDomReady() {

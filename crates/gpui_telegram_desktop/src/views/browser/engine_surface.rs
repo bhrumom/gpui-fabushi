@@ -148,14 +148,20 @@ pub fn bgra_frame_into_render_image_with_surface(
     frame: BgraFrame,
     surface: Option<&TabSurfaceFrame>,
 ) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
-    if let Err(err) = validate_bgra_frame_len(frame.width, frame.height, frame.bgra.len()) {
+    let width = frame.width;
+    let height = frame.height;
+    if frame.bgra.is_empty() && frame.io_surface_ptr().is_some() {
+        if let Some(readback) = frame.readback_bgra_pixels() {
+            validate_bgra_frame_len(width, height, readback.len())?;
+            return bgra_bytes_to_render_image(width, height, readback);
+        }
+    }
+    if let Err(err) = validate_bgra_frame_len(width, height, frame.bgra.len()) {
         if let Some(sf) = surface {
             let _ = sf.recycle_frame(frame);
         }
         return Err(err);
     }
-    let width = frame.width;
-    let height = frame.height;
     let expected = frame.bgra.len();
     let bytes = match Arc::try_unwrap(frame.bgra) {
         Ok(vec) => vec,
@@ -187,6 +193,12 @@ pub fn bgra_frame_into_render_image(
 pub fn bgra_frame_to_render_image(
     frame: &BgraFrame,
 ) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
+    if frame.bgra.is_empty() && frame.io_surface_ptr().is_some() {
+        if let Some(readback) = frame.readback_bgra_pixels() {
+            validate_bgra_frame_len(frame.width, frame.height, readback.len())?;
+            return bgra_bytes_to_render_image(frame.width, frame.height, readback);
+        }
+    }
     validate_bgra_frame_len(frame.width, frame.height, frame.bgra.len())?;
     bgra_bytes_to_render_image(frame.width, frame.height, frame.bgra.as_ref().clone())
 }
@@ -752,6 +764,8 @@ struct CachedFrameKey {
     width: u32,
     height: u32,
     bgra_weak: Weak<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    io_surface_weak: Option<Weak<bot_browser::engine::frame::RetainedIoSurface>>,
 }
 
 impl CachedFrameKey {
@@ -762,22 +776,35 @@ impl CachedFrameKey {
             width: frame.width,
             height: frame.height,
             bgra_weak: Arc::downgrade(&frame.bgra),
+            #[cfg(target_os = "macos")]
+            io_surface_weak: frame.io_surface.as_ref().map(Arc::downgrade),
         }
     }
 
     fn matches_frame(&self, sf: &Arc<TabSurfaceFrame>, frame: &BgraFrame) -> bool {
-        self.surface_ptr == Arc::as_ptr(sf) as usize
-            && self.frame_id == frame.frame_id
-            && self.width == frame.width
-            && self.height == frame.height
-            && self.bgra_weak.strong_count() > 0
+        if self.surface_ptr != Arc::as_ptr(sf) as usize
+            || self.frame_id != frame.frame_id
+            || self.width != frame.width
+            || self.height != frame.height
+        {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if let (Some(ref cached_io), Some(ref frame_io)) =
+            (&self.io_surface_weak, &frame.io_surface)
+        {
+            return cached_io.strong_count() > 0
+                && std::ptr::eq(cached_io.as_ptr(), Arc::as_ptr(frame_io));
+        }
+        self.bgra_weak.strong_count() > 0
             && std::ptr::eq(self.bgra_weak.as_ptr(), Arc::as_ptr(&frame.bgra))
     }
 }
 
-/// Staged unrendered BGRA8 frame awaiting promotion to a GPUI [`RenderImage`] on the next vsync.
-/// Holding the raw [`BgraFrame`] until paint lets superseded frames recycle their 8–20 MB `Vec<u8>`
-/// straight back into [`TabSurfaceFrame`]'s bounded buffer pool instead of freeing every burst frame.
+/// Staged unrendered BGRA8 frame awaiting promotion to a GPUI [`RenderImage`] (or zero-copy macOS
+/// [`gpui::SurfaceSource`]) on the next vsync. Holding the raw [`BgraFrame`] until paint lets
+/// superseded frames recycle their 8–20 MB `Vec<u8>` straight back into [`TabSurfaceFrame`]'s
+/// bounded buffer pool instead of freeing every burst frame.
 type StagedBgraFrame = (Arc<TabSurfaceFrame>, u64, CachedFrameKey, BgraFrame);
 
 fn replace_staged_bgra_frame(
@@ -798,6 +825,11 @@ pub struct CefEngineSurface {
     surface_frame: Option<Arc<TabSurfaceFrame>>,
     pending_bgra_frame: Option<StagedBgraFrame>,
     rendered_frame: Option<Arc<RenderImage>>,
+    #[cfg(target_os = "macos")]
+    rendered_surface: Option<gpui::SurfaceSource>,
+    #[cfg(target_os = "macos")]
+    _rendered_io_surface: Option<Arc<bot_browser::engine::frame::RetainedIoSurface>>,
+    showing_previous_tab_frame: bool,
     cached_frame_key: Option<CachedFrameKey>,
     fallback_preview: Option<Arc<RenderImage>>,
     frame_pixel_size: Option<(u32, u32)>,
@@ -862,6 +894,12 @@ impl CefEngineSurface {
             if let Some(prev) = this.rendered_frame.take() {
                 crate::ui::drop_exclusive_image_app(cx, prev);
             }
+            #[cfg(target_os = "macos")]
+            {
+                this.rendered_surface = None;
+                this._rendered_io_surface = None;
+            }
+            this.showing_previous_tab_frame = false;
             this.cached_frame_key = None;
             this.fallback_preview = None;
         })
@@ -873,6 +911,11 @@ impl CefEngineSurface {
             surface_frame,
             pending_bgra_frame: None,
             rendered_frame: None,
+            #[cfg(target_os = "macos")]
+            rendered_surface: None,
+            #[cfg(target_os = "macos")]
+            _rendered_io_surface: None,
+            showing_previous_tab_frame: false,
             cached_frame_key: None,
             fallback_preview: None,
             frame_pixel_size: None,
@@ -915,6 +958,20 @@ impl CefEngineSurface {
         this
     }
 
+    #[inline]
+    fn has_displayed_frame(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.rendered_surface.is_some() {
+            return true;
+        }
+        self.rendered_frame.is_some()
+    }
+
+    #[inline]
+    fn has_current_tab_frame(&self) -> bool {
+        self.has_displayed_frame() && !self.showing_previous_tab_frame
+    }
+
     fn recycle_pending_frame(&mut self) {
         let _ = replace_staged_bgra_frame(&mut self.pending_bgra_frame, None);
     }
@@ -933,13 +990,13 @@ impl CefEngineSurface {
                 .as_ref()
                 .is_some_and(|cur| Arc::ptr_eq(cur, staged_sf));
             if same_surface
-                && (self.rendered_frame.is_none() || staged_gen > self.rendered_generation)
+                && (!self.has_current_tab_frame() || staged_gen > self.rendered_generation)
             {
                 return true;
             }
         }
         let Some(host_sf) = self.host.tab_surface(self.tab_id) else {
-            return self.surface_frame.is_some() && self.rendered_frame.is_some();
+            return self.surface_frame.is_some() && self.has_displayed_frame();
         };
         let same_surface = self
             .surface_frame
@@ -947,9 +1004,9 @@ impl CefEngineSurface {
             .is_some_and(|cur| Arc::ptr_eq(cur, &host_sf));
         let cur_gen = host_sf.generation();
         if cur_gen == 0 {
-            return !same_surface && self.rendered_frame.is_some();
+            return !same_surface && self.has_displayed_frame();
         }
-        if !same_surface || self.rendered_frame.is_none() {
+        if !same_surface || !self.has_current_tab_frame() {
             return true;
         }
         let latest_known_gen = self
@@ -1088,11 +1145,12 @@ impl CefEngineSurface {
                 self.surface_frame = Some(Arc::clone(latest));
                 self.rendered_generation = 0;
                 self.last_aspect_repair_at = None;
+                self.showing_previous_tab_frame = self.has_displayed_frame();
             }
             (Some(_), None) => {
                 self.recycle_pending_frame();
                 self.surface_frame = None;
-                return self.rendered_frame.is_some();
+                return self.has_displayed_frame();
             }
             (None, None) => return false,
         }
@@ -1105,7 +1163,7 @@ impl CefEngineSurface {
             .filter(|(s, _, _, _)| Arc::ptr_eq(s, &sf))
             .map(|(_, g, _, _)| *g)
             .unwrap_or(0);
-        let min_gen = if self.rendered_frame.is_some() {
+        let min_gen = if self.has_current_tab_frame() {
             self.rendered_generation.max(staged_gen)
         } else {
             staged_gen
@@ -1113,7 +1171,7 @@ impl CefEngineSurface {
         let Some((frame_gen, frame)) = sf.take_latest_if_newer(min_gen) else {
             return self.pending_bgra_frame.is_some();
         };
-        if self.rendered_frame.is_some()
+        if self.has_current_tab_frame()
             && self
                 .cached_frame_key
                 .as_ref()
@@ -1200,9 +1258,9 @@ impl CefEngineSurface {
                         let frame_ready = if this.visible && this.has_newer_surface_frame() {
                             if !state_changed && this.is_vsync_notify_pending() {
                                 false
-                            } else if this.rendered_frame.is_none() {
-                                // First frame: promote synchronously so `BrowserWorkspace`
-                                // observers see the initial tab preview immediately on `notify`.
+                            } else if !this.has_current_tab_frame() {
+                                // First frame (or first frame after tab switch): promote
+                                // synchronously so observers see the new tab immediately on notify.
                                 this.sync_latest_frame(cx)
                             } else {
                                 // Steady state: stage raw `BgraFrame` and convert once on vsync
@@ -1304,11 +1362,14 @@ impl CefEngineSurface {
         self.pending_resize_target = None;
         self.pressed_buttons_mask = 0;
         self.dismissed_download_banner = None;
-        if let Some(prev) = self.rendered_frame.take() {
-            crate::ui::drop_exclusive_image_app(cx, prev);
-        }
+        // Retain the previous displayed frame/surface across warm tab switches until the new tab
+        // delivers frame #1 (eliminating blank "Loading page..." flashes). Callers that want an
+        // explicit blank/cover state (e.g. cold slides) still invoke `clear_rendered_frame()`.
+        self.showing_previous_tab_frame = self.has_displayed_frame();
         self.cached_frame_key = None;
-        self.frame_pixel_size = None;
+        if !self.showing_previous_tab_frame {
+            self.frame_pixel_size = None;
+        }
         if self.visible && self.direct_game_input {
             self.sync_host_frame_rate();
         }
@@ -1408,6 +1469,12 @@ impl CefEngineSurface {
         if let Some(prev) = self.rendered_frame.take() {
             crate::ui::enqueue_evicted_render_image(prev);
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.rendered_surface = None;
+            self._rendered_io_surface = None;
+        }
+        self.showing_previous_tab_frame = false;
         if let Some(prev_fb) = self.fallback_preview.take() {
             crate::ui::enqueue_evicted_render_image(prev_fb);
         }
@@ -1433,6 +1500,13 @@ impl CefEngineSurface {
         self.rendered_frame.as_ref().or(self.fallback_preview.as_ref())
     }
 
+    /// Returns `true` when this surface currently has a live frame to display — either a
+    /// zero-copy macOS `IOSurface`/`CVPixelBuffer` (`rendered_surface`) or a CPU-uploaded
+    /// `RenderImage` (`rendered_frame`).
+    pub fn has_rendered_frame(&self) -> bool {
+        self.has_displayed_frame()
+    }
+
     pub fn frame_pixel_size(&self) -> Option<(u32, u32)> {
         self.frame_pixel_size
     }
@@ -1452,7 +1526,40 @@ impl CefEngineSurface {
         generation: u64,
         key: CachedFrameKey,
     ) -> Option<Arc<RenderImage>> {
+        #[cfg(target_os = "macos")]
+        {
+            self.rendered_surface = None;
+            self._rendered_io_surface = None;
+        }
         let prev = self.rendered_frame.replace(img);
+        self.showing_previous_tab_frame = false;
+        self.cached_frame_key = Some(key);
+        self.fallback_preview = None;
+        self.frame_pixel_size = Some(dims);
+        self.rendered_generation = generation;
+        if self.pending_resize_target.is_some()
+            && (*self.viewport_bounds.lock())
+                .is_some_and(|bounds| self.frame_matches_bounds_aspect(bounds))
+        {
+            self.pending_resize_target = None;
+            self.resize_watchdog_generation = self.resize_watchdog_generation.wrapping_add(1);
+        }
+        prev
+    }
+
+    #[cfg(target_os = "macos")]
+    fn install_rendered_surface(
+        &mut self,
+        surface_src: gpui::SurfaceSource,
+        io_surface: Arc<bot_browser::engine::frame::RetainedIoSurface>,
+        dims: (u32, u32),
+        generation: u64,
+        key: CachedFrameKey,
+    ) -> Option<Arc<RenderImage>> {
+        let prev = self.rendered_frame.take();
+        self.rendered_surface = Some(surface_src);
+        self._rendered_io_surface = Some(io_surface);
+        self.showing_previous_tab_frame = false;
         self.cached_frame_key = Some(key);
         self.fallback_preview = None;
         self.frame_pixel_size = Some(dims);
@@ -1474,23 +1581,32 @@ impl CefEngineSurface {
             (Some(cur), Some(latest)) if Arc::ptr_eq(cur, latest) => {}
             (_, Some(latest)) => {
                 // Tab surface was newly created or replaced by `respawn_tab` on the exact same
-                // `tab_id`: rebind immediately, recycle any staged buffer, and clear any stale
-                // previous frame so loading state and `missing_frame_kick` watchdog work cleanly.
+                // `tab_id`: rebind immediately, recycle any staged buffer, and retain the previous
+                // displayed frame until frame #1 arrives so warm switches never flash blank.
                 self.recycle_pending_frame();
                 self.surface_frame = Some(Arc::clone(latest));
                 self.rendered_generation = 0;
                 self.last_aspect_repair_at = None;
-                replaced_stale_frame = self.rendered_frame.take();
+                self.showing_previous_tab_frame = self.has_displayed_frame();
                 self.cached_frame_key = None;
-                self.frame_pixel_size = None;
+                if !self.showing_previous_tab_frame {
+                    self.frame_pixel_size = None;
+                }
             }
             (Some(_), None) => {
                 self.recycle_pending_frame();
                 self.surface_frame = None;
+                let had_displayed = self.has_displayed_frame();
                 replaced_stale_frame = self.rendered_frame.take();
+                #[cfg(target_os = "macos")]
+                {
+                    self.rendered_surface = None;
+                    self._rendered_io_surface = None;
+                }
+                self.showing_previous_tab_frame = false;
                 self.cached_frame_key = None;
                 self.frame_pixel_size = None;
-                return (replaced_stale_frame.is_some(), replaced_stale_frame);
+                return (had_displayed, replaced_stale_frame);
             }
             (None, None) => return (false, None),
         }
@@ -1503,7 +1619,7 @@ impl CefEngineSurface {
             .filter(|(s, _, _, _)| Arc::ptr_eq(s, &sf))
             .map(|(_, g, _, _)| *g)
             .unwrap_or(0);
-        let min_gen = if self.rendered_frame.is_some() {
+        let min_gen = if self.has_current_tab_frame() {
             self.rendered_generation.max(staged_gen)
         } else {
             staged_gen
@@ -1515,7 +1631,7 @@ impl CefEngineSurface {
             Some((generation, key, frame))
         } else if let Some((staged_sf, generation, key, frame)) = self.pending_bgra_frame.take() {
             if !Arc::ptr_eq(&staged_sf, &sf)
-                || (self.rendered_frame.is_some() && generation <= self.rendered_generation)
+                || (self.has_current_tab_frame() && generation <= self.rendered_generation)
             {
                 let _ = staged_sf.recycle_frame(frame);
                 None
@@ -1528,7 +1644,7 @@ impl CefEngineSurface {
         let Some((generation, key, frame)) = next_frame else {
             return (replaced_stale_frame.is_some(), replaced_stale_frame);
         };
-        if self.rendered_frame.is_some()
+        if self.has_current_tab_frame()
             && self
                 .cached_frame_key
                 .as_ref()
@@ -1537,6 +1653,28 @@ impl CefEngineSurface {
             let _ = sf.recycle_frame(frame);
             self.rendered_generation = generation;
             return (false, None);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(io_surf) = frame.io_surface.clone() {
+            if frame.width > 0 && frame.height > 0 {
+                if let Some(surface_src) =
+                    unsafe { gpui::SurfaceSource::from_iosurface_ptr(io_surf.as_ptr()) }
+                {
+                    let dims = (frame.width, frame.height);
+                    let _ = sf.recycle_arc_buffer(frame.bgra);
+                    return (
+                        true,
+                        self.install_rendered_surface(
+                            surface_src,
+                            io_surf,
+                            dims,
+                            generation,
+                            key,
+                        )
+                        .or(replaced_stale_frame),
+                    );
+                }
+            }
         }
         match bgra_frame_into_render_image_with_surface(frame, Some(&sf)) {
             Ok((img, dims)) => (
@@ -1548,10 +1686,10 @@ impl CefEngineSurface {
         }
     }
 
-    pub fn sync_latest_frame(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn sync_latest_frame(&mut self, _cx: &mut Context<Self>) -> bool {
         let (updated, prev) = self.sync_latest_frame_inner();
         if let Some(prev) = prev {
-            crate::ui::drop_exclusive_image_app(cx, prev);
+            crate::ui::enqueue_evicted_render_image(prev);
         }
         updated
     }
@@ -1571,7 +1709,7 @@ impl CefEngineSurface {
     }
 
     fn frame_converged_for_bounds(&self, bounds: Bounds<Pixels>) -> bool {
-        self.rendered_frame.is_some()
+        self.has_current_tab_frame()
             && self.frame_pixel_size.is_some()
             && self.frame_matches_bounds_aspect(bounds)
     }
@@ -1739,13 +1877,13 @@ impl CefEngineSurface {
             let is_plain_adaptive = tab_snap.as_ref().is_some_and(|t| t.device.is_none());
             if is_plain_adaptive {
                 let aspect_drifted = !self.frame_converged_for_bounds(bounds)
-                    && (self.rendered_frame.is_some() || self.fallback_preview.is_some());
+                    && (self.has_displayed_frame() || self.fallback_preview.is_some());
                 let vp_drifted = tab_snap.as_ref().is_some_and(|t| {
                     (t.viewport_pt.0 - w as f32).abs() > 2.0
                         || (t.viewport_pt.1 - h as f32).abs() > 2.0
                 });
                 let missing_frame_kick =
-                    self.rendered_frame.is_none() && tab_snap.as_ref().is_some_and(|t| !t.loading);
+                    !self.has_current_tab_frame() && tab_snap.as_ref().is_some_and(|t| !t.loading);
                 let min_interval = if aspect_drifted || vp_drifted {
                     Duration::from_millis(350)
                 } else {
@@ -4448,7 +4586,7 @@ impl Render for CefEngineSurface {
             | EngineStatus::Unsupported => {
                 return self.render_engine_status_view(status, cx);
             }
-            EngineStatus::Connecting if self.rendered_frame.is_none() => {
+            EngineStatus::Connecting if !self.has_displayed_frame() => {
                 return self.render_engine_status_view(status, cx);
             }
             EngineStatus::Unchecked
@@ -4471,15 +4609,39 @@ impl Render for CefEngineSurface {
         let disable_press_and_hold = self.direct_game_input;
         let scale_factor = window.scale_factor();
 
-        let rendered_opt = self.rendered_frame.clone();
         let fallback_opt = self.fallback_preview.clone();
         let last_bounds = *self.viewport_bounds.lock();
         let fit_mode = match last_bounds {
             Some(bounds) if !self.frame_matches_bounds_aspect(bounds) => ObjectFit::Contain,
             _ => ObjectFit::Fill,
         };
+        let effective_fit = if device.is_some() {
+            ObjectFit::Fill
+        } else {
+            fit_mode
+        };
+        let active_frame_elem: Option<AnyElement> = {
+            #[cfg(target_os = "macos")]
+            let mac_surface_elem = self.rendered_surface.clone().map(|surface_src| {
+                gpui::surface(surface_src)
+                    .size_full()
+                    .object_fit(effective_fit)
+                    .into_any_element()
+            });
+            #[cfg(not(target_os = "macos"))]
+            let mac_surface_elem: Option<AnyElement> = None;
 
-        let page_content: AnyElement = if let Some(render_img) = rendered_opt {
+            mac_surface_elem.or_else(|| {
+                self.rendered_frame.clone().map(|render_img| {
+                    img(render_img)
+                        .size_full()
+                        .object_fit(effective_fit)
+                        .into_any_element()
+                })
+            })
+        };
+
+        let page_content: AnyElement = if let Some(frame_elem) = active_frame_elem {
             if let Some(ref dev) = device {
                 let (aw, ah) = last_bounds
                     .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
@@ -4505,18 +4667,11 @@ impl Render for CefEngineSurface {
                             .border_color(ob.border_strong_hairline())
                             .shadow_lg()
                             .bg(rgb(0xffffff))
-                            .child(
-                                img(render_img)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Fill),
-                            ),
+                            .child(frame_elem),
                     )
                     .into_any_element()
             } else {
-                img(render_img)
-                    .size_full()
-                    .object_fit(fit_mode)
-                    .into_any_element()
+                frame_elem
             }
         } else if let Some(fallback_img) = fallback_opt {
             img(fallback_img)
@@ -5169,6 +5324,7 @@ impl Render for CefEngineSurface {
                 }
                 let mods = gpui_modifiers_to_cef_bits(ev.modifiers);
                 this.host.send_wheel(this.tab_id, x, y, dx, dy, mods);
+                cx.stop_propagation();
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if !this.interactive_enabled {
@@ -5383,6 +5539,8 @@ mod download_ui_helper_tests {
             width: 4,
             height: 3,
             bgra: Arc::new(vec![0x55u8; 4 * 3 * 4]),
+            #[cfg(target_os = "macos")]
+            io_surface: None,
             captured_at: Instant::now(),
         };
         let key = CachedFrameKey::from_surface_frame(&sf, &sole);
@@ -5414,6 +5572,8 @@ mod download_ui_helper_tests {
             width: 4,
             height: 3,
             bgra: Arc::new(vec![0x55u8; 4 * 3 * 4]),
+            #[cfg(target_os = "macos")]
+            io_surface: None,
             captured_at: Instant::now(),
         };
         assert!(!key.matches_frame(&sf, &fresh));
@@ -5424,6 +5584,8 @@ mod download_ui_helper_tests {
             width: 0,
             height: 4,
             bgra: Arc::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            io_surface: None,
             captured_at: Instant::now(),
         };
         assert!(bgra_frame_into_render_image(bad_dims).is_err());
@@ -5433,6 +5595,8 @@ mod download_ui_helper_tests {
             width: 4,
             height: 4,
             bgra: Arc::new(vec![0u8; 8]),
+            #[cfg(target_os = "macos")]
+            io_surface: None,
             captured_at: Instant::now(),
         };
         assert!(bgra_frame_into_render_image(bad_len).is_err());
@@ -5841,6 +6005,8 @@ mod download_ui_helper_tests {
             width: 32,
             height: 32,
             bgra: Arc::new(vec![0u8; 64]),
+            #[cfg(target_os = "macos")]
+            io_surface: None,
             captured_at: std::time::Instant::now(),
         };
         let recycled_before = sf.transport_stats().buffers_recycled;

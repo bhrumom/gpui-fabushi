@@ -63,6 +63,8 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
   const frameWaiters = [];
 
   const nativeDpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+  const aotCfg = (cfg && cfg.aot && typeof cfg.aot === 'object') ? cfg.aot : null;
+  const aotLoadScore = (aotCfg && typeof aotCfg.gpuLoadScore === 'number') ? aotCfg.gpuLoadScore : 0;
   function normalizeDprMode(raw) {
     const m = String(raw || 'auto').trim().toLowerCase();
     if (m === 'extreme' || m === 'drs' || m === 'max_fps' || m === 'maxfps') return 'extreme';
@@ -70,13 +72,19 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     if (m === 'crisp' || m === 'native' || m === '2x') return 'crisp';
     return 'auto';
   }
-  let dprMode = normalizeDprMode(cfg.dprMode);
+  const initialDprMode = normalizeDprMode(cfg.dprMode);
+  let dprMode = initialDprMode;
   let currentDpr = computeEffectiveDpr();
   let fpsWindowStart = nativePerfNow(), fpsWindowFrames = 0, rollingFps = null, prevPaintedNow = 0;
 
   function computeEffectiveDpr() {
-    if (dprMode === 'turbo' || dprMode === 'extreme') return 1;
+    if (dprMode === initialDprMode && aotCfg && typeof aotCfg.staticDprCap === 'number' && aotCfg.staticDprCap > 0) {
+      return Math.min(nativeDpr, aotCfg.staticDprCap);
+    }
     if (dprMode === 'crisp') return nativeDpr;
+    if (dprMode === 'extreme') return Math.min(nativeDpr, aotLoadScore >= 55 ? 0.75 : 0.9);
+    if (dprMode === 'turbo') return Math.min(nativeDpr, aotLoadScore >= 75 ? 0.85 : 1.0);
+    if (aotLoadScore >= 55) return Math.min(nativeDpr, 1.0);
     return Math.min(nativeDpr, 1.25);
   }
   function applyDprOverride(emitResize, forceResize) {

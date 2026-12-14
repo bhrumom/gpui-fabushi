@@ -42,7 +42,6 @@ pub mod vault;
 pub mod web_search;
 pub mod workflows;
 pub mod workspace;
-pub mod world_engine;
 
 #[cfg(test)]
 mod perf_proof_tests;
@@ -279,14 +278,16 @@ pub use proactive::{
 };
 pub use runtime_core::HarnessTurnFence;
 pub use scenes::{
-    DynamicSceneRegistration, LocalSceneRuntimeServer, ParsedSceneToolCall,
+    AotGovernorConfig, DynamicSceneRegistration, LocalSceneRuntimeServer, ParsedSceneToolCall,
     SCENE_TOOL_NAME_PUBLISH, SCENE_TOOL_NAMES, SCENE_TOOL_SCENE_NAME, SceneBridgeEvent,
-    SceneBridgeEventKind, SceneInteractionMode, ScenePublishArgs, SceneToolSpec,
-    THREE_R180_VENDOR_PREFIX, bundled_three_r180_core_js, bundled_three_r180_module_js,
+    SceneBridgeEventKind, SceneInteractionMode, ScenePerfProfile, ScenePosterCache,
+    ScenePublishArgs, SceneToolSpec, THREE_R180_VENDOR_PREFIX, WEBGL_GOVERNOR_CACHE_EPOCH,
+    bundled_three_r180_core_js, bundled_three_r180_module_js, compute_aot_governor_config,
     is_scene_tool, normalize_scene_runtime_kind, parse_scene_publish_args, parse_scene_tool_call,
-    prepare_scene_html_for_runtime, register_scene_tools_into_catalog, render_video_stage_html,
-    resolve_vendor_three_asset, sanitize_scene_slug, scene_tool_specs, three_core_js_bytes,
-    three_module_js_bytes, validate_scene_html_bundle, validate_scene_resource_url,
+    prepare_scene_html_for_runtime, profile_scene_html, register_scene_tools_into_catalog,
+    render_video_stage_html, resolve_vendor_three_asset, sanitize_scene_slug, scene_tool_specs,
+    three_core_js_bytes, three_module_js_bytes, validate_scene_html_bundle,
+    validate_scene_resource_url,
 };
 pub use scheduler::{
     CompiledCron, FabushiScheduler, FileWatchEvent, JobExecutionContext, JobExecutor,
@@ -371,16 +372,6 @@ pub use workflows::{
 pub use workspace::{
     OrphanCleanupReport, WorkspaceError, WorkspaceLease, WorkspaceLeaseKind, WorkspaceManager,
     WorktreeEntry,
-};
-pub use world_engine::{
-    CameraKeyframe, CameraPose, DistillError, DistillResult, DrsPidController, FbWorldArchive,
-    GaussianSplatChunk, GovernorProfile, MeshletChunk, MeshletCullResult, NativeWorldSession,
-    NativeWorldStats, RadianceCell, RawGaussianInput, RawTriangleMesh, RecommendedGovernorTier,
-    RenderedWorldFrame, ScenePerfProfile, SceneSnapshotMeta, ShaderArchiveSection,
-    ShaderBackendKind, ShaderKernelKind, SpatialRadianceCache, WorldCacheTelemetry,
-    WorldEngineStore, WorldFormatError, WorldHeader, WorldStoreConfig, WorldStoreError,
-    distill_fapp_bytes, distill_fapp_dir, distill_mesh_and_splats, profile_scene_html,
-    spacewarp_reproject,
 };
 
 #[cfg(test)]

@@ -14,10 +14,12 @@ pub mod disk_cache;
 mod fapp_cache;
 pub mod fapp_serve;
 mod fapp_serve_helpers;
+pub mod poster_cache;
 pub mod ram_stream;
 mod ram_stream_hydrate;
 pub mod runtime_html;
 pub mod runtime_server;
+pub mod scene_profiler;
 pub mod tools;
 pub mod tour_bridge;
 mod tour_bridge_js;
@@ -37,6 +39,10 @@ pub use fapp_serve::{
     build_fapp_loopback_csp, detect_scene_runtime_capability, resolve_effective_fapp_playback,
     rewrite_fapp_html_root_paths, rewrite_fapp_html_root_paths_cow, tour_hint_from_manifest,
 };
+pub use poster_cache::{
+    DEFAULT_POSTER_DISK_MAX_BYTES, DEFAULT_POSTER_RAM_MAX_BYTES, MAX_POSTER_ENTRY_BYTES,
+    ScenePosterCache,
+};
 pub use ram_stream::{
     MAX_RAM_FAPP_ENTRIES, MAX_RAM_FAPP_STORE_BYTES, MAX_RAM_STREAM_ASSET_BYTES,
     MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFappMountStore, RamFetchedFappArchive, RamMountedApp,
@@ -53,6 +59,9 @@ pub use runtime_server::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
     SceneRuntimeUrlOptions,
 };
+pub use scene_profiler::{
+    AotGovernorConfig, ScenePerfProfile, compute_aot_governor_config, profile_scene_html,
+};
 pub use tools::{
     MAX_SCENE_TOOL_CONTROLS_HINT_CHARS, MAX_SCENE_TOOL_DESCRIPTION_CHARS,
     MAX_SCENE_TOOL_DURATION_SECS, MAX_SCENE_TOOL_SUBTITLE_CHARS, MAX_SCENE_TOOL_TAG_CHARS,
@@ -64,8 +73,9 @@ pub use tools::{
 };
 pub use tour_bridge::{
     SceneControlCommand, SceneDprMode, SceneHostBridgeConfig, SceneTourBridgeHint,
-    build_runtime_preload_shim_script, build_runtime_preload_shim_script_with_options,
-    build_scene_host_bridge_script, scene_resume_view_js, scene_set_muted_js,
+    build_runtime_preload_shim_script, build_runtime_preload_shim_script_with_aot,
+    build_runtime_preload_shim_script_with_options, build_scene_host_bridge_script,
+    scene_resume_view_js, scene_set_muted_js,
 };
 pub use vendor::{
     BUNDLED_THREE_R180_ADDON_PATHS, THREE_R180_ADDONS_PREFIX, THREE_R180_MIT_LICENSE,

@@ -21,6 +21,76 @@ impl From<CVPixelBuffer> for SurfaceSource {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl SurfaceSource {
+    /// Wraps an existing macOS `IOSurfaceRef` (`*mut c_void`) into a Metal-compatible zero-copy
+    /// CoreVideo [`CVPixelBuffer`] (`SurfaceSource::Surface`) without copying any pixel bytes.
+    ///
+    /// # Safety
+    /// `io_surface` must be a valid, live `IOSurfaceRef` (or null, which returns `None`).
+    /// CoreVideo retains the underlying `IOSurface` for the lifetime of the returned
+    /// `CVPixelBuffer`.
+    pub unsafe fn from_iosurface_ptr(io_surface: *mut std::ffi::c_void) -> Option<Self> {
+        use core_foundation::{
+            base::{CFRelease, TCFType, kCFAllocatorDefault},
+            dictionary::{
+                CFDictionaryCreate, CFDictionaryRef, kCFTypeDictionaryKeyCallBacks,
+                kCFTypeDictionaryValueCallBacks,
+            },
+        };
+        use std::ffi::c_void;
+
+        if io_surface.is_null() {
+            return None;
+        }
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFBooleanTrue: *const c_void;
+        }
+
+        #[link(name = "CoreVideo", kind = "framework")]
+        unsafe extern "C" {
+            static kCVPixelBufferMetalCompatibilityKey: *const c_void;
+            fn CVPixelBufferCreateWithIOSurface(
+                allocator: *const c_void,
+                surface: *mut c_void,
+                pixel_buffer_attributes: CFDictionaryRef,
+                pixel_buffer_out: *mut *mut c_void,
+            ) -> i32;
+        }
+
+        unsafe {
+            let keys = [kCVPixelBufferMetalCompatibilityKey];
+            let values = [kCFBooleanTrue];
+            let attrs = CFDictionaryCreate(
+                kCFAllocatorDefault,
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            let mut pixel_buffer: *mut c_void = std::ptr::null_mut();
+            let status = CVPixelBufferCreateWithIOSurface(
+                std::ptr::null(),
+                io_surface,
+                attrs,
+                &mut pixel_buffer,
+            );
+            if !attrs.is_null() {
+                CFRelease(attrs as *const c_void);
+            }
+            if status != 0 || pixel_buffer.is_null() {
+                return None;
+            }
+            Some(SurfaceSource::Surface(
+                CVPixelBuffer::wrap_under_create_rule(pixel_buffer.cast()),
+            ))
+        }
+    }
+}
+
 /// A surface element.
 pub struct Surface {
     source: SurfaceSource,

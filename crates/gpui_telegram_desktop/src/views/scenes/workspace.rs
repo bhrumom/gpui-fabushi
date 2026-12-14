@@ -13,7 +13,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,7 +21,7 @@ use bot_browser::engine::CefEngineHost;
 use bot_browser::engine::{EngineStatus, OpenTabOptions};
 use fabushi_harness::scenes::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
-    SceneDprMode, SceneInteractionMode,
+    SceneDprMode, SceneInteractionMode, ScenePosterCache, sanitize_scene_slug,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -34,7 +33,7 @@ use gpui_telegram_proto::moderation_contracts::ModerationContentDomain;
 
 use crate::components::bots::fapp_host::DesktopFappHost;
 #[cfg(target_os = "macos")]
-use crate::components::bots::macos_wkwebview::SceneSlotPresentation;
+use crate::components::bots::macos_wkwebview::{MacSceneDeck, SceneSlotPresentation};
 #[cfg(target_os = "macos")]
 use crate::components::bots::{EmbeddedWkWebView, WkWebViewConfig, WkWebViewEvent};
 use crate::components::ui::{pop_last_char, sanitize_paste_text};
@@ -43,19 +42,15 @@ use crate::theme::{IconName, TdesktopThemePalette};
 use crate::views::browser::engine_surface::CefEngineSurface;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
 
-use super::native_world_stage::{
-    NativeWorldStage, distill_or_load_world_for_item_blocking, render_native_world_stage,
-};
+#[cfg(not(target_os = "macos"))]
+use super::pool::{SWIPE_TRANSITION_FRAME_MS, cover_card_accent_colors};
 #[cfg(target_os = "macos")]
-use super::pool::should_loading_finished_mark_warm_ready;
-#[cfg(target_os = "macos")]
-use super::pool::StageSlot;
+use super::pool::{StageSlot, should_loading_finished_mark_warm_ready};
 use super::pool::{
-    LiveStagePool, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus, PREWARM_RETRY_POLL_MS,
-    PREWARM_STABILIZE_DELAY_MS, PooledSlotMeta, SCENE_FOCUS_JS, SCENE_RELEASE_WEBGL_JS,
-    SCENE_SUSPEND_JS, SWIPE_TRANSITION_FRAME_MS, ScenePerfTier, SwipeSpringTransition,
-    append_loopback_runtime_params, build_scene_resume_and_focus_js_with_tour,
-    build_scene_set_dpr_js, build_scene_set_muted_js, cover_card_accent_colors,
+    LiveStagePool, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus, PREWARM_STABILIZE_DELAY_MS,
+    PooledSlotMeta, SCENE_FOCUS_JS, SCENE_RELEASE_WEBGL_JS, SCENE_SUSPEND_JS, ScenePerfTier,
+    SwipeSpringTransition, append_loopback_runtime_params,
+    build_scene_resume_and_focus_js_with_tour, build_scene_set_dpr_js, build_scene_set_muted_js,
     is_fps_gated_prewarm_eligible, should_reload_slot_on_plugin_installed,
 };
 use super::render_overlays::{
@@ -69,8 +64,8 @@ use super::render_stage::{
 };
 use super::state::{
     ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload,
-    MAX_CONCURRENT_CLOUD_PREFETCHES, PublishTargetMode, STARTER_THREE_SCENE_TEMPLATE,
-    SceneInputField, ScenesWorkspaceState, TourPlaybackState,
+    MAX_CONCURRENT_CLOUD_PREFETCHES, PublishTargetMode, SceneInputField, ScenesWorkspaceState,
+    TourPlaybackState,
 };
 
 #[inline]
@@ -237,6 +232,121 @@ pub(crate) fn decode_image_bytes_to_render_image(raw: &[u8]) -> Option<Arc<Rende
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
+/// Parses a JSON event payload delivered directly over macOS `WKScriptMessageHandler`
+/// (`window.webkit.messageHandlers.fabushiScene.postMessage(...)`) into [`SceneBridgeEvent`],
+/// matching the exact schema of the loopback HTTP `/events` endpoint with sub-ms XPC latency.
+pub fn parse_scene_bridge_event_json(raw: &str) -> Option<SceneBridgeEvent> {
+    #[derive(serde::Deserialize)]
+    struct WireBridgePayload {
+        #[serde(default)]
+        slug: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default, alias = "tour_supported")]
+        supported: Option<bool>,
+        #[serde(default, alias = "tour_state")]
+        state: Option<String>,
+        #[serde(default, alias = "tour_elapsed_secs")]
+        elapsed_secs: Option<f32>,
+        #[serde(default, alias = "tour_duration_secs")]
+        duration_secs: Option<f32>,
+        #[serde(default)]
+        fps: Option<u32>,
+        #[serde(default)]
+        dpr_scale: Option<f32>,
+        #[serde(default)]
+        capability: Option<String>,
+        #[serde(default)]
+        frame_ms: Option<f32>,
+        #[serde(default)]
+        drs_scale: Option<f32>,
+        #[serde(default)]
+        governor_active: Option<bool>,
+    }
+
+    let payload: WireBridgePayload = serde_json::from_str(raw.trim()).ok()?;
+    let kind = match payload.kind.trim().to_ascii_lowercase().as_str() {
+        "swipe_next" => SceneBridgeEventKind::SwipeNext,
+        "swipe_prev" => SceneBridgeEventKind::SwipePrev,
+        "ready" => SceneBridgeEventKind::Ready,
+        "first_frame_ready" => SceneBridgeEventKind::FirstFrameReady,
+        "mode_changed" => SceneBridgeEventKind::ModeChanged,
+        "tour_state_changed" => SceneBridgeEventKind::TourStateChanged,
+        "interaction_auto_takeover" => SceneBridgeEventKind::InteractionAutoTakeover,
+        "error" => SceneBridgeEventKind::Error,
+        _ => return None,
+    };
+    let clean_state = payload
+        .state
+        .map(|s| s.chars().take(32).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (kind == SceneBridgeEventKind::TourStateChanged && !payload.detail.is_empty())
+                .then(|| payload.detail.chars().take(32).collect())
+        });
+    let clean_cap = payload.capability.as_deref().and_then(|c| {
+        match c.trim().to_ascii_lowercase().as_str() {
+            "interactive_3d" => Some("interactive_3d".to_string()),
+            "keyboard_game" => Some("keyboard_game".to_string()),
+            "passive_cinema" => Some("passive_cinema".to_string()),
+            _ => None,
+        }
+    });
+    Some(SceneBridgeEvent {
+        slug: sanitize_scene_slug(&payload.slug),
+        kind,
+        detail: payload.detail.chars().take(512).collect(),
+        tour_supported: payload.supported,
+        tour_state: clean_state,
+        tour_elapsed_secs: payload.elapsed_secs.filter(|v| v.is_finite() && *v >= 0.0),
+        tour_duration_secs: payload.duration_secs.filter(|v| v.is_finite() && *v > 0.0),
+        fps: payload.fps.map(|v| v.min(240)),
+        dpr_scale: payload
+            .dpr_scale
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 8.0),
+        capability: clean_cap,
+        frame_ms: payload
+            .frame_ms
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0),
+        drs_scale: payload
+            .drs_scale
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 4.0),
+        governor_active: payload.governor_active,
+    })
+}
+
+/// Converts a BGRA8 snapshot buffer into a compact JPEG poster (`<= 960px` wide, quality 80)
+/// off the UI thread for `ScenePosterCache` persistence.
+pub fn encode_bgra_snapshot_to_poster_jpeg(
+    width: u32,
+    height: u32,
+    mut bgra: Vec<u8>,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if bgra.len() != expected {
+        return None;
+    }
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let rgba = image::RgbaImage::from_raw(width, height, bgra)?;
+    let mut dyn_img = image::DynamicImage::ImageRgba8(rgba);
+    if width > 960 {
+        let target_h = ((u64::from(height) * 960) / u64::from(width)).max(1) as u32;
+        dyn_img = dyn_img.resize(960, target_h, image::imageops::FilterType::Triangle);
+    }
+    let rgb = dyn_img.to_rgb8();
+    let mut encoded = Vec::with_capacity(32 * 1024);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 80);
+    enc.encode_image(&rgb).ok()?;
+    (!encoded.is_empty()).then_some(encoded)
+}
+
 /// Unified "刷一刷" Interactive UI Plugin & 3D World Live Swipe Feed workspace.
 pub struct ScenesWorkspace {
     pub state: ScenesWorkspaceState,
@@ -256,12 +366,18 @@ pub struct ScenesWorkspace {
     prewarm_timer_gen: Option<u64>,
     prewarm_ready_for_gen: Option<u64>,
     active_ready_at: Option<Instant>,
+    last_telemetry_notify_at: Option<Instant>,
+    last_swipe_dir: i8,
     swipe_spring: SwipeSpringTransition,
     outgoing_slide_snapshot: Option<OutgoingSlideSnapshot>,
     pub(super) latest_stage_height_px: f32,
-    pub(super) native_world_stage: NativeWorldStage,
+    poster_cache: Arc<ScenePosterCache>,
     cover_image_cache: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
+    cover_raw_bytes_cache: RefCell<HashMap<String, Option<Arc<Vec<u8>>>>>,
     fetching_cover_ids: HashSet<String>,
+    loading_poster_keys: HashSet<String>,
+    #[cfg(target_os = "macos")]
+    scene_deck: Option<MacSceneDeck>,
     #[cfg(target_os = "macos")]
     wk_pool: LiveStagePool<EmbeddedWkWebView>,
     #[cfg(target_os = "macos")]
@@ -276,6 +392,20 @@ pub struct ScenesWorkspace {
     last_synced_show_native: Option<bool>,
     #[cfg(target_os = "macos")]
     force_reload_pending_item_id: Option<String>,
+    #[cfg(target_os = "macos")]
+    outgoing_anim_until: Option<(String, Instant)>,
+    #[cfg(target_os = "macos")]
+    swipe_anim_until: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    swipe_settle_gen: u64,
+    #[cfg(target_os = "macos")]
+    cover_fade_until: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    pending_cover_reveal_after_swipe: bool,
+    #[cfg(target_os = "macos")]
+    poster_capture_scheduled_keys: HashSet<String>,
+    #[cfg(target_os = "macos")]
+    pending_poster_capture_item_id: Option<(String, String)>,
     #[cfg(not(target_os = "macos"))]
     cef_host: Option<Arc<CefEngineHost>>,
     cef_surface: Option<Entity<CefEngineSurface>>,
@@ -285,13 +415,18 @@ pub struct ScenesWorkspace {
 
 impl Drop for ScenesWorkspace {
     fn drop(&mut self) {
-        self.native_world_stage.clear();
         #[cfg(target_os = "macos")]
-        for mut handle in self.wk_pool.drain_all_handles() {
-            handle.set_allow_first_responder(false);
-            handle.force_set_media_suspended(true);
-            handle.set_scene_presentation(SceneSlotPresentation::Parked);
-            handle.destroy();
+        {
+            self.set_wkwebview_freeze_image(None);
+            for mut handle in self.wk_pool.drain_all_handles() {
+                handle.set_allow_first_responder(false);
+                handle.force_set_media_suspended(true);
+                handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                handle.destroy();
+            }
+            if let Some(mut deck) = self.scene_deck.take() {
+                deck.destroy();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         if let Some(ref host) = self.cef_host {
@@ -335,12 +470,18 @@ impl ScenesWorkspace {
             prewarm_timer_gen: None,
             prewarm_ready_for_gen: None,
             active_ready_at: None,
+            last_telemetry_notify_at: None,
+            last_swipe_dir: 1,
             swipe_spring: SwipeSpringTransition::new(),
             outgoing_slide_snapshot: None,
             latest_stage_height_px: 640.0,
-            native_world_stage: NativeWorldStage::new(),
+            poster_cache: ScenePosterCache::open_default_lazy(),
             cover_image_cache: RefCell::new(HashMap::new()),
+            cover_raw_bytes_cache: RefCell::new(HashMap::new()),
             fetching_cover_ids: HashSet::new(),
+            loading_poster_keys: HashSet::new(),
+            #[cfg(target_os = "macos")]
+            scene_deck: None,
             #[cfg(target_os = "macos")]
             wk_pool: LiveStagePool::new(MAX_LIVE_POOL_SLOTS),
             #[cfg(target_os = "macos")]
@@ -355,6 +496,20 @@ impl ScenesWorkspace {
             last_synced_show_native: None,
             #[cfg(target_os = "macos")]
             force_reload_pending_item_id: None,
+            #[cfg(target_os = "macos")]
+            outgoing_anim_until: None,
+            #[cfg(target_os = "macos")]
+            swipe_anim_until: None,
+            #[cfg(target_os = "macos")]
+            swipe_settle_gen: 0,
+            #[cfg(target_os = "macos")]
+            cover_fade_until: None,
+            #[cfg(target_os = "macos")]
+            pending_cover_reveal_after_swipe: false,
+            #[cfg(target_os = "macos")]
+            poster_capture_scheduled_keys: HashSet::new(),
+            #[cfg(target_os = "macos")]
+            pending_poster_capture_item_id: None,
             #[cfg(not(target_os = "macos"))]
             cef_host,
             cef_surface: None,
@@ -363,6 +518,35 @@ impl ScenesWorkspace {
         };
         ws.ensure_runtime_server_started(cx);
         ws
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_swipe_anim_active(&mut self) -> bool {
+        if let Some(until) = self.swipe_anim_until {
+            if Instant::now() < until {
+                return true;
+            }
+            self.swipe_anim_until = None;
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_cover_fade_active(&mut self) -> bool {
+        if let Some(until) = self.cover_fade_until {
+            if Instant::now() < until {
+                return true;
+            }
+            self.cover_fade_until = None;
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_wkwebview_freeze_image(&mut self, next: Option<Arc<RenderImage>>) {
+        if let Some(prev) = std::mem::replace(&mut self.wkwebview_freeze_image, next) {
+            crate::ui::enqueue_evicted_render_image(prev);
+        }
     }
 
     fn refresh_installed_fapp_ids_cache(&mut self) {
@@ -394,8 +578,8 @@ impl ScenesWorkspace {
         }
     }
 
-    /// Cancels any pending FPS-gated staggered neighbor prewarm window (called on every swipe,
-    /// reload, or panel hide so rapid swiping dedicates 100% GPU/CPU strictly to the active slide).
+    /// Cancels any pending directional neighbor prewarm window (called on every swipe, reload,
+    /// or panel hide so rapid swiping dedicates 100% GPU/CPU strictly to the active slide).
     fn cancel_pending_prewarm(&mut self) {
         self.prewarm_generation = self.prewarm_generation.wrapping_add(1).max(1);
         self.prewarm_timer_gen = None;
@@ -405,9 +589,6 @@ impl ScenesWorkspace {
 
     #[inline]
     fn can_start_neighbor_prewarm(&self) -> bool {
-        if self.state.native_engine_enabled {
-            return false;
-        }
         if self.prewarm_ready_for_gen != Some(self.prewarm_generation) {
             return false;
         }
@@ -422,12 +603,11 @@ impl ScenesWorkspace {
         )
     }
 
-    /// Starts an FPS-gated adaptive stabilization timer once the active slide reaches True Visual
-    /// Ready: waits at least `PREWARM_STABILIZE_DELAY_MS` (1200ms) and checks active FPS health
-    /// (`>= 42 FPS`, with a `2500ms` upper fallback) before allowing `N+1` GPU prewarming.
+    /// Starts the fast `250ms` stabilization timer once the active slide reaches Frame 1, then
+    /// immediately prewarms directional neighbor `N + last_swipe_dir` (which pauses at 0% GPU on
+    /// its own Frame 1).
     fn schedule_staggered_prewarm(&mut self, cx: &mut Context<Self>) {
         if is_headless_test_env()
-            || self.state.native_engine_enabled
             || !self.active_slot_is_warm_ready()
             || self.is_stage_occluded()
         {
@@ -445,75 +625,34 @@ impl ScenesWorkspace {
             app.background_executor()
                 .timer(std::time::Duration::from_millis(PREWARM_STABILIZE_DELAY_MS))
                 .await;
-            loop {
-                let mut should_retry = false;
-                let alive = weak
-                    .update(app, |this, cx| {
-                        if this.prewarm_generation != target_gen
-                            || this.state.native_engine_enabled
-                            || !this.active_slot_is_warm_ready()
-                            || this.is_stage_occluded()
-                        {
-                            return;
-                        }
-                        let elapsed_ms = this.active_ready_at.map_or(PREWARM_STABILIZE_DELAY_MS, |t| {
-                            t.elapsed().as_millis().min(u64::MAX as u128) as u64
-                        });
-                        if is_fps_gated_prewarm_eligible(
-                            true,
-                            false,
-                            elapsed_ms,
-                            this.state.live_fps,
-                        ) {
-                            this.prewarm_ready_for_gen = Some(target_gen);
-                            this.mark_native_sync_dirty();
-                            #[cfg(not(target_os = "macos"))]
-                            this.prewarm_neighbor_cef_if_applicable(cx);
-                            cx.notify();
-                        } else {
-                            should_retry = true;
-                        }
-                    })
-                    .is_ok();
-                if !alive || !should_retry {
-                    break;
+            let _ = weak.update(app, |this, cx| {
+                if this.prewarm_generation != target_gen
+                    || !this.active_slot_is_warm_ready()
+                    || this.is_stage_occluded()
+                {
+                    return;
                 }
-                app.background_executor()
-                    .timer(std::time::Duration::from_millis(PREWARM_RETRY_POLL_MS))
-                    .await;
-            }
+                this.prewarm_ready_for_gen = Some(target_gen);
+                this.mark_native_sync_dirty();
+                #[cfg(not(target_os = "macos"))]
+                this.prewarm_neighbor_cef_if_applicable(cx);
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    /// Captures the outgoing slide's live frame or cover before stepping to the next/prev slide
-    /// so the 180ms 120Hz damped-spring compositor glides smoothly between cards.
+    /// Captures the outgoing slide's live CEF frame or cover before stepping on Linux/Windows.
+    #[cfg(not(target_os = "macos"))]
     fn capture_outgoing_slide_snapshot(&self, cx: &App) -> Option<OutgoingSlideSnapshot> {
         let item = self.state.active_item()?;
         let (accent_rgb, glow_rgba) = cover_card_accent_colors(&item.id, item.is_playable_game());
-        let image = if self.state.native_engine_enabled {
-            self.native_world_stage
-                .current_image()
-                .map(ImageSource::Render)
-                .or_else(|| self.resolve_item_cover_image(&item))
-        } else {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = cx;
-                self.wkwebview_freeze_image
-                    .clone()
-                    .map(ImageSource::Render)
-                    .or_else(|| self.resolve_item_cover_image(&item))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                self.cef_surface
-                    .as_ref()
-                    .and_then(|surf| surf.read(cx).rendered_image().cloned())
-                    .map(ImageSource::Render)
-                    .or_else(|| self.resolve_item_cover_image(&item))
-            }
-        };
+        let image = self
+            .cef_surface
+            .as_ref()
+            .and_then(|surf| surf.read(cx).rendered_image().cloned())
+            .map(ImageSource::Render)
+            .or_else(|| self.resolve_item_cover_image(&item));
         let icon_emoji = item.icon_emoji().to_string();
         Some(OutgoingSlideSnapshot {
             title: item.title,
@@ -524,8 +663,9 @@ impl ScenesWorkspace {
         })
     }
 
-    /// Drives the 180ms 120Hz damped-spring vertical swipe transition, settling strictly to
-    /// 0-FPS idle (async task exits completely) once finished or cancelled.
+    /// Drives the 180ms 120Hz GPUI damped-spring vertical swipe transition on Linux/Windows CEF,
+    /// settling strictly to 0-FPS idle once finished or cancelled.
+    #[cfg(not(target_os = "macos"))]
     fn begin_swipe_spring_transition(
         &mut self,
         dir: i8,
@@ -568,239 +708,6 @@ impl ScenesWorkspace {
         .detach();
     }
 
-    /// Toggles between the local zero-WebView Native World Engine (`⚡ 原生引擎`) and the WebGL2
-    /// Governor runtime so users can compare live FPS and `<5ms` boot latency side-by-side.
-    pub fn toggle_native_engine_mode(&mut self, cx: &mut Context<Self>) {
-        self.state.native_engine_enabled = !self.state.native_engine_enabled;
-        self.swipe_spring.cancel();
-        self.outgoing_slide_snapshot = None;
-        if self.state.native_engine_enabled {
-            self.cancel_pending_prewarm();
-            self.suspend_active_scene_media();
-            self.suspend_non_active_slots();
-            self.hide_all_wk_pool_slots();
-            self.load_active_item_into_native_world(cx);
-        } else {
-            self.native_world_stage.clear();
-            self.state.native_boot_ms = None;
-            self.loaded_stage_url.clear();
-            self.pending_focus_claim = true;
-            self.mark_native_sync_dirty();
-            self.sync_active_stage(cx);
-        }
-        cx.notify();
-    }
-
-    fn load_active_item_into_native_world(&mut self, cx: &mut Context<Self>) {
-        if !self.state.native_engine_enabled {
-            return;
-        }
-        let Some(item) = self.state.active_item() else {
-            self.native_world_stage.clear();
-            return;
-        };
-        if self.native_world_stage.is_loaded_for(&item.id) {
-            self.ensure_native_world_tick_loop(cx);
-            return;
-        }
-
-        let cache_key = item
-            .ui_plugin_app_id()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(item.id.as_str())
-            .to_string();
-        if let Ok(Some(tel)) = self.native_world_stage.open_cached_world(&item.id, &cache_key) {
-            self.state.native_boot_ms = Some(tel.boot_latency_ms);
-            self.state.scene_ready = true;
-            self.state.stage_loading = false;
-            self.state.stage_error = None;
-            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
-            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
-            self.state.live_drs_scale = Some(tel.drs_scale);
-            self.ensure_native_world_tick_loop(cx);
-            cx.notify();
-            return;
-        }
-
-        let installed_dir = item
-            .ui_plugin_app_id()
-            .and_then(|aid| self.fapp_host.as_ref()?.installer_arc().active_slot_dir(aid).ok());
-        let local_fapp_path = match &item.payload {
-            ImmersiveItemPayload::UiPlugin {
-                local_fapp_path: Some(raw),
-                ..
-            } => {
-                let candidate = PathBuf::from(raw);
-                if candidate.is_file() {
-                    Some(candidate)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        let fallback_html = STARTER_THREE_SCENE_TEMPLATE.to_string();
-        let store = self.native_world_stage.store_arc();
-        let item_id = item.id.clone();
-        let slug = item.stage_slug();
-        let title = item.title.clone();
-        let expected_slide_gen = self.state.active_slide_gen;
-        self.state.stage_loading = true;
-
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let result = app
-                .background_executor()
-                .spawn(async move {
-                    distill_or_load_world_for_item_blocking(
-                        store,
-                        cache_key,
-                        slug,
-                        title,
-                        installed_dir,
-                        local_fapp_path,
-                        fallback_html,
-                    )
-                })
-                .await;
-            let _ = weak.update(app, |this, cx| {
-                if !this.state.native_engine_enabled
-                    || this.state.active_slide_gen != expected_slide_gen
-                {
-                    return;
-                }
-                match result {
-                    Ok((archive, profile, boot_ms)) => {
-                        let tel = this.native_world_stage.open_from_distilled_archive(
-                            &item_id, archive, profile, boot_ms,
-                        );
-                        this.state.native_boot_ms = Some(tel.boot_latency_ms);
-                        this.state.scene_ready = true;
-                        this.state.stage_loading = false;
-                        this.state.stage_error = None;
-                        this.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
-                        this.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
-                        this.state.live_drs_scale = Some(tel.drs_scale);
-                        this.ensure_native_world_tick_loop(cx);
-                    }
-                    Err(err) => {
-                        this.state.stage_loading = false;
-                        this.native_world_stage.set_loading_error(&item_id, err);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn ensure_native_world_tick_loop(&mut self, cx: &mut Context<Self>) {
-        if is_headless_test_env()
-            || !self.state.native_engine_enabled
-            || !self
-                .native_world_stage
-                .should_keep_ticking(self.state.is_paused, self.is_stage_occluded())
-        {
-            return;
-        }
-        let target_gen = self.native_world_stage.session_gen();
-        if !self.native_world_stage.mark_tick_loop_active(target_gen) {
-            return;
-        }
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            loop {
-                app.background_executor()
-                    .timer(std::time::Duration::from_millis(SWIPE_TRANSITION_FRAME_MS))
-                    .await;
-                let mut keep_running = false;
-                let alive = weak
-                    .update(app, |this, cx| {
-                        if !this.state.native_engine_enabled
-                            || this.native_world_stage.session_gen() != target_gen
-                            || !this
-                                .native_world_stage
-                                .should_keep_ticking(this.state.is_paused, this.is_stage_occluded())
-                        {
-                            this.native_world_stage.clear_tick_loop_if(target_gen);
-                            return;
-                        }
-                        if let Some(tel) = this.native_world_stage.step_120hz_tick() {
-                            this.state.live_fps =
-                                Some(tel.estimated_fps.round().max(1.0) as u32);
-                            this.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
-                            this.state.live_drs_scale = Some(tel.drs_scale);
-                            cx.notify();
-                        }
-                        keep_running = true;
-                    })
-                    .is_ok();
-                if !alive || !keep_running {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn handle_native_world_pointer_down(
-        &mut self,
-        x: f32,
-        y: f32,
-        secondary: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.swipe_spring.cancel();
-        self.outgoing_slide_snapshot = None;
-        self.native_world_stage.handle_pointer_down(x, y, secondary);
-        self.state.apply_auto_takeover();
-        self.state.keycaps_visible = false;
-        cx.notify();
-    }
-
-    pub(super) fn handle_native_world_pointer_move(
-        &mut self,
-        x: f32,
-        y: f32,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(tel) = self.native_world_stage.handle_pointer_move(x, y) {
-            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
-            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
-            self.state.live_drs_scale = Some(tel.drs_scale);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn handle_native_world_pointer_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(tel) = self.native_world_stage.handle_pointer_up() {
-            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
-            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
-            self.state.live_drs_scale = Some(tel.drs_scale);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn handle_native_world_zoom(&mut self, delta_lines: f32, cx: &mut Context<Self>) {
-        if let Some(tel) = self.native_world_stage.handle_zoom_wheel(delta_lines) {
-            self.state.apply_auto_takeover();
-            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
-            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
-            self.state.live_drs_scale = Some(tel.drs_scale);
-            cx.notify();
-        }
-    }
-
-    pub fn reset_native_world_camera(&mut self, cx: &mut Context<Self>) {
-        if let Some(tel) = self.native_world_stage.reset_camera() {
-            self.state.interaction_mode = SceneInteractionMode::Browse;
-            self.state.tour_state = TourPlaybackState::Playing;
-            self.state.is_paused = false;
-            self.state.live_fps = Some(tel.estimated_fps.round().max(1.0) as u32);
-            self.state.live_frame_ms = Some(tel.render_us as f32 / 1000.0);
-            self.ensure_native_world_tick_loop(cx);
-            cx.notify();
-        }
-    }
-
     /// Attaches the Desktop `.fapp` host so `LocalSceneRuntimeServer` serves verified multi-file
     /// `.fapp` packages and `fabushi.host.v1` JSON-RPCs directly on loopback (macOS + Linux/Windows).
     pub fn set_fapp_host(&mut self, host: Arc<DesktopFappHost>, cx: &mut Context<Self>) {
@@ -836,14 +743,11 @@ impl ScenesWorkspace {
 
     /// Returns `true` on macOS when an unoccluded, visually-ready active `WKWebView` inside Swipe
     /// Feed should retain AppKit `NSWindow.firstResponder` so arrow keys, WASD, and Space drive
-    /// the game directly. Returns `false` while Native World Engine is active, while a swipe
-    /// transition is animating, or while a cold active slide is still `Prewarming`.
+    /// the game directly.
     pub fn should_native_webview_own_keyboard(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            if self.state.native_engine_enabled
-                || self.swipe_spring.is_active()
-                || self.is_stage_occluded()
+            if self.is_stage_occluded()
                 || self.popover_passthrough
                 || self.state.active_input != SceneInputField::None
                 || self.state.stage_error.is_some()
@@ -867,8 +771,7 @@ impl ScenesWorkspace {
     pub fn is_live_cef_stage_focused(&self, window: &Window, cx: &App) -> bool {
         #[cfg(not(target_os = "macos"))]
         {
-            if self.state.native_engine_enabled
-                || self.is_stage_occluded()
+            if self.is_stage_occluded()
                 || self.state.active_input != SceneInputField::None
                 || self.state.stage_error.is_some()
             {
@@ -888,12 +791,11 @@ impl ScenesWorkspace {
     /// Returns the GPUI `FocusHandle` that `AppShell::render()` should keep focused while
     /// `ActiveWorkspacePanel::Scenes` is active:
     /// - Linux/Windows live game/scene: `CefEngineSurface`'s focus handle (zero-click gameplay!)
-    /// - Native World Engine / Modals / Drawers / Loading / macOS GPUI fallback: `ScenesWorkspace`'s handle.
+    /// - Modals / Drawers / Loading / macOS GPUI fallback: `ScenesWorkspace`'s handle.
     pub fn preferred_focus_handle(&self, cx: &App) -> FocusHandle {
         #[cfg(not(target_os = "macos"))]
         {
-            if !self.state.native_engine_enabled
-                && !self.is_stage_occluded()
+            if !self.is_stage_occluded()
                 && self.state.active_input == SceneInputField::None
                 && self.state.stage_error.is_none()
                 && self
@@ -951,6 +853,33 @@ impl ScenesWorkspace {
     // Unified UI Plugin Feed Synchronization
     // -------------------------------------------------------------------------
 
+    /// Atomically applies a full Moments + UI Plugins + Bot Avatars + Publish Identities snapshot
+    /// in a single cache invalidation, single stage sync, and single `cx.notify()`.
+    pub fn apply_feed_snapshot(
+        &mut self,
+        bot_avatars: Vec<ImmersiveAuthorInfo>,
+        publish_identities: Vec<ImmersiveAuthorInfo>,
+        active_actor_id: Option<String>,
+        ui_plugins: Vec<ImmersiveFeedItem>,
+        external_items: Vec<ImmersiveFeedItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let had_active = self.state.active_item().is_some();
+        self.state.apply_feed_batch(
+            bot_avatars,
+            publish_identities,
+            active_actor_id.as_deref(),
+            ui_plugins,
+            external_items,
+        );
+        self.refresh_installed_fapp_ids_cache();
+        if !had_active && self.state.active_item().is_some() {
+            self.state.reset_active_item_playback_flags();
+        }
+        self.sync_active_stage(cx);
+        cx.notify();
+    }
+
     pub fn set_ui_plugins(&mut self, items: Vec<ImmersiveFeedItem>, cx: &mut Context<Self>) {
         let had_active = self.state.active_item().is_some();
         self.state.set_ui_plugins(items);
@@ -978,6 +907,7 @@ impl ScenesWorkspace {
         self.state
             .plugin_download_status
             .insert(app_id.to_string(), status);
+        self.mark_native_sync_dirty();
         cx.notify();
     }
 
@@ -1000,8 +930,8 @@ impl ScenesWorkspace {
             self.sync_active_stage(cx);
         } else {
             // A background neighbor (`N+1`/`N+2`/`N+3`) finished zero-disk RAM mounting:
-            // mark native sync dirty so if the 500ms stabilization timer has already elapsed,
-            // `N+1` starts prewarming cleanly; always keep the pure-network cloud pipeline full!
+            // mark native sync dirty so if the 250ms stabilization timer has already elapsed,
+            // `N + dir` starts prewarming cleanly; always keep the pure-network cloud pipeline full!
             if self.can_start_neighbor_prewarm() {
                 self.mark_native_sync_dirty();
                 self.prewarm_neighbor_cef_if_applicable(cx);
@@ -1093,15 +1023,20 @@ impl ScenesWorkspace {
         &mut self,
         item_id: &str,
         decoded: Option<Arc<RenderImage>>,
+        raw_bytes: Option<Arc<Vec<u8>>>,
         cache_result: bool,
         cx: &mut Context<Self>,
     ) {
         self.fetching_cover_ids.remove(item_id);
         let has_img = decoded.is_some();
+        if raw_bytes.is_some() || cache_result {
+            self.insert_cover_raw_bytes(item_id, raw_bytes);
+        }
         if has_img || cache_result {
             self.insert_cover_cache_entry(item_id, decoded);
         }
         if has_img && self.state.active_item().is_some_and(|it| it.id == item_id) {
+            self.mark_native_sync_dirty();
             cx.notify();
         }
     }
@@ -1221,7 +1156,7 @@ impl ScenesWorkspace {
     }
 
     fn next_slot_prewarm_status(&self) -> NextSlotPrewarmStatus {
-        let (_, Some(next)) = self.state.neighbor_items() else {
+        let Some(next) = self.state.directional_neighbor_item(self.last_swipe_dir) else {
             return NextSlotPrewarmStatus::Idle;
         };
         #[cfg(target_os = "macos")]
@@ -1247,25 +1182,56 @@ impl ScenesWorkspace {
     }
 
     fn should_display_native_webview(&self) -> bool {
-        !self.state.native_engine_enabled
-            && !self.is_stage_occluded()
-            && self.state.stage_error.is_none()
-            && self.active_stage_target().is_some()
+        #[cfg(target_os = "macos")]
+        {
+            !self.is_stage_occluded()
+                && self.state.stage_error.is_none()
+                && self
+                    .state
+                    .active_item()
+                    .is_some_and(|it| it.uses_live_webview())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            !self.is_stage_occluded()
+                && self.state.stage_error.is_none()
+                && self.active_stage_target().is_some()
+        }
     }
 
     fn hide_all_wk_pool_slots(&mut self) {
         #[cfg(target_os = "macos")]
         {
+            self.outgoing_anim_until = None;
+            self.swipe_anim_until = None;
+            self.cover_fade_until = None;
+            self.pending_cover_reveal_after_swipe = false;
+            self.pending_poster_capture_item_id = None;
+            if let (Some(deck), Some(bounds)) = (self.scene_deck.as_ref(), self.latest_stage_bounds)
+            {
+                deck.sync_frame(bounds, false);
+            }
+            let deck_ref = self.scene_deck.as_ref();
             for slot in self.wk_pool.iter_mut() {
                 slot.is_prewarming = false;
                 slot.handle.set_allow_first_responder(false);
                 slot.handle.force_set_media_suspended(true);
-                slot.handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                if let Some(deck) = deck_ref {
+                    deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                } else {
+                    slot.handle
+                        .set_scene_presentation(SceneSlotPresentation::Parked);
+                }
             }
+            let deck_ref = self.scene_deck.as_ref();
             self.wk_pool.for_each_recycled_mut(|_, handle| {
                 handle.set_allow_first_responder(false);
                 handle.force_set_media_suspended(true);
-                handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                if let Some(deck) = deck_ref {
+                    deck.set_slot_presentation(handle, SceneSlotPresentation::Parked);
+                } else {
+                    handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                }
             });
             self.native_sync_dirty = true;
         }
@@ -1277,21 +1243,19 @@ impl ScenesWorkspace {
         popover_passthrough: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.externally_occluded == occluded && self.popover_passthrough == popover_passthrough {
+            return;
+        }
         let was_occluded = self.is_stage_occluded();
         self.externally_occluded = occluded;
         self.popover_passthrough = popover_passthrough;
         let now_occluded = self.is_stage_occluded();
         if now_occluded {
             self.cancel_pending_prewarm();
-            self.native_world_stage.bump_session_gen();
         }
         self.apply_native_occlusion_transition(was_occluded, now_occluded, popover_passthrough);
-        if !now_occluded {
-            if self.state.native_engine_enabled {
-                self.ensure_native_world_tick_loop(cx);
-            } else if self.active_slot_is_warm_ready() {
-                self.schedule_staggered_prewarm(cx);
-            }
+        if !now_occluded && self.active_slot_is_warm_ready() {
+            self.schedule_staggered_prewarm(cx);
         }
         cx.notify();
     }
@@ -1307,15 +1271,22 @@ impl ScenesWorkspace {
         }
         #[cfg(target_os = "macos")]
         {
+            self.outgoing_anim_until = None;
+            self.swipe_anim_until = None;
+            self.cover_fade_until = None;
+            self.pending_cover_reveal_after_swipe = false;
+            if now_occluded {
+                self.pending_poster_capture_item_id = None;
+            }
             let active_item = self.state.active_item();
             let active_id = active_item.as_ref().map(|it| it.id.clone());
             let auto_tour = active_item
                 .as_ref()
                 .is_some_and(ImmersiveFeedItem::should_autoplay_tour);
-            let show_active = !now_occluded
-                && !self.state.native_engine_enabled
-                && !self.swipe_spring.is_active()
+            let deck_visible = !now_occluded
                 && self.state.stage_error.is_none()
+                && active_item.as_ref().is_some_and(ImmersiveFeedItem::uses_live_webview);
+            let show_active = deck_visible
                 && self.active_stage_target().is_some()
                 && self.active_slot_is_warm_ready();
             let stage_bounds = self.latest_stage_bounds;
@@ -1323,12 +1294,16 @@ impl ScenesWorkspace {
             let dpr_param = self.state.perf_tier.as_dpr_param();
             let allow_input = !popover_passthrough && self.state.active_input == SceneInputField::None;
 
+            if let (Some(deck), Some(bounds)) = (self.scene_deck.as_ref(), stage_bounds) {
+                deck.sync_frame(bounds, deck_visible);
+            }
+
+            let deck_ref = self.scene_deck.as_ref();
             for slot in self.wk_pool.iter_mut() {
                 let is_active = active_id.as_deref() == Some(slot.meta.item_id.as_str());
-                if now_occluded || self.state.native_engine_enabled {
+                if now_occluded {
                     if is_active
                         && !was_occluded
-                        && !self.state.native_engine_enabled
                         && slot.meta.warm_ready
                         && !slot.is_prewarming
                         && !slot.handle.is_hidden()
@@ -1339,10 +1314,31 @@ impl ScenesWorkspace {
                     slot.handle.set_popover_passthrough(popover_passthrough);
                     slot.handle.set_allow_first_responder(false);
                     slot.handle.force_set_media_suspended(true);
-                    slot.handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                    if let Some(deck) = deck_ref {
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                    } else {
+                        slot.handle
+                            .set_scene_presentation(SceneSlotPresentation::Parked);
+                    }
                 } else if is_active && show_active {
                     slot.handle.set_popover_passthrough(popover_passthrough);
-                    if let Some(bounds) = stage_bounds {
+                    if let Some(deck) = deck_ref {
+                        slot.is_prewarming = false;
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Active);
+                        deck.set_cover_state(None, None, None, false);
+                        slot.handle.force_set_media_suspended(is_muted);
+                        slot.handle.set_allow_first_responder(allow_input);
+                        if allow_input {
+                            slot.handle.claim_first_responder();
+                            self.pending_focus_claim = false;
+                        }
+                        if was_occluded {
+                            let resume_js = build_scene_resume_and_focus_js_with_tour(
+                                is_muted, dpr_param, auto_tour,
+                            );
+                            slot.handle.evaluate_js(&resume_js);
+                        }
+                    } else if let Some(bounds) = stage_bounds {
                         slot.is_prewarming = false;
                         slot.handle
                             .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
@@ -1353,8 +1349,9 @@ impl ScenesWorkspace {
                             self.pending_focus_claim = false;
                         }
                         if was_occluded {
-                            let resume_js =
-                                build_scene_resume_and_focus_js_with_tour(is_muted, dpr_param, auto_tour);
+                            let resume_js = build_scene_resume_and_focus_js_with_tour(
+                                is_muted, dpr_param, auto_tour,
+                            );
                             slot.handle.evaluate_js(&resume_js);
                         }
                     } else {
@@ -1365,7 +1362,12 @@ impl ScenesWorkspace {
                     slot.handle.set_popover_passthrough(false);
                     slot.handle.set_allow_first_responder(false);
                     slot.handle.force_set_media_suspended(true);
-                    slot.handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                    if let Some(deck) = deck_ref {
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                    } else {
+                        slot.handle
+                            .set_scene_presentation(SceneSlotPresentation::Parked);
+                    }
                 }
             }
             self.native_sync_dirty = true;
@@ -1382,6 +1384,12 @@ impl ScenesWorkspace {
         let active_id = self.state.active_item().map(|it| it.id);
         #[cfg(target_os = "macos")]
         {
+            let animating_out_id = self
+                .outgoing_anim_until
+                .as_ref()
+                .filter(|(_, until)| Instant::now() < *until)
+                .map(|(id, _)| id.clone());
+            let deck_ref = self.scene_deck.as_ref();
             for slot in self.wk_pool.iter_mut() {
                 if active_id.as_deref() != Some(slot.meta.item_id.as_str()) {
                     if !slot.meta.preloaded_paused {
@@ -1391,13 +1399,28 @@ impl ScenesWorkspace {
                     slot.is_prewarming = false;
                     slot.handle.set_allow_first_responder(false);
                     slot.handle.force_set_media_suspended(true);
-                    slot.handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                    if animating_out_id.as_deref() != Some(slot.meta.item_id.as_str()) {
+                        if let Some(deck) = deck_ref {
+                            deck.set_slot_presentation(
+                                &slot.handle,
+                                SceneSlotPresentation::Parked,
+                            );
+                        } else {
+                            slot.handle
+                                .set_scene_presentation(SceneSlotPresentation::Parked);
+                        }
+                    }
                 }
             }
+            let deck_ref = self.scene_deck.as_ref();
             self.wk_pool.for_each_recycled_mut(|_, handle| {
                 handle.set_allow_first_responder(false);
                 handle.force_set_media_suspended(true);
-                handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                if let Some(deck) = deck_ref {
+                    deck.set_slot_presentation(handle, SceneSlotPresentation::Parked);
+                } else {
+                    handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                }
             });
         }
         #[cfg(not(target_os = "macos"))]
@@ -1421,22 +1444,41 @@ impl ScenesWorkspace {
         self.cancel_pending_prewarm();
         self.swipe_spring.cancel();
         self.outgoing_slide_snapshot = None;
-        self.native_world_stage.bump_session_gen();
         self.suspend_active_scene_media();
         #[cfg(target_os = "macos")]
         {
+            self.outgoing_anim_until = None;
+            self.swipe_anim_until = None;
+            self.cover_fade_until = None;
+            self.pending_cover_reveal_after_swipe = false;
+            self.pending_poster_capture_item_id = None;
+            if let (Some(deck), Some(bounds)) = (self.scene_deck.as_ref(), self.latest_stage_bounds)
+            {
+                deck.sync_frame(bounds, false);
+            }
+            let deck_ref = self.scene_deck.as_ref();
             for slot in self.wk_pool.iter_mut() {
                 slot.handle.evaluate_js(SCENE_SUSPEND_JS);
                 slot.meta.preloaded_paused = true;
                 slot.is_prewarming = false;
                 slot.handle.set_allow_first_responder(false);
                 slot.handle.force_set_media_suspended(true);
-                slot.handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                if let Some(deck) = deck_ref {
+                    deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                } else {
+                    slot.handle
+                        .set_scene_presentation(SceneSlotPresentation::Parked);
+                }
             }
+            let deck_ref = self.scene_deck.as_ref();
             self.wk_pool.for_each_recycled_mut(|_, handle| {
                 handle.set_allow_first_responder(false);
                 handle.force_set_media_suspended(true);
-                handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                if let Some(deck) = deck_ref {
+                    deck.set_slot_presentation(handle, SceneSlotPresentation::Parked);
+                } else {
+                    handle.set_scene_presentation(SceneSlotPresentation::Parked);
+                }
             });
             self.native_sync_dirty = true;
         }
@@ -1458,12 +1500,6 @@ impl ScenesWorkspace {
         self.externally_occluded = false;
         self.pending_focus_claim = true;
         self.ensure_runtime_server_started(cx);
-        if self.state.native_engine_enabled {
-            self.hide_all_wk_pool_slots();
-            self.load_active_item_into_native_world(cx);
-            cx.notify();
-            return;
-        }
         self.mark_native_sync_dirty();
         let active_item = self.state.active_item();
         let auto_tour = active_item
@@ -1481,12 +1517,24 @@ impl ScenesWorkspace {
             let allow_input =
                 !self.popover_passthrough && self.state.active_input == SceneInputField::None;
             if let (false, Some(bounds)) = (occluded, self.latest_stage_bounds) {
+                if let Some(ref deck) = self.scene_deck {
+                    deck.sync_frame(bounds, self.state.stage_error.is_none());
+                }
+                let deck_ref = self.scene_deck.as_ref();
                 if let Some(slot) = self.wk_pool.get_mut(&active.id) {
                     if slot.meta.warm_ready {
                         slot.meta.preloaded_paused = false;
                         slot.is_prewarming = false;
-                        slot.handle
-                            .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
+                        if let Some(deck) = deck_ref {
+                            deck.set_slot_presentation(
+                                &slot.handle,
+                                SceneSlotPresentation::Active,
+                            );
+                            deck.set_cover_state(None, None, None, false);
+                        } else {
+                            slot.handle
+                                .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
+                        }
                         slot.handle.force_set_media_suspended(is_muted);
                         slot.handle.set_allow_first_responder(allow_input);
                         if allow_input {
@@ -1551,7 +1599,6 @@ impl ScenesWorkspace {
                         fabushi_harness::scenes::SceneDiskCache::open_default(),
                     );
                     server_arc.set_active_dpr_mode(scene_perf_tier_to_dpr_mode(this.state.perf_tier));
-                    server_arc.set_world_engine_store(this.native_world_stage.store_arc());
                     // Flush all bundles that arrived while the server was starting (zero drops!).
                     for (scene_id, entry) in this.state.drain_pending_dynamic_bundles() {
                         server_arc.register_dynamic_scene(entry);
@@ -1605,20 +1652,23 @@ impl ScenesWorkspace {
             || active_app_id.as_deref() == Some(ev_slug.as_str());
 
         // Background pre-warm slot completion: ONLY True Visual Ready (`FirstFrameReady`) marks a
-        // background slot `warm_ready` and transitions `Prewarming -> Parked`.
+        // background slot `warm_ready` and transitions `Prewarming -> Parked` at 0% GPU/audio.
         if !matches_active {
             if ev.kind == SceneBridgeEventKind::FirstFrameReady {
                 let mut marked_any = false;
                 #[cfg(target_os = "macos")]
                 if let Some(marked_id) = self.wk_pool.mark_warm_ready_by_key(&ev_slug) {
                     let stage_bounds = self.latest_stage_bounds;
+                    let deck_ref = self.scene_deck.as_ref();
                     if let Some(slot) = self.wk_pool.get_mut(&marked_id) {
                         slot.meta.preloaded_paused = true;
                         slot.is_prewarming = false;
                         slot.handle.evaluate_js(SCENE_SUSPEND_JS);
                         slot.handle.set_allow_first_responder(false);
                         slot.handle.force_set_media_suspended(true);
-                        if let Some(bounds) = stage_bounds {
+                        if let Some(deck) = deck_ref {
+                            deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                        } else if let Some(bounds) = stage_bounds {
                             slot.handle
                                 .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
                         } else {
@@ -1651,15 +1701,11 @@ impl ScenesWorkspace {
             return;
         }
 
-        if self.state.native_engine_enabled {
-            return;
-        }
-
         let before_fp = self.state.telemetry_display_fingerprint();
         let prev_capability = self.state.active_capability.clone();
 
         // Only record measured FPS / Governor metrics once the scene is actually visually ready
-        // (never report a fake 60 FPS while a loading bar like `SHAPING EIGHT WORLDS` is running).
+        // (never report a fake 60 FPS while a loading bar is running).
         if self.state.scene_ready || ev.kind == SceneBridgeEventKind::FirstFrameReady {
             if let Some(fps) = ev.fps.filter(|&v| v > 0) {
                 self.state.live_fps = Some(fps);
@@ -1731,26 +1777,45 @@ impl ScenesWorkspace {
                 self.state.scene_ready = true;
                 self.state.stage_loading = false;
                 self.active_ready_at = Some(Instant::now());
+                self.last_telemetry_notify_at = Some(Instant::now());
                 self.pending_focus_claim = true;
 
                 #[cfg(target_os = "macos")]
                 {
                     let occluded = self.is_stage_occluded();
-                    let spring_active = self.swipe_spring.is_active();
+                    let swipe_active = self.is_swipe_anim_active();
                     let is_muted = self.state.is_muted;
                     let popover = self.popover_passthrough;
                     let allow_input =
                         !occluded && !popover && self.state.active_input == SceneInputField::None;
                     let stage_bounds = self.latest_stage_bounds;
+                    let mut did_reveal_crossfade = false;
+                    let deck_ref = self.scene_deck.as_ref();
                     if let Some(ref item) = active_item {
                         if let Some(slot) = self.wk_pool.get_mut(&item.id) {
-                            if !occluded && !spring_active {
-                                if let Some(bounds) = stage_bounds {
-                                    // Strict activation order:
-                                    // 2. Sync exact bounds + reveal Active
-                                    // 3. Apply explicit media suspension
-                                    // 4. Claim firstResponder
-                                    // 5. Evaluate resumeView({ muted, autoTour }) AFTER steps 2–4
+                            if !occluded {
+                                if let Some(deck) = deck_ref {
+                                    slot.handle.set_popover_passthrough(popover);
+                                    if swipe_active {
+                                        // Hold crossfade until the 240ms swipe spring settles so
+                                        // incoming does not z-fight the sliding-out outgoing slot.
+                                        self.pending_cover_reveal_after_swipe = true;
+                                    } else {
+                                        deck.set_slot_presentation(
+                                            &slot.handle,
+                                            SceneSlotPresentation::Active,
+                                        );
+                                        deck.reveal_active_crossfade(90);
+                                        did_reveal_crossfade = true;
+                                    }
+                                    slot.handle.force_set_media_suspended(is_muted);
+                                    slot.handle.set_allow_first_responder(allow_input);
+                                    if allow_input {
+                                        slot.handle.claim_first_responder();
+                                        self.pending_focus_claim = false;
+                                    }
+                                    slot.handle.evaluate_js(&resume_js);
+                                } else if let Some(bounds) = stage_bounds {
                                     slot.handle.set_popover_passthrough(popover);
                                     slot.handle
                                         .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
@@ -1762,30 +1827,39 @@ impl ScenesWorkspace {
                                     }
                                     slot.handle.evaluate_js(&resume_js);
                                 } else {
-                                    // Wait for deferred post-paint `sync_native_wkwebview` to size
-                                    // and reveal at exact bounds before running `resumeView`.
                                     slot.meta.preloaded_paused = true;
                                 }
-                            } else if !occluded {
-                                // Swipe spring still gliding (<=180ms): hold reveal cleanly until settle.
-                                slot.meta.preloaded_paused = true;
                             } else {
                                 slot.meta.preloaded_paused = true;
                                 slot.handle.set_allow_first_responder(false);
                                 slot.handle.force_set_media_suspended(true);
-                                slot.handle
-                                    .set_scene_presentation(SceneSlotPresentation::Parked);
+                                if let Some(deck) = deck_ref {
+                                    deck.set_slot_presentation(
+                                        &slot.handle,
+                                        SceneSlotPresentation::Parked,
+                                    );
+                                } else {
+                                    slot.handle
+                                        .set_scene_presentation(SceneSlotPresentation::Parked);
+                                }
                             }
                         }
                     }
+                    if did_reveal_crossfade {
+                        self.cover_fade_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(110));
+                    }
                     self.native_sync_dirty = true;
+                    if let Some(ref item) = active_item {
+                        self.schedule_first_frame_poster_capture(item, cx);
+                    }
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     self.eval_scene_js(&resume_js);
                 }
 
-                // Begin FPS-gated adaptive stabilization timer (1200ms base, >=42 FPS gate, 2500ms fallback).
+                // Begin fast 250ms directional neighbor prewarm (`N + last_swipe_dir`).
                 self.schedule_staggered_prewarm(cx);
                 cx.notify();
             }
@@ -1795,7 +1869,6 @@ impl ScenesWorkspace {
                 }
                 #[cfg(target_os = "macos")]
                 if !self.is_stage_occluded()
-                    && !self.swipe_spring.is_active()
                     && self.state.active_input == SceneInputField::None
                 {
                     if let Some(ref item) = active_item {
@@ -1819,8 +1892,24 @@ impl ScenesWorkspace {
                     ev.tour_duration_secs,
                 );
                 let after_fp = self.state.telemetry_display_fingerprint();
-                if before_fp != after_fp || prev_capability != self.state.active_capability {
+                let structural_changed = prev_capability != self.state.active_capability
+                    || before_fp.tour_supported != after_fp.tour_supported
+                    || before_fp.tour_state != after_fp.tour_state
+                    || before_fp.interaction_mode != after_fp.interaction_mode
+                    || before_fp.is_paused != after_fp.is_paused
+                    || before_fp.governor_active != after_fp.governor_active
+                    || before_fp.drs_scale_5pct != after_fp.drs_scale_5pct;
+                if structural_changed {
+                    self.last_telemetry_notify_at = Some(Instant::now());
                     cx.notify();
+                } else if before_fp.fps_bucket != after_fp.fps_bucket {
+                    let throttled_ok = self.last_telemetry_notify_at.is_none_or(|t| {
+                        t.elapsed() >= std::time::Duration::from_millis(2500)
+                    });
+                    if throttled_ok {
+                        self.last_telemetry_notify_at = Some(Instant::now());
+                        cx.notify();
+                    }
                 }
             }
             SceneBridgeEventKind::InteractionAutoTakeover => {
@@ -2063,9 +2152,55 @@ impl ScenesWorkspace {
         cache.insert(item_id.to_string(), decoded);
     }
 
+    fn insert_cover_raw_bytes(&self, item_id: &str, raw: Option<Arc<Vec<u8>>>) {
+        let mut cache = self.cover_raw_bytes_cache.borrow_mut();
+        if cache.len() >= 48 {
+            cache.clear();
+        }
+        cache.insert(item_id.to_string(), raw);
+    }
+
+    /// Instant in-memory raw poster JPEG/PNG lookup for `MacSceneDeck`'s hardware `coverLayer`:
+    /// checks bundled/remote cover bytes first, then `ScenePosterCache::get_ram` (ZERO disk I/O!).
+    #[cfg(target_os = "macos")]
+    fn resolve_item_poster_bytes(&self, item: &ImmersiveFeedItem) -> Option<Arc<Vec<u8>>> {
+        if let Some(Some(raw)) = self.cover_raw_bytes_cache.borrow().get(&item.id) {
+            return Some(Arc::clone(raw));
+        }
+        let poster_key = item.poster_cache_key();
+        self.poster_cache.get_ram(&poster_key)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn loading_subtitle_for_item(&self, item: &ImmersiveFeedItem) -> String {
+        let lang = &self.language_id;
+        if let Some(hint) = item
+            .ui_plugin_app_id()
+            .and_then(|aid| self.state.plugin_download_status.get(aid))
+            .filter(|s| !s.trim().is_empty())
+        {
+            return hint.clone();
+        }
+        if item.is_playable_game() {
+            tr_str(
+                lang,
+                "正在预热 3D 渲染管线与键盘直通...",
+                "Warming WebGL pipeline & direct game controls...",
+            )
+            .to_string()
+        } else {
+            tr_str(
+                lang,
+                "正在启动实时交互场景...",
+                "Starting live interactive scene...",
+            )
+            .to_string()
+        }
+    }
+
     /// Pure in-memory cover lookup for `render_live_stage` — ZERO synchronous disk I/O, SHA-256,
-    /// or PNG/JPEG decoding on the GPUI UI thread (all local and remote covers decode on the
-    /// background executor via [`Self::schedule_cover_prefetches`]).
+    /// or PNG/JPEG decoding on the GPUI UI thread (all local, remote, and `ScenePosterCache`
+    /// posters decode on the background executor).
     fn resolve_item_cover_image(&self, item: &ImmersiveFeedItem) -> Option<ImageSource> {
         if let Some(cached) = self.cover_image_cache.borrow().get(&item.id) {
             return cached.clone().map(ImageSource::Render);
@@ -2080,6 +2215,126 @@ impl ScenesWorkspace {
             return resolve_stage_image_source(cover_rel);
         }
         None
+    }
+
+    /// Warms persistent `ScenePosterCache` entries from disk into RAM off-thread for
+    /// `[N, N + dir, N + 2*dir, N - dir]` so posters are in RAM BEFORE the user swipes.
+    fn schedule_poster_disk_prefetches(&mut self, cx: &mut Context<Self>) {
+        if is_headless_test_env() {
+            return;
+        }
+        for item in self.state.poster_prefetch_targets(self.last_swipe_dir) {
+            let poster_key = item.poster_cache_key();
+            if self.poster_cache.has_ram(&poster_key)
+                || !self.loading_poster_keys.insert(poster_key.clone())
+            {
+                continue;
+            }
+            let cache = Arc::clone(&self.poster_cache);
+            let item_id = item.id.clone();
+            let key_bg = poster_key.clone();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                let loaded = app
+                    .background_executor()
+                    .spawn(async move {
+                        let raw = cache.load_or_read_disk(&key_bg)?;
+                        #[cfg(not(target_os = "macos"))]
+                        let decoded = decode_image_bytes_to_render_image(&raw);
+                        #[cfg(target_os = "macos")]
+                        let decoded: Option<Arc<RenderImage>> = None;
+                        Some((raw, decoded))
+                    })
+                    .await;
+                let _ = weak.update(app, |this, cx| {
+                    this.loading_poster_keys.remove(&poster_key);
+                    if let Some((raw, decoded)) = loaded {
+                        this.insert_cover_raw_bytes(&item_id, Some(Arc::clone(&raw)));
+                        #[cfg(target_os = "macos")]
+                        {
+                            let swipe_active = this.is_swipe_anim_active();
+                            let fade_active = this.is_cover_fade_active();
+                            if !swipe_active
+                                && !fade_active
+                                && !this.is_stage_occluded()
+                                && !this.active_slot_is_warm_ready()
+                                && let Some(active) = this.state.active_item()
+                                && active.id == item_id
+                            {
+                                let subtitle = this.loading_subtitle_for_item(&active);
+                                if let Some(ref deck) = this.scene_deck {
+                                    deck.set_cover_state(
+                                        Some(raw.as_slice()),
+                                        Some(&active.title),
+                                        Some(&subtitle),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(img_arc) = decoded {
+                            this.insert_cover_cache_entry(&item_id, Some(img_arc));
+                            if this.state.active_item().is_some_and(|it| it.id == item_id) {
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Schedules ONE automatic off-thread first-frame JPEG poster capture (~400ms after
+    /// `FirstFrameReady`) for coverless scenes (e.g., `world-slices-xxl.fapp`) so every subsequent
+    /// swipe/revisit has an instant 0ms persistent poster in `ScenePosterCache`.
+    #[cfg(target_os = "macos")]
+    fn schedule_first_frame_poster_capture(
+        &mut self,
+        item: &ImmersiveFeedItem,
+        cx: &mut Context<Self>,
+    ) {
+        if is_headless_test_env() || item.cover_asset().is_some() {
+            return;
+        }
+        let poster_key = item.poster_cache_key();
+        if self.poster_cache.has_ram(&poster_key)
+            || !self.poster_capture_scheduled_keys.insert(poster_key.clone())
+        {
+            return;
+        }
+        let item_id = item.id.clone();
+        let expected_gen = self.state.active_slide_gen;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            app.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let _ = weak.update(app, |this, _| {
+                if this.state.active_slide_gen != expected_gen
+                    || this.is_stage_occluded()
+                    || this.poster_cache.has_ram(&poster_key)
+                {
+                    return;
+                }
+                let still_active = this
+                    .state
+                    .active_item()
+                    .is_some_and(|it| it.id == item_id);
+                if !still_active {
+                    return;
+                }
+                let triggered = this.wk_pool.get(&item_id).is_some_and(|slot| {
+                    slot.meta.warm_ready
+                        && !slot.is_prewarming
+                        && !slot.handle.is_hidden()
+                        && slot.handle.request_bgra_snapshot()
+                });
+                if triggered {
+                    this.pending_poster_capture_item_id =
+                        Some((item_id.clone(), poster_key.clone()));
+                }
+            });
+        })
+        .detach();
     }
 
     /// Asynchronously loads & decodes cover thumbnails for `N`, `N+1`, and `N+2` off the UI thread
@@ -2101,7 +2356,7 @@ impl ScenesWorkspace {
                 let app_id_bg = app_id.clone();
                 let clean_rel = cover_rel.trim().trim_start_matches('/').to_string();
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    let decoded = app
+                    let loaded = app
                         .background_executor()
                         .spawn(async move {
                             let asset = installer
@@ -2120,11 +2375,15 @@ impl ScenesWorkspace {
                                     }
                                 })
                                 .ok()?;
-                            decode_image_bytes_to_render_image(&asset.bytes)
+                            let raw_arc = Arc::new(asset.bytes.to_vec());
+                            let decoded = decode_image_bytes_to_render_image(&raw_arc);
+                            let raw_opt = decoded.is_some().then_some(raw_arc);
+                            Some((decoded, raw_opt))
                         })
                         .await;
+                    let (decoded, raw_bytes) = loaded.unwrap_or((None, None));
                     let _ = weak.update(app, |this, cx| {
-                        this.on_plugin_cover_loaded(&item_id_bg, decoded, true, cx);
+                        this.on_plugin_cover_loaded(&item_id_bg, decoded, raw_bytes, true, cx);
                     });
                 })
                 .detach();
@@ -2140,7 +2399,7 @@ impl ScenesWorkspace {
         let Some(ref srv) = self.runtime_server else {
             return;
         };
-        // Keep `ram_mounted_plugin_ids` synchronized with the bounded 64 MiB RAM LRU store so
+        // Keep `ram_mounted_plugin_ids` synchronized with the bounded RAM LRU store so
         // previously evicted slides re-stream cleanly when approached again.
         self.state
             .ram_mounted_plugin_ids
@@ -2286,9 +2545,10 @@ impl ScenesWorkspace {
             _ => {}
         }
 
-        // Prefetch lightweight covers (`N`, `N+1`, `N+2`) and up to 3 concurrent cloud zero-disk
-        // RAM streams (`N+1` highest priority, `N+2`, `N+3`) immediately (zero GPU/WebView cost).
+        // Prefetch lightweight covers, warm persistent `ScenePosterCache` posters from disk into
+        // RAM off-thread, and maintain up to 3 concurrent cloud zero-disk RAM streams.
         self.schedule_cover_prefetches(cx);
+        self.schedule_poster_disk_prefetches(cx);
         self.schedule_background_cloud_prefetches(cx);
     }
 
@@ -2318,110 +2578,274 @@ impl ScenesWorkspace {
         srv.set_ram_pinned_apps(&refs);
     }
 
-    /// Unified slide transition handler with optional 180ms 120Hz damped-spring vertical glide.
+    /// Unified slide transition handler:
+    /// - macOS: drives a locked-120Hz hardware `CASpringAnimation` in `MacSceneDeck` directly on
+    ///   WindowServer GPU (0 GPUI `cx.notify()` frames, never hides warm `WKWebView`s, never
+    ///   flashes loading cards on warm slides).
+    /// - Linux/Windows: drives the 180ms 120Hz GPUI damped-spring transition around `CefEngineSurface`.
     fn transition_to_current_slide_with_spring(
         &mut self,
+        prev_active_id: Option<String>,
         outgoing: Option<OutgoingSlideSnapshot>,
         dir: i8,
         cx: &mut Context<Self>,
     ) {
-        self.begin_swipe_spring_transition(dir, outgoing, cx);
-        self.transition_to_current_slide(cx);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = outgoing;
+            self.swipe_spring.cancel();
+            self.outgoing_slide_snapshot = None;
+            self.transition_to_current_slide_macos(prev_active_id, dir, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = prev_active_id;
+            self.begin_swipe_spring_transition(dir, outgoing, cx);
+            self.transition_to_current_slide(cx);
+        }
     }
 
-    /// Processes a wheel-to-swipe gesture over the live stage (`Browse` mode / passive cinema)
-    /// capturing the outgoing frame/cover before stepping so the 120Hz spring glides seamlessly.
+    /// Processes a wheel-to-swipe gesture over the live stage (`Browse` mode / passive cinema).
     pub(super) fn handle_stage_wheel_swipe(&mut self, delta_y: f32, cx: &mut Context<Self>) -> bool {
+        let prev_active_id = self.state.active_item().map(|it| it.id);
+        #[cfg(not(target_os = "macos"))]
         let outgoing = self.capture_outgoing_slide_snapshot(cx);
+        #[cfg(target_os = "macos")]
+        let outgoing: Option<OutgoingSlideSnapshot> = None;
         if self.state.handle_wheel_step(delta_y) {
             let dir = self.state.last_transition_dir;
-            self.transition_to_current_slide_with_spring(outgoing, dir, cx);
+            self.last_swipe_dir = if dir < 0 { -1 } else { 1 };
+            self.transition_to_current_slide_with_spring(prev_active_id, outgoing, dir, cx);
             return true;
         }
         false
     }
 
-    /// Unified slide transition handler: cancels any pending neighbor prewarm, parks outgoing
-    /// slots, promotes an already-warm pooled slot in `<16ms` with strict bounds-first activation
-    /// ordering (or shows instant cover + shimmer while booting cold), and starts hydration.
-    pub(super) fn transition_to_current_slide(&mut self, cx: &mut Context<Self>) {
+    /// macOS zero-flicker hardware `MacSceneDeck` slide transition.
+    #[cfg(target_os = "macos")]
+    fn transition_to_current_slide_macos(
+        &mut self,
+        prev_active_id: Option<String>,
+        dir: i8,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_pending_prewarm();
         self.sync_ram_pinned_window();
-        self.suspend_non_active_slots();
         self.pending_focus_claim = true;
-        if self.state.native_engine_enabled {
-            self.hide_all_wk_pool_slots();
-            self.load_active_item_into_native_world(cx);
-            cx.notify();
-            return;
+        self.pending_poster_capture_item_id = None;
+        self.cover_fade_until = None;
+        self.pending_cover_reveal_after_swipe = false;
+        self.set_wkwebview_freeze_image(None);
+        self.native_sync_dirty = true;
+
+        let active_item = self.state.active_item();
+        let active_id = active_item.as_ref().map(|it| it.id.clone());
+        let outgoing_id = prev_active_id
+            .filter(|oid| active_id.as_deref() != Some(oid.as_str()));
+
+        let occluded = self.is_stage_occluded();
+        let incoming_is_warm = active_id
+            .as_deref()
+            .is_some_and(|aid| self.wk_pool.is_warm_ready(aid));
+
+        let mut animated_outgoing_id: Option<String> = None;
+        let mut started_swipe_anim = false;
+        if dir != 0 && !occluded && !is_headless_test_env() {
+            if let Some(ref active) = active_item {
+                let incoming_poster = if incoming_is_warm {
+                    None
+                } else {
+                    self.resolve_item_poster_bytes(active)
+                };
+                let fallback_subtitle = if incoming_is_warm {
+                    None
+                } else {
+                    Some(self.loading_subtitle_for_item(active))
+                };
+                if let Some(ref deck) = self.scene_deck {
+                    let outgoing_wv = outgoing_id
+                        .as_deref()
+                        .and_then(|oid| self.wk_pool.get(oid))
+                        .filter(|s| s.meta.warm_ready)
+                        .map(|s| &s.handle);
+                    let incoming_wv = if incoming_is_warm {
+                        self.wk_pool.get(&active.id).map(|s| &s.handle)
+                    } else {
+                        None
+                    };
+                    if outgoing_wv.is_some() {
+                        animated_outgoing_id = outgoing_id.clone();
+                    }
+                    deck.animate_swipe(
+                        outgoing_wv,
+                        incoming_wv,
+                        dir,
+                        incoming_poster.as_deref().map(Vec::as_slice),
+                        (!incoming_is_warm).then_some(active.title.as_str()),
+                        fallback_subtitle.as_deref(),
+                        240,
+                    );
+                    started_swipe_anim = true;
+                }
+            }
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.wkwebview_freeze_image = None;
-            self.native_sync_dirty = true;
+
+        if started_swipe_anim {
+            let until = Instant::now() + std::time::Duration::from_millis(260);
+            self.swipe_anim_until = Some(until);
+            self.outgoing_anim_until = animated_outgoing_id.as_ref().map(|id| (id.clone(), until));
+            self.swipe_settle_gen = self.swipe_settle_gen.wrapping_add(1).max(1);
+            let target_settle_gen = self.swipe_settle_gen;
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(265))
+                    .await;
+                let _ = weak.update(app, |this, cx| {
+                    if this.swipe_settle_gen != target_settle_gen {
+                        return;
+                    }
+                    this.swipe_anim_until = None;
+                    this.outgoing_anim_until = None;
+                    this.native_sync_dirty = true;
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.swipe_anim_until = None;
+            self.outgoing_anim_until = None;
         }
-        if let Some(active) = self.state.active_item() {
-            let resume_js = build_scene_resume_and_focus_js_with_tour(
-                self.state.is_muted,
-                self.state.perf_tier.as_dpr_param(),
-                active.should_autoplay_tour(),
-            );
-            #[cfg(target_os = "macos")]
-            {
-                let occluded = self.is_stage_occluded();
-                let spring_active = self.swipe_spring.is_active();
+
+        // Suspend all non-active slots cleanly; keep any actively sliding-out slot unparked
+        // until `MacSceneDeck`'s `CATransaction` completion block parks it at 240ms.
+        let deck_ref = self.scene_deck.as_ref();
+        for slot in self.wk_pool.iter_mut() {
+            if active_id.as_deref() != Some(slot.meta.item_id.as_str()) {
+                if !slot.meta.preloaded_paused {
+                    slot.handle.evaluate_js(SCENE_SUSPEND_JS);
+                    slot.meta.preloaded_paused = true;
+                }
+                slot.is_prewarming = false;
+                slot.handle.set_allow_first_responder(false);
+                slot.handle.force_set_media_suspended(true);
+                if animated_outgoing_id.as_deref() != Some(slot.meta.item_id.as_str()) {
+                    if let Some(d) = deck_ref {
+                        d.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                    } else {
+                        slot.handle
+                            .set_scene_presentation(SceneSlotPresentation::Parked);
+                    }
+                }
+            }
+        }
+        let deck_ref = self.scene_deck.as_ref();
+        self.wk_pool.for_each_recycled_mut(|_, handle| {
+            handle.set_allow_first_responder(false);
+            handle.force_set_media_suspended(true);
+            if let Some(d) = deck_ref {
+                d.set_slot_presentation(handle, SceneSlotPresentation::Parked);
+            } else {
+                handle.set_scene_presentation(SceneSlotPresentation::Parked);
+            }
+        });
+
+        if let Some(active) = active_item {
+            if incoming_is_warm {
+                let resume_js = build_scene_resume_and_focus_js_with_tour(
+                    self.state.is_muted,
+                    self.state.perf_tier.as_dpr_param(),
+                    active.should_autoplay_tour(),
+                );
                 let is_muted = self.state.is_muted;
                 let popover = self.popover_passthrough;
                 let allow_input =
                     !occluded && !popover && self.state.active_input == SceneInputField::None;
                 let stage_bounds = self.latest_stage_bounds;
                 if let Some(slot) = self.wk_pool.get_mut(&active.id) {
+                    self.loaded_stage_url = slot.meta.url.clone();
+                    slot.is_prewarming = false;
+                    self.state.scene_ready = true;
+                    self.state.stage_loading = false;
+                    self.state.stage_error = None;
+                    self.active_ready_at = Some(Instant::now());
+                    if !occluded {
+                        slot.meta.preloaded_paused = false;
+                        slot.handle.set_popover_passthrough(popover);
+                        if let Some(ref deck) = self.scene_deck {
+                            if !started_swipe_anim {
+                                deck.set_slot_presentation(
+                                    &slot.handle,
+                                    SceneSlotPresentation::Active,
+                                );
+                                deck.set_cover_state(None, None, None, false);
+                            }
+                        } else if let Some(bounds) = stage_bounds {
+                            slot.handle
+                                .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
+                        }
+                        slot.handle.force_set_media_suspended(is_muted);
+                        slot.handle.set_allow_first_responder(allow_input);
+                        if allow_input {
+                            slot.handle.claim_first_responder();
+                            self.pending_focus_claim = false;
+                        }
+                        slot.handle.evaluate_js(&resume_js);
+                    } else {
+                        slot.meta.preloaded_paused = true;
+                        slot.handle.set_allow_first_responder(false);
+                        slot.handle.force_set_media_suspended(true);
+                        if let Some(ref deck) = self.scene_deck {
+                            deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                        } else {
+                            slot.handle
+                                .set_scene_presentation(SceneSlotPresentation::Parked);
+                        }
+                    }
+                }
+                self.wk_pool.touch(&active.id);
+                self.request_active_item_hydration(cx);
+                self.schedule_staggered_prewarm(cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        self.loaded_stage_url.clear();
+        self.sync_active_stage(cx);
+        cx.notify();
+    }
+
+    /// Unified slide transition handler (used for non-directional focus jumps and Linux/Windows).
+    pub(super) fn transition_to_current_slide(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.transition_to_current_slide_macos(None, 0, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.cancel_pending_prewarm();
+            self.sync_ram_pinned_window();
+            self.suspend_non_active_slots();
+            self.pending_focus_claim = true;
+            if let Some(active) = self.state.active_item() {
+                let resume_js = build_scene_resume_and_focus_js_with_tour(
+                    self.state.is_muted,
+                    self.state.perf_tier.as_dpr_param(),
+                    active.should_autoplay_tour(),
+                );
+                if let Some(slot) = self.cef_pool.get_mut(&active.id) {
                     let is_warm = slot.meta.warm_ready;
+                    let active_tid = slot.handle;
                     self.loaded_stage_url = slot.meta.url.clone();
                     if is_warm {
+                        slot.meta.preloaded_paused = false;
                         slot.is_prewarming = false;
                         self.state.scene_ready = true;
                         self.state.stage_loading = false;
                         self.state.stage_error = None;
                         self.active_ready_at = Some(Instant::now());
-                        if !occluded && !spring_active {
-                            if let Some(bounds) = stage_bounds {
-                                // Strict activation order:
-                                // 2. Sync bounds + reveal Active (never unhide at 1280x800!)
-                                // 3. Explicit media suspension
-                                // 4. Claim firstResponder
-                                // 5. Evaluate resumeView({ muted, autoTour }) AFTER steps 2–4
-                                slot.meta.preloaded_paused = false;
-                                slot.handle.set_popover_passthrough(popover);
-                                slot.handle
-                                    .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
-                                slot.handle.force_set_media_suspended(is_muted);
-                                slot.handle.set_allow_first_responder(allow_input);
-                                if allow_input {
-                                    slot.handle.claim_first_responder();
-                                    self.pending_focus_claim = false;
-                                }
-                                slot.handle.evaluate_js(&resume_js);
-                            } else {
-                                // Defer reveal + resumeView until post-paint knows stage bounds.
-                                slot.meta.preloaded_paused = true;
-                            }
-                        } else if !occluded {
-                            // 180ms GPUI 120Hz spring transition gliding: keep warm view parked
-                            // until settle so AppKit NSView never hard-cuts over the spring glide.
-                            slot.meta.preloaded_paused = true;
-                            slot.handle.set_allow_first_responder(false);
-                            slot.handle.force_set_media_suspended(true);
-                            slot.handle
-                                .set_scene_presentation(SceneSlotPresentation::Parked);
-                        } else {
-                            slot.meta.preloaded_paused = true;
-                            slot.handle.set_allow_first_responder(false);
-                            slot.handle.force_set_media_suspended(true);
-                            slot.handle
-                                .set_scene_presentation(SceneSlotPresentation::Parked);
-                        }
-                        self.wk_pool.touch(&active.id);
+                        self.cef_pool.touch(&active.id);
+                        self.activate_cef_pool_tab(active_tid, true, Some(&resume_js), cx);
                         self.request_active_item_hydration(cx);
                         self.schedule_staggered_prewarm(cx);
                         cx.notify();
@@ -2429,39 +2853,14 @@ impl ScenesWorkspace {
                     }
                 }
             }
-            #[cfg(not(target_os = "macos"))]
-            if let Some(slot) = self.cef_pool.get_mut(&active.id) {
-                let is_warm = slot.meta.warm_ready;
-                let active_tid = slot.handle;
-                self.loaded_stage_url = slot.meta.url.clone();
-                if is_warm {
-                    slot.meta.preloaded_paused = false;
-                    slot.is_prewarming = false;
-                    self.state.scene_ready = true;
-                    self.state.stage_loading = false;
-                    self.state.stage_error = None;
-                    self.active_ready_at = Some(Instant::now());
-                    self.cef_pool.touch(&active.id);
-                    self.activate_cef_pool_tab(active_tid, true, Some(&resume_js), cx);
-                    self.request_active_item_hydration(cx);
-                    self.schedule_staggered_prewarm(cx);
-                    cx.notify();
-                    return;
-                }
-            }
+            self.loaded_stage_url.clear();
+            self.sync_active_stage(cx);
+            cx.notify();
         }
-        self.loaded_stage_url.clear();
-        self.sync_active_stage(cx);
-        cx.notify();
     }
 
     pub fn sync_active_stage(&mut self, cx: &mut Context<Self>) {
         self.sync_ram_pinned_window();
-        if self.state.native_engine_enabled {
-            self.hide_all_wk_pool_slots();
-            self.load_active_item_into_native_world(cx);
-            return;
-        }
         let Some(item) = self.state.active_item() else {
             self.hide_all_wk_pool_slots();
             return;
@@ -2474,9 +2873,12 @@ impl ScenesWorkspace {
 
         self.request_active_item_hydration(cx);
         let Some(target) = self.active_stage_target() else {
-            // Package is streaming/unpacking or runtime server is starting — keep all native
-            // WebViews parked so GPUI renders the Instant Cover + Shimmer Loading Card cleanly.
-            self.hide_all_wk_pool_slots();
+            // Package is streaming/unpacking or runtime server is starting — keep WebViews
+            // parked while hardware `coverLayer` (macOS) or GPUI cover card renders cleanly.
+            #[cfg(target_os = "macos")]
+            {
+                self.native_sync_dirty = true;
+            }
             #[cfg(not(target_os = "macos"))]
             if let Some(ref surf) = self.cef_surface {
                 surf.update(cx, |s, _| s.clear_rendered_frame());
@@ -2503,14 +2905,14 @@ impl ScenesWorkspace {
             self.state.scene_ready = already_warm;
             self.state.stage_loading = !already_warm;
             self.state.stage_error = None;
-            self.wkwebview_freeze_image = None;
+            self.set_wkwebview_freeze_image(None);
             self.native_sync_dirty = true;
             if already_warm {
                 self.active_ready_at.get_or_insert_with(Instant::now);
                 self.schedule_staggered_prewarm(cx);
             }
-            // All AppKit `WKWebView` sizing, recycling, loading, and presentation updates run
-            // cleanly in the deferred post-paint `sync_native_wkwebview` pass.
+            // All AppKit `MacSceneDeck` + `WKWebView` sizing, recycling, loading, and presentation
+            // updates run cleanly in the deferred post-paint `sync_native_wkwebview` pass.
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2539,16 +2941,14 @@ impl ScenesWorkspace {
         self.loaded_stage_url.clear();
         self.pending_focus_claim = true;
 
-        if self.state.native_engine_enabled {
-            self.native_world_stage.clear();
-            self.load_active_item_into_native_world(cx);
-            cx.notify();
-            return;
-        }
-
         if let Some(item) = self.state.active_item() {
             #[cfg(target_os = "macos")]
             {
+                self.outgoing_anim_until = None;
+                self.swipe_anim_until = None;
+                self.cover_fade_until = None;
+                self.pending_cover_reveal_after_swipe = false;
+                self.pending_poster_capture_item_id = None;
                 self.force_reload_pending_item_id = Some(item.id.clone());
                 if let Some(slot) = self.wk_pool.get_mut(&item.id) {
                     slot.meta.warm_ready = false;
@@ -2557,8 +2957,12 @@ impl ScenesWorkspace {
                     slot.meta.url.clear();
                     slot.handle.set_allow_first_responder(false);
                     slot.handle.force_set_media_suspended(true);
-                    slot.handle
-                        .set_scene_presentation(SceneSlotPresentation::Parked);
+                    if let Some(ref deck) = self.scene_deck {
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                    } else {
+                        slot.handle
+                            .set_scene_presentation(SceneSlotPresentation::Parked);
+                    }
                 }
                 self.native_sync_dirty = true;
             }
@@ -2794,28 +3198,35 @@ impl ScenesWorkspace {
             return;
         };
         let (prev_item, next_item) = self.state.neighbor_items();
-        let Some(next) = next_item else {
+        let Some(target_neighbor) = self.state.directional_neighbor_item(self.last_swipe_dir) else {
             return;
         };
-        if self.cef_pool.contains_item(&next.id) {
+        if self.cef_pool.contains_item(&target_neighbor.id) {
             return;
         }
         let Some(ActiveStageTarget::Loopback(preload_url)) =
-            self.resolve_stage_target_for_item(&next, true)
+            self.resolve_stage_target_for_item(&target_neighbor, true)
         else {
             return;
         };
-        let mut keep_ids: Vec<&str> = vec![active.id.as_str(), next.id.as_str()];
-        if let Some(ref p) = prev_item {
+        let mut keep_ids: Vec<&str> = vec![active.id.as_str(), target_neighbor.id.as_str()];
+        if let Some(ref p) = prev_item
+            && !keep_ids.contains(&p.id.as_str())
+        {
             keep_ids.push(p.id.as_str());
+        }
+        if let Some(ref n) = next_item
+            && !keep_ids.contains(&n.id.as_str())
+        {
+            keep_ids.push(n.id.as_str());
         }
         let bg_tid = host.open_tab_with_options(
             &preload_url,
             OpenTabOptions::default().with_background(true),
         );
         let meta = PooledSlotMeta {
-            item_id: next.id.clone(),
-            slug: next.stage_slug(),
+            item_id: target_neighbor.id.clone(),
+            slug: target_neighbor.stage_slug(),
             url: preload_url,
             is_hosted: false,
             warm_ready: false,
@@ -2832,19 +3243,24 @@ impl ScenesWorkspace {
     fn prewarm_neighbor_cef_if_applicable(&mut self, _cx: &mut Context<Self>) {}
 
     // -------------------------------------------------------------------------
-    // macOS Native WKWebView 3-Slot Fixed Recycling Pool (Contract A)
+    // macOS Native WKWebView 3-Slot Fixed Recycling Pool + Hardware MacSceneDeck
     // -------------------------------------------------------------------------
 
     #[cfg(target_os = "macos")]
     fn park_and_release_recycled_slot(
+        deck: Option<&MacSceneDeck>,
         slot: &mut StageSlot<EmbeddedWkWebView>,
         bounds: Bounds<Pixels>,
     ) {
         slot.handle.evaluate_js(SCENE_RELEASE_WEBGL_JS);
         slot.handle.set_allow_first_responder(false);
         slot.handle.force_set_media_suspended(true);
-        slot.handle
-            .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+        if let Some(d) = deck {
+            d.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+        } else {
+            slot.handle
+                .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2903,16 +3319,52 @@ impl ScenesWorkspace {
                                 should_notify = true;
                             }
                         }
-                        if is_active {
-                            if let Some(snap) = snap_opt {
+                        if let Some(snap) = snap_opt {
+                            let is_poster_capture = !this.is_stage_occluded()
+                                && this
+                                    .pending_poster_capture_item_id
+                                    .as_ref()
+                                    .is_some_and(|(iid, _)| iid == &slot_item_id);
+                            if is_poster_capture {
+                                if let Some((cap_item_id, cap_poster_key)) =
+                                    this.pending_poster_capture_item_id.take()
+                                {
+                                    let poster_cache = Arc::clone(&this.poster_cache);
+                                    let width = snap.width;
+                                    let height = snap.height;
+                                    let bgra = snap.bgra;
+                                    cx.spawn(async move |weak_cap: WeakEntity<Self>, app_cap: &mut AsyncApp| {
+                                        let jpeg_opt = app_cap
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let jpeg = encode_bgra_snapshot_to_poster_jpeg(
+                                                    width, height, bgra,
+                                                )?;
+                                                poster_cache
+                                                    .put_poster_jpeg(&cap_poster_key, jpeg.clone());
+                                                Some(Arc::new(jpeg))
+                                            })
+                                            .await;
+                                        if let Some(jpeg_arc) = jpeg_opt {
+                                            let _ = weak_cap.update(app_cap, |ws, _| {
+                                                ws.insert_cover_raw_bytes(
+                                                    &cap_item_id,
+                                                    Some(jpeg_arc),
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
+                            } else if is_active {
                                 if let Some(rgba) = image::RgbaImage::from_raw(
                                     snap.width,
                                     snap.height,
                                     snap.bgra,
                                 ) {
-                                    this.wkwebview_freeze_image = Some(Arc::new(
+                                    this.set_wkwebview_freeze_image(Some(Arc::new(
                                         RenderImage::new(vec![image::Frame::new(rgba)]),
-                                    ));
+                                    )));
                                     should_notify = true;
                                 }
                             }
@@ -2970,6 +3422,15 @@ impl ScenesWorkspace {
                         this.state.stage_loading = false;
                         this.active_ready_at = Some(Instant::now());
                         this.pending_focus_claim = true;
+                        if let Some(ref deck) = this.scene_deck {
+                            deck.set_slot_presentation(
+                                &slot.handle,
+                                SceneSlotPresentation::Active,
+                            );
+                            deck.reveal_active_crossfade(90);
+                            this.cover_fade_until =
+                                Some(Instant::now() + std::time::Duration::from_millis(110));
+                        }
                         this.native_sync_dirty = true;
                         this.schedule_staggered_prewarm(cx);
                         cx.notify();
@@ -2981,8 +3442,8 @@ impl ScenesWorkspace {
     }
 
     /// Binds `item` to a recycled loopback `EmbeddedWkWebView` handle (ZERO destroy/recreate on
-    /// swipe!) or lazily allocates up to 3 isolated `scene_slot_isolated(slot_idx)` handles.
-    /// Third-party `HostedWeb` apps always use dedicated origin-isolated containers.
+    /// swipe!) or lazily allocates up to 3 persistent `scene_slot_isolated(slot_idx)` handles
+    /// directly inside `MacSceneDeck`. Third-party `HostedWeb` apps remain origin-isolated.
     #[cfg(target_os = "macos")]
     fn bind_or_recycle_wk_pool_slot(
         &mut self,
@@ -2997,8 +3458,9 @@ impl ScenesWorkspace {
     ) -> bool {
         // First recycle any slots outside `[prev, active, next]` so spare handles are immediately
         // available for reuse without ever destroying/re-allocating loopback `WKWebView`s.
+        let deck_ref = self.scene_deck.as_ref();
         let displaced_hosted = self.wk_pool.recycle_outside(keep_refs, |slot| {
-            Self::park_and_release_recycled_slot(slot, bounds);
+            Self::park_and_release_recycled_slot(deck_ref, slot, bounds);
         });
         Self::destroy_hosted_slots(displaced_hosted);
 
@@ -3009,12 +3471,19 @@ impl ScenesWorkspace {
 
         let (slot_idx, mut wv, reused_from_pool) = if !is_hosted {
             if let Some((idx, handle)) = self.wk_pool.take_recycled_handle() {
+                if let Some(ref deck) = self.scene_deck {
+                    deck.attach_webview(&handle);
+                }
                 (idx, handle, true)
             } else {
                 let idx = self.wk_pool.allocate_slot_idx();
                 let cfg = WkWebViewConfig::scene_slot_isolated(idx);
-                let Some((wv, wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg)
-                else {
+                let attached = if let Some(ref deck) = self.scene_deck {
+                    EmbeddedWkWebView::attach_to_scene_deck(deck, cfg)
+                } else {
+                    EmbeddedWkWebView::attach_with_config(window, cfg)
+                };
+                let Some((wv, wakeup_rx)) = attached else {
                     return false;
                 };
                 wv.set_auto_claim_on_click(true);
@@ -3032,7 +3501,12 @@ impl ScenesWorkspace {
                 vec![origin.clone()],
                 false,
             );
-            let Some((wv, wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg) else {
+            let attached = if let Some(ref deck) = self.scene_deck {
+                EmbeddedWkWebView::attach_to_scene_deck(deck, cfg)
+            } else {
+                EmbeddedWkWebView::attach_with_config(window, cfg)
+            };
+            let Some((wv, wakeup_rx)) = attached else {
                 return false;
             };
             wv.set_auto_claim_on_click(true);
@@ -3040,12 +3514,26 @@ impl ScenesWorkspace {
             (idx, wv, false)
         };
 
-        // ALWAYS size to exact stage bounds in `Prewarming` presentation BEFORE loading so the
-        // view NEVER flashes at hardcoded `(0, 0, 1280, 800)` and `DisplayRefreshMonitor` drives
-        // WebGL shader compilation + loader dismissal invisibly (`alphaValue = 0.001`).
+        // Inside `MacSceneDeck`:
+        // - While a 240ms swipe animation is in flight, ALWAYS boot cold incoming slots at
+        //   `Prewarming` (`z = -10.0`) so they never z-fight the sliding-out `outgoing` slot (`z = 0`).
+        // - Otherwise, a cold active slide boots at `Active` (`z = 0, hidden = NO, alpha = 1.0`)
+        //   directly behind opaque `coverLayer` (`z = 10`) -> full GPU/rAF priority, 0 translucency.
+        // - Background neighbor (`preload == true`) boots at `Prewarming` (`z = -10, opaque = YES`).
+        let swipe_in_flight = self.is_swipe_anim_active();
+        let initial_pres = if preload || self.scene_deck.is_none() || swipe_in_flight {
+            SceneSlotPresentation::Prewarming
+        } else {
+            SceneSlotPresentation::Active
+        };
+        wv.set_popover_passthrough(true);
         wv.set_allow_first_responder(false);
-        wv.sync_scene_bounds(bounds, SceneSlotPresentation::Prewarming);
         wv.force_set_media_suspended(true);
+        if let Some(ref deck) = self.scene_deck {
+            deck.set_slot_presentation(&wv, initial_pres);
+        } else {
+            wv.sync_scene_bounds(bounds, initial_pres);
+        }
 
         let ok = if force_reload {
             wv.force_load_url(&url)
@@ -3053,7 +3541,11 @@ impl ScenesWorkspace {
             wv.load_url_cached(&url)
         };
         if !ok {
-            wv.set_scene_presentation(SceneSlotPresentation::Parked);
+            if let Some(ref deck) = self.scene_deck {
+                deck.set_slot_presentation(&wv, SceneSlotPresentation::Parked);
+            } else {
+                wv.set_scene_presentation(SceneSlotPresentation::Parked);
+            }
             if reused_from_pool && !is_hosted {
                 self.wk_pool.push_recycled_handle(slot_idx, wv);
             } else {
@@ -3071,20 +3563,21 @@ impl ScenesWorkspace {
             preloaded_paused: preload,
             last_used_seq: 0,
         };
+        let deck_ref = self.scene_deck.as_ref();
         let to_destroy = self.wk_pool.insert_bound_and_recycle_outside(
             slot_idx,
             true,
             meta,
             wv,
             keep_refs,
-            |slot| Self::park_and_release_recycled_slot(slot, bounds),
+            |slot| Self::park_and_release_recycled_slot(deck_ref, slot, bounds),
         );
         Self::destroy_hosted_slots(to_destroy);
         true
     }
 
-    /// Deferred post-paint native `WKWebView` synchronizer (invoked exclusively via
-    /// `window.defer`, NEVER synchronously inside GPUI's `canvas` `paint()` pass).
+    /// Deferred post-paint native `MacSceneDeck` + `WKWebView` synchronizer (invoked exclusively
+    /// via `window.defer`, NEVER synchronously inside GPUI's `canvas` `paint()` pass).
     #[cfg(target_os = "macos")]
     fn sync_native_wkwebview(
         &mut self,
@@ -3096,10 +3589,43 @@ impl ScenesWorkspace {
         if is_headless_test_env() {
             return;
         }
+        // Lazily attach the single clipped CoreAnimation hardware `MacSceneDeck` container once.
+        if self.scene_deck.is_none() {
+            if let Some(parent_addr) = EmbeddedWkWebView::window_parent_ns_view_addr(window) {
+                self.scene_deck = MacSceneDeck::attach_to_parent_ns_view_addr(parent_addr);
+                if let Some(ref deck) = self.scene_deck {
+                    for slot in self.wk_pool.iter_mut() {
+                        deck.attach_webview(&slot.handle);
+                    }
+                    self.wk_pool.for_each_recycled_mut(|_, handle| {
+                        deck.attach_webview(handle);
+                    });
+                }
+            }
+        }
+
         let active_item = self.state.active_item();
         let (prev_item, next_item) = self.state.neighbor_items();
 
-        let mut keep_ids: Vec<String> = Vec::with_capacity(3);
+        // Sync `MacSceneDeck` viewport frame & visibility atomically.
+        if let Some(ref deck) = self.scene_deck {
+            deck.sync_frame(bounds, show_native);
+        }
+
+        // Expire completed animation guards before reconciling slot/cover states.
+        let swipe_active = self.is_swipe_anim_active();
+        let fade_active = self.is_cover_fade_active();
+        if let Some((_, until)) = &self.outgoing_anim_until {
+            if Instant::now() >= *until {
+                self.outgoing_anim_until = None;
+            }
+        }
+        let animating_out_id = self
+            .outgoing_anim_until
+            .as_ref()
+            .map(|(id, _)| id.clone());
+
+        let mut keep_ids: Vec<String> = Vec::with_capacity(4);
         if let Some(ref a) = active_item {
             keep_ids.push(a.id.clone());
         }
@@ -3109,55 +3635,94 @@ impl ScenesWorkspace {
         if let Some(ref n) = next_item {
             keep_ids.push(n.id.clone());
         }
+        if let Some(ref out_id) = animating_out_id
+            && !keep_ids.contains(out_id)
+        {
+            keep_ids.push(out_id.clone());
+        }
         let keep_refs: Vec<&str> = keep_ids.iter().map(String::as_str).collect();
 
         // 1. Recycle loopback slots outside `[prev, active, next]` (ZERO `WKWebView` destruction!).
+        let deck_ref = self.scene_deck.as_ref();
         let displaced_hosted = self.wk_pool.recycle_outside(&keep_refs, |slot| {
-            Self::park_and_release_recycled_slot(slot, bounds);
+            Self::park_and_release_recycled_slot(deck_ref, slot, bounds);
         });
         Self::destroy_hosted_slots(displaced_hosted);
 
-        // Keep recycled spare handles sized to current stage bounds & strictly parked.
+        // Keep recycled spare handles strictly parked inside the deck.
+        let deck_ref = self.scene_deck.as_ref();
         self.wk_pool.for_each_recycled_mut(|_, handle| {
             handle.set_allow_first_responder(false);
             handle.force_set_media_suspended(true);
-            handle.sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+            if let Some(d) = deck_ref {
+                d.set_slot_presentation(handle, SceneSlotPresentation::Parked);
+            } else {
+                handle.sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+            }
         });
 
         let popover_passthrough = self.popover_passthrough;
         let active_id_ref = active_item.as_ref().map(|a| a.id.as_str());
         let allow_bg_prewarm = show_native && self.can_start_neighbor_prewarm();
 
-        // 2. Keep all non-active slots strictly sized & silent (`Prewarming` only when `N+1` is
-        //    actively prewarming after the 500ms settle window; `Parked` otherwise).
+        // 2. Keep all non-active slots strictly sized & silent (`Prewarming` only when `N + dir`
+        //    is actively rendering Frame 1; never interrupt an in-flight outgoing swipe animation).
+        let deck_ref = self.scene_deck.as_ref();
         for slot in self.wk_pool.iter_mut() {
             if active_id_ref != Some(slot.meta.item_id.as_str()) {
                 slot.handle.set_allow_first_responder(false);
                 slot.handle.force_set_media_suspended(true);
+                if animating_out_id.as_deref() == Some(slot.meta.item_id.as_str()) {
+                    continue;
+                }
                 let pres = if allow_bg_prewarm && slot.is_prewarming && !slot.meta.warm_ready {
                     SceneSlotPresentation::Prewarming
                 } else {
                     slot.is_prewarming = false;
                     SceneSlotPresentation::Parked
                 };
-                slot.handle.sync_scene_bounds(bounds, pres);
+                if let Some(d) = deck_ref {
+                    d.set_slot_presentation(&slot.handle, pres);
+                } else {
+                    slot.handle.sync_scene_bounds(bounds, pres);
+                }
             }
         }
 
-        let (Some(active), Some(target)) = (
-            active_item,
-            if show_native {
-                self.active_stage_target()
-            } else {
-                None
-            },
-        ) else {
+        if !show_native {
+            let deck_ref = self.scene_deck.as_ref();
             for slot in self.wk_pool.iter_mut() {
                 slot.is_prewarming = false;
                 slot.handle.set_allow_first_responder(false);
                 slot.handle.force_set_media_suspended(true);
-                slot.handle
-                    .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+                if let Some(d) = deck_ref {
+                    d.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                } else {
+                    slot.handle
+                        .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+                }
+            }
+            return;
+        }
+
+        let Some(active) = active_item else {
+            return;
+        };
+
+        let Some(target) = self.active_stage_target() else {
+            // `.fapp` is still streaming/mounting from cloud: show hardware cover/loading card
+            // only when not mid-swipe (mid-swipe `animate_swipe` already owns `coverLayer`!).
+            if !swipe_active {
+                let poster = self.resolve_item_poster_bytes(&active);
+                let subtitle = self.loading_subtitle_for_item(&active);
+                if let Some(ref deck) = self.scene_deck {
+                    deck.set_cover_state(
+                        poster.as_deref().map(Vec::as_slice),
+                        Some(&active.title),
+                        Some(&subtitle),
+                        true,
+                    );
+                }
             }
             return;
         };
@@ -3176,6 +3741,8 @@ impl ScenesWorkspace {
         }
 
         // 3. Ensure active slide has a bound slot in `wk_pool` (recycling a spare when available).
+        //    Cover state is updated ONCE below (and skipped while `swipe_active`) to avoid
+        //    cancelling the 240ms swipe animation or decoding poster JPEGs redundantly.
         if !self.wk_pool.contains_item(&active.id) {
             if !self.bind_or_recycle_wk_pool_slot(
                 window,
@@ -3189,6 +3756,7 @@ impl ScenesWorkspace {
             ) {
                 self.state.stage_loading = false;
                 self.state.stage_error = Some("WKWebView failed to load scene URL".to_string());
+                self.native_sync_dirty = true;
                 cx.notify();
                 return;
             }
@@ -3205,16 +3773,54 @@ impl ScenesWorkspace {
         let auto_tour = active.should_autoplay_tour();
         let dpr_param = self.state.perf_tier.as_dpr_param();
 
+        let needs_cold_cover = !swipe_active
+            && self
+                .wk_pool
+                .get(&active.id)
+                .is_none_or(|s| {
+                    explicit_reload
+                        || canonical_stage_route_key(&s.meta.url) != target_route
+                        || !s.meta.warm_ready
+                });
+        let active_poster = if needs_cold_cover {
+            self.resolve_item_poster_bytes(&active)
+        } else {
+            None
+        };
+        let active_subtitle = if needs_cold_cover {
+            Some(self.loading_subtitle_for_item(&active))
+        } else {
+            None
+        };
+
         if let Some(slot) = self.wk_pool.get_mut(&active.id) {
             let route_changed = canonical_stage_route_key(&slot.meta.url) != target_route;
             if explicit_reload || route_changed {
                 slot.meta.warm_ready = false;
                 slot.is_prewarming = true;
                 slot.meta.preloaded_paused = false;
+                slot.handle.set_popover_passthrough(true);
                 slot.handle.set_allow_first_responder(false);
-                slot.handle
-                    .sync_scene_bounds(bounds, SceneSlotPresentation::Prewarming);
                 slot.handle.force_set_media_suspended(true);
+                let cold_pres = if swipe_active {
+                    SceneSlotPresentation::Prewarming
+                } else {
+                    SceneSlotPresentation::Active
+                };
+                if let Some(ref deck) = self.scene_deck {
+                    if !swipe_active {
+                        deck.set_cover_state(
+                            active_poster.as_deref().map(Vec::as_slice),
+                            Some(&active.title),
+                            active_subtitle.as_deref(),
+                            true,
+                        );
+                    }
+                    deck.set_slot_presentation(&slot.handle, cold_pres);
+                } else {
+                    slot.handle
+                        .sync_scene_bounds(bounds, SceneSlotPresentation::Prewarming);
+                }
                 let ok = if explicit_reload {
                     slot.handle.force_load_url(&target_url)
                 } else {
@@ -3232,17 +3838,26 @@ impl ScenesWorkspace {
             }
 
             active_is_warm = slot.meta.warm_ready;
-            let spring_active = self.swipe_spring.is_active();
-            if !load_failed && active_is_warm && !spring_active {
-                // Strict activation order:
-                // 2. Sync bounds + reveal Active
-                // 3. Explicit media suspension
-                // 4. Claim firstResponder
-                // 5. Evaluate resumeView({ muted, autoTour }) strictly AFTER steps 2–4
+            if !load_failed && active_is_warm {
                 slot.is_prewarming = false;
                 slot.handle.set_popover_passthrough(popover_passthrough);
-                slot.handle
-                    .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
+                if let Some(ref deck) = self.scene_deck {
+                    // Never cancel an active 240ms swipe spring or 90ms crossfade reveal!
+                    if !swipe_active {
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Active);
+                        if self.pending_cover_reveal_after_swipe {
+                            self.pending_cover_reveal_after_swipe = false;
+                            deck.reveal_active_crossfade(90);
+                            self.cover_fade_until =
+                                Some(Instant::now() + std::time::Duration::from_millis(110));
+                        } else if !fade_active {
+                            deck.set_cover_state(None, None, None, false);
+                        }
+                    }
+                } else {
+                    slot.handle
+                        .sync_scene_bounds(bounds, SceneSlotPresentation::Active);
+                }
                 slot.handle.force_set_media_suspended(is_muted);
                 slot.handle.set_allow_first_responder(allow_input);
                 if allow_input && self.pending_focus_claim {
@@ -3255,24 +3870,34 @@ impl ScenesWorkspace {
                         build_scene_resume_and_focus_js_with_tour(is_muted, dpr_param, auto_tour);
                     slot.handle.evaluate_js(&resume_js);
                 }
-            } else if !load_failed && active_is_warm {
-                // Warm slide held parked strictly for the <=180ms GPUI 120Hz spring glide,
-                // revealing immediately on settle without AppKit frame-resize churn.
-                slot.is_prewarming = false;
-                slot.handle.set_popover_passthrough(true);
-                slot.handle.set_allow_first_responder(false);
-                slot.handle
-                    .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
-                slot.handle.force_set_media_suspended(true);
             } else if !load_failed {
-                // Cold active slide booting toward True Visual Ready: keep in `Prewarming`
-                // (`alpha = 0.001, hitTest = nil`) so WebKit renders WebGL behind the GPUI cover.
+                // Cold active slide booting toward Frame 1:
+                // - Mid-swipe: keep at `Prewarming` (`z = -10`) and never touch `coverLayer`
+                //   so `animate_swipe` runs uninterrupted with zero z-fighting against `outgoing`.
+                // - Settled: push `coverLayer` once (`z = 10`) and promote slot to `Active` (`z = 0`).
                 slot.is_prewarming = true;
                 slot.handle.set_popover_passthrough(true);
                 slot.handle.set_allow_first_responder(false);
-                slot.handle
-                    .sync_scene_bounds(bounds, SceneSlotPresentation::Prewarming);
                 slot.handle.force_set_media_suspended(true);
+                if let Some(ref deck) = self.scene_deck {
+                    if swipe_active {
+                        deck.set_slot_presentation(
+                            &slot.handle,
+                            SceneSlotPresentation::Prewarming,
+                        );
+                    } else {
+                        deck.set_cover_state(
+                            active_poster.as_deref().map(Vec::as_slice),
+                            Some(&active.title),
+                            active_subtitle.as_deref(),
+                            true,
+                        );
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Active);
+                    }
+                } else {
+                    slot.handle
+                        .sync_scene_bounds(bounds, SceneSlotPresentation::Prewarming);
+                }
             }
         }
         self.wk_pool.touch(&active.id);
@@ -3280,33 +3905,43 @@ impl ScenesWorkspace {
         if load_failed {
             self.state.stage_loading = false;
             self.state.stage_error = Some("WKWebView failed to load scene URL".to_string());
+            self.native_sync_dirty = true;
             cx.notify();
             return;
         }
 
-        // 4. FPS-Gated Adaptive Neighbor Prewarm (Single-Active-GPU Invariant):
-        //    Only AFTER active `N` has reached True Visual Ready, settled >=1200ms, AND holds
-        //    healthy FPS (>=42 FPS, or 2500ms fallback), recycle a spare slot to prewarm `N+1`.
+        // 4. Fast Directional Single-Frame Neighbor Prewarm (`250ms` after active Frame 1):
+        //    Prewarms `N + last_swipe_dir` cleanly at `z = -10` behind opaque `Active`; once it
+        //    emits `FirstFrameReady` it self-pauses `rAF` at 0% GPU while keeping VRAM hot.
         if active_is_warm {
             self.active_ready_at.get_or_insert_with(Instant::now);
             self.schedule_staggered_prewarm(cx);
             if self.can_start_neighbor_prewarm() {
-                if let Some(ref next) = next_item {
-                    if let Some(slot) = self.wk_pool.get_mut(&next.id) {
+                if let Some(ref target_neighbor) =
+                    self.state.directional_neighbor_item(self.last_swipe_dir)
+                {
+                    if let Some(slot) = self.wk_pool.get_mut(&target_neighbor.id) {
                         if !slot.meta.warm_ready && !slot.is_prewarming {
                             slot.is_prewarming = true;
                             slot.handle.set_allow_first_responder(false);
                             slot.handle.force_set_media_suspended(true);
-                            slot.handle
-                                .sync_scene_bounds(bounds, SceneSlotPresentation::Prewarming);
+                            if let Some(ref deck) = self.scene_deck {
+                                deck.set_slot_presentation(
+                                    &slot.handle,
+                                    SceneSlotPresentation::Prewarming,
+                                );
+                            } else {
+                                slot.handle
+                                    .sync_scene_bounds(bounds, SceneSlotPresentation::Prewarming);
+                            }
                             cx.notify();
                         }
                     } else if let Some(next_target @ ActiveStageTarget::Loopback(_)) =
-                        self.resolve_stage_target_for_item(next, true)
+                        self.resolve_stage_target_for_item(target_neighbor, true)
                     {
                         if self.bind_or_recycle_wk_pool_slot(
                             window,
-                            next,
+                            target_neighbor,
                             &next_target,
                             bounds,
                             true,
@@ -3314,7 +3949,6 @@ impl ScenesWorkspace {
                             &keep_refs,
                             cx,
                         ) {
-                            // Show honest "下屏预热中" indicator in top bar.
                             cx.notify();
                         }
                     }
@@ -3334,6 +3968,12 @@ impl ScenesWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         match ev {
+            WkWebViewEvent::SceneBridgeJson { payload_json } => {
+                if let Some(bridge_ev) = parse_scene_bridge_event_json(&payload_json) {
+                    self.handle_scene_bridge_event(bridge_ev, cx);
+                }
+                false
+            }
             WkWebViewEvent::LoadingChanged { is_loading } => {
                 if !is_loading {
                     let Some((is_hosted, already_warm)) = self
@@ -3346,6 +3986,8 @@ impl ScenesWorkspace {
                     if should_loading_finished_mark_warm_ready(is_hosted) {
                         // Third-party `HostedUrl` websites have no injected `tour_bridge_js`:
                         // navigation finish is their readiness signal.
+                        let swipe_active = self.is_swipe_anim_active();
+                        let mut did_reveal_crossfade = false;
                         if let Some(slot) = self.wk_pool.get_mut(slot_item_id) {
                             slot.meta.warm_ready = true;
                             slot.is_prewarming = false;
@@ -3353,9 +3995,31 @@ impl ScenesWorkspace {
                                 slot.meta.preloaded_paused = true;
                                 slot.handle.set_allow_first_responder(false);
                                 slot.handle.force_set_media_suspended(true);
-                                slot.handle
-                                    .set_scene_presentation(SceneSlotPresentation::Parked);
+                                if let Some(ref deck) = self.scene_deck {
+                                    deck.set_slot_presentation(
+                                        &slot.handle,
+                                        SceneSlotPresentation::Parked,
+                                    );
+                                } else {
+                                    slot.handle
+                                        .set_scene_presentation(SceneSlotPresentation::Parked);
+                                }
+                            } else if let Some(ref deck) = self.scene_deck {
+                                if swipe_active {
+                                    self.pending_cover_reveal_after_swipe = true;
+                                } else {
+                                    deck.set_slot_presentation(
+                                        &slot.handle,
+                                        SceneSlotPresentation::Active,
+                                    );
+                                    deck.reveal_active_crossfade(90);
+                                    did_reveal_crossfade = true;
+                                }
                             }
+                        }
+                        if did_reveal_crossfade {
+                            self.cover_fade_until =
+                                Some(Instant::now() + std::time::Duration::from_millis(110));
                         }
                         if is_active {
                             self.state.scene_ready = true;
@@ -3369,8 +4033,7 @@ impl ScenesWorkspace {
                         return false;
                     }
                     // Loopback `.fapp` / 3D scene: `didFinishNavigation` only means HTML arrived,
-                    // NOT that `SHAPING EIGHT WORLDS` / Three.js / WebGL finished! NEVER mark
-                    // `warm_ready`, NEVER reveal early, and NEVER send `SCENE_SUSPEND_JS` here!
+                    // NOT that Three.js / WebGL finished! Wait strictly for `FirstFrameReady`.
                     if !is_active {
                         if let Some(slot) = self.wk_pool.get_mut(slot_item_id) {
                             slot.handle.force_set_media_suspended(true);
@@ -3397,12 +4060,17 @@ impl ScenesWorkspace {
                     slot.is_prewarming = false;
                     slot.handle.set_allow_first_responder(false);
                     slot.handle.force_set_media_suspended(true);
-                    slot.handle
-                        .set_scene_presentation(SceneSlotPresentation::Parked);
+                    if let Some(ref deck) = self.scene_deck {
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                    } else {
+                        slot.handle
+                            .set_scene_presentation(SceneSlotPresentation::Parked);
+                    }
                 }
                 if is_active {
                     self.state.stage_loading = false;
                     self.state.stage_error = Some(error);
+                    self.native_sync_dirty = true;
                     return true;
                 }
                 false
@@ -3413,12 +4081,17 @@ impl ScenesWorkspace {
                     slot.is_prewarming = false;
                     slot.handle.set_allow_first_responder(false);
                     slot.handle.force_set_media_suspended(true);
-                    slot.handle
-                        .set_scene_presentation(SceneSlotPresentation::Parked);
+                    if let Some(ref deck) = self.scene_deck {
+                        deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
+                    } else {
+                        slot.handle
+                            .set_scene_presentation(SceneSlotPresentation::Parked);
+                    }
                 }
                 if is_active {
                     self.state.stage_loading = false;
                     self.state.stage_error = Some(reason);
+                    self.native_sync_dirty = true;
                     return true;
                 }
                 false
@@ -3453,18 +4126,28 @@ impl ScenesWorkspace {
     }
 
     pub fn go_next_item(&mut self, cx: &mut Context<Self>) {
+        let prev_active_id = self.state.active_item().map(|it| it.id);
+        #[cfg(not(target_os = "macos"))]
         let outgoing = self.capture_outgoing_slide_snapshot(cx);
+        #[cfg(target_os = "macos")]
+        let outgoing: Option<OutgoingSlideSnapshot> = None;
         self.suspend_active_scene_media();
         if self.state.step_next() {
-            self.transition_to_current_slide_with_spring(outgoing, 1, cx);
+            self.last_swipe_dir = 1;
+            self.transition_to_current_slide_with_spring(prev_active_id, outgoing, 1, cx);
         }
     }
 
     pub fn go_prev_item(&mut self, cx: &mut Context<Self>) {
+        let prev_active_id = self.state.active_item().map(|it| it.id);
+        #[cfg(not(target_os = "macos"))]
         let outgoing = self.capture_outgoing_slide_snapshot(cx);
+        #[cfg(target_os = "macos")]
+        let outgoing: Option<OutgoingSlideSnapshot> = None;
         self.suspend_active_scene_media();
         if self.state.step_prev() {
-            self.transition_to_current_slide_with_spring(outgoing, -1, cx);
+            self.last_swipe_dir = -1;
+            self.transition_to_current_slide_with_spring(prev_active_id, outgoing, -1, cx);
         }
     }
 
@@ -3474,10 +4157,15 @@ impl ScenesWorkspace {
         if self.is_stage_occluded() {
             return false;
         }
+        let prev_active_id = self.state.active_item().map(|it| it.id);
+        #[cfg(not(target_os = "macos"))]
         let outgoing = self.capture_outgoing_slide_snapshot(cx);
+        #[cfg(target_os = "macos")]
+        let outgoing: Option<OutgoingSlideSnapshot> = None;
         if self.state.handle_wheel_step_with_mode(delta_y, true) {
             let dir = self.state.last_transition_dir;
-            self.transition_to_current_slide_with_spring(outgoing, dir, cx);
+            self.last_swipe_dir = if dir < 0 { -1 } else { 1 };
+            self.transition_to_current_slide_with_spring(prev_active_id, outgoing, dir, cx);
             return true;
         }
         false
@@ -3565,11 +4253,6 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Explore;
         self.state.tour_state = TourPlaybackState::Interactive;
         self.state.is_paused = false;
-        if self.state.native_engine_enabled {
-            self.native_world_stage.set_auto_tour(false);
-            cx.notify();
-            return;
-        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){if(typeof window.__FABUSHI_SCENE_HOST__.interact==='function'){window.__FABUSHI_SCENE_HOST__.interact();}else{window.__FABUSHI_SCENE_HOST__.command('tour_pause');window.__FABUSHI_SCENE_HOST__.setInteractionMode('explore');}}",
         );
@@ -3581,12 +4264,6 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
-        if self.state.native_engine_enabled {
-            self.native_world_stage.set_auto_tour(true);
-            self.ensure_native_world_tick_loop(cx);
-            cx.notify();
-            return;
-        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){window.__FABUSHI_SCENE_HOST__.setInteractionMode('browse');window.__FABUSHI_SCENE_HOST__.command('tour_resume');}",
         );
@@ -3598,10 +4275,6 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
-        if self.state.native_engine_enabled {
-            self.reset_native_world_camera(cx);
-            return;
-        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){window.__FABUSHI_SCENE_HOST__.setInteractionMode('browse');window.__FABUSHI_SCENE_HOST__.command('tour_restart');}",
         );
@@ -3642,15 +4315,6 @@ impl ScenesWorkspace {
                 SceneInteractionMode::Browse => TourPlaybackState::Playing,
             };
         }
-        if self.state.native_engine_enabled {
-            let browse = self.state.interaction_mode == SceneInteractionMode::Browse;
-            self.native_world_stage.set_auto_tour(browse);
-            if browse {
-                self.ensure_native_world_tick_loop(cx);
-            }
-            cx.notify();
-            return;
-        }
         let mode_str = self.state.interaction_mode.as_str();
         self.eval_scene_js(&format!(
             "window.__FABUSHI_SCENE_HOST__ && window.__FABUSHI_SCENE_HOST__.setInteractionMode('{mode_str}');"
@@ -3676,27 +4340,6 @@ impl ScenesWorkspace {
                 self.state.interaction_mode = SceneInteractionMode::Browse;
             }
             _ => {}
-        }
-        if self.state.native_engine_enabled {
-            match cmd {
-                "replay" | "restart" | "tour_restart" => {
-                    self.reset_native_world_camera(cx);
-                    return;
-                }
-                "explore" | "interact" => self.native_world_stage.set_auto_tour(false),
-                "browse" => {
-                    self.native_world_stage.set_auto_tour(true);
-                    self.ensure_native_world_tick_loop(cx);
-                }
-                "toggle_pause" | "tour_toggle" => {
-                    if !self.state.is_paused {
-                        self.ensure_native_world_tick_loop(cx);
-                    }
-                }
-                _ => {}
-            }
-            cx.notify();
-            return;
         }
         if let Ok(cmd_lit) = serde_json::to_string(cmd) {
             self.eval_scene_js(&format!(
@@ -4359,14 +5002,8 @@ impl ScenesWorkspace {
     ) -> AnyElement {
         let lang = &self.language_id;
         let active_idx = self.state.active_index;
-        let native_mode = self.state.native_engine_enabled;
         let is_hosted = active_item.is_some_and(ImmersiveFeedItem::is_hosted_url_plugin);
-        let can_toggle_native = active_item.is_some() && !is_hosted;
-        let next_prewarm_status = if native_mode {
-            NextSlotPrewarmStatus::Idle
-        } else {
-            self.next_slot_prewarm_status()
-        };
+        let next_prewarm_status = self.next_slot_prewarm_status();
 
         let (icon_str, title_str, kind_badge) = if let Some(item) = active_item {
             (
@@ -4387,21 +5024,9 @@ impl ScenesWorkspace {
             )
         };
 
-        // Compact real-time Governor / Native 120Hz HUD telemetry pill.
-        let telemetry_badge: Option<(u32, String)> = if native_mode {
-            let text = if let Some(t) = self.native_world_stage.telemetry() {
-                format!(
-                    "Native 120Hz · {:.0} FPS · {:.1}ms · Boot {:.1}ms",
-                    t.estimated_fps.max(1.0),
-                    t.render_us as f32 / 1000.0,
-                    t.boot_latency_ms
-                )
-            } else {
-                "Native 120Hz".to_string()
-            };
-            Some((0x25F4EE, text))
-        } else if self.state.scene_ready && !is_hosted {
-            if let Some(fps) = self.state.displayed_fps() {
+        // Compact real-time GPU WebGL2 HUD telemetry pill (coarse 5-FPS buckets -> 0 steady-state jitter).
+        let telemetry_badge: Option<(u32, String)> = if self.state.scene_ready && !is_hosted {
+            self.state.displayed_fps().map(|fps| {
                 let dot_rgb = if fps >= 50 {
                     0x34D399
                 } else if fps >= 35 {
@@ -4409,21 +5034,8 @@ impl ScenesWorkspace {
                 } else {
                     0xFB7185
                 };
-                let mut parts = vec![format!("{fps} FPS")];
-                if let Some(ms) = self
-                    .state
-                    .live_frame_ms
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                {
-                    parts.push(format!("{ms:.1}ms"));
-                }
-                if let Some(drs) = self.state.effective_drs_scale() {
-                    parts.push(format!("DRS {drs:.2}x"));
-                }
-                Some((dot_rgb, parts.join(" · ")))
-            } else {
-                None
-            }
+                (dot_rgb, format!("{fps} FPS"))
+            })
         } else {
             None
         };
@@ -4477,7 +5089,7 @@ impl ScenesWorkspace {
                     }),
             )
             .child(
-                // Right: Live Governor / Native 120Hz HUD + Native Engine Toggle + Prewarm + Counter + Publish
+                // Right: Live GPU FPS HUD + Prewarm + Counter + Publish
                 div()
                     .flex_shrink_0()
                     .flex()
@@ -4490,17 +5102,9 @@ impl ScenesWorkspace {
                                 .px(px(8.5))
                                 .py(px(2.5))
                                 .rounded(px(999.0))
-                                .bg(if native_mode {
-                                    rgba(0x25F4EE18)
-                                } else {
-                                    rgba(0xFFFFFF0D)
-                                })
+                                .bg(rgba(0xFFFFFF0D))
                                 .border_1()
-                                .border_color(if native_mode {
-                                    rgba(0x25F4EE55)
-                                } else {
-                                    rgba(0xFFFFFF18)
-                                })
+                                .border_color(rgba(0xFFFFFF18))
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
@@ -4515,52 +5119,9 @@ impl ScenesWorkspace {
                                     div()
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if native_mode {
-                                            rgb(0x5EEAD4)
-                                        } else {
-                                            rgb(0xE2E8F0)
-                                        })
+                                        .text_color(rgb(0xE2E8F0))
                                         .child(label),
                                 ),
-                        )
-                    })
-                    .when(can_toggle_native, |row| {
-                        row.child(
-                            div()
-                                .id("scenes-native-engine-toggle-btn")
-                                .px(px(9.0))
-                                .h(px(26.0))
-                                .rounded(px(999.0))
-                                .bg(if native_mode {
-                                    rgba(0x25F4EE2B)
-                                } else {
-                                    rgba(0xFFFFFF10)
-                                })
-                                .border_1()
-                                .border_color(if native_mode {
-                                    rgba(0x25F4EE88)
-                                } else {
-                                    rgba(0xFFFFFF1E)
-                                })
-                                .hover(|s| s.bg(rgba(0x25F4EE38)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if native_mode {
-                                    rgb(0x5EEAD4)
-                                } else {
-                                    rgb(0xCBD5E1)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_native_engine_mode(cx);
-                                }))
-                                .child(if native_mode {
-                                    tr_str(lang, "⚡ 原生引擎 · 切 WebGL2", "⚡ Native · WebGL2")
-                                } else {
-                                    tr_str(lang, "⚡ 原生引擎", "⚡ Native Engine")
-                                }),
                         )
                     })
                     .when(next_prewarm_status == NextSlotPrewarmStatus::Ready, |row| {
@@ -4949,8 +5510,10 @@ impl ScenesWorkspace {
     }
 
     fn render_live_stage(&self, item: &ImmersiveFeedItem, cx: &mut Context<Self>) -> AnyElement {
-        let native_mode = self.state.native_engine_enabled;
+        #[cfg(not(target_os = "macos"))]
         let spring_active = self.swipe_spring.is_active();
+        #[cfg(target_os = "macos")]
+        let spring_active = false;
         let incoming_offset_y = if spring_active {
             self.swipe_spring.incoming_offset_y_px()
         } else {
@@ -4968,34 +5531,20 @@ impl ScenesWorkspace {
             None
         };
 
-        if native_mode {
-            return div()
-                .id("scenes-fullscreen-live-stage")
-                .size_full()
-                .relative()
-                .bg(rgb(0x04060D))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(incoming_offset_y))
-                        .left_0()
-                        .w_full()
-                        .h_full()
-                        .child(render_native_world_stage(self, item, cx)),
-                )
-                .when_some(outgoing_layer, |el, outgoing| el.child(outgoing))
-                .into_any_element();
-        }
-
         let show_native = self.should_display_native_webview();
         let has_ready_url = self.active_stage_target().is_some();
         let active_warm = self.active_slot_is_warm_ready();
         let stage_error = self.state.stage_error.clone();
+        #[cfg(target_os = "macos")]
+        let deck_handles_cover = self.scene_deck.is_some() && show_native;
+        #[cfg(not(target_os = "macos"))]
+        let deck_handles_cover = false;
+        // On macOS, once `MacSceneDeck` is attached, its opaque hardware `coverLayer` handles
+        // cold-boot posters & loading cards seamlessly at `z = 10` — NEVER flashing GPUI's
+        // loading overlay on warm swipes or competing with `CAMetalLayer`.
         let show_cover_card = stage_error.is_some()
-            || !has_ready_url
-            || (!active_warm && self.state.stage_loading)
-            || (cfg!(target_os = "macos") && spring_active);
+            || (!deck_handles_cover
+                && (!has_ready_url || (!active_warm && self.state.stage_loading)));
         let download_hint = item
             .ui_plugin_app_id()
             .and_then(|aid| self.state.plugin_download_status.get(aid))
@@ -5177,7 +5726,6 @@ impl Render for ScenesWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(not(target_os = "macos"))]
         if self.pending_focus_claim
-            && !self.state.native_engine_enabled
             && !self.is_stage_occluded()
             && self.state.active_input == SceneInputField::None
             && self.state.stage_error.is_none()

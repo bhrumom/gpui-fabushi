@@ -1,6 +1,6 @@
 //! Zero-copy bounded L1 RAM LRU + persistent L2 disk cache (`~/.fabushi/cache/scenes_prepared/`),
-//! immutable vendor/asset ETag helpers, local video streaming, and `.fbworld` telemetry serving
-//! for [`super::runtime_server::LocalSceneRuntimeServer`].
+//! immutable vendor/asset ETag helpers, and local video streaming for
+//! [`super::runtime_server::LocalSceneRuntimeServer`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,10 +20,10 @@ use super::runtime_server::RuntimeServerState;
 use super::tour_bridge::SceneDprMode;
 use super::vendor::resolve_vendor_three_asset;
 
-const MAX_PREPARED_HTML_ENTRIES: usize = 32;
-const MAX_PREPARED_HTML_BYTES: usize = 48 * 1024 * 1024;
-const MAX_REWRITTEN_JS_ENTRIES: usize = 128;
-const MAX_REWRITTEN_JS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREPARED_HTML_ENTRIES: usize = 64;
+const MAX_PREPARED_HTML_BYTES: usize = 96 * 1024 * 1024;
+const MAX_REWRITTEN_JS_ENTRIES: usize = 192;
+const MAX_REWRITTEN_JS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LOOPBACK_COVER_ENTRIES: usize = 128;
 const MAX_LOOPBACK_COVER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -332,34 +332,6 @@ impl PreparedResponseCache {
         );
     }
 
-    pub(super) async fn put_html_disk(
-        &self,
-        key: PreparedHtmlCacheKey,
-        epoch: String,
-        etag: String,
-        csp: String,
-        template_body: Vec<u8>,
-        token_offsets: Vec<u32>,
-    ) {
-        let Some(disk) = self.disk.read().clone() else {
-            return;
-        };
-        let key_hash = key.disk_key_hash(&epoch);
-        let _ = tokio::task::spawn_blocking(move || {
-            disk.write_entry_sync(
-                &key_hash,
-                &epoch,
-                "html",
-                &key.sha256,
-                &etag,
-                &csp,
-                &template_body,
-                &token_offsets,
-            );
-        })
-        .await;
-    }
-
     pub(super) fn get_js(&self, key: &RewrittenJsCacheKey) -> Option<Bytes> {
         self.rewritten_js.lock().get(key)
     }
@@ -388,31 +360,28 @@ impl PreparedResponseCache {
         Some(body)
     }
 
-    pub(super) async fn put_js_disk(
+    pub(super) fn put_js_disk_sync(
         &self,
-        key: RewrittenJsCacheKey,
-        epoch: String,
-        etag: String,
-        template_body: Vec<u8>,
-        token_offsets: Vec<u32>,
+        key: &RewrittenJsCacheKey,
+        epoch: &str,
+        etag: &str,
+        template_body: &[u8],
+        token_offsets: &[u32],
     ) {
         let Some(disk) = self.disk.read().clone() else {
             return;
         };
-        let key_hash = key.disk_key_hash(&epoch);
-        let _ = tokio::task::spawn_blocking(move || {
-            disk.write_entry_sync(
-                &key_hash,
-                &epoch,
-                "js",
-                &key.sha256,
-                &etag,
-                "",
-                &template_body,
-                &token_offsets,
-            );
-        })
-        .await;
+        let key_hash = key.disk_key_hash(epoch);
+        disk.write_entry_sync(
+            &key_hash,
+            epoch,
+            "js",
+            &key.sha256,
+            etag,
+            "",
+            template_body,
+            token_offsets,
+        );
     }
 
     pub(super) fn get_cover(&self, app_id: &str, version_key: &str) -> Option<CachedLoopbackCover> {
@@ -534,7 +503,7 @@ pub(super) fn cached_html_response(cached: CachedPreparedHtml, req_headers: &Hea
     resp
 }
 
-/// Fast-path response builder for immutable static assets (covers, JS, `.fbworld`, media).
+/// Fast-path response builder for immutable static assets (covers, JS, media).
 pub(super) fn cached_immutable_asset_response(
     body: Bytes,
     mime_type: &str,

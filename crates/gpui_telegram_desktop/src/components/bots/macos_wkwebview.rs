@@ -6,7 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_void, CStr, CString};
 use std::future::Future;
 use std::os::raw::c_char;
 use std::path::PathBuf;
@@ -98,6 +98,43 @@ unsafe extern "C" {
         context: *mut c_void,
         work: extern "C" fn(*mut c_void),
     );
+
+    fn fabushi_scene_deck_create(parent_ns_view: *mut c_void) -> *mut c_void;
+    fn fabushi_scene_deck_destroy(deck_ptr: *mut c_void);
+    fn fabushi_scene_deck_sync_frame(
+        deck_ptr: *mut c_void,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        visible: i32,
+    );
+    fn fabushi_scene_deck_attach_webview(deck_ptr: *mut c_void, webview_ptr: *mut c_void);
+    fn fabushi_scene_deck_set_slot_presentation(
+        deck_ptr: *mut c_void,
+        webview_ptr: *mut c_void,
+        role: i32,
+    );
+    fn fabushi_scene_deck_set_cover_state(
+        deck_ptr: *mut c_void,
+        poster_bytes: *const u8,
+        poster_len: usize,
+        title_utf8: *const c_char,
+        subtitle_utf8: *const c_char,
+        visible: i32,
+    );
+    fn fabushi_scene_deck_reveal_active_crossfade(deck_ptr: *mut c_void, duration_ms: u32);
+    fn fabushi_scene_deck_animate_swipe(
+        deck_ptr: *mut c_void,
+        outgoing_webview_ptr: *mut c_void,
+        incoming_webview_ptr: *mut c_void,
+        direction: i32,
+        incoming_poster_bytes: *const u8,
+        incoming_poster_len: usize,
+        fallback_title_utf8: *const c_char,
+        fallback_subtitle_utf8: *const c_char,
+        duration_ms: u32,
+    );
 }
 
 #[repr(C)]
@@ -142,6 +179,7 @@ unsafe impl Encode for CgRect {
 const SCRIPT_HANDLER_NAME: &str = "telegramWebviewProxy";
 const RECORDER_HANDLER_NAME: &str = "gpuiBrowserRecorder";
 const FABUSHI_HOST_HANDLER_NAME: &str = "fabushiHost";
+const SCENE_BRIDGE_HANDLER_NAME: &str = "fabushiScene";
 const FABUSHI_APP_SCHEME: &str = "fabushi-app";
 const BRIDGE_IVAR_NAME: &str = "bridgeState";
 const SHARED_IVAR_NAME: &str = "sharedState";
@@ -713,9 +751,11 @@ impl WkWebViewConfig {
     }
 
     /// Per-slot isolated scene/game preset for the fixed 3-slot Swipe Feed recycler pool:
-    /// - Uses a fresh `[WKWebsiteDataStore nonPersistentDataStore]` (`non_persistent_data_store = true`)
-    ///   so each pooled slot gets its own isolated `WebContent` process with zero cross-slot JS/GC
-    ///   or cache-lock contention.
+    /// - Uses a deterministic persistent per-slot `WKWebsiteDataStore` (`fabushi:scenes-slot-v2-{idx}`)
+    ///   via macOS 14+ `dataStoreForIdentifier:` (falling back cleanly to `defaultDataStore` on
+    ///   macOS 12–13) so each slot keeps its own isolated `WebContent` process while persisting
+    ///   WebKit HTTP caches, JSC bytecode caches, and compiled ANGLE/Metal GPU shader caches across
+    ///   slides and app launches.
     /// - Sets `disable_inactive_throttling = true` (`WKInactiveSchedulingPolicyNone` on macOS 14+)
     ///   so prewarming slots are never throttled or suspended before visual readiness.
     /// - Sets `is_scene_slot = true` while keeping `require_isolated_data_store = false` and
@@ -723,8 +763,8 @@ impl WkWebViewConfig {
     ///   `set_hidden(false)` never silently unmutes audio.
     pub fn scene_slot_isolated(slot_idx: usize) -> Self {
         Self {
-            profile_id: Some(format!("fabushi:scenes-slot-{slot_idx}")),
-            ephemeral: true,
+            profile_id: Some(format!("fabushi:scenes-slot-v2-{slot_idx}")),
+            ephemeral: false,
             inject_telegram_proxy: false,
             enable_fabushi_host_bridge: false,
             inject_observer_scripts: false,
@@ -736,7 +776,7 @@ impl WkWebViewConfig {
             is_dark_mode: true,
             downloads_dir: None,
             disable_navigation_gestures: true,
-            non_persistent_data_store: true,
+            non_persistent_data_store: false,
             disable_inactive_throttling: true,
             is_scene_slot: true,
         }
@@ -789,6 +829,9 @@ pub enum WkWebViewEvent {
     },
     FabushiHostRpc {
         request_json: String,
+    },
+    SceneBridgeJson {
+        payload_json: String,
     },
     FabushiAppCrashed {
         app_id: String,
@@ -1525,6 +1568,7 @@ struct MainThreadWebViewHandles {
     script_handler: *mut Object,
     recorder_handler: *mut Object,
     fabushi_host_handler: *mut Object,
+    scene_bridge_handler: *mut Object,
     passkey_handler: *mut Object,
     scheme_handler: *mut Object,
     nav_delegate: *mut Object,
@@ -1921,7 +1965,35 @@ enum ScriptHandlerMode {
     TelegramBridge,
     DomRecorder,
     FabushiHost,
+    SceneBridge,
     PasskeyGate,
+}
+
+fn is_loopback_scene_bridge_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some((scheme, rest)) = lower.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    match scheme {
+        "fabushi-app" => true,
+        "http" => {
+            authority == "127.0.0.1"
+                || authority.starts_with("127.0.0.1:")
+                || authority == "localhost"
+                || authority.starts_with("localhost:")
+                || authority == "[::1]"
+                || authority.starts_with("[::1]:")
+        }
+        _ => false,
+    }
 }
 
 struct BridgeState {
@@ -1944,11 +2016,13 @@ extern "C" fn did_receive_script_message(
         if !state.shared.alive.load(Ordering::Acquire) {
             return;
         }
-        // Host JSON-RPC & passkey-gate messages never steal NSWindow firstResponder;
+        // Host JSON-RPC, scene bridge, & passkey-gate messages never steal NSWindow firstResponder;
         // skipping the ObjC superview walk avoids hot-path AppKit overhead.
         if !matches!(
             state.mode,
-            ScriptHandlerMode::FabushiHost | ScriptHandlerMode::PasskeyGate
+            ScriptHandlerMode::FabushiHost
+                | ScriptHandlerMode::SceneBridge
+                | ScriptHandlerMode::PasskeyGate
         ) && (!state.shared.allow_first_responder.load(Ordering::Acquire)
             || (state.shared.require_user_click_for_focus.load(Ordering::Acquire)
                 && !state.shared.keyboard_focus_granted.load(Ordering::Acquire)))
@@ -2108,6 +2182,46 @@ extern "C" fn did_receive_script_message(
                 state
                     .shared
                     .push_event(WkWebViewEvent::FabushiHostRpc { request_json });
+            }
+            ScriptHandlerMode::SceneBridge => {
+                if message.is_null() || body.is_null() {
+                    return;
+                }
+                let frame_info: *mut Object = msg_send![message, frameInfo];
+                if frame_info.is_null() {
+                    return;
+                }
+                let is_main_frame: BOOL = msg_send![frame_info, isMainFrame];
+                if is_main_frame == NO {
+                    return;
+                }
+                let frame_req: *mut Object = msg_send![frame_info, request];
+                if frame_req.is_null() {
+                    return;
+                }
+                let frame_ns_url: *mut Object = msg_send![frame_req, URL];
+                if frame_ns_url.is_null() {
+                    return;
+                }
+                let frame_url = nsurl_to_rust(frame_ns_url);
+                if !is_loopback_scene_bridge_url(&frame_url) {
+                    return;
+                }
+                let is_str: BOOL = msg_send![body, isKindOfClass: class!(NSString)];
+                let payload_json = if is_str != NO {
+                    nsstring_to_rust(body)
+                } else {
+                    objc_value_to_json(body).to_string()
+                };
+                const MAX_SCENE_BRIDGE_IPC_BYTES: usize = 64 * 1024;
+                if payload_json.trim().is_empty()
+                    || payload_json.len() > MAX_SCENE_BRIDGE_IPC_BYTES
+                {
+                    return;
+                }
+                state
+                    .shared
+                    .push_event(WkWebViewEvent::SceneBridgeJson { payload_json });
             }
             ScriptHandlerMode::PasskeyGate => {
                 if message.is_null() || body.is_null() {
@@ -2429,11 +2543,20 @@ unsafe fn restore_superview_first_responder_for_webview(webview: *mut Object) {
         return;
     }
     unsafe {
-        let superview: *mut Object = msg_send![webview, superview];
-        if superview.is_null() {
+        let mut target_parent: *mut Object = msg_send![webview, superview];
+        if target_parent.is_null() {
             return;
         }
-        restore_parent_first_responder_if_owned_by_webview(superview, webview);
+        if let Some(deck_cls) = Class::get("FabushiSceneDeckView") {
+            let is_deck: BOOL = msg_send![target_parent, isKindOfClass: deck_cls];
+            if is_deck != NO {
+                let grand_parent: *mut Object = msg_send![target_parent, superview];
+                if !grand_parent.is_null() {
+                    target_parent = grand_parent;
+                }
+            }
+        }
+        restore_parent_first_responder_if_owned_by_webview(target_parent, webview);
     }
 }
 
@@ -6088,6 +6211,7 @@ pub struct EmbeddedWkWebView {
     has_fabushi_host_bridge: bool,
     is_hosted_url_isolated: bool,
     is_scene_slot: bool,
+    in_scene_deck: Cell<bool>,
     disable_inactive_throttling: bool,
     profile_id: Option<String>,
     bring_to_front_on_show: bool,
@@ -6097,6 +6221,7 @@ pub struct EmbeddedWkWebView {
     last_alpha: Cell<Option<f64>>,
     last_z_position: Cell<Option<f64>>,
     last_layer_opaque: Cell<Option<bool>>,
+    last_draws_async: Cell<Option<bool>>,
     last_scene_interactive: Cell<Option<bool>>,
     last_inactive_policy: Cell<Option<isize>>,
     last_scene_presentation: Cell<Option<SceneSlotPresentation>>,
@@ -6136,10 +6261,31 @@ impl EmbeddedWkWebView {
         Self::attach_to_parent_ns_view_addr(addr, config)
     }
 
+    /// Attaches a native scene `WKWebView` directly inside a hardware-clipped [`MacSceneDeck`]
+    /// container so it is clipped by `masksToBounds = YES` from frame 0, while keeping
+    /// `parent_ns_view` anchored to the host `GPUIView` for first-responder restoration.
+    pub fn attach_to_scene_deck(
+        deck: &MacSceneDeck,
+        config: WkWebViewConfig,
+    ) -> Option<(Self, UnboundedReceiver<()>)> {
+        if deck.deck_ptr.is_null() || deck.parent_ns_view.is_null() {
+            return None;
+        }
+        Self::attach_to_parent_inner(deck.parent_ns_view as usize, Some(deck), config)
+    }
+
     /// Attaches a native `WKWebView` directly to a cached AppKit `NSView` pointer address on the
     /// macOS main thread. Safe only when `parent_ns_view_addr` belongs to a live window `NSView`.
     pub fn attach_to_parent_ns_view_addr(
         parent_ns_view_addr: usize,
+        config: WkWebViewConfig,
+    ) -> Option<(Self, UnboundedReceiver<()>)> {
+        Self::attach_to_parent_inner(parent_ns_view_addr, None, config)
+    }
+
+    fn attach_to_parent_inner(
+        parent_ns_view_addr: usize,
+        scene_deck: Option<&MacSceneDeck>,
         config: WkWebViewConfig,
     ) -> Option<(Self, UnboundedReceiver<()>)> {
         if is_headless_or_offline_test_env() || parent_ns_view_addr == 0 {
@@ -6374,6 +6520,7 @@ impl EmbeddedWkWebView {
             let register_telegram_handler = config.inject_telegram_proxy;
             let register_recorder_handler = config.inject_observer_scripts;
             let register_fabushi_host_handler = config.enable_fabushi_host_bridge;
+            let register_scene_bridge_handler = config.is_scene_slot;
             let register_passkey_handler = !config.disable_navigation_gestures
                 && !crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement();
 
@@ -6409,6 +6556,11 @@ impl EmbeddedWkWebView {
             } else {
                 ptr::null_mut()
             };
+            let scene_bridge_handler: *mut Object = if register_scene_bridge_handler {
+                msg_send![handler_cls, new]
+            } else {
+                ptr::null_mut()
+            };
             let passkey_handler: *mut Object = if register_passkey_handler {
                 msg_send![handler_cls, new]
             } else {
@@ -6417,6 +6569,7 @@ impl EmbeddedWkWebView {
             if (register_telegram_handler && script_handler.is_null())
                 || (register_recorder_handler && recorder_handler.is_null())
                 || (register_fabushi_host_handler && fabushi_host_handler.is_null())
+                || (register_scene_bridge_handler && scene_bridge_handler.is_null())
                 || (register_passkey_handler && passkey_handler.is_null())
             {
                 if !script_handler.is_null() {
@@ -6427,6 +6580,9 @@ impl EmbeddedWkWebView {
                 }
                 if !fabushi_host_handler.is_null() {
                     let _: () = msg_send![fabushi_host_handler, release];
+                }
+                if !scene_bridge_handler.is_null() {
+                    let _: () = msg_send![scene_bridge_handler, release];
                 }
                 if !passkey_handler.is_null() {
                     let _: () = msg_send![passkey_handler, release];
@@ -6473,6 +6629,21 @@ impl EmbeddedWkWebView {
                     name: fabushi_name
                 ];
                 let _: () = msg_send![fabushi_name, release];
+            }
+
+            if !scene_bridge_handler.is_null() {
+                let scene_box = Box::into_raw(Box::new(BridgeState {
+                    shared: Arc::clone(&shared),
+                    mode: ScriptHandlerMode::SceneBridge,
+                }));
+                (*scene_bridge_handler).set_ivar(BRIDGE_IVAR_NAME, scene_box as *mut c_void);
+                let scene_name = alloc_nsstring(SCENE_BRIDGE_HANDLER_NAME);
+                let _: () = msg_send![
+                    ucc,
+                    addScriptMessageHandler: scene_bridge_handler
+                    name: scene_name
+                ];
+                let _: () = msg_send![scene_name, release];
             }
 
             if !passkey_handler.is_null() {
@@ -6551,6 +6722,12 @@ impl EmbeddedWkWebView {
                     let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n3];
                     let _: () = msg_send![n3, release];
                     let _: () = msg_send![fabushi_host_handler, release];
+                }
+                if !scene_bridge_handler.is_null() {
+                    let n_scene = alloc_nsstring(SCENE_BRIDGE_HANDLER_NAME);
+                    let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n_scene];
+                    let _: () = msg_send![n_scene, release];
+                    let _: () = msg_send![scene_bridge_handler, release];
                 }
                 if !passkey_handler.is_null() {
                     let n4 = alloc_nsstring(WK_PASSKEY_HANDLER_NAME);
@@ -6659,7 +6836,15 @@ impl EmbeddedWkWebView {
             // paints stark default #FFFFFF behind or during dark Mini App loads.
             Self::apply_webview_background_appearance(webview, config.is_dark_mode);
 
-            if config.is_scene_slot {
+            let attached_to_deck = if let Some(deck) = scene_deck {
+                fabushi_scene_deck_attach_webview(deck.deck_ptr, webview as *mut c_void);
+                true
+            } else {
+                false
+            };
+            if attached_to_deck {
+                // Attached cleanly inside hardware-clipped `FabushiSceneDeckView` as Parked.
+            } else if config.is_scene_slot {
                 with_disabled_ca_actions(|| {
                     let _: () = msg_send![webview, setWantsLayer: YES];
                     let layer: *mut Object = msg_send![webview, layer];
@@ -6694,6 +6879,7 @@ impl EmbeddedWkWebView {
                         script_handler,
                         recorder_handler,
                         fabushi_host_handler,
+                        scene_bridge_handler,
                         passkey_handler,
                         scheme_handler,
                         nav_delegate,
@@ -6703,6 +6889,9 @@ impl EmbeddedWkWebView {
                 );
             });
 
+            let initial_deck_frame = scene_deck
+                .and_then(|d| d.deck_size.get())
+                .map(|(w, h)| (0.0, 0.0, w, h));
             let backend = Arc::new(WkWebViewBackend::from_shared(Arc::clone(&shared)));
             Some((
                 Self {
@@ -6715,6 +6904,7 @@ impl EmbeddedWkWebView {
                     has_fabushi_host_bridge: config.enable_fabushi_host_bridge,
                     is_hosted_url_isolated: config.require_isolated_data_store,
                     is_scene_slot: config.is_scene_slot,
+                    in_scene_deck: Cell::new(attached_to_deck),
                     disable_inactive_throttling: config.disable_inactive_throttling,
                     profile_id: config
                         .profile_id
@@ -6725,7 +6915,7 @@ impl EmbeddedWkWebView {
                     bring_to_front_on_show: true,
                     is_hidden: Cell::new(true),
                     appkit_hidden: Cell::new(true),
-                    last_frame: Cell::new(None),
+                    last_frame: Cell::new(initial_deck_frame),
                     last_alpha: Cell::new(Some(if config.is_scene_slot { 0.0 } else { 1.0 })),
                     last_z_position: Cell::new(if config.is_scene_slot {
                         Some(-20.0)
@@ -6733,9 +6923,14 @@ impl EmbeddedWkWebView {
                         None
                     }),
                     last_layer_opaque: Cell::new(None),
+                    last_draws_async: Cell::new(Some(false)),
                     last_scene_interactive: Cell::new(Some(!config.is_scene_slot)),
                     last_inactive_policy: Cell::new(initial_inactive_policy),
-                    last_scene_presentation: Cell::new(None),
+                    last_scene_presentation: Cell::new(if attached_to_deck {
+                        Some(SceneSlotPresentation::Parked)
+                    } else {
+                        None
+                    }),
                     last_zoom: None,
                     media_suspended: AtomicBool::new(false),
                     last_host_focused_notified: None,
@@ -7497,13 +7692,16 @@ impl EmbeddedWkWebView {
 
     /// Updates `CALayer` zPosition, opaqueness (allowing WindowServer occlusion culling behind an
     /// opaque Active scene), and asynchronous compositing only when values actually changed.
+    /// Explicitly toggles `drawsAsynchronously` back to `NO` on `Active` so it never stays sticky.
     fn apply_scene_layer_properties(&self, z: f64, opaque: bool, draws_async: bool) {
         if self.webview.is_null() {
             return;
         }
         let need_z = self.last_z_position.get() != Some(z);
         let need_opaque = self.is_scene_slot && self.last_layer_opaque.get() != Some(opaque);
-        if !need_z && !need_opaque && !draws_async {
+        let need_draws_async =
+            self.is_scene_slot && self.last_draws_async.get() != Some(draws_async);
+        if !need_z && !need_opaque && !need_draws_async {
             return;
         }
         unsafe {
@@ -7524,14 +7722,81 @@ impl EmbeddedWkWebView {
                 }
                 self.last_layer_opaque.set(Some(opaque));
             }
-            if draws_async {
+            if need_draws_async {
                 let responds_async: BOOL =
                     msg_send![layer, respondsToSelector: sel!(setDrawsAsynchronously:)];
                 if responds_async != NO {
-                    let _: () = msg_send![layer, setDrawsAsynchronously: YES];
+                    let flag: BOOL = if draws_async { YES } else { NO };
+                    let _: () = msg_send![layer, setDrawsAsynchronously: flag];
                 }
+                self.last_draws_async.set(Some(draws_async));
             }
         }
+    }
+
+    /// Synchronizes Rust-side interactivity, responder, media, and cached layer state when a
+    /// [`MacSceneDeck`] transitions this slot's presentation on the Objective-C layer tree.
+    fn sync_rust_state_for_deck_role(
+        &self,
+        presentation: SceneSlotPresentation,
+        deck_size: Option<(f64, f64)>,
+    ) {
+        if let Some((w, h)) = deck_size {
+            self.last_frame.set(Some((0.0, 0.0, w, h)));
+        }
+        match presentation {
+            SceneSlotPresentation::Active => {
+                self.set_scene_interactive_flag(true);
+                self.shared.ignore_hit_test.store(false, Ordering::Release);
+                self.is_hidden.set(false);
+                self.appkit_hidden.set(false);
+                self.last_alpha.set(Some(1.0));
+                self.last_z_position.set(Some(0.0));
+                self.last_layer_opaque.set(Some(true));
+                self.last_draws_async.set(Some(false));
+                self.last_inactive_policy.set(Some(2));
+            }
+            SceneSlotPresentation::Prewarming => {
+                self.set_scene_interactive_flag(false);
+                self.shared.ignore_hit_test.store(true, Ordering::Release);
+                self.shared
+                    .allow_first_responder
+                    .store(false, Ordering::Release);
+                self.shared
+                    .keyboard_focus_granted
+                    .store(false, Ordering::Release);
+                self.clear_became_first_responder();
+                self.restore_parent_first_responder();
+                self.is_hidden.set(true);
+                self.appkit_hidden.set(false);
+                self.last_alpha.set(Some(1.0));
+                self.last_z_position.set(Some(-10.0));
+                self.last_layer_opaque.set(Some(true));
+                self.last_draws_async.set(Some(false));
+                self.last_inactive_policy.set(Some(2));
+            }
+            SceneSlotPresentation::Parked => {
+                self.set_scene_interactive_flag(false);
+                self.shared.ignore_hit_test.store(true, Ordering::Release);
+                self.shared
+                    .allow_first_responder
+                    .store(false, Ordering::Release);
+                self.shared
+                    .keyboard_focus_granted
+                    .store(false, Ordering::Release);
+                self.clear_became_first_responder();
+                self.restore_parent_first_responder();
+                self.is_hidden.set(true);
+                self.appkit_hidden.set(true);
+                self.last_alpha.set(Some(0.0));
+                self.last_z_position.set(Some(-20.0));
+                self.last_layer_opaque.set(Some(false));
+                self.last_draws_async.set(Some(false));
+                self.last_inactive_policy.set(Some(0));
+                self.force_set_media_suspended(true);
+            }
+        }
+        self.last_scene_presentation.set(Some(presentation));
     }
 
     /// Applies `presentation` transitions to `self.webview` using pure Core Animation layer /
@@ -7556,8 +7821,8 @@ impl EmbeddedWkWebView {
                         self.last_alpha.set(Some(alpha));
                     }
                 }
-                // zPosition 0.0 + opaque = YES orders Active strictly above Prewarming (-10.0) and
-                // Parked (-20.0) while letting WindowServer skip blending hidden layers behind it.
+                // zPosition 0.0 + opaque = YES + drawsAsynchronously = NO orders Active strictly
+                // above Prewarming (-10.0) and Parked (-20.0) with WindowServer occlusion culling.
                 self.apply_scene_layer_properties(0.0, true, false);
             }
             SceneSlotPresentation::Prewarming => {
@@ -7582,13 +7847,13 @@ impl EmbeddedWkWebView {
                         let _: () = msg_send![self.webview, setHidden: flag];
                         self.appkit_hidden.set(false);
                     }
-                    let alpha: f64 = 0.001;
+                    let alpha: f64 = if self.in_scene_deck.get() { 1.0 } else { 0.001 };
                     if self.last_alpha.get() != Some(alpha) {
                         let _: () = msg_send![self.webview, setAlphaValue: alpha];
                         self.last_alpha.set(Some(alpha));
                     }
                 }
-                self.apply_scene_layer_properties(-10.0, false, true);
+                self.apply_scene_layer_properties(-10.0, self.in_scene_deck.get(), false);
                 // Intentionally do NOT unsuspend media during Prewarming.
             }
             SceneSlotPresentation::Parked => {
@@ -7655,12 +7920,18 @@ impl EmbeddedWkWebView {
             self.set_scene_presentation(SceneSlotPresentation::Parked);
             return;
         }
-        let parent_bounds: CgRect = unsafe { msg_send![self.parent_ns_view, bounds] };
-        let x = parent_bounds.origin.x + f64::from(f32::from(bounds.origin.x));
-        let y = (parent_bounds.origin.y + parent_bounds.size.height
-            - f64::from(f32::from(bounds.origin.y))
-            - h)
-            .max(0.0);
+        let (x, y) = if self.in_scene_deck.get() {
+            // Inside `MacSceneDeck`, the container owns the window-space rect; slots fill `(0, 0, w, h)`.
+            (0.0, 0.0)
+        } else {
+            let parent_bounds: CgRect = unsafe { msg_send![self.parent_ns_view, bounds] };
+            let gx = parent_bounds.origin.x + f64::from(f32::from(bounds.origin.x));
+            let gy = (parent_bounds.origin.y + parent_bounds.size.height
+                - f64::from(f32::from(bounds.origin.y))
+                - h)
+                .max(0.0);
+            (gx, gy)
+        };
         let frame_changed = match self.last_frame.get() {
             Some((px, py, pw, ph)) => {
                 (px - x).abs() >= 0.5
@@ -7880,8 +8151,12 @@ impl EmbeddedWkWebView {
         {
             return false;
         }
-        let Some((_, _, w, h)) = self.last_frame.get() else {
-            return false;
+        let (w, h) = match self.last_frame.get() {
+            Some((_, _, w, h)) => (w, h),
+            None => {
+                let b: CgRect = unsafe { msg_send![self.webview, bounds] };
+                (b.size.width, b.size.height)
+            }
         };
         if w < 16.0 || h < 16.0 {
             return false;
@@ -8210,6 +8485,14 @@ impl EmbeddedWkWebView {
                         ];
                         let _: () = msg_send![n3, release];
                     }
+                    if !handles.scene_bridge_handler.is_null() {
+                        let n_scene = alloc_nsstring(SCENE_BRIDGE_HANDLER_NAME);
+                        let _: () = msg_send![
+                            handles.user_content_controller,
+                            removeScriptMessageHandlerForName: n_scene
+                        ];
+                        let _: () = msg_send![n_scene, release];
+                    }
                     if !handles.passkey_handler.is_null() {
                         let n4 = alloc_nsstring(WK_PASSKEY_HANDLER_NAME);
                         let _: () = msg_send![
@@ -8234,6 +8517,9 @@ impl EmbeddedWkWebView {
                 }
                 if !handles.fabushi_host_handler.is_null() {
                     let _: () = msg_send![handles.fabushi_host_handler, release];
+                }
+                if !handles.scene_bridge_handler.is_null() {
+                    let _: () = msg_send![handles.scene_bridge_handler, release];
                 }
                 if !handles.passkey_handler.is_null() {
                     let _: () = msg_send![handles.passkey_handler, release];
@@ -8264,6 +8550,7 @@ impl EmbeddedWkWebView {
         }
         self.webview = ptr::null_mut();
         self.parent_ns_view = ptr::null_mut();
+        self.in_scene_deck.set(false);
         self.loaded_url.clear();
         self.is_hidden.set(true);
         self.appkit_hidden.set(true);
@@ -8271,6 +8558,7 @@ impl EmbeddedWkWebView {
         self.last_alpha.set(Some(1.0));
         self.last_z_position.set(None);
         self.last_layer_opaque.set(None);
+        self.last_draws_async.set(None);
         self.last_scene_interactive.set(None);
         self.last_inactive_policy.set(None);
         self.last_scene_presentation.set(None);
@@ -8287,6 +8575,235 @@ impl EmbeddedWkWebView {
 }
 
 impl Drop for EmbeddedWkWebView {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+fn sanitize_opt_c_string(text: Option<&str>) -> Option<CString> {
+    let raw = text?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.as_bytes().contains(&0) {
+        let cleaned: String = raw.chars().filter(|&ch| ch != '\0').collect();
+        CString::new(cleaned).ok()
+    } else {
+        CString::new(raw).ok()
+    }
+}
+
+#[inline]
+const fn scene_slot_presentation_role_code(pres: SceneSlotPresentation) -> i32 {
+    match pres {
+        SceneSlotPresentation::Active => 0,
+        SceneSlotPresentation::Prewarming => 1,
+        SceneSlotPresentation::Parked => 2,
+    }
+}
+
+/// Safe Rust wrapper around the ARC-managed macOS hardware-clipped CoreAnimation Scene Deck
+/// (`FabushiSceneDeckView` in `native/macos_scene_deck.m`).
+///
+/// Hosts pooled Swipe Feed `WKWebView` slots inside a single opaque `masksToBounds = YES`
+/// container so prewarming slots stay occluded without `alpha = 0.001` translucency over
+/// GPUI's `CAMetalLayer`, cold-boot covers crossfade in hardware, and slide switches glide
+/// at locked 120Hz via WindowServer `CASpringAnimation` with zero GPUI `cx.notify()` churn.
+pub struct MacSceneDeck {
+    deck_ptr: *mut c_void,
+    parent_ns_view: *mut Object,
+    deck_size: Cell<Option<(f64, f64)>>,
+}
+
+impl MacSceneDeck {
+    /// Attaches a new hardware-clipped `FabushiSceneDeckView` below any `bot_dock_overlay`
+    /// inside the host `GPUIView` (`parent_addr`). Returns `None` in headless/offline tests.
+    pub fn attach_to_parent_ns_view_addr(parent_addr: usize) -> Option<Self> {
+        if is_headless_or_offline_test_env() || parent_addr == 0 {
+            return None;
+        }
+        let parent_ns_view = parent_addr as *mut Object;
+        let deck_ptr = unsafe { fabushi_scene_deck_create(parent_ns_view as *mut c_void) };
+        if deck_ptr.is_null() {
+            return None;
+        }
+        super::macos_bot_dock_overlay::raise_bot_dock_overlay_above_subviews(parent_ns_view);
+        Some(Self {
+            deck_ptr,
+            parent_ns_view,
+            deck_size: Cell::new(None),
+        })
+    }
+
+    /// Synchronizes the deck's stage bounds (in GPUI top-left coordinates) and visibility inside
+    /// an atomic disabled-actions `CATransaction`. No-op when unchanged.
+    pub fn sync_frame(&self, bounds: Bounds<Pixels>, visible: bool) {
+        if self.deck_ptr.is_null() {
+            return;
+        }
+        let x = f64::from(f32::from(bounds.origin.x));
+        let y = f64::from(f32::from(bounds.origin.y));
+        let w = f64::from(f32::from(bounds.size.width));
+        let h = f64::from(f32::from(bounds.size.height));
+        if w >= 2.0 && h >= 2.0 {
+            self.deck_size.set(Some((w, h)));
+        }
+        unsafe {
+            fabushi_scene_deck_sync_frame(
+                self.deck_ptr,
+                x,
+                y,
+                w,
+                h,
+                if visible { 1 } else { 0 },
+            );
+        }
+    }
+
+    /// Attaches an existing [`EmbeddedWkWebView`] into this clipped scene deck container.
+    pub fn attach_webview(&self, wv: &EmbeddedWkWebView) {
+        if self.deck_ptr.is_null() || wv.webview.is_null() {
+            return;
+        }
+        unsafe {
+            fabushi_scene_deck_attach_webview(self.deck_ptr, wv.webview as *mut c_void);
+        }
+        wv.in_scene_deck.set(true);
+        wv.sync_rust_state_for_deck_role(SceneSlotPresentation::Parked, self.deck_size.get());
+    }
+
+    /// Transitions a pooled scene `WKWebView` between `Active`, `Prewarming`, and `Parked`
+    /// inside an atomic `CATransaction` while keeping Rust interactivity/snapshot state in sync.
+    pub fn set_slot_presentation(&self, wv: &EmbeddedWkWebView, pres: SceneSlotPresentation) {
+        if self.deck_ptr.is_null() || wv.webview.is_null() {
+            return;
+        }
+        unsafe {
+            fabushi_scene_deck_set_slot_presentation(
+                self.deck_ptr,
+                wv.webview as *mut c_void,
+                scene_slot_presentation_role_code(pres),
+            );
+        }
+        wv.in_scene_deck.set(true);
+        wv.sync_rust_state_for_deck_role(pres, self.deck_size.get());
+    }
+
+    /// Configures the native opaque `coverLayer` (z = 10) for cold-boot poster or loading card
+    /// display, or hides it immediately when `visible == false`.
+    pub fn set_cover_state(
+        &self,
+        poster_jpeg: Option<&[u8]>,
+        title: Option<&str>,
+        subtitle: Option<&str>,
+        visible: bool,
+    ) {
+        if self.deck_ptr.is_null() {
+            return;
+        }
+        let (poster_ptr, poster_len) = match poster_jpeg.filter(|b| !b.is_empty()) {
+            Some(bytes) => (bytes.as_ptr(), bytes.len()),
+            None => (ptr::null(), 0),
+        };
+        let title_c = sanitize_opt_c_string(title);
+        let subtitle_c = sanitize_opt_c_string(subtitle);
+        let title_ptr = title_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let subtitle_ptr = subtitle_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        unsafe {
+            fabushi_scene_deck_set_cover_state(
+                self.deck_ptr,
+                poster_ptr,
+                poster_len,
+                title_ptr,
+                subtitle_ptr,
+                if visible { 1 } else { 0 },
+            );
+        }
+    }
+
+    /// Smoothly crossfades the native opaque `coverLayer` (`opacity 1 -> 0`) on WindowServer GPU
+    /// to reveal the live `Active` WebGL `WKWebView` underneath with zero GPUI redraws.
+    pub fn reveal_active_crossfade(&self, duration_ms: u32) {
+        if self.deck_ptr.is_null() {
+            return;
+        }
+        unsafe {
+            fabushi_scene_deck_reveal_active_crossfade(self.deck_ptr, duration_ms);
+        }
+    }
+
+    /// Executes a hardware 120Hz WindowServer `CASpringAnimation` vertical slide swap between
+    /// `outgoing` and `incoming` (live warm `WKWebView` or cold poster/loading `coverLayer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn animate_swipe(
+        &self,
+        outgoing: Option<&EmbeddedWkWebView>,
+        incoming: Option<&EmbeddedWkWebView>,
+        direction: i8,
+        incoming_poster_jpeg: Option<&[u8]>,
+        fallback_title: Option<&str>,
+        fallback_subtitle: Option<&str>,
+        duration_ms: u32,
+    ) {
+        if self.deck_ptr.is_null() {
+            return;
+        }
+        let out_ptr = outgoing
+            .filter(|w| !w.webview.is_null())
+            .map_or(ptr::null_mut(), |w| w.webview as *mut c_void);
+        let in_ptr = incoming
+            .filter(|w| !w.webview.is_null())
+            .map_or(ptr::null_mut(), |w| w.webview as *mut c_void);
+
+        let deck_size = self.deck_size.get();
+        if let Some(out_wv) = outgoing.filter(|w| !w.webview.is_null()) {
+            // Immediately mute and disable hit-testing/focus on the outgoing view while
+            // WindowServer glides its backing layer off-screen and parks it on completion.
+            out_wv.sync_rust_state_for_deck_role(SceneSlotPresentation::Parked, deck_size);
+        }
+        if let Some(in_wv) = incoming.filter(|w| !w.webview.is_null()) {
+            in_wv.sync_rust_state_for_deck_role(SceneSlotPresentation::Active, deck_size);
+        }
+
+        let (poster_ptr, poster_len) = match incoming_poster_jpeg.filter(|b| !b.is_empty()) {
+            Some(bytes) => (bytes.as_ptr(), bytes.len()),
+            None => (ptr::null(), 0),
+        };
+        let title_c = sanitize_opt_c_string(fallback_title);
+        let subtitle_c = sanitize_opt_c_string(fallback_subtitle);
+        let title_ptr = title_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let subtitle_ptr = subtitle_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+
+        unsafe {
+            fabushi_scene_deck_animate_swipe(
+                self.deck_ptr,
+                out_ptr,
+                in_ptr,
+                i32::from(direction),
+                poster_ptr,
+                poster_len,
+                title_ptr,
+                subtitle_ptr,
+                duration_ms,
+            );
+        }
+    }
+
+    /// Detaches and releases the native `FabushiSceneDeckView` safely (idempotent).
+    pub fn destroy(&mut self) {
+        if !self.deck_ptr.is_null() {
+            let ptr = self.deck_ptr;
+            self.deck_ptr = ptr::null_mut();
+            self.parent_ns_view = ptr::null_mut();
+            self.deck_size.set(None);
+            unsafe {
+                fabushi_scene_deck_destroy(ptr);
+            }
+        }
+    }
+}
+
+impl Drop for MacSceneDeck {
     fn drop(&mut self) {
         self.destroy();
     }
@@ -12624,13 +13141,15 @@ mod tests {
     fn scene_slot_isolated_config_and_shared_state_invariants() {
         let cfg0 = WkWebViewConfig::scene_slot_isolated(0);
         let cfg1 = WkWebViewConfig::scene_slot_isolated(1);
-        assert!(cfg0.non_persistent_data_store);
-        assert!(cfg0.ephemeral);
+        assert!(!cfg0.non_persistent_data_store);
+        assert!(!cfg0.ephemeral);
         assert!(cfg0.disable_inactive_throttling);
         assert!(cfg0.is_scene_slot);
         assert!(!cfg0.require_isolated_data_store);
         assert!(!cfg0.inject_telegram_proxy);
         assert!(cfg0.disable_navigation_gestures);
+        assert_eq!(cfg0.profile_id.as_deref(), Some("fabushi:scenes-slot-v2-0"));
+        assert_eq!(cfg1.profile_id.as_deref(), Some("fabushi:scenes-slot-v2-1"));
         assert_ne!(cfg0.profile_id, cfg1.profile_id);
 
         let pooled = WkWebViewConfig::scene_loopback_pooled();
@@ -12656,5 +13175,43 @@ mod tests {
 
         assert_ne!(SceneSlotPresentation::Active, SceneSlotPresentation::Prewarming);
         assert_ne!(SceneSlotPresentation::Prewarming, SceneSlotPresentation::Parked);
+        assert_eq!(scene_slot_presentation_role_code(SceneSlotPresentation::Active), 0);
+        assert_eq!(scene_slot_presentation_role_code(SceneSlotPresentation::Prewarming), 1);
+        assert_eq!(scene_slot_presentation_role_code(SceneSlotPresentation::Parked), 2);
+    }
+
+    #[test]
+    fn scene_bridge_xpc_url_filter_and_deck_cstring_hygiene() {
+        assert!(is_loopback_scene_bridge_url("http://127.0.0.1:42421/s/tok/fapp/world"));
+        assert!(is_loopback_scene_bridge_url("http://localhost:8080/scene"));
+        assert!(is_loopback_scene_bridge_url("http://[::1]:9000/scene"));
+        assert!(is_loopback_scene_bridge_url("fabushi-app://local.world/index.html"));
+        assert!(!is_loopback_scene_bridge_url("https://example.com/evil"));
+        assert!(!is_loopback_scene_bridge_url("http://127.0.0.1:80@evil.com/scene"));
+        assert!(!is_loopback_scene_bridge_url("http://localhost@evil.com/scene"));
+        assert!(!is_loopback_scene_bridge_url("fabushi-app://user@evil/index.html"));
+        assert!(!is_loopback_scene_bridge_url("javascript:alert(1)"));
+        assert!(!is_loopback_scene_bridge_url(""));
+
+        assert!(sanitize_opt_c_string(None).is_none());
+        assert!(sanitize_opt_c_string(Some("   ")).is_none());
+        assert_eq!(
+            sanitize_opt_c_string(Some("World\0XXL")).unwrap().to_str().unwrap(),
+            "WorldXXL"
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = SharedWebViewState::new(2003, &WkWebViewConfig::scene_slot_isolated(0), tx);
+        state.push_event(WkWebViewEvent::SceneBridgeJson {
+            payload_json: r#"{"kind":"first_frame_ready","slug":"world-slices-xxl"}"#.to_string(),
+        });
+        assert!(rx.try_recv().is_ok());
+        let events = state.drain_queued_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            WkWebViewEvent::SceneBridgeJson { payload_json }
+                if payload_json.contains("first_frame_ready")
+        ));
     }
 }

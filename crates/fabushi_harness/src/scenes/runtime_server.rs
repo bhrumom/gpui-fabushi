@@ -1,9 +1,9 @@
 //! Sandboxed local loopback runtime server (`127.0.0.1:0` + 128-bit CSPRNG capability token)
 //! hosting live HTML/Canvas/WebGL/WebGPU/Three.js scenes, verified offline `.fapp` bundles,
-//! persistent AOT prepared-HTML caches, `.fbworld` world metadata, cached cover images,
-//! zero-copy Three.js r180 vendor modules, local video streaming, and bridge telemetry.
+//! persistent AOT prepared-HTML caches, cached cover images, zero-copy Three.js r180 vendor
+//! modules, local video streaming, and bridge telemetry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,11 +19,10 @@ use axum::routing::{get, post};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Notify, Semaphore, broadcast, oneshot};
+use tokio::sync::{Notify, Semaphore, broadcast, oneshot, watch};
 
 use crate::apps::installer::FabushiAppInstaller;
 use crate::apps::package::{FappVerificationPolicy, sha256_hex};
-use crate::world_engine::WorldEngineStore;
 
 use super::disk_cache::{
     DEFAULT_PREPARED_DISK_CACHE_MAX_BYTES, DEFAULT_PREPARED_DISK_CACHE_MAX_ENTRIES, SceneDiskCache,
@@ -42,7 +41,6 @@ use super::ram_stream::{
     RamFappMountStore, RamMountedAppSummary, RamStreamMountSpec, RemoteFappArchiveFetcher,
     RemoteFappMountRequest, schedule_fapp_aot_preprepare, schedule_ram_app_aot_preprepare,
 };
-use super::ram_stream_hydrate::{serve_fbworld_binary, serve_world_meta};
 use super::runtime_html::{
     PREPARED_TOKEN_PLACEHOLDER, SceneInteractionMode, build_fapp_html_etag, epoch_etag_tag,
     finalize_prepared_html, is_patchable_session_token,
@@ -197,12 +195,11 @@ pub(super) struct RuntimeServerState {
     pub(super) ram_store: Arc<RamFappMountStore>,
     pub(super) response_cache: PreparedResponseCache,
     pub(super) events_tx: broadcast::Sender<SceneBridgeEvent>,
-    pub(super) world_store: RwLock<Option<Arc<WorldEngineStore>>>,
     active_dpr: AtomicU8,
     active_muted: AtomicBool,
     aot_preprepare_enabled: AtomicBool,
     pub(super) aot_semaphore: Semaphore,
-    pub(super) aot_in_flight: Mutex<HashSet<PreparedHtmlCacheKey>>,
+    pub(super) aot_in_flight: Mutex<HashMap<PreparedHtmlCacheKey, watch::Receiver<bool>>>,
     pub(super) aot_active_count: AtomicUsize,
     pub(super) aot_idle_notify: Notify,
 }
@@ -222,12 +219,26 @@ impl RuntimeServerState {
         if !preload && let Some(m) = muted { self.active_muted.store(m, Ordering::Release); }
     }
 
-    pub(super) fn scene_html_snapshot(&self, clean_slug: &str) -> Option<(String, String, String, String)> {
-        self.scenes.read().get(clean_slug).and_then(|e| {
-            (!e.reg.html_bundle.trim().is_empty()).then(|| {
-                (e.reg.slug.clone(), e.reg.title.clone(), e.html_sha256.clone(), e.reg.html_bundle.clone())
-            })
-        })
+    /// Spawns a fire-and-forget blocking L2 disk write tracked by `aot_active_count` so HTTP
+    /// responses never block on `fsync` while `wait_for_aot_idle()` drains cleanly in tests.
+    pub(super) fn spawn_background_disk_write<F>(self: &Arc<Self>, work: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        struct ActiveDrop(Arc<RuntimeServerState>);
+        impl Drop for ActiveDrop {
+            fn drop(&mut self) {
+                if self.0.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.0.aot_idle_notify.notify_waiters();
+                }
+            }
+        }
+        self.aot_active_count.fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveDrop(Arc::clone(self));
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            work();
+        });
     }
 }
 
@@ -255,11 +266,6 @@ impl LocalSceneRuntimeServer {
         #[cfg(test)]
         let response_cache = PreparedResponseCache::default();
 
-        #[cfg(not(test))]
-        let world_store = WorldEngineStore::open_default().ok().map(Arc::new);
-        #[cfg(test)]
-        let world_store: Option<Arc<WorldEngineStore>> = None;
-
         let state = Arc::new(RuntimeServerState {
             token: token.clone(),
             scenes: RwLock::new(HashMap::new()),
@@ -267,12 +273,11 @@ impl LocalSceneRuntimeServer {
             ram_store: Arc::new(RamFappMountStore::default()),
             response_cache,
             events_tx,
-            world_store: RwLock::new(world_store),
             active_dpr: AtomicU8::new(encode_dpr_mode(SceneDprMode::Auto)),
             active_muted: AtomicBool::new(false),
             aot_preprepare_enabled: AtomicBool::new(true),
             aot_semaphore: Semaphore::new(MAX_CONCURRENT_AOT_PREPREPARE),
-            aot_in_flight: Mutex::new(HashSet::new()),
+            aot_in_flight: Mutex::new(HashMap::new()),
             aot_active_count: AtomicUsize::new(0),
             aot_idle_notify: Notify::new(),
         });
@@ -299,8 +304,6 @@ impl LocalSceneRuntimeServer {
             .route("/s/{token}/apps/{app_id}/{*rel_path}", get(serve_fapp_asset))
             .route("/s/{token}/fapp-rpc/{app_id}", post(handle_fapp_rpc))
             .route("/s/{token}/apps-rpc/{app_id}", post(handle_fapp_rpc))
-            .route("/s/{token}/world-meta/{app_id}", get(serve_world_meta))
-            .route("/s/{token}/fbworld/{app_id}", get(serve_fbworld_binary))
             .route("/s/{token}/events", post(ingest_bridge_event))
             .with_state(Arc::clone(&state));
 
@@ -388,7 +391,7 @@ impl LocalSceneRuntimeServer {
         schedule_fapp_aot_preprepare(Arc::clone(&self.state), app_id);
     }
 
-    /// Awaits completion of all currently scheduled background AOT pre-prepare tasks.
+    /// Awaits completion of all currently scheduled background AOT pre-prepare & L2 flush tasks.
     pub async fn wait_for_aot_idle(&self) {
         loop {
             let notified = self.state.aot_idle_notify.notified();
@@ -397,15 +400,6 @@ impl LocalSceneRuntimeServer {
             }
             notified.await;
         }
-    }
-
-    /// Attaches a local [`WorldEngineStore`] for `/s/{tok}/world-meta/{app_id}` & `/fbworld/{app_id}`.
-    pub fn set_world_engine_store(&self, store: Option<Arc<WorldEngineStore>>) {
-        *self.state.world_store.write() = store;
-    }
-
-    pub fn world_engine_store(&self) -> Option<Arc<WorldEngineStore>> {
-        self.state.world_store.read().clone()
     }
 
     pub fn mount_ram_stream_index(
@@ -475,14 +469,6 @@ impl LocalSceneRuntimeServer {
 
     pub fn fapp_cover_url(&self, app_id: &str) -> String {
         format!("http://{}/s/{}/apps/{}/cover", self.addr, self.token, app_id.trim())
-    }
-
-    pub fn fapp_world_meta_url(&self, app_id: &str) -> String {
-        format!("http://{}/s/{}/world-meta/{}", self.addr, self.token, app_id.trim())
-    }
-
-    pub fn fapp_fbworld_url(&self, app_id: &str) -> String {
-        format!("http://{}/s/{}/fbworld/{}", self.addr, self.token, app_id.trim())
     }
 
     pub fn scene_url(&self, slug: &str, video_mode: bool, autoplay: bool, interaction: SceneInteractionMode) -> String {
@@ -646,12 +632,16 @@ async fn serve_scene(
         );
         finalize_prepared_html(html, &session_tok, use_placeholder, etag, SCENE_LOOPBACK_CSP.to_string())
     };
+    state.response_cache.insert_html(cache_key.clone(), out.cached.clone());
     if let Some(tpl) = out.disk_template {
-        state.response_cache.put_html_disk(
-            cache_key.clone(), epoch, out.cached.etag.clone(), tpl.csp, tpl.template_bytes, tpl.token_offsets,
-        ).await;
+        let state_bg = Arc::clone(&state);
+        let etag_bg = out.cached.etag.clone();
+        state.spawn_background_disk_write(move || {
+            state_bg.response_cache.put_html_disk_sync(
+                &cache_key, &epoch, &etag_bg, &tpl.csp, &tpl.template_bytes, &tpl.token_offsets,
+            );
+        });
     }
-    state.response_cache.insert_html(cache_key, out.cached.clone());
     cached_html_response(out.cached, &req_headers)
 }
 

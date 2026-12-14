@@ -303,6 +303,8 @@ pub enum BrowserRunStepAction {
     WaitForPopup {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        auto_switch: bool,
     },
     WaitForNetworkIdle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +355,10 @@ pub enum BrowserRunStepAction {
         target_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     CloseTab {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -566,7 +572,81 @@ pub struct BrowserRunResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_status_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Metadata describing one accessible tab visible to [`BrowserRunEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserRunTabInfo {
+    pub tab_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener_tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cef_tab_id: Option<u64>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub opened_by: crate::page_ledger::PageOrigin,
+}
+
+/// Flexible selector for switching or closing tabs inside [`BrowserRunEngine`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserRunTabQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Live resolved tab returned by [`BrowserRunTabHost`] so [`BrowserRunEngine`] can switch its
+/// active [`crate::backend::BrowserSessionBackend`] mid-run across CEF, WKWebView, or CDP tabs.
+#[derive(Clone)]
+pub struct ResolvedRunTab {
+    pub info: BrowserRunTabInfo,
+    pub backend: std::sync::Arc<dyn crate::backend::BrowserSessionBackend>,
+}
+
+/// Multi-tab host bridge enabling [`BrowserRunEngine`] to enumerate, open, adopt popups, focus,
+/// switch backends, and close tabs across any underlying browser engine (CEF, WKWebView, CDP).
+#[async_trait]
+pub trait BrowserRunTabHost: Send + Sync {
+    async fn list_tabs(&self) -> Vec<BrowserRunTabInfo>;
+
+    async fn open_tab(&self, url: Option<&str>) -> Result<ResolvedRunTab, BotBrowserError>;
+
+    async fn switch_tab(
+        &self,
+        query: &BrowserRunTabQuery,
+    ) -> Result<ResolvedRunTab, BotBrowserError>;
+
+    async fn close_tab(
+        &self,
+        query: &BrowserRunTabQuery,
+    ) -> Result<BrowserRunTabInfo, BotBrowserError>;
+
+    async fn adopt_popup(
+        &self,
+        opener_tab_id: &str,
+        popup: &crate::types::PopupEvent,
+    ) -> Option<ResolvedRunTab> {
+        let _ = (opener_tab_id, popup);
+        None
+    }
+
+    async fn on_active_tab_changed(&self, _tab: &ResolvedRunTab) {}
 }
 
 /// Decision returned by [`BrowserRunGuard::before_step`] and [`BrowserRunGuard::after_step`].

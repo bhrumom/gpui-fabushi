@@ -931,7 +931,9 @@ pub fn build_readonly_proxy_eval_js(expression: &str) -> Result<String, BotBrows
       protocol: String(_realWin.location && _realWin.location.protocol || ""),
       host: String(_realWin.location && _realWin.location.host || ""),
       hostname: String(_realWin.location && _realWin.location.hostname || ""),
+      port: String(_realWin.location && _realWin.location.port || ""),
       pathname: String(_realWin.location && _realWin.location.pathname || ""),
+      search: String(_realWin.location && _realWin.location.search || ""),
       hash: String(_realWin.location && _realWin.location.hash || "")
     });
     const safeDocument = wrapReadOnly(_realDoc);
@@ -1031,9 +1033,12 @@ pub fn build_readonly_proxy_eval_js(expression: &str) -> Result<String, BotBrows
     const safeOut = rawResult === undefined ? null : rawResult;
     return JSON.stringify({ ok: true, value: safeOut });
   } catch (err) {
+    const errMsg = String((err && err.message) ? err.message : err);
+    const isBlocked = errMsg.indexOf("read-only DOM ") === 0;
     return JSON.stringify({
       ok: false,
-      error: String((err && err.message) ? err.message : err)
+      blocked: isBlocked,
+      error: errMsg
     });
   }
 })()"####;
@@ -1197,13 +1202,15 @@ struct EvalEnvelope {
     #[serde(default)]
     ok: bool,
     #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
     value: Value,
     #[serde(default)]
     error: Option<String>,
 }
 
-/// Parses the `{ ok, value, error }` envelope emitted by [`build_readonly_proxy_eval_js`] and
-/// applies secret redaction and size capping.
+/// Parses the `{ ok, blocked, value, error }` envelope emitted by [`build_readonly_proxy_eval_js`]
+/// and applies secret redaction and size capping.
 pub fn parse_and_sanitize_readonly_eval(raw: Value) -> Result<ReadOnlyEvalResult, BotBrowserError> {
     let envelope_opt: Option<EvalEnvelope> = if let Some(s) = raw.as_str() {
         serde_json::from_str(s).ok()
@@ -1216,11 +1223,23 @@ pub fn parse_and_sanitize_readonly_eval(raw: Value) -> Result<ReadOnlyEvalResult
             env.value,
             MAX_READONLY_EVAL_OUTPUT_BYTES,
         )),
-        Some(env) => Err(BotBrowserError::PermissionDenied(format!(
-            "readonly evaluate rejected: {}",
-            env.error
-                .unwrap_or_else(|| "blocked by read-only DOM sandbox".to_string())
-        ))),
+        Some(env) => {
+            let reason = env
+                .error
+                .unwrap_or_else(|| "blocked by read-only DOM sandbox".to_string());
+            let is_sandbox_block = env.blocked
+                || reason.starts_with("read-only DOM ")
+                || reason.contains("blocked by read-only DOM sandbox");
+            if is_sandbox_block {
+                Err(BotBrowserError::PermissionDenied(format!(
+                    "readonly evaluate rejected: {reason}"
+                )))
+            } else {
+                Err(BotBrowserError::ScriptReplay(format!(
+                    "readonly evaluate runtime error: {reason}"
+                )))
+            }
+        }
         None => Ok(sanitize_readonly_eval_value(
             raw,
             MAX_READONLY_EVAL_OUTPUT_BYTES,

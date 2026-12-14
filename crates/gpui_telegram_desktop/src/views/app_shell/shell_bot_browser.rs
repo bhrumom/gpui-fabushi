@@ -16836,6 +16836,67 @@ impl AppShell {
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }
+            BrowserAutomationEvent::TabFocused {
+                session_id,
+                url,
+                title,
+            } => {
+                let bw = self.ensure_browser_workspace_background(cx);
+                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
+                {
+                    let backend = live_sess.backend();
+                    let mode = live_sess.control_mode();
+                    bw.update(cx, |w, wcx| {
+                        w.sync_live_bot_session(
+                            session_id.clone(),
+                            backend,
+                            live_sess,
+                            url.clone(),
+                            title.clone(),
+                            None,
+                            Some(mode),
+                            true,
+                            wcx,
+                        );
+                    });
+                } else {
+                    bw.update(cx, |w, wcx| {
+                        let _ = w.activate_tab(&session_id, wcx);
+                    });
+                }
+                let owner_cid = self
+                    .bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&session_id)
+                    .filter(|&c| c > 0)
+                    .map(|c| c as u64)
+                    .or_else(|| self.ensure_active_side_panel_chat_bound(cx));
+                let bot_visible = self
+                    .bot_browser
+                    .browser_registry
+                    .tab_visibility(&session_id)
+                    .map(|s| s.bot_visible)
+                    .unwrap_or_else(|| {
+                        crate::views::browser::BrowserWorkspace::is_agent_tab_session_id(
+                            &session_id,
+                        )
+                    });
+                if !self
+                    .floating_tabs
+                    .detached_browser_tab_ids()
+                    .contains(&session_id)
+                {
+                    self.register_browser_tab_for_chat(
+                        owner_cid,
+                        session_id.clone(),
+                        true,
+                        bot_visible,
+                        cx,
+                    );
+                }
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
+            }
             BrowserAutomationEvent::StepFailed { .. }
             | BrowserAutomationEvent::TraceCompleted { .. }
             | BrowserAutomationEvent::ScriptDistilled { .. } => {}
@@ -16996,10 +17057,17 @@ impl AppShell {
         let resolved_tid = requested_sid.or_else(|| bw.read(cx).session.active_tab_id.clone());
         if let Some(tid) = resolved_tid {
             if !self.floating_tabs.detached_browser_tab_ids().contains(&tid) {
-                let is_bot_auto = tid.starts_with("btab_")
-                    || tid.starts_with("atab_")
-                    || tid.starts_with("local_chat_")
-                    || tid.starts_with("local_group_");
+                let is_bot_auto = self
+                    .bot_browser
+                    .browser_registry
+                    .tab_visibility(&tid)
+                    .map(|s| s.bot_visible)
+                    .unwrap_or_else(|| {
+                        tid.starts_with("btab_")
+                            || tid.starts_with("atab_")
+                            || tid.starts_with("local_chat_")
+                            || tid.starts_with("local_group_")
+                    });
                 self.register_browser_tab_for_chat(active_cid, tid, true, is_bot_auto, cx);
             }
         }

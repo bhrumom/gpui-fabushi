@@ -1011,6 +1011,24 @@ impl ContextPool {
         self.default_tabs.insert(tab_id);
     }
 
+    /// Registers an adopted OSR popup created by `opener_tab_id`, inheriting either the default
+    /// context or the opener's pooled `FingerprintProfile` context entry so `is_tab_ready` and
+    /// teardown reference counting stay strictly balanced.
+    pub fn register_adopted_popup_tab(&mut self, opener_tab_id: u64, popup_tab_id: u64) {
+        if self.default_tabs.contains(&opener_tab_id) {
+            self.default_tabs.insert(popup_tab_id);
+            return;
+        }
+        if let Some(key) = self.tab_keys.get(&opener_tab_id).cloned()
+            && let Some(entry) = self.entries.get_mut(&key)
+        {
+            entry.tabs.insert(popup_tab_id);
+            self.tab_keys.insert(popup_tab_id, key);
+            return;
+        }
+        self.default_tabs.insert(popup_tab_id);
+    }
+
     /// Fail-closed readiness check for any tab (`#281` & `#292`):
     /// - `false` for any unknown, closed, uninitialized, failed-pref, or proxy-suspended tab;
     /// - `true` for live `ContextKind::Default` tabs;

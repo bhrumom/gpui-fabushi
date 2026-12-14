@@ -841,7 +841,11 @@ fn prepare_call(
         }
         "Input.dispatchKeyEvent" | "Input.insertText" => {
             check_focused_frame(browser, ledger, prompts)?;
-            prompts.agent_input();
+            if is_activating_key(&call.method, &call.params) {
+                prompts.agent_mouse_click_input();
+            } else {
+                prompts.agent_input();
+            }
             let id = next_cdp_id.fetch_add(1, Ordering::Relaxed);
             let raw = json!({ "id": id, "method": call.method, "params": call.params }).to_string();
             Ok(QueuedBatch {
@@ -869,6 +873,28 @@ fn prepare_call(
         }
         _ => Err(UNSUPPORTED_INPUT),
     }
+}
+
+fn is_activating_key(method: &str, params: &Value) -> bool {
+    if method != "Input.dispatchKeyEvent" {
+        return false;
+    }
+    let ev_type = params.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(ev_type, "keyDown" | "rawKeyDown" | "keyUp" | "char") {
+        return false;
+    }
+    if let Some(vk) = params.get("windowsVirtualKeyCode").and_then(Value::as_i64)
+        && matches!(vk, 13 | 32)
+    {
+        return true;
+    }
+    matches!(
+        params.get("key").and_then(Value::as_str),
+        Some("Enter" | "Return" | " " | "Space" | "Spacebar")
+    ) || matches!(
+        params.get("code").and_then(Value::as_str),
+        Some("Enter" | "NumpadEnter" | "Space")
+    )
 }
 
 fn is_mouse_release(method: &str, params: &Value) -> bool {

@@ -240,9 +240,14 @@ pub struct OpenTabOptions {
     pub profile_id: Option<String>,
     pub fingerprint: Option<browser_policy::FingerprintProfileSpec>,
     pub allow_extension_pages: bool,
+    pub opener_tab_id: Option<u64>,
 }
 
 impl OpenTabOptions {
+    pub fn with_opener_tab_id(mut self, opener_tab_id: u64) -> Self {
+        self.opener_tab_id = Some(opener_tab_id);
+        self
+    }
     pub fn with_from_address(mut self, from_address: bool) -> Self {
         self.from_address = from_address;
         self
@@ -3827,7 +3832,35 @@ impl CefEngineHost {
                     background,
                     adopted_tab_id,
                 } => {
-                    if let Some(popup_tid) = adopted_tab_id {
+                    let opener_meta = guard.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+                        (
+                            t.context.redacted(),
+                            t.isolated,
+                            t.space_id.clone(),
+                            t.profile_id.clone(),
+                            t.fingerprint.clone(),
+                            t.prompts.agent_driven,
+                        )
+                    });
+                    let (
+                        opener_ctx,
+                        opener_isolated,
+                        opener_space,
+                        opener_profile,
+                        opener_fp,
+                        opener_agent_driven,
+                    ) = opener_meta.unwrap_or((
+                        ContextKind::Default,
+                        false,
+                        None,
+                        None,
+                        None,
+                        false,
+                    ));
+                    let opener_wire_ctx = guard.tab_wire_contexts.get(&tab_id).cloned();
+                    let opener_sandbox = guard.tab_sandboxes.get(&tab_id).cloned();
+
+                    let effective_adopted_tab_id = if let Some(popup_tid) = adopted_tab_id {
                         let surface = Arc::new(TabSurfaceFrame::new());
                         if let Some(ref waker) = guard.waker {
                             surface.set_waker(waker.clone());
@@ -3839,38 +3872,14 @@ impl CefEngineHost {
                         let ((w, h), sc) = guard.ui_viewport.unwrap_or(guard.last_viewport);
                         let initial_zoom = guard.site_zoom.get(&url);
                         let responsive_zoom = compute_responsive_narrow_zoom(w);
-                        let initial_loading = !url.is_empty() && !url.eq_ignore_ascii_case("about:blank");
-                        let opener_meta = guard.tabs.iter().find(|t| t.id == tab_id).map(|t| {
-                            (
-                                t.context.redacted(),
-                                t.isolated,
-                                t.space_id.clone(),
-                                t.profile_id.clone(),
-                                t.fingerprint.clone(),
-                                t.prompts.agent_driven,
-                            )
-                        });
-                        if let Some(opener_wire_ctx) = guard.tab_wire_contexts.get(&tab_id).cloned() {
-                            guard.tab_wire_contexts.insert(popup_tid, opener_wire_ctx);
+                        let initial_loading =
+                            !url.is_empty() && !url.eq_ignore_ascii_case("about:blank");
+                        if let Some(wire_ctx) = opener_wire_ctx {
+                            guard.tab_wire_contexts.insert(popup_tid, wire_ctx);
                         }
-                        if let Some(opener_sandbox) = guard.tab_sandboxes.get(&tab_id).cloned() {
-                            guard.tab_sandboxes.insert(popup_tid, opener_sandbox);
+                        if let Some(sb) = opener_sandbox {
+                            guard.tab_sandboxes.insert(popup_tid, sb);
                         }
-                        let (
-                            opener_ctx,
-                            opener_isolated,
-                            opener_space,
-                            opener_profile,
-                            opener_fp,
-                            opener_agent_driven,
-                        ) = opener_meta.unwrap_or((
-                            ContextKind::Default,
-                            false,
-                            None,
-                            None,
-                            None,
-                            false,
-                        ));
                         let mut popup_prompts = TabPromptState::default();
                         popup_prompts.agent_driven = opener_agent_driven;
                         let mut popup_tab = CefTabState {
@@ -3927,6 +3936,9 @@ impl CefEngineHost {
                             guard.tabs.push(popup_tab);
                         }
                         guard.ui_attached_tabs.insert(popup_tid);
+                        if opener_agent_driven {
+                            guard.unthrottled_tabs.insert(popup_tid);
+                        }
                         if !background {
                             guard.user_visible_tab = Some(popup_tid);
                             guard.focused_tab = Some(popup_tid);
@@ -3943,6 +3955,12 @@ impl CefEngineHost {
                             height_pt: h,
                             scale: sc,
                         });
+                        if opener_agent_driven {
+                            followups.push(HostMsg::SetTabUnthrottled {
+                                tab_id: popup_tid,
+                                active: true,
+                            });
+                        }
                         if (eff_zoom - 1.0).abs() > 0.005 {
                             followups.push(HostMsg::SetZoom {
                                 tab_id: popup_tid,
@@ -3952,13 +3970,162 @@ impl CefEngineHost {
                         if !background {
                             followups.push(HostMsg::FocusTab { tab_id: popup_tid });
                         }
-                    }
-                    if adopted_tab_id.is_some() {
+                        Some(popup_tid)
+                    } else {
+                        // Sidecar cancelled the native popup (e.g. `rel="noopener"`,
+                        // `on_open_urlfrom_tab`, or older engine revision) and asked the host to
+                        // open a managed tab. Create it immediately inside `CefEngineHost` so both
+                        // Bot automation (even headless/background) and Desktop UI share the exact
+                        // same live `popup_tid` with `opener_tab_id = Some(tab_id)`.
+                        let candidate = browser_policy::with_scheme(&url);
+                        let refused = browser_policy::refusal(&candidate, &[]).is_some()
+                            || (opener_agent_driven
+                                && agent_hard_origin_refusal(&candidate).is_some());
+                        if refused {
+                            None
+                        } else {
+                            let popup_tid = self.next_tab_id.fetch_add(1, Ordering::Relaxed);
+                            let surface = Arc::new(TabSurfaceFrame::new());
+                            if let Some(ref waker) = guard.waker {
+                                surface.set_waker(waker.clone());
+                            }
+                            surface.touch_user_activity();
+                            if let Ok(mut map) = self.surfaces.lock() {
+                                map.insert(popup_tid, Arc::clone(&surface));
+                            }
+                            let ((w, h), sc) = guard.ui_viewport.unwrap_or(guard.last_viewport);
+                            let initial_zoom = guard.site_zoom.get(&candidate);
+                            let responsive_zoom = compute_responsive_narrow_zoom(w);
+                            let connected = guard.conn.is_some();
+                            let initial_loading = !candidate.is_empty()
+                                && !candidate.eq_ignore_ascii_case("about:blank");
+                            let wire_ctx = opener_wire_ctx.unwrap_or(ContextKind::Default);
+                            guard.tab_wire_contexts.insert(popup_tid, wire_ctx.clone());
+                            if let Some(sb) = opener_sandbox {
+                                guard.tab_sandboxes.insert(popup_tid, sb);
+                            }
+                            let mut popup_prompts = TabPromptState::default();
+                            popup_prompts.agent_driven = opener_agent_driven;
+                            let mut popup_tab = CefTabState {
+                                id: popup_tid,
+                                url: candidate.clone(),
+                                title: String::new(),
+                                loading: initial_loading,
+                                audible: false,
+                                can_go_back: false,
+                                can_go_forward: false,
+                                zoom: initial_zoom,
+                                cursor: CursorKind::Default,
+                                load_error: None,
+                                favicon: None,
+                                context: opener_ctx,
+                                inspecting: false,
+                                picked_element: None,
+                                device: None,
+                                viewport_pt: (w, h),
+                                scale: sc,
+                                find: FindState::default(),
+                                site_info: SiteInfoState::default(),
+                                prompts: popup_prompts,
+                                context_menu: None,
+                                downloads: Vec::new(),
+                                pending_download_saves: Vec::new(),
+                                unsupported_video: None,
+                                passkey_refused: None,
+                                opener_tab_id: Some(tab_id),
+                                residency: if background {
+                                    TabResidency::Hidden {
+                                        since: Instant::now(),
+                                    }
+                                } else {
+                                    TabResidency::Active
+                                },
+                                surface,
+                                has_engine_tab: connected,
+                                sent_viewport_pt: connected.then_some((w, h, sc)),
+                                responsive_zoom,
+                                applied_zoom: 1.0,
+                                loading_since: initial_loading.then(Instant::now),
+                                recent_diagnostics: Vec::new(),
+                                last_recorded_history: None,
+                                last_reload_attempt: None,
+                                document: 0,
+                                agent_dialog: None,
+                                isolated: opener_isolated,
+                                space_id: opener_space,
+                                profile_id: opener_profile,
+                                fingerprint: opener_fp.clone(),
+                                allow_extension_pages: false,
+                                last_permission_prompt_blocked: None,
+                            };
+                            let eff_zoom = popup_tab.effective_zoom();
+                            if connected {
+                                popup_tab.applied_zoom = eff_zoom;
+                            }
+                            guard.tabs.push(popup_tab);
+                            guard.ui_attached_tabs.insert(popup_tid);
+                            if opener_agent_driven {
+                                guard.unthrottled_tabs.insert(popup_tid);
+                            }
+                            if !background {
+                                guard.user_visible_tab = Some(popup_tid);
+                                guard.focused_tab = Some(popup_tid);
+                            }
+                            if connected {
+                                followups.push(HostMsg::OpenTab {
+                                    tab_id: popup_tid,
+                                    url: candidate,
+                                    width_pt: w,
+                                    height_pt: h,
+                                    scale: sc,
+                                    focused: !background,
+                                    file_roots: Vec::new(),
+                                    context: wire_ctx,
+                                    preview: None,
+                                    agent_driven: opener_agent_driven,
+                                    isolated: opener_isolated,
+                                    allow_extension_pages: false,
+                                    is_popup: false,
+                                    ext_open_request_id: None,
+                                    fingerprint: opener_fp,
+                                });
+                                if opener_agent_driven {
+                                    followups.push(HostMsg::SetAgentDriven {
+                                        tab_id: popup_tid,
+                                        agent_driven: true,
+                                    });
+                                    followups.push(HostMsg::SetTabUnthrottled {
+                                        tab_id: popup_tid,
+                                        active: true,
+                                    });
+                                }
+                                let visible_ids = guard.compute_visible_tab_ids();
+                                if !visible_ids.is_empty() {
+                                    followups.push(HostMsg::SetVisibleTabs {
+                                        tab_ids: visible_ids,
+                                    });
+                                }
+                                if (eff_zoom - 1.0).abs() > 0.005 {
+                                    followups.push(HostMsg::SetZoom {
+                                        tab_id: popup_tid,
+                                        factor: eff_zoom,
+                                    });
+                                }
+                                if !background {
+                                    followups.push(HostMsg::FocusTab { tab_id: popup_tid });
+                                }
+                            } else {
+                                guard.pending_opens.push((popup_tid, candidate));
+                            }
+                            Some(popup_tid)
+                        }
+                    };
+                    if effective_adopted_tab_id.is_some() {
                         cancel_idle_shutdown = true;
                     }
                     if let Ok(mut obs) = self.observers.lock() {
                         obs.entry(tab_id).or_default().push_popup(crate::types::PopupEvent {
-                            target_id: adopted_tab_id
+                            target_id: effective_adopted_tab_id
                                 .map(|id| format!("cef-tab-{id}"))
                                 .unwrap_or_else(|| format!("popup-{tab_id}")),
                             url: url.clone(),
@@ -3972,7 +4139,7 @@ impl CefEngineHost {
                         opener_tab_id: tab_id,
                         url,
                         background,
-                        adopted_tab_id,
+                        adopted_tab_id: effective_adopted_tab_id,
                     });
                 }
                 EngineMsg::PasskeyRefused {
@@ -4803,7 +4970,7 @@ impl CefEngineHost {
                 pending_download_saves: Vec::new(),
                 unsupported_video: None,
                 passkey_refused: None,
-                opener_tab_id: None,
+                opener_tab_id: options.opener_tab_id,
                 residency: if background {
                     TabResidency::Hidden {
                         since: Instant::now(),
@@ -5824,6 +5991,28 @@ impl CefEngineHost {
             .lock()
             .ok()
             .and_then(|g| g.tabs.iter().find(|t| t.id == tab_id).cloned())
+    }
+
+    /// Returns a snapshot of all live tabs currently tracked by this host.
+    pub fn tabs_snapshot(&self) -> Vec<CefTabState> {
+        self.inner
+            .lock()
+            .map(|g| g.tabs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns all live tabs directly opened by `opener_tab_id`.
+    pub fn child_tabs(&self, opener_tab_id: u64) -> Vec<CefTabState> {
+        self.inner
+            .lock()
+            .map(|g| {
+                g.tabs
+                    .iter()
+                    .filter(|t| t.opener_tab_id == Some(opener_tab_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Returns the number of live tabs currently registered on this host.
@@ -10123,6 +10312,94 @@ mod download_path_tests {
             .collect();
         assert_eq!(sent, vec![120, 240, 15]);
         assert_eq!(host.target_frame_rate(), 15);
+    }
+
+    #[test]
+    fn test_popup_open_allocates_child_tab_inherits_sandbox_and_propagates_unthrottled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+
+        let sandbox = Arc::new(
+            crate::sandbox::SessionSandbox::new(tmp.path(), "sess-mp-popup").unwrap(),
+        );
+        let opener_tid = host.open_tab_with_options(
+            "https://mp.weixin.qq.com/cgi-bin/home",
+            OpenTabOptions::default()
+                .with_agent_driven(true)
+                .with_profile_id("fp_wechat_01"),
+        );
+        host.bind_tab_sandbox(opener_tid, Arc::clone(&sandbox));
+        host.set_tab_unthrottled(opener_tid, true);
+        // Drain initial OpenTab message so we only inspect popup messages.
+        while rx.try_recv().is_ok() {}
+        let _ = host.drain_ui_events();
+
+        // Case 1: Fallback PopupOpen (`adopted_tab_id: None`) MUST immediately allocate a child tab
+        // inheriting opener's profile, sandbox, agent_driven, and unthrottled flag, AND emit
+        // a real `cef-tab-<child>` PopupEvent + `CefHostUiEvent::PopupOpened { adopted_tab_id: Some(..) }`.
+        host.handle_engine_msg(EngineMsg::PopupOpen {
+            tab_id: opener_tid,
+            url: "https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&type=video".into(),
+            background: false,
+            adopted_tab_id: None,
+        });
+
+        let children = host.child_tabs(opener_tid);
+        assert_eq!(children.len(), 1, "fallback PopupOpen must create a live child tab");
+        let child = &children[0];
+        assert_eq!(child.opener_tab_id, Some(opener_tid));
+        assert_eq!(child.profile_id.as_deref(), Some("fp_wechat_01"));
+        assert!(child.prompts.agent_driven);
+        assert!(
+            host.tab_sandbox(child.id).is_some(),
+            "child popup tab must inherit opener SessionSandbox"
+        );
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .unthrottled_tabs
+                .contains(&child.id),
+            "child popup tab must inherit unthrottled automation status"
+        );
+
+        let popups = host.take_recent_popups(opener_tid);
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].target_id, format!("cef-tab-{}", child.id));
+
+        let ui_events = host.drain_ui_events();
+        assert!(
+            ui_events.iter().any(|ev| matches!(
+                ev,
+                CefHostUiEvent::PopupOpened {
+                    opener_tab_id,
+                    adopted_tab_id: Some(cid),
+                    ..
+                } if *opener_tab_id == opener_tid && *cid == child.id
+            )),
+            "UI must receive adopted_tab_id = Some(child_id) for immediate tab binding"
+        );
+
+        // Case 2: Sidecar-adopted popup (`adopted_tab_id: Some(2_000_005)`) also propagates
+        // opener sandbox and unthrottled state.
+        let adopted_tid = 2_000_005u64;
+        host.handle_engine_msg(EngineMsg::PopupOpen {
+            tab_id: opener_tid,
+            url: "https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&type=article".into(),
+            background: false,
+            adopted_tab_id: Some(adopted_tid),
+        });
+        assert!(host.tab(adopted_tid).is_some());
+        assert_eq!(host.tab(adopted_tid).unwrap().opener_tab_id, Some(opener_tid));
+        assert!(host.tab_sandbox(adopted_tid).is_some());
+        assert!(
+            host.inner
+                .lock()
+                .unwrap()
+                .unthrottled_tabs
+                .contains(&adopted_tid)
+        );
     }
 }
 

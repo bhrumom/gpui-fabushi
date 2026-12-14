@@ -984,6 +984,9 @@ impl CefEngineBackend {
             Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), tab_id));
         let cdp_delegate =
             CdpBrowserBackend::from_transport(BrowserBackendKind::CefEngine, transport);
+        if let Some(sb) = host.tab_sandbox(tab_id) {
+            cdp_delegate.set_sandbox(Some(sb));
+        }
         Self {
             host,
             tab_id,
@@ -1652,6 +1655,14 @@ impl BrowserSessionBackend for CefEngineBackend {
         timeout_ms: u64,
     ) -> Result<ActionOutcome, BotBrowserError> {
         self.cdp_delegate.wait_for_locator(locator, timeout_ms).await
+    }
+
+    fn bind_sandbox(&self, sandbox: Arc<SessionSandbox>) {
+        self.set_sandbox(Some(sandbox));
+    }
+
+    fn bound_sandbox(&self) -> Option<Arc<SessionSandbox>> {
+        self.sandbox()
     }
 
     async fn upload_sandboxed_files(
@@ -2334,7 +2345,58 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn wait_for_popup(&self, timeout_ms: u64) -> Result<PopupEvent, BotBrowserError> {
-        self.cdp_delegate.wait_for_popup(timeout_ms).await
+        let baseline_children: HashSet<u64> = self
+            .host
+            .child_tabs(self.tab_id)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms.max(1)));
+        loop {
+            let popups = self.take_recent_popups();
+            if let Some(mut pop) = popups.into_iter().next() {
+                if pop.title.is_empty() {
+                    if let Some(tid) = pop
+                        .target_id
+                        .strip_prefix("cef-tab-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .or_else(|| pop.target_id.parse::<u64>().ok())
+                    {
+                        if let Some(tab) = self.host.tab(tid) {
+                            if !tab.title.is_empty() {
+                                pop.title = tab.title;
+                            }
+                            if (pop.url.is_empty() || pop.url.eq_ignore_ascii_case("about:blank"))
+                                && !tab.url.is_empty()
+                            {
+                                pop.url = tab.url;
+                            }
+                        }
+                    }
+                }
+                return Ok(pop);
+            }
+            for child in self.host.child_tabs(self.tab_id) {
+                if !baseline_children.contains(&child.id) {
+                    return Ok(PopupEvent {
+                        target_id: format!("cef-tab-{}", child.id),
+                        url: child.url,
+                        title: child.title,
+                        opener_target_id: Some(format!("cef-tab-{}", self.tab_id)),
+                        opener_frame_id: None,
+                        opened_at_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(BotBrowserError::SidecarTimeout {
+                    method: "wait_for_popup".to_string(),
+                    timeout_ms,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
     }
 
     fn active_js_dialog(&self) -> Option<JsDialogState> {

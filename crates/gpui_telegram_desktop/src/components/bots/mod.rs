@@ -54,6 +54,7 @@ pub mod macos_wkwebview {
         pub non_persistent_data_store: bool,
         pub disable_inactive_throttling: bool,
         pub is_scene_slot: bool,
+        pub adopt_popups_in_workspace: bool,
     }
 
     impl WkWebViewConfig {
@@ -75,6 +76,7 @@ pub mod macos_wkwebview {
                 non_persistent_data_store: false,
                 disable_inactive_throttling: true,
                 is_scene_slot: true,
+                adopt_popups_in_workspace: false,
             }
         }
 
@@ -96,6 +98,7 @@ pub mod macos_wkwebview {
                 non_persistent_data_store: false,
                 disable_inactive_throttling: true,
                 is_scene_slot: true,
+                adopt_popups_in_workspace: false,
             }
         }
     }

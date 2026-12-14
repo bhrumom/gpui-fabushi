@@ -375,6 +375,15 @@ pub trait BrowserSessionBackend: Send + Sync {
         timeout_ms: u64,
     ) -> Result<ActionOutcome, BotBrowserError>;
 
+    /// Binds an isolated per-session [`SessionSandbox`] onto this backend (used before
+    /// `upload_sandboxed_files` / `set_file_chooser_files` on dynamically registered tabs).
+    fn bind_sandbox(&self, _sandbox: Arc<SessionSandbox>) {}
+
+    /// Returns the [`SessionSandbox`] currently bound to this backend, if any.
+    fn bound_sandbox(&self) -> Option<Arc<SessionSandbox>> {
+        None
+    }
+
     /// Uploads physically verified sandbox file paths into a `<input type="file">` matched by
     /// `locator` using the backend's dedicated controlled upload channel.
     async fn upload_sandboxed_files(
@@ -4176,6 +4185,14 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 }
             }
         }
+    }
+
+    fn bind_sandbox(&self, sandbox: Arc<SessionSandbox>) {
+        self.set_sandbox(Some(sandbox));
+    }
+
+    fn bound_sandbox(&self) -> Option<Arc<SessionSandbox>> {
+        self.sandbox()
     }
 
     async fn upload_sandboxed_files(

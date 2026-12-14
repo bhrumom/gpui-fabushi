@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.65.4",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Fabushi 代理在内置浏览器操作微信公众号等新标签/弹窗工作流时无法识别、切换或控制新开标签页，导致 `switch_tab could not resolve target tab` 与任务卡死的根因：桌面端侧边栏认领新标签页时完整保留已记录的 `bot_visible` 与会话归属（同时严格维持用户私密标签页隔离），并新增 `BrowserAutomationEvent::TabFocused` 事件实时同步工作区与右侧面板焦点。",
+            "全链路打通多标签页与弹窗自动领养：内置 CEF 156 浏览器引擎升级至 `156.0.26.18`（`ENGINE_REVISION = 18`），保留只读 CDP 探测期间的点击弹窗信用、支持 `Enter`/`Space` 键触发弹窗、为 `rel=\"noopener\"` 及指纹配置上下文启用真 OSR 弹窗领养并完整继承上下文/沙盒/不降频状态；macOS 原生 `WKWebView` 新增保留 `window.opener` 的工作区弹窗领养（`AdoptedPopup`）与沙盒绑定；主机层 `sync_live_cef_popups_for_chat` 自动同步代理子标签页并继承会话白名单、侧栏子会话归属与上传沙盒。",
+            "全面升级多标签页自动化工具链：`browser_run` 与 `browser_code` 接入真实跨标签宿主桥接（`BrowserRunTabHost` / `RegistryBrowserCodeHost`），支持 `wait_for_popup(auto_switch=true)`、`switch_tab` 按 `tab_id`/`label`/`latest`/`popup`/`opener`/`url`/`title` 灵活切换并真正路由后续步骤到目标标签页后端；`browser_click`、`browser_press_key`、`browser_wait_for`、`browser_batch` 统一实时回显新开弹窗并支持 `switch_to_popup: true` 一键跟随；`browser_upload_file` 自动为动态领养标签页绑定隔离沙盒并兼容 `file_paths`/`path` 别名参数。",
+            "修复只读脚本求值（`eval_readonly` / `browser_evaluate`）缺少 `location.search` 与 `location.port` 导致 `Cannot read properties of undefined (reading 'match')` 且将普通 JS 运行时错误误判为 `permission denied` 的问题：完整暴露只读 `location.search`/`location.port` 并精准区分沙盒拦截与脚本运行时错误。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed built-in browser bot automation stalling on multi-tab and popup workflows (such as WeChat Official Account video publishing) with `switch_tab could not resolve target tab`: side-panel tab claiming now preserves `bot_visible` and chat ownership for bot-opened popups while keeping user-opened private tabs strictly isolated, and `BrowserAutomationEvent::TabFocused` keeps BrowserWorkspace and side-panel focus synchronized.",
+            "Hardened end-to-end popup adoption across all browser engines: upgraded bundled CEF 156 to `156.0.26.18` (`ENGINE_REVISION = 18`) so read-only CDP probes preserve post-click popup credit, `Enter`/`Space` activations arm popup credit, and `rel=\"noopener\"` plus fingerprint-profile tabs adopt live OSR popups inheriting context, sandbox, and unthrottled state; added `window.opener`-preserving `WKWebView` popup adoption (`AdoptedPopup`) on macOS; added transitive `sync_live_cef_popups_for_chat` inheriting visibility, Side Chat thread ownership, allowed origins, and sandboxes.",
+            "Upgraded multi-tab automation tooling: wired real cross-tab host bridges (`BrowserRunTabHost` / `RegistryBrowserCodeHost`) into `browser_run` and `browser_code` with `wait_for_popup(auto_switch=true)` and flexible `switch_tab` resolution by `tab_id`, `label`, `latest`, `popup`, `opener`, `url`, or `title` routing subsequent steps to the real switched backend; surfaced newly opened popups across `browser_click` (with `switch_to_popup: true`), `browser_press_key`, `browser_wait_for`, and `browser_batch`; ensured `browser_upload_file` binds isolated `SessionSandbox` directly onto dynamically adopted tabs.",
+            "Fixed `eval_readonly` / `browser_evaluate` throwing `Cannot read properties of undefined (reading 'match')` and misclassifying JS runtime errors as `permission denied`: exposed read-only `location.search` and `location.port` on `safeLocation` and separated sandbox policy blocks (`PermissionDenied`) from ordinary JS runtime errors (`ScriptReplay`)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.65.3",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.3",

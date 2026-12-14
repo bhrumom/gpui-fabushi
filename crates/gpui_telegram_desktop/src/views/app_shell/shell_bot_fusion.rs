@@ -9619,7 +9619,19 @@ impl AppShell {
         }
         let cid = self.ensure_active_side_panel_chat_bound(cx);
         for (tid, make_active) in unowned_to_claim {
-            self.register_browser_tab_for_chat(cid, tid, make_active, false, cx);
+            let existing_vis = self.bot_browser.browser_registry.tab_visibility(&tid);
+            let bot_visible = existing_vis
+                .as_ref()
+                .map(|s| s.bot_visible)
+                .unwrap_or_else(|| {
+                    crate::views::browser::BrowserWorkspace::is_agent_tab_session_id(&tid)
+                });
+            let owner_cid = existing_vis
+                .and_then(|s| s.owner_chat_id)
+                .filter(|&c| c > 0)
+                .map(|c| c as u64)
+                .or(cid);
+            self.register_browser_tab_for_chat(owner_cid, tid, make_active, bot_visible, cx);
         }
         if self.bot_fusion.side_panel.browser_tab_ids.len() > 1 {
             self.bot_fusion.side_panel.browser_page_tabs_shown = true;

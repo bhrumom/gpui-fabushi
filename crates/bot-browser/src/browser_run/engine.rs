@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -14,12 +15,11 @@ use super::steps::{
 };
 use super::{
     ActionReceipt, BrowserRunGuard, BrowserRunRequest, BrowserRunResult, BrowserRunStep,
-    BrowserRunStepAction, BrowserRunStepErrorPolicy, GuardDecision, HardStopKind,
-    HardStopQuarantine, HardStopReceipt, MAX_BROWSER_RUN_STEPS, MAX_CONTROL_FLOW_DEPTH,
-    MAX_FOR_EACH_ITERATIONS, QuarantineOutput,
+    BrowserRunStepAction, BrowserRunStepErrorPolicy, BrowserRunTabHost, GuardDecision,
+    HardStopKind, HardStopQuarantine, HardStopReceipt, MAX_BROWSER_RUN_STEPS,
+    MAX_CONTROL_FLOW_DEPTH, MAX_FOR_EACH_ITERATIONS, QuarantineOutput,
 };
 use crate::backend::BrowserSessionBackend;
-use crate::page_ledger::PageOrigin;
 use crate::round_status::{RoundStatusPage, RoundStatusTracker};
 use crate::script_app::BrowserActionTrace;
 use crate::types::{BotBrowserError, BrowserSnapshot, TakeoverReason};
@@ -41,12 +41,31 @@ struct RunExecutionState {
     trace: Option<BrowserActionTrace>,
     tracker: RoundStatusTracker,
     tab_registry: RunTabRegistry,
+    active_backend_override: Option<Arc<dyn BrowserSessionBackend>>,
     fatal_error: Option<String>,
 }
 
 impl BrowserRunEngine {
     pub async fn execute(
         backend: &dyn BrowserSessionBackend,
+        request: &BrowserRunRequest,
+        guard: &dyn BrowserRunGuard,
+    ) -> Result<BrowserRunResult, BotBrowserError> {
+        Self::execute_inner(backend, None, request, guard).await
+    }
+
+    pub async fn execute_with_tab_host(
+        backend: Arc<dyn BrowserSessionBackend>,
+        tab_host: Option<Arc<dyn BrowserRunTabHost>>,
+        request: &BrowserRunRequest,
+        guard: &dyn BrowserRunGuard,
+    ) -> Result<BrowserRunResult, BotBrowserError> {
+        Self::execute_inner(backend.as_ref(), tab_host.as_deref(), request, guard).await
+    }
+
+    async fn execute_inner(
+        initial_backend: &dyn BrowserSessionBackend,
+        tab_host: Option<&dyn BrowserRunTabHost>,
         request: &BrowserRunRequest,
         guard: &dyn BrowserRunGuard,
     ) -> Result<BrowserRunResult, BotBrowserError> {
@@ -68,11 +87,11 @@ impl BrowserRunEngine {
         }
 
         let total_steps = request.steps.len();
-        let last_obs_seq = backend
+        let last_obs_seq = initial_backend
             .host_observer_events_since(0, 1)
             .last()
             .map_or(0, |e| e.seq);
-        let initial_cef_tab = backend.cef_surface_target().map(|(_, tid)| tid);
+        let initial_cef_tab = initial_backend.cef_surface_target().map(|(_, tid)| tid);
         let space_name = request
             .session_id
             .as_deref()
@@ -80,16 +99,42 @@ impl BrowserRunEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_string();
-        let initial_title = backend.page_title().await.unwrap_or_default();
-        let tracker = RoundStatusTracker::from_single_page(
+        let initial_tab_id = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| initial_cef_tab.map(|t| format!("cef-tab-{t}")))
+            .unwrap_or_else(|| "t1".to_string());
+        let initial_url = initial_backend.current_url().await.unwrap_or_default();
+        let initial_title = initial_backend.page_title().await.unwrap_or_default();
+
+        let mut tab_registry = RunTabRegistry::new(
+            initial_tab_id.clone(),
+            initial_cef_tab,
+            initial_url.clone(),
+            initial_title.clone(),
+        );
+        if let Some(th) = tab_host {
+            tab_registry.sync_from_host_tabs(th.list_tabs().await);
+        }
+        if let Some((ref host, cur_tid)) = initial_backend.cef_surface_target() {
+            tab_registry.sync_from_cef_host(host, Some(cur_tid));
+        }
+
+        let mut tracker = RoundStatusTracker::from_single_page(
             DEFAULT_SPACE_ID,
             space_name.clone(),
             "p1",
-            initial_title,
-            initial_cef_tab
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "t1".to_string()),
+            if initial_title.is_empty() {
+                initial_url.clone()
+            } else {
+                initial_title.clone()
+            },
+            initial_tab_id,
         );
+        sync_registry_into_tracker(&tab_registry, &mut tracker);
 
         let mut state = RunExecutionState {
             quarantine: HardStopQuarantine::new(),
@@ -108,11 +153,20 @@ impl BrowserRunEngine {
                 )
             }),
             tracker,
-            tab_registry: RunTabRegistry::new(initial_cef_tab),
+            tab_registry,
+            active_backend_override: None,
             fatal_error: None,
         };
 
-        execute_step_slice(backend, guard, &request.steps, 0, &mut state).await?;
+        execute_step_slice(
+            initial_backend,
+            tab_host,
+            guard,
+            &request.steps,
+            0,
+            &mut state,
+        )
+        .await?;
 
         let duration_ms = started.elapsed().as_millis() as u64;
         match state.quarantine.into_output() {
@@ -129,12 +183,18 @@ impl BrowserRunEngine {
                 final_screenshot_png_base64: None,
                 recorded_trace: None,
                 round_status_line: None,
+                active_tab_id: None,
                 error: None,
             }),
             QuarantineOutput::Completed { mut logs, receipts } => {
+                let active_override = state.active_backend_override.clone();
+                let active_backend: &dyn BrowserSessionBackend = active_override
+                    .as_deref()
+                    .unwrap_or(initial_backend);
+
                 if state.fatal_error.is_none() {
                     if let Some(ref opts) = request.final_snapshot {
-                        match backend.snapshot_dom_with_options(opts).await {
+                        match active_backend.snapshot_dom_with_options(opts).await {
                             Ok(snap) => {
                                 state.last_snapshot = Some(snap);
                             }
@@ -148,29 +208,37 @@ impl BrowserRunEngine {
                     tr.mark_completed();
                 }
 
-                // Refresh active page title in round status tracker before emitting summary line.
+                // Refresh active page metadata and all accessible tabs before emitting summary line.
+                let final_url = state
+                    .last_snapshot
+                    .as_ref()
+                    .map(|s| s.url.clone())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| None);
+                let resolved_url = match final_url {
+                    Some(u) => Some(u),
+                    None => active_backend.current_url().await.ok(),
+                };
                 let final_title = state
                     .last_snapshot
                     .as_ref()
                     .map(|s| s.title.clone())
-                    .filter(|t| !t.is_empty())
-                    .or_else(|| None);
+                    .filter(|t| !t.is_empty());
                 let resolved_title = match final_title {
-                    Some(t) => t,
-                    None => backend.page_title().await.unwrap_or_default(),
+                    Some(t) => Some(t),
+                    None => active_backend.page_title().await.ok(),
                 };
-                state.tracker.add_page(
-                    DEFAULT_SPACE_ID,
-                    RoundStatusPage {
-                        label: "p1".to_string(),
-                        title: resolved_title,
-                        target_id: initial_cef_tab
-                            .map(|t| t.to_string())
-                            .unwrap_or_else(|| "t1".to_string()),
-                        opened_by: PageOrigin::Agent,
-                        created_in_task: true,
-                    },
-                );
+                state
+                    .tab_registry
+                    .update_active_metadata(resolved_url.as_deref(), resolved_title.as_deref());
+                if let Some(th) = tab_host {
+                    state.tab_registry.sync_from_host_tabs(th.list_tabs().await);
+                }
+                if let Some((ref host, cur_tid)) = active_backend.cef_surface_target() {
+                    state.tab_registry.sync_from_cef_host(host, Some(cur_tid));
+                }
+                sync_registry_into_tracker(&state.tab_registry, &mut state.tracker);
+
                 let formatted = state.tracker.format_consuming_notices();
                 let round_status_line =
                     (!formatted.line.is_empty()).then_some(formatted.line);
@@ -192,6 +260,7 @@ impl BrowserRunEngine {
                         None
                     },
                     round_status_line,
+                    active_tab_id: Some(state.tab_registry.active_tab_id.clone()),
                     error: state.fatal_error,
                 })
             }
@@ -199,8 +268,28 @@ impl BrowserRunEngine {
     }
 }
 
+fn sync_registry_into_tracker(tab_registry: &RunTabRegistry, tracker: &mut RoundStatusTracker) {
+    for entry in &tab_registry.tabs {
+        tracker.add_page(
+            DEFAULT_SPACE_ID,
+            RoundStatusPage {
+                label: entry.label.clone(),
+                title: if entry.title.is_empty() {
+                    entry.url.clone()
+                } else {
+                    entry.title.clone()
+                },
+                target_id: entry.tab_id.clone(),
+                opened_by: entry.opened_by,
+                created_in_task: true,
+            },
+        );
+    }
+}
+
 fn execute_step_slice<'a>(
-    backend: &'a dyn BrowserSessionBackend,
+    initial_backend: &'a dyn BrowserSessionBackend,
+    tab_host: Option<&'a dyn BrowserRunTabHost>,
     guard: &'a dyn BrowserRunGuard,
     steps: &'a [BrowserRunStep],
     depth: usize,
@@ -226,6 +315,11 @@ fn execute_step_slice<'a>(
                 break;
             }
             state.total_executed_steps += 1;
+
+            let active_override = state.active_backend_override.clone();
+            let cur_backend: &dyn BrowserSessionBackend = active_override
+                .as_deref()
+                .unwrap_or(initial_backend);
 
             let step_name = step.action.action_name();
             let is_mutating = step.action.is_mutating();
@@ -254,7 +348,7 @@ fn execute_step_slice<'a>(
             // 2. Conditional `if_visible` check — only skip on `LocatorNotFound`; fatal errors propagate.
             if let Some(ref cond_locator) = step.if_visible {
                 let resolved_cond = interpolate_locator(cond_locator, &state.variables);
-                match backend.wait_for_locator(&resolved_cond, 150).await {
+                match cur_backend.wait_for_locator(&resolved_cond, 150).await {
                     Ok(_) => {}
                     Err(BotBrowserError::LocatorNotFound(_)) => {
                         state.quarantine.push_log(format!(
@@ -265,12 +359,12 @@ fn execute_step_slice<'a>(
                             action: step_name.to_string(),
                             ok: true,
                             duration_ms: 0,
-                            url: backend.current_url().await.ok(),
+                            url: cur_backend.current_url().await.ok(),
                             detail: Some("skipped_if_visible".to_string()),
                             saved_var: None,
                             value: None,
                             popups: Vec::new(),
-                            dialog: backend.active_js_dialog().map(|d| d.summary()),
+                            dialog: cur_backend.active_js_dialog().map(|d| d.summary()),
                             transient_events: Vec::new(),
                         });
                         if depth == 0 {
@@ -292,12 +386,12 @@ fn execute_step_slice<'a>(
                             action: step_name.to_string(),
                             ok: false,
                             duration_ms: 0,
-                            url: backend.current_url().await.ok(),
+                            url: cur_backend.current_url().await.ok(),
                             detail: Some(msg.clone()),
                             saved_var: None,
                             value: None,
                             popups: Vec::new(),
-                            dialog: backend.active_js_dialog().map(|d| d.summary()),
+                            dialog: cur_backend.active_js_dialog().map(|d| d.summary()),
                             transient_events: Vec::new(),
                         });
                         state.fatal_error = Some(msg);
@@ -349,7 +443,15 @@ fn execute_step_slice<'a>(
                         if let Some(idx_key) = index_var {
                             state.variables.insert(idx_key.clone(), json!(idx));
                         }
-                        execute_step_slice(backend, guard, body_steps, depth + 1, state).await?;
+                        execute_step_slice(
+                            initial_backend,
+                            tab_host,
+                            guard,
+                            body_steps,
+                            depth + 1,
+                            state,
+                        )
+                        .await?;
                     }
 
                     match prev_item {
@@ -372,6 +474,10 @@ fn execute_step_slice<'a>(
                     }
 
                     if !state.quarantine.is_hard_stopped() && state.fatal_error.is_none() {
+                        let post_override = state.active_backend_override.clone();
+                        let post_backend: &dyn BrowserSessionBackend = post_override
+                            .as_deref()
+                            .unwrap_or(initial_backend);
                         state.quarantine.push_log(format!(
                             "step[{step_index}] for_each({items_var}): ran {iter_count} iteration(s)"
                         ));
@@ -380,12 +486,12 @@ fn execute_step_slice<'a>(
                             action: "for_each".to_string(),
                             ok: true,
                             duration_ms: 0,
-                            url: backend.current_url().await.ok(),
+                            url: post_backend.current_url().await.ok(),
                             detail: Some(format!("iterations={iter_count}")),
                             saved_var: None,
                             value: Some(json!({ "iterations": iter_count })),
                             popups: Vec::new(),
-                            dialog: backend.active_js_dialog().map(|d| d.summary()),
+                            dialog: post_backend.active_js_dialog().map(|d| d.summary()),
                             transient_events: Vec::new(),
                         });
                         if depth == 0 {
@@ -411,9 +517,21 @@ fn execute_step_slice<'a>(
                     );
                     let branch = if matched { then_steps } else { else_steps };
                     if !branch.is_empty() {
-                        execute_step_slice(backend, guard, branch, depth + 1, state).await?;
+                        execute_step_slice(
+                            initial_backend,
+                            tab_host,
+                            guard,
+                            branch,
+                            depth + 1,
+                            state,
+                        )
+                        .await?;
                     }
                     if !state.quarantine.is_hard_stopped() && state.fatal_error.is_none() {
+                        let post_override = state.active_backend_override.clone();
+                        let post_backend: &dyn BrowserSessionBackend = post_override
+                            .as_deref()
+                            .unwrap_or(initial_backend);
                         let branch_name = if matched { "then" } else { "else" };
                         state.quarantine.push_log(format!(
                             "step[{step_index}] if_var({var}): took {branch_name} branch"
@@ -423,12 +541,12 @@ fn execute_step_slice<'a>(
                             action: "if_var".to_string(),
                             ok: true,
                             duration_ms: 0,
-                            url: backend.current_url().await.ok(),
+                            url: post_backend.current_url().await.ok(),
                             detail: Some(format!("branch={branch_name}")),
                             saved_var: None,
                             value: Some(json!({ "matched": matched, "branch": branch_name })),
                             popups: Vec::new(),
-                            dialog: backend.active_js_dialog().map(|d| d.summary()),
+                            dialog: post_backend.active_js_dialog().map(|d| d.summary()),
                             transient_events: Vec::new(),
                         });
                         if depth == 0 {
@@ -440,7 +558,7 @@ fn execute_step_slice<'a>(
                 _ => {}
             }
 
-            let url_before = backend.current_url().await.ok();
+            let url_before = cur_backend.current_url().await.ok();
             guard
                 .on_action_status(step_index, &status_label, None, None)
                 .await;
@@ -454,7 +572,8 @@ fn execute_step_slice<'a>(
             let step_outcome = loop {
                 attempt += 1;
                 let res = execute_single_step(
-                    backend,
+                    cur_backend,
+                    tab_host,
                     guard,
                     step_index,
                     step,
@@ -496,6 +615,19 @@ fn execute_step_slice<'a>(
 
             match step_outcome {
                 Ok(mut exec) => {
+                    if let Some((new_label, new_tab_id, new_backend)) = exec.switched_backend.take()
+                    {
+                        state.tab_registry.active_label = new_label;
+                        state.tab_registry.active_tab_id = new_tab_id.clone();
+                        state
+                            .tracker
+                            .mark_page_observed(DEFAULT_SPACE_ID, &new_tab_id);
+                        state.last_obs_seq = new_backend
+                            .host_observer_events_since(0, 1)
+                            .last()
+                            .map_or(0, |e| e.seq);
+                        state.active_backend_override = Some(new_backend);
+                    }
                     if let Some(ref var_name) = step.save_as {
                         if let Some(ref val) = exec.receipt.value {
                             state.variables.insert(var_name.clone(), val.clone());
@@ -518,7 +650,8 @@ fn execute_step_slice<'a>(
                             )
                             .await;
                     }
-                    if let (Some(tr), Some(recorded)) = (state.trace.as_mut(), exec.recorded_action) {
+                    if let (Some(tr), Some(recorded)) = (state.trace.as_mut(), exec.recorded_action)
+                    {
                         if tr.initial_url.is_none() {
                             tr.initial_url = exec.receipt.url.clone();
                         }
@@ -566,8 +699,8 @@ fn execute_step_slice<'a>(
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    let cur_url = backend.current_url().await.ok();
-                    let dialog = backend.active_js_dialog().map(|d| d.summary());
+                    let cur_url = cur_backend.current_url().await.ok();
+                    let dialog = cur_backend.active_js_dialog().map(|d| d.summary());
                     state
                         .quarantine
                         .push_log(format!("step[{step_index}] {step_name}: error: {msg}"));

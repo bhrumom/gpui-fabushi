@@ -604,6 +604,7 @@ pub struct WkWebViewConfig {
     pub non_persistent_data_store: bool,
     pub disable_inactive_throttling: bool,
     pub is_scene_slot: bool,
+    pub adopt_popups_in_workspace: bool,
 }
 
 impl WkWebViewConfig {
@@ -625,6 +626,7 @@ impl WkWebViewConfig {
             non_persistent_data_store: false,
             disable_inactive_throttling: false,
             is_scene_slot: false,
+            adopt_popups_in_workspace: false,
         }
     }
 
@@ -652,6 +654,7 @@ impl WkWebViewConfig {
             non_persistent_data_store: false,
             disable_inactive_throttling: false,
             is_scene_slot: false,
+            adopt_popups_in_workspace: false,
         }
     }
 
@@ -694,6 +697,7 @@ impl WkWebViewConfig {
             non_persistent_data_store: false,
             disable_inactive_throttling: false,
             is_scene_slot: false,
+            adopt_popups_in_workspace: false,
         }
     }
 
@@ -720,6 +724,7 @@ impl WkWebViewConfig {
             non_persistent_data_store: false,
             disable_inactive_throttling: false,
             is_scene_slot: false,
+            adopt_popups_in_workspace: true,
         }
     }
 
@@ -747,6 +752,7 @@ impl WkWebViewConfig {
             non_persistent_data_store: false,
             disable_inactive_throttling: true,
             is_scene_slot: true,
+            adopt_popups_in_workspace: false,
         }
     }
 
@@ -779,6 +785,7 @@ impl WkWebViewConfig {
             non_persistent_data_store: false,
             disable_inactive_throttling: true,
             is_scene_slot: true,
+            adopt_popups_in_workspace: false,
         }
     }
 
@@ -853,6 +860,10 @@ pub enum WkWebViewEvent {
         error: String,
     },
     PopupRequested {
+        url: String,
+    },
+    AdoptedPopup {
+        popup_id: u64,
         url: String,
     },
     OpenInNewTab {
@@ -1339,6 +1350,7 @@ pub struct SharedWebViewState {
     pub dom_recording_enabled: AtomicBool,
     pub allow_file_urls: AtomicBool,
     pub load_popups_in_same_tab: AtomicBool,
+    pub adopt_popups_in_workspace: AtomicBool,
     pub allow_first_responder: AtomicBool,
     pub auto_claim_on_click: AtomicBool,
     pub keyboard_focus_granted: AtomicBool,
@@ -1399,6 +1411,7 @@ impl SharedWebViewState {
             dom_recording_enabled: AtomicBool::new(config.enable_dom_recorder),
             allow_file_urls: AtomicBool::new(config.allow_file_urls),
             load_popups_in_same_tab: AtomicBool::new(config.load_popups_in_same_tab),
+            adopt_popups_in_workspace: AtomicBool::new(config.adopt_popups_in_workspace),
             allow_first_responder: AtomicBool::new(false),
             auto_claim_on_click: AtomicBool::new(
                 config.disable_navigation_gestures && !config.inject_telegram_proxy,
@@ -1588,12 +1601,18 @@ struct ActivePopupWindow {
     nav_delegate: *mut Object,
 }
 
+struct PendingAdoptedPopup {
+    webview: *mut Object,
+}
+
 thread_local! {
     static WEBVIEW_REGISTRY: RefCell<HashMap<u64, MainThreadWebViewHandles>> =
         RefCell::new(HashMap::new());
     static ACTIVE_WK_DOWNLOADS: RefCell<HashMap<u64, ActiveWkDownload>> =
         RefCell::new(HashMap::new());
     static ACTIVE_POPUP_WINDOWS: RefCell<HashMap<u64, ActivePopupWindow>> =
+        RefCell::new(HashMap::new());
+    static PENDING_ADOPTED_POPUPS: RefCell<HashMap<u64, PendingAdoptedPopup>> =
         RefCell::new(HashMap::new());
 }
 
@@ -4443,16 +4462,20 @@ extern "C" fn ui_create_webview_for_popup(
                     return ptr::null_mut();
                 }
 
-                let record_popup_event = |target_url: &str| {
-                    if target_url.trim().is_empty() {
-                        return;
-                    }
+                let record_popup_event = |explicit_target_id: Option<String>, target_url: &str| {
+                    let effective_url = if target_url.trim().is_empty() {
+                        "about:blank".to_string()
+                    } else {
+                        target_url.to_string()
+                    };
                     let ev = PopupEvent {
-                        target_id: format!(
-                            "wk_popup_{}",
-                            NEXT_POPUP_WINDOW_ID.load(Ordering::Relaxed)
-                        ),
-                        url: target_url.to_string(),
+                        target_id: explicit_target_id.unwrap_or_else(|| {
+                            format!(
+                                "wk_popup_{}",
+                                NEXT_POPUP_WINDOW_ID.load(Ordering::Relaxed)
+                            )
+                        }),
+                        url: effective_url,
                         title: String::new(),
                         opener_target_id: Some(format!("wk_tab_{}", shared.id)),
                         opener_frame_id: None,
@@ -4466,7 +4489,7 @@ extern "C" fn ui_create_webview_for_popup(
 
                 if shared.load_popups_in_same_tab.load(Ordering::Acquire) {
                     if !url_str.trim().is_empty() {
-                        record_popup_event(&url_str);
+                        record_popup_event(None, &url_str);
                         shared.push_event(WkWebViewEvent::PopupRequested {
                             url: url_str,
                         });
@@ -4495,7 +4518,7 @@ extern "C" fn ui_create_webview_for_popup(
                             }
                         }
                         super::bot_attach_web_view::HostedNavDecision::OpenExternally(ext_url) => {
-                            record_popup_event(&ext_url);
+                            record_popup_event(None, &ext_url);
                             shared.push_event(WkWebViewEvent::OpenInNewTab { url: ext_url });
                         }
                         super::bot_attach_web_view::HostedNavDecision::BlockUnsafe => {}
@@ -4509,13 +4532,65 @@ extern "C" fn ui_create_webview_for_popup(
                     && !url_str.trim().is_empty()
                     && !is_oauth_or_popup_url(&url_str)
                 {
-                    record_popup_event(&url_str);
+                    record_popup_event(None, &url_str);
                     shared.push_event(WkWebViewEvent::OpenInNewTab { url: url_str });
                     return ptr::null_mut();
                 }
 
-                // OAuth / window.open popup -> spawn real child WKWebView window preserving window.opener
-                // and handling downloads via GPUIPopupNavDelegate!
+                // Managed BrowserWorkspace tab adoption for `window.open(...)` / JS-triggered new tabs
+                // (e.g. WeChat MP video/article editors, `window.open('', '_blank')`, or any popup
+                // opened while AI automation is active): create a real GPUIWKWebView using WebKit's
+                // passed-in `configuration` (preserving `window.opener`) and hand it to BrowserWorkspace
+                // via `WkWebViewEvent::AdoptedPopup` so BOTH user and Bot see & control it as a real tab!
+                let should_adopt_as_tab = shared.adopt_popups_in_workspace.load(Ordering::Acquire)
+                    && !configuration.is_null()
+                    && (shared.ai_controlling.load(Ordering::Acquire)
+                        || !is_oauth_or_popup_url(&url_str));
+                if should_adopt_as_tab {
+                    let wk_cls = get_or_register_wkwebview_class()
+                        .or_else(|| Class::get("WKWebView"));
+                    if let Some(cls) = wk_cls {
+                        let init_rect = CgRect {
+                            origin: CgPoint { x: 0.0, y: 0.0 },
+                            size: CgSize {
+                                width: 1280.0,
+                                height: 800.0,
+                            },
+                        };
+                        let child_wv: *mut Object = msg_send![cls, alloc];
+                        let child_wv: *mut Object = msg_send![
+                            child_wv,
+                            initWithFrame: init_rect
+                            configuration: configuration
+                        ];
+                        if !child_wv.is_null() {
+                            let popup_id = NEXT_POPUP_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+                            let effective_url = if url_str.trim().is_empty() {
+                                "about:blank".to_string()
+                            } else {
+                                url_str.clone()
+                            };
+                            let target_id = if shared.ai_controlling.load(Ordering::Acquire) {
+                                format!("atab_wkpop_{popup_id}")
+                            } else {
+                                format!("wkpop_{popup_id}")
+                            };
+                            PENDING_ADOPTED_POPUPS.with(|map| {
+                                map.borrow_mut()
+                                    .insert(popup_id, PendingAdoptedPopup { webview: child_wv });
+                            });
+                            record_popup_event(Some(target_id), &effective_url);
+                            shared.push_event(WkWebViewEvent::AdoptedPopup {
+                                popup_id,
+                                url: effective_url,
+                            });
+                            return child_wv;
+                        }
+                    }
+                }
+
+                // OAuth / standalone popup fallback -> spawn real child WKWebView window preserving
+                // `window.opener` and handling downloads via GPUIPopupNavDelegate!
                 let host_title = NormalizedOrigin::parse(&url_str)
                     .map(|o| o.host().to_string())
                     .unwrap_or_else(|_| "Sign In".to_string());
@@ -4527,14 +4602,17 @@ extern "C" fn ui_create_webview_for_popup(
                     parent_shared_arc,
                 );
                 if !child.is_null() {
-                    if !url_str.trim().is_empty() {
-                        record_popup_event(&url_str);
-                        shared.push_event(WkWebViewEvent::PopupRequested { url: url_str });
-                    }
+                    let effective_url = if url_str.trim().is_empty() {
+                        "about:blank".to_string()
+                    } else {
+                        url_str.clone()
+                    };
+                    record_popup_event(None, &effective_url);
+                    shared.push_event(WkWebViewEvent::PopupRequested { url: effective_url });
                     return child;
                 }
                 if !url_str.trim().is_empty() {
-                    record_popup_event(&url_str);
+                    record_popup_event(None, &url_str);
                     shared.push_event(WkWebViewEvent::OpenInNewTab { url: url_str });
                 }
             }
@@ -6943,6 +7021,223 @@ impl EmbeddedWkWebView {
                     } else {
                         None
                     }),
+                    last_zoom: None,
+                    media_suspended: AtomicBool::new(false),
+                    last_host_focused_notified: None,
+                },
+                notify_rx,
+            ))
+        }
+    }
+
+    /// Adopts a pending WebKit-created popup `WKWebView` (previously allocated with WebKit's
+    /// `WKWebViewConfiguration` inside `ui_create_webview_for_popup` so `window.opener` stays
+    /// intact) into a full managed [`EmbeddedWkWebView`] attached to `parent_ns_view_addr`.
+    pub fn adopt_pending_popup(
+        popup_id: u64,
+        parent_ns_view_addr: usize,
+        config: WkWebViewConfig,
+    ) -> Option<(Self, UnboundedReceiver<()>)> {
+        let pending = PENDING_ADOPTED_POPUPS.with(|map| map.borrow_mut().remove(&popup_id))?;
+        let webview = pending.webview;
+        if webview.is_null() {
+            return None;
+        }
+        if is_headless_or_offline_test_env() || parent_ns_view_addr == 0 {
+            unsafe {
+                let _: () = msg_send![webview, release];
+            }
+            return None;
+        }
+        let parent_ns_view = parent_ns_view_addr as *mut Object;
+        let nav_cls = match get_or_register_navigation_delegate_class() {
+            Some(c) => c,
+            None => {
+                unsafe {
+                    let _: () = msg_send![webview, release];
+                }
+                return None;
+            }
+        };
+        let ui_cls = match get_or_register_ui_delegate_class() {
+            Some(c) => c,
+            None => {
+                unsafe {
+                    let _: () = msg_send![webview, release];
+                }
+                return None;
+            }
+        };
+        let kvo_cls = match get_or_register_kvo_observer_class() {
+            Some(c) => c,
+            None => {
+                unsafe {
+                    let _: () = msg_send![webview, release];
+                }
+                return None;
+            }
+        };
+
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        let id = NEXT_WEBVIEW_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(SharedWebViewState::new(id, &config, notify_tx));
+
+        unsafe {
+            if let Some(sub_cls) = Class::get("GPUIWKWebView") {
+                let is_sub: BOOL = msg_send![webview, isKindOfClass: sub_cls];
+                if is_sub != NO {
+                    (*webview).set_ivar(
+                        SHARED_IVAR_NAME,
+                        Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
+                    );
+                    (*webview).set_ivar(SCENE_INTERACTIVE_IVAR_NAME, YES);
+                }
+            }
+
+            let nav_delegate: *mut Object = msg_send![nav_cls, new];
+            if !nav_delegate.is_null() {
+                (*nav_delegate).set_ivar(
+                    SHARED_IVAR_NAME,
+                    Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
+                );
+                let _: () = msg_send![webview, setNavigationDelegate: nav_delegate];
+            }
+            let ui_delegate: *mut Object = msg_send![ui_cls, new];
+            if !ui_delegate.is_null() {
+                (*ui_delegate).set_ivar(
+                    SHARED_IVAR_NAME,
+                    Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
+                );
+                let _: () = msg_send![webview, setUIDelegate: ui_delegate];
+            }
+            let kvo_observer: *mut Object = msg_send![kvo_cls, new];
+            if !kvo_observer.is_null() {
+                (*kvo_observer).set_ivar(
+                    SHARED_IVAR_NAME,
+                    Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
+                );
+                for key in KVO_KEYS {
+                    let ns_key = alloc_nsstring(key);
+                    let _: () = msg_send![
+                        webview,
+                        addObserver: kvo_observer
+                        forKeyPath: ns_key
+                        options: 0x01usize
+                        context: (&raw const KVO_CONTEXT_TAG) as *mut c_void
+                    ];
+                    let _: () = msg_send![ns_key, release];
+                }
+            }
+
+            // Capture any URL/title that already began loading before adoption.
+            let live_ns_url: *mut Object = msg_send![webview, URL];
+            let initial_url = nsurl_to_rust(live_ns_url);
+            if !initial_url.trim().is_empty() {
+                *shared.current_url.write() = initial_url.clone();
+            }
+            let live_ns_title: *mut Object = msg_send![webview, title];
+            let initial_title = nsstring_to_rust(live_ns_title);
+            if !initial_title.trim().is_empty() {
+                *shared.page_title.write() = initial_title;
+            }
+            let loading: BOOL = msg_send![webview, isLoading];
+            shared.is_loading.store(loading != NO, Ordering::Release);
+
+            let cfg_out: *mut Object = msg_send![webview, configuration];
+            let ds_out: *mut Object = if !cfg_out.is_null() {
+                msg_send![cfg_out, websiteDataStore]
+            } else {
+                ptr::null_mut()
+            };
+            let cookie_store: *mut Object = if !ds_out.is_null() {
+                let cs: *mut Object = msg_send![ds_out, httpCookieStore];
+                if !cs.is_null() {
+                    let _: *mut Object = msg_send![cs, retain];
+                }
+                cs
+            } else {
+                ptr::null_mut()
+            };
+
+            let gestures_flag: BOOL = if config.disable_navigation_gestures {
+                NO
+            } else {
+                YES
+            };
+            let responds_gestures: BOOL = msg_send![
+                webview,
+                respondsToSelector: sel!(setAllowsBackForwardNavigationGestures:)
+            ];
+            if responds_gestures != NO {
+                let _: () =
+                    msg_send![webview, setAllowsBackForwardNavigationGestures: gestures_flag];
+            }
+            let responds_mag: BOOL =
+                msg_send![webview, respondsToSelector: sel!(setAllowsMagnification:)];
+            if responds_mag != NO {
+                let _: () = msg_send![webview, setAllowsMagnification: gestures_flag];
+            }
+
+            Self::apply_webview_background_appearance(webview, config.is_dark_mode);
+            let _: () = msg_send![webview, setHidden: YES];
+            let _: () = msg_send![parent_ns_view, addSubview: webview];
+            super::macos_bot_dock_overlay::raise_bot_dock_overlay_above_subviews(parent_ns_view);
+            restore_parent_first_responder_if_owned_by_webview(parent_ns_view, webview);
+
+            // NOTE: `user_content_controller` is shared with the opener `WKWebView` by WebKit
+            // to preserve `window.opener`; keep all script handler pointers null here so closing
+            // this adopted popup tab never removes or double-frees the opener's handlers.
+            WEBVIEW_REGISTRY.with(|reg| {
+                reg.borrow_mut().insert(
+                    id,
+                    MainThreadWebViewHandles {
+                        webview,
+                        cookie_store,
+                        user_content_controller: ptr::null_mut(),
+                        script_handler: ptr::null_mut(),
+                        recorder_handler: ptr::null_mut(),
+                        fabushi_host_handler: ptr::null_mut(),
+                        scene_bridge_handler: ptr::null_mut(),
+                        passkey_handler: ptr::null_mut(),
+                        scheme_handler: ptr::null_mut(),
+                        nav_delegate,
+                        ui_delegate,
+                        kvo_observer,
+                    },
+                );
+            });
+
+            let backend = Arc::new(WkWebViewBackend::from_shared(Arc::clone(&shared)));
+            Some((
+                Self {
+                    shared,
+                    backend,
+                    parent_ns_view,
+                    webview,
+                    loaded_url: initial_url,
+                    is_miniapp: false,
+                    has_fabushi_host_bridge: false,
+                    is_hosted_url_isolated: config.require_isolated_data_store,
+                    is_scene_slot: false,
+                    in_scene_deck: Cell::new(false),
+                    disable_inactive_throttling: config.disable_inactive_throttling,
+                    profile_id: config
+                        .profile_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    bring_to_front_on_show: true,
+                    is_hidden: Cell::new(true),
+                    appkit_hidden: Cell::new(true),
+                    last_frame: Cell::new(None),
+                    last_alpha: Cell::new(Some(1.0)),
+                    last_z_position: Cell::new(None),
+                    last_layer_opaque: Cell::new(None),
+                    last_draws_async: Cell::new(None),
+                    last_scene_interactive: Cell::new(Some(true)),
+                    last_inactive_policy: Cell::new(None),
+                    last_scene_presentation: Cell::new(None),
                     last_zoom: None,
                     media_suspended: AtomicBool::new(false),
                     last_host_focused_notified: None,
@@ -13014,6 +13309,14 @@ impl BrowserSessionBackend for WkWebViewBackend {
             .lock()
             .map(|mut pq| pq.drain_all())
             .unwrap_or_default()
+    }
+
+    fn bind_sandbox(&self, sandbox: Arc<SessionSandbox>) {
+        *self.shared.session_sandbox.write() = Some(sandbox);
+    }
+
+    fn bound_sandbox(&self) -> Option<Arc<SessionSandbox>> {
+        self.shared.session_sandbox.read().clone()
     }
 
     fn close<'life0, 'async_trait>(

@@ -163,6 +163,28 @@ pub enum BrowserAutomationEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action_label: Option<String>,
     },
+    TabFocused {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+}
+
+/// Summary of a live CEF popup/child tab discovered and adopted into [`BrowserSessionRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedPopupTabInfo {
+    pub session_id: String,
+    pub opener_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cef_tab_id: Option<u64>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub newly_registered: bool,
 }
 
 /// User decision returned for a suspended first-visit domain approval request.
@@ -2536,6 +2558,7 @@ pub struct BrowserSessionRegistry {
     tab_owner_threads: SyncRwLock<HashMap<String, String>>,
     tab_origins: SyncRwLock<HashMap<String, PageOrigin>>,
     tab_profiles: SyncRwLock<HashMap<String, String>>,
+    tab_openers: SyncRwLock<HashMap<String, String>>,
     page_ledger_store: SyncRwLock<PageLedgerStore>,
     task_spaces: SyncRwLock<BTreeMap<String, BrowserTaskSpaceRecord>>,
     next_ledger_space_id: AtomicU64,
@@ -2578,6 +2601,7 @@ impl BrowserSessionRegistry {
             tab_owner_threads: SyncRwLock::new(HashMap::new()),
             tab_origins: SyncRwLock::new(HashMap::new()),
             tab_profiles: SyncRwLock::new(HashMap::new()),
+            tab_openers: SyncRwLock::new(HashMap::new()),
             page_ledger_store: SyncRwLock::new(PageLedgerStore::new(
                 default_page_ledger_root(),
                 Some(instance_id),
@@ -3751,12 +3775,248 @@ impl BrowserSessionRegistry {
         self.tab_owner_threads.write().remove(session_id);
         self.tab_origins.write().remove(session_id);
         self.tab_profiles.write().remove(session_id);
+        {
+            let mut openers = self.tab_openers.write();
+            openers.remove(session_id);
+            openers.retain(|_, opener| opener != session_id);
+        }
         let removed = self.sessions.write().remove(session_id);
         let mut active = self.active_session_id.write();
         if active.as_deref() == Some(session_id) {
             *active = None;
         }
         removed
+    }
+
+    /// Emits a [`BrowserAutomationEvent::TabFocused`] notification so Desktop BrowserWorkspace
+    /// and the chat right side-panel immediately switch to display the active tab focused by a Bot.
+    pub fn emit_tab_focused(
+        &self,
+        session_id: impl Into<String>,
+        url: Option<String>,
+        title: Option<String>,
+    ) {
+        let sid = session_id.into();
+        if sid.trim().is_empty() {
+            return;
+        }
+        let _ = self.event_tx.send(BrowserAutomationEvent::TabFocused {
+            session_id: sid,
+            url,
+            title,
+        });
+    }
+
+    /// Records that `child_session_id` was spawned as a popup/new tab from `opener_session_id`.
+    pub fn record_tab_opener(
+        &self,
+        child_session_id: impl Into<String>,
+        opener_session_id: impl Into<String>,
+    ) {
+        let child = child_session_id.into();
+        let opener = opener_session_id.into();
+        if child.trim().is_empty() || opener.trim().is_empty() || child == opener {
+            return;
+        }
+        self.tab_openers.write().insert(child, opener);
+    }
+
+    /// Returns the recorded opener session ID for `session_id`, if known.
+    pub fn tab_opener(&self, session_id: &str) -> Option<String> {
+        self.tab_openers.read().get(session_id).cloned()
+    }
+
+    /// Returns all currently registered, chat-accessible descendant/popup session IDs whose
+    /// recorded opener chain leads back to `opener_session_id`.
+    pub fn child_sessions_for_opener(
+        &self,
+        opener_session_id: &str,
+        caller_chat_id: Option<i64>,
+    ) -> Vec<String> {
+        let opener_map = self.tab_openers.read().clone();
+        let registered: HashSet<String> = self.sessions.read().keys().cloned().collect();
+        let mut out = Vec::new();
+        for sid in &registered {
+            if sid == opener_session_id
+                || sid.starts_with("chrome:")
+                || !self.can_chat_access_tab(sid, caller_chat_id)
+            {
+                continue;
+            }
+            let mut cur = sid.as_str();
+            let mut hops = 0usize;
+            while let Some(parent) = opener_map.get(cur) {
+                hops += 1;
+                if hops > 16 {
+                    break;
+                }
+                if parent == opener_session_id {
+                    out.push(sid.clone());
+                    break;
+                }
+                cur = parent.as_str();
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Looks up the registered `session_id` currently backing `(host, cef_tab_id)`, if any.
+    pub fn find_session_id_by_cef_tab(
+        &self,
+        host: &Arc<bot_browser::CefEngineHost>,
+        cef_tab_id: u64,
+    ) -> Option<String> {
+        let guard = self.sessions.read();
+        for (sid, sess) in guard.iter() {
+            if let Some((sess_host, tid)) = sess.backend().cef_surface_target() {
+                if tid == cef_tab_id && Arc::ptr_eq(&sess_host, host) {
+                    return Some(sid.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Scans every [`bot_browser::CefEngineHost`] referenced by built-in tabs accessible to
+    /// `caller_chat_id`, discovers any live child/popup CEF tabs whose `opener_tab_id` traces back
+    /// to an accessible tab in this chat, registers missing child tabs into this registry with
+    /// inherited visibility (`bot_visible = true`, `owner_chat_id`), `PageOrigin::Agent`,
+    /// `SessionSandbox`, session-allowed origins, fingerprint profile, and `TaskSpace` membership,
+    /// and returns metadata for all adopted child tabs.
+    ///
+    /// Security invariant:
+    /// - User-opened private tabs (`opener_tab_id == None`, or tabs explicitly marked
+    ///   `bot_visible = false`) are NEVER adopted or exposed.
+    /// - Tabs owned by another chat are strictly skipped.
+    pub fn sync_live_cef_popups_for_chat(
+        &self,
+        caller_chat_id: Option<i64>,
+    ) -> Vec<AdoptedPopupTabInfo> {
+        let all_sessions: Vec<(String, Arc<BrowserAutomationSession>)> = self
+            .sessions
+            .read()
+            .iter()
+            .filter(|(sid, _)| !sid.starts_with("chrome:"))
+            .map(|(sid, s)| (sid.clone(), Arc::clone(s)))
+            .collect();
+
+        // Group known CEF tabs by CefEngineHost pointer.
+        let mut hosts: Vec<(
+            Arc<bot_browser::CefEngineHost>,
+            HashMap<u64, String>,                               // all registered cef_tid -> sid
+            HashMap<u64, (String, Arc<BrowserAutomationSession>)>, // accessible cef_tid -> (sid, sess)
+        )> = Vec::new();
+
+        for (sid, sess) in all_sessions {
+            let Some((host, cef_tid)) = sess.backend().cef_surface_target() else {
+                continue;
+            };
+            let entry = if let Some(existing) = hosts.iter_mut().find(|(h, _, _)| Arc::ptr_eq(h, &host)) {
+                existing
+            } else {
+                hosts.push((Arc::clone(&host), HashMap::new(), HashMap::new()));
+                hosts.last_mut().expect("just pushed")
+            };
+            entry.1.insert(cef_tid, sid.clone());
+            if self.can_chat_access_tab(&sid, caller_chat_id) {
+                entry.2.insert(cef_tid, (sid, sess));
+            }
+        }
+
+        let mut adopted = Vec::new();
+        for (host, mut all_registered, mut accessible) in hosts {
+            if accessible.is_empty() {
+                continue;
+            }
+            let live_tabs = host.tabs_snapshot();
+            // Fixed-point loop to handle multi-hop popup chains (A -> B -> C).
+            loop {
+                let mut progress = false;
+                for tab in &live_tabs {
+                    let Some(opener_cef_tid) = tab.opener_tab_id else {
+                        continue;
+                    };
+                    let Some((opener_sid, opener_sess)) = accessible.get(&opener_cef_tid).cloned()
+                    else {
+                        continue;
+                    };
+
+                    if let Some(existing_sid) = all_registered.get(&tab.id).cloned() {
+                        // Already registered: never override explicit user privacy (`bot_visible=false`).
+                        if self.can_chat_access_tab(&existing_sid, caller_chat_id) {
+                            self.record_tab_opener(existing_sid.clone(), opener_sid.clone());
+                            if !accessible.contains_key(&tab.id) {
+                                if let Some(sess) = self.get_session(&existing_sid) {
+                                    accessible.insert(tab.id, (existing_sid.clone(), sess));
+                                    progress = true;
+                                }
+                            }
+                            if !adopted.iter().any(|a: &AdoptedPopupTabInfo| a.session_id == existing_sid) {
+                                adopted.push(AdoptedPopupTabInfo {
+                                    session_id: existing_sid,
+                                    opener_session_id: opener_sid,
+                                    cef_tab_id: Some(tab.id),
+                                    url: tab.url.clone(),
+                                    title: tab.title.clone(),
+                                    newly_registered: false,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Unregistered live child tab spawned by an accessible bot tab: adopt it now!
+                    let child_sid = format!("atab_pop_{}", tab.id);
+                    let child_backend = bot_browser::CefEngineBackend::new(Arc::clone(&host), tab.id);
+                    if child_backend.bound_sandbox().is_none() {
+                        if let Some(sb) = opener_sess.backend().bound_sandbox() {
+                            child_backend.set_sandbox(Some(sb));
+                        }
+                    }
+                    let child_backend_arc: Arc<dyn BrowserSessionBackend> = Arc::new(child_backend);
+                    let child_sess = self.register_backend(child_sid.clone(), child_backend_arc);
+                    for allowed_orig in opener_sess.session_allowed_origins() {
+                        child_sess.allow_session_origin(&allowed_orig);
+                    }
+                    let owner_chat = self
+                        .tab_visibility(&opener_sid)
+                        .and_then(|s| s.owner_chat_id)
+                        .or_else(|| caller_chat_id.filter(|&c| c > 0));
+                    self.set_tab_visibility(child_sid.clone(), owner_chat, true);
+                    if let Some(owner_thread) = self.tab_owner_thread_id(&opener_sid) {
+                        self.set_tab_owner_thread(child_sid.clone(), Some(&owner_thread));
+                    }
+                    self.mark_tab_origin(child_sid.clone(), PageOrigin::Agent);
+                    if let Some(pid) = self
+                        .tab_profile_id(&opener_sid)
+                        .or_else(|| tab.profile_id.clone())
+                    {
+                        self.set_tab_profile(child_sid.clone(), pid);
+                    }
+                    if let Some((space_id, _, _)) = self.find_tab_ledger_membership(&opener_sid) {
+                        let _ = self.add_tab_to_space(&space_id, &child_sid, PageOrigin::Agent);
+                    }
+                    self.record_tab_opener(child_sid.clone(), opener_sid.clone());
+
+                    all_registered.insert(tab.id, child_sid.clone());
+                    accessible.insert(tab.id, (child_sid.clone(), child_sess));
+                    adopted.push(AdoptedPopupTabInfo {
+                        session_id: child_sid,
+                        opener_session_id: opener_sid,
+                        cef_tab_id: Some(tab.id),
+                        url: tab.url.clone(),
+                        title: tab.title.clone(),
+                        newly_registered: true,
+                    });
+                    progress = true;
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
+        adopted
     }
 
     /// Resolves an existing session (by explicit `session_id`, active tab for this chat when

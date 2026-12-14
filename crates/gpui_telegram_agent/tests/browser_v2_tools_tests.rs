@@ -2245,4 +2245,577 @@ async fn browser_tabs_create_and_create_space_denied_roll_back_tab_without_loadi
     assert!(seed_navs.lock().unwrap().is_empty());
 }
 
+struct PopupScenarioBackend {
+    tab_id: String,
+    url: Mutex<String>,
+    title: Mutex<String>,
+    popups: Mutex<Vec<bot_browser::PopupEvent>>,
+    sandbox: Mutex<Option<Arc<bot_browser::SessionSandbox>>>,
+    uploaded_paths: Mutex<Vec<std::path::PathBuf>>,
+    eval_calls: AtomicUsize,
+    on_click: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl PopupScenarioBackend {
+    fn new(tab_id: &str, url: &str, title: &str) -> Self {
+        Self {
+            tab_id: tab_id.to_string(),
+            url: Mutex::new(url.to_string()),
+            title: Mutex::new(title.to_string()),
+            popups: Mutex::new(Vec::new()),
+            sandbox: Mutex::new(None),
+            uploaded_paths: Mutex::new(Vec::new()),
+            eval_calls: AtomicUsize::new(0),
+            on_click: None,
+        }
+    }
+
+    fn with_on_click(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_click = Some(cb);
+        self
+    }
+
+    fn push_popup(&self, ev: bot_browser::PopupEvent) {
+        self.popups.lock().unwrap().push(ev);
+    }
+}
+
+#[async_trait]
+impl BrowserSessionBackend for PopupScenarioBackend {
+    fn backend_kind(&self) -> BrowserBackendKind {
+        BrowserBackendKind::MockCdp
+    }
+
+    async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+        *self.url.lock().unwrap() = url.to_string();
+        let origin = NormalizedOrigin::parse(url)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| url.to_string());
+        Ok(NavigationResult {
+            url: url.to_string(),
+            origin,
+            title: self.title.lock().unwrap().clone(),
+            duration_ms: 2,
+            backend: BrowserBackendKind::MockCdp,
+        })
+    }
+
+    async fn go_back(&self) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+    async fn go_forward(&self) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+    async fn reload(&self) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+
+    async fn current_url(&self) -> Result<String, BotBrowserError> {
+        Ok(self.url.lock().unwrap().clone())
+    }
+
+    async fn page_title(&self) -> Result<String, BotBrowserError> {
+        Ok(self.title.lock().unwrap().clone())
+    }
+
+    async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+        self.snapshot_dom_with_options(&SnapshotCaptureOptions::default())
+            .await
+    }
+
+    async fn snapshot_dom_with_options(
+        &self,
+        options: &SnapshotCaptureOptions,
+    ) -> Result<BrowserSnapshot, BotBrowserError> {
+        let url = self.url.lock().unwrap().clone();
+        let title = self.title.lock().unwrap().clone();
+        let origin = NormalizedOrigin::parse(&url)
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|_| url.clone());
+        Ok(BrowserSnapshot {
+            url,
+            origin,
+            title: title.clone(),
+            text_excerpt: format!("tab={} title={title}", self.tab_id),
+            interactive_elements: vec![
+                DomNodeSnapshot {
+                    ref_id: "el_1".to_string(),
+                    tag: "button".to_string(),
+                    role: Some("button".to_string()),
+                    text: "发表视频".to_string(),
+                    selector: "#open-video".to_string(),
+                    in_viewport: true,
+                    ..Default::default()
+                },
+                DomNodeSnapshot {
+                    ref_id: "el_upload".to_string(),
+                    tag: "input".to_string(),
+                    input_type: Some("file".to_string()),
+                    selector: "input[type='file']".to_string(),
+                    in_viewport: true,
+                    ..Default::default()
+                },
+            ],
+            viewport: Some(ViewportMetrics {
+                width: 1280.0,
+                height: 800.0,
+                device_pixel_ratio: 2.0,
+            }),
+            snapshot_rev: 2,
+            scope: options.scope.clone(),
+            ..Default::default()
+        })
+    }
+
+    async fn eval_js(&self, _script: &str) -> Result<Value, BotBrowserError> {
+        Ok(json!({}))
+    }
+
+    async fn evaluate_readonly_isolated(
+        &self,
+        expression: &str,
+    ) -> Result<ReadOnlyEvalResult, BotBrowserError> {
+        bot_browser::validate_readonly_eval_expression(expression)?;
+        self.eval_calls.fetch_add(1, Ordering::SeqCst);
+        let url = self.url.lock().unwrap().clone();
+        let val = json!({ "tab_id": self.tab_id, "url": url });
+        Ok(ReadOnlyEvalResult {
+            text: val.to_string(),
+            value: val,
+            truncated: false,
+            redacted_count: 0,
+        })
+    }
+
+    async fn click_locator(
+        &self,
+        _locator: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        if let Some(ref cb) = self.on_click {
+            cb();
+        }
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "click".to_string(),
+            duration_ms: 2,
+            matched_strategy: Some("css".to_string()),
+            matched_selector: Some("#open-video".to_string()),
+            x: Some(200.0),
+            y: Some(200.0),
+            extracted_text: None,
+        })
+    }
+
+    async fn fill_locator(
+        &self,
+        _locator: &SemanticLocator,
+        _value: &str,
+        _submit: bool,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "fill".to_string(),
+            duration_ms: 2,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn press_key(&self, _key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "press_key".to_string(),
+            duration_ms: 1,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn scroll(&self, _dx: f64, _dy: f64) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "scroll".to_string(),
+            duration_ms: 1,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn wait_for_locator(
+        &self,
+        _locator: &SemanticLocator,
+        _timeout_ms: u64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "wait_for".to_string(),
+            duration_ms: 1,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+        Ok(Vec::new())
+    }
+
+    async fn export_cookies(
+        &self,
+        _domain_filter: Option<&str>,
+    ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+        Ok(Vec::new())
+    }
+
+    async fn import_cookies(&self, cookies: &[BrowserCookie]) -> Result<usize, BotBrowserError> {
+        Ok(cookies.len())
+    }
+
+    async fn dispatch_pointer_event(&self, _event: PointerInputEvent) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+
+    async fn dispatch_key_event(&self, _event: KeyInputEvent) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+
+    fn bind_sandbox(&self, sandbox: Arc<bot_browser::SessionSandbox>) {
+        *self.sandbox.lock().unwrap() = Some(sandbox);
+    }
+
+    fn bound_sandbox(&self) -> Option<Arc<bot_browser::SessionSandbox>> {
+        self.sandbox.lock().unwrap().clone()
+    }
+
+    async fn upload_sandboxed_files(
+        &self,
+        _locator: &SemanticLocator,
+        verified_paths: &[std::path::PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        assert!(
+            self.bound_sandbox().is_some(),
+            "SessionSandbox must be bound before upload_sandboxed_files"
+        );
+        self.uploaded_paths
+            .lock()
+            .unwrap()
+            .extend(verified_paths.iter().cloned());
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "upload_files".to_string(),
+            duration_ms: 3,
+            matched_strategy: Some("css".to_string()),
+            matched_selector: Some("input[type='file']".to_string()),
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    fn take_recent_popups(&self) -> Vec<bot_browser::PopupEvent> {
+        std::mem::take(&mut *self.popups.lock().unwrap())
+    }
+
+    async fn wait_for_popup(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<bot_browser::PopupEvent, BotBrowserError> {
+        let mut g = self.popups.lock().unwrap();
+        if !g.is_empty() {
+            return Ok(g.remove(0));
+        }
+        Err(BotBrowserError::SidecarTimeout {
+            method: "wait_for_popup".to_string(),
+            timeout_ms: 50,
+        })
+    }
+
+    async fn close(&self) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn browser_popup_workflow_click_wait_tabs_run_batch_upload_and_user_privacy_isolation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let reg = Arc::new(BrowserSessionRegistry::new());
+    let mut ev_rx = reg.subscribe();
+
+    let popup_backend = Arc::new(PopupScenarioBackend::new(
+        "atab_mp_video",
+        "https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&type=video&token=7972892581",
+        "发表视频 - 微信公众号",
+    ));
+    let reg_for_click = Arc::clone(&reg);
+    let popup_for_click = Arc::clone(&popup_backend);
+    let opener_holder: Arc<Mutex<Option<Arc<PopupScenarioBackend>>>> = Arc::new(Mutex::new(None));
+    let opener_for_click = Arc::clone(&opener_holder);
+
+    let opener_backend = Arc::new(
+        PopupScenarioBackend::new(
+            "atab_mp_home",
+            "https://mp.weixin.qq.com/cgi-bin/home?token=7972892581",
+            "公众号",
+        )
+        .with_on_click(Arc::new(move || {
+            if reg_for_click.get_session("atab_mp_video").is_none() {
+                reg_for_click.register_backend(
+                    "atab_mp_video",
+                    Arc::clone(&popup_for_click) as Arc<dyn BrowserSessionBackend>,
+                );
+                reg_for_click.set_tab_visibility("atab_mp_video", Some(42), true);
+                reg_for_click.mark_tab_origin("atab_mp_video", PageOrigin::Agent);
+                reg_for_click.record_tab_opener("atab_mp_video", "atab_mp_home");
+            }
+            if let Some(ref op) = *opener_for_click.lock().unwrap() {
+                op.push_popup(bot_browser::PopupEvent {
+                    target_id: "atab_mp_video".to_string(),
+                    url: "https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&type=video&token=7972892581".to_string(),
+                    title: "发表视频 - 微信公众号".to_string(),
+                    opener_target_id: Some("atab_mp_home".to_string()),
+                    opener_frame_id: None,
+                    opened_at_ms: 1_700_000_000_000,
+                });
+            }
+        })),
+    );
+    *opener_holder.lock().unwrap() = Some(Arc::clone(&opener_backend));
+
+    // Seed opener (bot-visible) AND a private user tab (`bot_visible = false`) in the same chat.
+    reg.register_active_backend(
+        "atab_mp_home",
+        Arc::clone(&opener_backend) as Arc<dyn BrowserSessionBackend>,
+    );
+    reg.set_tab_visibility("atab_mp_home", Some(42), true);
+    reg.mark_tab_origin("atab_mp_home", PageOrigin::Agent);
+
+    let private_backend = Arc::new(PopupScenarioBackend::new(
+        "user_bank_tab",
+        "https://bank.private.example/vault",
+        "Private Bank",
+    ));
+    reg.register_backend("user_bank_tab", private_backend);
+    reg.set_tab_visibility("user_bank_tab", Some(42), false);
+    reg.set_active_session_id(Some("atab_mp_home".to_string()));
+
+    let mut ctx = HermesToolContext::new(tmp.path());
+    ctx.session_id = "chat_42".to_string();
+    ctx.chat_id = Some(42);
+    ctx.browser_sessions = Some(Arc::clone(&reg));
+
+    // 1. `browser_click` with `switch_to_popup: true` discovers popup, switches active tab,
+    //    surfaces `opened_popups`, and emits `TabFocused`.
+    let click_res = execute_web_media_tool(
+        "browser_click",
+        json!({
+            "selector": "#open-video",
+            "switch_to_popup": true
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(click_res.success, "browser_click failed: {}", click_res.output);
+    assert!(
+        click_res.output.contains("atab_mp_video"),
+        "browser_click output must surface newly opened popup tab_id: {}",
+        click_res.output
+    );
+    assert_eq!(
+        reg.active_session_id_for_chat(Some(42)).as_deref(),
+        Some("atab_mp_video"),
+        "switch_to_popup=true must focus the popup tab"
+    );
+
+    // 2. `browser_tabs list` exposes opener + popup (with opener_tab_id) and NEVER leaks user_bank_tab!
+    let list_res = execute_web_media_tool("browser_tabs", json!({ "action": "list" }), &ctx).await;
+    assert!(list_res.success);
+    assert!(list_res.output.contains("atab_mp_home"));
+    assert!(list_res.output.contains("atab_mp_video"));
+    assert!(
+        !list_res.output.contains("user_bank_tab"),
+        "user-private tab must NEVER appear in browser_tabs list"
+    );
+
+    // 3. Attempting to switch to `user_bank_tab` MUST fail closed!
+    let deny_switch = execute_web_media_tool(
+        "browser_tabs",
+        json!({ "action": "switch", "tab_id": "user_bank_tab" }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !deny_switch.success,
+        "switching to user-private tab must fail closed"
+    );
+
+    // 4. Flexible `browser_tabs switch` by URL switches back to opener, and `browser_run`
+    //    switches back to popup via `wait_for_popup(auto_switch=true)` and runs `eval_readonly` on it.
+    let back_res = execute_web_media_tool(
+        "browser_tabs",
+        json!({ "action": "switch", "url": "cgi-bin/home" }),
+        &ctx,
+    )
+    .await;
+    assert!(back_res.success, "switch by url failed: {}", back_res.output);
+    assert_eq!(
+        reg.active_session_id_for_chat(Some(42)).as_deref(),
+        Some("atab_mp_home")
+    );
+
+    let run_res = execute_web_media_tool(
+        "browser_run",
+        json!({
+            "steps": [
+                { "action": "click", "selector": "#open-video" },
+                { "action": "wait_for_popup", "timeout_ms": 1500, "auto_switch": true },
+                { "action": "eval_readonly", "expression": "location.search", "save_as": "popup_probe" }
+            ]
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(run_res.success, "browser_run failed: {}", run_res.output);
+    assert_eq!(
+        reg.active_session_id_for_chat(Some(42)).as_deref(),
+        Some("atab_mp_video"),
+        "browser_run must persist switched active tab in registry"
+    );
+    assert_eq!(
+        popup_backend.eval_calls.load(Ordering::SeqCst),
+        1,
+        "eval_readonly inside browser_run must hit the switched popup backend"
+    );
+
+    // 5. `browser_upload_file` on the popup tab automatically binds an isolated SessionSandbox
+    //    directly onto the backend even without an orchestrator, and stages & uploads cleanly.
+    let video_file = tmp.path().join("what_is_karma.mp4");
+    std::fs::write(&video_file, b"fake mp4 payload").expect("write test video");
+    let upload_res = execute_web_media_tool(
+        "browser_upload_file",
+        json!({
+            "selector": "input[type='file']",
+            "file_paths": [video_file.to_string_lossy().to_string()]
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        upload_res.success,
+        "browser_upload_file failed: {}",
+        upload_res.output
+    );
+    assert_eq!(
+        popup_backend.uploaded_paths.lock().unwrap().len(),
+        1,
+        "popup backend must receive the staged upload file"
+    );
+
+    // 6. Verify `BrowserAutomationEvent::TabFocused` was emitted during switches.
+    let mut saw_tab_focused = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(
+            ev,
+            BrowserAutomationEvent::TabFocused { ref session_id, .. }
+                if session_id == "atab_mp_video"
+        ) {
+            saw_tab_focused = true;
+        }
+    }
+    assert!(
+        saw_tab_focused,
+        "switching to popup tab must broadcast BrowserAutomationEvent::TabFocused"
+    );
+}
+
+#[tokio::test]
+async fn sync_live_cef_popups_for_chat_adopts_bot_children_and_isolates_user_private_tabs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(bot_browser::engine::CefEngineHost::new(tmp.path()));
+    let reg = Arc::new(BrowserSessionRegistry::new());
+
+    // 1. Bot-owned opener tab with SessionSandbox + session_allowed_origin + child popup.
+    let bot_opener_tid = host.open_tab_with_options(
+        "https://mp.weixin.qq.com/cgi-bin/home",
+        bot_browser::engine::OpenTabOptions::default()
+            .with_agent_driven(true)
+            .with_profile_id("fp_creator"),
+    );
+    let sandbox =
+        Arc::new(bot_browser::SessionSandbox::new(tmp.path(), "sess-cef-sync").unwrap());
+    host.bind_tab_sandbox(bot_opener_tid, Arc::clone(&sandbox));
+    let bot_child_tid = host.open_tab_with_options(
+        "https://mp.weixin.qq.com/cgi-bin/appmsg?type=video",
+        bot_browser::engine::OpenTabOptions::default()
+            .with_agent_driven(true)
+            .with_profile_id("fp_creator")
+            .with_opener_tab_id(bot_opener_tid),
+    );
+    let bot_opener_backend: Arc<dyn BrowserSessionBackend> = Arc::new(
+        bot_browser::CefEngineBackend::new(Arc::clone(&host), bot_opener_tid),
+    );
+    let bot_opener_sess = reg.register_active_backend("atab_bot_opener", bot_opener_backend);
+    bot_opener_sess.allow_session_origin("https://mp.weixin.qq.com");
+    reg.set_tab_visibility("atab_bot_opener", Some(99), true);
+    reg.mark_tab_origin("atab_bot_opener", PageOrigin::Agent);
+
+    // 2. User-private opener tab (`bot_visible = false`) + its child popup.
+    let priv_opener_tid = host.open_tab("https://mail.private.example/", false, false);
+    let priv_child_tid = host.open_tab_with_options(
+        "https://mail.private.example/secret-invoice",
+        bot_browser::engine::OpenTabOptions::default().with_opener_tab_id(priv_opener_tid),
+    );
+    let priv_backend: Arc<dyn BrowserSessionBackend> = Arc::new(
+        bot_browser::CefEngineBackend::new(Arc::clone(&host), priv_opener_tid),
+    );
+    reg.register_backend("user_priv_opener", priv_backend);
+    reg.set_tab_visibility("user_priv_opener", Some(99), false);
+
+    // Run live CEF popup sync for chat 99!
+    let adopted = reg.sync_live_cef_popups_for_chat(Some(99));
+    assert_eq!(adopted.len(), 1, "only bot opener's child tab may be adopted");
+    assert_eq!(adopted[0].cef_tab_id, Some(bot_child_tid));
+    assert_eq!(adopted[0].opener_session_id, "atab_bot_opener");
+    assert!(adopted[0].newly_registered);
+
+    let child_sid = &adopted[0].session_id;
+    let vis = reg.tab_visibility(child_sid).expect("child visibility set");
+    assert!(vis.bot_visible);
+    assert_eq!(vis.owner_chat_id, Some(99));
+    assert_eq!(reg.tab_origin(child_sid), PageOrigin::Agent);
+    assert_eq!(
+        reg.tab_opener(child_sid).as_deref(),
+        Some("atab_bot_opener")
+    );
+    let child_sess = reg.get_session(child_sid).expect("child session registered");
+    assert!(
+        child_sess.backend().bound_sandbox().is_some(),
+        "adopted CEF popup must inherit SessionSandbox"
+    );
+    assert!(
+        child_sess
+            .session_allowed_origins()
+            .iter()
+            .any(|o| o.contains("mp.weixin.qq.com")),
+        "adopted CEF popup must inherit session_allowed_origins"
+    );
+
+    // User-private opener's child tab MUST NEVER be adopted or exposed!
+    assert!(
+        reg.find_session_id_by_cef_tab(&host, priv_child_tid).is_none(),
+        "user-private tab's child popup must remain strictly invisible to bots"
+    );
+}
+
+
 

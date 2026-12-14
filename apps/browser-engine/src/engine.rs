@@ -734,7 +734,11 @@ impl EngineManager {
                 }
                 self.set_user_reclaimed(tab_id, false);
                 if let Some(t) = self.tabs.get(&tab_id) {
-                    t.prompts.agent_command(method.starts_with("Input."));
+                    if is_readonly_cdp_inspection_method(&method) {
+                        t.prompts.agent_readonly_inspection_command();
+                    } else {
+                        t.prompts.agent_command(method.starts_with("Input."));
+                    }
                 }
                 if method == "Page.handleJavaScriptDialog"
                     && self.try_handle_raw_js_dialog(tab_id, request_id, &params)
@@ -949,7 +953,11 @@ impl EngineManager {
                 }
                 self.set_user_reclaimed(tab_id, false);
                 if let Some(t) = self.tabs.get(&tab_id) {
-                    t.prompts.agent_command(method.starts_with("Input."));
+                    if is_readonly_cdp_inspection_method(&method) {
+                        t.prompts.agent_readonly_inspection_command();
+                    } else {
+                        t.prompts.agent_command(method.starts_with("Input."));
+                    }
                     let not_ready = (!self.contexts.is_tab_ready(tab_id)).then(|| self.contexts.not_ready_reason(tab_id));
                     crate::cdp_ledger::handle_typed_cdp_call(
                         tab_id, request_id, not_ready, t, &self.prompt_shared, &self.permissions, &self.next_cdp_id,
@@ -1628,8 +1636,13 @@ impl EngineManager {
             self.downloads.clone(),
             self.out_tx.clone(),
         );
-        let allow_adopted_popups =
-            !is_preview && !isolated && !is_popup && effective_context.is_default();
+        let allow_adopted_popups = !is_preview
+            && !is_popup
+            && matches!(
+                effective_context,
+                crate::wire::ContextKind::Default
+                    | crate::wire::ContextKind::FingerprintProfile { .. }
+            );
         let life_span = crate::prompts::TabLifeSpanHandler::new(
             tab_id,
             is_preview,
@@ -1990,6 +2003,28 @@ impl Drop for EngineManager {
         self.permissions.shutdown();
         self.downloads.close_all();
     }
+}
+
+fn is_readonly_cdp_inspection_method(method: &str) -> bool {
+    matches!(
+        method,
+        "Page.getFrameTree"
+            | "Page.getLayoutMetrics"
+            | "Page.getNavigationHistory"
+            | "Page.captureScreenshot"
+            | "DOM.getDocument"
+            | "DOM.describeNode"
+            | "DOM.getBoxModel"
+            | "DOM.getNodeForLocation"
+            | "DOM.querySelector"
+            | "DOM.querySelectorAll"
+            | "DOM.getAttributes"
+            | "DOM.getOuterHTML"
+            | "Accessibility.getFullAXTree"
+            | "Accessibility.getPartialAXTree"
+            | "Accessibility.queryAXTree"
+            | "Target.getTargets"
+    )
 }
 
 pub(crate) use extensions::{Surface, classify_surface};

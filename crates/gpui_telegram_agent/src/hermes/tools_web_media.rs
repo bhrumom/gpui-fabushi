@@ -3490,6 +3490,11 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let switch_to_popup = args
+        .get("switch_to_popup")
+        .or_else(|| args.get("auto_switch_popup"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     if ctx.browser_sessions.is_some() {
         let acquired = match resolve_and_lock_session("browser_click", &args, ctx, None).await {
@@ -3525,6 +3530,11 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 return HermesToolResult::err("browser_click", err);
             }
         }
+        let known_tabs_before = ctx
+            .browser_sessions
+            .as_ref()
+            .map(|r| snapshot_known_accessible_tabs(r, ctx))
+            .unwrap_or_default();
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
@@ -3651,7 +3661,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     resolved_x,
                     resolved_y,
                 );
-                let fb = observe_after_browser_action(
+                let mut fb = observe_after_browser_action(
                     &backend,
                     &format!("Clicked {target_desc} ({elapsed_ms}ms)"),
                     &baseline,
@@ -3669,6 +3679,50 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     val,
                 )
                 .await;
+                let opened_popups =
+                    collect_new_popups_after_action(sess, ctx, &known_tabs_before).await;
+                let mut auto_switched_id: Option<String> = None;
+                let mut focus_ui_action: Option<HermesUiAction> = None;
+                let mut popup_snap_text: Option<String> = None;
+                if !opened_popups.is_empty() {
+                    if switch_to_popup {
+                        if let (Some(latest_pop), Some(registry)) =
+                            (opened_popups.last(), ctx.browser_sessions.as_ref())
+                        {
+                            if let Some(pop_sess) = registry.get_session(&latest_pop.tab_id) {
+                                focus_ui_action = Some(focus_tab_in_host_and_emit(
+                                    registry,
+                                    &pop_sess,
+                                    (!latest_pop.url.is_empty()).then(|| latest_pop.url.clone()),
+                                    (!latest_pop.title.is_empty())
+                                        .then(|| latest_pop.title.clone()),
+                                    ctx,
+                                ));
+                                auto_switched_id = Some(latest_pop.tab_id.clone());
+                                if include_snapshot {
+                                    let vp = bot_browser::SnapshotCaptureOptions::viewport();
+                                    if let Ok(Ok(mut snap)) = tokio::time::timeout(
+                                        std::time::Duration::from_secs(4),
+                                        pop_sess.backend().snapshot_dom_with_options(&vp),
+                                    )
+                                    .await
+                                    {
+                                        redact_snapshot_for_observation(&mut snap);
+                                        popup_snap_text = Some(format_snapshot_compact_for_llm(
+                                            &snap, 80, 1800, false,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Value::Object(ref mut map) = fb.structured {
+                        map.insert("opened_popups".to_string(), json!(&opened_popups));
+                        if let Some(ref sid) = auto_switched_id {
+                            map.insert("switched_to_tab_id".to_string(), json!(sid));
+                        }
+                    }
+                }
                 let page_url = match fb.url.clone() {
                     Some(u) if !u.is_empty() => Some(u),
                     _ => backend.current_url().await.ok(),
@@ -3694,6 +3748,16 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 )
                 .await;
                 let mut final_output = fb.output;
+                if !opened_popups.is_empty() {
+                    final_output.push_str(&format_opened_popups_block(
+                        &opened_popups,
+                        auto_switched_id.as_deref(),
+                    ));
+                    if let Some(snap_txt) = popup_snap_text {
+                        final_output.push('\n');
+                        final_output.push_str(&snap_txt);
+                    }
+                }
                 match post_action_host_enforce_and_record(
                     "browser_click",
                     "click",
@@ -3716,10 +3780,12 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_click", err),
                 }
-                attach_resumed_context(
-                    HermesToolResult::ok("browser_click", final_output, Some(fb.structured)),
-                    &gate_info,
-                )
+                let mut tool_res =
+                    HermesToolResult::ok("browser_click", final_output, Some(fb.structured));
+                if let Some(act) = focus_ui_action {
+                    tool_res = tool_res.with_ui_action(act);
+                }
+                attach_resumed_context(tool_res, &gate_info)
             }
             Err(e) => {
                 sess.emit_step_failed(
@@ -4672,6 +4738,11 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                 return HermesToolResult::err("browser_press_key", err);
             }
         }
+        let known_tabs_before = ctx
+            .browser_sessions
+            .as_ref()
+            .map(|r| snapshot_known_accessible_tabs(r, ctx))
+            .unwrap_or_default();
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
@@ -4710,7 +4781,7 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                     ),
                     None => format!("Pressed key '{}' ({elapsed_ms}ms)", parsed.display_chord),
                 };
-                let fb = observe_after_browser_action(
+                let mut fb = observe_after_browser_action(
                     &backend,
                     &summary,
                     &baseline,
@@ -4731,6 +4802,13 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                     base_val,
                 )
                 .await;
+                let opened_popups =
+                    collect_new_popups_after_action(sess, ctx, &known_tabs_before).await;
+                if !opened_popups.is_empty() {
+                    if let Value::Object(ref mut map) = fb.structured {
+                        map.insert("opened_popups".to_string(), json!(&opened_popups));
+                    }
+                }
                 let page_url = match fb.url.clone() {
                     Some(u) if !u.is_empty() => Some(u),
                     _ => backend.current_url().await.ok(),
@@ -4754,6 +4832,9 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                 )
                 .await;
                 let mut final_output = fb.output;
+                if !opened_popups.is_empty() {
+                    final_output.push_str(&format_opened_popups_block(&opened_popups, None));
+                }
                 match post_action_host_enforce_and_record(
                     "browser_press_key",
                     "press_key",
@@ -5088,16 +5169,124 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
 
         // v3 event waits: popup / download / file_chooser
         if let Some(ref ev_kind) = wait_event {
+            let auto_switch_popup = args
+                .get("auto_switch")
+                .or_else(|| args.get("switch_to_popup"))
+                .or_else(|| args.get("switch"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut focus_ui_action: Option<HermesUiAction> = None;
             let res = match ev_kind.as_str() {
-                "popup" => backend.wait_for_popup(timeout_ms).await.map(|popup| {
-                    let elapsed_ms = start.elapsed().as_millis() as u64;
-                    let summary = format!(
-                        "Popup opened: target={} url={} ({elapsed_ms}ms)",
-                        popup.target_id,
-                        redact_url_for_trace(&popup.url)
-                    );
-                    (summary, json!({ "ok": true, "event": "popup", "popup": popup, "duration_ms": elapsed_ms }))
-                }),
+                "popup" => {
+                    // Check if a popup child tab was already adopted from this session before sleeping.
+                    let existing_child = ctx.browser_sessions.as_ref().and_then(|reg| {
+                        let _ = reg.sync_live_cef_popups_for_chat(ctx.chat_id);
+                        reg.child_sessions_for_opener(sess.session_id(), ctx.chat_id)
+                            .into_iter()
+                            .last()
+                    });
+                    let resolved_popup = match backend.wait_for_popup(if existing_child.is_some() { 150 } else { timeout_ms }).await {
+                        Ok(popup) => {
+                            let mapped_sid = if let Some(ref reg) = ctx.browser_sessions {
+                                let _ = reg.sync_live_cef_popups_for_chat(ctx.chat_id);
+                                let parsed_cef = parse_cef_tab_id_loose(&popup.target_id);
+                                parsed_cef
+                                    .and_then(|cid| {
+                                        backend
+                                            .cef_surface_target()
+                                            .and_then(|(h, _)| reg.find_session_id_by_cef_tab(&h, cid))
+                                    })
+                                    .or_else(|| {
+                                        reg.get_session(&popup.target_id)
+                                            .filter(|_| reg.can_chat_access_tab(&popup.target_id, ctx.chat_id))
+                                            .map(|_| popup.target_id.clone())
+                                    })
+                                    .or_else(|| {
+                                        reg.child_sessions_for_opener(sess.session_id(), ctx.chat_id)
+                                            .into_iter()
+                                            .last()
+                                    })
+                                    .unwrap_or_else(|| popup.target_id.clone())
+                            } else {
+                                popup.target_id.clone()
+                            };
+                            Ok((mapped_sid, popup))
+                        }
+                        Err(err) => {
+                            if let (Some(child_sid), Some(reg)) = (existing_child, ctx.browser_sessions.as_ref()) {
+                                let (u, t) = if let Some(cs) = reg.get_session(&child_sid) {
+                                    wait_briefly_for_popup_metadata(&cs, String::new(), String::new()).await
+                                } else {
+                                    (String::new(), String::new())
+                                };
+                                Ok((
+                                    child_sid.clone(),
+                                    bot_browser::types::PopupEvent {
+                                        target_id: child_sid,
+                                        url: u,
+                                        title: t,
+                                        opener_target_id: Some(sess.session_id().to_string()),
+                                        opener_frame_id: None,
+                                        opened_at_ms: chrono::Utc::now().timestamp_millis(),
+                                    },
+                                ))
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    };
+                    match resolved_popup {
+                        Ok((tab_id, mut popup)) => {
+                            if let Some(ref reg) = ctx.browser_sessions {
+                                if let Some(pop_sess) = reg.get_session(&tab_id) {
+                                    let (u, t) = wait_briefly_for_popup_metadata(
+                                        &pop_sess,
+                                        popup.url.clone(),
+                                        popup.title.clone(),
+                                    )
+                                    .await;
+                                    popup.url = u;
+                                    popup.title = t;
+                                    if auto_switch_popup {
+                                        focus_ui_action = Some(focus_tab_in_host_and_emit(
+                                            reg,
+                                            &pop_sess,
+                                            (!popup.url.is_empty()).then(|| popup.url.clone()),
+                                            (!popup.title.is_empty()).then(|| popup.title.clone()),
+                                            ctx,
+                                        ));
+                                    }
+                                }
+                            }
+                            let elapsed_ms = start.elapsed().as_millis() as u64;
+                            let mut summary = format!(
+                                "Popup opened: tab_id={} url={} title={:?} ({elapsed_ms}ms)",
+                                tab_id,
+                                redact_url_for_trace(&popup.url),
+                                popup.title
+                            );
+                            if auto_switch_popup && focus_ui_action.is_some() {
+                                summary.push_str(&format!("\n✅ Switched active tab to '{tab_id}'."));
+                            } else {
+                                summary.push_str(&format!(
+                                    "\n👉 Call `browser_tabs(action=\"switch\", tab_id=\"{tab_id}\")` to switch to this tab."
+                                ));
+                            }
+                            Ok((
+                                summary,
+                                json!({
+                                    "ok": true,
+                                    "event": "popup",
+                                    "tab_id": tab_id,
+                                    "switched": focus_ui_action.is_some(),
+                                    "popup": popup,
+                                    "duration_ms": elapsed_ms
+                                }),
+                            ))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 "download" => backend.wait_for_download(timeout_ms).await.and_then(|dl| {
                     if is_dangerous_download(&dl.file_name, "") {
                         return Err(BotBrowserError::PermissionDenied(format!(
@@ -5142,10 +5331,12 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                         opt_loc,
                         None,
                     );
-                    attach_resumed_context(
-                        HermesToolResult::ok("browser_wait_for", summary, Some(structured)),
-                        &gate_info,
-                    )
+                    let mut tool_res =
+                        HermesToolResult::ok("browser_wait_for", summary, Some(structured));
+                    if let Some(act) = focus_ui_action {
+                        tool_res = tool_res.with_ui_action(act);
+                    }
+                    attach_resumed_context(tool_res, &gate_info)
                 }
                 Err(e) => {
                     sess.emit_step_failed(
@@ -6177,7 +6368,7 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let (backend, sess_opt, gate_opt) = if ctx.browser_sessions.is_some() {
+    let (mut backend, mut sess_opt, gate_opt) = if ctx.browser_sessions.is_some() {
         let acquired = match resolve_and_lock_session("browser_batch", &args, ctx, None).await {
             Ok(a) => a,
             Err(err_res) => return err_res,
@@ -6197,6 +6388,12 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
         (backend, None, None)
     };
 
+    let known_tabs_before = ctx
+        .browser_sessions
+        .as_ref()
+        .map(|r| snapshot_known_accessible_tabs(r, ctx))
+        .unwrap_or_default();
+    let mut focus_ui_action: Option<HermesUiAction> = None;
     let overall_start = Instant::now();
     let initial_baseline = capture_pre_action_baseline(backend.as_ref()).await;
     let mut cur_seq = initial_baseline.seq;
@@ -6573,8 +6770,177 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 Ok(format!("waited {ms}ms"))
             }
+            "switch_tab" => {
+                last_action_was_click_like = false;
+                step_desc = "switch_tab".to_string();
+                if let Some(ref registry) = ctx.browser_sessions {
+                    let query = bot_browser::BrowserRunTabQuery {
+                        label: step
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        target_id: step
+                            .get("target_id")
+                            .or_else(|| step.get("tab_id"))
+                            .or_else(|| step.get("session_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        index: step
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize),
+                        url: step
+                            .get("url")
+                            .or_else(|| step.get("url_contains"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        title: step
+                            .get("title")
+                            .or_else(|| step.get("title_contains"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                    };
+                    let reqs = requesters_for_context(registry, ctx);
+                    match resolve_accessible_tab_id_flexible(
+                        registry,
+                        &reqs,
+                        ctx.chat_id,
+                        None,
+                        &query,
+                    )
+                    .await
+                    {
+                        Ok(target_sid) => {
+                            if let Some(next_sess) = registry.get_session(&target_sid) {
+                                backend = next_sess.backend();
+                                cur_url = backend.current_url().await.unwrap_or_default();
+                                cur_seq = backend
+                                    .host_observer_events_since(0, 1)
+                                    .last()
+                                    .map_or(0, |e| e.seq);
+                                let next_title = backend.page_title().await.ok();
+                                focus_ui_action = Some(focus_tab_in_host_and_emit(
+                                    registry,
+                                    &next_sess,
+                                    (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                    next_title,
+                                    ctx,
+                                ));
+                                if let Some((_, ref mut active_s)) = sess_opt {
+                                    *active_s = next_sess;
+                                }
+                                Ok(format!("switched to tab '{target_sid}'"))
+                            } else {
+                                Err(format!("Browser tab '{target_sid}' not found"))
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Err("switch_tab requires BrowserSessionRegistry".to_string())
+                }
+            }
+            "wait_for_popup" => {
+                last_action_was_click_like = false;
+                let timeout_ms = step
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5_000)
+                    .clamp(100, 30_000);
+                let auto_switch = step
+                    .get("auto_switch")
+                    .or_else(|| step.get("switch"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                step_desc = format!("wait_for_popup ({timeout_ms}ms)");
+                let pop_res = backend.wait_for_popup(timeout_ms).await;
+                if let Some(ref registry) = ctx.browser_sessions {
+                    let _ = registry.sync_live_cef_popups_for_chat(ctx.chat_id);
+                    let opener_sid = sess_opt
+                        .as_ref()
+                        .map(|(_, s)| s.session_id().to_string())
+                        .unwrap_or_default();
+                    let found_sid = match &pop_res {
+                        Ok(pop) => parse_cef_tab_id_loose(&pop.target_id)
+                            .and_then(|cid| {
+                                backend
+                                    .cef_surface_target()
+                                    .and_then(|(h, _)| registry.find_session_id_by_cef_tab(&h, cid))
+                            })
+                            .or_else(|| {
+                                registry
+                                    .get_session(&pop.target_id)
+                                    .filter(|_| {
+                                        registry.can_chat_access_tab(&pop.target_id, ctx.chat_id)
+                                    })
+                                    .map(|_| pop.target_id.clone())
+                            })
+                            .or_else(|| {
+                                registry
+                                    .child_sessions_for_opener(&opener_sid, ctx.chat_id)
+                                    .into_iter()
+                                    .last()
+                            }),
+                        Err(_) => registry
+                            .child_sessions_for_opener(&opener_sid, ctx.chat_id)
+                            .into_iter()
+                            .find(|sid| !known_tabs_before.contains(sid)),
+                    };
+                    if let Some(target_sid) = found_sid {
+                        if auto_switch {
+                            if let Some(next_sess) = registry.get_session(&target_sid) {
+                                let (u, t) = wait_briefly_for_popup_metadata(
+                                    &next_sess,
+                                    String::new(),
+                                    String::new(),
+                                )
+                                .await;
+                                backend = next_sess.backend();
+                                cur_url = u.clone();
+                                cur_seq = backend
+                                    .host_observer_events_since(0, 1)
+                                    .last()
+                                    .map_or(0, |e| e.seq);
+                                focus_ui_action = Some(focus_tab_in_host_and_emit(
+                                    registry,
+                                    &next_sess,
+                                    (!u.is_empty()).then_some(u),
+                                    (!t.is_empty()).then_some(t),
+                                    ctx,
+                                ));
+                                if let Some((_, ref mut active_s)) = sess_opt {
+                                    *active_s = next_sess;
+                                }
+                                Ok(format!("popup '{target_sid}' opened and switched"))
+                            } else {
+                                Ok(format!("popup '{target_sid}' opened"))
+                            }
+                        } else {
+                            Ok(format!("popup '{target_sid}' opened"))
+                        }
+                    } else {
+                        match pop_res {
+                            Ok(pop) => Ok(format!("popup '{}' opened ({})", pop.target_id, pop.url)),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                } else {
+                    match pop_res {
+                        Ok(pop) => Ok(format!("popup '{}' opened ({})", pop.target_id, pop.url)),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            }
             other => Err(format!(
-                "Unsupported batch action '{other}'; use click, type, select, press_key, hover, scroll, or wait"
+                "Unsupported batch action '{other}'; use click, type, select, press_key, hover, scroll, wait, switch_tab, or wait_for_popup"
             )),
         };
 
@@ -6824,6 +7190,17 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
             out.push_str(&format!("  {n}. ❌ {act}: {err}\n"));
         }
     }
+    let opened_popups = if let Some((_, ref sess)) = sess_opt {
+        collect_new_popups_after_action(sess, ctx, &known_tabs_before).await
+    } else {
+        Vec::new()
+    };
+    if !opened_popups.is_empty() {
+        let switched_id = focus_ui_action
+            .as_ref()
+            .and_then(|a| a.payload.get("session_id").and_then(Value::as_str));
+        out.push_str(&format_opened_popups_block(&opened_popups, switched_id));
+    }
     if !all_events.is_empty() {
         out.push_str(&format_transient_events_block(
             &all_events,
@@ -6877,12 +7254,26 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .await;
     }
 
-    let structured = json!({"ok": stopped_reason.is_none() || completed > 0, "completed": completed, "total": actions.len(), "duration_ms": total_ms, "stopped_reason": stopped_reason, "steps": step_logs, "transient_events": all_events, "url": final_url, "title": final_title, });
-    let res = HermesToolResult::ok(
+    let structured = json!({
+        "ok": stopped_reason.is_none() || completed > 0,
+        "completed": completed,
+        "total": actions.len(),
+        "duration_ms": total_ms,
+        "stopped_reason": stopped_reason,
+        "steps": step_logs,
+        "transient_events": all_events,
+        "opened_popups": opened_popups,
+        "url": final_url,
+        "title": final_title,
+    });
+    let mut res = HermesToolResult::ok(
         "browser_batch",
         out.trim_end().to_string(),
         Some(structured),
     );
+    if let Some(act) = focus_ui_action {
+        res = res.with_ui_action(act);
+    }
     if let Some(ref gate_info) = gate_opt {
         attach_resumed_context(res, gate_info)
     } else {
@@ -6890,11 +7281,1313 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct DiscoveredPopupSummary {
+    tab_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opener_tab_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cef_tab_id: Option<u64>,
+    url: String,
+    title: String,
+}
+
+fn parse_cef_tab_id_loose(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(id) = trimmed.parse::<u64>() {
+        return Some(id);
+    }
+    for prefix in ["cef-tab-", "cef_tab_", "atab_pop_", "tab_cef_"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Ok(id) = rest.parse::<u64>() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn requesters_for_context(
+    registry: &super::browser_session::BrowserSessionRegistry,
+    ctx: &HermesToolContext,
+) -> Vec<String> {
+    ctx.user_id
+        .map(|uid| vec![uid.to_string()])
+        .or_else(|| registry.default_extension_member_id().map(|m| vec![m]))
+        .unwrap_or_default()
+}
+
+fn ensure_session_sandbox_bound(
+    sess: &BrowserAutomationSession,
+    ctx: &HermesToolContext,
+    is_isolated_subagent: bool,
+) -> Result<Arc<bot_browser::SessionSandbox>, String> {
+    let orch_opt = resolve_orchestrator_for_session(ctx, sess);
+    let sandbox = match ctx
+        .browser_sandbox
+        .clone()
+        .or_else(|| sess.backend().bound_sandbox())
+        .or_else(|| {
+            orch_opt
+                .as_ref()
+                .and_then(|o| o.session_sandbox(sess.session_id()))
+        }) {
+        Some(sb) => sb,
+        None if !is_isolated_subagent => {
+            let base_dir = ctx.workspace_root.join(".fabushi_browser_sandbox");
+            match bot_browser::SessionSandbox::new(&base_dir, sess.session_id()) {
+                Ok(sb) => Arc::new(sb),
+                Err(e) => {
+                    return Err(format!("Failed creating isolated browser upload sandbox: {e}"));
+                }
+            }
+        }
+        None => {
+            return Err("No isolated SessionSandbox bound to this browser session".to_string());
+        }
+    };
+    if let Some(ref orch) = orch_opt {
+        orch.bind_session_sandbox(sess.session_id(), Arc::clone(&sandbox));
+    }
+    sess.backend().bind_sandbox(Arc::clone(&sandbox));
+    Ok(sandbox)
+}
+
+fn focus_tab_in_host_and_emit(
+    registry: &super::browser_session::BrowserSessionRegistry,
+    sess: &BrowserAutomationSession,
+    url: Option<String>,
+    title: Option<String>,
+    ctx: &HermesToolContext,
+) -> HermesUiAction {
+    let sid = sess.session_id().to_string();
+    registry.set_active_session_id(Some(sid.clone()));
+    if let Some((host, cef_tid)) = sess.backend().cef_surface_target() {
+        host.focus_tab(cef_tid);
+    }
+    registry.emit_tab_focused(sid.clone(), url, title);
+    let ui_action = HermesUiAction {
+        action_type: "browser_tab_focused".to_string(),
+        payload: json!({ "session_id": sid }),
+    };
+    ctx.emit_ui(&ui_action);
+    ui_action
+}
+
+fn snapshot_known_accessible_tabs(
+    registry: &super::browser_session::BrowserSessionRegistry,
+    ctx: &HermesToolContext,
+) -> std::collections::HashSet<String> {
+    let _ = registry.sync_live_cef_popups_for_chat(ctx.chat_id);
+    let reqs = requesters_for_context(registry, ctx);
+    registry
+        .list_merged_tabs_for_chat(&reqs, ctx.chat_id)
+        .into_iter()
+        .map(|t| t.tab_id)
+        .collect()
+}
+
+async fn wait_briefly_for_popup_metadata(
+    sess: &BrowserAutomationSession,
+    initial_url: String,
+    initial_title: String,
+) -> (String, String) {
+    let mut url = initial_url;
+    let mut title = initial_title;
+    let backend = sess.backend();
+    let deadline = Instant::now() + std::time::Duration::from_millis(350);
+    loop {
+        let url_blank = url.trim().is_empty() || url.eq_ignore_ascii_case("about:blank");
+        if url_blank {
+            if let Ok(Ok(u)) = tokio::time::timeout(
+                std::time::Duration::from_millis(120),
+                backend.current_url(),
+            )
+            .await
+            {
+                if !u.trim().is_empty() {
+                    url = u;
+                }
+            }
+        }
+        if title.trim().is_empty() {
+            if let Ok(Ok(t)) = tokio::time::timeout(
+                std::time::Duration::from_millis(120),
+                backend.page_title(),
+            )
+            .await
+            {
+                if !t.trim().is_empty() {
+                    title = t;
+                }
+            }
+        }
+        let still_blank = url.trim().is_empty() || url.eq_ignore_ascii_case("about:blank");
+        if !still_blank || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+    }
+    (url, title)
+}
+
+async fn collect_new_popups_after_action(
+    sess: &BrowserAutomationSession,
+    ctx: &HermesToolContext,
+    known_tab_ids: &std::collections::HashSet<String>,
+) -> Vec<DiscoveredPopupSummary> {
+    let raw_events = sess.backend().take_recent_popups();
+    let mut out: Vec<DiscoveredPopupSummary> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    if let Some(ref registry) = ctx.browser_sessions {
+        let adopted = registry.sync_live_cef_popups_for_chat(ctx.chat_id);
+        for item in adopted {
+            if (item.newly_registered || !known_tab_ids.contains(&item.session_id))
+                && seen_ids.insert(item.session_id.clone())
+            {
+                let (url, title) = if let Some(child_sess) = registry.get_session(&item.session_id)
+                {
+                    wait_briefly_for_popup_metadata(&child_sess, item.url, item.title).await
+                } else {
+                    (item.url, item.title)
+                };
+                out.push(DiscoveredPopupSummary {
+                    tab_id: item.session_id,
+                    opener_tab_id: Some(item.opener_session_id),
+                    cef_tab_id: item.cef_tab_id,
+                    url: redact_url_for_trace(&url),
+                    title,
+                });
+            }
+        }
+
+        // Also detect WKWebView or desktop-registered child tabs that appeared during the action.
+        for child_sid in registry.child_sessions_for_opener(sess.session_id(), ctx.chat_id) {
+            if !known_tab_ids.contains(&child_sid) && seen_ids.insert(child_sid.clone()) {
+                let (url, title, cef_tid) = if let Some(child_sess) = registry.get_session(&child_sid)
+                {
+                    let tid = child_sess.backend().cef_surface_target().map(|(_, t)| t);
+                    let (u, t) =
+                        wait_briefly_for_popup_metadata(&child_sess, String::new(), String::new())
+                            .await;
+                    (u, t, tid)
+                } else {
+                    (String::new(), String::new(), None)
+                };
+                out.push(DiscoveredPopupSummary {
+                    tab_id: child_sid,
+                    opener_tab_id: Some(sess.session_id().to_string()),
+                    cef_tab_id: cef_tid,
+                    url: redact_url_for_trace(&url),
+                    title,
+                });
+            }
+        }
+
+        // Check any raw PopupEvent emitted directly by the backend that wasn't matched yet.
+        let host_opt = sess.backend().cef_surface_target().map(|(h, _)| h);
+        for ev in raw_events {
+            let parsed_cef = parse_cef_tab_id_loose(&ev.target_id);
+            let mapped_sid = parsed_cef
+                .and_then(|cid| {
+                    host_opt
+                        .as_ref()
+                        .and_then(|h| registry.find_session_id_by_cef_tab(h, cid))
+                })
+                .or_else(|| {
+                    registry
+                        .get_session(&ev.target_id)
+                        .filter(|_| registry.can_chat_access_tab(&ev.target_id, ctx.chat_id))
+                        .map(|_| ev.target_id.clone())
+                })
+                .unwrap_or_else(|| ev.target_id.clone());
+            if seen_ids.insert(mapped_sid.clone()) {
+                let (url, title) = if let Some(child_sess) = registry.get_session(&mapped_sid) {
+                    wait_briefly_for_popup_metadata(&child_sess, ev.url, ev.title).await
+                } else {
+                    (ev.url, ev.title)
+                };
+                out.push(DiscoveredPopupSummary {
+                    tab_id: mapped_sid,
+                    opener_tab_id: Some(sess.session_id().to_string()),
+                    cef_tab_id: parsed_cef,
+                    url: redact_url_for_trace(&url),
+                    title,
+                });
+            }
+        }
+    } else {
+        for ev in raw_events {
+            if seen_ids.insert(ev.target_id.clone()) {
+                out.push(DiscoveredPopupSummary {
+                    tab_id: ev.target_id.clone(),
+                    opener_tab_id: ev.opener_target_id,
+                    cef_tab_id: parse_cef_tab_id_loose(&ev.target_id),
+                    url: redact_url_for_trace(&ev.url),
+                    title: ev.title,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn format_opened_popups_block(
+    popups: &[DiscoveredPopupSummary],
+    auto_switched_to: Option<&str>,
+) -> String {
+    if popups.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\n🪟 New Browser Tab / Popup Opened:\n");
+    for p in popups {
+        let title_str = if p.title.trim().is_empty() {
+            "(loading)"
+        } else {
+            p.title.as_str()
+        };
+        let url_str = if p.url.trim().is_empty() {
+            "about:blank"
+        } else {
+            p.url.as_str()
+        };
+        s.push_str(&format!(
+            "- tab_id={} title={:?} url={}\n",
+            p.tab_id, title_str, url_str
+        ));
+    }
+    if let Some(switched_id) = auto_switched_to {
+        s.push_str(&format!(
+            "✅ Automatically switched active browser tab to '{}' (snapshot below reflects the new tab).\n",
+            switched_id
+        ));
+    } else if let Some(first) = popups.last() {
+        s.push_str(&format!(
+            "👉 To work in this new tab, call `browser_tabs(action=\"switch\", tab_id=\"{}\")` or `browser_run` with `{{\"action\": \"switch_tab\", \"target_id\": \"{}\"}}` (or `\"label\": \"latest\"`).\n",
+            first.tab_id, first.tab_id
+        ));
+    }
+    s
+}
+
+async fn resolve_accessible_tab_id_flexible(
+    registry: &super::browser_session::BrowserSessionRegistry,
+    requesters: &[String],
+    caller_chat_id: Option<i64>,
+    space_id: Option<&str>,
+    query: &bot_browser::BrowserRunTabQuery,
+) -> Result<String, String> {
+    let _ = registry.sync_live_cef_popups_for_chat(caller_chat_id);
+    let tabs = registry.list_merged_tabs_for_chat(requesters, caller_chat_id);
+    if tabs.is_empty() {
+        return Err("No accessible browser tabs are currently open for this chat.".to_string());
+    }
+
+    let lbl_opt = query
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tid_opt = query
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url_opt = query
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title_opt = query
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let active_id = registry.active_session_id_for_chat(caller_chat_id);
+    let is_accessible = |sid: &str| tabs.iter().any(|t| t.tab_id == sid);
+
+    // 1. Direct tab_id / ledger label resolution (strictly within accessible tabs).
+    for cand in [tid_opt, lbl_opt].into_iter().flatten() {
+        if is_accessible(cand) {
+            return Ok(cand.to_string());
+        }
+        let via_ledger = registry.resolve_tab_or_label(space_id, cand);
+        if !via_ledger.is_empty() && is_accessible(&via_ledger) {
+            return Ok(via_ledger);
+        }
+        if let Some(suffix) = cand.strip_prefix("wkpop_") {
+            let alt = format!("atab_wkpop_{suffix}");
+            if is_accessible(&alt) {
+                return Ok(alt);
+            }
+        } else if let Some(suffix) = cand.strip_prefix("atab_wkpop_") {
+            let alt = format!("wkpop_{suffix}");
+            if is_accessible(&alt) {
+                return Ok(alt);
+            }
+        }
+        if cand.starts_with("chrome:") {
+            // Allow explicitly referencing an eligible shared Chrome extension tab even if not yet cached.
+            if tabs.iter().any(|t| t.tab_id == cand) {
+                return Ok(cand.to_string());
+            }
+        }
+    }
+
+    // 2. Match by CEF tab ID (`cef-tab-7`, `7`, `atab_pop_7`, etc.).
+    for cand in [tid_opt, lbl_opt].into_iter().flatten() {
+        if let Some(cef_tid) = parse_cef_tab_id_loose(cand) {
+            for tab in &tabs {
+                if let Some(sess) = registry.get_session(&tab.tab_id) {
+                    if sess
+                        .backend()
+                        .cef_surface_target()
+                        .is_some_and(|(_, t)| t == cef_tid)
+                    {
+                        return Ok(tab.tab_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Smart relative/popup keywords (`latest`, `newest`, `popup`, `last`, `opener`, `previous`, `first`, `main`, `next`).
+    let resolve_keyword = |kw: &str| -> Option<String> {
+        match kw.to_ascii_lowercase().as_str() {
+            "latest" | "newest" | "popup" | "new" | "last" => {
+                // Prefer a popup/child tab different from the currently active tab.
+                tabs.iter()
+                    .rev()
+                    .find(|t| {
+                        active_id.as_deref() != Some(t.tab_id.as_str())
+                            && registry.tab_opener(&t.tab_id).is_some()
+                    })
+                    .or_else(|| {
+                        tabs.iter()
+                            .rev()
+                            .find(|t| active_id.as_deref() != Some(t.tab_id.as_str()))
+                    })
+                    .or_else(|| tabs.last())
+                    .map(|t| t.tab_id.clone())
+            }
+            "opener" | "parent" | "previous" | "prev" | "back" => {
+                if let Some(ref cur) = active_id {
+                    if let Some(opener) = registry.tab_opener(cur) {
+                        if is_accessible(&opener) {
+                            return Some(opener);
+                        }
+                    }
+                    if let Some(pos) = tabs.iter().position(|t| &t.tab_id == cur) {
+                        if pos > 0 {
+                            return Some(tabs[pos - 1].tab_id.clone());
+                        }
+                    }
+                }
+                tabs.first().map(|t| t.tab_id.clone())
+            }
+            "first" | "main" | "primary" => tabs.first().map(|t| t.tab_id.clone()),
+            "next" => {
+                if let Some(ref cur) = active_id {
+                    if let Some(pos) = tabs.iter().position(|t| &t.tab_id == cur) {
+                        return Some(tabs[(pos + 1) % tabs.len()].tab_id.clone());
+                    }
+                }
+                tabs.last().map(|t| t.tab_id.clone())
+            }
+            _ => None,
+        }
+    };
+    for cand in [lbl_opt, tid_opt].into_iter().flatten() {
+        if let Some(found) = resolve_keyword(cand) {
+            return Ok(found);
+        }
+    }
+
+    // 4. Match `p1`, `p2`, ... 1-based shorthand when no TaskSpace ledger is attached.
+    for cand in [lbl_opt, tid_opt].into_iter().flatten() {
+        if let Some(rest) = cand.strip_prefix('p').or_else(|| cand.strip_prefix('P')) {
+            if let Ok(one_based) = rest.parse::<usize>() {
+                if one_based >= 1 && one_based <= tabs.len() {
+                    return Ok(tabs[one_based - 1].tab_id.clone());
+                }
+            }
+        }
+    }
+
+    // 5. Fetch live URL/title for accessible tabs for substring matching & diagnostics.
+    let mut enriched: Vec<(String, String, String)> = Vec::with_capacity(tabs.len());
+    for tab in &tabs {
+        let mut u = tab.url.clone().unwrap_or_default();
+        let mut t = tab.title.clone().unwrap_or_default();
+        if !tab.is_chrome_extension {
+            if let Some(sess) = registry.get_session(&tab.tab_id) {
+                let backend = sess.backend();
+                if u.is_empty() {
+                    if let Ok(Ok(live_u)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(400),
+                        backend.current_url(),
+                    )
+                    .await
+                    {
+                        u = live_u;
+                    }
+                }
+                if t.is_empty() {
+                    if let Ok(Ok(live_t)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(400),
+                        backend.page_title(),
+                    )
+                    .await
+                    {
+                        t = live_t;
+                    }
+                }
+            }
+        }
+        enriched.push((tab.tab_id.clone(), u, t));
+    }
+
+    if let Some(url_needle) = url_opt {
+        let low = url_needle.to_ascii_lowercase();
+        if let Some((sid, _, _)) = enriched
+            .iter()
+            .rev()
+            .find(|(_, u, _)| u.to_ascii_lowercase().contains(&low))
+        {
+            return Ok(sid.clone());
+        }
+    }
+    if let Some(title_needle) = title_opt {
+        let low = title_needle.to_ascii_lowercase();
+        if let Some((sid, _, _)) = enriched
+            .iter()
+            .rev()
+            .find(|(_, _, t)| t.to_ascii_lowercase().contains(&low))
+        {
+            return Ok(sid.clone());
+        }
+    }
+    if let Some(idx) = query.index {
+        if let Some(tab) = tabs.get(idx) {
+            return Ok(tab.tab_id.clone());
+        }
+    }
+    if let Some(needle) = lbl_opt.or(tid_opt) {
+        let low = needle.to_ascii_lowercase();
+        if let Some((sid, _, _)) = enriched.iter().rev().find(|(_, u, t)| {
+            t.to_ascii_lowercase().contains(&low) || u.to_ascii_lowercase().contains(&low)
+        }) {
+            return Ok(sid.clone());
+        }
+    }
+    if lbl_opt.is_none()
+        && tid_opt.is_none()
+        && url_opt.is_none()
+        && title_opt.is_none()
+        && query.index.is_none()
+    {
+        if let Some(found) = resolve_keyword("popup") {
+            return Ok(found);
+        }
+    }
+
+    let avail: Vec<String> = enriched
+        .iter()
+        .enumerate()
+        .map(|(i, (sid, u, t))| {
+            let label_hint = registry
+                .find_tab_ledger_membership(sid)
+                .map(|(_, l, _)| l)
+                .unwrap_or_else(|| format!("p{}", i + 1));
+            format!(
+                "{label_hint}:{sid} title={:?} url={}",
+                t,
+                redact_url_for_trace(u)
+            )
+        })
+        .collect();
+    Err(format!(
+        "Could not resolve target browser tab; available accessible tabs: [{}]",
+        avail.join("; ")
+    ))
+}
+
+struct RegistryBrowserRunTabHost {
+    registry: Arc<super::browser_session::BrowserSessionRegistry>,
+    orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+    chat_id: Option<i64>,
+    requesters: Vec<String>,
+    active_sess: Arc<crate::sync_lock::RwLock<Arc<BrowserAutomationSession>>>,
+    host_facts: Option<Arc<bot_browser::HostFactsCollector>>,
+}
+
+impl RegistryBrowserRunTabHost {
+    async fn build_tab_info(
+        &self,
+        sid: &str,
+        fallback_label: String,
+        active_id: Option<&str>,
+    ) -> bot_browser::BrowserRunTabInfo {
+        let mut url = String::new();
+        let mut title = String::new();
+        let mut cef_tab_id = None;
+        if let Some(sess) = self.registry.get_session(sid) {
+            let backend = sess.backend();
+            cef_tab_id = backend.cef_surface_target().map(|(_, t)| t);
+            if let Ok(Ok(u)) =
+                tokio::time::timeout(std::time::Duration::from_millis(350), backend.current_url())
+                    .await
+            {
+                url = u;
+            }
+            if let Ok(Ok(t)) =
+                tokio::time::timeout(std::time::Duration::from_millis(350), backend.page_title())
+                    .await
+            {
+                title = t;
+            }
+        }
+        let label = self
+            .registry
+            .find_tab_ledger_membership(sid)
+            .map(|(_, l, _)| l)
+            .unwrap_or(fallback_label);
+        bot_browser::BrowserRunTabInfo {
+            tab_id: sid.to_string(),
+            label,
+            url,
+            title,
+            opener_tab_id: self.registry.tab_opener(sid),
+            cef_tab_id,
+            active: active_id == Some(sid),
+            opened_by: self.registry.tab_origin(sid),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl bot_browser::BrowserRunTabHost for RegistryBrowserRunTabHost {
+    async fn list_tabs(&self) -> Vec<bot_browser::BrowserRunTabInfo> {
+        let _ = self.registry.sync_live_cef_popups_for_chat(self.chat_id);
+        let tabs = self
+            .registry
+            .list_merged_tabs_for_chat(&self.requesters, self.chat_id);
+        let active_id = self.registry.active_session_id_for_chat(self.chat_id);
+        let mut out = Vec::with_capacity(tabs.len());
+        for (idx, tab) in tabs.into_iter().enumerate() {
+            let mut info = self
+                .build_tab_info(&tab.tab_id, format!("p{}", idx + 1), active_id.as_deref())
+                .await;
+            if info.url.is_empty() {
+                if let Some(u) = tab.url {
+                    info.url = u;
+                }
+            }
+            if info.title.is_empty() {
+                if let Some(t) = tab.title {
+                    info.title = t;
+                }
+            }
+            out.push(info);
+        }
+        out
+    }
+
+    async fn open_tab(
+        &self,
+        url: Option<&str>,
+    ) -> Result<bot_browser::ResolvedRunTab, BotBrowserError> {
+        let new_tab_id = format!("atab_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let opener_sess = self.active_sess.read().clone();
+        let opener_sid = opener_sess.session_id().to_string();
+        let origin_hint = url.and_then(|u| NormalizedOrigin::parse(u).ok());
+        let sess = self
+            .registry
+            .resolve_session_for_chat(
+                Some(&new_tab_id),
+                &new_tab_id,
+                self.chat_id,
+                self.orchestrator.as_ref(),
+                None,
+                origin_hint.as_ref(),
+            )
+            .await?;
+        if let Some(sb) = opener_sess.backend().bound_sandbox() {
+            sess.backend().bind_sandbox(sb);
+        }
+        self.registry.mark_tab_origin(&new_tab_id, PageOrigin::Agent);
+        self.registry
+            .set_tab_visibility(new_tab_id.clone(), self.chat_id, true);
+        self.registry
+            .record_tab_opener(new_tab_id.clone(), opener_sid.clone());
+        if let Some((space_id, _, _)) = self.registry.find_tab_ledger_membership(&opener_sid) {
+            let _ = self
+                .registry
+                .add_tab_to_space(&space_id, &new_tab_id, PageOrigin::Agent);
+        }
+        if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+            sess.backend().navigate(u).await?;
+        }
+        *self.active_sess.write() = Arc::clone(&sess);
+        self.registry.set_active_session_id(Some(new_tab_id.clone()));
+        if let Some((host, tid)) = sess.backend().cef_surface_target() {
+            host.focus_tab(tid);
+        }
+        let info = self
+            .build_tab_info(&new_tab_id, String::new(), Some(&new_tab_id))
+            .await;
+        self.registry.emit_tab_focused(
+            new_tab_id,
+            (!info.url.is_empty()).then(|| info.url.clone()),
+            (!info.title.is_empty()).then(|| info.title.clone()),
+        );
+        Ok(bot_browser::ResolvedRunTab {
+            info,
+            backend: sess.backend(),
+        })
+    }
+
+    async fn switch_tab(
+        &self,
+        query: &bot_browser::BrowserRunTabQuery,
+    ) -> Result<bot_browser::ResolvedRunTab, BotBrowserError> {
+        let resolved_sid = resolve_accessible_tab_id_flexible(
+            &self.registry,
+            &self.requesters,
+            self.chat_id,
+            None,
+            query,
+        )
+        .await
+        .map_err(BotBrowserError::ScriptReplay)?;
+
+        let sess = if let Some(existing) = self.registry.get_session(&resolved_sid) {
+            existing
+        } else if resolved_sid.starts_with("chrome:") {
+            self.registry.resolve_chrome_extension_session(
+                &self.requesters,
+                &resolved_sid,
+                self.host_facts.clone(),
+            )?
+        } else {
+            return Err(BotBrowserError::ScriptReplay(format!(
+                "Browser tab '{resolved_sid}' is no longer open"
+            )));
+        };
+
+        *self.active_sess.write() = Arc::clone(&sess);
+        self.registry
+            .set_active_session_id(Some(resolved_sid.clone()));
+        if let Some((host, tid)) = sess.backend().cef_surface_target() {
+            host.focus_tab(tid);
+        }
+        let info = self
+            .build_tab_info(&resolved_sid, String::new(), Some(&resolved_sid))
+            .await;
+        self.registry.emit_tab_focused(
+            resolved_sid,
+            (!info.url.is_empty()).then(|| info.url.clone()),
+            (!info.title.is_empty()).then(|| info.title.clone()),
+        );
+        Ok(bot_browser::ResolvedRunTab {
+            info,
+            backend: sess.backend(),
+        })
+    }
+
+    async fn close_tab(
+        &self,
+        query: &bot_browser::BrowserRunTabQuery,
+    ) -> Result<bot_browser::BrowserRunTabInfo, BotBrowserError> {
+        let resolved_sid = resolve_accessible_tab_id_flexible(
+            &self.registry,
+            &self.requesters,
+            self.chat_id,
+            None,
+            query,
+        )
+        .await
+        .map_err(BotBrowserError::ScriptReplay)?;
+
+        if self.registry.is_tab_protected_from_close(&resolved_sid) {
+            return Err(BotBrowserError::PermissionDenied(format!(
+                "Refusing to close user-opened or protected tab '{resolved_sid}'"
+            )));
+        }
+        let info = self
+            .build_tab_info(&resolved_sid, String::new(), None)
+            .await;
+        if let Some(sess) = self.registry.get_session(&resolved_sid) {
+            let _ = sess.backend().close().await;
+        }
+        self.registry.record_tab_closed_in_ledgers(&resolved_sid);
+        let _ = self.registry.unregister_backend(&resolved_sid);
+        if let Some(orch) = self
+            .orchestrator
+            .as_ref()
+            .cloned()
+            .or_else(|| self.registry.orchestrator())
+        {
+            let _ = orch.close_session(&resolved_sid).await;
+            let _ = orch.unbind_session_profile(&resolved_sid);
+        }
+        Ok(info)
+    }
+
+    async fn adopt_popup(
+        &self,
+        opener_tab_id: &str,
+        popup: &bot_browser::types::PopupEvent,
+    ) -> Option<bot_browser::ResolvedRunTab> {
+        let _ = self.registry.sync_live_cef_popups_for_chat(self.chat_id);
+        let parsed_cef = parse_cef_tab_id_loose(&popup.target_id);
+        let opener_sess = self
+            .registry
+            .get_session(opener_tab_id)
+            .unwrap_or_else(|| self.active_sess.read().clone());
+
+        let child_sid = if let (Some((host, _)), Some(cid)) =
+            (opener_sess.backend().cef_surface_target(), parsed_cef)
+        {
+            self.registry.find_session_id_by_cef_tab(&host, cid)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.registry
+                .get_session(&popup.target_id)
+                .filter(|_| self.registry.can_chat_access_tab(&popup.target_id, self.chat_id))
+                .map(|_| popup.target_id.clone())
+        })
+        .or_else(|| {
+            self.registry
+                .child_sessions_for_opener(opener_sess.session_id(), self.chat_id)
+                .into_iter()
+                .last()
+        })?;
+
+        let child_sess = self.registry.get_session(&child_sid)?;
+        if !self.registry.can_chat_access_tab(&child_sid, self.chat_id) {
+            return None;
+        }
+        self.registry
+            .record_tab_opener(child_sid.clone(), opener_sess.session_id().to_string());
+        if child_sess.backend().bound_sandbox().is_none() {
+            if let Some(sb) = opener_sess.backend().bound_sandbox() {
+                child_sess.backend().bind_sandbox(sb);
+            }
+        }
+        let mut info = self
+            .build_tab_info(&child_sid, String::new(), None)
+            .await;
+        if info.url.is_empty() && !popup.url.is_empty() {
+            info.url = popup.url.clone();
+        }
+        if info.title.is_empty() && !popup.title.is_empty() {
+            info.title = popup.title.clone();
+        }
+        Some(bot_browser::ResolvedRunTab {
+            info,
+            backend: child_sess.backend(),
+        })
+    }
+
+    async fn on_active_tab_changed(&self, tab: &bot_browser::ResolvedRunTab) {
+        if let Some(sess) = self.registry.get_session(&tab.info.tab_id) {
+            *self.active_sess.write() = Arc::clone(&sess);
+            if let Some((host, tid)) = sess.backend().cef_surface_target() {
+                host.focus_tab(tid);
+            }
+        }
+        self.registry
+            .set_active_session_id(Some(tab.info.tab_id.clone()));
+        self.registry.emit_tab_focused(
+            tab.info.tab_id.clone(),
+            (!tab.info.url.is_empty()).then(|| tab.info.url.clone()),
+            (!tab.info.title.is_empty()).then(|| tab.info.title.clone()),
+        );
+    }
+}
+
+struct CodeHostTabState {
+    next_label_num: u64,
+    label_to_sid: std::collections::BTreeMap<String, String>,
+    sid_to_label: std::collections::HashMap<String, String>,
+}
+
+struct RegistryBrowserCodeHost {
+    registry: Arc<super::browser_session::BrowserSessionRegistry>,
+    orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+    chat_id: Option<i64>,
+    requesters: Vec<String>,
+    active_sess: Arc<crate::sync_lock::RwLock<Arc<BrowserAutomationSession>>>,
+    default_space_id: u64,
+    default_space_name: String,
+    sandbox: Option<Arc<bot_browser::SessionSandbox>>,
+    host_facts: Option<Arc<bot_browser::HostFactsCollector>>,
+    state: crate::sync_lock::RwLock<CodeHostTabState>,
+}
+
+impl RegistryBrowserCodeHost {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        registry: Arc<super::browser_session::BrowserSessionRegistry>,
+        orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+        chat_id: Option<i64>,
+        requesters: Vec<String>,
+        active_sess: Arc<crate::sync_lock::RwLock<Arc<BrowserAutomationSession>>>,
+        initial_sid: String,
+        default_space_id: u64,
+        default_space_name: String,
+        sandbox: Option<Arc<bot_browser::SessionSandbox>>,
+        host_facts: Option<Arc<bot_browser::HostFactsCollector>>,
+    ) -> Self {
+        let mut label_to_sid = std::collections::BTreeMap::new();
+        let mut sid_to_label = std::collections::HashMap::new();
+        label_to_sid.insert("p1".to_string(), initial_sid.clone());
+        sid_to_label.insert(initial_sid, "p1".to_string());
+        let host = Self {
+            registry,
+            orchestrator,
+            chat_id,
+            requesters,
+            active_sess,
+            default_space_id,
+            default_space_name,
+            sandbox,
+            host_facts,
+            state: crate::sync_lock::RwLock::new(CodeHostTabState {
+                next_label_num: 2,
+                label_to_sid,
+                sid_to_label,
+            }),
+        };
+        host.sync_accessible_tabs();
+        host
+    }
+
+    fn sync_accessible_tabs(&self) -> Vec<(String, String)> {
+        let _ = self.registry.sync_live_cef_popups_for_chat(self.chat_id);
+        let tabs = self
+            .registry
+            .list_merged_tabs_for_chat(&self.requesters, self.chat_id);
+        let mut st = self.state.write();
+        for tab in &tabs {
+            if !st.sid_to_label.contains_key(&tab.tab_id) {
+                let lbl = loop {
+                    let c = format!("p{}", st.next_label_num);
+                    st.next_label_num += 1;
+                    if !st.label_to_sid.contains_key(&c) {
+                        break c;
+                    }
+                };
+                st.label_to_sid.insert(lbl.clone(), tab.tab_id.clone());
+                st.sid_to_label.insert(tab.tab_id.clone(), lbl);
+            }
+        }
+        st.label_to_sid
+            .iter()
+            .filter(|(_, sid)| {
+                self.registry.get_session(sid).is_some()
+                    && self.registry.can_chat_access_tab(sid, self.chat_id)
+            })
+            .map(|(lbl, sid)| (lbl.clone(), sid.clone()))
+            .collect()
+    }
+
+    fn assign_or_get_label(&self, sid: &str) -> String {
+        let mut st = self.state.write();
+        if let Some(existing) = st.sid_to_label.get(sid) {
+            return existing.clone();
+        }
+        let lbl = loop {
+            let c = format!("p{}", st.next_label_num);
+            st.next_label_num += 1;
+            if !st.label_to_sid.contains_key(&c) {
+                break c;
+            }
+        };
+        st.label_to_sid.insert(lbl.clone(), sid.to_string());
+        st.sid_to_label.insert(sid.to_string(), lbl.clone());
+        lbl
+    }
+}
+
+#[async_trait::async_trait]
+impl bot_browser::BrowserCodeHost for RegistryBrowserCodeHost {
+    async fn default_space(
+        &self,
+        preferred_space_id: Option<u64>,
+        preferred_space_name: Option<&str>,
+    ) -> Result<bot_browser::CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let space_id = preferred_space_id.unwrap_or(self.default_space_id);
+        let name = preferred_space_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.default_space_name)
+            .to_string();
+        let summaries = self.list_pages(space_id).await?;
+        let pages = summaries
+            .into_iter()
+            .map(|p| bot_browser::RoundStatusPage {
+                label: p.label,
+                title: p.title,
+                target_id: p.target_id,
+                opened_by: p.opened_by,
+                created_in_task: p.created_in_task,
+            })
+            .collect();
+        Ok(bot_browser::CodeRunnerTaskSpaceInfo {
+            space_id,
+            name,
+            ownership: "agent".to_string(),
+            state: bot_browser::RoundSpaceState::Ready,
+            created_by_user: false,
+            pages,
+        })
+    }
+
+    async fn list_task_spaces(
+        &self,
+    ) -> Result<Vec<bot_browser::CodeRunnerTaskSpaceInfo>, BotBrowserError> {
+        Ok(vec![
+            self.default_space(Some(self.default_space_id), Some(&self.default_space_name))
+                .await?,
+        ])
+    }
+
+    async fn create_task_space(
+        &self,
+        name: &str,
+        _profile_id: Option<&str>,
+    ) -> Result<bot_browser::CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        self.default_space(Some(self.default_space_id), Some(name))
+            .await
+    }
+
+    async fn use_task_space(
+        &self,
+        name_or_id: &Value,
+    ) -> Result<bot_browser::CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let name = name_or_id.as_str();
+        let id = name_or_id.as_u64();
+        self.default_space(id, name).await
+    }
+
+    async fn claim_task_space(
+        &self,
+        name_or_id: &Value,
+    ) -> Result<bot_browser::CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        self.use_task_space(name_or_id).await
+    }
+
+    async fn take_over_task_space(
+        &self,
+        name_or_id: &Value,
+    ) -> Result<bot_browser::CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        self.use_task_space(name_or_id).await
+    }
+
+    async fn list_pages(
+        &self,
+        _space_id: u64,
+    ) -> Result<Vec<bot_browser::CodeRunnerTabSummary>, BotBrowserError> {
+        let pairs = self.sync_accessible_tabs();
+        let active_sid = self.active_sess.read().session_id().to_string();
+        let mut out = Vec::with_capacity(pairs.len());
+        for (label, sid) in pairs {
+            let mut url = String::new();
+            let mut title = String::new();
+            if let Some(sess) = self.registry.get_session(&sid) {
+                let backend = sess.backend();
+                if let Ok(Ok(u)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(350),
+                    backend.current_url(),
+                )
+                .await
+                {
+                    url = u;
+                }
+                if let Ok(Ok(t)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(350),
+                    backend.page_title(),
+                )
+                .await
+                {
+                    title = t;
+                }
+            }
+            let opened_by = self.registry.tab_origin(&sid);
+            out.push(bot_browser::CodeRunnerTabSummary {
+                label,
+                title: if title.is_empty() { url.clone() } else { title },
+                target_id: sid.clone(),
+                opened_by,
+                url,
+                active: sid == active_sid,
+                created_in_task: opened_by == PageOrigin::Agent,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn new_page(
+        &self,
+        _space_id: u64,
+        initial_url: Option<&str>,
+    ) -> Result<bot_browser::CodeRunnerTabSummary, BotBrowserError> {
+        let new_tab_id = format!("atab_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let opener_sess = self.active_sess.read().clone();
+        let opener_sid = opener_sess.session_id().to_string();
+        let origin_hint = initial_url.and_then(|u| NormalizedOrigin::parse(u).ok());
+        let sess = self
+            .registry
+            .resolve_session_for_chat(
+                Some(&new_tab_id),
+                &new_tab_id,
+                self.chat_id,
+                self.orchestrator.as_ref(),
+                None,
+                origin_hint.as_ref(),
+            )
+            .await?;
+        if let Some(sb) = opener_sess
+            .backend()
+            .bound_sandbox()
+            .or_else(|| self.sandbox.clone())
+        {
+            sess.backend().bind_sandbox(sb);
+        }
+        self.registry.mark_tab_origin(&new_tab_id, PageOrigin::Agent);
+        self.registry
+            .set_tab_visibility(new_tab_id.clone(), self.chat_id, true);
+        self.registry
+            .record_tab_opener(new_tab_id.clone(), opener_sid);
+        if let Some(u) = initial_url.filter(|s| !s.trim().is_empty()) {
+            sess.backend().navigate(u).await?;
+        }
+        *self.active_sess.write() = Arc::clone(&sess);
+        self.registry
+            .set_active_session_id(Some(new_tab_id.clone()));
+        if let Some((host, tid)) = sess.backend().cef_surface_target() {
+            host.focus_tab(tid);
+        }
+        let url = sess.backend().current_url().await.unwrap_or_default();
+        let title = sess.backend().page_title().await.unwrap_or_default();
+        self.registry.emit_tab_focused(
+            new_tab_id.clone(),
+            (!url.is_empty()).then(|| url.clone()),
+            (!title.is_empty()).then(|| title.clone()),
+        );
+        let label = self.assign_or_get_label(&new_tab_id);
+        Ok(bot_browser::CodeRunnerTabSummary {
+            label,
+            title: if title.is_empty() { url.clone() } else { title },
+            target_id: new_tab_id,
+            opened_by: PageOrigin::Agent,
+            url,
+            active: true,
+            created_in_task: true,
+        })
+    }
+
+    async fn close_page(&self, _space_id: u64, label: &str) -> Result<(), BotBrowserError> {
+        let sid = {
+            let st = self.state.read();
+            st.label_to_sid
+                .get(label)
+                .cloned()
+                .unwrap_or_else(|| label.to_string())
+        };
+        if self.registry.is_tab_protected_from_close(&sid) {
+            return Err(BotBrowserError::PermissionDenied(format!(
+                "Refusing to close user-opened or protected page '{label}' ({sid})"
+            )));
+        }
+        if let Some(sess) = self.registry.get_session(&sid) {
+            let _ = sess.backend().close().await;
+        }
+        self.registry.record_tab_closed_in_ledgers(&sid);
+        let _ = self.registry.unregister_backend(&sid);
+        {
+            let mut st = self.state.write();
+            if let Some(lbl) = st.sid_to_label.remove(&sid) {
+                st.label_to_sid.remove(&lbl);
+            }
+        }
+        Ok(())
+    }
+
+    async fn hand_off_space(
+        &self,
+        space_id: u64,
+    ) -> Result<bot_browser::CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let mut info = self
+            .default_space(Some(space_id), Some(&self.default_space_name))
+            .await?;
+        info.ownership = "user".to_string();
+        info.state = bot_browser::RoundSpaceState::UserControl;
+        Ok(info)
+    }
+
+    async fn finish_space(
+        &self,
+        space_id: u64,
+        _keep: &Value,
+    ) -> Result<bot_browser::CodeRunnerTaskSpaceInfo, BotBrowserError> {
+        let mut info = self
+            .default_space(Some(space_id), Some(&self.default_space_name))
+            .await?;
+        info.state = bot_browser::RoundSpaceState::Finished;
+        Ok(info)
+    }
+
+    async fn resolve_page_backend(
+        &self,
+        _space_id: u64,
+        label: &str,
+    ) -> Result<Arc<dyn BrowserSessionBackend>, BotBrowserError> {
+        let _ = self.sync_accessible_tabs();
+        let sid = {
+            let st = self.state.read();
+            st.label_to_sid
+                .get(label)
+                .cloned()
+                .unwrap_or_else(|| label.to_string())
+        };
+        if let Some(sess) = self.registry.get_session(&sid) {
+            if self.registry.can_chat_access_tab(&sid, self.chat_id) {
+                *self.active_sess.write() = Arc::clone(&sess);
+                self.registry.set_active_session_id(Some(sid.clone()));
+                if let Some((host, tid)) = sess.backend().cef_surface_target() {
+                    host.focus_tab(tid);
+                }
+                return Ok(sess.backend());
+            }
+        }
+        // Fallback to active session if label was default "p1".
+        if label == "p1" {
+            return Ok(self.active_sess.read().backend());
+        }
+        Err(BotBrowserError::ScriptReplay(format!(
+            "Page '{label}' not found in accessible browser tabs"
+        )))
+    }
+
+    fn sandbox_for_page(
+        &self,
+        _space_id: u64,
+        label: &str,
+    ) -> Option<Arc<bot_browser::SessionSandbox>> {
+        let sid = self.state.read().label_to_sid.get(label).cloned();
+        if let Some(s) = sid.and_then(|id| self.registry.get_session(&id)) {
+            if let Some(sb) = s.backend().bound_sandbox() {
+                return Some(sb);
+            }
+        }
+        self.active_sess
+            .read()
+            .backend()
+            .bound_sandbox()
+            .or_else(|| self.sandbox.clone())
+    }
+
+    fn host_facts(&self) -> Option<Arc<bot_browser::HostFactsCollector>> {
+        self.host_facts.clone()
+    }
+
+    async fn register_popup_page(
+        &self,
+        _space_id: u64,
+        opener_label: &str,
+        popup: &bot_browser::types::PopupEvent,
+    ) -> Result<Option<bot_browser::CodeRunnerTabSummary>, BotBrowserError> {
+        let _ = self.registry.sync_live_cef_popups_for_chat(self.chat_id);
+        let opener_sid = self
+            .state
+            .read()
+            .label_to_sid
+            .get(opener_label)
+            .cloned()
+            .unwrap_or_else(|| self.active_sess.read().session_id().to_string());
+        let opener_sess = self
+            .registry
+            .get_session(&opener_sid)
+            .unwrap_or_else(|| self.active_sess.read().clone());
+        let parsed_cef = parse_cef_tab_id_loose(&popup.target_id);
+        let child_sid = if let (Some((host, _)), Some(cid)) =
+            (opener_sess.backend().cef_surface_target(), parsed_cef)
+        {
+            self.registry.find_session_id_by_cef_tab(&host, cid)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.registry
+                .get_session(&popup.target_id)
+                .filter(|_| self.registry.can_chat_access_tab(&popup.target_id, self.chat_id))
+                .map(|_| popup.target_id.clone())
+        })
+        .or_else(|| {
+            self.registry
+                .child_sessions_for_opener(opener_sess.session_id(), self.chat_id)
+                .into_iter()
+                .last()
+        });
+
+        let Some(child_sid) = child_sid else {
+            return Ok(None);
+        };
+        let Some(child_sess) = self.registry.get_session(&child_sid) else {
+            return Ok(None);
+        };
+        if !self.registry.can_chat_access_tab(&child_sid, self.chat_id) {
+            return Ok(None);
+        }
+        self.registry
+            .record_tab_opener(child_sid.clone(), opener_sess.session_id().to_string());
+        if child_sess.backend().bound_sandbox().is_none() {
+            if let Some(sb) = opener_sess
+                .backend()
+                .bound_sandbox()
+                .or_else(|| self.sandbox.clone())
+            {
+                child_sess.backend().bind_sandbox(sb);
+            }
+        }
+        let label = self.assign_or_get_label(&child_sid);
+        let (url, title) =
+            wait_briefly_for_popup_metadata(&child_sess, popup.url.clone(), popup.title.clone())
+                .await;
+        Ok(Some(bot_browser::CodeRunnerTabSummary {
+            label,
+            title: if title.is_empty() { url.clone() } else { title },
+            target_id: child_sid,
+            opened_by: PageOrigin::Agent,
+            url,
+            active: false,
+            created_in_task: true,
+        }))
+    }
+}
+
 struct HostBrowserRunGuard<'a> {
-    sess: &'a Arc<BrowserAutomationSession>,
+    active_sess: Arc<crate::sync_lock::RwLock<Arc<BrowserAutomationSession>>>,
     ctx: &'a HermesToolContext,
     wait_for_takeover: bool,
     advisory_notices: std::sync::Mutex<Vec<String>>,
+}
+
+impl HostBrowserRunGuard<'_> {
+    fn current_sess(&self) -> Arc<BrowserAutomationSession> {
+        self.active_sess.read().clone()
+    }
 }
 
 #[async_trait::async_trait]
@@ -6905,8 +8598,9 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
         step: &bot_browser::BrowserRunStep,
         is_mutating: bool,
     ) -> Result<bot_browser::GuardDecision, BotBrowserError> {
+        let sess = self.current_sess();
         let step_name = step.action.action_name();
-        if let Some(hs) = check_user_control_hard_stop(self.sess, step_index, step_name).await {
+        if let Some(hs) = check_user_control_hard_stop(&sess, step_index, step_name).await {
             return Ok(bot_browser::GuardDecision::HardStop(hs));
         }
 
@@ -6937,7 +8631,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     });
                 }
                 if let Err(err) =
-                    enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
+                    enforce_origin_policy_and_approval("browser_run", url, self.ctx, &sess)
                         .await
                 {
                     return Err(BotBrowserError::OriginDenied {
@@ -6955,7 +8649,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                 }
                 let source_url = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    self.sess.backend().current_url(),
+                    sess.backend().current_url(),
                 )
                 .await
                 .ok()
@@ -6967,7 +8661,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     url,
                     source_url.as_deref(),
                     self.ctx,
-                    self.sess,
+                    &sess,
                 )
                 .await
                 {
@@ -6985,7 +8679,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     });
                 }
                 if let Err(err) =
-                    enforce_origin_policy_and_approval("browser_run", url, self.ctx, self.sess)
+                    enforce_origin_policy_and_approval("browser_run", url, self.ctx, &sess)
                         .await
                 {
                     return Err(BotBrowserError::OriginDenied {
@@ -6996,7 +8690,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
             }
             bot_browser::BrowserRunStepAction::EvalReadonly { expression }
             | bot_browser::BrowserRunStepAction::WaitForFunction { expression, .. } => {
-                if self.sess.session_id().starts_with("chrome:") {
+                if sess.session_id().starts_with("chrome:") {
                     return Err(BotBrowserError::Unsupported(
                         "JavaScript evaluation is disabled on Chrome extension tabs".to_string(),
                     ));
@@ -7016,6 +8710,12 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                         ))
                     })?;
                 }
+                ensure_session_sandbox_bound(
+                    &sess,
+                    self.ctx,
+                    self.ctx.browser_subagent_session_id.is_some(),
+                )
+                .map_err(BotBrowserError::PermissionDenied)?;
             }
             _ => {}
         }
@@ -7023,7 +8723,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
         if is_mutating && !step.action.is_navigation() {
             if !self.wait_for_takeover {
                 if let Some(hs) = check_protected_page_non_blocking_hard_stop(
-                    self.sess,
+                    &sess,
                     self.ctx,
                     ProtectedPageGuardMode::Navigation,
                     step_index,
@@ -7034,10 +8734,9 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     return Ok(bot_browser::GuardDecision::HardStop(hs));
                 }
             } else {
-                match pre_action_block_payment_or_captcha("browser_run", self.sess, self.ctx).await
-                {
+                match pre_action_block_payment_or_captcha("browser_run", &sess, self.ctx).await {
                     Ok(Some(resumed_snapshot)) => {
-                        let cur_url = self.sess.backend().current_url().await.ok();
+                        let cur_url = sess.backend().current_url().await.ok();
                         let origin = cur_url
                             .as_deref()
                             .and_then(|u| NormalizedOrigin::parse(u).ok())
@@ -7058,7 +8757,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        let cur_url = self.sess.backend().current_url().await.ok();
+                        let cur_url = sess.backend().current_url().await.ok();
                         let origin = cur_url
                             .as_deref()
                             .and_then(|u| NormalizedOrigin::parse(u).ok())
@@ -7090,6 +8789,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
         is_mutating: bool,
         receipt: &bot_browser::ActionReceipt,
     ) -> Result<bot_browser::GuardDecision, BotBrowserError> {
+        let sess = self.current_sess();
         let step_name = step.action.action_name();
         let guard_mode = if is_navigation {
             ProtectedPageGuardMode::Navigation
@@ -7100,7 +8800,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
         };
         if !self.wait_for_takeover && guard_mode != ProtectedPageGuardMode::ObserveOnly {
             if let Some(hs) = check_protected_page_non_blocking_hard_stop(
-                self.sess, self.ctx, guard_mode, step_index, step_name,
+                &sess, self.ctx, guard_mode, step_index, step_name,
             )
             .await
             {
@@ -7117,7 +8817,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
                 ProtectedPageGuardMode::ObserveOnly
             },
             None,
-            self.sess,
+            &sess,
             self.ctx,
             receipt.url.as_deref(),
             None,
@@ -7181,7 +8881,7 @@ impl bot_browser::BrowserRunGuard for HostBrowserRunGuard<'_> {
         x: Option<f64>,
         y: Option<f64>,
     ) {
-        self.sess.emit_action_status(label, x, y);
+        self.current_sess().emit_action_status(label, x, y);
     }
 }
 
@@ -7617,6 +9317,11 @@ fn parse_browser_run_step(step: &Value, idx: usize) -> Result<bot_browser::Brows
         },
         "wait_for_popup" => bot_browser::BrowserRunStepAction::WaitForPopup {
             timeout_ms: step.get("timeout_ms").and_then(Value::as_u64),
+            auto_switch: step
+                .get("auto_switch")
+                .or_else(|| step.get("switch"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "eval_readonly" | "evaluate" => {
             let expr = step
@@ -7648,6 +9353,7 @@ fn parse_browser_run_step(step: &Value, idx: usize) -> Result<bot_browser::Brows
             target_id: step
                 .get("target_id")
                 .or_else(|| step.get("tab_id"))
+                .or_else(|| step.get("session_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -7656,6 +9362,20 @@ fn parse_browser_run_step(step: &Value, idx: usize) -> Result<bot_browser::Brows
                 .get("index")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize),
+            url: step
+                .get("url")
+                .or_else(|| step.get("url_contains"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            title: step
+                .get("title")
+                .or_else(|| step.get("title_contains"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
         },
         "close_tab" => bot_browser::BrowserRunStepAction::CloseTab {
             label: step
@@ -7882,20 +9602,43 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
         Err(msg) => return HermesToolResult::err("browser_run", msg),
     };
 
-    let (run_res, advisory_notices) = if let Some((_, ref sess)) = sess_opt {
+    let (run_res, advisory_notices, final_sess_override) = if let Some((_, ref sess)) = sess_opt {
+        let active_sess = Arc::new(crate::sync_lock::RwLock::new(Arc::clone(sess)));
+        let tab_host: Option<Arc<dyn bot_browser::BrowserRunTabHost>> =
+            ctx.browser_sessions.as_ref().map(|registry| {
+                let reqs = requesters_for_context(registry, ctx);
+                Arc::new(RegistryBrowserRunTabHost {
+                    registry: Arc::clone(registry),
+                    orchestrator: ctx
+                        .bot_browser
+                        .clone()
+                        .or_else(|| registry.orchestrator()),
+                    chat_id: ctx.chat_id,
+                    requesters: reqs,
+                    active_sess: Arc::clone(&active_sess),
+                    host_facts: ctx.browser_host_facts.clone(),
+                }) as Arc<dyn bot_browser::BrowserRunTabHost>
+            });
         let guard = HostBrowserRunGuard {
-            sess,
+            active_sess: Arc::clone(&active_sess),
             ctx,
             wait_for_takeover,
             advisory_notices: std::sync::Mutex::new(Vec::new()),
         };
-        let res = bot_browser::BrowserRunEngine::execute(backend.as_ref(), &req, &guard).await;
+        let res = bot_browser::BrowserRunEngine::execute_with_tab_host(
+            Arc::clone(&backend),
+            tab_host,
+            &req,
+            &guard,
+        )
+        .await;
         let notices = guard
             .advisory_notices
             .lock()
             .map(|v| v.clone())
             .unwrap_or_default();
-        (res, notices)
+        let final_sess = active_sess.read().clone();
+        (res, notices, Some(final_sess))
     } else {
         // Fallback path still rejects sensitive locators & SSRF URLs before executing.
         for step in &req.steps {
@@ -7934,13 +9677,17 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
             &bot_browser::NoopBrowserRunGuard,
         )
         .await;
-        (res, Vec::new())
+        (res, Vec::new(), None)
     };
+
+    let effective_sess = final_sess_override
+        .as_ref()
+        .or_else(|| sess_opt.as_ref().map(|(_, s)| s));
 
     let mut result = match run_res {
         Ok(r) => r,
         Err(e) => {
-            if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+            if let (Some(sess), Some(gate_info)) = (effective_sess, &gate_opt) {
                 sess.emit_step_failed(gate_info.step_index, "browser_run", 0, e.to_string());
             }
             return HermesToolResult::err("browser_run", e.to_string());
@@ -7950,7 +9697,7 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
     // HardStopQuarantine: if ANY step hit takeover/user-control/permission/dialog hard stop,
     // all partial logs & receipts are already discarded — return ONE canonical HardStop receipt.
     if let Some(ref hs) = result.hard_stop {
-        if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+        if let (Some(sess), Some(gate_info)) = (effective_sess, &gate_opt) {
             sess.emit_step_completed(
                 gate_info.step_index,
                 "browser_run",
@@ -7973,7 +9720,7 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
     }
 
     // Automatically append successful run's trace into BrowserAutomationSession for 0-token distillation.
-    if let (Some((_, sess)), Some(recorded)) = (&sess_opt, &result.recorded_trace) {
+    if let (Some(sess), Some(recorded)) = (effective_sess, &result.recorded_trace) {
         if result.ok && !recorded.actions.is_empty() {
             sess.append_trace(recorded);
         }
@@ -8010,8 +9757,13 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
     for receipt in &result.receipts {
         let icon = if receipt.ok { "✅" } else { "❌" };
         let det = receipt.detail.as_deref().unwrap_or("ok");
+        let popup_note = if receipt.popups.is_empty() {
+            String::new()
+        } else {
+            format!(" [opened popups: {}]", receipt.popups.join(", "))
+        };
         out.push_str(&format!(
-            "  {}. {icon} {} ({}ms): {det}\n",
+            "  {}. {icon} {} ({}ms): {det}{popup_note}\n",
             receipt.step_index + 1,
             receipt.action,
             receipt.duration_ms
@@ -8039,7 +9791,21 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
         }
     }
 
-    if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+    let mut focus_ui_action: Option<HermesUiAction> = None;
+    if let (Some(sess), Some(gate_info)) = (effective_sess, &gate_opt) {
+        if let Some(ref active_tid) = result.active_tab_id {
+            if active_tid != &session_id {
+                if let Some(ref registry) = ctx.browser_sessions {
+                    focus_ui_action = Some(focus_tab_in_host_and_emit(
+                        registry,
+                        sess,
+                        final_url.clone(),
+                        final_title.clone(),
+                        ctx,
+                    ));
+                }
+            }
+        }
         if result.ok {
             sess.emit_step_completed(
                 gate_info.step_index,
@@ -8079,7 +9845,7 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
             "duration_ms": result.duration_ms,
         })
     });
-    let res = if result.ok {
+    let mut res = if result.ok {
         HermesToolResult::ok("browser_run", out.trim_end().to_string(), Some(structured))
     } else {
         HermesToolResult {
@@ -8098,6 +9864,9 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
             output_is_untrusted: false,
         }
     };
+    if let Some(action) = focus_ui_action {
+        res = res.with_ui_action(action);
+    }
     if let Some(ref gate_info) = gate_opt {
         attach_resumed_context(res, gate_info)
     } else {
@@ -8238,53 +10007,77 @@ async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         code: raw_code.to_string(),
         timeout_ms,
         space_id,
-        space_name,
+        space_name: space_name.clone(),
         tab_label,
         session_id: Some(session_id.clone()),
         record_trace,
         max_rpc_calls,
     };
 
-    let sandbox_opt = ctx.browser_sandbox.clone().or_else(|| {
-        sess_opt.as_ref().and_then(|(_, sess)| {
-            resolve_orchestrator_for_session(ctx, sess)
-                .and_then(|orch| orch.session_sandbox(sess.session_id()))
-        })
-    });
-    let mut code_host = bot_browser::SingleBackendCodeHost::new(Arc::clone(&backend));
-    if let Some(sb) = sandbox_opt {
-        code_host = code_host.with_sandbox(sb);
-    }
-    if let Some(ref facts) = ctx.browser_host_facts {
-        code_host = code_host.with_host_facts(Arc::clone(facts));
-    }
+    let sandbox_opt = ctx
+        .browser_sandbox
+        .clone()
+        .or_else(|| backend.bound_sandbox())
+        .or_else(|| {
+            sess_opt.as_ref().and_then(|(_, sess)| {
+                resolve_orchestrator_for_session(ctx, sess)
+                    .and_then(|orch| orch.session_sandbox(sess.session_id()))
+            })
+        });
 
     let runner = bot_browser::BrowserCodeRunner::new();
-    let (code_res, advisory_notices) = if let Some((_, ref sess)) = sess_opt {
-        let guard = HostBrowserRunGuard {
-            sess,
-            ctx,
-            wait_for_takeover,
-            advisory_notices: std::sync::Mutex::new(Vec::new()),
+    let (code_res, advisory_notices, final_sess_override) =
+        if let (Some((_, sess)), Some(registry)) = (&sess_opt, &ctx.browser_sessions) {
+            let active_sess = Arc::new(crate::sync_lock::RwLock::new(Arc::clone(sess)));
+            let reqs = requesters_for_context(registry, ctx);
+            let code_host = RegistryBrowserCodeHost::new(
+                Arc::clone(registry),
+                ctx.bot_browser.clone().or_else(|| registry.orchestrator()),
+                ctx.chat_id,
+                reqs,
+                Arc::clone(&active_sess),
+                session_id.clone(),
+                space_id.unwrap_or(1),
+                space_name.unwrap_or_else(|| session_id.clone()),
+                sandbox_opt,
+                ctx.browser_host_facts.clone(),
+            );
+            let guard = HostBrowserRunGuard {
+                active_sess: Arc::clone(&active_sess),
+                ctx,
+                wait_for_takeover,
+                advisory_notices: std::sync::Mutex::new(Vec::new()),
+            };
+            let res = runner.execute_with_host(&code_host, &req, &guard).await;
+            let notices = guard
+                .advisory_notices
+                .lock()
+                .map(|v| v.clone())
+                .unwrap_or_default();
+            let final_sess = active_sess.read().clone();
+            (res, notices, Some(final_sess))
+        } else {
+            let mut code_host = bot_browser::SingleBackendCodeHost::new(Arc::clone(&backend));
+            if let Some(sb) = sandbox_opt {
+                code_host = code_host.with_sandbox(sb);
+            }
+            if let Some(ref facts) = ctx.browser_host_facts {
+                code_host = code_host.with_host_facts(Arc::clone(facts));
+            }
+            let res = runner
+                .execute_with_host(&code_host, &req, &bot_browser::NoopBrowserRunGuard)
+                .await;
+            (res, Vec::new(), None)
         };
-        let res = runner.execute_with_host(&code_host, &req, &guard).await;
-        let notices = guard
-            .advisory_notices
-            .lock()
-            .map(|v| v.clone())
-            .unwrap_or_default();
-        (res, notices)
-    } else {
-        let res = runner
-            .execute_with_host(&code_host, &req, &bot_browser::NoopBrowserRunGuard)
-            .await;
-        (res, Vec::new())
-    };
+
+    let effective_sess = final_sess_override
+        .as_ref()
+        .or_else(|| sess_opt.as_ref().map(|(_, s)| s));
 
     let mut result = match code_res {
         Ok(r) => r,
         Err(e) => {
-            if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+            if let (Some(sess), Some(gate_info)) = (effective_sess, &gate_opt) {
                 sess.emit_step_failed(gate_info.step_index, "browser_code", 0, e.to_string());
             }
             return HermesToolResult::err("browser_code", e.to_string());
@@ -8293,7 +10086,7 @@ async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolRe
 
     // HardStopQuarantine: discard all partial stdout/receipts and return ONE canonical receipt.
     if let Some(ref hs) = result.hard_stop {
-        if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+        if let (Some(sess), Some(gate_info)) = (effective_sess, &gate_opt) {
             sess.emit_step_completed(
                 gate_info.step_index,
                 "browser_code",
@@ -8320,7 +10113,7 @@ async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         *line = redactor.redact_text(line).0;
     }
 
-    if let (Some((_, sess)), Some(recorded)) = (&sess_opt, &result.recorded_trace) {
+    if let (Some(sess), Some(recorded)) = (effective_sess, &result.recorded_trace) {
         if result.ok && !recorded.actions.is_empty() {
             sess.append_trace(recorded);
         }
@@ -8384,7 +10177,19 @@ async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         }
     }
 
-    if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+    let mut focus_ui_action: Option<HermesUiAction> = None;
+    if let (Some(sess), Some(gate_info)) = (effective_sess, &gate_opt) {
+        if sess.session_id() != session_id {
+            if let Some(ref registry) = ctx.browser_sessions {
+                focus_ui_action = Some(focus_tab_in_host_and_emit(
+                    registry,
+                    sess,
+                    final_url.clone(),
+                    final_title.clone(),
+                    ctx,
+                ));
+            }
+        }
         if result.ok {
             sess.emit_step_completed(
                 gate_info.step_index,
@@ -8423,7 +10228,7 @@ async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             "duration_ms": result.duration_ms,
         })
     });
-    let res = if result.ok {
+    let mut res = if result.ok {
         HermesToolResult::ok("browser_code", out.trim_end().to_string(), Some(structured))
     } else {
         HermesToolResult {
@@ -8442,6 +10247,9 @@ async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             output_is_untrusted: false,
         }
     };
+    if let Some(action) = focus_ui_action {
+        res = res.with_ui_action(action);
+    }
     if let Some(ref gate_info) = gate_opt {
         attach_resumed_context(res, gate_info)
     } else {
@@ -9293,6 +11101,9 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         .or_else(|| registry.default_extension_member_id().map(|m| vec![m]))
         .unwrap_or_default();
 
+    // Auto-adopt any newly opened live CEF popup/child tabs spawned from accessible tabs in this chat.
+    let _ = registry.sync_live_cef_popups_for_chat(ctx.chat_id);
+
     match action.as_str() {
         "list" => {
             let tabs = registry.list_merged_tabs_for_chat(&requesters, ctx.chat_id);
@@ -9326,6 +11137,7 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     }
                 }
                 let origin = registry.tab_origin(&tab.tab_id);
+                let opener_tab_id = registry.tab_opener(&tab.tab_id);
                 let membership = registry.find_tab_ledger_membership(&tab.tab_id);
                 let (space_id, ledger_label, effective_origin) = match membership {
                     Some((sid, lbl, orig)) => (Some(sid), Some(lbl), orig),
@@ -9347,8 +11159,12 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     .as_deref()
                     .map(|p| format!(" [profile={p}]"))
                     .unwrap_or_default();
+                let opener_part = opener_tab_id
+                    .as_deref()
+                    .map(|o| format!(" [popup from {o}]"))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "{marker} {lbl_part}{} ({orig_tag}, {backend_tag}{prof_part}) {} — {}",
+                    "{marker} {lbl_part}{} ({orig_tag}, {backend_tag}{prof_part}{opener_part}) {} — {}",
                     tab.tab_id,
                     title.as_deref().unwrap_or("(untitled)"),
                     url.as_deref().unwrap_or("about:blank"),
@@ -9360,6 +11176,7 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     "isolated": tab.profile_id.is_some(),
                     "ledger_label": ledger_label,
                     "space_id": space_id,
+                    "opener_tab_id": opener_tab_id,
                     "origin": orig_tag,
                     "protected_from_close": protected,
                     "active": tab.active,
@@ -9559,11 +11376,16 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             } else {
                 registry.set_active_session_id(Some(new_tab_id.clone()));
             }
-            let ui_action = HermesUiAction {
-                action_type: "browser_tab_focused".to_string(),
-                payload: json!({ "session_id": new_tab_id }),
-            };
-            ctx.emit_ui(&ui_action);
+            let ui_action = focus_tab_in_host_and_emit(
+                registry,
+                &sess,
+                post_nav_snapshot
+                    .as_ref()
+                    .map(|s| s.url.clone())
+                    .or_else(|| initial_url.map(ToString::to_string)),
+                post_nav_snapshot.as_ref().map(|s| s.title.clone()),
+                ctx,
+            );
             let ledger_page = if let Some(sid) = space_id_opt {
                 registry.add_tab_to_space(sid, &new_tab_id, PageOrigin::Agent).ok()
             } else {
@@ -9609,14 +11431,72 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             .with_ui_action(ui_action)
         }
         "switch" => {
-            let Some(raw_id) = raw_tab_id else {
-                return HermesToolResult::err("browser_tabs", "Missing 'tab_id' for action='switch'");
+            if let Some(raw_id) = raw_tab_id {
+                let direct = registry.resolve_tab_or_label(space_id_opt, raw_id);
+                if !direct.starts_with("chrome:")
+                    && registry.get_session(&direct).is_some()
+                    && !registry.can_chat_access_tab(&direct, ctx.chat_id)
+                {
+                    return HermesToolResult::err(
+                        "browser_tabs",
+                        format!("Browser tab '{direct}' is isolated from this bot."),
+                    );
+                }
+            }
+            let query = bot_browser::BrowserRunTabQuery {
+                label: args
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                target_id: raw_tab_id.map(ToString::to_string),
+                index: args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                url: args
+                    .get("url")
+                    .or_else(|| args.get("url_contains"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                title: args
+                    .get("title")
+                    .or_else(|| args.get("title_contains"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            };
+            let resolved = match resolve_accessible_tab_id_flexible(
+                registry,
+                &requesters,
+                ctx.chat_id,
+                space_id_opt,
+                &query,
+            )
+            .await
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    // Preserve explicit chrome: tab resolution if not yet listed in merged cache.
+                    if let Some(raw_id) = raw_tab_id {
+                        if raw_id.starts_with("chrome:") {
+                            raw_id.to_string()
+                        } else {
+                            return HermesToolResult::err("browser_tabs", err);
+                        }
+                    } else {
+                        return HermesToolResult::err("browser_tabs", err);
+                    }
+                }
             };
             let include_snapshot = args
                 .get("include_snapshot")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let resolved = registry.resolve_tab_or_label(space_id_opt, raw_id);
             if !resolved.starts_with("chrome:") && !registry.can_chat_access_tab(&resolved, ctx.chat_id) {
                 return HermesToolResult::err(
                     "browser_tabs",
@@ -9640,13 +11520,6 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     format!("Browser tab '{resolved}' not found"),
                 );
             };
-            registry.set_active_session_id(Some(resolved.clone()));
-            let ui_action = HermesUiAction {
-                action_type: "browser_tab_focused".to_string(),
-                payload: json!({ "session_id": resolved }),
-            };
-            ctx.emit_ui(&ui_action);
-
             let mut snap_opt: Option<BrowserSnapshot> = None;
             if include_snapshot {
                 let vp = bot_browser::SnapshotCaptureOptions::viewport();
@@ -9669,6 +11542,13 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 .as_ref()
                 .map(|s| s.title.clone())
                 .filter(|t| !t.is_empty());
+            let ui_action = focus_tab_in_host_and_emit(
+                registry,
+                &sess,
+                live_url.clone(),
+                live_title.clone(),
+                ctx,
+            );
             emit_session_live_frame_with_title(
                 &sess,
                 live_url.as_deref(),
@@ -10098,27 +11978,64 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         "popups" => {
             let sid = raw_tab_id
                 .map(|t| registry.resolve_tab_or_label(space_id_opt, t))
-                .or_else(|| registry.active_session_id())
+                .or_else(|| registry.active_session_id_for_chat(ctx.chat_id))
                 .unwrap_or_else(|| resolve_session_id(&args, ctx));
-            let popups = registry
+            let mut popups = registry
                 .get_session(&sid)
                 .map(|s| s.backend().take_recent_popups())
                 .unwrap_or_default();
+            let mut seen_targets: std::collections::HashSet<String> =
+                popups.iter().map(|p| p.target_id.clone()).collect();
+            let host_opt = registry
+                .get_session(&sid)
+                .and_then(|s| s.backend().cef_surface_target().map(|(h, _)| h));
+            // Remap raw CEF target_ids to registered session IDs where available.
+            for p in &mut popups {
+                if let (Some(h), Some(cid)) = (&host_opt, parse_cef_tab_id_loose(&p.target_id)) {
+                    if let Some(mapped) = registry.find_session_id_by_cef_tab(h, cid) {
+                        p.target_id = mapped.clone();
+                        seen_targets.insert(mapped);
+                    }
+                }
+            }
+            // Also include all currently open child/popup tabs spawned from `sid` (non-destructive).
+            for child_sid in registry.child_sessions_for_opener(&sid, ctx.chat_id) {
+                if seen_targets.insert(child_sid.clone()) {
+                    let (url, title) = if let Some(cs) = registry.get_session(&child_sid) {
+                        wait_briefly_for_popup_metadata(&cs, String::new(), String::new()).await
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    popups.push(bot_browser::types::PopupEvent {
+                        target_id: child_sid,
+                        url,
+                        title,
+                        opener_target_id: Some(sid.clone()),
+                        opener_frame_id: None,
+                        opened_at_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
+            }
             let summary = if popups.is_empty() {
-                format!("No recent popups recorded for tab '{sid}'.")
+                format!("No open or recent popups recorded for tab '{sid}'.")
             } else {
                 let lines: Vec<String> = popups
                     .iter()
                     .map(|p| {
                         format!(
-                            "- target={} url={} title={:?}",
+                            "- tab_id={} url={} title={:?}",
                             p.target_id,
                             redact_url_for_trace(&p.url),
                             p.title
                         )
                     })
                     .collect();
-                format!("Recent popups ({}):\n{}", popups.len(), lines.join("\n"))
+                format!(
+                    "Popups for '{}' ({}):\n{}\n👉 Call `browser_tabs(action=\"switch\", tab_id=\"<tab_id>\")` to switch to any popup.",
+                    sid,
+                    popups.len(),
+                    lines.join("\n")
+                )
             };
             HermesToolResult::ok(
                 "browser_tabs",
@@ -10605,7 +12522,11 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
 
 async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let mut filenames: Vec<String> = Vec::new();
-    if let Some(arr) = args.get("files").and_then(Value::as_array) {
+    if let Some(arr) = args
+        .get("files")
+        .or_else(|| args.get("file_paths"))
+        .and_then(Value::as_array)
+    {
         for item in arr {
             if let Some(s) = item.as_str() {
                 filenames.push(s.to_string());
@@ -10615,7 +12536,11 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
     if let Some(single) = args.get("filename").and_then(Value::as_str) {
         filenames.push(single.to_string());
     }
-    if let Some(single_path) = args.get("file_path").and_then(Value::as_str) {
+    if let Some(single_path) = args
+        .get("file_path")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+    {
         filenames.push(single_path.to_string());
     }
     if filenames.is_empty() {
@@ -10662,37 +12587,9 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
         Err(err_res) => return err_res,
     };
     let sess = acquired.session();
-    let orch_opt = resolve_orchestrator_for_session(ctx, sess);
-    let sandbox = match ctx
-        .browser_sandbox
-        .clone()
-        .or_else(|| orch_opt.as_ref().and_then(|o| o.session_sandbox(sess.session_id())))
-    {
-        Some(sb) => sb,
-        None if !is_isolated_subagent => {
-            let base_dir = ctx.workspace_root.join(".fabushi_browser_sandbox");
-            match bot_browser::SessionSandbox::new(&base_dir, sess.session_id()) {
-                Ok(sb) => {
-                    let sb = Arc::new(sb);
-                    if let Some(ref orch) = orch_opt {
-                        orch.bind_session_sandbox(sess.session_id(), Arc::clone(&sb));
-                    }
-                    sb
-                }
-                Err(e) => {
-                    return HermesToolResult::err(
-                        "browser_upload_file",
-                        format!("Failed creating isolated browser upload sandbox: {e}"),
-                    );
-                }
-            }
-        }
-        None => {
-            return HermesToolResult::err(
-                "browser_upload_file",
-                "No isolated SessionSandbox bound to this browser session",
-            );
-        }
+    let sandbox = match ensure_session_sandbox_bound(sess, ctx, is_isolated_subagent) {
+        Ok(sb) => sb,
+        Err(msg) => return HermesToolResult::err("browser_upload_file", msg),
     };
 
     // Pre-upload authoritative origin check: if the page navigated cross-origin via click/JS
@@ -10751,7 +12648,18 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
             if direct.exists() {
                 direct
             } else {
-                ctx.workspace_root.join("downloads").join(candidate)
+                let ws_dl = ctx.workspace_root.join("downloads").join(candidate);
+                if ws_dl.exists() {
+                    ws_dl
+                } else if let Some(user_dl) = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| std::path::PathBuf::from(h).join("Downloads").join(candidate))
+                    .filter(|p| p.exists())
+                {
+                    user_dl
+                } else {
+                    ws_dl
+                }
             }
         };
         let canon = match fs::canonicalize(&full_path) {

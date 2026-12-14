@@ -46,9 +46,10 @@ pub use backend::{
 };
 pub use browser_run::{
     ActionReceipt, BrowserRunEngine, BrowserRunGuard, BrowserRunRequest, BrowserRunResult,
-    BrowserRunStep, BrowserRunStepAction, BrowserRunStepErrorPolicy, GuardDecision, HardStopKind,
-    HardStopQuarantine, HardStopReceipt, MAX_BROWSER_RUN_STEPS, MAX_CONTROL_FLOW_DEPTH,
-    MAX_FOR_EACH_ITERATIONS, NoopBrowserRunGuard, QuarantineOutput,
+    BrowserRunStep, BrowserRunStepAction, BrowserRunStepErrorPolicy, BrowserRunTabHost,
+    BrowserRunTabInfo, BrowserRunTabQuery, GuardDecision, HardStopKind, HardStopQuarantine,
+    HardStopReceipt, MAX_BROWSER_RUN_STEPS, MAX_CONTROL_FLOW_DEPTH, MAX_FOR_EACH_ITERATIONS,
+    NoopBrowserRunGuard, QuarantineOutput, ResolvedRunTab,
 };
 pub use cdp::{
     NetworkInflightTracker, ScreenshotViewportMetrics, build_capture_snapshot_js_with_options,

@@ -976,6 +976,14 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.drop_sandboxed_files(locator, verified_paths)
     }
 
+    fn bind_sandbox(&self, sandbox: Arc<bot_browser::SessionSandbox>) {
+        self.inner.bind_sandbox(sandbox);
+    }
+
+    fn bound_sandbox(&self) -> Option<Arc<bot_browser::SessionSandbox>> {
+        self.inner.bound_sandbox()
+    }
+
     fn close<'life0, 'async_trait>(
         &'life0 self,
     ) -> NavBoxFuture<'async_trait, Result<(), BotBrowserError>>
@@ -4085,6 +4093,127 @@ impl BrowserWorkspace {
                     cx,
                 );
             }
+            BrowserAutomationEvent::TabFocused {
+                session_id,
+                url,
+                title,
+            } => {
+                if self.session.tab_by_id(&session_id).is_some() {
+                    let _ = self.activate_tab(&session_id, cx);
+                } else if let Some(live_sess) = self.session_registry.get_session(&session_id) {
+                    self.sync_live_bot_session(
+                        session_id,
+                        live_sess.backend(),
+                        live_sess,
+                        url,
+                        title,
+                        None,
+                        None,
+                        true,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn register_popup_tab_in_registry(
+        &mut self,
+        ui_tab_id: &str,
+        opener_ui_id: Option<&str>,
+        backend: Arc<dyn BrowserSessionBackend>,
+    ) {
+        let opener_vis = opener_ui_id.and_then(|oid| self.session_registry.tab_visibility(oid));
+        let opener_bot_visible = opener_vis
+            .as_ref()
+            .map(|v| v.bot_visible)
+            .unwrap_or_else(|| {
+                opener_ui_id.is_some_and(|oid| {
+                    Self::is_agent_tab_session_id(oid)
+                        || self.session_registry.tab_origin(oid) == bot_browser::PageOrigin::Agent
+                })
+            });
+        let existing_vis = self.session_registry.tab_visibility(ui_tab_id);
+        let effective_bot_visible = existing_vis
+            .as_ref()
+            .map(|v| v.bot_visible)
+            .unwrap_or_else(|| {
+                opener_bot_visible
+                    || (opener_ui_id.is_none() && Self::is_agent_tab_session_id(ui_tab_id))
+            })
+            || opener_bot_visible;
+        let owner_chat_id = existing_vis
+            .as_ref()
+            .and_then(|v| v.owner_chat_id)
+            .or_else(|| opener_vis.as_ref().and_then(|v| v.owner_chat_id))
+            .or_else(|| opener_ui_id.and_then(|oid| self.session_registry.tab_owner_chat_id(oid)));
+
+        let opener_sess = opener_ui_id.and_then(|oid| self.session_registry.get_session(oid));
+
+        if effective_bot_visible && backend.bound_sandbox().is_none() {
+            let inherited_sandbox = opener_sess
+                .as_ref()
+                .and_then(|s| s.backend().bound_sandbox())
+                .or_else(|| {
+                    opener_ui_id.and_then(|oid| {
+                        self.orchestrator
+                            .as_ref()
+                            .and_then(|o| o.session_sandbox(oid))
+                    })
+                })
+                .or_else(|| {
+                    self.orchestrator
+                        .as_ref()
+                        .and_then(|o| o.session_sandbox(ui_tab_id))
+                });
+            if let Some(sb) = inherited_sandbox {
+                backend.bind_sandbox(sb);
+            }
+        }
+
+        let child_sess = if let Some(existing) = self.session_registry.get_session(ui_tab_id) {
+            if effective_bot_visible && existing.backend().bound_sandbox().is_none() {
+                if let Some(sb) = backend.bound_sandbox() {
+                    existing.backend().bind_sandbox(sb);
+                }
+            }
+            existing
+        } else {
+            self.session_registry
+                .register_backend(ui_tab_id.to_string(), backend)
+        };
+
+        if effective_bot_visible {
+            if let Some(ref opener_s) = opener_sess {
+                for allowed_orig in opener_s.session_allowed_origins() {
+                    child_sess.allow_session_origin(&allowed_orig);
+                }
+            }
+            self.session_registry
+                .set_tab_visibility(ui_tab_id.to_string(), owner_chat_id, true);
+            self.session_registry
+                .mark_tab_origin(ui_tab_id.to_string(), bot_browser::PageOrigin::Agent);
+            if let Some(oid) = opener_ui_id {
+                if let Some(owner_thread) = self.session_registry.tab_owner_thread_id(oid) {
+                    self.session_registry
+                        .set_tab_owner_thread(ui_tab_id.to_string(), Some(&owner_thread));
+                }
+                self.session_registry
+                    .record_tab_opener(ui_tab_id.to_string(), oid.to_string());
+                if let Some((space_id, _, _)) = self.session_registry.find_tab_ledger_membership(oid)
+                {
+                    let _ = self.session_registry.add_tab_to_space(
+                        &space_id,
+                        ui_tab_id,
+                        bot_browser::PageOrigin::Agent,
+                    );
+                }
+            }
+        } else {
+            self.session_registry
+                .set_tab_visibility(ui_tab_id.to_string(), owner_chat_id, false);
+            self.session_registry
+                .mark_tab_origin(ui_tab_id.to_string(), bot_browser::PageOrigin::Unknown);
         }
     }
 
@@ -5008,10 +5137,18 @@ impl BrowserWorkspace {
                                     || (cur != opener_tab_id
                                         && adopted_tab_id.is_none_or(|a| cur != a))
                             });
-                    let opener_ui_id = self.tab_cef_ids.iter().find_map(|(k, &v)| {
-                        (v == opener_tab_id && Arc::ptr_eq(&self.cef_host_for_tab(k), &surface_host))
+                    let opener_ui_id = self
+                        .tab_cef_ids
+                        .iter()
+                        .find_map(|(k, &v)| {
+                            (v == opener_tab_id
+                                && Arc::ptr_eq(&self.cef_host_for_tab(k), &surface_host))
                             .then(|| k.clone())
-                    });
+                        })
+                        .or_else(|| {
+                            self.session_registry
+                                .find_session_id_by_cef_tab(&surface_host, opener_tab_id)
+                        });
                     let opener_profile = opener_ui_id
                         .as_deref()
                         .map(|k| self.tab_profile_id(k))
@@ -5025,6 +5162,22 @@ impl BrowserWorkspace {
                             .then(|| k.clone())
                         });
                         if let Some(ui_key) = existing_key {
+                            let popup_backend = self
+                                .session_registry
+                                .get_session(&ui_key)
+                                .map(|s| s.backend())
+                                .unwrap_or_else(|| {
+                                    Arc::new(bot_browser::CefEngineBackend::new(
+                                        Arc::clone(&surface_host),
+                                        popup_tid,
+                                    ))
+                                        as Arc<dyn BrowserSessionBackend>
+                                });
+                            self.register_popup_tab_in_registry(
+                                &ui_key,
+                                opener_ui_id.as_deref(),
+                                popup_backend,
+                            );
                             if !from_background_tab {
                                 let _ = self.activate_tab(&ui_key, cx);
                             }
@@ -5032,17 +5185,47 @@ impl BrowserWorkspace {
                             let prev_active = self.session.active_tab_id.clone();
                             let owner_id = Some(self.dock.active_agent.agent_id.clone());
                             let activate = !from_background_tab;
-                            if let Ok(ui_tab_id) = self.session.open_tab(
-                                &url,
-                                owner_id,
-                                None,
-                                &opener_profile,
-                                TabPlacement {
-                                    after_id: opener_ui_id,
-                                    index: None,
-                                },
-                                activate,
-                            ) {
+                            let pre_registered_sid = self
+                                .session_registry
+                                .find_session_id_by_cef_tab(&surface_host, popup_tid);
+                            let ui_tab_id_opt = if let Some(sid) = pre_registered_sid {
+                                if self.session.tab_by_id(&sid).is_none() {
+                                    let entry = BrowserTabEntry::new(
+                                        sid.clone(),
+                                        url.clone(),
+                                        owner_id,
+                                        None,
+                                        opener_profile.clone(),
+                                    );
+                                    let insert_idx = opener_ui_id
+                                        .as_deref()
+                                        .and_then(|oid| {
+                                            self.session.tabs.iter().position(|t| t.id == oid)
+                                        })
+                                        .map(|idx| idx + 1)
+                                        .unwrap_or(self.session.tabs.len());
+                                    self.session.tabs.insert(insert_idx, entry);
+                                }
+                                if activate {
+                                    self.session.active_tab_id = Some(sid.clone());
+                                }
+                                Some(sid)
+                            } else {
+                                self.session
+                                    .open_tab(
+                                        &url,
+                                        owner_id,
+                                        None,
+                                        &opener_profile,
+                                        TabPlacement {
+                                            after_id: opener_ui_id.clone(),
+                                            index: None,
+                                        },
+                                        activate,
+                                    )
+                                    .ok()
+                            };
+                            if let Some(ui_tab_id) = ui_tab_id_opt {
                                 self.tab_cef_ids.insert(ui_tab_id.clone(), popup_tid);
                                 if surface_is_pooled {
                                     self.tab_cef_hosts
@@ -5058,6 +5241,22 @@ impl BrowserWorkspace {
                                 }
                                 self.sync_tab_profile_metadata(&ui_tab_id, &opener_profile);
                                 surface_host.set_tab_ui_attached(popup_tid, true);
+                                let popup_backend = self
+                                    .session_registry
+                                    .get_session(&ui_tab_id)
+                                    .map(|s| s.backend())
+                                    .unwrap_or_else(|| {
+                                        Arc::new(bot_browser::CefEngineBackend::new(
+                                            Arc::clone(&surface_host),
+                                            popup_tid,
+                                        ))
+                                            as Arc<dyn BrowserSessionBackend>
+                                    });
+                                self.register_popup_tab_in_registry(
+                                    &ui_tab_id,
+                                    opener_ui_id.as_deref(),
+                                    popup_backend,
+                                );
                                 if activate {
                                     self.event_listener_generation =
                                         self.event_listener_generation.wrapping_add(1);
@@ -5170,10 +5369,33 @@ impl BrowserWorkspace {
                                 }
                             }
                             self.sync_tab_profile_metadata(&bg_tab_id, &opener_profile);
+                            let bg_backend: Arc<dyn BrowserSessionBackend> =
+                                Arc::new(bot_browser::CefEngineBackend::new(
+                                    Arc::clone(&surface_host),
+                                    bg_cef_tid,
+                                ));
+                            self.register_popup_tab_in_registry(
+                                &bg_tab_id,
+                                opener_ui_id.as_deref(),
+                                bg_backend,
+                            );
                             bg_tabs_changed = true;
                         }
-                    } else {
-                        let _ = self.open_new_tab(Some(&url), None, false, None, cx);
+                    } else if let Ok(new_tab_id) =
+                        self.open_new_tab(Some(&url), opener_ui_id.clone(), false, None, cx)
+                    {
+                        if let Some(&new_cef_tid) = self.tab_cef_ids.get(&new_tab_id) {
+                            let new_backend: Arc<dyn BrowserSessionBackend> =
+                                Arc::new(bot_browser::CefEngineBackend::new(
+                                    self.cef_host_for_tab(&new_tab_id),
+                                    new_cef_tid,
+                                ));
+                            self.register_popup_tab_in_registry(
+                                &new_tab_id,
+                                opener_ui_id.as_deref(),
+                                new_backend,
+                            );
+                        }
                     }
                 }
                 CefHostUiEvent::TabClosedByPage {
@@ -9536,6 +9758,7 @@ impl BrowserWorkspace {
         let mut tab_finished_loading = false;
         let mut notify_shell_tabs = false;
         let mut pending_new_tabs: Vec<String> = Vec::new();
+        let mut pending_adopted_popups: Vec<(u64, String)> = Vec::new();
         for ev in events {
             match ev {
                 WkWebViewEvent::NavigationChanged {
@@ -9636,6 +9859,9 @@ impl BrowserWorkspace {
                     if is_active {
                         self.status_banner = Some(format!("Opened popup: {url}"));
                     }
+                }
+                WkWebViewEvent::AdoptedPopup { popup_id, url } => {
+                    pending_adopted_popups.push((popup_id, url));
                 }
                 WkWebViewEvent::OpenInNewTab { url } => {
                     let trimmed = url.trim();
@@ -9761,7 +9987,102 @@ impl BrowserWorkspace {
             cx.emit(BrowserWorkspaceEvent::TabsUpdated);
         }
         for new_url in pending_new_tabs {
-            let _ = self.open_new_tab(Some(&new_url), Some(tab_id.to_string()), false, None, cx);
+            if let Ok(new_tid) =
+                self.open_new_tab(Some(&new_url), Some(tab_id.to_string()), false, None, cx)
+            {
+                let bk_opt: Option<Arc<dyn BrowserSessionBackend>> = self
+                    .wkwebviews
+                    .get(&new_tid)
+                    .map(|wv| wv.backend() as Arc<dyn BrowserSessionBackend>)
+                    .or_else(|| {
+                        let bk = self.ensure_wkwebview_tab_for_bot_session(&new_tid, cx).ok()?;
+                        if let Some(pending) = self.wkwebview_pending_urls.remove(&new_tid) {
+                            if let Some(wv) = self.wkwebviews.get_mut(&new_tid) {
+                                wv.load_url(&pending);
+                            }
+                        }
+                        Some(bk)
+                    });
+                if let Some(bk) = bk_opt {
+                    self.register_popup_tab_in_registry(&new_tid, Some(tab_id), bk);
+                }
+            }
+        }
+        for (popup_id, pop_url) in pending_adopted_popups {
+            let opener_bot_visible = self
+                .session_registry
+                .tab_visibility(tab_id)
+                .map(|v| v.bot_visible)
+                .unwrap_or_else(|| {
+                    Self::is_agent_tab_session_id(tab_id)
+                        || self.session_registry.tab_origin(tab_id)
+                            == bot_browser::PageOrigin::Agent
+                });
+            let ui_tab_id = if opener_bot_visible {
+                format!("atab_wkpop_{popup_id}")
+            } else {
+                format!("wkpop_{popup_id}")
+            };
+            let parent_addr = self.wkwebview_host_ns_view.unwrap_or(0);
+            let cfg = self.build_wkwebview_config_for_tab(&ui_tab_id);
+            if let Some((wv, wakeup_rx)) =
+                EmbeddedWkWebView::adopt_pending_popup(popup_id, parent_addr, cfg)
+            {
+                let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
+                wv.set_dom_recording(self.recorder.is_dom_recording);
+                self.wkwebviews.insert(ui_tab_id.clone(), wv);
+                let initial_url = if pop_url.trim().is_empty() {
+                    "about:blank".to_string()
+                } else {
+                    pop_url
+                };
+                let opener_profile = self.tab_profile_id(tab_id);
+                let owner_id = Some(self.dock.active_agent.agent_id.clone());
+                let entry = BrowserTabEntry::new(
+                    ui_tab_id.clone(),
+                    initial_url,
+                    owner_id,
+                    None,
+                    opener_profile,
+                );
+                let insert_idx = self
+                    .session
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == tab_id)
+                    .map(|idx| idx + 1)
+                    .unwrap_or(self.session.tabs.len());
+                self.session.tabs.insert(insert_idx, entry);
+                self.spawn_wkwebview_listener_for_tab(ui_tab_id.clone(), wakeup_rx, cx);
+                self.register_popup_tab_in_registry(&ui_tab_id, Some(tab_id), backend);
+                if is_active {
+                    let _ = self.activate_tab(&ui_tab_id, cx);
+                } else {
+                    cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+                }
+            } else if !pop_url.trim().is_empty() {
+                if let Ok(new_tid) =
+                    self.open_new_tab(Some(&pop_url), Some(tab_id.to_string()), false, None, cx)
+                {
+                    let bk_opt: Option<Arc<dyn BrowserSessionBackend>> = self
+                        .wkwebviews
+                        .get(&new_tid)
+                        .map(|wv| wv.backend() as Arc<dyn BrowserSessionBackend>)
+                        .or_else(|| {
+                            let bk =
+                                self.ensure_wkwebview_tab_for_bot_session(&new_tid, cx).ok()?;
+                            if let Some(pending) = self.wkwebview_pending_urls.remove(&new_tid) {
+                                if let Some(wv) = self.wkwebviews.get_mut(&new_tid) {
+                                    wv.load_url(&pending);
+                                }
+                            }
+                            Some(bk)
+                        });
+                    if let Some(bk) = bk_opt {
+                        self.register_popup_tab_in_registry(&new_tid, Some(tab_id), bk);
+                    }
+                }
+            }
         }
         cx.notify();
     }

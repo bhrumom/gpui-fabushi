@@ -331,6 +331,14 @@ impl TabPrompts {
         }
     }
 
+    /// Read-only CDP inspection command (e.g. `Page.getFrameTree`, `DOM.getDocument`,
+    /// `Accessibility.getFullAXTree`, `Page.captureScreenshot`): clears any stale human
+    /// `popup_credit`, while preserving an armed one-shot `agent_popup_credit` so post-click
+    /// origin/frame probes cannot race-wipe an async click handler's `window.open(...)`.
+    pub fn agent_readonly_inspection_command(&self) {
+        self.popup_credit.store(false, Ordering::Release);
+    }
+
     /// Whether the agent owns the tab's native dialogs now: driven by the agent and not taken back
     /// by the person's own input since its last command (official `policy.ts:175-177`
     /// `activityOwner`; `control: "reclaimed"` is `user_reclaimed`). File pickers follow this, not
@@ -1183,16 +1191,14 @@ wrap_life_span_handler! {
                 }
                 return 1;
             }
-            // A gesture (or trusted agent mouse click) opens one pop-up; a page that opens more
-            // from the same click gets the "Pop-up blocked" notice for the rest.
+            // A gesture (or trusted agent mouse click / Enter activation) opens one pop-up; a page
+            // that opens more from the same gesture gets the "Pop-up blocked" notice for the rest.
+            let _ = no_javascript_access;
             if user_gesture != 0 && self.prompts.consume_popup_credit() {
                 let disp = *target_disposition.as_ref();
                 let background = disp == sys::cef_window_open_disposition_t::CEF_WOD_NEW_BACKGROUND_TAB;
                 let opener_agent_driven = self.prompts.agent_driven.load(Ordering::Acquire);
-                let wants_opener = no_javascript_access.as_deref().copied().unwrap_or(0) == 0
-                    || disp == sys::cef_window_open_disposition_t::CEF_WOD_NEW_POPUP;
-                if wants_opener
-                    && let (Some(factory), Some(view_state)) = (&self.popup_factory, &self.view_state)
+                if let (Some(factory), Some(view_state)) = (&self.popup_factory, &self.view_state)
                     && factory.prepare_osr_popup(
                         self.tab_id,
                         view_state,
@@ -1204,8 +1210,9 @@ wrap_life_span_handler! {
                         settings,
                     )
                 {
-                    // Allow CEF to create a managed windowless OSR popup tab in the same
-                    // BrowsingInstance so `window.opener.postMessage` & `window.close()` work.
+                    // Allow CEF to create a managed windowless OSR popup tab immediately (preserving
+                    // `window.opener` when allowed and honoring CEF's `no_javascript_access` when
+                    // `rel="noopener"` is set) so both human users and Bots get a live adopted tab.
                     return 0;
                 }
                 let _ = self.out_tx.send(EngineMsg::PopupOpen {
@@ -2016,6 +2023,17 @@ mod tests {
         // Non-click input (`mouseMoved`/`mouseWheel`/keys) MUST also clear agent click credit.
         prompts.agent_mouse_click_input();
         prompts.agent_input();
+        assert!(!prompts.consume_popup_credit());
+
+        // Read-only CDP inspection (`Page.getFrameTree`, `DOM.getDocument`) MUST NOT wipe an armed
+        // one-shot agent click credit, while still clearing any stale human popup credit.
+        prompts.popup_credit.store(true, Ordering::Release);
+        prompts.agent_readonly_inspection_command();
+        assert!(!prompts.consume_popup_credit());
+
+        prompts.agent_mouse_click_input();
+        prompts.agent_readonly_inspection_command();
+        assert!(prompts.consume_popup_credit());
         assert!(!prompts.consume_popup_credit());
 
         // Human click credit still works independently and consumes once.

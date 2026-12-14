@@ -1498,6 +1498,10 @@ fn dispatch_headless_target(target: &str) -> ! {
                         "test_context_menu_link_copy_open_and_background_tab_isolation" => {
                             run_context_menu_link_copy_open_and_background_tab_isolation(cx);
                         }
+                        #[cfg(unix)]
+                        "test_side_panel_claims_bot_popup_preserving_visibility_and_tab_focused_syncs_workspace" => {
+                            run_side_panel_claims_bot_popup_preserving_visibility_and_tab_focused_syncs_workspace(cx);
+                        }
                         _ => panic!("unknown headless sync/paste test target: {target_owned}"),
                     }
                 }));
@@ -1586,6 +1590,160 @@ fn test_pooled_fingerprint_cef_host_sync_and_cloud_sync_isolation() {
 #[test]
 fn test_context_menu_link_copy_open_and_background_tab_isolation() {
     run_headless_subprocess("test_context_menu_link_copy_open_and_background_tab_isolation");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_side_panel_claims_bot_popup_preserving_visibility_and_tab_focused_syncs_workspace() {
+    run_headless_subprocess(
+        "test_side_panel_claims_bot_popup_preserving_visibility_and_tab_focused_syncs_workspace",
+    );
+}
+
+#[cfg(unix)]
+fn run_side_panel_claims_bot_popup_preserving_visibility_and_tab_focused_syncs_workspace(
+    cx: &mut App,
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let client = Arc::new(TelegramClient::new(ClientConfig::default()));
+    let shell = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client, cx);
+        s.preferences_dir = tmp.path().to_path_buf();
+        s.preferences.browser.auto_open_agent_pages = true;
+        s.is_authenticated = true;
+        s.session_sync.user_id = Some(42);
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        s
+    });
+
+    let png = make_test_png(32, 24, [0x22, 0x66, 0xCC, 0xFF]);
+    shell.update(cx, |s, scx| {
+        s.stage.update(scx, |st, _| {
+            st.active_chat_id = Some(777);
+        });
+
+        let bw = s.ensure_browser_workspace_background(scx);
+        let opener_backend = Arc::new(LiveSyncMockBackend::new(
+            "https://mp.weixin.qq.com/cgi-bin/home",
+            "公众号",
+            png.clone(),
+        ));
+        let popup_backend = Arc::new(LiveSyncMockBackend::new(
+            "https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&type=video",
+            "发表视频",
+            png.clone(),
+        ));
+
+        s.bot_browser
+            .browser_registry
+            .register_active_backend("atab_7972892581", opener_backend);
+        s.bot_browser.browser_registry.set_tab_visibility(
+            "atab_7972892581",
+            Some(777),
+            true,
+        );
+        s.bot_browser
+            .browser_registry
+            .register_backend("atab_pop_video_2", popup_backend);
+        s.bot_browser.browser_registry.set_tab_visibility(
+            "atab_pop_video_2",
+            Some(777),
+            true,
+        );
+
+        // Add both a bot-visible popup tab AND a user-opened private tab to BrowserWorkspace.
+        bw.update(scx, |w, wcx| {
+            w.session.tabs.push(
+                gpui_telegram_desktop::views::browser::BrowserTabEntry::new(
+                    "atab_7972892581",
+                    "https://mp.weixin.qq.com/cgi-bin/home",
+                    None,
+                    None,
+                    "default",
+                ),
+            );
+            w.session.tabs.push(
+                gpui_telegram_desktop::views::browser::BrowserTabEntry::new(
+                    "atab_pop_video_2",
+                    "https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&type=video",
+                    None,
+                    None,
+                    "default",
+                ),
+            );
+            w.session.tabs.push(
+                gpui_telegram_desktop::views::browser::BrowserTabEntry::new(
+                    "tab_user_private",
+                    "https://bank.private.example/",
+                    None,
+                    None,
+                    "default",
+                ),
+            );
+            w.session.active_tab_id = Some("atab_pop_video_2".to_string());
+            wcx.notify();
+        });
+
+        // Open the side panel Browser pane (matching real user/bot chat side-panel state).
+        s.bot_fusion.side_panel.state.open = true;
+        s.bot_fusion.side_panel.active_top_tab = Some(SidePanelPaneKind::Browser);
+
+        // 1. `claim_new_side_browser_tab_if_unowned` MUST preserve `bot_visible = true`
+        //    for bot-visible popup tabs while keeping user tabs `bot_visible = false`!
+        s.claim_new_side_browser_tab_if_unowned(scx);
+        assert_eq!(
+            s.bot_browser
+                .browser_registry
+                .tab_visibility("atab_pop_video_2")
+                .map(|v| v.bot_visible),
+            Some(true),
+            "claiming a bot-visible popup tab into the side panel must NEVER flip bot_visible to false"
+        );
+        assert_eq!(
+            s.bot_browser
+                .browser_registry
+                .tab_visibility("tab_user_private")
+                .map(|v| v.bot_visible),
+            Some(false),
+            "claiming a user-opened private tab must remain bot_visible = false"
+        );
+
+        // 2. `BrowserAutomationEvent::TabFocused` activates the tab in BrowserWorkspace
+        //    and registers it in the side panel without clearing `bot_visible = true`.
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::TabFocused {
+                session_id: "atab_pop_video_2".to_string(),
+                url: Some(
+                    "https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&type=video".to_string(),
+                ),
+                title: Some("发表视频".to_string()),
+            },
+            scx,
+        );
+        assert_eq!(
+            s.bot_browser
+                .browser_registry
+                .tab_visibility("atab_pop_video_2")
+                .map(|v| v.bot_visible),
+            Some(true),
+            "TabFocused event must preserve bot_visible = true"
+        );
+        assert!(
+            s.bot_fusion
+                .side_panel
+                .browser_tab_ids
+                .iter()
+                .any(|id| id == "atab_pop_video_2"),
+            "side panel must include the focused popup tab"
+        );
+        assert_eq!(
+            bw.read(scx).session.active_tab_id.as_deref(),
+            Some("atab_pop_video_2"),
+            "BrowserWorkspace must focus the switched popup tab"
+        );
+    });
+
+    std::process::exit(0);
 }
 
 #[test]

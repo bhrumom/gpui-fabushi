@@ -408,18 +408,24 @@ impl EngineManager {
                 self.downloads.close_tab(tab_id, pending.download_gen);
                 continue;
             };
-            let (opener_agent_driven, opener_fingerprint) = self
+            let (opener_agent_driven, opener_fingerprint, opener_context, opener_isolated) = self
                 .tabs
                 .get(&opener_tab_id)
                 .map(|opener| {
                     (
                         opener.prompts.agent_driven.load(Ordering::Acquire),
                         opener.fingerprint.clone(),
+                        opener.context.clone(),
+                        opener.isolated,
                     )
                 })
-                .unwrap_or((pending.opener_agent_driven, None));
+                .unwrap_or((pending.opener_agent_driven, None, ContextKind::Default, false));
             pending.prompts.open_as(opener_agent_driven, false);
-            pending.snap.lock().unwrap().agent_driven = opener_agent_driven;
+            {
+                let mut snap = pending.snap.lock().unwrap();
+                snap.agent_driven = opener_agent_driven;
+                snap.context = opener_context.clone();
+            }
             let cdp_ledger = Arc::new(Mutex::new(
                 crate::cdp_ledger::EngineCdpLedger::with_registered_exts(
                     self.registered_ext_ids.clone(),
@@ -444,7 +450,7 @@ impl EngineManager {
             let mut observer = TabCdpObserver::new(
                 tab_id,
                 false,
-                false,
+                opener_isolated,
                 false,
                 None,
                 pending.snap.clone(),
@@ -499,7 +505,7 @@ impl EngineManager {
             let focused = !pending.background;
             let url = pending.url.clone();
             let background = pending.background;
-            self.contexts.register_default_tab(tab_id);
+            self.contexts.register_adopted_popup_tab(opener_tab_id, tab_id);
             self.tabs.insert(
                 tab_id,
                 ManagedTab {
@@ -508,7 +514,7 @@ impl EngineManager {
                     file_roots: pending.file_roots,
                     allowed_ext_ids: pending.allowed_ext_ids,
                     allow_extension_pages: false,
-                    isolated: false,
+                    isolated: opener_isolated,
                     is_popup: false,
                     preview: None,
                     #[cfg(target_os = "linux")]
@@ -532,7 +538,7 @@ impl EngineManager {
                     download_gen: pending.download_gen,
                     prior_download_gens: Vec::new(),
                     download_alive: pending.download_alive,
-                    context: ContextKind::Default,
+                    context: opener_context,
                     last_loading: false,
                     generation: 0,
                     deferred_initial: pending.deferred_initial,

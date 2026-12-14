@@ -1,5 +1,64 @@
 [
   {
+    "version": "2.66.0",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.66.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出零 WebView 原生 Metal 3 / 动态 MetalFX / Apple Silicon Memoryless TBDR 120Hz 3D 场景引擎（`FabushiNative3DEngine` / `Native3DStageEngine`）：彻底绕过 WebView、JavaScript、WebGL2 与 ANGLE 转译开销，基于单共享视口三缓冲 `32BGRA` `IOSurface` 零拷贝直通 GPUI `gpui::surface`（非活动卡片 0 字节 FBO 显存占用），在 Apple Silicon 上启用 `MTLStorageModeMemoryless` `Depth32Float` 片上 Tile-SRAM 深度缓冲、动态 `dlopen` 硬件 `MTLFXTemporalScaler`（`0.67x -> 1.0x` 时域超分）、GPU Compute Gribb-Hartmann 视锥剔除与三档距离 LOD 间接绘制、`RGBA16Float` HDR 后置半分辨率多级 Mip 水面反射（零中段 TBDR 刷写）、1/4 分辨率乒乓时域体积云、Dual-Kawase 泛光金字塔与 ACES 电影级色调映射，支持 6DoF `WASD`/`QE`/`Shift` 自由飞行、`B` 大翻转、`C` 登上新干线与 `1..9` 书签跳转（Linux/Windows 自动切换至 `16x16` 分块光栅化池化 `RenderImage` 后端）。",
+            "新增 `.fbscene` v1 64 字节对齐零拷贝二进制 3D 场景格式与 AOT 烘焙管线（`fabushi_harness::native_scene`，`#![forbid(unsafe_code)]`，魔数 `FBSCN001`）：支持 64B/4096B/16384B UMA 页对齐切片直接映射 Metal `newBufferWithBytesNoCopy`、32 字节紧凑顶点（八面体法线 + FP16 UV）与 64 字节 `3x4` 实例化批次、SHA-256 载荷校验、零堆分配 `O(1)` 空间哈希最近 4 光源网格（`SpatialLightGrid`）、`C^1` Catmull-Rom + 最短弧四元数导览样条（`CameraTourSpline`）以及 `~/.fabushi/cache/native_scenes/` 原子缓存。",
+            "引入硬件 `AVFoundation` / `VideoToolbox` 零 3D GPU 孪生视频流与 `Δpose = 0` VSync 原子姿态交接控制器（`FabushiVideoTwinPlayer` / `VideoTwinHandoffController`）：快速连刷（`< 55 ms`）期间由独立硬件媒体解码引擎输出 `32BGRA` `IOSurface`（保持 3D 渲染管线 0% 持续空转），驻留稳定或接收到任意指针/滚轮/键盘交互信号时在同一 VSync 边界以零位移、零旋转、零 FOV 偏差（`Δpos = 0`、`Δquat = 0`、`Δfov = 0`）无感切换至原生实时 3D 交互轨道。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "升级桌面端 120Hz ProMotion 4 槽位方向性预热滑卡池与毫秒级零争抢冻结架构（`MacSceneDeck` / `ScenesWorkspace`）：活跃池容量由 3 槽扩展至 4 槽 `[N-1, N, N+1, N+2]`（回环滑动零 `WKWebView` 销毁重建），热晋升卡片在 `40 ms` 后立即启动串行级联预热（`N+dir` 首帧就绪并自暂停至 0% GPU 后自动级联预热 `N+2*dir`，杜绝双后台并发编译着色器），划出卡片在第 0 毫秒立即冻结 `rAF`/WebGL/WebAudio 释放 100% GPU 预算；macOS 启用 `kCAFilterTrilinear` 硬件三线性缩放、高响应弹簧曲线（`stiffness=460, damping=40, 195ms`）与 `CAFrameRateRangeMake(60, 120, 120)` 满血高刷，并在跨页冷跳时即时提取经 Ed25519 验签的 `.fapp` 封面直推硬件 `coverLayer`。",
+            "WebGL2 性能治理器升级至 v3（`webgl-gov-v3-tbdr-120hz`）并扩展双向 `[N-1, N, N+1, N+2]` AOT 预水合：修复 `2x2` 启动占位及方形空纹理漏网导致的 `RGBA32F -> RGBA16F` 降级盲区（精准豁免 `1D` 查找表与 CPU `Float32Array` 数据上传），新增大尺寸 Canvas2D（`>= 512x384`）动态 WebGL 纹理上传与 Mipmap `160 ms` 合并节流器、`extreme` 档位离屏反射/镜面辅助 FBO `0.5x` 双向同步缩放，以及支持 `0..<N` 与 `1..<=N` 双循环形态的 `optimizeFragmentGlsl` v3 安全步数收敛。",
+            "对旗舰场景《世界切片 XXL · 大翻转十六国》（`world-slices-xxl.fapp`）及全部 106 款内置 3D 游戏/场景包完成深度源码级 60–120 FPS 性能优化与全量封面标准化：消除新干线外景 20 FPS 掉帧根因（节流每帧 `1536x1152` Canvas2D 7.08 MB 纹理重传、外景 100% 剔除平面镜第二遍全场景渲染并在车厢内降采样至 `448x288`、新增世界空间相干的时域阴影贴图缓存、锁定实时 `RGBA16F` 半精度 HDR 帧缓冲与能量补偿体积云/SSR/SSAO+Bloom 着色器），全量清理 106 款 `.fapp` 硬编码 `preserveDrawingBuffer: true` 与 `4096/8192` 超大实时阴影贴图，补齐 106/106 高清主题封面并通过 `438/438` JS 语法校验与 `fabushi-official-v1` Ed25519 重签名。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复内置 3D 场景包中 3 处上游历史 JavaScript 语法缺陷（`lanternfall.fapp`、`tokyo-qwen4-l.fapp` 行首 BOM 转义与 `taj-mahal-ergo-v1.fapp` 十六进制字面量拼写错误），并修复 Linux / Windows 从 CEF 卡片滑入原生 3D `.fbscene` 世界时后台未挂载 `CefEngineSurface` 抢占 GPUI 键盘焦点导致 `WASD`/`QE`/`B`/`C`/`T` 快捷键失效的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced Fabushi's Zero-WebView Native Metal 3 / Dynamic MetalFX / Apple Silicon Memoryless TBDR 120Hz 3D Engine (`FabushiNative3DEngine` / `Native3DStageEngine`): bypasses WebView, JavaScript, WebGL2, and ANGLE translation overhead via a single shared viewport backed by a triple-buffered 256B-aligned `32BGRA` `IOSurface` pool zero-copy bridged into GPUI `gpui::surface` (`0 bytes` of FBO VRAM held by inactive cards), featuring Apple Silicon `MTLStorageModeMemoryless` `Depth32Float` Tile-SRAM depth, runtime `dlopen`-loaded hardware `MTLFXTemporalScaler` (`0.67x -> 1.0x`), GPU Compute Gribb-Hartmann frustum culling with 3-tier distance LOD indirect draws, `RGBA16Float` HDR post-pass half-res mipmapped water SSR (zero mid-pass TBDR flushes), quarter-res ping-pong temporal volumetric clouds, Dual-Kawase bloom pyramid, Narkowicz ACES filmic tonemapping, and full 6DoF `WASD`/`QE`/`Shift`, `B` Great-Turn, `C` Bullet-Train mount, and `1..9` bookmark controls (with pooled `16x16` tile-binned `RenderImage` rasterization on Linux and Windows).",
+            "Added the 64-byte-aligned zero-copy `.fbscene` v1 binary 3D scene format and AOT baker (`fabushi_harness::native_scene`, `#![forbid(unsafe_code)]`, magic `FBSCN001`): provides 64B/4096B/16384B UMA-page-aligned slices ready for Metal `newBufferWithBytesNoCopy`, 32-byte octahedral-normal/FP16-UV vertices, 64-byte `3x4` instance records, SHA-256 payload verification, a zero-heap-allocation `O(1)` `SpatialLightGrid` nearest-4-light hash grid, `C^1` Catmull-Rom + shortest-arc quaternion `CameraTourSpline`, and atomic `~/.fabushi/cache/native_scenes/` persistence.",
+            "Added the zero-3D-GPU hardware `AVFoundation` / `VideoToolbox` `32BGRA` `IOSurface` Twin Host & `Δpose = 0` VSync Atomic Pose Handoff Controller (`FabushiVideoTwinPlayer` / `VideoTwinHandoffController`): streams zero-copy hardware-decoded frames at `0%` continuous 3D GPU spin during `< 55 ms` rapid swipe flicks, then cuts over atomically on VSync to live interactive Native 3D (`Δpos = 0`, `Δquat = 0`, `Δfov = 0`) upon card settle or immediate pointer, wheel, or keyboard input."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Upgraded the desktop Swipe Feed to a 4-slot `[N-1, N, N+1, N+2]` 120Hz ProMotion directional deck with `40 ms` warm-promotion cascade and millisecond-0 outgoing freeze (`MacSceneDeck` / `ScenesWorkspace`): retains 4 live slots without destroying WebViews on loopback swipes, triggers staggered 1-at-a-time background prewarming `40 ms` after warm promotion (`N+dir` renders frame 1, pauses to `0%` GPU, and cascades to `N+2*dir`), freezes outgoing `rAF`/WebGL/WebAudio at millisecond 0 before spring animation, enables macOS `kCAFilterTrilinear` upscaling + `CASpringAnimation` (`460/40/1.0`, `195 ms`) + `CAFrameRateRangeMake(60, 120, 120)`, and extracts Ed25519-verified `.fapp` cover bytes mid-glide on cold jumps.",
+            "Upgraded the WebGL2 Governor to v3 (`webgl-gov-v3-tbdr-120hz`) with bidirectional `[N-1, N, N+1, N+2]` AOT pre-hydration and `< 0.1 ms` non-clobbering RAM poster seeding: closes the `2x2` boot-stub and square `RGBA32F -> RGBA16F` color FBO downgrade blind spot (preserving `1D` LUTs and CPU `Float32Array` uploads), coalesces large (`>= 512x384`) Canvas2D texture uploads and mipmaps to `>= 160 ms`, downscales `extreme`-mode auxiliary reflection/mirror FBOs by `0.5x` with synced depth/viewport parity, and extends `optimizeFragmentGlsl` v3 across both `0..<N` and `1..<=N` raymarch/AO loops.",
+            "Completed a surgical 60–120 FPS source overhaul of `world-slices-xxl.fapp` and all 106 bundled 3D `.fapp` games (`scripts/optimize_3d_games_v266.py`): eliminated the 20 FPS bullet-train bottleneck (throttling per-frame `1536x1152` 7.08 MB Canvas2D uploads, culling the 2nd full-world planar mirror pass 100% on exterior views and downsizing interior mirror FBOs to `448x288`, adding world-space-coherent temporal shadow caching, pinning live HDR render targets to `RGBA16F`, and applying energy-compensated cloud/SSR/SSAO+Bloom shaders), stripped hardcoded `preserveDrawingBuffer: true` and `4096/8192` live shadow maps fleet-wide, embedded deterministic `480x270` covers across all 106/106 `.fapp` bundles, verified `438/438` JS units via `node --check`, and re-signed with `fabushi-official-v1`."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Healed 3 upstream JavaScript `SyntaxError`s across bundled 3D `.fapp` packages (`lanternfall.fapp`, `tokyo-qwen4-l.fapp` stray line-leading BOM escapes, and `taj-mahal-ergo-v1.fapp` hex literal typo) and fixed a Linux/Windows focus-steal bug where an unmounted `CefEngineSurface` could capture GPUI keyboard focus away from Native 3D `.fbscene` worlds."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.65.4",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.4",

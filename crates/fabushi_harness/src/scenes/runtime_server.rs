@@ -439,6 +439,25 @@ impl LocalSceneRuntimeServer {
         self.state.ram_store.hydrate_remote_fapp(req).await
     }
 
+    pub async fn hydrate_bidirectional_window(
+        &self,
+        feed_requests: Vec<RemoteFappMountRequest>,
+        active_idx: usize,
+        swipe_dir: i8,
+    ) -> Vec<Result<RamMountedAppSummary, String>> {
+        self.state
+            .ram_store
+            .hydrate_bidirectional_window(feed_requests, active_idx, swipe_dir)
+            .await
+    }
+
+    pub fn set_feed_sequence(&self, app_ids: &[&str]) { self.state.ram_store.set_feed_sequence(app_ids); }
+    pub fn prewarm_bidirectional_window(&self, active_app_id: &str, swipe_dir: i8) -> Vec<String> {
+        super::ram_stream_hydrate::resolve_and_prewarm_bidirectional_window(
+            &self.state, active_app_id, swipe_dir, true,
+        )
+    }
+
     pub fn set_ram_pinned_apps(&self, app_ids: &[&str]) {
         self.state.ram_store.set_pinned_apps(app_ids);
         for id in app_ids {
@@ -446,6 +465,8 @@ impl LocalSceneRuntimeServer {
         }
     }
 
+    pub fn set_poster_cache(&self, cache: Option<Arc<super::poster_cache::ScenePosterCache>>) { self.state.ram_store.set_poster_cache(cache); }
+    pub fn poster_cache(&self) -> Option<Arc<super::poster_cache::ScenePosterCache>> { self.state.ram_store.poster_cache() }
     pub fn set_remote_fapp_archive_fetcher(&self, fetcher: Option<RemoteFappArchiveFetcher>) { self.state.ram_store.set_archive_fetcher(fetcher); }
     pub fn set_scene_disk_cache(&self, cache: Option<SceneDiskCache>) { self.state.ram_store.set_disk_cache(cache); }
     pub fn set_ram_verification_policy(&self, policy: FappVerificationPolicy) { self.state.ram_store.set_verification_policy(policy); }

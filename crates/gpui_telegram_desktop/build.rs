@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/macos_keep_awake.m");
     println!("cargo:rerun-if-changed=native/macos_scene_deck.m");
     println!("cargo:rerun-if-changed=native/macos_file_dialog.m");
+    println!("cargo:rerun-if-changed=native/macos_native_3d_engine.m");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         #[cfg(target_os = "macos")]
@@ -22,12 +23,17 @@ fn main() {
                 .file("native/macos_keep_awake.m")
                 .file("native/macos_scene_deck.m")
                 .file("native/macos_file_dialog.m")
+                .file("native/macos_native_3d_engine.m")
                 .flag("-fobjc-arc")
                 .flag("-Wno-deprecated-declarations")
                 .compile("fabushi_macos_permission_hud");
 
             println!("cargo:rustc-link-lib=framework=AppKit");
             println!("cargo:rustc-link-lib=framework=AVFoundation");
+            println!("cargo:rustc-link-lib=framework=CoreMedia");
+            println!("cargo:rustc-link-lib=framework=CoreVideo");
+            println!("cargo:rustc-link-lib=framework=IOSurface");
+            println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=Speech");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");

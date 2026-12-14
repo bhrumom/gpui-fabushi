@@ -26,6 +26,7 @@ pub mod mcp;
 pub mod memory;
 pub mod miniapp;
 pub mod moderation;
+pub mod native_scene;
 pub mod opencode_ops;
 pub mod point_and_chat;
 pub mod proactive;

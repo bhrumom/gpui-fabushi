@@ -340,3 +340,125 @@ fn pinned_active_and_next_slots_survive_stale_lru_eviction() {
     assert!(store.contains("io.fabushi.slot.incoming"), "incoming mount retained");
     assert!(!store.contains("io.fabushi.slot.stale"), "stale unpinned entry evicted smoothly");
 }
+
+#[tokio::test]
+async fn hydrate_bidirectional_window_mounts_four_neighbors_and_preseeds_poster_cache_ram() {
+    use crate::apps::interactive_spec::{InteractiveAssetKind, InteractivePluginSpec};
+
+    assert_eq!(bidirectional_neighbor_indices(6, 2, 1), vec![2, 3, 4, 1]);
+    assert_eq!(bidirectional_neighbor_indices(6, 0, 1), vec![0, 1, 2, 5]);
+    assert_eq!(bidirectional_neighbor_indices(6, 2, -1), vec![2, 1, 0, 3]);
+    assert_eq!(bidirectional_neighbor_indices(2, 1, 1), vec![1, 0]);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let poster_cache =
+        ScenePosterCache::new_at(tmp.path().join("posters"), 4 * 1024 * 1024, 8 * 1024 * 1024);
+    let (sk, vk) = generate_ed25519_keypair().expect("keypair");
+    let policy = FappVerificationPolicy::default().with_trusted_key("win-k1", vk);
+
+    let mut archives = std::collections::HashMap::new();
+    let mut requests = Vec::new();
+    for idx in 0..6usize {
+        let aid = format!("io.fabushi.window.slide-{idx}");
+        let mut m = FabushiAppManifestV1::default();
+        m.id = aid.clone();
+        m.slug = format!("slide-{idx}");
+        m.name = format!("Window Slide {idx}");
+        m.version = "1.0.0".into();
+        m.category = if idx == 3 { "game".into() } else { "entertainment".into() };
+        m.author = AppAuthorSpec { name: "Fabushi".into(), ..Default::default() };
+        m.trust_tier = AppTrustTier::Verified;
+        m.platforms = vec![AppPlatform::Desktop];
+        m.entry = AppEntrypointsSpec {
+            web_dir: Some("ui/web".into()),
+            web_index: Some("ui/web/index.html".into()),
+            ..Default::default()
+        };
+        m.interactive = Some(InteractivePluginSpec {
+            asset_kind: if idx == 3 { InteractiveAssetKind::Game3d } else { InteractiveAssetKind::Scene3d },
+            cover_asset: Some("assets/cover.png".into()),
+            ..Default::default()
+        });
+        let mut b = FappPackageBuilder::new(m).unwrap();
+        b.add_file(
+            "ui/web/index.html",
+            format!("<!doctype html><html><body><canvas></canvas><script>const W={idx};</script></body></html>").into_bytes(),
+        )
+        .unwrap();
+        b.add_file("assets/cover.png", format!("PNG_COVER_{idx}").into_bytes())
+            .unwrap();
+        let raw = b.build_signed(&sk, "win-k1").unwrap();
+        let sha = sha256_hex(&raw);
+        archives.insert(aid.clone(), (raw.clone(), sha.clone()));
+        requests.push((aid, sha, raw.len() as u64));
+    }
+
+    // Pre-populate a live captured poster for slide-2 to verify static cover NEVER clobbers it!
+    poster_cache.put_poster_jpeg(
+        &ScenePosterCache::fapp_poster_key("io.fabushi.window.slide-2", "1.0.0"),
+        b"CAPTURED_JPEG_2".to_vec(),
+    );
+
+    let archives = Arc::new(archives);
+    let archive_fetcher: RemoteFappArchiveFetcher = Arc::new(move |aid, _ver| {
+        let map = Arc::clone(&archives);
+        Box::pin(async move {
+            Ok(map.get(&aid).map(|(bytes, sha)| RamFetchedFappArchive {
+                bytes: bytes.clone(),
+                sha256: Some(sha.clone()),
+                etag: None,
+            }))
+        })
+    });
+
+    let store = Arc::new(RamFappMountStore::default());
+    store.set_poster_cache(Some(Arc::clone(&poster_cache)));
+    let mount_reqs: Vec<RemoteFappMountRequest> = requests
+        .iter()
+        .map(|(aid, sha, sz)| RemoteFappMountRequest {
+            app_id: aid.clone(),
+            version: "1.0.0".into(),
+            slug: aid.clone(),
+            package_sha256: sha.clone(),
+            file_count: Some(2),
+            archive_size_bytes: Some(*sz),
+            manifest: None,
+            interactive: None,
+            category: None,
+            verification_policy: policy.clone(),
+            archive_fetcher: Some(Arc::clone(&archive_fetcher)),
+            stream_fetcher: None,
+            disk_cache: None,
+        })
+        .collect();
+
+    // Active N = 2, forward swipe_dir = 1 -> bidirectional window [N-1, N, N+1, N+2] = {1, 2, 3, 4}
+    let outcomes = store.hydrate_bidirectional_window(mount_reqs, 2, 1).await;
+    assert_eq!(outcomes.len(), BIDIRECTIONAL_PREHYDRATE_WINDOW);
+    assert!(outcomes.iter().all(Result::is_ok));
+
+    for idx in [1usize, 2, 3, 4] {
+        let aid = format!("io.fabushi.window.slide-{idx}");
+        assert!(store.contains(&aid), "neighbor {aid} must be mounted in RAM");
+        assert!(store.pinned_apps().contains(&aid), "neighbor {aid} must be pinned");
+    }
+    assert!(!store.contains("io.fabushi.window.slide-0"));
+    assert!(!store.contains("io.fabushi.window.slide-5"));
+
+    // Captured poster on slide-2 preserved; embedded covers on slides 1, 3 (plus game key!), 4 seeded in RAM!
+    assert_eq!(
+        poster_cache.get_ram(&ScenePosterCache::fapp_poster_key("io.fabushi.window.slide-2", "1.0.0")).unwrap().as_slice(),
+        b"CAPTURED_JPEG_2"
+    );
+    for idx in [1usize, 3, 4] {
+        let key = ScenePosterCache::fapp_poster_key(&format!("io.fabushi.window.slide-{idx}"), "1.0.0");
+        assert_eq!(
+            poster_cache.get_ram(&key).expect("cover pre-seeded in RAM").as_slice(),
+            format!("PNG_COVER_{idx}").as_bytes()
+        );
+    }
+    assert_eq!(
+        poster_cache.get_ram(&ScenePosterCache::game_poster_key("io.fabushi.window.slide-3")).unwrap().as_slice(),
+        b"PNG_COVER_3"
+    );
+}

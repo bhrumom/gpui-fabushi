@@ -1,5 +1,6 @@
-//! Single-RTT multi-file `.fapp` ZIP hydration, persistent disk-cache lookup, and singleflight
-//! bulk archive upgrade for [`super::ram_stream::RamFappMountStore`].
+//! Single-RTT multi-file `.fapp` ZIP hydration, persistent disk-cache lookup, bidirectional
+//! `[N-1, N, N+1, N+2]` AOT neighbor pre-hydration, and `ScenePosterCache` RAM cover pre-seeding
+//! for [`super::ram_stream::RamFappMountStore`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,6 +10,7 @@ use std::sync::atomic::Ordering;
 use axum::body::Bytes;
 
 use crate::apps::infer_mime_type;
+use crate::apps::installer::InstalledAppStatus;
 use crate::apps::interactive_spec::InteractivePluginSpec;
 use crate::apps::manifest::{FABUSHI_FAPP_MIME_TYPE, FabushiAppManifestV1, is_valid_app_id};
 use crate::apps::package::{
@@ -16,13 +18,49 @@ use crate::apps::package::{
 };
 
 use super::disk_cache::{SceneDiskCache, SceneDiskCacheKey};
+use super::fapp_serve::{resolve_effective_fapp_playback, resolve_fapp_asset_with_fallback};
+use super::poster_cache::{MAX_POSTER_ENTRY_BYTES, ScenePosterCache};
 use super::ram_stream::{
     RamFappMountStore, RamMountedApp, RamMountedAppSummary, RamMountedAsset, RamStreamMountSpec,
-    RemoteStreamAssetFetcher,
+    RemoteStreamAssetFetcher, schedule_aot_batch, schedule_ram_app_aot_preprepare,
 };
 
 /// Maximum compressed `.fapp` archive size eligible for single-RTT bulk ZIP RAM mount (16 MiB).
 pub const MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+/// Bidirectional AOT pre-hydration neighbor window size (`[N-1, N, N+1, N+2]`).
+pub const BIDIRECTIONAL_PREHYDRATE_WINDOW: usize = 4;
+
+/// Computes up to [`BIDIRECTIONAL_PREHYDRATE_WINDOW`] deduplicated feed indices covering
+/// bidirectional neighbors `[N-1, N, N+1, N+2]` (ordered by directional urgency
+/// `[N, N + dir, N + 2*dir, N - dir]`, wrapping modulo `len`).
+pub fn bidirectional_neighbor_indices(len: usize, active_idx: usize, swipe_dir: i8) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let cur = active_idx.min(len - 1) as isize;
+    let n = len as isize;
+    let sign: isize = if swipe_dir < 0 { -1 } else { 1 };
+    let mut out = Vec::with_capacity(len.min(BIDIRECTIONAL_PREHYDRATE_WINDOW));
+    for off in [0isize, sign, sign * 2, -sign] {
+        let idx = (((cur + off) % n) + n) as usize % len;
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+/// Selects up to [`BIDIRECTIONAL_PREHYDRATE_WINDOW`] items from `items` covering `[N-1, N, N+1, N+2]`.
+pub fn select_bidirectional_window<T: Clone>(
+    items: &[T],
+    active_idx: usize,
+    swipe_dir: i8,
+) -> Vec<T> {
+    bidirectional_neighbor_indices(items.len(), active_idx, swipe_dir)
+        .into_iter()
+        .filter_map(|idx| items.get(idx).cloned())
+        .collect()
+}
 
 /// Complete `.fapp` ZIP archive payload returned by a single-RTT package download callback.
 #[derive(Debug, Clone)]
@@ -120,10 +158,40 @@ fn persist_archive_to_disk_background(
     );
 }
 
+pub(super) fn seed_poster_bytes_into_cache(
+    cache: &ScenePosterCache,
+    app_id: &str,
+    version: &str,
+    is_game: bool,
+    raw_bytes: &[u8],
+) -> bool {
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_POSTER_ENTRY_BYTES {
+        return false;
+    }
+    let fapp_key = ScenePosterCache::fapp_poster_key(app_id, version);
+    let game_key = is_game.then(|| ScenePosterCache::game_poster_key(app_id));
+    let need_fapp = !cache.has_ram(&fapp_key);
+    let need_game = game_key.as_ref().is_some_and(|gk| !cache.has_ram(gk));
+    if !need_fapp && !need_game {
+        return false;
+    }
+    let shared = Arc::new(raw_bytes.to_vec());
+    let mut seeded = false;
+    if need_fapp {
+        seeded |= cache.seed_ram_shared_if_absent(&fapp_key, &shared);
+    }
+    if let Some(gk) = game_key
+        && need_game
+    {
+        seeded |= cache.seed_ram_shared_if_absent(&gk, &shared);
+    }
+    seeded
+}
+
 impl RamMountedApp {
     /// Singleflight single-RTT archive upgrade: on the first sub-asset miss of a streamed app,
     /// loads the `.fapp` ZIP from disk cache or in 1 HTTP request, unpacks & verifies all files
-    /// in `spawn_blocking`, and mounts them all at once (eliminating up to 195 sequential RTTs).
+    /// in `spawn_blocking`, mounts them all at once, and pre-seeds `ScenePosterCache` RAM LRU.
     pub(super) async fn try_bulk_upgrade_from_archive(&self, store: &RamFappMountStore) -> bool {
         if self.archive_upgrade_attempted.load(Ordering::Acquire) {
             return false;
@@ -191,6 +259,12 @@ impl RamMountedApp {
             if !verified.manifest.id.eq_ignore_ascii_case(&expected_app_id) {
                 return Err("archive manifest id mismatch".to_string());
             }
+            let cover_rel = verified
+                .manifest
+                .interactive
+                .as_ref()
+                .and_then(|i| i.cover_asset.clone())
+                .or_else(|| verified.manifest.icon.clone());
             let mut extracted = Vec::with_capacity(verified.files.len());
             for (rel, bytes) in verified.files {
                 let sha = verified
@@ -209,14 +283,15 @@ impl RamMountedApp {
                     },
                 ));
             }
-            Ok::<(String, Vec<(String, RamMountedAsset)>), String>((
+            Ok::<(String, Option<String>, Vec<(String, RamMountedAsset)>), String>((
                 verified.package_sha256,
+                cover_rel,
                 extracted,
             ))
         })
         .await;
 
-        let Ok(Ok((pkg_sha, extracted))) = unpacked else {
+        let Ok(Ok((pkg_sha, cover_rel, extracted))) = unpacked else {
             return false;
         };
 
@@ -233,6 +308,7 @@ impl RamMountedApp {
             self.total_bytes.fetch_add(net_delta, Ordering::Relaxed);
             store.account_growth(&self.app_id, net_delta);
         }
+        store.seed_poster_from_ram_app(self, cover_rel.as_deref());
         if let (Some(cache), Some(archive_bytes)) = (&disk_cache, bytes_for_cache) {
             persist_archive_to_disk_background(
                 cache,
@@ -248,6 +324,45 @@ impl RamMountedApp {
 }
 
 impl RamFappMountStore {
+    /// Pre-seeds `ScenePosterCache` RAM LRU from `app`'s embedded `.fapp` cover asset
+    /// (`manifest.interactive.coverAsset` / `manifest.icon`) when no captured poster exists yet.
+    pub(super) fn seed_poster_from_ram_app(
+        &self,
+        app: &RamMountedApp,
+        fallback_cover_rel: Option<&str>,
+    ) -> bool {
+        let Some(cache) = self.poster_cache() else {
+            return false;
+        };
+        let Some(rel) = app
+            .cover_rel_path()
+            .or_else(|| fallback_cover_rel.map(str::trim).filter(|s| !s.is_empty()))
+        else {
+            return false;
+        };
+        let Some(asset) = app.resolve_local_asset(rel) else {
+            return false;
+        };
+        seed_poster_bytes_into_cache(
+            &cache,
+            &app.app_id,
+            &app.version,
+            app.is_playable_game(),
+            &asset.bytes,
+        )
+    }
+
+    /// Resolves the `[N-1, N, N+1, N+2]` bidirectional neighbor app IDs around `active_app_id`
+    /// from the registered feed sequence.
+    pub fn bidirectional_neighbor_app_ids(&self, active_app_id: &str, swipe_dir: i8) -> Vec<String> {
+        let seq = self.feed_sequence();
+        let needle = active_app_id.trim();
+        let Some(active_idx) = seq.iter().position(|id| id.eq_ignore_ascii_case(needle)) else {
+            return Vec::new();
+        };
+        select_bidirectional_window(&seq, active_idx, swipe_dir)
+    }
+
     async fn try_fetch_and_mount_archive(
         self: &Arc<Self>,
         app_id: &str,
@@ -292,7 +407,48 @@ impl RamFappMountStore {
         Ok(Some(summary))
     }
 
-    /// Hydrates a remote `.fapp` into RAM using the fastest available path:
+    /// Background opportunistic hydrator for an unmounted neighbor `app_id` using `SceneDiskCache`
+    /// or `RemoteFappArchiveFetcher` (invoked during `[N-1, N, N+1, N+2]` AOT pre-hydration).
+    pub(super) async fn try_background_hydrate_by_id(self: &Arc<Self>, app_id: &str) -> bool {
+        let clean_id = app_id.trim();
+        if !is_valid_app_id(clean_id) {
+            return false;
+        }
+        if let Some(existing) = self.get(clean_id) {
+            self.seed_poster_from_ram_app(&existing, None);
+            return true;
+        }
+        let policy = self.verification_policy();
+        let disk_cache = self.disk_cache();
+        if let Some(ref cache) = disk_cache
+            && let Some(cached_bytes) = lookup_cached_archive(cache, clean_id, "", "").await
+            && self
+                .mount_ram_fapp_bytes_async(Some(clean_id.to_string()), cached_bytes, policy.clone())
+                .await
+                .is_ok()
+        {
+            return true;
+        }
+        if let Some(ref fetcher) = self.archive_fetcher()
+            && let Ok(Some(_)) = self
+                .try_fetch_and_mount_archive(
+                    clean_id,
+                    "",
+                    "",
+                    true,
+                    fetcher,
+                    policy,
+                    disk_cache.as_ref(),
+                )
+                .await
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Hydrates a remote `.fapp` into RAM using the fastest available path and pre-seeds
+    /// `ScenePosterCache` RAM LRU with embedded `manifest.interactive.coverAsset` bytes:
     /// 1. Existing matching RAM mount (`0 ms`).
     /// 2. Persistent bounded disk cache hit (`< 2 ms`, zero network RTTs).
     /// 3. Single-RTT `.fapp` ZIP download + `spawn_blocking` unpack for multi-file (`file_count > 1`)
@@ -314,6 +470,7 @@ impl RamFappMountStore {
                     .package_sha256
                     .eq_ignore_ascii_case(req.package_sha256.trim());
             if ver_ok && sha_ok {
+                self.seed_poster_from_ram_app(&existing, None);
                 self.notify_mounted(&existing);
                 return Ok(existing.summary());
             }
@@ -369,7 +526,7 @@ impl RamFappMountStore {
                 .as_ref()
                 .and_then(|m| m.entry.web_index.clone())
                 .unwrap_or_else(|| "ui/web/index.html".to_string());
-            return self.mount_ram_stream_index(RamStreamMountSpec {
+            let summary = self.mount_ram_stream_index(RamStreamMountSpec {
                 app_id: clean_id,
                 version: clean_ver,
                 slug: req.slug,
@@ -381,7 +538,20 @@ impl RamFappMountStore {
                 interactive: req.interactive,
                 category: req.category,
                 remote_fetcher: Some(stream_fetcher),
-            });
+            })?;
+            if let Some(mounted) = self.get(&summary.app_id)
+                && let Some(cover_rel) = mounted.cover_rel_path().map(str::to_string)
+                && self.poster_cache().is_some_and(|c| {
+                    !c.has_ram(&ScenePosterCache::fapp_poster_key(
+                        &mounted.app_id,
+                        &mounted.version,
+                    ))
+                })
+                && mounted.resolve_or_fetch_asset(&cover_rel, self).await.is_some()
+            {
+                self.seed_poster_from_ram_app(&mounted, None);
+            }
+            return Ok(summary);
         }
 
         if !archive_tried && let Some(ref fetcher) = archive_fetcher {
@@ -411,5 +581,207 @@ impl RamFappMountStore {
                 "failed hydrating remote `.fapp` `{clean_id}@{clean_ver}` via archive and stream paths"
             )),
         }
+    }
+
+    /// Hydrates and pins the 4-slot bidirectional neighbor window `[N-1, N, N+1, N+2]`
+    /// (ordered `[N, N + dir, N + 2*dir, N - dir]`) into RAM, pre-seeding `ScenePosterCache`
+    /// RAM LRU with embedded `.fapp` cover assets and triggering background AOT HTML pre-prepare.
+    pub async fn hydrate_bidirectional_window(
+        self: &Arc<Self>,
+        feed_requests: Vec<RemoteFappMountRequest>,
+        active_idx: usize,
+        swipe_dir: i8,
+    ) -> Vec<Result<RamMountedAppSummary, String>> {
+        if feed_requests.is_empty() {
+            return Vec::new();
+        }
+        let seq_ids: Vec<String> = feed_requests.iter().map(|r| r.app_id.clone()).collect();
+        let seq_refs: Vec<&str> = seq_ids.iter().map(String::as_str).collect();
+        self.set_feed_sequence(&seq_refs);
+
+        let indices = bidirectional_neighbor_indices(feed_requests.len(), active_idx, swipe_dir);
+        let pinned_ids: Vec<String> = indices
+            .iter()
+            .filter_map(|&i| feed_requests.get(i).map(|r| r.app_id.clone()))
+            .collect();
+        let pinned_refs: Vec<&str> = pinned_ids.iter().map(String::as_str).collect();
+        self.set_pinned_apps(&pinned_refs);
+
+        let mut indexed: Vec<Option<RemoteFappMountRequest>> =
+            feed_requests.into_iter().map(Some).collect();
+        let mut results = Vec::with_capacity(indices.len());
+        for idx in indices {
+            if let Some(req) = indexed.get_mut(idx).and_then(Option::take) {
+                results.push(self.hydrate_remote_fapp(req).await);
+            }
+        }
+        results
+    }
+}
+
+/// Resolves `[N-1, N, N+1, N+2]` around `active_app_id` (from `ram_store.feed_sequence()` or
+/// installed `.fapp` catalog) and schedules background AOT pre-hydration + cover poster seeding.
+pub(super) fn resolve_and_prewarm_bidirectional_window(
+    state: &Arc<super::runtime_server::RuntimeServerState>,
+    active_app_id: &str,
+    swipe_dir: i8,
+    include_active_aot: bool,
+) -> Vec<String> {
+    let mut window = state
+        .ram_store
+        .bidirectional_neighbor_app_ids(active_app_id, swipe_dir);
+    let from_feed_seq = !window.is_empty();
+    if window.is_empty()
+        && let Some(inst) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer))
+    {
+        let installed_ids: Vec<String> = inst
+            .list_installed()
+            .into_iter()
+            .filter(|r| r.status == InstalledAppStatus::Active)
+            .map(|r| r.app_id)
+            .collect();
+        if let Some(idx) = installed_ids
+            .iter()
+            .position(|id| id.eq_ignore_ascii_case(active_app_id.trim()))
+        {
+            window = select_bidirectional_window(&installed_ids, idx, swipe_dir);
+        }
+    }
+    if window.is_empty() {
+        let trimmed = active_app_id.trim();
+        if !trimmed.is_empty() {
+            window.push(trimmed.to_string());
+        }
+    }
+    if from_feed_seq {
+        let refs: Vec<&str> = window.iter().map(String::as_str).collect();
+        state.ram_store.set_pinned_apps(&refs);
+    }
+    for id in &window {
+        if include_active_aot || !id.eq_ignore_ascii_case(active_app_id.trim()) {
+            schedule_fapp_aot_preprepare(Arc::clone(state), id);
+        }
+    }
+    window
+}
+
+/// Schedules a low-priority background AOT pre-prepare + `ScenePosterCache` cover pre-seed for a
+/// RAM-mounted, installed, or disk/archive-hydratable `.fapp`.
+pub(super) fn schedule_fapp_aot_preprepare(
+    state: Arc<super::runtime_server::RuntimeServerState>,
+    app_id: &str,
+) {
+    if !state.is_aot_preprepare_enabled() {
+        return;
+    }
+    if let Some(ram_app) = state.ram_store.get(app_id) {
+        schedule_ram_app_aot_preprepare(state, ram_app);
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let installer = state
+        .fapp_host
+        .read()
+        .as_ref()
+        .map(|h| Arc::clone(&h.installer));
+    if let Some(inst) = installer
+        && let Some(rec) = inst.get_installed_arc(app_id)
+    {
+        let web_index = rec
+            .manifest
+            .entry
+            .web_index
+            .as_deref()
+            .unwrap_or("ui/web/index.html")
+            .to_string();
+        let cover_rel = rec
+            .manifest
+            .interactive
+            .as_ref()
+            .and_then(|i| i.cover_asset.as_deref())
+            .or(rec.manifest.icon.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let poster_cache = state.ram_store.poster_cache();
+        let rec_bg = Arc::clone(&rec);
+        let state_track = Arc::clone(&state);
+        state.aot_active_count.fetch_add(1, Ordering::AcqRel);
+        handle.spawn(async move {
+            struct ActiveGuard(Arc<super::runtime_server::RuntimeServerState>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    if self.0.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.0.aot_idle_notify.notify_waiters();
+                    }
+                }
+            }
+            let _active = ActiveGuard(state_track);
+            let Ok(Ok(asset)) = tokio::task::spawn_blocking(move || {
+                if let (Some(pc), Some(rel)) = (poster_cache, cover_rel) {
+                    let is_game = rec_bg.manifest.category.eq_ignore_ascii_case("game")
+                        || rec_bg
+                            .manifest
+                            .interactive
+                            .as_ref()
+                            .is_some_and(|i| i.asset_kind.is_game());
+                    let fapp_key =
+                        ScenePosterCache::fapp_poster_key(&rec_bg.app_id, &rec_bg.manifest.version);
+                    if !pc.has_ram(&fapp_key)
+                        && let Ok(cover_asset) =
+                            resolve_fapp_asset_with_fallback(&inst, &rec_bg, &rel)
+                    {
+                        seed_poster_bytes_into_cache(
+                            &pc,
+                            &rec_bg.app_id,
+                            &rec_bg.manifest.version,
+                            is_game,
+                            &cover_asset.to_shared_bytes(),
+                        );
+                    }
+                }
+                inst.resolve_verified_asset_arc(&rec_bg.app_id, &web_index)
+            })
+            .await
+            else {
+                return;
+            };
+            let (interaction, autoplay_tour) =
+                resolve_effective_fapp_playback(&rec.manifest, None, None);
+            schedule_aot_batch(
+                state,
+                super::fapp_serve::HtmlCapabilitySource::Installed(Arc::clone(&rec)),
+                rec.active_slot.dir_name(),
+                rec.app_id.clone(),
+                rec.manifest.slug.clone(),
+                asset.sha256.clone(),
+                asset.to_shared_bytes(),
+                interaction,
+                autoplay_tour,
+            );
+        });
+        return;
+    }
+
+    if state.ram_store.disk_cache().is_some() || state.ram_store.archive_fetcher().is_some() {
+        let aid = app_id.trim().to_string();
+        if aid.is_empty() {
+            return;
+        }
+        state.aot_active_count.fetch_add(1, Ordering::AcqRel);
+        handle.spawn(async move {
+            struct HydrateActiveGuard(Arc<super::runtime_server::RuntimeServerState>);
+            impl Drop for HydrateActiveGuard {
+                fn drop(&mut self) {
+                    if self.0.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.0.aot_idle_notify.notify_waiters();
+                    }
+                }
+            }
+            let _guard = HydrateActiveGuard(Arc::clone(&state));
+            let _ = state.ram_store.try_background_hydrate_by_id(&aid).await;
+        });
     }
 }

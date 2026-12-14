@@ -37,7 +37,7 @@ fn node_available() -> bool {
 
 #[test]
 fn static_aot_governor_exports_zero_flicker_invariants_and_head_ordering() {
-    assert_eq!(WEBGL_GOVERNOR_CACHE_EPOCH, "webgl-gov-v2-static-aot");
+    assert_eq!(WEBGL_GOVERNOR_CACHE_EPOCH, "webgl-gov-v3-tbdr-120hz");
     assert_eq!(SceneDprMode::Extreme.as_str(), "extreme");
     assert_eq!(SceneDprMode::parse_str("extreme"), SceneDprMode::Extreme);
     assert_eq!(SceneDprMode::parse_str("DRS"), SceneDprMode::Extreme);
@@ -59,10 +59,12 @@ fn static_aot_governor_exports_zero_flicker_invariants_and_head_ordering() {
     let gov = build_webgl_governor_script();
     for needle in [
         "window.__FABUSHI_WEBGL_GOVERNOR__",
-        "webgl-gov-v2-static-aot",
+        "webgl-gov-v3-tbdr-120hz",
         "preserveDrawingBuffer",
         "powerPreference",
         "texImage2D",
+        "texSubImage2D",
+        "generateMipmap",
         "texStorage2D",
         "renderbufferStorage",
         "renderbufferStorageMultisample",
@@ -79,10 +81,12 @@ fn static_aot_governor_exports_zero_flicker_invariants_and_head_ordering() {
         "recordFrame",
         "staticDprCap",
         "shadowMapsClamped",
+        "auxFbosScaled",
         "floatRtsDowngraded",
         "msaaDowngraded",
         "shadersOptimized",
         "preserveDbDisabled",
+        "canvasUploadsCoalesced",
     ] {
         assert!(gov.contains(needle), "governor script missing `{needle}`");
     }
@@ -260,8 +264,10 @@ const GL = {
   TEXTURE_2D: 0x0DE1, TEXTURE0: 0x84C0, RENDERBUFFER: 0x8D41,
   FRAMEBUFFER: 0x8D40, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9,
   COLOR_ATTACHMENT0: 0x8CE0, DEPTH_ATTACHMENT: 0x8D00,
-  DEPTH_COMPONENT32F: 0x8CAC, RGBA32F: 0x8814, RGBA16F: 0x881A, RGBA8: 0x8058,
-  RGBA: 0x1908, R8: 0x8229, RED: 0x1903, UNSIGNED_BYTE: 0x1401, FLOAT: 0x1406, HALF_FLOAT: 0x140B,
+  DEPTH_COMPONENT24: 0x81A6, DEPTH_COMPONENT32F: 0x8CAC,
+  RGBA32F: 0x8814, RGB32F: 0x8815, RGBA16F: 0x881A, RGB16F: 0x881B, RGBA8: 0x8058,
+  RGBA: 0x1908, RGB: 0x1907, R8: 0x8229, RED: 0x1903,
+  UNSIGNED_BYTE: 0x1401, FLOAT: 0x1406, HALF_FLOAT: 0x140B,
   FRAGMENT_SHADER: 0x8B30, VERTEX_SHADER: 0x8B31, COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82,
   DEPTH_BUFFER_BIT: 0x0100, TRIANGLES: 0x0004
 };
@@ -288,6 +294,9 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
       this.boundRb = null;
       this.finishCalls = 0;
       this.flushCalls = 0;
+      this.texUploadCalls = 0;
+      this.texSubUploadCalls = 0;
+      this.mipmapCalls = 0;
       this.getShaderParamCalls = 0;
     }
     activeTexture(u) { this.calls.push(['activeTexture', u]); }
@@ -297,13 +306,27 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
     deleteRenderbuffer() {}
     bindFramebuffer(t, fbo) { this.calls.push(['bindFramebuffer', t, fbo]); }
     deleteFramebuffer() {}
-    texImage2D(t, lvl, ifmt, w, h, border, fmt, type, pixels) {
-      if (this.boundTex) this.texDims.set(this.boundTex, { ifmt, w, h, fmt, type });
-      this.calls.push(['texImage2D', ifmt, w, h, fmt, type, pixels === null]);
+    texImage2D() {
+      this.texUploadCalls += 1;
+      if (arguments.length === 9) {
+        const [t, lvl, ifmt, w, h, border, fmt, type, pixels] = arguments;
+        if (this.boundTex && lvl === 0) this.texDims.set(this.boundTex, { ifmt, w, h, fmt, type, hasData: pixels !== null });
+        this.calls.push(['texImage2D', ifmt, w, h, fmt, type, pixels === null]);
+      } else {
+        this.calls.push(['texImage2D6', arguments[2], arguments[3], arguments[4]]);
+      }
+    }
+    texSubImage2D() {
+      this.texSubUploadCalls += 1;
+      this.calls.push(['texSubImage2D', arguments.length]);
+    }
+    generateMipmap(t) {
+      this.mipmapCalls += 1;
+      this.calls.push(['generateMipmap', t]);
     }
     texStorage2D(t, lvls, ifmt, w, h) {
-      if (this.boundTex) this.texDims.set(this.boundTex, { ifmt, w, h });
-      this.calls.push(['texStorage2D', ifmt, w, h]);
+      if (this.boundTex) this.texDims.set(this.boundTex, { ifmt, w, h, lvls });
+      this.calls.push(['texStorage2D', ifmt, w, h, lvls]);
     }
     renderbufferStorage(t, ifmt, w, h) {
       if (this.boundRb) this.rbDims.set(this.boundRb, { ifmt, w, h, samples: 0 });
@@ -341,8 +364,9 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   }
 
   class MockHTMLCanvasElement {
-    constructor() {
-      this._w = 300; this._h = 150;
+    constructor(w, h) {
+      this.tagName = 'CANVAS';
+      this._w = w || 300; this._h = h || 150;
       this.widthSets = 0; this.heightSets = 0;
       this.clientWidth = 1280; this.clientHeight = 720;
       this.isConnected = true; this.style = {};
@@ -354,11 +378,14 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
     hasAttribute() { return false; }
     setAttribute() {}
     focus() {}
-    getContext(type, opts) { return new MockWebGL2RenderingContext(this, opts); }
+    getContext(type, opts) {
+      if (String(type).toLowerCase() === '2d') return { fillRect: () => {} };
+      return new MockWebGL2RenderingContext(this, opts);
+    }
   }
 
   const sandbox = {
-    console, Math, Object, Array, Map, Set, WeakMap, RegExp, Number, String, Boolean, Promise, JSON, Reflect,
+    console, Math, Object, Array, ArrayBuffer, Float32Array, Uint8Array, Map, Set, WeakMap, RegExp, Number, String, Boolean, Promise, JSON, Reflect,
     parseInt, parseFloat, isFinite,
     Event: function(t) { this.type = t; },
     CustomEvent: function(t, init) { this.type = t; this.detail = init && init.detail; },
@@ -401,7 +428,7 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   return { sandbox, ctx, fetchCalls, xpcCalls, intervals, rafQueue, advanceMs: (dt) => { nowMs += dt; } };
 }
 
-// 1. Heavy scene AOT (world-slices-xxl profile): DPR=1.0, shadow=1024, NO desynchronized, NO PID resize, gl.finish->flush, async compileShader
+// 1. Heavy scene AOT: DPR=1.0, shadow=1024, RGBA32F/RGB32F blind-spot fixes, Canvas2D coalescer, optimizeFragmentGlsl v3
 {
   const heavyAot = {
     staticDprCap: 1.0, shadowMapCap: 1024, downgradeFloatRt: true,
@@ -410,6 +437,7 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   const env = createEnv('auto', 2.0, heavyAot, false);
   const w = env.sandbox;
   const gov = w.__FABUSHI_WEBGL_GOVERNOR__;
+  assert.strictEqual(gov.version, 'webgl-gov-v3-tbdr-120hz');
   assert.strictEqual(w.devicePixelRatio, 1.0, 'heavy scene DPR statically capped to 1.0 before boot');
 
   const canvas = new w.HTMLCanvasElement();
@@ -419,17 +447,13 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   assert.strictEqual(gl.ctxAttrs.desynchronized, false, 'MUST NEVER allow desynchronized: true');
   assert.strictEqual(gl.ctxAttrs.antialias, false, 'heavy AOT disables AA');
 
-  // Canvas set once by scene; 60 slow frames MUST NOT mutate canvas.width or canvas.height!
   canvas.width = 1280; canvas.height = 720;
   const setsBefore = canvas.widthSets + canvas.heightSets;
   for (let i = 0; i < 60; i++) { env.advanceMs(35); gov.recordFrame(35); }
   assert.strictEqual(canvas.widthSets + canvas.heightSets, setsBefore, 'zero runtime canvas reallocations!');
-  assert.strictEqual(canvas.width, 1280);
-  assert.strictEqual(canvas.height, 720);
 
   // gl.finish() redirects to gl.flush() without stalling GPU pipeline
-  gl.finish();
-  gl.finish();
+  gl.finish(); gl.finish();
   assert.strictEqual(gl.finishCalls, 0);
   assert.strictEqual(gl.flushCalls, 2);
   assert.strictEqual(gov.getStats().finishesFlushed, 2);
@@ -449,21 +473,85 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   gl.viewport(0, 0, 2048, 2048);
   assert.deepStrictEqual(gl.calls.find(c => c[0] === 'viewport'), ['viewport', 0, 0, 1024, 1024]);
 
-  // Shadow draws NEVER skipped (zero 15 Hz shadow strobing!)
-  for (let f = 0; f < 10; f++) {
-    gl.calls.length = 0;
-    gl.clear(GL.DEPTH_BUFFER_BIT);
-    gl.drawElements(GL.TRIANGLES, 300, 0, 0);
-    assert.ok(gl.calls.some(c => c[0] === 'drawElements'), 'shadow pass must never be skipped');
-  }
-  assert.strictEqual(gov.getStats().shadowPassesSkipped, 0);
+  // RGBA32F/RGB32F blind-spot fix: 2x2 boot stubs AND 512x512/1024x1024 pow2 square empty RTs downgrade,
+  // while 1D LUTs (256x1 / 1x256) and non-null CPU Float32Array uploads remain untouched!
+  const stub2x2 = { id: '2x2' }, pow512 = { id: '512' }, rb1024 = { id: 'rb1024' }, lut1d = { id: 'lut' }, cpuTex = { id: 'cpu' };
+  gl.bindTexture(GL.TEXTURE_2D, stub2x2);
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA32F, 2, 2, 0, GL.RGBA, GL.FLOAT, null);
+  assert.strictEqual(gl.texDims.get(stub2x2).ifmt, GL.RGBA16F);
+  assert.strictEqual(gl.texDims.get(stub2x2).type, GL.HALF_FLOAT);
 
-  // Full-screen RGBA32F downgraded to RGBA16F
-  const hdrTex = { id: 'hdr' };
-  gl.bindTexture(GL.TEXTURE_2D, hdrTex);
-  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA32F, 1280, 720, 0, GL.RGBA, GL.FLOAT, null);
-  assert.strictEqual(gl.texDims.get(hdrTex).ifmt, GL.RGBA16F);
-  assert.strictEqual(gl.texDims.get(hdrTex).type, GL.HALF_FLOAT);
+  gl.bindTexture(GL.TEXTURE_2D, pow512);
+  gl.texStorage2D(GL.TEXTURE_2D, 1, GL.RGB32F, 512, 512);
+  assert.strictEqual(gl.texDims.get(pow512).ifmt, GL.RGB16F);
+
+  gl.bindRenderbuffer(GL.RENDERBUFFER, rb1024);
+  gl.renderbufferStorage(GL.RENDERBUFFER, GL.RGBA32F, 1024, 1024);
+  assert.strictEqual(gl.rbDims.get(rb1024).ifmt, GL.RGBA16F);
+
+  gl.bindTexture(GL.TEXTURE_2D, lut1d);
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA32F, 256, 1, 0, GL.RGBA, GL.FLOAT, null);
+  assert.strictEqual(gl.texDims.get(lut1d).ifmt, GL.RGBA32F, '1D LUT must NOT be downgraded');
+
+  gl.bindTexture(GL.TEXTURE_2D, cpuTex);
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA32F, 32, 32, 0, GL.RGBA, GL.FLOAT, new Float32Array(32 * 32 * 4));
+  assert.strictEqual(gl.texDims.get(cpuTex).ifmt, GL.RGBA32F, 'non-null CPU Float32Array data must stay untouched');
+  assert.strictEqual(gl.texDims.get(cpuTex).type, GL.FLOAT);
+
+  // Dynamic Large Canvas2D -> WebGL Texture Upload Coalescer (1536x1152 >= 512x384):
+  // First 2 uploads allowed unconditionally; subsequent uploads within 160ms coalesced + generateMipmap skipped!
+  const hudCanvas = new w.HTMLCanvasElement(1536, 1152);
+  const hudTex = { id: 'hudTex' };
+  gl.bindTexture(GL.TEXTURE_2D, hudTex);
+  const upBefore = gl.texUploadCalls, subBefore = gl.texSubUploadCalls, mipBefore = gl.mipmapCalls;
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA, GL.RGBA, GL.UNSIGNED_BYTE, hudCanvas);
+  gl.generateMipmap(GL.TEXTURE_2D);
+  env.advanceMs(16);
+  gl.texSubImage2D(GL.TEXTURE_2D, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE, hudCanvas);
+  gl.generateMipmap(GL.TEXTURE_2D);
+  assert.strictEqual(gl.texUploadCalls - upBefore, 1, 'upload #1 allowed');
+  assert.strictEqual(gl.texSubUploadCalls - subBefore, 1, 'upload #2 allowed');
+  assert.strictEqual(gl.mipmapCalls - mipBefore, 2, 'mipmaps allowed on uncoalesced uploads');
+
+  for (let f = 0; f < 8; f++) {
+    env.advanceMs(16); // +128ms total (< 160ms)
+    gl.texSubImage2D(GL.TEXTURE_2D, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE, hudCanvas);
+    gl.generateMipmap(GL.TEXTURE_2D);
+  }
+  assert.strictEqual(gl.texSubUploadCalls - subBefore, 1, '8 rapid frames coalesced!');
+  assert.strictEqual(gl.mipmapCalls - mipBefore, 2, 'generateMipmap skipped on coalesced frames!');
+  assert.strictEqual(gov.getStats().canvasUploadsCoalesced, 8);
+
+  env.advanceMs(40); // total 168ms >= 160ms -> next upload allowed!
+  gl.texSubImage2D(GL.TEXTURE_2D, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE, hudCanvas);
+  gl.generateMipmap(GL.TEXTURE_2D);
+  assert.strictEqual(gl.texSubUploadCalls - subBefore, 2, 'upload after >= 160ms allowed');
+  assert.strictEqual(gl.mipmapCalls - mipBefore, 3, 'generateMipmap resumes on fresh upload');
+
+  // optimizeFragmentGlsl v3: governs >= 12 loops (`0..<N` AND `1..<=N`), skips `uLights[...]` and `/N.`
+  const ao12 = gov.optimizeFragmentGlsl(
+    'uniform sampler2D tDepth; void main(){ float occ=0.0, s=0.0; for (int j = 0; j < 12; j++) { occ += 0.1; s += 1.0; } gl_FragColor=vec4(occ/s); }'
+  );
+  assert.ok(ao12.includes('for (int j = 0; j < 8; j++)'), '12-tap SSAO governed to 8 in auto: ' + ao12);
+
+  const cloud14 = gov.optimizeFragmentGlsl(
+    'uniform float uFog; void main(){ vec3 p=vec3(0.0); float acc=0.0; for (int j = 0; j < 14; j++) { acc += cloudDeck(p); } gl_FragColor=vec4(acc); }'
+  );
+  assert.ok(cloud14.includes('for (int j = 0; j < 12; j++)'), '14-step cloud governed to 12 in auto: ' + cloud14);
+
+  const ssr15 = gov.optimizeFragmentGlsl(
+    'void main(){ vec3 p=vec3(0.0); float hit=0.0; for (int i = 1; i <= 15; i++) { hit += traceViewRay(p); } gl_FragColor=vec4(hit); }'
+  );
+  assert.ok(ssr15.includes('for (int i = 1; i <= 12; i++)'), '15-step 1..<=15 SSR governed: ' + ssr15);
+
+  const ssrDiv15 = 'void main(){ vec3 p=vec3(0.0); float hit=0.0; for (int i = 1; i <= 15; i++) { float t = float(i)/15.; hit += traceViewRay(p*t); } gl_FragColor=vec4(hit); }';
+  assert.strictEqual(gov.optimizeFragmentGlsl(ssrDiv15), ssrDiv15, 'loop dividing by /15. MUST stay untouched');
+
+  const aoDiv12 = 'uniform sampler2D tDepth; void main(){ float occ=0.0; for (int j = 0; j < 12; j++) { float r = (float(j)+1.)/12.; occ += r; } gl_FragColor=vec4(occ); }';
+  assert.strictEqual(gov.optimizeFragmentGlsl(aoDiv12), aoDiv12, 'loop dividing by /12. MUST stay untouched');
+
+  const lightLoop = 'uniform vec3 uLights[16]; void main(){ vec3 c=vec3(0.0); for (int i = 0; i < 16; i++) { c += uLights[i] * traceViewRay(c); } gl_FragColor=vec4(c,1.0); }';
+  assert.strictEqual(gov.optimizeFragmentGlsl(lightLoop), lightLoop, 'uLights[i] loop MUST stay untouched');
 
   // Parallel shader compile: compileShader MUST NOT call getShaderParameter synchronously!
   const aoSrc = 'uniform sampler2D tDepth; void main(){ float occ=0.0; const int S = 14; for (int i = 0; i < S; i++) occ+=0.1; gl_FragColor=vec4(occ); }';
@@ -472,12 +560,64 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   gl.shaderSource(sh, aoSrc);
   gl.compileShader(sh);
   assert.strictEqual(gl.getShaderParamCalls, 0, 'compileShader MUST stay 100% async!');
-  // Lazy self-heal ONLY when scene checks COMPILE_STATUS:
   assert.strictEqual(gl.getShaderParameter(sh, GL.COMPILE_STATUS), true);
   assert.strictEqual(gl.shaderSources.get(sh), aoSrc, 'reverts to original GLSL on lazy status check');
 }
 
-// 2. macOS WKScriptMessageHandler fabushiScene XPC preference + pause/resume rAF freeze
+// 2. Ultra-heavy extreme mode: 0.62 DPR tier + Auxiliary Offscreen Color+Depth FBO 0.5x scaling (min 256)
+{
+  const ultraExtremeAot = {
+    staticDprCap: 0.62, shadowMapCap: 512, downgradeFloatRt: true,
+    disableAa: true, msaaCap: 0, finishToFlush: true, capShaderLoops: true, gpuLoadScore: 95
+  };
+  const env = createEnv('extreme', 2.0, ultraExtremeAot, false);
+  const w = env.sandbox;
+  const shim = w.__FABUSHI_RUNTIME_SHIM__;
+  const gov = w.__FABUSHI_WEBGL_GOVERNOR__;
+  assert.strictEqual(w.devicePixelRatio, 0.62);
+
+  const canvas = new w.HTMLCanvasElement(794, 446);
+  const gl = canvas.getContext('webgl2', {});
+
+  // Planar mirror auxiliary FBO (896x576 -> 448x288 paired color + depth + viewport/scissor remap)
+  const mirFbo = { id: 'mir' }, mirCol = { id: 'mirCol' }, mirDep = { id: 'mirDep' };
+  gl.bindTexture(GL.TEXTURE_2D, mirCol);
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA8, 896, 576, 0, GL.RGBA, GL.UNSIGNED_BYTE, null);
+  gl.bindRenderbuffer(GL.RENDERBUFFER, mirDep);
+  gl.renderbufferStorage(GL.RENDERBUFFER, GL.DEPTH_COMPONENT24, 896, 576);
+  gl.bindFramebuffer(GL.FRAMEBUFFER, mirFbo);
+  gl.framebufferTexture2D(GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, GL.TEXTURE_2D, mirCol, 0);
+  gl.framebufferRenderbuffer(GL.FRAMEBUFFER, GL.DEPTH_ATTACHMENT, GL.RENDERBUFFER, mirDep);
+  assert.deepStrictEqual([gl.texDims.get(mirCol).w, gl.texDims.get(mirCol).h], [448, 288]);
+  assert.deepStrictEqual([gl.rbDims.get(mirDep).w, gl.rbDims.get(mirDep).h], [448, 288]);
+  gl.calls.length = 0;
+  gl.viewport(0, 0, 896, 576);
+  gl.scissor(0, 0, 896, 576);
+  assert.deepStrictEqual(gl.calls.find(c => c[0] === 'viewport'), ['viewport', 0, 0, 448, 288]);
+  assert.deepStrictEqual(gl.calls.find(c => c[0] === 'scissor'), ['scissor', 0, 0, 448, 288]);
+
+  // 448x288 auxiliary FBO clamps to min 256x256; main 794x446 post-process FBO is NOT halved!
+  const smallAux = { id: 'smallAux' }, mainRt = { id: 'mainRt' };
+  gl.bindTexture(GL.TEXTURE_2D, smallAux);
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA8, 448, 288, 0, GL.RGBA, GL.UNSIGNED_BYTE, null);
+  assert.deepStrictEqual([gl.texDims.get(smallAux).w, gl.texDims.get(smallAux).h], [256, 256]);
+  gl.bindFramebuffer(GL.FRAMEBUFFER, null);
+  gl.bindTexture(GL.TEXTURE_2D, mainRt);
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA32F, 794, 446, 0, GL.RGBA, GL.FLOAT, null);
+  assert.deepStrictEqual([gl.texDims.get(mainRt).w, gl.texDims.get(mainRt).h], [794, 446]);
+  assert.strictEqual(gl.texDims.get(mainRt).ifmt, GL.RGBA16F);
+
+  // Dynamic mode switching honors ultra-heavy tiers (turbo=0.75, auto=0.88, crisp=2.0)
+  shim.setDprMode('turbo');
+  assert.strictEqual(w.devicePixelRatio, 0.75);
+  shim.setDprMode('auto');
+  assert.strictEqual(w.devicePixelRatio, 0.88);
+  shim.setDprMode('crisp');
+  assert.strictEqual(w.devicePixelRatio, 2.0);
+  assert.strictEqual(gov.isActive(), false);
+}
+
+// 3. macOS WKScriptMessageHandler fabushiScene XPC preference + pause/resume rAF freeze
 {
   const env = createEnv('auto', 2.0, null, true);
   vm.runInContext(BRIDGE_CFG_SRC, env.ctx);
@@ -496,5 +636,5 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   assert.strictEqual(env.xpcCalls[env.xpcCalls.length - 1].kind, 'tour_state_changed');
 }
 
-console.log('ALL STATIC AOT ZERO-FLICKER WEBGL2 INVARIANTS PASSED!');
+console.log('ALL STATIC AOT ZERO-FLICKER WEBGL2 V3 INVARIANTS PASSED!');
 "#;

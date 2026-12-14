@@ -1,18 +1,25 @@
-//! 3-Slot Live View Recycler Pool (`prev / active / next`), macOS Trackpad Inertia Physics,
-//! Adaptive Performance Tiering, and Keycap Hint Parsing for Fabushi Swipe Feed ("刷一刷").
+//! 4-Slot Directional Lookahead Live View Recycler Pool (`[N - dir, N, N + dir, N + 2*dir]`),
+//! macOS Trackpad Inertia Physics, Adaptive Performance Tiering, and Keycap Hint Parsing for
+//! Fabushi Swipe Feed ("刷一刷").
 
 use std::time::Instant;
 
-/// Maximum simultaneously warm live WebView / CEF tab slots (`N-1`, `N`, `N+1`).
-pub const MAX_LIVE_POOL_SLOTS: usize = 3;
+/// Maximum simultaneously warm live WebView / CEF tab slots:
+/// `1` backward neighbor (`N - dir`), `1` active (`N`), and `2` forward directional lookahead
+/// neighbors (`N + dir` and `N + 2*dir`).
+pub const MAX_LIVE_POOL_SLOTS: usize = 4;
 
-/// Base stabilization window (ms) after active slide `N` reaches True Visual Ready before
-/// starting directional neighbor (`N + dir`) single-frame GPU prewarm. Once the neighbor renders
-/// Frame 1 it immediately self-pauses `rAF` at 0% GPU while retaining compiled VRAM state.
+/// Base stabilization window (ms) after a cold-booted active slide `N` reaches True Visual Ready
+/// before starting directional neighbor (`N + dir`) single-frame GPU prewarm. Once the neighbor
+/// renders Frame 1 it immediately self-pauses `rAF` at 0% GPU while retaining compiled VRAM state.
 pub const PREWARM_STABILIZE_DELAY_MS: u64 = 250;
 
-/// Legacy compatibility constant (retained for API stability; v2.65.0 prewarm no longer stalls
-/// behind a 42 FPS / 2500ms gate because prewarmed neighbors self-pause after Frame 1).
+/// Fast stabilization window (ms) when active slide `N` entered via **warm promotion** (its slot
+/// already had `warm_ready == true` at swipe time, requiring 0ms of shader compilation).
+pub const PREWARM_WARM_PROMOTION_DELAY_MS: u64 = 40;
+
+/// Legacy compatibility constant (retained for API stability; prewarm no longer stalls behind a
+/// 42 FPS / 2500ms gate because prewarmed neighbors self-pause after Frame 1).
 pub const PREWARM_FPS_HEALTH_THRESHOLD: u32 = 0;
 
 /// Maximum deferral window (ms) matching [`PREWARM_STABILIZE_DELAY_MS`] so heavy scenes never
@@ -24,8 +31,12 @@ pub const PREWARM_RETRY_POLL_MS: u64 = 120;
 
 /// Duration (ms) of the TikTok-grade 120Hz damped-spring vertical swipe transition before settling
 /// strictly to 0-FPS idle (used on Linux/Windows CEF; macOS runs hardware `CASpringAnimation` in
-/// `MacSceneDeck` at 120Hz with zero GPUI re-renders).
+/// `MacSceneDeck` at 120Hz ProMotion over [`MACOS_SWIPE_SPRING_DURATION_MS`] with zero GPUI re-renders).
 pub const SWIPE_TRANSITION_DURATION_MS: u64 = 180;
+
+/// Tuned macOS 120Hz ProMotion hardware `CASpringAnimation` swipe duration (`195 ms`,
+/// `stiffness = 460.0, damping = 40.0, mass = 1.0`).
+pub const MACOS_SWIPE_SPRING_DURATION_MS: u32 = 195;
 
 /// Target frame interval (ms) during an active 180ms swipe transition (~120Hz cadence).
 pub const SWIPE_TRANSITION_FRAME_MS: u64 = 8;
@@ -48,7 +59,33 @@ pub enum NextSlotPrewarmStatus {
     Ready,
 }
 
-/// Evaluates whether directional neighbor (`N + dir`) prewarming is permitted:
+/// Returns the stabilization delay (ms) before starting directional neighbor (`N + dir`) prewarm:
+/// - [`PREWARM_WARM_PROMOTION_DELAY_MS`] (`40 ms`) when `N` entered via warm promotion (`0 ms` shader compile).
+/// - [`PREWARM_STABILIZE_DELAY_MS`] (`250 ms`) when `N` cold-booted.
+#[inline]
+pub const fn effective_prewarm_delay_ms(was_warm_promoted: bool) -> u64 {
+    if was_warm_promoted {
+        PREWARM_WARM_PROMOTION_DELAY_MS
+    } else {
+        PREWARM_STABILIZE_DELAY_MS
+    }
+}
+
+/// Evaluates whether directional neighbor (`N + dir` -> `N + 2*dir`) prewarming is permitted,
+/// using the fast `40 ms` window when active slide `N` was warm-promoted vs `250 ms` on cold boot.
+#[inline]
+pub const fn is_fast_prewarm_eligible(
+    active_warm_ready: bool,
+    stage_occluded: bool,
+    was_warm_promoted: bool,
+    elapsed_since_ready_ms: u64,
+) -> bool {
+    active_warm_ready
+        && !stage_occluded
+        && elapsed_since_ready_ms >= effective_prewarm_delay_ms(was_warm_promoted)
+}
+
+/// Evaluates whether directional neighbor (`N + dir`) prewarming is permitted on a cold-booted slide:
 /// - Never prewarms while `N` is cold or occluded.
 /// - Holds off for [`PREWARM_STABILIZE_DELAY_MS`] (250ms) so active slide `N`'s first few frames
 ///   settle cleanly, then immediately prewarms `N + dir` (which halts `rAF` at 0% GPU on Frame 1).
@@ -60,7 +97,7 @@ pub const fn is_fps_gated_prewarm_eligible(
     live_fps: Option<u32>,
 ) -> bool {
     let _ = live_fps;
-    active_warm_ready && !stage_occluded && elapsed_since_ready_ms >= PREWARM_STABILIZE_DELAY_MS
+    is_fast_prewarm_eligible(active_warm_ready, stage_occluded, false, elapsed_since_ready_ms)
 }
 
 /// Returns `true` ONLY when `WkWebViewEvent::LoadingChanged { is_loading: false }` may mark a
@@ -274,7 +311,7 @@ impl SwipeSpringTransition {
     }
 }
 
-/// Metadata tracked per warm slide in the 3-slot live stage pool.
+/// Metadata tracked per warm slide in the 4-slot live stage pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledSlotMeta {
     pub item_id: String,
@@ -295,12 +332,12 @@ pub struct StageSlot<H> {
     pub handle: H,
 }
 
-/// Generic 3-slot (`prev / active / next`) fixed-handle recycler pool for macOS `EmbeddedWkWebView`
-/// instances and Linux/Windows `CefEngineHost` tab IDs (`u64`).
+/// Generic 4-slot (`[N - dir, N, N + dir, N + 2*dir]`) fixed-handle recycler pool for macOS
+/// `EmbeddedWkWebView` instances and Linux/Windows `CefEngineHost` tab IDs (`u64`).
 ///
-/// Loopback handles evicted outside `[N-1, N, N+1]` are parked & recycled into `recycled` rather
-/// than destroyed/recreated on swipe, eliminating macOS `WKWebView` allocation stalls while keeping
-/// at most 3 OS views alive across 100+ swipes.
+/// Loopback handles evicted outside `[N - dir, N, N + dir, N + 2*dir]` are parked & recycled into
+/// `recycled` rather than destroyed/recreated on swipe, eliminating macOS `WKWebView` allocation
+/// stalls while keeping at most 4 OS views alive across 100+ swipes.
 #[derive(Debug)]
 pub struct LiveStagePool<H> {
     slots: Vec<StageSlot<H>>,
@@ -401,6 +438,63 @@ impl<H> LiveStagePool<H> {
     pub fn is_slot_prewarming(&self, item_id: &str) -> bool {
         self.get(item_id)
             .is_some_and(|s| s.is_prewarming && !s.meta.warm_ready)
+    }
+
+    /// Returns `true` if ANY non-active background slot is currently prewarming toward Frame 1
+    /// (`is_prewarming && !warm_ready`), enforcing strict 1-at-a-time staggered background shader
+    /// compilation (NEVER two background slots compiling shaders concurrently!).
+    pub fn has_background_slot_prewarming(&self, active_item_id: Option<&str>) -> bool {
+        self.slots.iter().any(|s| {
+            active_item_id != Some(s.meta.item_id.as_str())
+                && s.is_prewarming
+                && !s.meta.warm_ready
+        })
+    }
+
+    /// Selects the single next directional lookahead target (`N + dir` first, cascading to
+    /// `N + 2*dir` ONLY after `N + dir` reaches `warm_ready` and self-pauses at 0% GPU).
+    /// Returns `None` while active `N` is cold or any background slot is actively prewarming.
+    pub fn select_next_cascade_prewarm_target<'a>(
+        &self,
+        active_item_id: &str,
+        directional_lookahead_ids: &[&'a str],
+    ) -> Option<&'a str> {
+        if !self.is_warm_ready(active_item_id)
+            || self.has_background_slot_prewarming(Some(active_item_id))
+        {
+            return None;
+        }
+        for &candidate_id in directional_lookahead_ids {
+            if candidate_id == active_item_id {
+                continue;
+            }
+            if self.is_warm_ready(candidate_id) {
+                continue;
+            }
+            return Some(candidate_id);
+        }
+        None
+    }
+
+    /// Immediately marks an outgoing active slot (`item_id`) suspended (`preloaded_paused = true`,
+    /// `is_prewarming = false`) at millisecond 0 of a swipe transition, invoking `on_suspend`
+    /// (to send `SCENE_SUSPEND_JS`) strictly once when transitioning from live -> paused so
+    /// 100% of GPU bandwidth goes to the incoming slide during the spring glide.
+    pub fn suspend_outgoing_immediately<F>(&mut self, item_id: &str, on_suspend: F) -> bool
+    where
+        F: FnOnce(&mut StageSlot<H>),
+    {
+        let Some(slot) = self.get_mut(item_id) else {
+            return false;
+        };
+        slot.is_prewarming = false;
+        if !slot.meta.preloaded_paused {
+            slot.meta.preloaded_paused = true;
+            on_suspend(slot);
+            true
+        } else {
+            false
+        }
     }
 
     /// Marks the pooled slot matching `key` (`item_id`, `app_id`, or `slug`, case-insensitive)

@@ -6,7 +6,7 @@
   "sourceRepo": "https://github.com/RezAIT00/agent-demos",
   "sourceCommit": "d920da91ec9bc11a1298b6a548495f95fab6e8b0",
   "packageCount": 106,
-  "totalBytes": 21717781,
+  "totalBytes": 22847624,
   "excluded": [
     {
       "path": "prompts/first-tick/generations/sonnet-5.6-next-new-checkpoint/dev.html",
@@ -33,8 +33,8 @@
       "iconEmoji": "🌍",
       "trustTier": "verified",
       "featuredRank": 1,
-      "sha256": "21af56c81259c2e2e550f1c3f4634d2560f95d14aebbef537298e648f3dd2833",
-      "sizeBytes": 467449,
+      "sha256": "6b727c5d5d2aff1d8d60f3337531193a9e7b8984e268c1510252321e14841c6c",
+      "sizeBytes": 467424,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -107,9 +107,9 @@
       "iconEmoji": "🚂",
       "trustTier": "verified",
       "featuredRank": 3,
-      "sha256": "85c659b9c1bd8ed15d112c4f12b41034ff07de39aa273aea11d05d1271d42ce9",
-      "sizeBytes": 819242,
-      "coverAsset": null,
+      "sha256": "786b6bdd735e5635e2db330b3086554fd0fdff4635dbba8da91dcb1cc22c2943",
+      "sizeBytes": 839829,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -131,7 +131,8 @@
           "triggerSelector": "#launch",
           "pauseSelector": "#toggle",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -181,8 +182,8 @@
       "iconEmoji": "⏳",
       "trustTier": "verified",
       "featuredRank": 5,
-      "sha256": "4584715799da3a5c1b7cb148632032b22138717ba480b069a973165f74f90f51",
-      "sizeBytes": 447716,
+      "sha256": "8f54f7d150d759186ef3f4f7fc7e43da57426d1b096b341c0a9516eab1b59688",
+      "sizeBytes": 447741,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -218,9 +219,9 @@
       "iconEmoji": "🚀",
       "trustTier": "verified",
       "featuredRank": 6,
-      "sha256": "f2ea2e3e17b3c84c794ee9f0c50157b852e66296417e44190d957ff85b0f2d3c",
-      "sizeBytes": 546443,
-      "coverAsset": null,
+      "sha256": "8b856bea19944dedbdfb0924949fbebba966ffb28c5757fefd6e201694c94628",
+      "sizeBytes": 562122,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -238,7 +239,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -252,8 +254,8 @@
       "iconEmoji": "💎",
       "trustTier": "verified",
       "featuredRank": 7,
-      "sha256": "ab771d93b5c9be5b13140af115bdc7498d574c27ce238f3b36079a6e172c419e",
-      "sizeBytes": 459810,
+      "sha256": "edf9268cb81e4cab664caeb322fc793d75ad95e960c40f2600f52c55f2e3ebf7",
+      "sizeBytes": 459808,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -323,7 +325,7 @@
       "iconEmoji": "⛵",
       "trustTier": "verified",
       "featuredRank": 9,
-      "sha256": "fe207e86b69e288fc9cf07e07ae248fc5f56a107945a141c6e3c21d8f3025649",
+      "sha256": "1b5355bcbe5435f0cc040261a02158f5ded58c68c4602671f96fa5f4fd93633a",
       "sizeBytes": 253287,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -358,9 +360,9 @@
       "iconEmoji": "⛏️",
       "trustTier": "verified",
       "featuredRank": 10,
-      "sha256": "73e11ddcbbe0ca5573e77d88ecb2cccecf8c6359d3df9292fedbb876d5592f87",
-      "sizeBytes": 205552,
-      "coverAsset": null,
+      "sha256": "31799ecae25c600b480de466a7d95953c377392fc675568693ee32d9502ad10e",
+      "sizeBytes": 223126,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -378,7 +380,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -392,9 +395,9 @@
       "iconEmoji": "🤖",
       "trustTier": "verified",
       "featuredRank": 11,
-      "sha256": "6db1e0802259315a409f45812c80e54a904d1f2b3f4a33bee6499fcd5493495d",
-      "sizeBytes": 159551,
-      "coverAsset": null,
+      "sha256": "f0817fff98a8e7e2a20532eb33e26dca747218d9c3851b08ee3ef548163b6a05",
+      "sizeBytes": 174165,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -412,7 +415,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -426,9 +430,9 @@
       "iconEmoji": "🎨",
       "trustTier": "verified",
       "featuredRank": 12,
-      "sha256": "5d7296cefd34ef3f53566913db9cf0d8475751127920ce88c8452b47bd195820",
-      "sizeBytes": 101420,
-      "coverAsset": null,
+      "sha256": "ca7bc284df5a56b3b2790f81eba324b6f2c40cad0772a5f6a2fbe746f5b90919",
+      "sizeBytes": 117284,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -446,7 +450,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -460,9 +465,9 @@
       "iconEmoji": "🕹️",
       "trustTier": "verified",
       "featuredRank": 13,
-      "sha256": "ae459143ef3b746e5c93ba188c5624e2b710b3d35d2fb74f4dbfb960439c4bcd",
-      "sizeBytes": 30212,
-      "coverAsset": null,
+      "sha256": "d626b0e99a8de8554f9d6771eeddf2b8d459b0b38bab901b2ee07e4123825e5d",
+      "sizeBytes": 44552,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -482,7 +487,8 @@
           "mode": "hotkey",
           "hotkey": "KeyT",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -604,8 +610,8 @@
       "iconEmoji": "🍉",
       "trustTier": "verified",
       "featuredRank": 17,
-      "sha256": "bb52101fd4b066512b83da9bb4eaf71e5f11c68b0de0798cbbfadfb975dc1cb9",
-      "sizeBytes": 141040,
+      "sha256": "f45f2dbd966b4de87263562c76207b84d942193063708b8940f7f61b9970c986",
+      "sizeBytes": 141041,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -641,8 +647,8 @@
       "iconEmoji": "🔮",
       "trustTier": "verified",
       "featuredRank": 18,
-      "sha256": "c659b10fdc117a314a1fccc7d2aa0fd0de83d355f67868e8f4a99ca46d6e3e09",
-      "sizeBytes": 211603,
+      "sha256": "95242521ef6add725485880a2e4b74a901556b645244fd1c68db3b56b02b7710",
+      "sizeBytes": 211602,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -677,8 +683,8 @@
       "iconEmoji": "🌀",
       "trustTier": "verified",
       "featuredRank": 19,
-      "sha256": "fd60765a18ced092fd5195a7c3fcae76081a9a376d33198745d763bcc3af8b8f",
-      "sizeBytes": 130674,
+      "sha256": "ac542ec9f0a801817beed37797db09c3c06a8996d57ff72598191cffaeb865e2",
+      "sizeBytes": 130673,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -712,8 +718,8 @@
       "iconEmoji": "🎼",
       "trustTier": "verified",
       "featuredRank": 20,
-      "sha256": "d94b98a0fa42f51cf4a8f3691ef8766d98fb74b0377738a7def2ab3bbbe56896",
-      "sizeBytes": 120390,
+      "sha256": "ad35d10d5c6b01478b8dad1d65bad55032886bc19d4b630a21a64cc770dec4ec",
+      "sizeBytes": 120388,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -749,9 +755,9 @@
       "iconEmoji": "🦾",
       "trustTier": "verified",
       "featuredRank": 21,
-      "sha256": "52479bfb68a019e1170b535516cb40cb3de5b132981a467e30c4c1f39b122061",
-      "sizeBytes": 93194,
-      "coverAsset": null,
+      "sha256": "fc5e0e94b4456e008c505ca335911b293ae0d719dfbbc29dd53a4b85a725c931",
+      "sizeBytes": 109628,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -770,7 +776,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -784,9 +791,9 @@
       "iconEmoji": "🦾",
       "trustTier": "verified",
       "featuredRank": 22,
-      "sha256": "63dfbaf7638cd6c0e3b7126de513bd412864f52633aa8b6bd6be653d3b6f5dcd",
-      "sizeBytes": 76610,
-      "coverAsset": null,
+      "sha256": "1e937e25c6f3f32d6ee9fefa24fd6c74db4b6a0042ecd0d348229791f4cd11bf",
+      "sizeBytes": 92734,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -805,7 +812,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -819,9 +827,9 @@
       "iconEmoji": "🦾",
       "trustTier": "verified",
       "featuredRank": 23,
-      "sha256": "c31e7a3fd8594f37163a65d228f206b456f52dd70c2108111be7052b9a74bfd1",
-      "sizeBytes": 34367,
-      "coverAsset": null,
+      "sha256": "9eb2d7cdeff058c9da57f9d6d0ec03af54bbca96a742edacf9cb2ea7e794ba4c",
+      "sizeBytes": 50754,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -840,7 +848,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -854,9 +863,9 @@
       "iconEmoji": "⛏️",
       "trustTier": "verified",
       "featuredRank": 24,
-      "sha256": "d62213b733b4ed93fe2d7376dd6999d5b5454391fc5b08dc3912204c7c4d1a87",
-      "sizeBytes": 155858,
-      "coverAsset": null,
+      "sha256": "604b50a93acbf01e9cc32d7ace3a6913716739a201de91587c8189c895514605",
+      "sizeBytes": 173578,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -874,7 +883,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -888,8 +898,8 @@
       "iconEmoji": "🛸",
       "trustTier": "verified",
       "featuredRank": 25,
-      "sha256": "7ed97b111514a35457011a2fab14eb24e9b0c1153e3faabe644b68c91f5ad5a4",
-      "sizeBytes": 187421,
+      "sha256": "408a5ece118975b8ec34f27368d23f1819fda1028893f2dd80b1dfed7202e834",
+      "sizeBytes": 187413,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -924,9 +934,9 @@
       "iconEmoji": "☄️",
       "trustTier": "verified",
       "featuredRank": 26,
-      "sha256": "85583f73f75c7f518f148030d1f923e87e73f903e2445fac6992289e437ee59e",
-      "sizeBytes": 581873,
-      "coverAsset": null,
+      "sha256": "aa3c0c705e4e8d695e19ce070131d9a15762ff17197d35b75100923bd4aa4984",
+      "sizeBytes": 596699,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -945,7 +955,8 @@
           "loops": true,
           "mode": "custom_hook",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -959,8 +970,8 @@
       "iconEmoji": "🛰️",
       "trustTier": "verified",
       "featuredRank": 27,
-      "sha256": "f3a5cf9d9a8e9dfbcabe8e521df76f7379e8a5303e9e3b52357a9104830e2f34",
-      "sizeBytes": 154700,
+      "sha256": "2096cfbb6a3f8a8cb3c97f1f17b644ddfd1db775caf4dba2c66b7a0cb341a3b1",
+      "sizeBytes": 154699,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -1031,7 +1042,7 @@
       "iconEmoji": "🕰️",
       "trustTier": "verified",
       "featuredRank": 29,
-      "sha256": "5caece764ef8c0a5276f8e437ae1e33aebda1049c71edb73e84fcd1453ea8447",
+      "sha256": "0bd53b2bcfac8048af053204c4e028a82a269401b90ea7c8bc56171968889593",
       "sizeBytes": 112215,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -1066,7 +1077,7 @@
       "iconEmoji": "🤖",
       "trustTier": "verified",
       "featuredRank": 30,
-      "sha256": "74752d5c6fe1e44999bfe30fb88543e895d694b3366aa4986b16dfd8540bdf59",
+      "sha256": "08b76cb40c7dfcdf0018cc1f0da9cbc3f84988c25e2eb2462bf61ebf482bf387",
       "sizeBytes": 125612,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -1104,7 +1115,7 @@
       "iconEmoji": "✨",
       "trustTier": "verified",
       "featuredRank": 31,
-      "sha256": "a44c6fab55d5218f40436c9173f52bc713843d04eb97e99e29d916cd1b975896",
+      "sha256": "5e97867863ce440e3ad791739d194f6e6dbc0a790d08db323ad9fdc21ae1a60f",
       "sizeBytes": 147149,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -1141,8 +1152,8 @@
       "iconEmoji": "🌌",
       "trustTier": "verified",
       "featuredRank": 32,
-      "sha256": "a30a824736288255cf2f10a0c77939304a340e23205ece053f5a674c13a6c9c6",
-      "sizeBytes": 144787,
+      "sha256": "380819d96b9e771fe5151fa780f500e080c5513c4a9beab65577bbfe11d02f2e",
+      "sizeBytes": 144789,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -1176,9 +1187,9 @@
       "iconEmoji": "🎹",
       "trustTier": "verified",
       "featuredRank": 33,
-      "sha256": "f2f7a45e396222a887672ece0f7a7344095e26bbb262f8b53b4703a445d664b9",
-      "sizeBytes": 34195,
-      "coverAsset": null,
+      "sha256": "a5704b91dabf5c924e581af06bd9d27017560ca9353335fd91c3946b2eb214fa",
+      "sizeBytes": 51869,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1197,7 +1208,8 @@
           "mode": "hotkey",
           "hotkey": "KeyT",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1211,9 +1223,9 @@
       "iconEmoji": "🎹",
       "trustTier": "verified",
       "featuredRank": 34,
-      "sha256": "099211cae869221e2c557374329141f3d351bae4f82bf3809a33c7399c3fa49d",
-      "sizeBytes": 251935,
-      "coverAsset": null,
+      "sha256": "f67790ef293b2076b92b531a0075e2d122f1a7a19824132ce03608c219b1e68f",
+      "sizeBytes": 269433,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1232,7 +1244,8 @@
           "mode": "hotkey",
           "hotkey": "KeyT",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1282,7 +1295,7 @@
       "iconEmoji": "⚡",
       "trustTier": "verified",
       "featuredRank": 36,
-      "sha256": "e6561e0015c5c59ff4bda53feb15c6d84d847b9f1ec7d2bd1573540008b34eea",
+      "sha256": "2295e9ed323f0c2b16b883d1a42b6f6981dd59f6e15874715479f5f185e04602",
       "sizeBytes": 164222,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -1318,7 +1331,7 @@
       "iconEmoji": "📄",
       "trustTier": "verified",
       "featuredRank": 37,
-      "sha256": "a37b2adbf07c70d4ec273af26ab3698a0ecff7ae5ce9f2bd886904f83dc211b6",
+      "sha256": "aaef384dc960ee5df50f9707ab42b5907a4e5f1732a0593709eb4f59a2b545d9",
       "sizeBytes": 143863,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -1388,9 +1401,9 @@
       "iconEmoji": "⛪",
       "trustTier": "verified",
       "featuredRank": 39,
-      "sha256": "079bf9ad10b7d0550ea2b71ec9c4f20e68812b26300545f3e167164f4fb4cd5f",
-      "sizeBytes": 69641,
-      "coverAsset": null,
+      "sha256": "a793a01a84e717524a95e194f5fa11109fe92a9b23bbd36d7398bfb96eb80953",
+      "sizeBytes": 85755,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1409,7 +1422,8 @@
           "mode": "hotkey",
           "hotkey": "KeyT",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1423,7 +1437,7 @@
       "iconEmoji": "🥁",
       "trustTier": "verified",
       "featuredRank": 40,
-      "sha256": "29d7b7e196af5d25a91d3cc9962d5024b94e942b05c755ccfcb684947b484413",
+      "sha256": "c64d4db8f352a4dc5a2f3e4377895ecbdf0d4c0e6246fc9ebf67979a5d25dd18",
       "sizeBytes": 111705,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -1459,9 +1473,9 @@
       "iconEmoji": "📚",
       "trustTier": "verified",
       "featuredRank": 41,
-      "sha256": "abe7c5948ba2769cf9de395a6d9aaaaf918bcc3ef8f90af490ef9fcb8c413dc8",
-      "sizeBytes": 81539,
-      "coverAsset": null,
+      "sha256": "27bf1eeabf0e6f868c8fe01fcd006fced3856ee32619b0432c988f3f4ea329d2",
+      "sizeBytes": 98462,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1479,7 +1493,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1493,9 +1508,9 @@
       "iconEmoji": "🏞️",
       "trustTier": "verified",
       "featuredRank": 42,
-      "sha256": "573c76e9637fa7bae5c18fa5bf4815549fbed2b54ed74d31f2c41e1a7ee61f7d",
-      "sizeBytes": 116066,
-      "coverAsset": null,
+      "sha256": "261663a12bf00da9e72e5e4ebfc745ef336ac4d78325c6c0995cfbd081faa664",
+      "sizeBytes": 131884,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1513,7 +1528,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1527,9 +1543,9 @@
       "iconEmoji": "⌚",
       "trustTier": "verified",
       "featuredRank": 43,
-      "sha256": "df644f3ec57c46bb44c958880ee65e34feded93aeb986f33a9ba6e6f9b4e3ec1",
-      "sizeBytes": 82602,
-      "coverAsset": null,
+      "sha256": "068a3f0db3b1fb2e3e4a62ed542aaebb7611702a27cd901ccfdd39a8de317f02",
+      "sizeBytes": 99430,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1548,7 +1564,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": true,
           "durationSecs": 60.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1562,9 +1579,9 @@
       "iconEmoji": "🐋",
       "trustTier": "verified",
       "featuredRank": 44,
-      "sha256": "61496a15131a70ae101253cd1b8b46bcee267092694b84f7dc8ae72a275ce26f",
-      "sizeBytes": 54434,
-      "coverAsset": null,
+      "sha256": "10d33b1c42d6c02be98f72b6ea4b9b5aabfb666479478cf2b9b7d6ff60988b97",
+      "sizeBytes": 71502,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1583,7 +1600,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": true,
           "durationSecs": 30.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1597,9 +1615,9 @@
       "iconEmoji": "🐋",
       "trustTier": "verified",
       "featuredRank": 45,
-      "sha256": "d780d54082607d8a8c3656d1efd4fb915a826ed985ef1a45a0e47c0e5d50d2aa",
-      "sizeBytes": 66439,
-      "coverAsset": null,
+      "sha256": "8dc2b0f95406a229553e464c0b6c355f2428f8d90571ea1a26f79f74cf9b9d0f",
+      "sizeBytes": 83156,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1617,7 +1635,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1631,9 +1650,9 @@
       "iconEmoji": "💡",
       "trustTier": "verified",
       "featuredRank": 46,
-      "sha256": "8239dcc62a6ae6a679b9569001e692d03151b7335df78c88bd30eba58aaf2a0e",
-      "sizeBytes": 49380,
-      "coverAsset": null,
+      "sha256": "18e78c8dbd8f7a2476d4daae6d1a5ed7bc9045c73b7de7336fdfcc65dce58107",
+      "sizeBytes": 65884,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1652,7 +1671,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 20.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1666,9 +1686,9 @@
       "iconEmoji": "❄️",
       "trustTier": "verified",
       "featuredRank": 47,
-      "sha256": "56c0f4350f2fe8c94c60095804a61a8aa1e09bb40c70b50e0bd1b0f9a99287d8",
-      "sizeBytes": 53516,
-      "coverAsset": null,
+      "sha256": "9048cdd66b77aab6c80345702886acac9b0897c4607983f99857461f399f90a1",
+      "sizeBytes": 69619,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1686,7 +1706,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1700,9 +1721,9 @@
       "iconEmoji": "🐜",
       "trustTier": "verified",
       "featuredRank": 48,
-      "sha256": "0c437c74046d270646376e75ca93af34d290bfdc4bd99599d1a7531e811547fe",
-      "sizeBytes": 88081,
-      "coverAsset": null,
+      "sha256": "2654f1e818de0a4b0fcd8e88c2e16c784ba7cb2f13a4dc0627d5836efa79cbc1",
+      "sizeBytes": 104333,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -1720,7 +1741,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -1734,7 +1756,7 @@
       "iconEmoji": "⚔️",
       "trustTier": "verified",
       "featuredRank": 49,
-      "sha256": "5a3323521247b849b219ed3ffe12885b04e445884a0b363f9c4ab1f041d64456",
+      "sha256": "c3ff6e9cb5fe134d88709a6077c8621df4d2a175166399652b96e58f67739804",
       "sizeBytes": 125421,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -1804,8 +1826,8 @@
       "iconEmoji": "🎄",
       "trustTier": "verified",
       "featuredRank": 51,
-      "sha256": "bda2e9e20d7db1d424943a70dbed53ecb7c93950657f2f33fae1024de6259b33",
-      "sizeBytes": 158451,
+      "sha256": "ed1436e859fd26421b4168228687c7934094258a28b916d733076da2416ecf4e",
+      "sizeBytes": 158447,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -1841,8 +1863,8 @@
       "iconEmoji": "🎄",
       "trustTier": "verified",
       "featuredRank": 52,
-      "sha256": "4573ceb84bd7388ca848565dc72ceb71c442ad7e7261d9825bc812851331803a",
-      "sizeBytes": 579521,
+      "sha256": "c0f3a52ab01c35699a3abdf6bded015dcaa44feb78d4dacb8d7b4cfca9cbfd24",
+      "sizeBytes": 579517,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -1878,7 +1900,7 @@
       "iconEmoji": "🍔",
       "trustTier": "verified",
       "featuredRank": 53,
-      "sha256": "9a5dbd70092544bf7b8a8fa26971964c4b1f42250269bc03264cfc7a465554d5",
+      "sha256": "58deb17455fdc9ab5931ff7a7b36dece34bdb549fbe0ffb8d0e724486f9c86c7",
       "sizeBytes": 159205,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -2024,9 +2046,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 57,
-      "sha256": "b13854388f2206d836e4698a3a5dd975839e75dd64d08d3c2acbafab074565de",
-      "sizeBytes": 97601,
-      "coverAsset": null,
+      "sha256": "864c5738515b6dca352c9fa8e0f85153a3035acfab101225de3e585a24a1d82f",
+      "sizeBytes": 115920,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2044,7 +2066,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2058,9 +2081,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 58,
-      "sha256": "8d1f8e7a72ccc9cffcc203171627a8371a21634907474c6afef0e0f147d53a4f",
-      "sizeBytes": 57963,
-      "coverAsset": null,
+      "sha256": "766538765f78195630c8fd50a648dae20bc46f58ae0a86e4692a60d6fad5d389",
+      "sizeBytes": 76417,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2078,7 +2101,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2092,9 +2116,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 59,
-      "sha256": "664d9e35bfc6413c0fed688d2619b930f7ced9531702a907133730ab9bcecccf",
-      "sizeBytes": 50825,
-      "coverAsset": null,
+      "sha256": "23152bbf39acba5c7c6d00d27be10c12f54ac74955381439fd08eeab5fc5fcb4",
+      "sizeBytes": 69038,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2112,7 +2136,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2126,9 +2151,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 60,
-      "sha256": "627bd3086050bc9df8be47e3ef120a7127a2622b89e07ba9b34cab972cd7f95e",
-      "sizeBytes": 47769,
-      "coverAsset": null,
+      "sha256": "19570d26d15a9a1d5f5250efe544cb34abca5157c5ce8afa2072e9d8d7e16468",
+      "sizeBytes": 66448,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2147,7 +2172,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 12.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2161,9 +2187,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 61,
-      "sha256": "7fd55bb908bdebab5902678da3fcdacebfca453a03ed57f7aca5625dad99c4f5",
-      "sizeBytes": 61396,
-      "coverAsset": null,
+      "sha256": "0c4bdc7693b96b3f710b3ee08ef3d2d8069ff8140918bd74f2f0dc3b9eb0b926",
+      "sizeBytes": 79585,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2182,7 +2208,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 12.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2196,9 +2223,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 62,
-      "sha256": "f7298e1a8fac858cedec24cab0f7265eb98a0dce9e431020cfd891981ef3db26",
-      "sizeBytes": 33514,
-      "coverAsset": null,
+      "sha256": "b2b9bc3abd1c1add5d4c8974f89a140915d740af5f6149d8f806a561e90541d5",
+      "sizeBytes": 52080,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2216,7 +2243,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2230,9 +2258,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 63,
-      "sha256": "d8fbe95000a602422321d85da594106f6911a6b6672704c35d806b995fd89c20",
-      "sizeBytes": 36087,
-      "coverAsset": null,
+      "sha256": "56b9b1541c1c4cb2d10c2cc2d256d80ebaf25483f6ff2034074d1b11a5ec357a",
+      "sizeBytes": 54434,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2251,7 +2279,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 12.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2265,9 +2294,9 @@
       "iconEmoji": "🎡",
       "trustTier": "verified",
       "featuredRank": 64,
-      "sha256": "dc31ffbf52c5acf5e1fdf151497c0810e718e8674dc498fc6cd61a7590e6436f",
-      "sizeBytes": 34960,
-      "coverAsset": null,
+      "sha256": "4803825ae8389d5328522b817e85f0672556ae7272263b5eec0f4e5be5d8036a",
+      "sizeBytes": 53320,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2285,7 +2314,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2299,9 +2329,9 @@
       "iconEmoji": "🗽",
       "trustTier": "verified",
       "featuredRank": 65,
-      "sha256": "d6f47c01f4c849a447625d74be592a44bc56fcb49cfc6b22b69225c25ba5c022",
-      "sizeBytes": 81277,
-      "coverAsset": null,
+      "sha256": "784c4ee817f914844d461bf5c601bbae448257864bd0eeb7a0975d0283358872",
+      "sizeBytes": 98428,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2320,7 +2350,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 12.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2334,9 +2365,9 @@
       "iconEmoji": "🗽",
       "trustTier": "verified",
       "featuredRank": 66,
-      "sha256": "aade0ca2618527ac89901b7c550c2c880413d7ae1a25f9ccd33d33574bd87449",
-      "sizeBytes": 49265,
-      "coverAsset": null,
+      "sha256": "f014336930289157ad77a2e3c6d5a7279f6fbb1b48dd210a3bf72382dc9603e5",
+      "sizeBytes": 67067,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2355,7 +2386,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 12.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2369,9 +2401,9 @@
       "iconEmoji": "🛸",
       "trustTier": "verified",
       "featuredRank": 67,
-      "sha256": "30b5c2704ce631296fad842f0a437a1a70eb01990e06aae239d301500836e5ed",
-      "sizeBytes": 86587,
-      "coverAsset": null,
+      "sha256": "ef343fa2813f9e2929f2bfa03d4decc737cf9a7d663fc459a190f71c4cc3cc84",
+      "sizeBytes": 103941,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2390,7 +2422,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 16.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2404,9 +2437,9 @@
       "iconEmoji": "🛸",
       "trustTier": "verified",
       "featuredRank": 68,
-      "sha256": "d6f61a195f1aa6d3361260f51ed84f123d12e79a1ea188f21d96d6b0bbdd2214",
-      "sizeBytes": 61525,
-      "coverAsset": null,
+      "sha256": "828c6a06ec45871873ffa5588d87748e771423e17c4efdfdee7b375df3491f38",
+      "sizeBytes": 78809,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2425,7 +2458,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 16.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2439,9 +2473,9 @@
       "iconEmoji": "🛸",
       "trustTier": "verified",
       "featuredRank": 69,
-      "sha256": "154412cbba8d13ef117245b3b3d554ff5864d39fb5c79fe64019f85b1a719cff",
-      "sizeBytes": 28373,
-      "coverAsset": null,
+      "sha256": "6f0f483d18544817bfd0c95aaa27ad203f9f21ef609e8b2ea1eb95edfadd8ee6",
+      "sizeBytes": 45730,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2459,7 +2493,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2473,9 +2508,9 @@
       "iconEmoji": "🛸",
       "trustTier": "verified",
       "featuredRank": 70,
-      "sha256": "c592d377c517bbd1b65f2a4204dc3de954fc69bc9c0e8d1d2395f6b4e123c812",
-      "sizeBytes": 67633,
-      "coverAsset": null,
+      "sha256": "cdb501cda5c1448bfc350ca11a2222be5f6273251843cb037dbfc98b323c82dc",
+      "sizeBytes": 84653,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2494,7 +2529,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 16.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2508,9 +2544,9 @@
       "iconEmoji": "🎆",
       "trustTier": "verified",
       "featuredRank": 71,
-      "sha256": "d879bd6f2c67816226eadb9c0d272937f4a5806b7df3eed24bf339073a624d43",
-      "sizeBytes": 48543,
-      "coverAsset": null,
+      "sha256": "d7937290d6ffba729eb843eb2067cbafbbd72da4e4328bc7128ffa3a8aa002db",
+      "sizeBytes": 66321,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2528,7 +2564,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2542,9 +2579,9 @@
       "iconEmoji": "🎆",
       "trustTier": "verified",
       "featuredRank": 72,
-      "sha256": "efa3161658bffe53b06b42fff18c28164552227c56d24863f9c07237503907bb",
-      "sizeBytes": 51636,
-      "coverAsset": null,
+      "sha256": "b4a1d261abaf04e9a1f6e41abf512f5333b5e90b29613dea3d00ecaef641316b",
+      "sizeBytes": 69138,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2563,7 +2600,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 14.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2577,9 +2615,9 @@
       "iconEmoji": "🎆",
       "trustTier": "verified",
       "featuredRank": 73,
-      "sha256": "17880d80adc1202229abe7cf06632efe1dd52f641b8be943dd9a77a9675ef6b5",
-      "sizeBytes": 214095,
-      "coverAsset": null,
+      "sha256": "7c703858dcfe39ccb71176a1794cb67591587c95baf6cae7edca3b7105fd6635",
+      "sizeBytes": 231949,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2597,7 +2635,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2611,9 +2650,9 @@
       "iconEmoji": "🎆",
       "trustTier": "verified",
       "featuredRank": 74,
-      "sha256": "96703fa8451a0eb0473f2df5ddce3c7784b7d9e3871fff0bda5a2b84a872f7d8",
-      "sizeBytes": 26383,
-      "coverAsset": null,
+      "sha256": "2fdd58c559ff4da4ad978f35ad77b2ce99316d4fca154816720d4fcdf2f0ef31",
+      "sizeBytes": 44309,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2631,7 +2670,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2645,9 +2685,9 @@
       "iconEmoji": "🕌",
       "trustTier": "verified",
       "featuredRank": 75,
-      "sha256": "b358c60c5c08ff6ad0163ba621076d3d60419bf94e5ee2a1c2a54a9e5f7093a1",
-      "sizeBytes": 48990,
-      "coverAsset": null,
+      "sha256": "378a034d3a6601cb784af04b664c4103db2defb8ea575003ca7649c4da49bcd6",
+      "sizeBytes": 66156,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2666,7 +2706,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 14.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2680,9 +2721,9 @@
       "iconEmoji": "🕌",
       "trustTier": "verified",
       "featuredRank": 76,
-      "sha256": "b256790a28f46c338d4a03101b4dd5e874509aeba9487bd5df715b955919fbd4",
-      "sizeBytes": 18169,
-      "coverAsset": null,
+      "sha256": "28d32cbfe98ed9e168f26f285094c6d7f3cc566baca2571297302e9f58a93532",
+      "sizeBytes": 35390,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2700,7 +2741,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2714,9 +2756,9 @@
       "iconEmoji": "🕌",
       "trustTier": "verified",
       "featuredRank": 77,
-      "sha256": "9fd1fac556a674bb1c408957a735a8a248077e5ae68681f9a9f14908dd8fcd48",
-      "sizeBytes": 18062,
-      "coverAsset": null,
+      "sha256": "f953e3c1cb9ec9cbb07951df7b8b5928475b769bd9cfd01e1d6781f3b1172997",
+      "sizeBytes": 35119,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2734,7 +2776,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2748,9 +2791,9 @@
       "iconEmoji": "🕌",
       "trustTier": "verified",
       "featuredRank": 78,
-      "sha256": "9dec979827b274acedd06a9875394cca2a3e5560c35385469dd4f0eb9bf85724",
-      "sizeBytes": 25828,
-      "coverAsset": null,
+      "sha256": "365d8c3ef09006e13c84cc2d3d664ff47a255cb35178095a02ff9183c87e04a0",
+      "sizeBytes": 43405,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2768,7 +2811,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2782,9 +2826,9 @@
       "iconEmoji": "🕌",
       "trustTier": "verified",
       "featuredRank": 79,
-      "sha256": "32f6550a384e2ec04a5c7f84d211296464472960b5ccbb3fca14dde60cd276dd",
-      "sizeBytes": 28005,
-      "coverAsset": null,
+      "sha256": "883e03b39bbd862c0c90c131fec7d1cedc92965061b701f50386fcfad0bf09c6",
+      "sizeBytes": 45104,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2802,7 +2846,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2816,9 +2861,9 @@
       "iconEmoji": "🔺",
       "trustTier": "verified",
       "featuredRank": 80,
-      "sha256": "cf8745e4a25c5445ae45741d335b215d889b3cbce69351199a8af034e3c8bf84",
-      "sizeBytes": 43161,
-      "coverAsset": null,
+      "sha256": "00ea6ba739b4380561b655c4311cc8fe4bbe933df216706c5217c970f820fe45",
+      "sizeBytes": 59693,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2836,7 +2881,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2850,9 +2896,9 @@
       "iconEmoji": "🔺",
       "trustTier": "verified",
       "featuredRank": 81,
-      "sha256": "2fb37de97149bea05fa540017a9e68ecaf9777596e390ccaf65d2eea4b67647c",
-      "sizeBytes": 33931,
-      "coverAsset": null,
+      "sha256": "53b05a2c04e4ecfe0813f70fdf1f3ff3120175048c5661c0809be16b7b1c636b",
+      "sizeBytes": 50694,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2871,7 +2917,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 14.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2885,9 +2932,9 @@
       "iconEmoji": "🔺",
       "trustTier": "verified",
       "featuredRank": 82,
-      "sha256": "cdcbce947b0cb25e61c8d7a7286dadab90f226ba5d3e7c65b4c96a19bf7d85a2",
-      "sizeBytes": 17952,
-      "coverAsset": null,
+      "sha256": "80e1f63dc7045bf57b7e3b99cbbe69dbfc6200ff2cfd8ad4261cd663554c0b64",
+      "sizeBytes": 34704,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2905,7 +2952,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2919,9 +2967,9 @@
       "iconEmoji": "🔺",
       "trustTier": "verified",
       "featuredRank": 83,
-      "sha256": "f12db2ecb854325e0f93ee8868dfeeb5cc0fe763d222f5f59b03d25e8bdaeb93",
-      "sizeBytes": 38688,
-      "coverAsset": null,
+      "sha256": "3fed6d86bf3ac703a284b7ef1f083b8b82f1c735c6907300703ad51df4d2e783",
+      "sizeBytes": 55433,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2939,7 +2987,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2953,9 +3002,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 84,
-      "sha256": "df00f2b918ee0613df3ee38cc70d18209e932f36ff02dad81eec195c6781b7a1",
-      "sizeBytes": 24358,
-      "coverAsset": null,
+      "sha256": "8563bf94457e5a9285a82dd5f70b6735a0195e54804673b7668aaf9d3716506f",
+      "sizeBytes": 41725,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -2974,7 +3023,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 12.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -2988,9 +3038,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 85,
-      "sha256": "ab314fec7b13c16cca70bfbdccaba3fc1ad0c7120cfa33ecd606ad68147de6cd",
-      "sizeBytes": 29899,
-      "coverAsset": null,
+      "sha256": "23bba92b7afdf31848821587dff2f0d5f9d4de4ac4b24bd77b396bcd05575084",
+      "sizeBytes": 47167,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3009,7 +3059,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 12.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3023,9 +3074,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 86,
-      "sha256": "76b153cc0a384ad4fbaac98893bc1c6c7a48a792922e6fc61f31e735b6a6e747",
-      "sizeBytes": 20352,
-      "coverAsset": null,
+      "sha256": "5c8176b8a147395d08aad255b51a4e2fcc5084ae08fa7fe43b1b2e4d7be4efbc",
+      "sizeBytes": 37832,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3043,7 +3094,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3057,9 +3109,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 87,
-      "sha256": "bae38694c0d913370f907ccd898d9954902fc40eb094ad4a9b867351375ae16a",
-      "sizeBytes": 19666,
-      "coverAsset": null,
+      "sha256": "0248f5abdec2f32314bb7152620cadf8d0322ae5a47fa6ddcc2312662b0e2b28",
+      "sizeBytes": 37276,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3077,7 +3129,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3091,9 +3144,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 88,
-      "sha256": "d0c1e7f031c6848199164d0de30e42ec739fb45087a0f2e17eaff48b9182a350",
-      "sizeBytes": 18132,
-      "coverAsset": null,
+      "sha256": "c59c058656a7de92956817dbdd4b042f1335cae16d316489ccdc23353c64d238",
+      "sizeBytes": 34992,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3111,7 +3164,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3125,9 +3179,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 89,
-      "sha256": "1cdf4542ee221b891aea03a9c3fbbf66378d334d14452bf32406c4e3d89545c6",
-      "sizeBytes": 18596,
-      "coverAsset": null,
+      "sha256": "0d43785e5a92dfb573b280c7e06dd4e1f1db5760a69b342cc1d4ce76a4446d81",
+      "sizeBytes": 35315,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3145,7 +3199,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3159,9 +3214,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 90,
-      "sha256": "3afe00a792e24f9f025f4eda77af648c448ca4817e5018c5e66b9451e6211381",
-      "sizeBytes": 5338,
-      "coverAsset": null,
+      "sha256": "9da3ac9997295866667cf288c696f2298f87bc021954db7150692cef67c192e8",
+      "sizeBytes": 22548,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3179,7 +3234,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3193,9 +3249,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 91,
-      "sha256": "a44221232e92975e8163f9d36028d531c8d2e2833c4240ae551ddeddbf8f3b2e",
-      "sizeBytes": 22443,
-      "coverAsset": null,
+      "sha256": "4388783cb30ead8c11dcd7ca84116138a52d2760eae895089cdcda05775c6e03",
+      "sizeBytes": 39688,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3213,7 +3269,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3227,9 +3284,9 @@
       "iconEmoji": "🗼",
       "trustTier": "verified",
       "featuredRank": 92,
-      "sha256": "453cc886043050041ecc2a70bed1c58e2279bb4a547dc7d43db74953350aebfe",
-      "sizeBytes": 24722,
-      "coverAsset": null,
+      "sha256": "73fe1565201ee9868e1ce8c1cffe57d1656464447711d6d4dbaca9511aee005e",
+      "sizeBytes": 41782,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3247,7 +3304,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3261,9 +3319,9 @@
       "iconEmoji": "☀️",
       "trustTier": "verified",
       "featuredRank": 93,
-      "sha256": "f63c1e4b8188687729f798bfe2b4a561c36ececd366c0af2dead8d9d44012168",
-      "sizeBytes": 66960,
-      "coverAsset": null,
+      "sha256": "a2f46f9d6e6831cad7214c3c23f7039d8a483656748db44d67cfea24d4ef8f21",
+      "sizeBytes": 84261,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3282,7 +3340,8 @@
           "mode": "auto_loop",
           "stopsOnUserInput": false,
           "durationSecs": 14.0
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3296,9 +3355,9 @@
       "iconEmoji": "☀️",
       "trustTier": "verified",
       "featuredRank": 94,
-      "sha256": "0cbf786cc2139d0364736a94bbfb1c467311620de2d2d861fe35cde8ef400fcd",
-      "sizeBytes": 26808,
-      "coverAsset": null,
+      "sha256": "cb95f5e2e05d0b4fd58205ffaa6622ca2c7e75c611c429497bb10c91c98cc31e",
+      "sizeBytes": 43364,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3316,7 +3375,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3330,9 +3390,9 @@
       "iconEmoji": "🚀",
       "trustTier": "verified",
       "featuredRank": 95,
-      "sha256": "e4b4c41194b5b096da53a84a17b7f5274578b840677338fa531ff9ceee5689b7",
-      "sizeBytes": 26111,
-      "coverAsset": null,
+      "sha256": "6e506617fd79434512c1140e2be58997556f067b68e0a381e6e3b8c95f2c3e5b",
+      "sizeBytes": 41165,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3350,7 +3410,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3364,9 +3425,9 @@
       "iconEmoji": "🎭",
       "trustTier": "verified",
       "featuredRank": 96,
-      "sha256": "731442c410d38e82e601f22869c0dcd10596ab8a50b39d7ab72eabc0835abdea",
-      "sizeBytes": 29737,
-      "coverAsset": null,
+      "sha256": "7fb1bc87e997b3e28e9963d4c5c063afe61d40ba7fbb3a6553fc47e77c9b0bcb",
+      "sizeBytes": 45822,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3384,7 +3445,8 @@
           "loops": true,
           "mode": "auto_loop",
           "stopsOnUserInput": false
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3398,8 +3460,8 @@
       "iconEmoji": "💥",
       "trustTier": "verified",
       "featuredRank": 97,
-      "sha256": "06bb8991a965a539f0b6034ff07b7fb03d3fd26c4662872ad9fe8605189b5831",
-      "sizeBytes": 116505,
+      "sha256": "6e344e51a0acca8b44e16bc4ff79f0fbba044584ccfe1d6927032f68840158f5",
+      "sizeBytes": 116501,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -3470,8 +3532,8 @@
       "iconEmoji": "🥊",
       "trustTier": "verified",
       "featuredRank": 99,
-      "sha256": "0fde1697f69a7fa34195f3694430debe8989014b737a3f92cdfc79c2bb159476",
-      "sizeBytes": 155121,
+      "sha256": "a5dfa4dea000a3a77d39266bc05e318cf74f6dc321d5e42c99e54f9d2c08af8c",
+      "sizeBytes": 155117,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -3505,7 +3567,7 @@
       "iconEmoji": "🌐",
       "trustTier": "verified",
       "featuredRank": 100,
-      "sha256": "a808954c965334c938c157b67c7dac009c9b094799d3dbfec818da478c582249",
+      "sha256": "f81e5afee30dc15d3b882074ba66de02cf1ee81e46c0a4a75d29416e4680d8c5",
       "sizeBytes": 118643,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
@@ -3542,8 +3604,8 @@
       "iconEmoji": "🚲",
       "trustTier": "verified",
       "featuredRank": 101,
-      "sha256": "43cd39b02af20ff296dd706adb416b319f6848bacb975da841537fb89fbe6633",
-      "sizeBytes": 136474,
+      "sha256": "1734f020f5b2493c024d39a6df8c955ba38d7827965d79140eb4efbd5456ca2c",
+      "sizeBytes": 136472,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -3578,8 +3640,8 @@
       "iconEmoji": "🌌",
       "trustTier": "verified",
       "featuredRank": 102,
-      "sha256": "1887c0d672ccc5029bea8daeb9ef5cb73cf6b6452d2522d5a777fd57339c63ae",
-      "sizeBytes": 113784,
+      "sha256": "119b50beb8a96710cbdbafb5b6b7400fa3948a8b258dd708ab5ecdac716718f4",
+      "sizeBytes": 113782,
       "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
@@ -3615,9 +3677,9 @@
       "iconEmoji": "🎵",
       "trustTier": "verified",
       "featuredRank": 103,
-      "sha256": "4a5a3509887b4264e17d2b11fdc91293c9ce63dcfeb94a8351d260621812f95b",
-      "sizeBytes": 132683,
-      "coverAsset": null,
+      "sha256": "13d0fba2f4f37919a1818212f7116ca1caa5b7b5f6c2125ea58d0624e84c0a6a",
+      "sizeBytes": 149920,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3636,7 +3698,8 @@
           "loops": true,
           "mode": "custom_hook",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3650,9 +3713,9 @@
       "iconEmoji": "🎨",
       "trustTier": "verified",
       "featuredRank": 104,
-      "sha256": "f0066d37237cc9c6f6c5aa77550053a6513a54607940d8766144523af7657b06",
-      "sizeBytes": 35587,
-      "coverAsset": null,
+      "sha256": "55ed521ba8a924d69bf5b070e271df2cb18b6727b66bc5980fccb0c58e557cdf",
+      "sizeBytes": 53811,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3670,7 +3733,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3684,9 +3748,9 @@
       "iconEmoji": "🎨",
       "trustTier": "verified",
       "featuredRank": 105,
-      "sha256": "6f7af6a10b2ad1a5b34f2261c5afcc6b79b2b3e8212b7841830192e44f64823d",
-      "sizeBytes": 24979,
-      "coverAsset": null,
+      "sha256": "872a6d3035245e620473bb73766c0e7727a569ebba7a6649f498056642502bf1",
+      "sizeBytes": 42549,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3704,7 +3768,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     },
     {
@@ -3718,9 +3783,9 @@
       "iconEmoji": "🎨",
       "trustTier": "verified",
       "featuredRank": 106,
-      "sha256": "01d6803f351b5f93c3ece40fedb8b66741baf244c58af0036909fef9ba2b8b31",
-      "sizeBytes": 11894,
-      "coverAsset": null,
+      "sha256": "fe756f472014c68180ccd13df7127da79a185086bd3b924761069c517fe16fc3",
+      "sizeBytes": 30208,
+      "coverAsset": "assets/cover.jpg",
       "interactive": {
         "hasUi": true,
         "swipeFeedEligible": true,
@@ -3738,7 +3803,8 @@
           "loops": false,
           "mode": "none",
           "stopsOnUserInput": true
-        }
+        },
+        "coverAsset": "assets/cover.jpg"
       }
     }
   ]

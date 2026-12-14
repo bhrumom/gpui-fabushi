@@ -30,9 +30,29 @@ static const int32_t kFabushiSlotParked = 2;
 static NSString *const kFabushiSwipeAnimKey = @"fabushiSwipe";
 static NSString *const kFabushiCoverFadeAnimKey = @"fabushiCoverFade";
 static NSString *const kFabushiShimmerAnimKey = @"fabushiCoverShimmer";
+static const uint32_t kFabushiDefaultSwipeDurationMs = 195;
 
 static inline CGColorRef fabushi_srgb_cgcolor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a].CGColor;
+}
+
+static inline void fabushi_apply_trilinear_upscaling(CALayer *layer) {
+    if (!layer) {
+        return;
+    }
+    layer.magnificationFilter = kCAFilterTrilinear;
+    layer.minificationFilter = kCAFilterTrilinear;
+}
+
+static inline void fabushi_opt_in_120hz_promotion(CAAnimation *anim) {
+    if (!anim) {
+        return;
+    }
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 120000
+    if (@available(macOS 12.0, *)) {
+        anim.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 120.0, 120.0);
+    }
+#endif
 }
 
 static void fabushi_set_inactive_policy(NSView *view, NSInteger policy) {
@@ -67,6 +87,7 @@ static void fabushi_apply_layer_props(NSView *view, CGFloat zPos, BOOL opaque, B
     layer.zPosition = zPos;
     layer.opaque = opaque;
     layer.drawsAsynchronously = drawsAsync;
+    fabushi_apply_trilinear_upscaling(layer);
 }
 
 static void fabushi_apply_slot_role_locked(NSView *view, NSRect deckBounds, int32_t role) {
@@ -160,6 +181,7 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
         cover.opaque = YES;
         cover.masksToBounds = YES;
         cover.contentsGravity = kCAGravityResizeAspectFill;
+        fabushi_apply_trilinear_upscaling(cover);
         cover.backgroundColor = fabushi_srgb_cgcolor(5.0 / 255.0, 6.0 / 255.0, 11.0 / 255.0, 1.0);
         cover.hidden = YES;
         cover.opacity = 1.0f;
@@ -226,8 +248,11 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
     if (!root.backgroundColor) {
         root.backgroundColor = fabushi_srgb_cgcolor(5.0 / 255.0, 6.0 / 255.0, 11.0 / 255.0, 1.0);
     }
-    if (self.coverLayer && self.coverLayer.superlayer != root) {
-        [root addSublayer:self.coverLayer];
+    if (self.coverLayer) {
+        fabushi_apply_trilinear_upscaling(self.coverLayer);
+        if (self.coverLayer.superlayer != root) {
+            [root addSublayer:self.coverLayer];
+        }
     }
 }
 
@@ -287,7 +312,9 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
         return;
     }
     CGFloat scale = [self resolvedBackingScale];
-    self.coverLayer.frame = b;
+    if (!NSEqualRects(self.coverLayer.frame, b)) {
+        self.coverLayer.frame = b;
+    }
     self.coverLayer.contentsScale = scale;
 
     CGFloat w = b.size.width;
@@ -340,6 +367,7 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
     anim.autoreverses = YES;
     anim.repeatCount = HUGE_VALF;
     anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    fabushi_opt_in_120hz_promotion(anim);
     [self.progressBarLayer addAnimation:anim forKey:kFabushiShimmerAnimKey];
 }
 
@@ -376,21 +404,22 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
 
 static CASpringAnimation *fabushi_make_swipe_spring(CGFloat fromY, CGFloat toY, uint32_t duration_ms) {
     CASpringAnimation *spring = [CASpringAnimation animationWithKeyPath:@"position.y"];
-    spring.stiffness = 420.0;
-    spring.damping = 38.0;
+    spring.stiffness = 460.0;
+    spring.damping = 40.0;
     spring.mass = 1.0;
     spring.initialVelocity = 0.0;
     spring.fromValue = @(fromY);
     spring.toValue = @(toY);
     CFTimeInterval dur = (duration_ms > 0)
         ? ((CFTimeInterval)duration_ms / 1000.0)
-        : spring.settlingDuration;
+        : ((CFTimeInterval)kFabushiDefaultSwipeDurationMs / 1000.0);
     if (dur < 0.14) {
         dur = 0.14;
     } else if (dur > 0.45) {
         dur = 0.45;
     }
     spring.duration = dur;
+    fabushi_opt_in_120hz_promotion(spring);
     return spring;
 }
 
@@ -526,6 +555,22 @@ void fabushi_scene_deck_sync_frame(
     }
 }
 
+void fabushi_scene_apply_trilinear_filter(void *webview_ptr) {
+    if (webview_ptr == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        NSView *wv = (__bridge NSView *)webview_ptr;
+        if (![wv isKindOfClass:[NSView class]]) {
+            return;
+        }
+        if (!wv.wantsLayer) {
+            wv.wantsLayer = YES;
+        }
+        fabushi_apply_trilinear_upscaling(wv.layer);
+    }
+}
+
 void fabushi_scene_deck_attach_webview(void *deck_ptr, void *webview_ptr) {
     if (deck_ptr == NULL || webview_ptr == NULL) {
         return;
@@ -550,6 +595,8 @@ void fabushi_scene_deck_attach_webview(void *deck_ptr, void *webview_ptr) {
             fabushi_apply_slot_role_locked(wv, deck.bounds, kFabushiSlotParked);
             [deck addSubview:wv positioned:NSWindowBelow relativeTo:nil];
         } else {
+            wv.wantsLayer = YES;
+            fabushi_apply_trilinear_upscaling(wv.layer);
             if (deck.bounds.size.width >= 2.0 && deck.bounds.size.height >= 2.0) {
                 wv.frame = deck.bounds;
             }
@@ -612,11 +659,15 @@ void fabushi_scene_deck_set_cover_state(
             && [deck.coverLayer animationForKey:kFabushiCoverFadeAnimKey] != nil) {
             return;
         }
+        BOOL swipeInFlightOnCover = (deck.coverLayer != nil)
+            && ([deck.coverLayer animationForKey:kFabushiSwipeAnimKey] != nil);
         deck.coverGeneration += 1;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         [deck.coverLayer removeAnimationForKey:kFabushiCoverFadeAnimKey];
-        [deck.coverLayer removeAnimationForKey:kFabushiSwipeAnimKey];
+        if (visible == 0 || !swipeInFlightOnCover) {
+            [deck.coverLayer removeAnimationForKey:kFabushiSwipeAnimKey];
+        }
         if (visible != 0) {
             fabushi_populate_cover_locked(deck, poster_bytes, poster_len, title_utf8, subtitle_utf8);
             deck.coverLayer.zPosition = 10.0;
@@ -681,6 +732,7 @@ void fabushi_scene_deck_reveal_active_crossfade(
         fade.duration = dur;
         fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
         fade.removedOnCompletion = YES;
+        fabushi_opt_in_120hz_promotion(fade);
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];

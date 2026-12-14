@@ -21,7 +21,7 @@ use gpui_telegram_proto::miniapp_package_contracts::{
 };
 use gpui_telegram_proto::moderation_contracts::ContentVisibility;
 
-use super::pool::{ScenePerfTier, SwipeWheelController};
+use super::pool::{MAX_LIVE_POOL_SLOTS, ScenePerfTier, SwipeWheelController};
 
 /// Minimum cooldown between consecutive Douyin-style wheel/trackpad item switches.
 pub const DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS: u64 = 300;
@@ -344,6 +344,66 @@ impl ImmersiveFeedItem {
             ImmersiveItemPayload::Game { app_id, .. } => app_id.as_deref(),
             _ => None,
         }
+    }
+
+    pub fn local_fapp_path(&self) -> Option<&str> {
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin {
+                local_fapp_path, ..
+            } => local_fapp_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical flagship `.fbscene` Native 3D world slug when this feed item has an
+    /// AOT-baked zero-WebView Native 3D scene (`world-slices-xxl`, `world-slices-xl*`,
+    /// `time-slices-xl`, `spectrum-slices`), or `None` for general `.fapp` / WebGL2 / hosted apps.
+    pub fn native_3d_candidate_key(&self) -> Option<String> {
+        let eligible = matches!(
+            &self.payload,
+            ImmersiveItemPayload::CodeScene(_)
+                | ImmersiveItemPayload::UiPlugin {
+                    distribution_kind: AppDistributionKind::FappBundle,
+                    ..
+                }
+                | ImmersiveItemPayload::Game {
+                    launch_url: None,
+                    ..
+                }
+        );
+        if !eligible {
+            return None;
+        }
+        if let Some(aid) = self.ui_plugin_app_id()
+            && crate::views::scenes_native::is_native_3d_scene_candidate(aid)
+        {
+            return Some(fabushi_harness::native_scene::canonical_flagship_slug(aid).to_string());
+        }
+        let slug = self.stage_slug();
+        if crate::views::scenes_native::is_native_3d_scene_candidate(&slug) {
+            return Some(fabushi_harness::native_scene::canonical_flagship_slug(&slug).to_string());
+        }
+        if crate::views::scenes_native::is_native_3d_scene_candidate(&self.id) {
+            return Some(
+                fabushi_harness::native_scene::canonical_flagship_slug(&self.id).to_string(),
+            );
+        }
+        None
+    }
+
+    /// Returns `true` when this item should auto-activate the Zero-WebView Native 3D `.fbscene`
+    /// stage (`Native3DStageEngine`) rather than a `WKWebView` / `CEF` WebGL2 slot.
+    pub fn uses_native_3d_stage(&self, playback_mode: CodeScenePlaybackMode) -> bool {
+        if let ImmersiveItemPayload::CodeScene(scene) = &self.payload
+            && playback_mode == CodeScenePlaybackMode::Video
+            && scene.video_url.is_some()
+        {
+            return false;
+        }
+        self.native_3d_candidate_key().is_some()
     }
 
     /// Stable cache key used by `fabushi_harness::scenes::ScenePosterCache` to persist
@@ -1146,6 +1206,7 @@ pub struct ScenesWorkspaceState {
     pub downloading_plugin_ids: HashSet<String>,
     pub ram_mounted_plugin_ids: HashSet<String>,
     pub plugin_download_status: HashMap<String, String>,
+    pub plugin_cover_bytes: HashMap<String, Arc<Vec<u8>>>,
     pub pending_dynamic_scenes: HashMap<String, (String, DynamicSceneRegistration)>,
     pub recorded_view_ids: HashSet<String>,
     pub liked_plugin_ids: HashSet<String>,
@@ -1211,6 +1272,7 @@ impl ScenesWorkspaceState {
             downloading_plugin_ids: HashSet::new(),
             ram_mounted_plugin_ids: HashSet::new(),
             plugin_download_status: HashMap::new(),
+            plugin_cover_bytes: HashMap::new(),
             pending_dynamic_scenes: HashMap::new(),
             recorded_view_ids: HashSet::new(),
             liked_plugin_ids: HashSet::new(),
@@ -1220,6 +1282,46 @@ impl ScenesWorkspaceState {
             last_transition_dir: 0,
             visible_cache: RefCell::new(None),
         }
+    }
+
+    /// Caches verified `.fapp` / scene raw cover bytes (`PNG`/`JPEG`/`WebP`) in RAM under `key`
+    /// (by `item_id` and `app_id`, case-insensitive) without ever clearing the full table on cold jumps.
+    pub fn cache_plugin_cover_bytes(&mut self, key: &str, bytes: Arc<Vec<u8>>) {
+        let norm = key.trim().to_ascii_lowercase();
+        if norm.is_empty() || bytes.is_empty() {
+            return;
+        }
+        if self.plugin_cover_bytes.len() >= 256 && !self.plugin_cover_bytes.contains_key(&norm) {
+            if let Some(evict_key) = self.plugin_cover_bytes.keys().next().cloned() {
+                self.plugin_cover_bytes.remove(&evict_key);
+            }
+        }
+        self.plugin_cover_bytes.insert(norm, bytes);
+    }
+
+    /// Looks up cached raw cover bytes for `item` across `item.id`, `app_id`, and `stage_slug`.
+    pub fn lookup_plugin_cover_bytes(&self, item: &ImmersiveFeedItem) -> Option<Arc<Vec<u8>>> {
+        let id_key = item.id.trim().to_ascii_lowercase();
+        if !id_key.is_empty()
+            && let Some(hit) = self.plugin_cover_bytes.get(&id_key)
+        {
+            return Some(Arc::clone(hit));
+        }
+        if let Some(aid) = item.ui_plugin_app_id() {
+            let aid_key = aid.trim().to_ascii_lowercase();
+            if !aid_key.is_empty()
+                && let Some(hit) = self.plugin_cover_bytes.get(&aid_key)
+            {
+                return Some(Arc::clone(hit));
+            }
+        }
+        let slug_key = item.stage_slug();
+        if !slug_key.is_empty()
+            && let Some(hit) = self.plugin_cover_bytes.get(&slug_key)
+        {
+            return Some(Arc::clone(hit));
+        }
+        None
     }
 
     /// Invalidates the memoized sorted feed cache whenever underlying items or metadata mutate.
@@ -1476,7 +1578,7 @@ impl ScenesWorkspaceState {
         items.get(idx).cloned()
     }
 
-    /// Returns `(prev_item, next_item)` around `active_index` in O(1) for the 3-slot warm pool.
+    /// Returns `(prev_item, next_item)` around `active_index` in O(1).
     pub fn neighbor_items(&self) -> (Option<ImmersiveFeedItem>, Option<ImmersiveFeedItem>) {
         let items = self.visible_items_arc();
         let len = items.len();
@@ -1502,9 +1604,38 @@ impl ScenesWorkspaceState {
         }
     }
 
-    /// Returns items in `[N, N + dir, N + 2*dir, N - dir]` so `ScenePosterCache` can warm
-    /// cached JPEG posters from disk into RAM off-thread before the user swipes.
-    pub fn poster_prefetch_targets(&self, dir: i8) -> Vec<ImmersiveFeedItem> {
+    /// Returns up to `2` unique forward directional lookahead neighbors `[N + dir, N + 2*dir]`
+    /// (excluding active slide `N`) for staggered 1-at-a-time cascade prewarming.
+    pub fn directional_lookahead_items(&self, dir: i8) -> Vec<ImmersiveFeedItem> {
+        let items = self.visible_items_arc();
+        let len = items.len();
+        if len <= 1 {
+            return Vec::new();
+        }
+        let cur = self.active_index.min(len - 1);
+        let step_by = |offset: isize| -> usize {
+            let n = len as isize;
+            (((cur as isize + offset) % n) + n) as usize % len
+        };
+        let sign: isize = if dir < 0 { -1 } else { 1 };
+        let mut seen = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(2);
+        for off in [sign, sign * 2] {
+            let idx = step_by(off);
+            if idx != cur && !seen.contains(&idx) {
+                seen.push(idx);
+                if let Some(it) = items.get(idx) {
+                    out.push(it.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the 4-slot live pool retention window `[N, N + dir, N + 2*dir, N - dir]`
+    /// (`1` active `N`, `2` forward directional lookahead neighbors `N + dir` and `N + 2*dir`,
+    /// and `1` backward neighbor `N - dir`, capped at [`MAX_LIVE_POOL_SLOTS`] = `4`).
+    pub fn live_pool_window_items(&self, dir: i8) -> Vec<ImmersiveFeedItem> {
         let items = self.visible_items_arc();
         let len = items.len();
         if len == 0 {
@@ -1516,18 +1647,38 @@ impl ScenesWorkspaceState {
             (((cur as isize + offset) % n) + n) as usize % len
         };
         let sign: isize = if dir < 0 { -1 } else { 1 };
-        let mut seen = Vec::with_capacity(4);
-        let mut out = Vec::with_capacity(4);
+        let mut seen = Vec::with_capacity(MAX_LIVE_POOL_SLOTS);
+        let mut out = Vec::with_capacity(MAX_LIVE_POOL_SLOTS);
         for off in [0isize, sign, sign * 2, -sign] {
+            if out.len() >= MAX_LIVE_POOL_SLOTS {
+                break;
+            }
             let idx = step_by(off);
             if !seen.contains(&idx) {
                 seen.push(idx);
-                if let Some(it) = items.get(idx) {
+                if let Some(it) = items.get(idx)
+                    && !out.iter().any(|existing: &ImmersiveFeedItem| existing.id == it.id)
+                {
                     out.push(it.clone());
                 }
             }
         }
         out
+    }
+
+    /// Returns the deduplicated `item.id` list for the 4-slot `[N - dir, N, N + dir, N + 2*dir]`
+    /// live pool retention window (`<= MAX_LIVE_POOL_SLOTS`).
+    pub fn live_pool_keep_ids(&self, dir: i8) -> Vec<String> {
+        self.live_pool_window_items(dir)
+            .into_iter()
+            .map(|it| it.id)
+            .collect()
+    }
+
+    /// Returns items in `[N, N + dir, N + 2*dir, N - dir]` so `ScenePosterCache` can warm
+    /// cached JPEG posters from disk into RAM off-thread before the user swipes.
+    pub fn poster_prefetch_targets(&self, dir: i8) -> Vec<ImmersiveFeedItem> {
+        self.live_pool_window_items(dir)
     }
 
     pub fn active_scene(&self) -> Option<CodeSceneDto> {
@@ -1537,9 +1688,9 @@ impl ScenesWorkspaceState {
         })
     }
 
-    /// Returns up to `count` adjacent uninstalled `FappBundle` plugins in strict priority order
-    /// (`N+1` highest priority, then `N+2`, `N+3`, then `N-1`) eligible for concurrent background
-    /// cloud download & pre-warming so swiping feels instantaneous (`<16ms`).
+    /// Returns up to `count` adjacent uninstalled `FappBundle` plugins in strict directional
+    /// priority order (`N + dir` highest priority, then `N + 2*dir`, `N + 3*dir`, then `N - dir`)
+    /// eligible for concurrent background cloud download & pre-warming.
     pub fn next_prefetch_plugins(
         &self,
         count: usize,
@@ -1550,19 +1701,24 @@ impl ScenesWorkspaceState {
             return Vec::new();
         }
         let cur = self.active_index.min(len - 1);
+        let step_by = |offset: isize| -> usize {
+            let n = len as isize;
+            (((cur as isize + offset) % n) + n) as usize % len
+        };
+        let sign: isize = if self.last_transition_dir < 0 { -1 } else { 1 };
         let mut candidate_indices: Vec<usize> = Vec::with_capacity(4);
         for offset in [1usize, 2, 3] {
             if len > offset {
-                let idx = (cur + offset) % len;
+                let idx = step_by((offset as isize) * sign);
                 if idx != cur && !candidate_indices.contains(&idx) {
                     candidate_indices.push(idx);
                 }
             }
         }
         if len > 2 {
-            let prev1 = if cur == 0 { len - 1 } else { cur - 1 };
-            if prev1 != cur && !candidate_indices.contains(&prev1) {
-                candidate_indices.push(prev1);
+            let back1 = step_by(-sign);
+            if back1 != cur && !candidate_indices.contains(&back1) {
+                candidate_indices.push(back1);
             }
         }
         let mut out = Vec::new();

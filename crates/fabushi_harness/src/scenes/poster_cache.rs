@@ -130,12 +130,35 @@ impl std::fmt::Debug for ScenePosterCache {
 }
 
 impl ScenePosterCache {
-    /// Lazily resolves `~/.fabushi/cache/scene_posters` with **ZERO** synchronous disk I/O.
+    /// Lazily resolves the shared process-wide `~/.fabushi/cache/scene_posters` instance with
+    /// **ZERO** synchronous disk I/O on construction.
     pub fn open_default_lazy() -> Arc<Self> {
-        let root_dir = BrandConfigPaths::detect()
-            .map(|paths| paths.primary_file_for_write("cache/scene_posters"))
-            .unwrap_or_else(|| std::env::temp_dir().join("fabushi-scene-posters"));
-        Self::new_at(root_dir, DEFAULT_POSTER_RAM_MAX_BYTES, DEFAULT_POSTER_DISK_MAX_BYTES)
+        static DEFAULT_CACHE: std::sync::OnceLock<Arc<ScenePosterCache>> =
+            std::sync::OnceLock::new();
+        Arc::clone(DEFAULT_CACHE.get_or_init(|| {
+            let root_dir = BrandConfigPaths::detect()
+                .map(|paths| paths.primary_file_for_write("cache/scene_posters"))
+                .unwrap_or_else(|| std::env::temp_dir().join("fabushi-scene-posters"));
+            Self::new_at(
+                root_dir,
+                DEFAULT_POSTER_RAM_MAX_BYTES,
+                DEFAULT_POSTER_DISK_MAX_BYTES,
+            )
+        }))
+    }
+
+    /// Canonical `ScenePosterCache` key for a `.fapp` bundle (`fapp:<app_id_lower>@<version>`).
+    pub fn fapp_poster_key(app_id: &str, version: &str) -> String {
+        format!(
+            "fapp:{}@{}",
+            app_id.trim().to_ascii_lowercase(),
+            version.trim()
+        )
+    }
+
+    /// Canonical `ScenePosterCache` key for a playable `.fapp` game (`game:<app_id_lower>`).
+    pub fn game_poster_key(app_id: &str) -> String {
+        format!("game:{}", app_id.trim().to_ascii_lowercase())
     }
 
     /// Creates a lazy poster cache rooted at `root_dir` with explicit RAM and disk byte budgets.
@@ -167,6 +190,39 @@ impl ScenePosterCache {
     /// Instant RAM membership check (zero disk I/O; safe on the UI thread).
     pub fn has_ram(&self, key: &str) -> bool {
         !key.trim().is_empty() && self.inner.ram.read().entries.contains_key(&Self::sanitize_poster_key(key))
+    }
+
+    /// Pre-seeds the `64 MiB` RAM LRU with embedded `.fapp` cover asset bytes
+    /// (`manifest.interactive.coverAsset`) ONLY when no captured poster exists yet in RAM or on disk.
+    ///
+    /// If a captured first-frame `.jpg` already exists on disk, warms that captured poster into RAM
+    /// instead of overwriting it with static cover bytes. Never writes static cover bytes to disk.
+    pub fn seed_ram_if_absent(&self, key: &str, cover_bytes: Vec<u8>) -> bool {
+        if key.trim().is_empty() || cover_bytes.is_empty() || cover_bytes.len() > MAX_POSTER_ENTRY_BYTES {
+            return false;
+        }
+        let shared = Arc::new(cover_bytes);
+        self.seed_ram_shared_if_absent(key, &shared)
+    }
+
+    /// Shared-buffer variant of [`Self::seed_ram_if_absent`] avoiding extra byte copies.
+    pub fn seed_ram_shared_if_absent(&self, key: &str, cover_bytes: &Arc<Vec<u8>>) -> bool {
+        if key.trim().is_empty() || cover_bytes.is_empty() || cover_bytes.len() > MAX_POSTER_ENTRY_BYTES {
+            return false;
+        }
+        if self.has_ram(key) {
+            return false;
+        }
+        if self.load_or_read_disk(key).is_some() {
+            return false;
+        }
+        let safe_key = Self::sanitize_poster_key(key);
+        let mut guard = self.inner.ram.write();
+        if guard.entries.contains_key(&safe_key) {
+            return false;
+        }
+        guard.insert(safe_key, Arc::clone(cover_bytes));
+        true
     }
 
     /// Checks RAM first; on miss reads `<root>/<sha256>.jpg` from disk and warms the RAM LRU.
@@ -229,5 +285,32 @@ mod tests {
         assert_eq!(reopened.load_or_read_disk("scene:b").unwrap().as_slice(), jpg_b.as_slice());
         assert!(reopened.has_ram("scene:b"));
         assert_eq!(reopened.load_or_read_disk("scene:c").unwrap().as_slice(), jpg_c.as_slice());
+    }
+
+    #[test]
+    fn seed_ram_if_absent_preseeds_cover_without_clobbering_captured_posters() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().join("posters_seed");
+        let cache = ScenePosterCache::new_at(&root, 256 * 1024, 256 * 1024);
+        let key = ScenePosterCache::fapp_poster_key("Com.Fabushi.World-Slices-XXL", "1.0.0");
+        assert_eq!(key, "fapp:com.fabushi.world-slices-xxl@1.0.0");
+
+        let cover = b"\x89PNG\r\n\x1a\nCOVER".to_vec();
+        assert!(cache.seed_ram_if_absent(&key, cover.clone()));
+        assert!(!root.exists(), "RAM cover pre-seed must not write static cover to disk");
+        assert_eq!(cache.get_ram(&key).unwrap().as_slice(), cover.as_slice());
+        assert!(!cache.seed_ram_if_absent(&key, b"OTHER".to_vec()));
+
+        let captured = b"\xFF\xD8\xFF\xE0CAPTURED_FRAME1".to_vec();
+        cache.put_poster_jpeg(&key, captured.clone());
+        assert_eq!(cache.get_ram(&key).unwrap().as_slice(), captured.as_slice());
+
+        let cold = ScenePosterCache::new_at(&root, 256 * 1024, 256 * 1024);
+        assert!(!cold.seed_ram_if_absent(&key, cover));
+        assert_eq!(
+            cold.get_ram(&key).unwrap().as_slice(),
+            captured.as_slice(),
+            "existing disk-persisted captured poster must win over static cover seed"
+        );
     }
 }

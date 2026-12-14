@@ -602,7 +602,7 @@ async fn dpr_extreme_aot_profile_injection_singleflight_and_bridge_event_backcom
     )
     .unwrap();
 
-    // 1. `?dpr=extreme` injects static AOT profile (DPR 0.75, shadow 512, finishToFlush: true).
+    // 1. `?dpr=extreme` on Heavy (55..=87) injects static AOT profile (DPR 0.72, shadow 512, finishToFlush: true).
     let extreme_url = format!(
         "{}/s/{}/fapp/io.fabushi.scene.aot-profile-demo/?dpr=extreme",
         srv.base_url(),
@@ -610,7 +610,7 @@ async fn dpr_extreme_aot_profile_injection_singleflight_and_bridge_event_backcom
     );
     let html = client.get(&extreme_url).send().await.unwrap().text().await.unwrap();
     assert!(html.contains(r#""dprMode":"extreme""#));
-    assert!(html.contains(r#""staticDprCap":0.75"#));
+    assert!(html.contains(r#""staticDprCap":0.72"#));
     assert!(html.contains(r#""shadowMapCap":512"#));
     assert!(html.contains(r#""finishToFlush":true"#));
     assert_eq!(srv.active_dpr_mode(), SceneDprMode::Extreme);
@@ -628,4 +628,99 @@ async fn dpr_extreme_aot_profile_injection_singleflight_and_bridge_event_backcom
     assert_eq!(gov.frame_ms, Some(14.2));
     assert_eq!(gov.drs_scale, Some(1.0));
     assert_eq!(gov.governor_active, Some(true));
+}
+
+#[tokio::test]
+async fn live_navigation_prewarms_bidirectional_neighbors_and_preseeds_poster_cache_ram() {
+    let tmp = TempDir::new().unwrap();
+    let (sk, vk) = generate_ed25519_keypair().unwrap();
+    let policy = FappVerificationPolicy::default().with_trusted_key("bi-k1", vk);
+    let installer = Arc::new(FabushiAppInstaller::open(tmp.path().join("apps")).unwrap());
+    let poster_cache =
+        crate::scenes::ScenePosterCache::new_at(tmp.path().join("posters"), 4 * 1024 * 1024, 8 * 1024 * 1024);
+
+    let ids = [
+        "io.fabushi.feed.slide-0",
+        "io.fabushi.feed.slide-1",
+        "io.fabushi.feed.slide-2",
+        "io.fabushi.feed.slide-3",
+        "io.fabushi.feed.slide-4",
+    ];
+    for (idx, &aid) in ids.iter().enumerate() {
+        let mut manifest = FabushiAppManifestV1::default();
+        manifest.id = aid.to_string();
+        manifest.slug = format!("slide-{idx}");
+        manifest.name = format!("Slide {idx}");
+        manifest.version = "1.0.0".to_string();
+        manifest.author = AppAuthorSpec { name: "Fabushi".into(), ..Default::default() };
+        manifest.trust_tier = AppTrustTier::Verified;
+        manifest.platforms = vec![AppPlatform::Desktop];
+        manifest.entry = AppEntrypointsSpec {
+            web_dir: Some("ui/web".into()),
+            web_index: Some("ui/web/index.html".into()),
+            ..Default::default()
+        };
+        manifest.interactive = Some(InteractivePluginSpec {
+            asset_kind: InteractiveAssetKind::Scene3d,
+            cover_asset: Some("assets/cover.jpg".into()),
+            ..Default::default()
+        });
+        let mut builder = FappPackageBuilder::new(manifest).unwrap();
+        builder
+            .add_file(
+                "ui/web/index.html",
+                format!("<!doctype html><html><body><canvas></canvas><script>const SLIDE={idx};</script></body></html>")
+                    .into_bytes(),
+            )
+            .unwrap();
+        builder
+            .add_file("assets/cover.jpg", format!("COVER_BYTES_{idx}").into_bytes())
+            .unwrap();
+        let pkg = builder.build_signed(&sk, "bi-k1").unwrap();
+        installer
+            .install_from_bytes(&pkg, &policy, &InstallOptions::default())
+            .unwrap();
+    }
+
+    let srv = LocalSceneRuntimeServer::start().await.unwrap();
+    srv.set_poster_cache(Some(Arc::clone(&poster_cache)));
+    srv.set_fapp_host(Arc::clone(&installer), None);
+    srv.set_feed_sequence(&ids);
+
+    let client = reqwest::Client::new();
+    // Navigate to N = 1 (`slide-1`, `preload=0`): must prewarm bidirectional neighbors `[0, 2, 3]`!
+    let nav_url = srv.fapp_entry_url("io.fabushi.feed.slide-1", SceneInteractionMode::Browse, true);
+    assert_eq!(client.get(&nav_url).send().await.unwrap().status(), StatusCode::OK);
+    srv.wait_for_aot_idle().await;
+
+    // Neighbors N-1 (0), N+1 (2), N+2 (3) MUST have pre-seeded RAM posters AND L1 AOT HTML!
+    for neighbor_idx in [0usize, 2, 3] {
+        let aid = ids[neighbor_idx];
+        let key = crate::scenes::ScenePosterCache::fapp_poster_key(aid, "1.0.0");
+        assert_eq!(
+            poster_cache.get_ram(&key).expect("RAM poster seeded").as_slice(),
+            format!("COVER_BYTES_{neighbor_idx}").as_bytes(),
+        );
+        test_html_prepare_counts().lock().remove(aid);
+        let u = srv.fapp_entry_url_with_options(
+            aid,
+            SceneRuntimeUrlOptions {
+                mode: SceneInteractionMode::Browse,
+                autoplay_tour: true,
+                muted: true,
+                preload: true,
+                dpr: SceneDprMode::Auto,
+            },
+        );
+        assert_eq!(client.get(&u).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            test_html_prepare_counts().lock().get(aid).copied().unwrap_or_default(),
+            (0, 0),
+            "bidirectional neighbor {aid} MUST hit pre-warmed L1 RAM HTML cache"
+        );
+    }
+    assert!(
+        !poster_cache.has_ram(&crate::scenes::ScenePosterCache::fapp_poster_key(ids[4], "1.0.0")),
+        "slide-4 outside [N-1, N, N+1, N+2] window should remain cold"
+    );
 }

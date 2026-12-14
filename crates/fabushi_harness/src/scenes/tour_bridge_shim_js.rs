@@ -81,10 +81,12 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     if (dprMode === initialDprMode && aotCfg && typeof aotCfg.staticDprCap === 'number' && aotCfg.staticDprCap > 0) {
       return Math.min(nativeDpr, aotCfg.staticDprCap);
     }
-    if (dprMode === 'crisp') return nativeDpr;
-    if (dprMode === 'extreme') return Math.min(nativeDpr, aotLoadScore >= 55 ? 0.75 : 0.9);
-    if (dprMode === 'turbo') return Math.min(nativeDpr, aotLoadScore >= 75 ? 0.85 : 1.0);
+    if (dprMode === 'crisp') return Math.min(nativeDpr, 2.0);
+    if (dprMode === 'extreme') return Math.min(nativeDpr, aotLoadScore >= 88 ? 0.62 : (aotLoadScore >= 55 ? 0.72 : 0.9));
+    if (dprMode === 'turbo') return Math.min(nativeDpr, aotLoadScore >= 88 ? 0.75 : (aotLoadScore >= 55 ? 0.85 : 1.0));
+    if (aotLoadScore >= 88) return Math.min(nativeDpr, 0.88);
     if (aotLoadScore >= 55) return Math.min(nativeDpr, 1.0);
+    if (aotCfg && aotLoadScore < 30) return Math.min(nativeDpr, 1.5);
     return Math.min(nativeDpr, 1.25);
   }
   function applyDprOverride(emitResize, forceResize) {

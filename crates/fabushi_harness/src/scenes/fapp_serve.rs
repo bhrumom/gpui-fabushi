@@ -135,7 +135,7 @@ fn map_installer_err_status(err: &InstallerError) -> StatusCode {
     }
 }
 
-fn resolve_fapp_asset_with_fallback(
+pub(super) fn resolve_fapp_asset_with_fallback(
     installer: &FabushiAppInstaller,
     rec: &InstalledAppRecord,
     rel_path: &str,
@@ -596,9 +596,15 @@ pub(super) async fn serve_fapp_index(
     req_headers: HeaderMap,
 ) -> Response {
     if !state.verify_token(&token) { return StatusCode::FORBIDDEN.into_response(); }
+    if !parse_bool_query(query.preload.as_deref(), false) && state.is_aot_preprepare_enabled() {
+        let _ = super::ram_stream_hydrate::resolve_and_prewarm_bidirectional_window(
+            &state, &app_id, 1, false,
+        );
+    }
     if let Some(ram_app) = state.ram_store.get(&app_id)
         && let Some(asset) = ram_app.entry_asset()
     {
+        state.ram_store.seed_poster_from_ram_app(&ram_app, None);
         return render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers).await;
     }
     let Some(installer) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer)) else {
@@ -626,22 +632,35 @@ pub(super) async fn serve_fapp_cover(
         && let Some(rel) = ram_app.cover_rel_path()
         && let Some(asset) = ram_app.resolve_or_fetch_asset(rel, &state.ram_store).await
     {
+        state.ram_store.seed_poster_from_ram_app(&ram_app, None);
         let etag = format!("\"fapp-cover-{}\"", &asset.sha256[..asset.sha256.len().min(24)]);
         return cached_immutable_asset_response(asset.bytes, &asset.mime_type, &etag, &req_headers);
     }
 
     let installer = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer));
     if let Some(inst) = installer && let Some(rec) = inst.get_installed_arc(&app_id) {
+        let is_game = rec.manifest.category.eq_ignore_ascii_case("game")
+            || rec.manifest.interactive.as_ref().is_some_and(|i| i.asset_kind.is_game());
         let cover_rel = rec.manifest.interactive.as_ref().and_then(|i| i.cover_asset.as_deref())
             .or(rec.manifest.icon.as_deref())
             .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(rel) = cover_rel {
             if let Some(cached) = state.response_cache.get_cover(&app_id, &rec.package_sha256) {
+                if let Some(pc) = state.ram_store.poster_cache() {
+                    super::ram_stream_hydrate::seed_poster_bytes_into_cache(
+                        &pc, &rec.app_id, &rec.manifest.version, is_game, &cached.body,
+                    );
+                }
                 return cached_immutable_asset_response(cached.body, &cached.mime_type, &cached.etag, &req_headers);
             }
             if let Ok(asset) = load_installed_asset_blocking(inst, Arc::clone(&rec), rel, true).await {
                 let etag = format!("\"fapp-cover-{}\"", &asset.sha256[..asset.sha256.len().min(24)]);
                 let (body, mime) = (asset.to_shared_bytes(), asset.mime_type.clone());
+                if let Some(pc) = state.ram_store.poster_cache() {
+                    super::ram_stream_hydrate::seed_poster_bytes_into_cache(
+                        &pc, &rec.app_id, &rec.manifest.version, is_game, &body,
+                    );
+                }
                 state.response_cache.insert_cover(
                     app_id.clone(), rec.package_sha256.clone(),
                     CachedLoopbackCover { body: body.clone(), mime_type: mime.clone(), etag: etag.clone() },

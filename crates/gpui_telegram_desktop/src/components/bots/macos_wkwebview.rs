@@ -109,6 +109,7 @@ unsafe extern "C" {
         height: f64,
         visible: i32,
     );
+    fn fabushi_scene_apply_trilinear_filter(webview_ptr: *mut c_void);
     fn fabushi_scene_deck_attach_webview(deck_ptr: *mut c_void, webview_ptr: *mut c_void);
     fn fabushi_scene_deck_set_slot_presentation(
         deck_ptr: *mut c_void,
@@ -728,7 +729,7 @@ impl WkWebViewConfig {
         }
     }
 
-    /// Persistent-cache loopback scene/game preset for the 3-slot Swipe Feed recycler pool:
+    /// Persistent-cache loopback scene/game preset for the 4-slot Swipe Feed recycler pool:
     /// - Uses a scoped persistent `WKWebsiteDataStore` (`fabushi:scenes-loopback`) so Three.js
     ///   r180 and immutable loopback assets stay cached in WebKit across slides.
     /// - Sets `require_isolated_data_store = false` and `inject_telegram_proxy = false` so
@@ -756,7 +757,7 @@ impl WkWebViewConfig {
         }
     }
 
-    /// Per-slot isolated scene/game preset for the fixed 3-slot Swipe Feed recycler pool:
+    /// Per-slot isolated scene/game preset for the fixed 4-slot Swipe Feed recycler pool:
     /// - Uses a deterministic persistent per-slot `WKWebsiteDataStore` (`fabushi:scenes-slot-v2-{idx}`)
     ///   via macOS 14+ `dataStoreForIdentifier:` (falling back cleanly to `defaultDataStore` on
     ///   macOS 12–13) so each slot keeps its own isolated `WebContent` process while persisting
@@ -6937,6 +6938,7 @@ impl EmbeddedWkWebView {
             } else if config.is_scene_slot {
                 with_disabled_ca_actions(|| {
                     let _: () = msg_send![webview, setWantsLayer: YES];
+                    fabushi_scene_apply_trilinear_filter(webview as *mut c_void);
                     let layer: *mut Object = msg_send![webview, layer];
                     if !layer.is_null() {
                         let z: f64 = -20.0;
@@ -8923,6 +8925,9 @@ pub struct MacSceneDeck {
 }
 
 impl MacSceneDeck {
+    /// Tuned 120Hz ProMotion TikTok vertical swipe spring duration (`195 ms`, `stiffness = 460`, `damping = 40`).
+    pub const DEFAULT_SWIPE_DURATION_MS: u32 = 195;
+
     /// Attaches a new hardware-clipped `FabushiSceneDeckView` below any `bot_dock_overlay`
     /// inside the host `GPUIView` (`parent_addr`). Returns `None` in headless/offline tests.
     pub fn attach_to_parent_ns_view_addr(parent_addr: usize) -> Option<Self> {
@@ -9080,6 +9085,11 @@ impl MacSceneDeck {
         let subtitle_c = sanitize_opt_c_string(fallback_subtitle);
         let title_ptr = title_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
         let subtitle_ptr = subtitle_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let effective_duration_ms = if duration_ms == 0 {
+            Self::DEFAULT_SWIPE_DURATION_MS
+        } else {
+            duration_ms
+        };
 
         unsafe {
             fabushi_scene_deck_animate_swipe(
@@ -9091,7 +9101,7 @@ impl MacSceneDeck {
                 poster_len,
                 title_ptr,
                 subtitle_ptr,
-                duration_ms,
+                effective_duration_ms,
             );
         }
     }

@@ -25,9 +25,12 @@ use super::fapp_serve_helpers::{
     resolve_effective_fapp_playback, resolve_effective_playback_from_interactive,
     tour_hint_from_interactive, tour_hint_from_manifest,
 };
+use super::poster_cache::ScenePosterCache;
+pub(super) use super::ram_stream_hydrate::schedule_fapp_aot_preprepare;
 pub use super::ram_stream_hydrate::{
-    MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFetchedFappArchive, RemoteFappArchiveFetcher,
-    RemoteFappMountRequest, should_prefer_single_rtt_archive,
+    BIDIRECTIONAL_PREHYDRATE_WINDOW, MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFetchedFappArchive,
+    RemoteFappArchiveFetcher, RemoteFappMountRequest, bidirectional_neighbor_indices,
+    select_bidirectional_window, should_prefer_single_rtt_archive,
 };
 use super::runtime_html::SceneInteractionMode;
 use super::tour_bridge::SceneTourBridgeHint;
@@ -251,6 +254,8 @@ pub struct RamFappMountStore {
     inner: Mutex<StoreInner>,
     archive_fetcher: RwLock<Option<RemoteFappArchiveFetcher>>,
     disk_cache: RwLock<Option<SceneDiskCache>>,
+    poster_cache: RwLock<Option<Arc<ScenePosterCache>>>,
+    feed_sequence: RwLock<Vec<String>>,
     verification_policy: RwLock<FappVerificationPolicy>,
     on_mount_hook: RwLock<Option<RamMountWarmupHook>>,
 }
@@ -272,6 +277,8 @@ impl RamFappMountStore {
             }),
             archive_fetcher: RwLock::new(None),
             disk_cache: RwLock::new(None),
+            poster_cache: RwLock::new(Some(ScenePosterCache::open_default_lazy())),
+            feed_sequence: RwLock::new(Vec::new()),
             verification_policy: RwLock::new(FappVerificationPolicy::default().allow_self_signed_community(true)),
             on_mount_hook: RwLock::new(None),
         }
@@ -282,6 +289,19 @@ impl RamFappMountStore {
     pub fn archive_fetcher(&self) -> Option<RemoteFappArchiveFetcher> { self.archive_fetcher.read().clone() }
     pub fn set_disk_cache(&self, cache: Option<SceneDiskCache>) { *self.disk_cache.write() = cache; }
     pub fn disk_cache(&self) -> Option<SceneDiskCache> { self.disk_cache.read().clone() }
+    pub fn set_poster_cache(&self, cache: Option<Arc<ScenePosterCache>>) { *self.poster_cache.write() = cache; }
+    pub fn poster_cache(&self) -> Option<Arc<ScenePosterCache>> { self.poster_cache.read().clone() }
+    pub fn set_feed_sequence(&self, app_ids: &[&str]) {
+        let mut seq = self.feed_sequence.write();
+        seq.clear();
+        for id in app_ids {
+            let clean = id.trim();
+            if !clean.is_empty() && !seq.iter().any(|existing| existing.eq_ignore_ascii_case(clean)) {
+                seq.push(clean.to_string());
+            }
+        }
+    }
+    pub fn feed_sequence(&self) -> Vec<String> { self.feed_sequence.read().clone() }
     pub fn set_verification_policy(&self, policy: FappVerificationPolicy) { *self.verification_policy.write() = policy; }
     pub fn verification_policy(&self) -> FappVerificationPolicy { self.verification_policy.read().clone() }
     pub(super) fn set_on_mount_hook(&self, hook: Option<RamMountWarmupHook>) { *self.on_mount_hook.write() = hook; }
@@ -291,7 +311,7 @@ impl RamFappMountStore {
         }
     }
 
-    /// Protects the active and next-slot mounts from LRU eviction while stale entries can be evicted.
+    /// Protects the active and neighbor-slot mounts (`[N-1, N, N+1, N+2]`) from LRU eviction.
     pub fn set_pinned_apps(&self, app_ids: &[&str]) {
         let mut guard = self.inner.lock();
         guard.pinned_keys.clear();
@@ -350,6 +370,7 @@ impl RamFappMountStore {
             guard.total_bytes = guard.total_bytes.saturating_add(sz);
             guard.entries.insert(key, Arc::clone(&entry));
         }
+        self.seed_poster_from_ram_app(&entry, None);
         self.notify_mounted(&entry);
     }
 
@@ -644,7 +665,7 @@ fn run_aot_batch_blocking(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schedule_aot_batch(
+pub(super) fn schedule_aot_batch(
     state: Arc<super::runtime_server::RuntimeServerState>,
     source: super::fapp_serve::HtmlCapabilitySource,
     slot: &'static str,
@@ -707,6 +728,7 @@ pub(super) fn schedule_ram_app_aot_preprepare(
     state: Arc<super::runtime_server::RuntimeServerState>,
     ram_app: Arc<RamMountedApp>,
 ) {
+    state.ram_store.seed_poster_from_ram_app(&ram_app, None);
     let Some(asset) = ram_app.entry_asset() else { return; };
     let (interaction, autoplay_tour) = ram_app.resolve_playback(None, None);
     let (app_id, slug) = (ram_app.app_id.clone(), ram_app.slug.clone());
@@ -721,45 +743,6 @@ pub(super) fn schedule_ram_app_aot_preprepare(
         interaction,
         autoplay_tour,
     );
-}
-
-/// Schedules a low-priority background AOT pre-prepare for a RAM-mounted OR installed `.fapp`.
-/// Disk asset loading for installed apps runs completely off-thread via `spawn_blocking`.
-pub(super) fn schedule_fapp_aot_preprepare(
-    state: Arc<super::runtime_server::RuntimeServerState>,
-    app_id: &str,
-) {
-    if !state.is_aot_preprepare_enabled() { return; }
-    if let Some(ram_app) = state.ram_store.get(app_id) {
-        schedule_ram_app_aot_preprepare(state, ram_app);
-        return;
-    }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else { return; };
-    let Some(inst) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer)) else { return; };
-    let Some(rec) = inst.get_installed_arc(app_id) else { return; };
-    let web_index = rec.manifest.entry.web_index.as_deref().unwrap_or("ui/web/index.html").to_string();
-    let app_id_owned = rec.app_id.clone();
-    handle.spawn(async move {
-        let Ok(Ok(asset)) = tokio::task::spawn_blocking(move || {
-            inst.resolve_verified_asset_arc(&app_id_owned, &web_index)
-        })
-        .await
-        else {
-            return;
-        };
-        let (interaction, autoplay_tour) = resolve_effective_fapp_playback(&rec.manifest, None, None);
-        schedule_aot_batch(
-            state,
-            super::fapp_serve::HtmlCapabilitySource::Installed(Arc::clone(&rec)),
-            rec.active_slot.dir_name(),
-            rec.app_id.clone(),
-            rec.manifest.slug.clone(),
-            asset.sha256.clone(),
-            asset.to_shared_bytes(),
-            interaction,
-            autoplay_tour,
-        );
-    });
 }
 
 #[cfg(test)]

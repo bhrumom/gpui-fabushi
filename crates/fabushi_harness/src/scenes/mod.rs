@@ -44,10 +44,11 @@ pub use poster_cache::{
     ScenePosterCache,
 };
 pub use ram_stream::{
-    MAX_RAM_FAPP_ENTRIES, MAX_RAM_FAPP_STORE_BYTES, MAX_RAM_STREAM_ASSET_BYTES,
-    MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFappMountStore, RamFetchedFappArchive, RamMountedApp,
-    RamMountedAppSummary, RamMountedAsset, RamStreamMountSpec, RamStreamedAsset,
-    RemoteFappArchiveFetcher, RemoteFappMountRequest, RemoteStreamAssetFetcher,
+    BIDIRECTIONAL_PREHYDRATE_WINDOW, MAX_RAM_FAPP_ENTRIES, MAX_RAM_FAPP_STORE_BYTES,
+    MAX_RAM_STREAM_ASSET_BYTES, MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFappMountStore,
+    RamFetchedFappArchive, RamMountedApp, RamMountedAppSummary, RamMountedAsset,
+    RamStreamMountSpec, RamStreamedAsset, RemoteFappArchiveFetcher, RemoteFappMountRequest,
+    RemoteStreamAssetFetcher, bidirectional_neighbor_indices, select_bidirectional_window,
     should_prefer_single_rtt_archive,
 };
 pub use runtime_html::{

@@ -14,10 +14,12 @@ pub mod state;
 pub mod workspace;
 
 pub use pool::{
-    LiveStagePool, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus, PREWARM_FPS_HEALTH_THRESHOLD,
-    PREWARM_MAX_DEFER_FALLBACK_MS, PREWARM_RETRY_POLL_MS, PREWARM_STABILIZE_DELAY_MS,
-    PooledSlotMeta, SWIPE_TRANSITION_DURATION_MS, SWIPE_TRANSITION_FRAME_MS, ScenePerfTier,
-    StageSlot, SwipeSpringTransition, SwipeWheelController, is_fps_gated_prewarm_eligible,
+    LiveStagePool, MACOS_SWIPE_SPRING_DURATION_MS, MAX_LIVE_POOL_SLOTS, NextSlotPrewarmStatus,
+    PREWARM_FPS_HEALTH_THRESHOLD, PREWARM_MAX_DEFER_FALLBACK_MS, PREWARM_RETRY_POLL_MS,
+    PREWARM_STABILIZE_DELAY_MS, PREWARM_WARM_PROMOTION_DELAY_MS, PooledSlotMeta,
+    SWIPE_TRANSITION_DURATION_MS, SWIPE_TRANSITION_FRAME_MS, ScenePerfTier, StageSlot,
+    SwipeSpringTransition, SwipeWheelController, effective_prewarm_delay_ms,
+    is_fast_prewarm_eligible, is_fps_gated_prewarm_eligible,
     should_loading_finished_mark_warm_ready, should_reload_slot_on_plugin_installed,
 };
 pub use state::{
@@ -27,5 +29,5 @@ pub use state::{
 };
 pub use workspace::{
     ScenesWorkspace, ScenesWorkspaceEvent, encode_bgra_snapshot_to_poster_jpeg,
-    parse_scene_bridge_event_json,
+    extract_verified_fapp_cover_bytes, parse_scene_bridge_event_json,
 };

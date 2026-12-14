@@ -1205,4 +1205,386 @@ fn atomic_feed_batch_coalescing_directional_lookahead_xpc_json_and_poster_cache_
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn four_slot_directional_lookahead_40ms_warm_promotion_cascade_outgoing_freeze_and_verified_cover_cold_jump()
+{
+    use std::sync::Arc;
+
+    use gpui_telegram_desktop::views::scenes::{
+        LiveStagePool, MACOS_SWIPE_SPRING_DURATION_MS, MAX_LIVE_POOL_SLOTS,
+        PREWARM_STABILIZE_DELAY_MS, PREWARM_WARM_PROMOTION_DELAY_MS, PooledSlotMeta,
+        effective_prewarm_delay_ms, encode_bgra_snapshot_to_poster_jpeg,
+        extract_verified_fapp_cover_bytes, is_fast_prewarm_eligible,
+    };
+
+    // 1. Constants & 40ms fast warm-promotion vs 250ms cold-boot prewarm gating.
+    assert_eq!(MAX_LIVE_POOL_SLOTS, 4);
+    assert_eq!(PREWARM_WARM_PROMOTION_DELAY_MS, 40);
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 250);
+    assert_eq!(MACOS_SWIPE_SPRING_DURATION_MS, 195);
+    assert_eq!(effective_prewarm_delay_ms(true), 40);
+    assert_eq!(effective_prewarm_delay_ms(false), 250);
+
+    // Warm-promoted slide N unlocks directional neighbor prewarm at 40ms (blocked at 39ms / occluded / cold).
+    assert!(!is_fast_prewarm_eligible(true, false, true, 0));
+    assert!(!is_fast_prewarm_eligible(true, false, true, 39));
+    assert!(is_fast_prewarm_eligible(true, false, true, 40));
+    assert!(!is_fast_prewarm_eligible(true, true, true, 500));
+    assert!(!is_fast_prewarm_eligible(false, false, true, 500));
+
+    // Cold-booted slide N holds off until 250ms.
+    assert!(!is_fast_prewarm_eligible(true, false, false, 40));
+    assert!(!is_fast_prewarm_eligible(true, false, false, 249));
+    assert!(is_fast_prewarm_eligible(true, false, false, 250));
+
+    // 2. 60-item feed: verify 4-slot directional window `[N, N + dir, N + 2*dir, N - dir]`
+    //    and 2-slide forward lookahead `[N + dir, N + 2*dir]` in both +1 and -1 swipe directions.
+    let mut state = ScenesWorkspaceState::new();
+    let plugins: Vec<ImmersiveFeedItem> = (0..60usize)
+        .map(|i| {
+            sample_ui_plugin_item(
+                &format!("io.fabushi.showcase.slide-{i:02}"),
+                &format!("slide-{i:02}"),
+                &format!("Slide {i:02}"),
+                true,
+                Some((i + 1) as u32),
+                InteractiveAssetKind::Scene3d,
+                None,
+            )
+        })
+        .collect();
+    state.set_ui_plugins(plugins);
+    assert_eq!(state.visible_count(), 60);
+    assert!(state.focus_by_id_or_app_id("io.fabushi.showcase.slide-10"));
+
+    let fwd_lookahead: Vec<String> = state
+        .directional_lookahead_items(1)
+        .into_iter()
+        .map(|it| it.id)
+        .collect();
+    assert_eq!(
+        fwd_lookahead,
+        vec![
+            "io.fabushi.showcase.slide-11",
+            "io.fabushi.showcase.slide-12",
+        ]
+    );
+    assert_eq!(
+        state.live_pool_keep_ids(1),
+        vec![
+            "io.fabushi.showcase.slide-10",
+            "io.fabushi.showcase.slide-11",
+            "io.fabushi.showcase.slide-12",
+            "io.fabushi.showcase.slide-09",
+        ]
+    );
+
+    let rev_lookahead: Vec<String> = state
+        .directional_lookahead_items(-1)
+        .into_iter()
+        .map(|it| it.id)
+        .collect();
+    assert_eq!(
+        rev_lookahead,
+        vec![
+            "io.fabushi.showcase.slide-09",
+            "io.fabushi.showcase.slide-08",
+        ]
+    );
+    assert_eq!(
+        state.live_pool_keep_ids(-1),
+        vec![
+            "io.fabushi.showcase.slide-10",
+            "io.fabushi.showcase.slide-09",
+            "io.fabushi.showcase.slide-08",
+            "io.fabushi.showcase.slide-11",
+        ]
+    );
+
+    // 3. Staggered 1-at-a-time cascade (`N + dir` -> `N + 2*dir`) + millisecond-0 outgoing freeze
+    //    + 4-slot fixed handle recycling across 20 swipes with ZERO OS handle destructions.
+    let mut pool: LiveStagePool<u64> = LiveStagePool::new(MAX_LIVE_POOL_SLOTS);
+    let make_meta = |id: &str, warm: bool, paused: bool| PooledSlotMeta {
+        item_id: id.to_string(),
+        slug: id.to_string(),
+        url: format!("http://127.0.0.1:9999/s/tok/fapp/{id}/"),
+        is_hosted: false,
+        warm_ready: warm,
+        preloaded_paused: paused,
+        last_used_seq: 0,
+    };
+
+    let idx0 = pool.allocate_slot_idx();
+    let _ = pool.insert_bound_and_recycle_outside(
+        idx0,
+        true,
+        make_meta("slide-00", false, false),
+        100,
+        &["slide-00", "slide-01", "slide-02"],
+        |_| {},
+    );
+    // Active slide is still cold -> cascade prewarm MUST return None.
+    assert_eq!(
+        pool.select_next_cascade_prewarm_target("slide-00", &["slide-01", "slide-02"]),
+        None
+    );
+
+    // Active slide reaches FirstFrameReady -> cascade selects `N + 1` ("slide-01") FIRST.
+    assert_eq!(
+        pool.mark_warm_ready_by_key("slide-00").as_deref(),
+        Some("slide-00")
+    );
+    assert_eq!(
+        pool.select_next_cascade_prewarm_target("slide-00", &["slide-01", "slide-02"]),
+        Some("slide-01")
+    );
+
+    // Bind "slide-01" as prewarming: while `N + 1` is compiling shaders, `has_background_slot_prewarming`
+    // is true and `select_next_cascade_prewarm_target` MUST return None (never 2 bg slots compiling!).
+    let idx1 = pool.allocate_slot_idx();
+    let _ = pool.insert_bound_and_recycle_outside(
+        idx1,
+        true,
+        make_meta("slide-01", false, true),
+        101,
+        &["slide-00", "slide-01", "slide-02"],
+        |_| {},
+    );
+    assert!(pool.has_background_slot_prewarming(Some("slide-00")));
+    assert_eq!(
+        pool.select_next_cascade_prewarm_target("slide-00", &["slide-01", "slide-02"]),
+        None
+    );
+
+    // Once `N + 1` emits FirstFrameReady (self-paused at 0% GPU!), cascade automatically advances
+    // to `N + 2` ("slide-02")!
+    assert_eq!(
+        pool.mark_warm_ready_by_key("slide-01").as_deref(),
+        Some("slide-01")
+    );
+    assert!(!pool.has_background_slot_prewarming(Some("slide-00")));
+    assert_eq!(
+        pool.select_next_cascade_prewarm_target("slide-00", &["slide-01", "slide-02"]),
+        Some("slide-02")
+    );
+
+    let idx2 = pool.allocate_slot_idx();
+    let _ = pool.insert_bound_and_recycle_outside(
+        idx2,
+        true,
+        make_meta("slide-02", false, true),
+        102,
+        &["slide-00", "slide-01", "slide-02"],
+        |_| {},
+    );
+    assert_eq!(
+        pool.mark_warm_ready_by_key("slide-02").as_deref(),
+        Some("slide-02")
+    );
+    // Both `N + 1` and `N + 2` are now warm & parked -> 0% background GPU!
+    assert_eq!(
+        pool.select_next_cascade_prewarm_target("slide-00", &["slide-01", "slide-02"]),
+        None
+    );
+
+    // Millisecond 0 of swipe `slide-00 -> slide-01`: outgoing `slide-00` freezes immediately once!
+    let mut suspend_calls = 0usize;
+    assert!(pool.suspend_outgoing_immediately("slide-00", |_| {
+        suspend_calls += 1;
+    }));
+    assert_eq!(suspend_calls, 1);
+    assert!(pool.get("slide-00").unwrap().meta.preloaded_paused);
+    // Idempotent: second call on already-suspended outgoing slot is a no-op.
+    assert!(!pool.suspend_outgoing_immediately("slide-00", |_| {
+        suspend_calls += 1;
+    }));
+    assert_eq!(suspend_calls, 1);
+
+    // Allocate 4th slot (`N + 2` = "slide-03" when active is "slide-01") and swipe across 20 slides
+    // with 4-slot keep window `[N-1, N, N+1, N+2]`, verifying <= 4 OS handles and 0 destructions.
+    let mut next_handle = 200u64;
+    let mut destroyed_count = 0usize;
+    for cur in 1..20usize {
+        let keep = [
+            format!("slide-{:02}", cur - 1),
+            format!("slide-{cur:02}"),
+            format!("slide-{:02}", cur + 1),
+            format!("slide-{:02}", cur + 2),
+        ];
+        let keep_refs: Vec<&str> = keep.iter().map(String::as_str).collect();
+        destroyed_count += pool.recycle_outside(&keep_refs, |_| {}).len();
+        for id in &keep {
+            if !pool.contains_item(id) {
+                let (sidx, h) = pool.take_recycled_handle().unwrap_or_else(|| {
+                    let i = pool.allocate_slot_idx();
+                    next_handle += 1;
+                    (i, next_handle)
+                });
+                destroyed_count += pool
+                    .insert_bound_and_recycle_outside(
+                        sidx,
+                        false,
+                        make_meta(id, true, id != &keep[1]),
+                        h,
+                        &keep_refs,
+                        |_| {},
+                    )
+                    .len();
+            }
+        }
+        pool.touch(&keep[1]);
+        assert_eq!(pool.len(), 4);
+        assert_eq!(pool.total_allocated_handles(), 4);
+    }
+    assert_eq!(destroyed_count, 0);
+
+    // 4. Instant verified `.fapp` cover extraction & 50-slide cold-jump `plugin_cover_bytes` retention.
+    let cover_jpeg =
+        encode_bgra_snapshot_to_poster_jpeg(16, 16, vec![180u8; 16 * 16 * 4]).expect("cover jpeg");
+    let bot = sample_bot_author(4001, "Fabushi Studio", "@fabushi_studio");
+    let mut draft = PublishSceneDraft::default();
+    draft.select_identity(&bot);
+    draft.title = "Cold Jump 50th World".to_string();
+    draft.load_starter_template();
+    let mut pkg_input = draft
+        .build_interactive_package_input("Fabushi Studio")
+        .expect("pkg input");
+    pkg_input.cover_png = Some(cover_jpeg.clone());
+    let built =
+        fabushi_harness::apps::build_interactive_fapp_package(&pkg_input).expect("build signed fapp");
+
+    let mut verify_policy = fabushi_harness::apps::FappVerificationPolicy::default()
+        .allow_self_signed_community(true);
+    verify_policy = verify_policy.allow_local_dev(true);
+    let extracted =
+        extract_verified_fapp_cover_bytes(&built.fapp_bytes, &verify_policy, None)
+            .expect("extract verified cover bytes from .fapp");
+    assert_eq!(extracted, cover_jpeg);
+
+    // Tampered `.fapp` bytes MUST fail cryptographic verification and never return unverified cover data!
+    let mut tampered = built.fapp_bytes.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0xFF;
+    assert!(extract_verified_fapp_cover_bytes(&tampered, &verify_policy, None).is_none());
+
+    // Cache covers across all 60 slides and jump 50 slides ahead (`slide-02 -> slide-52`):
+    // `state.plugin_cover_bytes` retains all 60 entries with zero `.clear()` wipe!
+    for i in 0..60usize {
+        state.cache_plugin_cover_bytes(
+            &format!("io.fabushi.showcase.slide-{i:02}"),
+            Arc::new(vec![(i as u8).wrapping_add(1); 32]),
+        );
+    }
+    assert!(state.focus_by_id_or_app_id("io.fabushi.showcase.slide-02"));
+    assert!(state.focus_by_id_or_app_id("io.fabushi.showcase.slide-52"));
+    let active_52 = state.active_item().expect("active slide 52");
+    let hit_52 = state
+        .lookup_plugin_cover_bytes(&active_52)
+        .expect("slide 52 cover bytes immediately available on 50-slide jump");
+    assert_eq!(hit_52.as_slice(), &[53u8; 32]);
+    // Slide 02 cover is ALSO still cached (no 48-item `.clear()` regression!).
+    assert!(state.focus_by_id_or_app_id("io.fabushi.showcase.slide-02"));
+    let active_02 = state.active_item().expect("active slide 02");
+    assert_eq!(
+        state.lookup_plugin_cover_bytes(&active_02).unwrap().as_slice(),
+        &[3u8; 32]
+    );
+}
+
+#[test]
+fn native_3d_fbscene_auto_activation_coexists_with_4_slot_webgl2_deck_and_video_mode() {
+    use gpui_telegram_desktop::views::scenes_native::{
+        CameraKeyCommandOutcome, Native3DStageEngine, NativeCameraMode,
+    };
+    use gpui_telegram_proto::fabushi_scenes_contracts::CodeScenePlaybackMode;
+
+    // 1. Flagship `.fapp` (`io.fabushi.showcase.world-slices-xxl`) auto-detects as Native 3D `.fbscene`.
+    let world_slices = sample_ui_plugin_item(
+        "io.fabushi.showcase.world-slices-xxl",
+        "world-slices-xxl",
+        "World Slices XXL",
+        true,
+        Some(1),
+        InteractiveAssetKind::Scene3d,
+        None,
+    );
+    assert_eq!(
+        world_slices.native_3d_candidate_key().as_deref(),
+        Some("world-slices-xxl")
+    );
+    assert!(world_slices.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
+
+    // 2. General `.fapp` (`io.fabushi.showcase.custom-mini-game`) and `HostedUrl` web apps stay on
+    //    the 4-slot WebGL2 `MacSceneDeck` / `CefEngineSurface` pool (`native_3d_candidate_key == None`).
+    let general_fapp = sample_ui_plugin_item(
+        "io.fabushi.showcase.custom-mini-game",
+        "custom-mini-game",
+        "Custom Mini Game",
+        true,
+        Some(2),
+        InteractiveAssetKind::Game3d,
+        None,
+    );
+    assert!(general_fapp.native_3d_candidate_key().is_none());
+    assert!(!general_fapp.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
+
+    let mut hosted_variant = world_slices.clone();
+    if let ImmersiveItemPayload::UiPlugin {
+        ref mut distribution_kind,
+        ref mut launch_url,
+        ..
+    } = hosted_variant.payload
+    {
+        *distribution_kind = AppDistributionKind::HostedUrl;
+        *launch_url = Some("https://games.example.com/world".to_string());
+    }
+    assert!(hosted_variant.native_3d_candidate_key().is_none());
+    assert!(!hosted_variant.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
+
+    // 3. `CodeScene` with explicit `CodeScenePlaybackMode::Video` respects video preview toggle.
+    let mut cs = sample_bot_scene("cs-xxl", "world-slices-xxl", "World Slices Code Scene", 4001, 100);
+    cs.video_url = Some("https://cdn.example.com/world-slices-xxl.mp4".to_string());
+    let mut cs_state = ScenesWorkspaceState::new();
+    cs_state.merge_server_scenes(vec![cs]);
+    let cs_item = cs_state.active_item().expect("active code scene item");
+    assert_eq!(
+        cs_item.native_3d_candidate_key().as_deref(),
+        Some("world-slices-xxl")
+    );
+    assert!(cs_item.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
+    assert!(!cs_item.uses_native_3d_stage(CodeScenePlaybackMode::Video));
+
+    // 4. End-to-end `Native3DStageEngine` activation -> Frame 1 render -> 6DoF `C`/`B`/`T` -> suspend
+    //    when swiping to `general_fapp`.
+    let mut engine = Native3DStageEngine::with_cache_store(None, None);
+    let cand = world_slices
+        .native_3d_candidate_key()
+        .expect("flagship key");
+    engine
+        .activate_flagship_card(&cand, 0, None)
+        .expect("activate flagship world-slices-xxl .fbscene");
+    let snap0 = engine.tick_and_render(60, 320, 180);
+    assert!(snap0.has_presentable_frame);
+    assert_eq!(snap0.camera_mode, NativeCameraMode::AutoTour);
+
+    // Mount bullet train (`C`), trigger Great-Turn (`B`), then resume Auto-Tour (`T`).
+    assert_eq!(
+        engine.handle_key_event("c", true, false),
+        CameraKeyCommandOutcome::ToggledAboardTrain(true)
+    );
+    assert_eq!(engine.camera_rig().mode(), NativeCameraMode::AboardBulletTrain);
+    assert_eq!(
+        engine.handle_key_event("b", true, false),
+        CameraKeyCommandOutcome::TriggeredGreatTurn
+    );
+    assert_eq!(
+        engine.handle_key_event("t", true, false),
+        CameraKeyCommandOutcome::ResumedAutoTour
+    );
+    assert_eq!(engine.camera_rig().mode(), NativeCameraMode::AutoTour);
+
+    // Millisecond 0 swipe away to `general_fapp`: `suspend()` cleanly halts Native 3D rig/twin.
+    engine.suspend();
+    assert_eq!(engine.camera_rig().mode(), NativeCameraMode::AutoTour);
+}
 

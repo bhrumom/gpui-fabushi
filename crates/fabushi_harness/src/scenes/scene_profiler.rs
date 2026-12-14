@@ -21,6 +21,9 @@ pub struct ScenePerfProfile {
     pub has_gl_finish: bool,
     pub has_preserve_drawing_buffer: bool,
     pub has_msaa: bool,
+    pub has_canvas2d_upload: bool,
+    pub multi_pass_count: u32,
+    pub has_midpass_copy: bool,
     /// Normalized static GPU load estimate in `0..=100`.
     pub gpu_load_score: u8,
 }
@@ -112,6 +115,7 @@ pub fn profile_scene_html(html: &str) -> ScenePerfProfile {
         .iter().any(|t| contains_bytes(b, t));
     let uses_raw_webgl2 = [b"getContext(\"webgl2\")".as_slice(), b"getContext('webgl2')", b"getContext(\"webgl\")", b"getContext('webgl')", b"WEBGL_debug_renderer_info"]
         .iter().any(|t| contains_bytes(b, t));
+    let has_webgl = uses_three_js || uses_raw_webgl2;
     let has_effect_composer = [b"EffectComposer".as_slice(), b"UnrealBloomPass", b"ShaderPass", b"OutputPass"]
         .iter().any(|t| contains_bytes(b, t));
     let has_float_rt = [b"FloatType".as_slice(), b"RGBA32F", b"RGB32F", b"EXT_color_buffer_float"]
@@ -131,8 +135,21 @@ pub fn profile_scene_html(html: &str) -> ScenePerfProfile {
     let has_msaa = contains_bytes(b, b"renderbufferStorageMultisample")
         || contains_bytes(b, b"samples:") || contains_bytes(b, b"samples =")
         || has_token_near(b, b"antialias", &[b":true", b": true", b":!0"], 24);
+    let has_canvas2d_upload = has_webgl
+        && [b"getContext(\"2d\")".as_slice(), b"getContext('2d')", b"CanvasTexture"]
+            .iter()
+            .any(|t| contains_bytes(b, t));
+    let multi_pass_count = count_bytes(b, b".render(", 64)
+        .saturating_add(count_bytes(b, b"setRenderTarget(", 64));
+    let has_midpass_copy = [
+        b"copyTextureToTexture".as_slice(),
+        b"copyFramebufferToTexture",
+        b"copyTexSubImage2D",
+    ]
+    .iter()
+    .any(|t| contains_bytes(b, t));
 
-    let mut score: u16 = if uses_three_js || uses_raw_webgl2 { 14 } else { 4 };
+    let mut score: u16 = if has_webgl { 14 } else { 4 };
     score += if shader_count >= 25 { 18 } else if shader_count >= 10 { 12 } else if shader_count >= 4 { 6 } else { 0 };
     if has_effect_composer { score += 10; }
     if has_float_rt { score += 12; }
@@ -143,12 +160,16 @@ pub fn profile_scene_html(html: &str) -> ScenePerfProfile {
     if has_gl_finish { score += 6; }
     if has_preserve_drawing_buffer { score += 8; }
     if has_msaa { score += 8; }
+    if has_canvas2d_upload { score += 8; }
+    score += if multi_pass_count >= 6 { 10 } else if multi_pass_count >= 3 { 6 } else if multi_pass_count >= 2 { 3 } else { 0 };
+    if has_midpass_copy { score += 7; }
     score += if html_bytes >= 1_200_000 { 10 } else if html_bytes >= 400_000 { 5 } else { 0 };
 
     ScenePerfProfile {
         html_bytes, shader_count, uses_three_js, uses_raw_webgl2, has_effect_composer, has_float_rt,
         has_4k_shadows, has_2k_shadows, has_bloom, has_ssao, has_raymarch_or_ssr, has_gl_finish,
-        has_preserve_drawing_buffer, has_msaa, gpu_load_score: score.min(100) as u8,
+        has_preserve_drawing_buffer, has_msaa, has_canvas2d_upload, multi_pass_count,
+        has_midpass_copy, gpu_load_score: score.min(100) as u8,
     }
 }
 
@@ -162,11 +183,17 @@ pub fn compute_aot_governor_config(profile: &ScenePerfProfile, dpr_mode: &str) -
             disable_aa: false, msaa_cap: 16, finish_to_flush: true, cap_shader_loops: false, gpu_load_score: s,
         },
         "extreme" | "drs" | "max_fps" | "maxfps" => AotGovernorConfig {
-            static_dpr_cap: if s >= 55 { 0.75 } else { 0.9 }, shadow_map_cap: 512, downgrade_float_rt: true,
-            disable_aa: true, msaa_cap: 0, finish_to_flush: true, cap_shader_loops: true, gpu_load_score: s,
+            static_dpr_cap: if s >= 88 { 0.62 } else if s >= 55 { 0.72 } else { 0.9 },
+            shadow_map_cap: 512, downgrade_float_rt: true, disable_aa: true, msaa_cap: 0,
+            finish_to_flush: true, cap_shader_loops: true, gpu_load_score: s,
         },
         "turbo" | "1x" | "fast" => AotGovernorConfig {
-            static_dpr_cap: if s >= 75 { 0.85 } else { 1.0 }, shadow_map_cap: 1024, downgrade_float_rt: true,
+            static_dpr_cap: if s >= 88 { 0.75 } else if s >= 55 { 0.85 } else { 1.0 },
+            shadow_map_cap: 1024, downgrade_float_rt: true, disable_aa: true, msaa_cap: 0,
+            finish_to_flush: true, cap_shader_loops: true, gpu_load_score: s,
+        },
+        _ if s >= 88 => AotGovernorConfig {
+            static_dpr_cap: 0.88, shadow_map_cap: 1024, downgrade_float_rt: true,
             disable_aa: true, msaa_cap: 0, finish_to_flush: true, cap_shader_loops: true, gpu_load_score: s,
         },
         _ if s >= 55 => AotGovernorConfig {
@@ -189,31 +216,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profiles_light_medium_and_heavy_scenes_deterministically() {
-        let light = profile_scene_html("<!doctype html><html><body><canvas></canvas></body></html>");
-        assert!(light.gpu_load_score < 30);
+    fn profiles_light_medium_heavy_and_ultra_heavy_scenes_deterministically() {
+        let light = profile_scene_html("<!doctype html><html><body><canvas></canvas><script>c.getContext('2d');</script></body></html>");
+        assert!(light.gpu_load_score < 30 && !light.has_canvas2d_upload);
         let la = compute_aot_governor_config(&light, "auto");
         assert_eq!((la.static_dpr_cap, la.shadow_map_cap, la.downgrade_float_rt, la.finish_to_flush), (1.5, 2048, false, true));
 
         let med = profile_scene_html(
             r#"<script>const r = new THREE.WebGLRenderer({ antialias: true }); const rt = new THREE.WebGLRenderTarget(1024,1024,{type:THREE.FloatType}); const b = new UnrealBloomPass();</script>"#,
         );
-        assert!((30..55).contains(&med.gpu_load_score), "score={}", med.gpu_load_score);
+        assert!((30..=54).contains(&med.gpu_load_score), "med score={}", med.gpu_load_score);
         assert_eq!(compute_aot_governor_config(&med, "auto").static_dpr_cap, 1.25);
 
-        let heavy_html = format!(
-            "<script>new THREE.WebGLRenderer({{preserveDrawingBuffer:true,antialias:true}});gl.getExtension('EXT_color_buffer_float');new G1(4096,4096,{{depthTexture:new Go(4096,4096)}});function traceViewRay(){{}}const bloom=1;const ssao='SSAO';gl.finish();{}</script>",
-            "new ShaderMaterial({fragmentShader:'void main(){}'});".repeat(30)
+        let heavy = profile_scene_html(
+            r#"<script>const r = new THREE.WebGLRenderer({ preserveDrawingBuffer: true, antialias: true }); const dr = new G1(4096, 4096, { depthTexture: new Go(4096, 4096) }); gl.getExtension('EXT_color_buffer_float'); function traceViewRay(){} const bloom=1; gl.finish();</script>"#,
         );
-        let heavy = profile_scene_html(&heavy_html);
-        assert!(heavy.uses_three_js && heavy.has_float_rt && heavy.has_4k_shadows && heavy.has_gl_finish && heavy.shader_count >= 30);
-        assert!(heavy.gpu_load_score >= 75, "heavy score={}", heavy.gpu_load_score);
-
+        assert!((55..=87).contains(&heavy.gpu_load_score), "heavy score={}", heavy.gpu_load_score);
         let ha = compute_aot_governor_config(&heavy, "auto");
         assert_eq!((ha.static_dpr_cap, ha.shadow_map_cap, ha.downgrade_float_rt, ha.disable_aa, ha.msaa_cap), (1.0, 1024, true, true, 0));
         assert_eq!(compute_aot_governor_config(&heavy, "turbo").static_dpr_cap, 0.85);
-        assert_eq!((compute_aot_governor_config(&heavy, "extreme").static_dpr_cap, compute_aot_governor_config(&heavy, "extreme").shadow_map_cap), (0.75, 512));
-        let hc = compute_aot_governor_config(&heavy, "crisp");
-        assert_eq!((hc.static_dpr_cap, hc.shadow_map_cap, hc.downgrade_float_rt, hc.finish_to_flush, hc.cap_shader_loops), (2.0, 4096, false, true, false));
+        assert_eq!((compute_aot_governor_config(&heavy, "extreme").static_dpr_cap, compute_aot_governor_config(&heavy, "extreme").shadow_map_cap), (0.72, 512));
+
+        let ultra_html = format!(
+            concat!(
+                "<script>const r = new THREE.WebGLRenderer({{preserveDrawingBuffer:true,antialias:true}});",
+                "const hud = c2.getContext(\"2d\"); const tex = new THREE.CanvasTexture(c2);",
+                "gl.getExtension('EXT_color_buffer_float'); new G1(2048,2048,{{depthTexture:new Go(2048,2048)}});",
+                "r.setRenderTarget(dr); r.render(k1,So); r.setRenderTarget(Sf); r.render(k1,Lo);",
+                "r.setRenderTarget(io); r.render(k1,uo); r.copyTextureToTexture(io.texture,Pi.texture); r.render(no,ao);",
+                "function traceViewRay(){{}} const bloom=1; const ssao='SSAO'; gl.finish();{}</script>"
+            ),
+            "new ShaderMaterial({fragmentShader:'void main(){}'});".repeat(26)
+        );
+        let ultra = profile_scene_html(&ultra_html);
+        assert!(
+            ultra.uses_three_js
+                && ultra.has_canvas2d_upload
+                && ultra.multi_pass_count >= 6
+                && ultra.has_midpass_copy
+                && ultra.shader_count >= 26
+        );
+        assert!(ultra.gpu_load_score >= 88, "ultra score={}", ultra.gpu_load_score);
+
+        let ua = compute_aot_governor_config(&ultra, "auto");
+        assert_eq!((ua.static_dpr_cap, ua.shadow_map_cap, ua.downgrade_float_rt, ua.disable_aa, ua.msaa_cap), (0.88, 1024, true, true, 0));
+        assert_eq!((compute_aot_governor_config(&ultra, "turbo").static_dpr_cap, compute_aot_governor_config(&ultra, "turbo").shadow_map_cap), (0.75, 1024));
+        assert_eq!((compute_aot_governor_config(&ultra, "extreme").static_dpr_cap, compute_aot_governor_config(&ultra, "extreme").shadow_map_cap), (0.62, 512));
+        let uc = compute_aot_governor_config(&ultra, "crisp");
+        assert_eq!((uc.static_dpr_cap, uc.shadow_map_cap, uc.downgrade_float_rt, uc.finish_to_flush, uc.cap_shader_loops), (2.0, 4096, false, true, false));
     }
 }

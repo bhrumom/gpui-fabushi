@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.63.6",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.6",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Fabushi 智能体「活动」面板中已结束任务长期卡在「正在跟踪 · 后台监听中」的问题：将后台监听（`sleep_and_watch`）全生命周期与原活动主题绑定，在监听自动唤醒、正常结束、超时、触达自动唤醒上限或手动取消时准确回写最终状态并清理过期前缀；新增启动自动自愈与实时状态核对，历史残留的卡死「正在跟踪」记录升级启动后自动恢复为已结束且保留原始日期分组。",
+            "修复停止对话、清空会话或退出登录时未真正取消 `WatchRuntime` 后台监听循环的真实后台泄漏问题，同时同步清除侧边栏「等待中」与对话舞台「监听中」状态指示。",
+            "修复自动唤醒任务创建重复主题及标题显示原始内部标记 `[REACTIVE_WAKEUP]` 的问题：唤醒回合自动衔接原活动主题继续追加步骤，且主题标题自动提取人类可读任务名称并修复历史异常标题；同步修复跨重启回合 `topic_id` 碰撞与元工具 `tool_call` 步骤文案未展开（不再显示 `已执行 tool_call`）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Fabushi Agent Activity topics staying permanently stuck in `Tracking` (`正在跟踪`) after tasks finished: bound background watch lifecycles (`sleep_and_watch`) directly to their parent activity topic so wakeups, completions, timeouts, auto-wakeup cap hits, and cancellations always settle status cleanly, and added boot recovery plus live runtime reconciliation to heal previously stranded `running` topics while preserving their original date buckets.",
+            "Fixed real background `WatchRuntime` observer leaks when stopping turns, clearing chats, or logging out, and ensured sidebar waiting badges and stage sleeping indicators clear automatically once no active watches remain.",
+            "Fixed reactive wakeups spawning duplicate topics titled `[REACTIVE_WAKEUP]` by resuming the parent activity topic, parsing human-readable titles from wakeup prompts (and repairing legacy raw titles on boot), eliminating cross-restart turn `topic_id` collisions, and unwrapping meta `tool_call` progress labels so activity summaries display the real underlying tool action."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.63.5",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.5",

@@ -3099,6 +3099,8 @@ impl AppShell {
             .list_workflows(Some(&bid_str), None, false)
             .unwrap_or_default();
         let activity_store = harness.activity_store();
+        let live_topic_ids = self.collect_live_activity_topic_ids_for_bot(&bid_str);
+        let _ = activity_store.reconcile_bot_running_topics(&bid_str, &live_topic_ids);
         let recent_steps: Vec<BotFusionStepItem> = activity_store
             .list_for_bot(&bid_str, 30)
             .unwrap_or_default()

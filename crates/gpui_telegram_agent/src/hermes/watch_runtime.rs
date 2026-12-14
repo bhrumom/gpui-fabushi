@@ -1151,6 +1151,108 @@ impl WatchRuntime {
         Ok(existed)
     }
 
+    fn cancel_active_matching_locked(
+        &self,
+        predicate: impl Fn(&BackgroundWatchTask) -> bool,
+    ) -> (Vec<String>, Vec<(Arc<ProcessRegistry>, String)>) {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut cancelled_ids = Vec::new();
+        let mut updated_tasks = Vec::new();
+        let mut handles_to_cancel = Vec::new();
+        let mut procs_to_kill = Vec::new();
+
+        if let Ok(mut guard) = self.inner.lock() {
+            let matching_ids: Vec<String> = guard
+                .tasks
+                .values()
+                .filter(|t| t.is_active() && predicate(t))
+                .map(|t| t.watch_id.clone())
+                .collect();
+            for wid in matching_ids {
+                if let Some(h) = guard.handles.remove(&wid) {
+                    handles_to_cancel.push(h);
+                }
+                if let Some(task) = guard.tasks.get_mut(&wid) {
+                    task.status = WatchTaskStatus::Cancelled;
+                    task.auto_wake = false;
+                    task.finished_at_ms = Some(now_ms);
+                    task.updated_at_ms = now_ms;
+                    task.last_status_note = "已取消".to_owned();
+                    updated_tasks.push(task.clone());
+                }
+                cancelled_ids.push(wid);
+            }
+        }
+
+        for mut h in handles_to_cancel {
+            if let Some(tx) = h.control_tx.take() {
+                let _ = tx.send(ControlSignal::Cancel);
+            }
+            if let (Some(procs), Some(pid)) = (h.processes, h.process_id) {
+                procs_to_kill.push((procs, pid));
+            }
+        }
+
+        for task in updated_tasks {
+            let wid = task.watch_id.clone();
+            let _ = self.event_tx.send(WatchRuntimeEvent::TaskUpdated(task));
+            let _ = self
+                .event_tx
+                .send(WatchRuntimeEvent::TaskCancelled { watch_id: wid });
+        }
+
+        (cancelled_ids, procs_to_kill)
+    }
+
+    /// Cancels all active watches owned by `chat_id` (optionally killing background processes)
+    /// and returns the cancelled watch IDs.
+    pub async fn cancel_watches_for_chat(&self, chat_id: i64, kill_process: bool) -> Vec<String> {
+        let (cancelled_ids, procs_to_kill) =
+            self.cancel_active_matching_locked(|t| t.chat_id == Some(chat_id));
+        if kill_process {
+            for (procs, pid) in procs_to_kill {
+                let _ = procs.kill(&pid).await;
+            }
+        }
+        cancelled_ids
+    }
+
+    /// Cancels all active watches owned by `session_id` (optionally killing background processes)
+    /// and returns the cancelled watch IDs.
+    pub async fn cancel_watches_for_session(
+        &self,
+        session_id: &str,
+        kill_process: bool,
+    ) -> Vec<String> {
+        let sid = session_id.trim();
+        let (cancelled_ids, procs_to_kill) =
+            self.cancel_active_matching_locked(|t| t.session_id == sid);
+        if kill_process {
+            for (procs, pid) in procs_to_kill {
+                let _ = procs.kill(&pid).await;
+            }
+        }
+        cancelled_ids
+    }
+
+    /// Synchronously cancels all active watch observer loops (used on logout/shutdown) and returns
+    /// the cancelled watch IDs.
+    pub fn cancel_all_watches_sync(&self) -> Vec<String> {
+        let (cancelled_ids, _) = self.cancel_active_matching_locked(|_| true);
+        cancelled_ids
+    }
+
+    /// Cancels all active watch tasks (optionally killing background processes) and returns their IDs.
+    pub async fn cancel_all_watches(&self, kill_process: bool) -> Vec<String> {
+        let (cancelled_ids, procs_to_kill) = self.cancel_active_matching_locked(|_| true);
+        if kill_process {
+            for (procs, pid) in procs_to_kill {
+                let _ = procs.kill(&pid).await;
+            }
+        }
+        cancelled_ids
+    }
+
     fn insert_task_locked(guard: &mut RuntimeInner, task: BackgroundWatchTask) {
         let id = task.watch_id.clone();
         if !guard.tasks.contains_key(&id) {

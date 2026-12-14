@@ -292,3 +292,268 @@ fn sqlite_topic_upsert_links_steps_and_supports_delete() {
             .is_empty()
     );
 }
+
+#[test]
+fn derive_topic_title_extracts_task_from_reactive_wakeup_prompt() {
+    let prompt = "[REACTIVE_WAKEUP]\nwatch_id: watch_12\ntask: 等待《金刚经》开场动画渲染\nkind: browser\nreason: browser_condition_met\nelapsed: 88s\nresume_goal: 检查动画样片\nsummary: done\n";
+    assert_eq!(
+        derive_topic_title_from_prompt(prompt, true),
+        "等待《金刚经》开场动画渲染"
+    );
+
+    let goal_only = "[REACTIVE_WAKEUP]\nwatch_id: watch_13\ntask:   \nresume_goal: Verify deployment finished!\n";
+    assert_eq!(
+        derive_topic_title_from_prompt(goal_only, false),
+        "Verify deployment finished!"
+    );
+
+    let bare = "[REACTIVE_WAKEUP]\nwatch_id: watch_14\n";
+    assert_eq!(derive_topic_title_from_prompt(bare, true), "后台任务跟进");
+    assert_eq!(
+        derive_topic_title_from_prompt(bare, false),
+        "Background task follow-up"
+    );
+}
+
+#[test]
+fn humanize_tool_activity_title_handles_watch_tools_and_raw_tool_call() {
+    assert_eq!(
+        humanize_tool_activity_title("sleep_and_watch", Some("sleep_and_watch"), true),
+        "进入后台监听"
+    );
+    assert_eq!(
+        humanize_tool_activity_title("watch_cancel", Some("watch_cancel"), false),
+        "Cancel background watch"
+    );
+    assert_eq!(
+        humanize_tool_activity_title("已执行 tool_call", Some("tool_call"), true),
+        "调用扩展工具"
+    );
+}
+
+#[test]
+fn boot_recovery_and_live_reconciliation_heal_stale_running_topics_and_preserve_timestamps() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use crate::activity::{BotActivityStore, RecordBotActivityInput};
+    use crate::storage::FabushiStateDb;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(FabushiStateDb::open(dir.path().join("recover.db")).expect("open"));
+    let store = BotActivityStore::new(db);
+
+    // Seed exact scenarios from screenshot:
+    // 1. Stale sleeping [REACTIVE_WAKEUP] topic
+    store
+        .upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: "turn:99:1".to_string(),
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Chat,
+            title: "[REACTIVE_WAKEUP]".to_string(),
+            summary: "后台监听中 · 等待《金刚经》开场动画渲染".to_string(),
+            status: BotActivityStatus::Running,
+            is_scheduled: false,
+            source_ref: Some("turn:99:1".to_string()),
+            created_at_ms: Some(10_000),
+            updated_at_ms: Some(15_000),
+        })
+        .expect("seed topic 1");
+
+    // 2. Stale sleeping user-titled topic
+    store
+        .upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: "turn:99:2".to_string(),
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Chat,
+            title: "为什么是以《金刚经》为精神原点".to_string(),
+            summary: "后台监听中 · 等待《金刚经》原文改编动画样片".to_string(),
+            status: BotActivityStatus::Running,
+            is_scheduled: false,
+            source_ref: Some("turn:99:2".to_string()),
+            created_at_ms: Some(20_000),
+            updated_at_ms: Some(25_000),
+        })
+        .expect("seed topic 2");
+
+    // 3. Stale interrupted [REACTIVE_WAKEUP] tool_call topic
+    store
+        .upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: "turn:99:3".to_string(),
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Chat,
+            title: "[REACTIVE_WAKEUP]".to_string(),
+            summary: "已执行 tool_call · URL: https://gemini.google.com/app/5abc".to_string(),
+            status: BotActivityStatus::Running,
+            is_scheduled: false,
+            source_ref: Some("turn:99:3".to_string()),
+            created_at_ms: Some(30_000),
+            updated_at_ms: Some(35_000),
+        })
+        .expect("seed topic 3");
+
+    // 4. Stale in-memory turn approval (paused) vs durable workflow checkpoint (paused)
+    store
+        .upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: "turn:99:4".to_string(),
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Checkpoint,
+            title: "需要确认的旧对话".to_string(),
+            summary: "等待审批".to_string(),
+            status: BotActivityStatus::Paused,
+            is_scheduled: false,
+            source_ref: Some("turn:99:4".to_string()),
+            created_at_ms: Some(40_000),
+            updated_at_ms: Some(45_000),
+        })
+        .expect("seed stale turn paused");
+    store
+        .upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: "wfrun:durable_1".to_string(),
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Checkpoint,
+            title: "定时巡检工作流".to_string(),
+            summary: "等待人工接管登录".to_string(),
+            status: BotActivityStatus::Paused,
+            is_scheduled: true,
+            source_ref: Some("wf_1".to_string()),
+            created_at_ms: Some(50_000),
+            updated_at_ms: Some(55_000),
+        })
+        .expect("seed durable wf paused");
+
+    // 5. Dangling running step event
+    store
+        .record(RecordBotActivityInput {
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Tool,
+            title: "打开目标网页".to_string(),
+            detail: "https://gemini.google.com".to_string(),
+            status: BotActivityStatus::Running,
+            source_ref: Some("browser_navigate".to_string()),
+            topic_id: Some("turn:99:3".to_string()),
+            created_at_ms: Some(34_000),
+        })
+        .expect("seed running step");
+
+    let recovered = store.recover_stale_on_boot().expect("recover on boot");
+    assert!(recovered >= 5, "expected >=5 recovered rows, got {recovered}");
+
+    let topics = store
+        .list_topics_for_bot("bot_wx", 20, true)
+        .expect("list recovered");
+    let by_id: HashMap<&str, &BotActivityTopicThread> = topics
+        .iter()
+        .map(|t| (t.topic.topic_id.as_str(), t))
+        .collect();
+
+    let t1 = by_id["turn:99:1"];
+    assert_eq!(t1.topic.status, BotActivityStatus::Completed);
+    assert_eq!(t1.topic.title, "等待《金刚经》开场动画渲染");
+    assert_eq!(t1.topic.summary, "等待《金刚经》开场动画渲染");
+    assert_eq!(t1.topic.updated_at_ms, 15_000);
+
+    let t2 = by_id["turn:99:2"];
+    assert_eq!(t2.topic.status, BotActivityStatus::Completed);
+    assert_eq!(t2.topic.title, "为什么是以《金刚经》为精神原点");
+    assert_eq!(t2.topic.summary, "等待《金刚经》原文改编动画样片");
+    assert_eq!(t2.topic.updated_at_ms, 25_000);
+
+    let t3 = by_id["turn:99:3"];
+    assert_eq!(t3.topic.status, BotActivityStatus::Completed);
+    assert_eq!(t3.topic.title, "网页任务跟进 · gemini.google.com");
+    assert_eq!(
+        t3.topic.summary,
+        "已执行工具 · URL: https://gemini.google.com/app/5abc"
+    );
+    assert_eq!(t3.steps[0].status, BotActivityStatus::Completed);
+
+    // Stale turn paused recovered; durable workflow checkpoint preserved
+    assert_eq!(by_id["turn:99:4"].topic.status, BotActivityStatus::Completed);
+    assert_eq!(by_id["wfrun:durable_1"].topic.status, BotActivityStatus::Paused);
+
+    // Live runtime reconciliation keeps live_topic_ids running and settles orphaned ones
+    store
+        .upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: "turn:99:live".to_string(),
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Chat,
+            title: "正在进行的任务".to_string(),
+            summary: "后台监听中 · 渲染中".to_string(),
+            status: BotActivityStatus::Running,
+            is_scheduled: false,
+            source_ref: None,
+            created_at_ms: Some(60_000),
+            updated_at_ms: Some(65_000),
+        })
+        .expect("seed live");
+    store
+        .upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: "turn:99:orphan".to_string(),
+            bot_id: "bot_wx".to_string(),
+            kind: BotActivityKind::Chat,
+            title: "孤立的旧监听".to_string(),
+            summary: "后台监听中 · 已超时".to_string(),
+            status: BotActivityStatus::Running,
+            is_scheduled: false,
+            source_ref: None,
+            created_at_ms: Some(70_000),
+            updated_at_ms: Some(75_000),
+        })
+        .expect("seed orphan");
+
+    let mut live_ids = HashSet::new();
+    live_ids.insert("turn:99:live".to_string());
+    let reconciled = store
+        .reconcile_bot_running_topics("bot_wx", &live_ids)
+        .expect("reconcile");
+    assert_eq!(reconciled, 1);
+
+    let after = store
+        .list_topics_for_bot("bot_wx", 20, true)
+        .expect("list after reconcile");
+    let after_map: HashMap<&str, &BotActivityTopicThread> = after
+        .iter()
+        .map(|t| (t.topic.topic_id.as_str(), t))
+        .collect();
+    assert_eq!(after_map["turn:99:live"].topic.status, BotActivityStatus::Running);
+    assert_eq!(
+        after_map["turn:99:orphan"].topic.status,
+        BotActivityStatus::Completed
+    );
+    assert_eq!(after_map["turn:99:orphan"].topic.summary, "已超时");
+
+    // finalize_topic_if_active updates active topic and never clobbers already-settled topic
+    assert!(
+        store
+            .finalize_topic_if_active(
+                "bot_wx",
+                "turn:99:live",
+                BotActivityStatus::Failed,
+                Some("渲染进程退出"),
+                80_000,
+            )
+            .expect("finalize live")
+    );
+    assert!(
+        !store
+            .finalize_topic_if_active(
+                "bot_wx",
+                "turn:99:live",
+                BotActivityStatus::Completed,
+                Some("should not overwrite failed"),
+                90_000,
+            )
+            .expect("no clobber")
+    );
+    let final_list = store
+        .list_topics_for_bot("bot_wx", 20, true)
+        .expect("list final");
+    let live_final = final_list
+        .iter()
+        .find(|t| t.topic.topic_id == "turn:99:live")
+        .expect("find live");
+    assert_eq!(live_final.topic.status, BotActivityStatus::Failed);
+    assert_eq!(live_final.topic.summary, "渲染进程退出");
+}
+

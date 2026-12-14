@@ -8,6 +8,7 @@
 //! `bot_browser::host_facts` primitives into one cohesive crate.
 
 pub mod activity;
+pub mod activity_recovery;
 pub mod activity_topics;
 pub mod apps;
 pub mod atomic_io;
@@ -146,6 +147,7 @@ pub use activity::{
     BotActivityKind, BotActivityRecord, BotActivityStatus, BotActivityStore,
     RecordBotActivityInput,
 };
+pub use activity_recovery::{repair_raw_wakeup_topic_title, sanitize_settled_activity_summary};
 pub use activity_topics::{
     BotActivityTopicRecord, BotActivityTopicThread, UpsertBotActivityTopicInput,
     derive_topic_title_from_prompt, group_ungrouped_events_into_topics,

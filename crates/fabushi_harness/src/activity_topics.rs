@@ -124,6 +124,18 @@ pub fn humanize_tool_activity_title(
         Some(if is_zh { "更新自动化任务" } else { "Update automation task" })
     } else if probe.contains("cronjob_manage") {
         Some(if is_zh { "管理定时任务" } else { "Manage scheduled task" })
+    } else if probe.contains("sleep_and_watch") {
+        Some(if is_zh { "进入后台监听" } else { "Enter background watch" })
+    } else if probe.contains("watch_list") {
+        Some(if is_zh { "查看后台监听任务" } else { "List background watches" })
+    } else if probe.contains("watch_cancel") {
+        Some(if is_zh { "取消后台监听" } else { "Cancel background watch" })
+    } else if trimmed.eq_ignore_ascii_case("tool_call")
+        || trimmed == "已执行 tool_call"
+        || trimmed == "执行 tool_call"
+        || trimmed.eq_ignore_ascii_case("ran tool_call")
+    {
+        Some(if is_zh { "调用扩展工具" } else { "Invoke tool" })
     } else {
         None
     };
@@ -181,13 +193,60 @@ pub fn summarize_activity_text(raw: &str, max_chars: usize) -> String {
 
 /// Derives a concise, human-readable activity topic title from a user prompt.
 pub fn derive_topic_title_from_prompt(prompt: &str, is_zh: bool) -> String {
+    let trimmed_prompt = prompt.trim_start();
+    if trimmed_prompt
+        .to_ascii_uppercase()
+        .starts_with("[REACTIVE_WAKEUP]")
+    {
+        let mut task_val: Option<&str> = None;
+        let mut goal_val: Option<&str> = None;
+        for line in trimmed_prompt.lines().skip(1) {
+            let l = line.trim();
+            if task_val.is_none() {
+                if let Some(rest) = l.strip_prefix("task:") {
+                    let v = rest.trim();
+                    if !v.is_empty() {
+                        task_val = Some(v);
+                    }
+                }
+            }
+            if goal_val.is_none() {
+                if let Some(rest) = l.strip_prefix("resume_goal:") {
+                    let v = rest.trim();
+                    if !v.is_empty() {
+                        goal_val = Some(v);
+                    }
+                }
+            }
+            if task_val.is_some() {
+                break;
+            }
+        }
+        let chosen = task_val.or(goal_val).unwrap_or(if is_zh {
+            "后台任务跟进"
+        } else {
+            "Background task follow-up"
+        });
+        let first_sentence = chosen
+            .split(['。', '！', '？', '\n'])
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(chosen);
+        let max_chars = if contains_cjk(first_sentence) { 30 } else { 54 };
+        return cap_with_ellipsis(first_sentence, max_chars);
+    }
+
     let mut candidate = String::new();
     for line in prompt.lines() {
         let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
         if trimmed.is_empty()
             || trimmed.starts_with("```")
             || (trimmed.starts_with('<') && trimmed.ends_with('>'))
             || trimmed.starts_with("[System")
+            || upper.starts_with("[REACTIVE_WAKEUP]")
+            || upper.starts_with("[PROACTIVE_")
         {
             continue;
         }
@@ -628,7 +687,7 @@ fn build_legacy_cluster_summary(
     }
 }
 
-fn contains_cjk(s: &str) -> bool {
+pub(crate) fn contains_cjk(s: &str) -> bool {
     s.chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
 }

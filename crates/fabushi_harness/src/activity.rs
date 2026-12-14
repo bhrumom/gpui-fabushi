@@ -197,7 +197,7 @@ pub struct RecordBotActivityInput {
 /// Persistent SQLite store for per-bot activity topics & step events with bounded per-bot retention.
 #[derive(Clone)]
 pub struct BotActivityStore {
-    db: Arc<FabushiStateDb>,
+    pub(crate) db: Arc<FabushiStateDb>,
 }
 
 impl BotActivityStore {
@@ -538,7 +538,7 @@ impl BotActivityStore {
     }
 }
 
-fn trim_and_cap(raw: &str, max_chars: usize) -> String {
+pub(crate) fn trim_and_cap(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.len() <= max_chars {
         return trimmed.to_string();

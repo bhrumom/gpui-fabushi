@@ -443,6 +443,7 @@ impl FabushiLocalHarness {
             memory_service.clone(),
         ));
         let activity_store = Arc::new(BotActivityStore::new(Arc::clone(&state_db)));
+        let _ = activity_store.recover_stale_on_boot();
         let native_caps = shared_remote_engine().cua_runtime.get_capabilities();
         let sidecar_cfg = CuaDriverSidecarConfig::default();
         let initial_sidecar = if sidecar_cfg.discover_binary().is_some() {

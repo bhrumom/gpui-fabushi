@@ -207,9 +207,29 @@ pub fn extract_command_preview(tool_name: &str, arguments: &Value) -> Option<Str
     ))
 }
 
+fn unwrap_meta_tool_call<'a>(tool_name: &'a str, arguments: &'a Value) -> Option<(&'a str, &'a Value)> {
+    if !tool_name.eq_ignore_ascii_case("tool_call") {
+        return None;
+    }
+    let inner_name = arguments
+        .get("name")
+        .or_else(|| arguments.get("tool_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("tool_call"))?;
+    let inner_args = arguments
+        .get("arguments")
+        .or_else(|| arguments.get("args"))
+        .unwrap_or(&Value::Null);
+    Some((inner_name, inner_args))
+}
+
 /// Extracts a concise, redacted single-line detail subtitle for step lists across shell,
 /// desktop CUA, and browser tools so users can always see what target/parameters a step touched.
 pub fn extract_step_detail(tool_name: &str, arguments: &Value) -> Option<String> {
+    if let Some((inner_name, inner_args)) = unwrap_meta_tool_call(tool_name, arguments) {
+        return extract_step_detail(inner_name, inner_args);
+    }
     if let Some(cmd) = extract_command_preview(tool_name, arguments) {
         return Some(cmd);
     }
@@ -396,6 +416,15 @@ pub fn extract_step_detail(tool_name: &str, arguments: &Value) -> Option<String>
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| truncate_chars(&redact_inline_secrets(s), COMMAND_PREVIEW_LIMIT)),
+        "sleep_and_watch" => arguments
+            .get("label")
+            .or_else(|| arguments.get("title"))
+            .or_else(|| arguments.get("resume_goal"))
+            .or_else(|| arguments.get("goal"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, COMMAND_PREVIEW_LIMIT)),
         _ => None,
     }
 }
@@ -403,7 +432,58 @@ pub fn extract_step_detail(tool_name: &str, arguments: &Value) -> Option<String>
 /// Converts a tool invocation into a human-friendly OpenBot-style live activity label and
 /// avatar activity tag (`"searching" | "reading" | "editing" | "browsing" | "running" | "delegating" | "thinking"`).
 pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (String, &'static str) {
+    if let Some((inner_name, inner_args)) = unwrap_meta_tool_call(tool_name, arguments) {
+        return human_step_label(inner_name, inner_args, is_zh);
+    }
     let lower = tool_name.to_ascii_lowercase();
+
+    if lower == "sleep_and_watch" {
+        if let Some(lbl) = arguments
+            .get("label")
+            .or_else(|| arguments.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let short = truncate_chars(lbl, 40);
+            return (
+                if is_zh {
+                    format!("正在启动后台监听 · {short}")
+                } else {
+                    format!("Starting background watch · {short}")
+                },
+                "running",
+            );
+        }
+        return (
+            if is_zh {
+                "正在启动后台监听".to_string()
+            } else {
+                "Starting background watch".to_string()
+            },
+            "running",
+        );
+    }
+    if lower == "watch_list" {
+        return (
+            if is_zh {
+                "正在查看后台监听任务".to_string()
+            } else {
+                "Listing background watches".to_string()
+            },
+            "reading",
+        );
+    }
+    if lower == "watch_cancel" {
+        return (
+            if is_zh {
+                "正在取消后台监听".to_string()
+            } else {
+                "Cancelling background watch".to_string()
+            },
+            "running",
+        );
+    }
 
     // 1. Shell / Computer terminal execution: inspect the underlying program (OpenBot step-labels.ts)
     if matches!(
@@ -1882,6 +1962,40 @@ mod tests {
                 true,
             ),
             "执行失败 · 读取窗口界面状态"
+        );
+    }
+
+    #[test]
+    fn meta_tool_call_unwraps_inner_tool_label_and_detail() {
+        let args = json!({
+            "name": "browser_navigate",
+            "arguments": { "url": "https://gemini.google.com/app/5abc" }
+        });
+        let (lbl_zh, kind) = human_step_label("tool_call", &args, true);
+        assert_eq!(lbl_zh, "正在打开 gemini.google.com");
+        assert_eq!(kind, "browsing");
+        assert_eq!(
+            extract_step_detail("tool_call", &args).as_deref(),
+            Some("https://gemini.google.com/app/5abc")
+        );
+        assert_eq!(
+            completed_step_label(&lbl_zh, "tool_call", "", true, true),
+            "已打开 gemini.google.com"
+        );
+
+        let (watch_zh, _) = human_step_label(
+            "sleep_and_watch",
+            &json!({ "label": "等待《金刚经》开场动画渲染" }),
+            true,
+        );
+        assert_eq!(watch_zh, "正在启动后台监听 · 等待《金刚经》开场动画渲染");
+        assert_eq!(
+            extract_step_detail(
+                "sleep_and_watch",
+                &json!({ "label": "等待《金刚经》开场动画渲染" })
+            )
+            .as_deref(),
+            Some("等待《金刚经》开场动画渲染")
         );
     }
 }

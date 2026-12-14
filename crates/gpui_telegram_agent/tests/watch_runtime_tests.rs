@@ -798,3 +798,62 @@ async fn test_file_watch_condition_contains_and_manual_wake() {
     let wakeup = woken.expect("expected ManualWake event");
     assert_eq!(wakeup.reason, WakeupReason::ManualWake);
 }
+
+#[tokio::test]
+async fn cancel_watches_for_chat_and_cancel_all_sync_stop_background_watchers() {
+    let processes = Arc::new(ProcessRegistry::new());
+    let watch_rt = WatchRuntime::new();
+
+    let (t_chat_a, _) = watch_rt
+        .register_watch(
+            RegisterWatchRequest {
+                chat_id: Some(8101),
+                bot_id: Some(777001),
+                bound_agent_id: None,
+                session_id: "sess_a".to_string(),
+                title: "Chat A timer".to_string(),
+                resume_goal: "Resume A".to_string(),
+                targets: vec![WatchTarget::Timer { delay_secs: 120 }],
+                timeout_secs: 180,
+            },
+            Arc::clone(&processes),
+            None,
+            None,
+        )
+        .expect("register chat A watch");
+
+    let (t_chat_b, _) = watch_rt
+        .register_watch(
+            RegisterWatchRequest {
+                chat_id: Some(8102),
+                bot_id: Some(777001),
+                bound_agent_id: None,
+                session_id: "sess_b".to_string(),
+                title: "Chat B timer".to_string(),
+                resume_goal: "Resume B".to_string(),
+                targets: vec![WatchTarget::Timer { delay_secs: 120 }],
+                timeout_secs: 180,
+            },
+            Arc::clone(&processes),
+            None,
+            None,
+        )
+        .expect("register chat B watch");
+
+    let cancelled_a = watch_rt.cancel_watches_for_chat(8101, false).await;
+    assert_eq!(cancelled_a, vec![t_chat_a.watch_id.clone()]);
+    assert_eq!(
+        watch_rt.get_task(&t_chat_a.watch_id).unwrap().status,
+        WatchTaskStatus::Cancelled
+    );
+    assert!(watch_rt.get_task(&t_chat_b.watch_id).unwrap().is_active());
+
+    let cancelled_all = watch_rt.cancel_all_watches_sync();
+    assert_eq!(cancelled_all, vec![t_chat_b.watch_id.clone()]);
+    assert_eq!(
+        watch_rt.get_task(&t_chat_b.watch_id).unwrap().status,
+        WatchTaskStatus::Cancelled
+    );
+    assert!(watch_rt.list_tasks(None, None, true).is_empty());
+}
+

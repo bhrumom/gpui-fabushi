@@ -540,6 +540,107 @@ pub fn format_manual_takeover_banner(space_name: &str, is_zh: bool) -> TakeoverO
     }
 }
 
+/// Formats an explicit action-needed banner when the active browser tab is in
+/// `BrowserControlMode::WaitingForTakeover` without a structured `TakeoverReason` payload.
+pub fn format_waiting_takeover_banner(
+    origin_or_url: &str,
+    reason_text: &str,
+    is_zh: bool,
+) -> TakeoverOverlayBannerModel {
+    let host = short_origin_host(origin_or_url);
+    let target = if host.is_empty() {
+        if is_zh { "当前页面" } else { "this page" }
+    } else {
+        host.as_str()
+    };
+    let clean_reason = reason_text.trim();
+    TakeoverOverlayBannerModel {
+        code: "WAITING_FOR_TAKEOVER",
+        accent_rgb: 0xF59E0B,
+        badge: if is_zh { "等待你操作" } else { "Action needed" }.to_string(),
+        title: if is_zh {
+            format!("请在 {target} 上完成操作")
+        } else {
+            format!("Complete the step on {target}")
+        },
+        explanation: if !clean_reason.is_empty() {
+            if is_zh {
+                format!("{clean_reason}。完成后点击「我已完成」，助手将继续执行。")
+            } else {
+                format!("{clean_reason}. Click 'I'm done' once finished so the assistant can continue.")
+            }
+        } else if is_zh {
+            "请先在下方网页完成登录、验证或确认操作，完成后点击「我已完成」，助手将继续执行。"
+                .to_string()
+        } else {
+            "Finish signing in, verifying, or confirming in the page below, then click 'I'm done' so the assistant can continue."
+                .to_string()
+        },
+        primary_action_label: if is_zh {
+            "我已完成，交回 Agent".to_string()
+        } else {
+            "I'm done — Hand back to Agent".to_string()
+        },
+        secondary_action_label: None,
+        local_privacy_badge: None,
+        show_login_import_cta: false,
+    }
+}
+
+/// Resolves the canonical top-of-viewport takeover prompt banner model shared by both the
+/// Right Side Panel Browser and the full `BrowserWorkspace`.
+///
+/// Guarantees that ANY `BrowserControlMode::WaitingForTakeover` state renders a visible,
+/// actionable prompt box even when `structured_reason` is absent (for example after tab
+/// switches or non-policy takeover calls), while avoiding duplication with a visible
+/// `DomainApproval` banner.
+pub fn resolve_browser_takeover_banner_model(
+    control_mode: &BrowserControlMode,
+    structured_reason: Option<&TakeoverReason>,
+    current_url: &str,
+    active_space_name: &str,
+    is_user_space_active: bool,
+    has_pending_domain_approval: bool,
+    is_zh: bool,
+) -> Option<TakeoverOverlayBannerModel> {
+    let raw_waiting_reason = match control_mode {
+        BrowserControlMode::WaitingForTakeover { reason } => Some(reason.trim()),
+        _ => None,
+    };
+
+    if let Some(reason) = structured_reason {
+        if has_pending_domain_approval && matches!(reason, TakeoverReason::DomainApproval { .. }) {
+            return None;
+        }
+        let mut model = format_takeover_overlay_banner(reason, is_zh);
+        if let Some(extra) = raw_waiting_reason.filter(|s| !s.is_empty()) {
+            let is_machine_prefix = extra.starts_with("PAYMENT_REQUIRED:")
+                || extra.starts_with("CAPTCHA_CHALLENGE:")
+                || extra.starts_with("AUTH_REQUIRED:")
+                || extra.starts_with("SENSITIVE_ACTION:")
+                || extra.starts_with("DOMAIN_APPROVAL:");
+            if !is_machine_prefix && !model.explanation.contains(extra) {
+                model.explanation = if is_zh {
+                    format!("{extra}（{}）", model.explanation)
+                } else {
+                    format!("{extra} ({})", model.explanation)
+                };
+            }
+        }
+        return Some(model);
+    }
+
+    if let Some(reason) = raw_waiting_reason {
+        return Some(format_waiting_takeover_banner(current_url, reason, is_zh));
+    }
+
+    if !is_user_space_active && matches!(control_mode, BrowserControlMode::UserTakeover { .. }) {
+        return Some(format_manual_takeover_banner(active_space_name, is_zh));
+    }
+
+    None
+}
+
 /// Structured display model for the top-of-viewport JS Dialog banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsDialogBannerModel {
@@ -1026,10 +1127,16 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let has_apr = self.pending_domain_approval.is_some();
-        let has_structured_takeover = self.active_takeover_reason.is_some();
-        let is_manual_takeover = !has_structured_takeover
-            && !self.task_spaces.is_user_space_active()
-            && matches!(self.control_mode(), BrowserControlMode::UserTakeover { .. });
+        let control_mode = self.control_mode();
+        let takeover_model = resolve_browser_takeover_banner_model(
+            &control_mode,
+            self.active_takeover_reason.as_ref(),
+            &self.current_url,
+            &self.task_spaces.active_space().name,
+            self.task_spaces.is_user_space_active(),
+            has_apr,
+            is_zh,
+        );
         let cef_tab = self.active_cef_tab_state();
         let open_js_dialog = cef_tab
             .as_ref()
@@ -1052,8 +1159,7 @@ impl BrowserWorkspace {
             .and_then(|k| self.wkwebview_passkey_refused.get(k).cloned());
 
         if !has_apr
-            && !has_structured_takeover
-            && !is_manual_takeover
+            && takeover_model.is_none()
             && open_js_dialog.is_none()
             && open_permission.is_none()
             && wk_passkey_refused.is_none()
@@ -1276,17 +1382,7 @@ impl BrowserWorkspace {
             container = container.child(apr_bar);
         }
 
-        // 2. Structured TakeoverReason or Manual User Takeover Banner
-        let takeover_model = self
-            .active_takeover_reason
-            .as_ref()
-            .map(|r| format_takeover_overlay_banner(r, is_zh))
-            .or_else(|| {
-                is_manual_takeover.then(|| {
-                    format_manual_takeover_banner(&self.task_spaces.active_space().name, is_zh)
-                })
-            });
-
+        // 2. Structured TakeoverReason, WaitingForTakeover, or Manual User Takeover Banner
         if let Some(model) = takeover_model {
             let active_space_id = self.task_spaces.active_space_id.clone();
             container = container.child(

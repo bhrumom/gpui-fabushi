@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.65.3",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Fabushi 内置浏览器需要用户手动操作（登录、扫码、验证码、敏感操作确认等）时，聊天区和右侧分栏浏览器中均未弹出操作确认提示框、仅在状态栏显示极小「等待你在浏览器中确认」文字的问题。",
+            "修复旁聊（Side Chat）场景下浏览器接管卡片被错误写入主对话导致当前旁聊完全看不到卡片的问题：为浏览器标签页建立所属旁聊 `thread_id` 追踪，接管卡片与子代理步骤卡片精准写入并持久化到发起操作的旁聊消息流中；点击「我已完成」或「取消」后也精准恢复到原旁聊上下文继续执行。",
+            "在右侧分栏浏览器视口上方新增高可见度「需要你操作」提示框（直接位于原生 WebView / CEF 视口上方，绝不被网页内容遮挡），清晰展示原因说明与「我已完成」「取消」「导入本机登录态」按钮；若处于后台标签页等待确认，同步展示「前往操作」一键跳转条，并将工具栏按钮文案同步更新为「我已完成」。",
+            "修复完整浏览器工作台在 `WaitingForTakeover` 状态下若未附带结构化接管原因或切换标签页后提示框消失的问题：`browser_request_takeover` 现始终发出结构化接管事件，浏览器工作台按标签页独立跟踪接管原因并统一通过 `resolve_browser_takeover_banner_model` 渲染提示框。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed built-in browser human-takeover prompts failing to appear when Fabushi pauses for user login, QR confirmation, CAPTCHA, or sensitive actions — previously only tiny 'Waiting for your confirmation in the browser' status text was shown with no visible prompt card or 'I'm done' action box.",
+            "Fixed browser takeover cards disappearing in Side Chats because card upserts wrote unconditionally into the Main Chat transcript: browser tabs now track their originating Side Chat `thread_id` so takeover cards appear immediately and persist inside the active Side Chat, and clicking 'I'm done' or 'Cancel' resumes cleanly in that exact thread.",
+            "Added a prominent framed takeover prompt card directly above the live viewport in the right Side-Panel Browser (never occluded by native macOS WKWebView or CEF surfaces) displaying the takeover reason with 'I'm done', 'Cancel', and optional 'Import Local Logins' actions, plus a background-tab 'Open tab' alert bar and synced toolbar 'I'm done' label.",
+            "Fixed full Browser Workspace takeover banners missing when `WaitingForTakeover` lacked a structured reason or after switching tabs: `browser_request_takeover` now always emits a structured takeover event, `BrowserWorkspace` tracks takeover reasons per tab, and both browser views share `resolve_browser_takeover_banner_model`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.65.2",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.2",

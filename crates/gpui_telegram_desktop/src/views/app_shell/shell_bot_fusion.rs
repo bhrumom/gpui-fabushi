@@ -17469,6 +17469,10 @@ impl AppShell {
                     can_fwd,
                     is_loading,
                     control_mode,
+                    active_tab_takeover_reason,
+                    active_space_name,
+                    is_user_space_active,
+                    other_waiting_tab,
                     active_engine,
                     cef_surface_opt,
                     cdp_surface_opt,
@@ -17489,17 +17493,60 @@ impl AppShell {
                         && r.session.active_tab_id == resolved_active_id;
                     let is_cef =
                         r.active_engine == crate::views::browser::BrowserEngineKind::CefEngine;
+                    let resolved_control_mode = if ws_matches_owned {
+                        r.control_mode()
+                    } else if let Some(ref aid) = resolved_active_id {
+                        self.bot_browser
+                            .browser_registry
+                            .get_session(aid)
+                            .map(|s| s.control_mode())
+                            .unwrap_or(bot_browser::BrowserControlMode::Idle)
+                    } else {
+                        bot_browser::BrowserControlMode::Idle
+                    };
+                    let resolved_takeover_reason = resolved_active_id
+                        .as_deref()
+                        .and_then(|aid| {
+                            self.bot_browser
+                                .active_takeover_reasons
+                                .get(aid)
+                                .cloned()
+                                .or_else(|| r.takeover_reason_for_tab(aid))
+                        })
+                        .or_else(|| {
+                            ws_matches_owned
+                                .then(|| r.active_takeover_reason.clone())
+                                .flatten()
+                        });
+                    let other_waiting = owned_tabs.iter().find_map(|t| {
+                        if resolved_active_id.as_deref() == Some(t.id.as_str()) {
+                            return None;
+                        }
+                        let tab_waiting = self
+                            .bot_browser
+                            .browser_registry
+                            .get_session(&t.id)
+                            .is_some_and(|s| {
+                                matches!(
+                                    s.control_mode(),
+                                    bot_browser::BrowserControlMode::WaitingForTakeover { .. }
+                                )
+                            })
+                            || self.bot_browser.active_takeover_reasons.contains_key(&t.id)
+                            || r.takeover_reason_for_tab(&t.id).is_some();
+                        tab_waiting.then(|| (t.id.clone(), t.preview_title(is_zh)))
+                    });
                     (
                         owned_tabs,
                         resolved_active_id,
                         if ws_matches_owned { r.can_go_back } else { false },
                         if ws_matches_owned { r.can_go_forward } else { false },
                         if ws_matches_owned { r.is_loading } else { false },
-                        if ws_matches_owned {
-                            r.control_mode()
-                        } else {
-                            bot_browser::BrowserControlMode::Idle
-                        },
+                        resolved_control_mode,
+                        resolved_takeover_reason,
+                        r.task_spaces.active_space().name.clone(),
+                        r.task_spaces.is_user_space_active(),
+                        other_waiting,
                         r.active_engine,
                         r.cef_surface().cloned(),
                         r.cdp_surface().cloned(),
@@ -17971,6 +18018,11 @@ impl AppShell {
                     }
                     bot_browser::BrowserControlMode::WaitingForTakeover { .. }
                     | bot_browser::BrowserControlMode::UserTakeover { .. } => {
+                        let is_waiting_takeover = matches!(
+                            control_mode,
+                            bot_browser::BrowserControlMode::WaitingForTakeover { .. }
+                        );
+                        let resume_tab_id = active_tab_id.clone();
                         right_controls = right_controls.child(
                             div()
                                 .id("openbot-sp-br-resume-ai")
@@ -17984,23 +18036,30 @@ impl AppShell {
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xFFFFFF))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        let active_sid = this
-                                            .browser_workspace
-                                            .as_ref()
-                                            .map(|bw| bw.read(cx).active_session_id.clone())
-                                            .unwrap_or_default();
+                                        let active_sid = resume_tab_id.clone().unwrap_or_else(|| {
+                                            this.browser_workspace
+                                                .as_ref()
+                                                .map(|bw| bw.read(cx).active_session_id.clone())
+                                                .unwrap_or_default()
+                                        });
                                         this.complete_browser_takeover_and_resume(
                                             None, active_sid, None, cx,
                                         );
                                     }),
                                 )
-                                .child(if is_zh { "继续执行" } else { "Resume" }),
+                                .child(if is_waiting_takeover {
+                                    if is_zh { "我已完成" } else { "I’m done" }
+                                } else if is_zh {
+                                    "继续执行"
+                                } else {
+                                    "Resume"
+                                }),
                         );
                     }
                     bot_browser::BrowserControlMode::Idle => {}
@@ -19523,6 +19582,315 @@ impl AppShell {
                     None
                 };
 
+                let takeover_prompt_banner: Option<AnyElement> = {
+                    let resolved_model =
+                        crate::views::browser::resolve_browser_takeover_banner_model(
+                            &control_mode,
+                            active_tab_takeover_reason.as_ref(),
+                            &effective_url,
+                            &active_space_name,
+                            is_user_space_active,
+                            pending_domain_apr.is_some(),
+                            is_zh,
+                        );
+                    if let Some(model) = resolved_model {
+                        let sid_done = active_tab_id.clone();
+                        let sid_cancel = active_tab_id.clone();
+                        let badge_fg = if pal.mode.is_dark() {
+                            model.accent_rgb
+                        } else if model.accent_rgb == 0xF59E0B {
+                            0xB45309
+                        } else {
+                            model.accent_rgb
+                        };
+                        let mut action_row = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .pt(px(2.0));
+                        if model.show_login_import_cta {
+                            action_row = action_row.child(
+                                div()
+                                    .id("openbot-sp-br-takeover-import-logins")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_strong_hairline())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ref bw) = this.browser_workspace {
+                                                bw.update(cx, |w, wcx| {
+                                                    w.import_external_browser_sign_in_cookies(wcx);
+                                                });
+                                            }
+                                        }),
+                                    )
+                                    .child(if is_zh {
+                                        "导入本机登录态"
+                                    } else {
+                                        "Import Local Logins"
+                                    }),
+                            );
+                        }
+                        action_row = action_row
+                            .child(
+                                div()
+                                    .id("openbot-sp-br-takeover-cancel")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_hairline())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_secondary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let target_sid = sid_cancel.clone().unwrap_or_else(
+                                                || {
+                                                    this.browser_workspace
+                                                        .as_ref()
+                                                        .map(|bw| {
+                                                            bw.read(cx).active_session_id.clone()
+                                                        })
+                                                        .unwrap_or_default()
+                                                },
+                                            );
+                                            this.cancel_browser_takeover_session(
+                                                None, target_sid, cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(if is_zh { "取消" } else { "Cancel" }),
+                            )
+                            .child(
+                                div()
+                                    .id("openbot-sp-br-takeover-done")
+                                    .h(px(28.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(model.accent_rgb))
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let target_sid =
+                                                sid_done.clone().unwrap_or_else(|| {
+                                                    this.browser_workspace
+                                                        .as_ref()
+                                                        .map(|bw| {
+                                                            bw.read(cx).active_session_id.clone()
+                                                        })
+                                                        .unwrap_or_default()
+                                                });
+                                            this.complete_browser_takeover_and_resume(
+                                                None, target_sid, None, cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(if is_zh { "我已完成" } else { "I’m done" }),
+                            );
+
+                        Some(
+                            div()
+                                .id("openbot-sp-br-takeover-banner")
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .bg(ob.bg_surface())
+                                .border_b_1()
+                                .border_color(ob.border_hairline())
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .p(px(10.0))
+                                        .rounded(px(10.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(
+                                            model.accent_rgb,
+                                            0.11,
+                                        ))
+                                        .border_1()
+                                        .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                            model.accent_rgb,
+                                            0.55,
+                                        ))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                            model.accent_rgb,
+                                                            0.18,
+                                                        ))
+                                                        .border_1()
+                                                        .border_color(
+                                                            TdesktopThemePalette::rgba_with_alpha(
+                                                                model.accent_rgb,
+                                                                0.38,
+                                                            ),
+                                                        )
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(rgb(badge_fg)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(badge_fg))
+                                                                .child(model.badge),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(120.0))
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ob.text_primary())
+                                                        .child(model.title),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(ob.text_secondary())
+                                                .child(model.explanation),
+                                        )
+                                        .child(action_row),
+                                )
+                                .into_any_element(),
+                        )
+                    } else if pending_domain_apr.is_none() {
+                        other_waiting_tab.map(|(other_tid, other_title)| {
+                            let jump_tid = other_tid.clone();
+                            div()
+                                .id("openbot-sp-br-other-tab-takeover-banner")
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.12))
+                                .border_b_1()
+                                .border_color(TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.45))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(rgb(0xF59E0B)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ob.text_primary())
+                                                .child(if is_zh {
+                                                    format!("标签页「{other_title}」正在等待你确认操作")
+                                                } else {
+                                                    format!("Tab \"{other_title}\" is waiting for your action")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("openbot-sp-br-other-tab-takeover-jump")
+                                        .h(px(24.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(0xF59E0B))
+                                        .hover(|s| s.opacity(0.9))
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select_side_panel_browser_tab(
+                                                    jump_tid.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(if is_zh { "前往操作" } else { "Open tab" }),
+                                )
+                                .into_any_element()
+                        })
+                    } else {
+                        None
+                    }
+                };
+
                 div()
                     .id("openbot-sp-pane-browser-inline")
                     .relative()
@@ -19535,6 +19903,7 @@ impl AppShell {
                     .bg(ob.bg_canvas())
                     .child(toolbar)
                     .when_some(domain_approval_banner, |el, banner| el.child(banner))
+                    .when_some(takeover_prompt_banner, |el, banner| el.child(banner))
                     .when_some(wk_side_top_banners, |el, banners| el.child(banners))
                     .child(
                         div()

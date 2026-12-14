@@ -637,6 +637,10 @@ async fn resolve_and_lock_session(
         .map_err(|e| HermesToolResult::err(tool_name, e.to_string()))?;
 
     let canonical_sid = session.session_id().to_string();
+    if ctx.session_id.starts_with("local_chat_") || ctx.session_id.starts_with("local_group_") {
+        let owner_tid = super::browser_session::extract_embedded_thread_id(&ctx.session_id);
+        registry.set_tab_owner_thread(&canonical_sid, owner_tid.as_deref());
+    }
     if let Some(ref guard_map) = ctx.browser_ai_guards {
         let mut guards = guard_map.lock().await;
         if !guards.contains_key(&canonical_sid) {
@@ -9461,6 +9465,12 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             if ctx.chat_id.is_some() {
                 registry.set_tab_visibility(new_tab_id.clone(), ctx.chat_id, true);
             }
+            if ctx.session_id.starts_with("local_chat_")
+                || ctx.session_id.starts_with("local_group_")
+            {
+                let owner_tid = super::browser_session::extract_embedded_thread_id(&ctx.session_id);
+                registry.set_tab_owner_thread(&new_tab_id, owner_tid.as_deref());
+            }
 
             let include_snapshot = args
                 .get("include_snapshot")
@@ -9962,6 +9972,13 @@ async fn tool_browser_tabs(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 if ctx.chat_id.is_some() {
                     registry.set_tab_visibility(tab_id.clone(), ctx.chat_id, true);
                 }
+                if ctx.session_id.starts_with("local_chat_")
+                    || ctx.session_id.starts_with("local_group_")
+                {
+                    let owner_tid =
+                        super::browser_session::extract_embedded_thread_id(&ctx.session_id);
+                    registry.set_tab_owner_thread(&tab_id, owner_tid.as_deref());
+                }
                 if let Err(err) =
                     enforce_origin_policy_and_approval("browser_tabs", u, ctx, &sess).await
                 {
@@ -10410,24 +10427,35 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
     });
 
     let start = Instant::now();
-    let structured_takeover = if should_enforce_origin_policy(ctx) {
-        let cur_url = sess.backend().current_url().await.ok().unwrap_or_default();
+    let structured_takeover = {
+        let cur_url = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sess.backend().current_url(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
         let cur_origin_opt = NormalizedOrigin::parse(&cur_url)
             .ok()
             .map(|o| o.as_str().to_string());
         let cur_origin = cur_origin_opt
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
-        let vault_available =
-            resolve_vault_available_for_origin(ctx, sess, cur_origin_opt.as_deref());
-        let detected_reason = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            sess.backend().inspect_page_protection_signals(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|signals| signals.detect_takeover_reason(vault_available));
+        let detected_reason = if should_enforce_origin_policy(ctx) {
+            let vault_available =
+                resolve_vault_available_for_origin(ctx, sess, cur_origin_opt.as_deref());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                sess.backend().inspect_page_protection_signals(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|signals| signals.detect_takeover_reason(vault_available))
+        } else {
+            None
+        };
         let tr = detected_reason.unwrap_or_else(|| TakeoverReason::SensitiveAction {
             origin: cur_origin,
             description: reason.to_string(),
@@ -10445,8 +10473,6 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
                 .await;
         }
         Some(tr)
-    } else {
-        None
     };
     match sess
         .request_structured_takeover_and_wait(
@@ -15759,6 +15785,78 @@ mod protected_page_takeover_tests {
         assert!(
             rx.try_recv().is_err(),
             "takeover_resume must NOT emit a second BrowserTakeoverRequired"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_request_takeover_emits_structured_event_without_origin_policy_and_records_side_chat_thread() {
+        let backend = Arc::new(MockProtectedBackend::new(
+            "https://mp.weixin.qq.com/cgi-bin/home",
+            "微信公众平台",
+            "请扫描二维码确认登录",
+            false,
+            false,
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Arc::new(BrowserSessionRegistry::new());
+        // Intentionally leave origin_policy unset/default (non-subagent direct chat path).
+        reg.register_active_backend("btab_mp_1", backend);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let mut ctx = HermesToolContext::new(tmp.path());
+        ctx.session_id = "local_chat_88_thread_side_gemini".to_string();
+        ctx.browser_sessions = Some(Arc::clone(&reg));
+        ctx.browser_parent_event_tx = Some(tx);
+
+        let sess = reg.get_session("btab_mp_1").unwrap();
+        let resumer = tokio::spawn(async move {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .expect("expected BrowserTakeoverRequired even without origin_policy")
+                .expect("channel open");
+            match ev {
+                HermesEvent::BrowserTakeoverRequired {
+                    browser_session_id,
+                    reason,
+                    ..
+                } => {
+                    assert_eq!(browser_session_id, "btab_mp_1");
+                    match reason {
+                        TakeoverReason::SensitiveAction {
+                            origin,
+                            description,
+                        } => {
+                            assert!(origin.contains("mp.weixin.qq.com"));
+                            assert!(description.contains("扫码登录微信公众号"));
+                        }
+                        other => panic!("expected SensitiveAction fallback, got {other:?}"),
+                    }
+                }
+                other => panic!("expected BrowserTakeoverRequired, got {other:?}"),
+            }
+            sess.user_resume_ai();
+        });
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool(
+                "browser_request_takeover",
+                json!({
+                    "session_id": "btab_mp_1",
+                    "reason": "请扫码登录微信公众号后点击我已完成"
+                }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("browser_request_takeover should resume after user_resume_ai");
+
+        resumer.await.unwrap();
+        assert!(res.success, "expected ok resume, got: {}", res.output);
+        assert_eq!(
+            reg.tab_owner_thread_id("btab_mp_1").as_deref(),
+            Some("side_gemini"),
+            "Side Chat thread_id must be tagged onto the browser tab session"
         );
     }
 

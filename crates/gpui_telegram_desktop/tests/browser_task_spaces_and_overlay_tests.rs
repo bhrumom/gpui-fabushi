@@ -13,17 +13,20 @@ use bot_browser::engine::{
     DetectedBrowserProfile, DetectedBrowserSource, DialogKind, ExternalBrowserEngine,
     PermissionKind,
 };
-use bot_browser::{BrowserControlMode, ChromeImportProbe, TakeoverReason};
+use bot_browser::{
+    AssistCardPayload, AssistCardStatus, BrowserControlMode, ChromeImportProbe, TakeoverReason,
+};
 use browser_policy::BrowserPermissionPromptReason;
 use gpui_telegram_desktop::views::browser::{
     collect_importable_profiles, format_concise_action_pill, format_js_dialog_banner,
     format_login_import_feedback, format_manual_takeover_banner, format_permission_banner,
     format_permission_reason_banner, format_permission_reason_banner_from_keys,
-    format_takeover_overlay_banner, format_tcc_keychain_guidance, permission_kind_to_reason,
-    project_cursor_to_canvas_px, AgentOverlayState, FinishSpacePolicy, LoginImportFeedback,
-    LoginImportPopoverState, TaskSpaceKind, TaskSpaceStatus, TaskSpacesState, TaskTabOrigin,
-    USER_TASK_SPACE_ID,
+    format_takeover_overlay_banner, format_tcc_keychain_guidance, format_waiting_takeover_banner,
+    permission_kind_to_reason, project_cursor_to_canvas_px, resolve_browser_takeover_banner_model,
+    AgentOverlayState, FinishSpacePolicy, LoginImportFeedback, LoginImportPopoverState,
+    TaskSpaceKind, TaskSpaceStatus, TaskSpacesState, TaskTabOrigin, USER_TASK_SPACE_ID,
 };
+use gpui_telegram_desktop::views::conversation_stage::{ConversationStage, MessageContent};
 
 // ============================================================================
 // 1. TaskSpaces State Machine, Focus Protection & PageLedger Ownership
@@ -802,3 +805,215 @@ fn test_all_18_permission_and_device_chooser_reason_banners() {
         BrowserPermissionPromptReason::Clipboard
     );
 }
+
+#[test]
+fn test_waiting_takeover_banner_resolver_covers_unstructured_and_structured_modes() {
+    // 1. WaitingForTakeover with NO structured TakeoverReason MUST still produce an actionable banner.
+    let waiting_mode = BrowserControlMode::WaitingForTakeover {
+        reason: "请在微信公众平台完成扫码登录".to_string(),
+    };
+    let direct = format_waiting_takeover_banner(
+        "https://mp.weixin.qq.com/cgi-bin/home",
+        "请在微信公众平台完成扫码登录",
+        true,
+    );
+    assert_eq!(direct.code, "WAITING_FOR_TAKEOVER");
+    assert!(direct.title.contains("mp.weixin.qq.com"));
+    assert!(direct.explanation.contains("扫码登录"));
+    assert_eq!(direct.primary_action_label, "我已完成，交回 Agent");
+
+    let resolved_unstructured = resolve_browser_takeover_banner_model(
+        &waiting_mode,
+        None,
+        "https://mp.weixin.qq.com/cgi-bin/home",
+        "我的空间",
+        true,
+        false,
+        true,
+    )
+    .expect("WaitingForTakeover without structured reason must still show a takeover prompt box");
+    assert_eq!(resolved_unstructured.code, "WAITING_FOR_TAKEOVER");
+    assert!(resolved_unstructured.explanation.contains("扫码登录"));
+
+    // 2. WaitingForTakeover WITH structured Login reason merges custom bot explanation cleanly.
+    let structured_login = TakeoverReason::Login {
+        origin: "https://mp.weixin.qq.com".to_string(),
+        signal: "qr_login_form".to_string(),
+        vault_available: false,
+    };
+    let resolved_login = resolve_browser_takeover_banner_model(
+        &waiting_mode,
+        Some(&structured_login),
+        "https://mp.weixin.qq.com/cgi-bin/home",
+        "我的空间",
+        true,
+        false,
+        true,
+    )
+    .expect("structured login takeover banner");
+    assert_eq!(resolved_login.code, "AUTH_REQUIRED");
+    assert!(resolved_login.show_login_import_cta);
+    assert!(resolved_login.explanation.contains("扫码登录"));
+
+    // 3. DomainApproval structured reason is suppressed when dedicated domain approval banner is already pending.
+    let domain_reason = TakeoverReason::DomainApproval {
+        origin: "https://mp.weixin.qq.com".to_string(),
+        host: "mp.weixin.qq.com".to_string(),
+        is_loopback: false,
+        display_warning: None,
+    };
+    assert!(
+        resolve_browser_takeover_banner_model(
+            &BrowserControlMode::AiControlling {
+                active_step: 1,
+                status_text: "opening".to_string(),
+            },
+            Some(&domain_reason),
+            "https://mp.weixin.qq.com",
+            "我的空间",
+            true,
+            true,
+            true,
+        )
+        .is_none(),
+        "must not duplicate DomainApproval banner when has_pending_domain_approval is true"
+    );
+
+    // 4. Idle mode with no structured reason shows no banner.
+    assert!(
+        resolve_browser_takeover_banner_model(
+            &BrowserControlMode::Idle,
+            None,
+            "https://mp.weixin.qq.com",
+            "我的空间",
+            true,
+            false,
+            true,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn test_side_chat_browser_takeover_card_routes_to_thread_and_resumes_cleanly() {
+    let mut stage = ConversationStage::new();
+    stage.set_chat(42, "微信公众号", "online", "WX", 0x0A84FF);
+    stage.append_and_focus_thread_tab("登录 Gemini。");
+    let thread_id = stage
+        .active_thread_id
+        .clone()
+        .expect("active Side Chat thread_id");
+    assert!(stage.messages.is_empty());
+
+    let session_id = "btab_mp_gemini";
+    let card_id_1 = stage.next_browser_live_card_id_for_session_in_thread(
+        42,
+        Some(thread_id.as_str()),
+        session_id,
+    );
+    assert!(card_id_1.contains(session_id));
+
+    let payload = AssistCardPayload::BrowserLivePreview {
+        card_id: card_id_1.clone(),
+        task_id: "task-1".to_string(),
+        session_id: session_id.to_string(),
+        chat_id: Some(42),
+        origin: "https://mp.weixin.qq.com".to_string(),
+        target_url: "https://mp.weixin.qq.com/cgi-bin/home".to_string(),
+        page_title: "微信公众平台".to_string(),
+        status_label: "等待你在浏览器中确认".to_string(),
+        reason: Some("请扫码登录微信公众号，完成后点击“我已完成”".to_string()),
+        png_bytes: vec![0x89, 0x50, 0x4E, 0x47],
+        status: AssistCardStatus::AwaitingUser,
+        status_note: None,
+        created_at_ms: 1_700_000_000_000,
+    };
+    let structured = TakeoverReason::Login {
+        origin: "https://mp.weixin.qq.com".to_string(),
+        signal: "qr_code_login".to_string(),
+        vault_available: false,
+    };
+
+    stage.upsert_bot_assist_card_with_takeover_reason_in_thread(
+        42,
+        Some(thread_id.as_str()),
+        9_000_001,
+        payload,
+        Some(structured),
+        "10:15".to_string(),
+    );
+
+    // Must appear immediately in active Side Chat `stage.messages` and `thread_messages`, NOT in Main Chat `chat_histories[42]`.
+    assert_eq!(stage.messages.len(), 1);
+    assert!(matches!(
+        &stage.messages[0].content,
+        MessageContent::LocalBotAssistCard(card) if card.card_id() == card_id_1 && card.takeover_reason.is_some()
+    ));
+    assert!(
+        stage
+            .thread_messages
+            .get(&(42, thread_id.clone()))
+            .is_some_and(|msgs| msgs.len() == 1),
+        "takeover card must be stored in Side Chat thread_messages"
+    );
+    assert!(
+        stage
+            .chat_histories
+            .get(&42)
+            .map(|msgs| msgs.is_empty())
+            .unwrap_or(true),
+        "Side Chat takeover card must NOT leak into Main Chat chat_histories"
+    );
+    assert!(stage.has_pending_browser_takeover());
+
+    let found = stage
+        .find_bot_assist_card_message_with_thread(Some(42), &card_id_1)
+        .expect("must find Side Chat takeover card with its thread_id");
+    assert_eq!(found.0, 42);
+    assert_eq!(found.1.as_deref(), Some(thread_id.as_str()));
+    assert_eq!(
+        stage
+            .find_pending_browser_live_card_id_any_in_thread(
+                42,
+                Some(thread_id.as_str()),
+                session_id,
+            )
+            .as_deref(),
+        Some(card_id_1.as_str())
+    );
+
+    // Completing the takeover card must mark it Completed in BOTH `messages` and `thread_messages`.
+    let updated = stage.update_bot_assist_card_status(
+        Some(42),
+        &card_id_1,
+        AssistCardStatus::Completed,
+        Some("已完成登录".to_string()),
+        None,
+        None,
+        None,
+    );
+    assert!(updated);
+    assert!(!stage.has_pending_browser_takeover());
+    assert!(matches!(
+        &stage.messages[0].content,
+        MessageContent::LocalBotAssistCard(card) if card.status() == AssistCardStatus::Completed
+    ));
+    let thread_card = &stage.thread_messages[&(42, thread_id.clone())][0];
+    assert!(matches!(
+        &thread_card.content,
+        MessageContent::LocalBotAssistCard(card) if card.status() == AssistCardStatus::Completed
+    ));
+
+    // A subsequent takeover on the same session in the same Side Chat must allocate `#2`.
+    let card_id_2 = stage.next_browser_live_card_id_for_session_in_thread(
+        42,
+        Some(thread_id.as_str()),
+        session_id,
+    );
+    assert_ne!(card_id_2, card_id_1);
+    assert!(
+        card_id_2.ends_with("#2"),
+        "expected second takeover card to end with #2, got {card_id_2}"
+    );
+}
+

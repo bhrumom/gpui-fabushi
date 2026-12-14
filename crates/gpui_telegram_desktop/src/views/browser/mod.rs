@@ -22,9 +22,10 @@ pub mod workspace;
 pub use agent_overlay::{
     format_js_dialog_banner, format_manual_takeover_banner, format_permission_banner,
     format_permission_reason_banner, format_permission_reason_banner_from_keys,
-    format_takeover_overlay_banner, permission_kind_to_reason, project_cursor_to_canvas_px,
-    AgentCursorState, AgentOverlayState, JsDialogBannerModel, PermissionBannerModel,
-    PermissionReasonBannerModel, ProjectedCursorPx, TakeoverOverlayBannerModel,
+    format_takeover_overlay_banner, format_waiting_takeover_banner, permission_kind_to_reason,
+    project_cursor_to_canvas_px, resolve_browser_takeover_banner_model, AgentCursorState,
+    AgentOverlayState, JsDialogBannerModel, PermissionBannerModel, PermissionReasonBannerModel,
+    ProjectedCursorPx, TakeoverOverlayBannerModel,
 };
 pub use cdp_surface::{decode_png_to_render_image, map_point_contain, CdpViewportSurface};
 pub use chrome_tab_strip::{

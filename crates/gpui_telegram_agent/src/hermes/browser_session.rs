@@ -2451,8 +2451,20 @@ fn extract_embedded_chat_id(session_id: &str) -> Option<i64> {
     let rest = session_id
         .strip_prefix("local_chat_")
         .or_else(|| session_id.strip_prefix("local_group_"))?;
-    let digits = rest.split("_bot_").next()?;
+    let digits = rest.split('_').next()?;
     digits.parse::<i64>().ok().filter(|&cid| cid > 0)
+}
+
+/// Extracts the Side Chat `thread_id` embedded in a canonical local session ID
+/// (`local_chat_<cid>_bot_<bid>_thread_<tid>` or `local_chat_<cid>_thread_<tid>`), if present.
+pub fn extract_embedded_thread_id(session_id: &str) -> Option<String> {
+    let trimmed = session_id.trim();
+    if !trimmed.starts_with("local_chat_") && !trimmed.starts_with("local_group_") {
+        return None;
+    }
+    let (_, suffix) = trimmed.rsplit_once("_thread_")?;
+    let tid = suffix.trim();
+    (!tid.is_empty()).then(|| tid.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2521,6 +2533,7 @@ fn default_page_ledger_root() -> PathBuf {
 pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
     tab_visibility: SyncRwLock<HashMap<String, BrowserTabVisibilityScope>>,
+    tab_owner_threads: SyncRwLock<HashMap<String, String>>,
     tab_origins: SyncRwLock<HashMap<String, PageOrigin>>,
     tab_profiles: SyncRwLock<HashMap<String, String>>,
     page_ledger_store: SyncRwLock<PageLedgerStore>,
@@ -2562,6 +2575,7 @@ impl BrowserSessionRegistry {
         Self {
             sessions: SyncRwLock::new(HashMap::new()),
             tab_visibility: SyncRwLock::new(HashMap::new()),
+            tab_owner_threads: SyncRwLock::new(HashMap::new()),
             tab_origins: SyncRwLock::new(HashMap::new()),
             tab_profiles: SyncRwLock::new(HashMap::new()),
             page_ledger_store: SyncRwLock::new(PageLedgerStore::new(
@@ -3471,9 +3485,38 @@ impl BrowserSessionRegistry {
             .or_else(|| extract_embedded_chat_id(session_id))
     }
 
+    /// Records (or clears, when `None`) the Side Chat `thread_id` that currently owns or
+    /// initiated automation on `session_id` so takeover cards and domain prompts route back
+    /// to the exact Side Chat instead of being hidden in Main Chat.
+    pub fn set_tab_owner_thread(&self, session_id: impl Into<String>, thread_id: Option<&str>) {
+        let sid = session_id.into();
+        if sid.trim().is_empty() {
+            return;
+        }
+        match thread_id.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(tid) => {
+                self.tab_owner_threads.write().insert(sid, tid.to_string());
+            }
+            None => {
+                self.tab_owner_threads.write().remove(&sid);
+            }
+        }
+    }
+
+    /// Returns the owning Side Chat `thread_id` recorded for `session_id`, falling back to any
+    /// embedded `*_thread_<tid>` suffix in `session_id`.
+    pub fn tab_owner_thread_id(&self, session_id: &str) -> Option<String> {
+        self.tab_owner_threads
+            .read()
+            .get(session_id)
+            .cloned()
+            .or_else(|| extract_embedded_thread_id(session_id))
+    }
+
     /// Removes any recorded visibility scope for `session_id`.
     pub fn clear_tab_visibility(&self, session_id: &str) {
         self.tab_visibility.write().remove(session_id);
+        self.tab_owner_threads.write().remove(session_id);
     }
 
     /// Returns whether a bot executing in `caller_chat_id` is authorized to see or operate on
@@ -3705,6 +3748,7 @@ impl BrowserSessionRegistry {
     pub fn unregister_backend(&self, session_id: &str) -> Option<Arc<BrowserAutomationSession>> {
         self.origin_approval_gate.cancel_for_session(session_id);
         self.tab_visibility.write().remove(session_id);
+        self.tab_owner_threads.write().remove(session_id);
         self.tab_origins.write().remove(session_id);
         self.tab_profiles.write().remove(session_id);
         let removed = self.sessions.write().remove(session_id);
@@ -4796,6 +4840,52 @@ mod native_backend_factory_tests {
             0,
             "HumanWaitGuard must decrement counter back to 0 on completion"
         );
+    }
+
+    #[test]
+    fn extract_embedded_chat_and_thread_ids_and_registry_owner_thread_lifecycle() {
+        assert_eq!(
+            extract_embedded_chat_id("local_chat_42_thread_side-gemini"),
+            Some(42)
+        );
+        assert_eq!(
+            extract_embedded_thread_id("local_chat_42_thread_side-gemini"),
+            Some("side-gemini".to_string())
+        );
+        assert_eq!(
+            extract_embedded_chat_id("local_chat_99_bot_7_thread_thr_abc_1"),
+            Some(99)
+        );
+        assert_eq!(
+            extract_embedded_thread_id("local_chat_99_bot_7_thread_thr_abc_1"),
+            Some("thr_abc_1".to_string())
+        );
+        assert_eq!(extract_embedded_chat_id("local_chat_123"), Some(123));
+        assert_eq!(extract_embedded_thread_id("local_chat_123"), None);
+        assert_eq!(extract_embedded_thread_id("local_chat_123_thread_"), None);
+
+        let reg = BrowserSessionRegistry::new();
+        let backend: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let _sess = reg.register_backend("btab_wechat_1", backend);
+
+        reg.set_tab_owner_thread("btab_wechat_1", Some("side-gemini"));
+        assert_eq!(
+            reg.tab_owner_thread_id("btab_wechat_1"),
+            Some("side-gemini".to_string())
+        );
+
+        // Blank thread IDs clear ownership cleanly.
+        reg.set_tab_owner_thread("btab_wechat_1", Some("   "));
+        assert_eq!(reg.tab_owner_thread_id("btab_wechat_1"), None);
+
+        // Re-associate and ensure unregister_backend cleans up thread ownership.
+        reg.set_tab_owner_thread("btab_wechat_1", Some("side-gemini"));
+        assert_eq!(
+            reg.tab_owner_thread_id("btab_wechat_1"),
+            Some("side-gemini".to_string())
+        );
+        reg.unregister_backend("btab_wechat_1");
+        assert_eq!(reg.tab_owner_thread_id("btab_wechat_1"), None);
     }
 }
 

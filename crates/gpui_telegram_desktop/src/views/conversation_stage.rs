@@ -3612,6 +3612,17 @@ impl ConversationStage {
         chat_id_opt: Option<u64>,
         card_id: &str,
     ) -> Option<(u64, MessageItemModel)> {
+        self.find_bot_assist_card_message_with_thread(chat_id_opt, card_id)
+            .map(|(cid, _, model)| (cid, model))
+    }
+
+    /// Finds a `LocalBotAssistCard` message by `card_id` across active messages, `chat_histories`,
+    /// and Side Chat `thread_messages`, returning `(chat_id, thread_id, MessageItemModel)`.
+    pub fn find_bot_assist_card_message_with_thread(
+        &self,
+        chat_id_opt: Option<u64>,
+        card_id: &str,
+    ) -> Option<(u64, Option<String>, MessageItemModel)> {
         let matches_card = |m: &MessageItemModel| {
             matches!(
                 &m.content,
@@ -3619,9 +3630,9 @@ impl ConversationStage {
             )
         };
         if let Some(cid) = chat_id_opt {
-            if self.is_viewing_main_chat(cid) {
+            if self.active_chat_id == Some(cid) && !self.draft_side_chat {
                 if let Some(m) = self.messages.iter().find(|m| matches_card(m)) {
-                    return Some((cid, m.clone()));
+                    return Some((cid, self.active_thread_id.clone(), m.clone()));
                 }
             }
             if let Some(m) = self
@@ -3629,19 +3640,31 @@ impl ConversationStage {
                 .get(&cid)
                 .and_then(|list| list.iter().find(|m| matches_card(m)))
             {
-                return Some((cid, m.clone()));
+                return Some((cid, None, m.clone()));
+            }
+            for ((t_cid, tid), list) in &self.thread_messages {
+                if *t_cid == cid {
+                    if let Some(m) = list.iter().find(|m| matches_card(m)) {
+                        return Some((cid, Some(tid.clone()), m.clone()));
+                    }
+                }
             }
         }
         if let Some(active_cid) = self.active_chat_id {
-            if self.active_thread_id.is_none() && !self.draft_side_chat {
+            if !self.draft_side_chat {
                 if let Some(m) = self.messages.iter().find(|m| matches_card(m)) {
-                    return Some((active_cid, m.clone()));
+                    return Some((active_cid, self.active_thread_id.clone(), m.clone()));
                 }
             }
         }
         for (&cid, list) in &self.chat_histories {
             if let Some(m) = list.iter().find(|m| matches_card(m)) {
-                return Some((cid, m.clone()));
+                return Some((cid, None, m.clone()));
+            }
+        }
+        for ((cid, tid), list) in &self.thread_messages {
+            if let Some(m) = list.iter().find(|m| matches_card(m)) {
+                return Some((*cid, Some(tid.clone()), m.clone()));
             }
         }
         None
@@ -3708,31 +3731,60 @@ impl ConversationStage {
     }
 
     /// Finds the `card_id` of an active (non-terminal: `AwaitingUser` or `TimedOutResumable`)
-    /// `BrowserLivePreview` card in `chat_id` for `session_id` created in the current process, if any.
+    /// `BrowserLivePreview` card in `chat_id`'s main timeline for `session_id` created in the
+    /// current process, if any.
     pub fn find_active_browser_live_card_id(
         &self,
         chat_id: u64,
         session_id: &str,
     ) -> Option<String> {
-        self.find_pending_browser_live_card_id_inner(chat_id, session_id, false)
+        self.find_active_browser_live_card_id_in_thread(chat_id, None, session_id)
+    }
+
+    /// Finds the `card_id` of an active (non-terminal: `AwaitingUser` or `TimedOutResumable`)
+    /// `BrowserLivePreview` card in `(chat_id, thread_id)` for `session_id` created in the
+    /// current process, if any.
+    pub fn find_active_browser_live_card_id_in_thread(
+        &self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        session_id: &str,
+    ) -> Option<String> {
+        self.find_pending_browser_live_card_id_inner(chat_id, thread_id, session_id, false, false)
     }
 
     /// Finds the latest pending (`AwaitingUser` or `TimedOutResumable`) `BrowserLivePreview`
-    /// card in `chat_id` for `session_id`, including cards hydrated from prior app sessions.
+    /// card in `chat_id` (across main chat and side threads) for `session_id`, including cards
+    /// hydrated from prior app sessions.
     pub fn find_pending_browser_live_card_id_any(
         &self,
         chat_id: u64,
         session_id: &str,
     ) -> Option<String> {
-        self.find_pending_browser_live_card_id_inner(chat_id, session_id, true)
+        self.find_pending_browser_live_card_id_any_in_thread(chat_id, None, session_id)
+    }
+
+    /// Finds the latest pending (`AwaitingUser` or `TimedOutResumable`) `BrowserLivePreview`
+    /// card in `(chat_id, thread_id)` (falling back to other threads of `chat_id` when none is
+    /// found in the preferred timeline) for `session_id`, including hydrated cards.
+    pub fn find_pending_browser_live_card_id_any_in_thread(
+        &self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        session_id: &str,
+    ) -> Option<String> {
+        self.find_pending_browser_live_card_id_inner(chat_id, thread_id, session_id, true, true)
     }
 
     fn find_pending_browser_live_card_id_inner(
         &self,
         chat_id: u64,
+        thread_id: Option<&str>,
         session_id: &str,
         include_hydrated: bool,
+        fallback_other_timelines: bool,
     ) -> Option<String> {
+        let normalized_tid = thread_id.map(str::trim).filter(|t| !t.is_empty());
         let base_id = format!("browser_live_{session_id}");
         let prefix = format!("{base_id}#");
         let is_active_for_session = |m: &MessageItemModel| -> Option<String> {
@@ -3765,14 +3817,48 @@ impl ConversationStage {
             );
             (belongs && is_active).then(|| card_id.clone())
         };
-        if self.is_viewing_main_chat(chat_id) {
+        if self.is_viewing_thread(chat_id, normalized_tid) {
             if let Some(cid) = self.messages.iter().rev().find_map(is_active_for_session) {
                 return Some(cid);
             }
         }
-        self.chat_histories
+        if let Some(tid) = normalized_tid {
+            if let Some(cid) = self
+                .thread_messages
+                .get(&(chat_id, tid.to_string()))
+                .and_then(|list| list.iter().rev().find_map(is_active_for_session))
+            {
+                return Some(cid);
+            }
+        } else if let Some(cid) = self
+            .chat_histories
             .get(&chat_id)
             .and_then(|list| list.iter().rev().find_map(is_active_for_session))
+        {
+            return Some(cid);
+        }
+        if fallback_other_timelines {
+            if self.active_chat_id == Some(chat_id) && !self.draft_side_chat {
+                if let Some(cid) = self.messages.iter().rev().find_map(is_active_for_session) {
+                    return Some(cid);
+                }
+            }
+            if let Some(cid) = self
+                .chat_histories
+                .get(&chat_id)
+                .and_then(|list| list.iter().rev().find_map(is_active_for_session))
+            {
+                return Some(cid);
+            }
+            for ((t_cid, _), list) in &self.thread_messages {
+                if *t_cid == chat_id {
+                    if let Some(cid) = list.iter().rev().find_map(is_active_for_session) {
+                        return Some(cid);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Returns the `card_id` to use for a new/active browser takeover card in `chat_id` for `session_id`.
@@ -3782,7 +3868,20 @@ impl ConversationStage {
     ///   terminal (`Completed` / `Cancelled` / `Denied` / `Expired`) so historical browser boxes
     ///   are never overwritten in-place.
     pub fn next_browser_live_card_id_for_session(&self, chat_id: u64, session_id: &str) -> String {
-        if let Some(active_id) = self.find_active_browser_live_card_id(chat_id, session_id) {
+        self.next_browser_live_card_id_for_session_in_thread(chat_id, None, session_id)
+    }
+
+    /// Thread-scoped variant of `next_browser_live_card_id_for_session` so Side Chat takeovers
+    /// reuse their own active card while keeping `card_id`s unique across all timelines of `chat_id`.
+    pub fn next_browser_live_card_id_for_session_in_thread(
+        &self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        session_id: &str,
+    ) -> String {
+        if let Some(active_id) =
+            self.find_active_browser_live_card_id_in_thread(chat_id, thread_id, session_id)
+        {
             return active_id;
         }
         let base_id = format!("browser_live_{session_id}");

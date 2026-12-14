@@ -1188,6 +1188,7 @@ pub struct BrowserWorkspace {
         OriginApprovalDecision,
     )>,
     pub active_takeover_reason: Option<bot_browser::TakeoverReason>,
+    pub takeover_reasons_by_tab: std::collections::HashMap<String, bot_browser::TakeoverReason>,
     pub subagent_step_summary: Option<String>,
     pub last_error: Option<String>,
     pub status_banner: Option<String>,
@@ -1561,6 +1562,7 @@ impl BrowserWorkspace {
             pending_domain_approval_queue: std::collections::VecDeque::new(),
             resolved_domain_approvals_queue: Vec::new(),
             active_takeover_reason: None,
+            takeover_reasons_by_tab: std::collections::HashMap::new(),
             subagent_step_summary: None,
             last_error: None,
             status_banner: None,
@@ -1844,8 +1846,55 @@ impl BrowserWorkspace {
         reason: Option<bot_browser::TakeoverReason>,
         cx: &mut Context<Self>,
     ) {
-        self.active_takeover_reason = reason;
+        let sid = self
+            .session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone());
+        self.set_tab_takeover_reason(&sid, reason, cx);
+    }
+
+    /// Sets or clears the structured `TakeoverReason` for a specific browser tab/session ID,
+    /// mirroring into `self.active_takeover_reason` whenever that tab is currently active.
+    pub fn set_tab_takeover_reason(
+        &mut self,
+        session_id: &str,
+        reason: Option<bot_browser::TakeoverReason>,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = session_id.trim();
+        if !sid.is_empty() {
+            match &reason {
+                Some(r) => {
+                    self.takeover_reasons_by_tab
+                        .insert(sid.to_string(), r.clone());
+                }
+                None => {
+                    self.takeover_reasons_by_tab.remove(sid);
+                }
+            }
+        }
+        let is_active = sid.is_empty()
+            || self.active_session_id == sid
+            || self.session.active_tab_id.as_deref() == Some(sid);
+        if is_active {
+            self.active_takeover_reason = reason;
+        }
         cx.notify();
+    }
+
+    /// Looks up the structured `TakeoverReason` currently active on `tab_id`, if any.
+    pub fn takeover_reason_for_tab(&self, tab_id: &str) -> Option<bot_browser::TakeoverReason> {
+        let tid = tab_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        self.takeover_reasons_by_tab.get(tid).cloned().or_else(|| {
+            (self.active_session_id == tid
+                || self.session.active_tab_id.as_deref() == Some(tid))
+            .then(|| self.active_takeover_reason.clone())
+            .flatten()
+        })
     }
 
     pub fn set_subagent_step_summary(&mut self, summary: Option<String>, cx: &mut Context<Self>) {
@@ -3782,7 +3831,11 @@ impl BrowserWorkspace {
                         .as_deref()
                         .map_or(true, |aid| aid == session_id);
                 if let Some(tr) = takeover_reason {
-                    self.active_takeover_reason = Some(tr);
+                    self.takeover_reasons_by_tab
+                        .insert(session_id.clone(), tr.clone());
+                    if is_active_tab {
+                        self.active_takeover_reason = Some(tr);
+                    }
                 }
                 if is_active_tab {
                     self.control_mode = waiting_mode;
@@ -3819,6 +3872,12 @@ impl BrowserWorkspace {
                     is_zh,
                     Self::now_epoch_ms(),
                 );
+                if matches!(
+                    mode,
+                    BrowserControlMode::AiControlling { .. } | BrowserControlMode::Idle
+                ) {
+                    self.takeover_reasons_by_tab.remove(&session_id);
+                }
                 let is_active_tab = self.active_session_id == session_id
                     && self
                         .session
@@ -6323,6 +6382,8 @@ impl BrowserWorkspace {
             let _ = self.session_registry.take_over_task_space(&active_space_id);
             self.sync_cef_agent_driven_for_tabs(std::slice::from_ref(&self.active_session_id), true);
         }
+        self.takeover_reasons_by_tab.remove(&self.active_session_id);
+        self.active_takeover_reason = None;
         self.agent_overlay
             .on_control_mode_changed(&self.active_session_id, &self.control_mode);
         if let Some(tab) = self.session.active_tab_mut() {
@@ -6766,6 +6827,8 @@ impl BrowserWorkspace {
         } else {
             self.control_mode = BrowserControlMode::Idle;
         }
+        self.takeover_reasons_by_tab.remove(&self.active_session_id);
+        self.active_takeover_reason = None;
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = false;
         }
@@ -7209,6 +7272,7 @@ impl BrowserWorkspace {
             return false;
         }
         self.task_spaces.select_tab(tab_id);
+        self.active_takeover_reason = self.takeover_reasons_by_tab.get(tab_id).cloned();
         if let Some(live_sess) = self.session_registry.get_session(tab_id) {
             let tab_meta = self.session.tab_by_id(tab_id).cloned();
             let backend = live_sess.backend();

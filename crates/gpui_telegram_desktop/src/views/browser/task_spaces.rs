@@ -974,6 +974,9 @@ impl BrowserWorkspace {
         if !space_tabs.iter().any(|x| x == &self.active_session_id) {
             space_tabs.push(self.active_session_id.clone());
         }
+        for tid in &space_tabs {
+            self.takeover_reasons_by_tab.remove(tid);
+        }
         self.active_takeover_reason = None;
         let _ = self.session_registry.take_over_task_space(space_id);
         self.sync_cef_agent_driven_for_tabs(&space_tabs, true);

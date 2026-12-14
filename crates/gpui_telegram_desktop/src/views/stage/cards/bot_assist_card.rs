@@ -3104,7 +3104,26 @@ fn render_browser_live_preview_card<V: 'static>(
                 }
             })
     } else if let Some(ref spec) = banner_spec {
-        spec.guidance.clone()
+        if let Some(custom_reason) = reason
+            .map(str::trim)
+            .filter(|r| {
+                !r.is_empty()
+                    && !r.starts_with("PAYMENT_REQUIRED:")
+                    && !r.starts_with("CAPTCHA_CHALLENGE:")
+                    && !r.starts_with("AUTH_REQUIRED:")
+                    && !r.starts_with("SENSITIVE_ACTION:")
+                    && !r.starts_with("DOMAIN_APPROVAL:")
+                    && !spec.guidance.contains(*r)
+            })
+        {
+            if is_zh {
+                format!("{custom_reason}（{}）", spec.guidance)
+            } else {
+                format!("{custom_reason} ({})", spec.guidance)
+            }
+        } else {
+            spec.guidance.clone()
+        }
     } else if let Some(custom_reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         custom_reason.to_string()
     } else if is_zh {

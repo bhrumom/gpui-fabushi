@@ -1373,11 +1373,13 @@ impl ConversationStage {
         Some((snippet, sender, thumb, count, active_idx))
     }
 
-    /// Finds a `BotAssistCardModel` by `card_id` in the active stage messages or `chat_histories`.
+    /// Finds a `BotAssistCardModel` by `card_id` in active stage messages, `chat_histories`,
+    /// or Side Chat `thread_messages`.
     pub fn find_bot_assist_card(&self, card_id: &str) -> Option<&BotAssistCardModel> {
         self.messages
             .iter()
             .chain(self.chat_histories.values().flat_map(|v| v.iter()))
+            .chain(self.thread_messages.values().flat_map(|v| v.iter()))
             .find_map(|m| match &m.content {
                 MessageContent::LocalBotAssistCard(card) if card.card_id() == card_id => {
                     Some(card)
@@ -1600,7 +1602,7 @@ impl ConversationStage {
         res
     }
 
-    /// Returns true if `card_id` already exists in `chat_id` (either active messages or cached history).
+    /// Returns true if `card_id` already exists in `chat_id` (active messages, main history, or any Side Chat thread).
     pub fn has_bot_assist_card_in_chat(&self, chat_id: u64, card_id: &str) -> bool {
         let contains_card = |list: &[MessageItemModel]| {
             list.iter().any(|m| {
@@ -1613,9 +1615,16 @@ impl ConversationStage {
         if self.active_chat_id == Some(chat_id) && contains_card(&self.messages) {
             return true;
         }
-        self.chat_histories
+        if self
+            .chat_histories
             .get(&chat_id)
             .is_some_and(|list| contains_card(list))
+        {
+            return true;
+        }
+        self.thread_messages
+            .iter()
+            .any(|((cid, _), list)| *cid == chat_id && contains_card(list))
     }
 
     /// Returns true when the active chat currently displays a pending OpenBot `BrowserTakeoverCard`
@@ -1638,7 +1647,7 @@ impl ConversationStage {
         })
     }
 
-    /// Inserts or updates a strictly local `MessageContent::LocalBotAssistCard` message for `chat_id`.
+    /// Inserts or updates a strictly local `MessageContent::LocalBotAssistCard` message for `chat_id`'s main chat.
     pub fn upsert_bot_assist_card(
         &mut self,
         chat_id: u64,
@@ -1646,7 +1655,29 @@ impl ConversationStage {
         payload: bot_browser::AssistCardPayload,
         timestamp: String,
     ) {
+        self.upsert_bot_assist_card_in_thread(chat_id, None, local_msg_id, payload, timestamp);
+    }
+
+    /// Inserts or updates a strictly local `MessageContent::LocalBotAssistCard` message inside
+    /// `(chat_id, thread_id)` (updating `self.messages` whenever that exact timeline is active).
+    pub fn upsert_bot_assist_card_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        local_msg_id: u64,
+        payload: bot_browser::AssistCardPayload,
+        timestamp: String,
+    ) {
+        let normalized_tid = thread_id.map(str::trim).filter(|t| !t.is_empty());
         let card_id = payload.card_id().to_string();
+        let is_awaiting_browser_takeover = matches!(
+            payload,
+            bot_browser::AssistCardPayload::BrowserLivePreview {
+                status: bot_browser::AssistCardStatus::AwaitingUser
+                    | bot_browser::AssistCardStatus::TimedOutResumable,
+                ..
+            }
+        );
         if matches!(
             payload,
             bot_browser::AssistCardPayload::VaultLogin {
@@ -1703,7 +1734,7 @@ impl ConversationStage {
             is_pinned: false,
         };
 
-        let upsert_in = |list: &mut Vec<MessageItemModel>| {
+        let upsert_in = |list: &mut Vec<MessageItemModel>| -> bool {
             if let Some(existing) = list.iter_mut().find(|m| {
                 m.id == local_msg_id
                     || matches!(
@@ -1712,20 +1743,27 @@ impl ConversationStage {
                     )
             }) {
                 let mut next_content = model.content.clone();
-                // Keep the last valid screenshot thumbnail when an incremental status
-                // update arrives without a new PNG frame.
+                // Keep the last valid screenshot thumbnail and takeover_reason when an incremental
+                // status update arrives without a new PNG frame or structured takeover reason.
                 if let (
                     MessageContent::LocalBotAssistCard(prev_card),
                     MessageContent::LocalBotAssistCard(next_card),
                 ) = (&existing.content, &mut next_content)
                 {
+                    if next_card.takeover_reason.is_none() && prev_card.takeover_reason.is_some() {
+                        next_card.takeover_reason = prev_card.takeover_reason.clone();
+                    }
                     if let (
                         bot_browser::AssistCardPayload::BrowserLivePreview {
                             png_bytes: prev_png,
+                            target_url: prev_url,
+                            page_title: prev_title,
                             ..
                         },
                         bot_browser::AssistCardPayload::BrowserLivePreview {
                             png_bytes: next_png,
+                            target_url: next_url,
+                            page_title: next_title,
                             ..
                         },
                     ) = (&prev_card.payload, &mut next_card.payload)
@@ -1733,24 +1771,44 @@ impl ConversationStage {
                         if next_png.is_empty() && !prev_png.is_empty() {
                             *next_png = prev_png.clone();
                         }
+                        if (next_url.trim().is_empty()
+                            || next_url.trim().eq_ignore_ascii_case("about:blank")
+                            || next_url.trim().eq_ignore_ascii_case("unknown"))
+                            && !prev_url.trim().is_empty()
+                            && !prev_url.trim().eq_ignore_ascii_case("about:blank")
+                            && !prev_url.trim().eq_ignore_ascii_case("unknown")
+                        {
+                            *next_url = prev_url.clone();
+                        }
+                        if next_title.trim().is_empty() && !prev_title.trim().is_empty() {
+                            *next_title = prev_title.clone();
+                        }
                     }
                 }
                 existing.content = next_content;
+                false
             } else {
                 list.push(model.clone());
+                true
             }
         };
 
-        let hist = self.chat_histories.entry(chat_id).or_default();
+        let hist = if let Some(tid) = normalized_tid {
+            self.thread_messages
+                .entry((chat_id, tid.to_string()))
+                .or_default()
+        } else {
+            self.chat_histories.entry(chat_id).or_default()
+        };
         upsert_in(hist);
 
-        if self.is_viewing_main_chat(chat_id) {
+        if self.is_viewing_thread(chat_id, normalized_tid) {
             let was_at_bottom = self.is_at_bottom();
-            upsert_in(&mut self.messages);
+            let inserted_new = upsert_in(&mut self.messages);
             self.row_heights_probe.borrow_mut().remove(&local_msg_id);
             self.row_height_cache.measured_heights.remove(&local_msg_id);
             self.row_height_cache.mark_dirty();
-            if was_at_bottom {
+            if was_at_bottom || (inserted_new && is_awaiting_browser_takeover) {
                 self.scroll_to_bottom();
             }
         }
@@ -1794,9 +1852,17 @@ impl ConversationStage {
             if let Some(hist) = self.chat_histories.get_mut(&cid) {
                 apply_list(hist, &mut updated, &mut matched_msg_id);
             }
+            for ((t_cid, _), list) in self.thread_messages.iter_mut() {
+                if *t_cid == cid {
+                    apply_list(list, &mut updated, &mut matched_msg_id);
+                }
+            }
         } else {
             for hist in self.chat_histories.values_mut() {
                 apply_list(hist, &mut updated, &mut matched_msg_id);
+            }
+            for list in self.thread_messages.values_mut() {
+                apply_list(list, &mut updated, &mut matched_msg_id);
             }
         }
 
@@ -1869,6 +1935,9 @@ impl ConversationStage {
         for hist in self.chat_histories.values_mut() {
             apply_list(hist, false);
         }
+        for list in self.thread_messages.values_mut() {
+            apply_list(list, false);
+        }
         if !updated_ids.is_empty() {
             let mut probe = self.row_heights_probe.borrow_mut();
             for mid in updated_ids {
@@ -1907,9 +1976,17 @@ impl ConversationStage {
             if let Some(hist) = self.chat_histories.get_mut(&cid) {
                 apply_list(hist, &mut updated);
             }
+            for ((t_cid, _), list) in self.thread_messages.iter_mut() {
+                if *t_cid == cid {
+                    apply_list(list, &mut updated);
+                }
+            }
         } else {
             for hist in self.chat_histories.values_mut() {
                 apply_list(hist, &mut updated);
+            }
+            for list in self.thread_messages.values_mut() {
+                apply_list(list, &mut updated);
             }
         }
         if updated {
@@ -1918,7 +1995,7 @@ impl ConversationStage {
         updated
     }
 
-    /// Inserts or updates a `LocalBotAssistCard` with an optional structured `TakeoverReason`.
+    /// Inserts or updates a `LocalBotAssistCard` with an optional structured `TakeoverReason` in Main Chat.
     pub fn upsert_bot_assist_card_with_takeover_reason(
         &mut self,
         chat_id: u64,
@@ -1927,8 +2004,36 @@ impl ConversationStage {
         takeover_reason: Option<bot_browser::TakeoverReason>,
         timestamp: String,
     ) {
+        self.upsert_bot_assist_card_with_takeover_reason_in_thread(
+            chat_id,
+            None,
+            local_msg_id,
+            payload,
+            takeover_reason,
+            timestamp,
+        );
+    }
+
+    /// Inserts or updates a `LocalBotAssistCard` with an optional structured `TakeoverReason`
+    /// inside `(chat_id, thread_id)`.
+    pub fn upsert_bot_assist_card_with_takeover_reason_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        local_msg_id: u64,
+        payload: bot_browser::AssistCardPayload,
+        takeover_reason: Option<bot_browser::TakeoverReason>,
+        timestamp: String,
+    ) {
+        let normalized_tid = thread_id.map(str::trim).filter(|t| !t.is_empty());
         let card_id = payload.card_id().to_string();
-        self.upsert_bot_assist_card(chat_id, local_msg_id, payload, timestamp);
+        self.upsert_bot_assist_card_in_thread(
+            chat_id,
+            normalized_tid,
+            local_msg_id,
+            payload,
+            timestamp,
+        );
         if let Some(reason) = takeover_reason {
             let apply_reason = |list: &mut Vec<MessageItemModel>| {
                 for m in list.iter_mut() {
@@ -1940,15 +2045,18 @@ impl ConversationStage {
                 }
             };
             apply_reason(&mut self.messages);
-            if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+            if let Some(tid) = normalized_tid {
+                if let Some(hist) = self.thread_messages.get_mut(&(chat_id, tid.to_string())) {
+                    apply_reason(hist);
+                }
+            } else if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
                 apply_reason(hist);
             }
         }
     }
 
-    /// Inserts or updates a desktop-native `BotAssistCard` (`BrowserSubagentActivity` / `BrowserDomainApproval`).
-    /// Arms a 500ms `InputGuard` when creating a new pending `BrowserDomainApproval` card and preserves
-    /// user expand/collapse state on existing `BrowserSubagentActivity` cards.
+    /// Inserts or updates a desktop-native `BotAssistCard` (`BrowserSubagentActivity` / `BrowserDomainApproval`)
+    /// in Main Chat.
     pub fn upsert_subagent_card(
         &mut self,
         chat_id: u64,
@@ -1956,7 +2064,32 @@ impl ConversationStage {
         card: BotAssistCard,
         timestamp: String,
     ) {
+        self.upsert_subagent_card_in_thread(chat_id, None, local_msg_id, card, timestamp);
+    }
+
+    /// Inserts or updates a desktop-native `BotAssistCard` (`BrowserSubagentActivity` / `BrowserDomainApproval`)
+    /// inside `(chat_id, thread_id)`. Arms a 500ms `InputGuard` when creating a new pending
+    /// `BrowserDomainApproval` card and preserves user expand/collapse state on existing
+    /// `BrowserSubagentActivity` cards.
+    pub fn upsert_subagent_card_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        local_msg_id: u64,
+        card: BotAssistCard,
+        timestamp: String,
+    ) {
+        let normalized_tid = thread_id.map(str::trim).filter(|t| !t.is_empty());
         let card_id = card.card_id().to_string();
+        let is_awaiting_approval = matches!(
+            &card,
+            BotAssistCard::BrowserDomainApproval(apr)
+                if matches!(
+                    apr.status,
+                    bot_browser::AssistCardStatus::AwaitingUser
+                        | bot_browser::AssistCardStatus::TimedOutResumable
+                )
+        );
         if let BotAssistCard::BrowserDomainApproval(ref apr) = card {
             if matches!(
                 apr.status,
@@ -1997,7 +2130,7 @@ impl ConversationStage {
             is_pinned: false,
         };
 
-        let upsert_in = |list: &mut Vec<MessageItemModel>| {
+        let upsert_in = |list: &mut Vec<MessageItemModel>| -> bool {
             if let Some(existing) = list.iter_mut().find(|m| {
                 m.id == local_msg_id
                     || matches!(
@@ -2025,20 +2158,28 @@ impl ConversationStage {
                     }
                 }
                 existing.content = next_content;
+                false
             } else {
                 list.push(model.clone());
+                true
             }
         };
 
-        let hist = self.chat_histories.entry(chat_id).or_default();
+        let hist = if let Some(tid) = normalized_tid {
+            self.thread_messages
+                .entry((chat_id, tid.to_string()))
+                .or_default()
+        } else {
+            self.chat_histories.entry(chat_id).or_default()
+        };
         upsert_in(hist);
-        if self.is_viewing_main_chat(chat_id) {
+        if self.is_viewing_thread(chat_id, normalized_tid) {
             let was_at_bottom = self.is_at_bottom();
-            upsert_in(&mut self.messages);
+            let inserted_new = upsert_in(&mut self.messages);
             self.row_heights_probe.borrow_mut().remove(&local_msg_id);
             self.row_height_cache.measured_heights.remove(&local_msg_id);
             self.row_height_cache.mark_dirty();
-            if was_at_bottom {
+            if was_at_bottom || (inserted_new && is_awaiting_approval) {
                 self.scroll_to_bottom();
             }
         }
@@ -2068,6 +2209,9 @@ impl ConversationStage {
         toggle_list(&mut self.messages, &mut changed, &mut matched_id);
         for hist in self.chat_histories.values_mut() {
             toggle_list(hist, &mut changed, &mut matched_id);
+        }
+        for list in self.thread_messages.values_mut() {
+            toggle_list(list, &mut changed, &mut matched_id);
         }
         if changed {
             if let Some(mid) = matched_id {
@@ -2115,7 +2259,7 @@ impl ConversationStage {
         )
     }
 
-    /// Looks up a `BrowserSubagentActivityCard` by `card_id` across active messages and histories.
+    /// Looks up a `BrowserSubagentActivityCard` by `card_id` across active messages, histories, and Side Chats.
     pub fn find_subagent_activity_card(
         &self,
         card_id: &str,
@@ -2134,11 +2278,9 @@ impl ConversationStage {
                 None
             })
         };
-        find_in(&self.messages).or_else(|| {
-            self.chat_histories
-                .values()
-                .find_map(|hist| find_in(hist))
-        })
+        find_in(&self.messages)
+            .or_else(|| self.chat_histories.values().find_map(|hist| find_in(hist)))
+            .or_else(|| self.thread_messages.values().find_map(|hist| find_in(hist)))
     }
 
     /// Marks an isolated sandbox download item as exported to the user's Downloads directory.
@@ -2162,6 +2304,9 @@ impl ConversationStage {
         mark_list(&mut self.messages, &mut changed);
         for hist in self.chat_histories.values_mut() {
             mark_list(hist, &mut changed);
+        }
+        for list in self.thread_messages.values_mut() {
+            mark_list(list, &mut changed);
         }
         changed
     }

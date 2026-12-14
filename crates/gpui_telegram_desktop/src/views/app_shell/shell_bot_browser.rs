@@ -901,6 +901,7 @@ pub fn hydrate_persisted_side_chats_from_store(
         }
     }
 
+    st.mark_hydrated_browser_cards(&all_hydrated_models);
     all_hydrated_models
 }
 
@@ -971,8 +972,8 @@ pub struct ShellBotBrowserState {
     /// Coalesced reactive wake-up events queued while a bot turn is already executing on `chat_id`.
     pub pending_watch_wakeups: HashMap<u64, VecDeque<WakeupEvent>>,
     /// Coalesced browser takeover continuation turn queued when the user completes takeover
-    /// while a non-blocking turn on `chat_id` is still wrapping up.
-    pub pending_takeover_resumes: HashMap<u64, PendingBrowserTakeoverResume>,
+    /// while a non-blocking turn on `(chat_id, thread_id)` is still wrapping up.
+    pub pending_takeover_resumes: HashMap<LocalTurnKey, PendingBrowserTakeoverResume>,
     /// Per-chat consecutive automatic wake-up counter (reset on every user message; capped at 12).
     pub consecutive_auto_wakeups: HashMap<u64, u32>,
     /// Whether the floating `"Background Tasks"` popover above the composer is currently expanded.
@@ -1003,6 +1004,11 @@ pub struct ShellBotBrowserState {
         HashMap<String, crate::views::stage::cards::BrowserDomainApprovalCard>,
     /// Structured takeover reasons keyed by `browser_session_id`.
     pub active_takeover_reasons: HashMap<String, bot_browser::TakeoverReason>,
+    /// Owning `(chat_id, thread_id)` keyed by `browser_session_id` so Side Chat browser takeovers
+    /// and domain approvals render inside the originating Side Chat instead of Main Chat.
+    pub browser_session_threads: HashMap<String, (u64, Option<String>)>,
+    /// Owning Side Chat `thread_id` (if any) keyed by `card_id`.
+    pub card_threads: HashMap<String, Option<String>>,
     /// Generation guard for the `OriginAllowAlwaysCallback` persistence channel listener.
     pub allow_always_listener_generation: u64,
     /// Local Chrome Extension loopback bridge, hub, and Number-Matching sign-in linkage.
@@ -1152,6 +1158,8 @@ impl ShellBotBrowserState {
             subagent_activity_cards: HashMap::new(),
             pending_domain_approvals: HashMap::new(),
             active_takeover_reasons: HashMap::new(),
+            browser_session_threads: HashMap::new(),
+            card_threads: HashMap::new(),
             allow_always_listener_generation: 0,
             extension_bridge:
                 super::shell_extension_bridge::ShellExtensionBridgeState::new(),
@@ -1312,6 +1320,8 @@ impl ShellBotBrowserState {
         self.subagent_activity_cards.clear();
         self.pending_domain_approvals.clear();
         self.active_takeover_reasons.clear();
+        self.browser_session_threads.clear();
+        self.card_threads.clear();
         self.allow_always_listener_generation =
             self.allow_always_listener_generation.wrapping_add(1);
         self.extension_bridge.reset_on_logout(None);
@@ -6314,9 +6324,9 @@ impl AppShell {
                     }
                 }
             }
-            self.bot_browser.pending_takeover_resumes.remove(&chat_id);
         }
         let key: LocalTurnKey = (chat_id, normalized_tid);
+        self.bot_browser.pending_takeover_resumes.remove(&key);
         self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
         let cancel_seq = self.bot_browser.local_turn_seq;
         self.bot_browser
@@ -6418,7 +6428,9 @@ impl AppShell {
                 }
             }
         }
-        self.bot_browser.pending_takeover_resumes.remove(&chat_id);
+        self.bot_browser
+            .pending_takeover_resumes
+            .retain(|(cid, _), _| *cid != chat_id);
         let keys: Vec<LocalTurnKey> = {
             let mut active = self.bot_browser.active_local_turns.lock();
             let ks: Vec<LocalTurnKey> = active
@@ -10532,7 +10544,7 @@ impl AppShell {
         // into a page in the built-in browser), unblock any paused takeover gate so the new turn
         // can inspect the live tab immediately instead of deadlocking behind a stale gate.
         if !is_reactive_wakeup {
-            self.bot_browser.pending_takeover_resumes.remove(&chat_id);
+            self.bot_browser.pending_takeover_resumes.remove(&turn_key);
             self.unblock_paused_browser_sessions_for_chat(chat_id, false);
         }
         let active_turns_arc = Arc::clone(&self.bot_browser.active_local_turns);
@@ -13216,20 +13228,21 @@ impl AppShell {
                             if viewing_target {
                                 shell.refresh_chat_context_usage(chat_id, cx);
                             }
-                            if !is_side_chat_turn {
-                                if let Some(resume) = shell
-                                    .bot_browser
-                                    .pending_takeover_resumes
-                                    .remove(&chat_id)
-                                {
-                                    shell.spawn_local_fabushi_turn(
-                                        chat_id,
-                                        resume.target,
-                                        resume.hermes_session_id,
-                                        resume.prompt,
-                                        cx,
-                                    );
-                                } else if let Some(next_wakeup) = shell
+                            if let Some(resume) = shell
+                                .bot_browser
+                                .pending_takeover_resumes
+                                .remove(&turn_key)
+                            {
+                                shell.spawn_local_fabushi_turn_in_thread(
+                                    chat_id,
+                                    turn_key.1.clone(),
+                                    resume.target,
+                                    resume.hermes_session_id,
+                                    resume.prompt,
+                                    cx,
+                                );
+                            } else if !is_side_chat_turn {
+                                if let Some(next_wakeup) = shell
                                     .bot_browser
                                     .pending_watch_wakeups
                                     .get_mut(&chat_id)
@@ -13272,12 +13285,14 @@ impl AppShell {
                         status,
                         screenshot_path,
                     }) => {
+                        let thread_clone = target_thread_id.clone();
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
-                            shell.handle_browser_subagent_step_event(
+                            shell.handle_browser_subagent_step_event_in_thread(
                                 chat_id,
+                                thread_clone,
                                 subagent_session_id,
                                 browser_session_id,
                                 step_index,
@@ -13298,6 +13313,7 @@ impl AppShell {
                         is_loopback,
                         display_warning,
                     }) => {
+                        let thread_clone = target_thread_id.clone();
                         let need_seed = !activity_topic_created;
                         let tid = activity_topic_id.clone();
                         let ttitle = activity_topic_title.clone();
@@ -13363,8 +13379,9 @@ impl AppShell {
                                     shell.refresh_active_bot_fusion_snapshot(cx);
                                 }
                             }
-                            shell.handle_browser_domain_approval_requested(
+                            shell.handle_browser_domain_approval_requested_in_thread(
                                 Some(chat_id),
+                                thread_clone,
                                 approval_id,
                                 subagent_session_id,
                                 browser_session_id,
@@ -13384,6 +13401,7 @@ impl AppShell {
                         browser_session_id,
                         reason,
                     }) => {
+                        let thread_clone = target_thread_id.clone();
                         let need_seed = !activity_topic_created;
                         let tid = activity_topic_id.clone();
                         let ttitle = activity_topic_title.clone();
@@ -13489,8 +13507,9 @@ impl AppShell {
                                     shell.refresh_active_bot_fusion_snapshot(cx);
                                 }
                             }
-                            shell.handle_browser_structured_takeover_requested(
+                            shell.handle_browser_structured_takeover_requested_in_thread(
                                 Some(chat_id),
+                                thread_clone,
                                 subagent_session_id,
                                 browser_session_id,
                                 reason,
@@ -13970,20 +13989,19 @@ impl AppShell {
                             ccx.notify();
                         });
                     }
-                    if !is_side_chat_turn {
-                        if let Some(resume) = shell
-                            .bot_browser
-                            .pending_takeover_resumes
-                            .remove(&chat_id)
-                        {
-                            shell.spawn_local_fabushi_turn(
-                                chat_id,
-                                resume.target,
-                                resume.hermes_session_id,
-                                resume.prompt,
-                                cx,
-                            );
-                        }
+                    if let Some(resume) = shell
+                        .bot_browser
+                        .pending_takeover_resumes
+                        .remove(&turn_key)
+                    {
+                        shell.spawn_local_fabushi_turn_in_thread(
+                            chat_id,
+                            turn_key.1.clone(),
+                            resume.target,
+                            resume.hermes_session_id,
+                            resume.prompt,
+                            cx,
+                        );
                     }
                 });
                 if finalized_partial_for_archive && !is_side_chat_turn && is_current_turn() {
@@ -14976,31 +14994,38 @@ impl AppShell {
         }
     }
 
-    /// Finds a `LocalBotAssistCard` by `card_id` in `ConversationStage` and persists its latest
-    /// payload/status/image snapshot to SQLite.
+    /// Finds a `LocalBotAssistCard` by `card_id` in `ConversationStage` (Main Chat or Side Chat)
+    /// and persists its latest payload/status/image snapshot to SQLite.
     pub(crate) fn persist_bot_assist_card_by_id(
         &mut self,
         chat_id_opt: Option<u64>,
         card_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let found_pair = self
+        let found_tuple = self
             .stage
             .read(cx)
-            .find_bot_assist_card_message(chat_id_opt, card_id);
-        let Some((chat_id, model)) = found_pair else {
+            .find_bot_assist_card_message_with_thread(chat_id_opt, card_id);
+        let Some((chat_id, thread_id_opt, model)) = found_tuple else {
             return;
         };
-        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let (anchor, created_ms) = self.stage.update(cx, |st, _| {
-            st.record_local_message_anchor_if_absent(chat_id, model.id, fallback_anchor, now_ms)
-        });
         self.bot_browser.ensure_next_local_msg_id_above(model.id);
         self.bot_browser
             .card_locations
             .entry(card_id.to_string())
             .or_insert((chat_id, model.id));
+        self.bot_browser
+            .card_threads
+            .insert(card_id.to_string(), thread_id_opt.clone());
+        if let Some(tid) = thread_id_opt {
+            self.persist_side_chat_messages_for_thread(chat_id, &tid, cx);
+            return;
+        }
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (anchor, created_ms) = self.stage.update(cx, |st, _| {
+            st.record_local_message_anchor_if_absent(chat_id, model.id, fallback_anchor, now_ms)
+        });
         self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
     }
 
@@ -15840,8 +15865,75 @@ impl AppShell {
         let rest = session_id
             .strip_prefix("local_chat_")
             .or_else(|| session_id.strip_prefix("local_group_"))?;
-        let digits = rest.split("_bot_").next()?;
+        let digits = rest.split('_').next()?;
         digits.parse::<u64>().ok().filter(|&cid| cid > 0)
+    }
+
+    /// Resolves the Side Chat `thread_id` (or `None` for Main Chat) that owns `session_id` in
+    /// `chat_id`, ensuring browser takeover cards and domain approvals always land in the exact
+    /// conversation thread the user is interacting with.
+    fn resolve_browser_session_thread_id(
+        &self,
+        chat_id: u64,
+        session_id: &str,
+        explicit_thread_id: Option<&str>,
+        cx: &App,
+    ) -> Option<String> {
+        if let Some(tid) = explicit_thread_id.map(str::trim).filter(|t| !t.is_empty()) {
+            return Some(tid.to_string());
+        }
+        if let Some((owner_cid, tid_opt)) = self.bot_browser.browser_session_threads.get(session_id)
+        {
+            if *owner_cid == chat_id {
+                return tid_opt.clone();
+            }
+        }
+        if let Some(tid) = extract_thread_id_from_local_session_id(session_id) {
+            return Some(tid);
+        }
+        if let Some(tid) = self
+            .bot_browser
+            .browser_registry
+            .tab_owner_thread_id(session_id)
+        {
+            return Some(tid);
+        }
+        let stage_active_tid = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
+                st.active_thread_id.clone()
+            } else {
+                None
+            }
+        };
+        let (main_running, running_side_threads): (bool, Vec<String>) = {
+            let guard = self.bot_browser.active_local_turns.lock();
+            let mut main = false;
+            let mut sides = Vec::new();
+            for (cid, tid_opt) in guard.keys() {
+                if *cid == chat_id {
+                    match tid_opt {
+                        Some(tid) => sides.push(tid.clone()),
+                        None => main = true,
+                    }
+                }
+            }
+            (main, sides)
+        };
+        if !running_side_threads.is_empty() && !main_running {
+            if let Some(ref active_tid) = stage_active_tid {
+                if running_side_threads.iter().any(|t| t == active_tid) {
+                    return Some(active_tid.clone());
+                }
+            }
+            if running_side_threads.len() == 1 {
+                return running_side_threads.into_iter().next();
+            }
+        }
+        if !main_running {
+            return stage_active_tid;
+        }
+        None
     }
 
     fn extract_bot_id_from_browser_session_id(session_id: &str) -> Option<i64> {
@@ -16017,6 +16109,13 @@ impl AppShell {
                 }
                 let chat_id_opt = owner_chat_id;
                 if let Some(chat_id) = chat_id_opt {
+                    let owner_thread_id =
+                        self.resolve_browser_session_thread_id(chat_id, &session_id, None, cx);
+                    if needs_takeover {
+                        self.bot_browser
+                            .browser_session_threads
+                            .insert(session_id.clone(), (chat_id, owner_thread_id.clone()));
+                    }
                     // OpenBot design: NEVER spam a chat card on routine page navigation, and
                     // NEVER overwrite an already-completed/cancelled historical takeover card.
                     // Only show/create a `BrowserTakeoverCard` when human takeover is requested,
@@ -16025,12 +16124,20 @@ impl AppShell {
                         Some(
                             self.stage
                                 .read(cx)
-                                .next_browser_live_card_id_for_session(chat_id, &session_id),
+                                .next_browser_live_card_id_for_session_in_thread(
+                                    chat_id,
+                                    owner_thread_id.as_deref(),
+                                    &session_id,
+                                ),
                         )
                     } else {
                         self.stage
                             .read(cx)
-                            .find_active_browser_live_card_id(chat_id, &session_id)
+                            .find_active_browser_live_card_id_in_thread(
+                                chat_id,
+                                owner_thread_id.as_deref(),
+                                &session_id,
+                            )
                     };
                     if let Some(card_id) = target_card_id {
                         let existing_snapshot =
@@ -16112,9 +16219,18 @@ impl AppShell {
                         };
                         let local_msg_id =
                             self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+                        self.bot_browser
+                            .card_threads
+                            .insert(card_id.clone(), owner_thread_id.clone());
                         let ts = format_authoritative_timestamp(Some(now_ms));
                         self.stage.update(cx, |st, st_cx| {
-                            st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
+                            st.upsert_bot_assist_card_in_thread(
+                                chat_id,
+                                owner_thread_id.as_deref(),
+                                local_msg_id,
+                                payload,
+                                ts,
+                            );
                             st_cx.notify();
                         });
                         self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
@@ -16199,6 +16315,14 @@ impl AppShell {
                     .or_else(|| Self::extract_chat_id_from_browser_session_id(&session_id))
                     .or_else(|| self.bot_fusion.browser_tab_owner_chat(&session_id))
                     .or(active_chat_id);
+                let owner_thread_id = chat_id_opt.and_then(|cid| {
+                    self.resolve_browser_session_thread_id(cid, &session_id, None, cx)
+                });
+                if let Some(cid) = chat_id_opt {
+                    self.bot_browser
+                        .browser_session_threads
+                        .insert(session_id.clone(), (cid, owner_thread_id.clone()));
+                }
                 let is_active_chat_owner = chat_id_opt.is_none() || chat_id_opt == active_chat_id;
                 let is_floated = self
                     .floating_tabs
@@ -16218,7 +16342,11 @@ impl AppShell {
                 let card_id_opt = chat_id_opt.map(|chat_id| {
                     self.stage
                         .read(cx)
-                        .next_browser_live_card_id_for_session(chat_id, &session_id)
+                        .next_browser_live_card_id_for_session_in_thread(
+                            chat_id,
+                            owner_thread_id.as_deref(),
+                            &session_id,
+                        )
                 });
                 let existing_snapshot = card_id_opt.as_deref().and_then(|cid| {
                     self.stage
@@ -16340,11 +16468,15 @@ impl AppShell {
                         created_at_ms: now_ms,
                     };
                     let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+                    self.bot_browser
+                        .card_threads
+                        .insert(card_id.clone(), owner_thread_id.clone());
                     let ts = format_authoritative_timestamp(Some(now_ms));
                     let tr_for_card = effective_takeover_reason.clone();
                     self.stage.update(cx, |st, st_cx| {
-                        st.upsert_bot_assist_card_with_takeover_reason(
+                        st.upsert_bot_assist_card_with_takeover_reason_in_thread(
                             chat_id,
+                            owner_thread_id.as_deref(),
                             local_msg_id,
                             payload,
                             tr_for_card,
@@ -16432,9 +16564,10 @@ impl AppShell {
                 }
                 if let Some(ref bw) = self.browser_workspace {
                     let tr_opt = effective_takeover_reason.clone();
+                    let sid_for_tr = session_id.clone();
                     bw.update(cx, |w, wcx| {
-                        if tr_opt.is_some() {
-                            w.set_active_takeover_reason(tr_opt, wcx);
+                        if let Some(tr) = tr_opt {
+                            w.set_tab_takeover_reason(&sid_for_tr, Some(tr), wcx);
                         }
                     });
                 }
@@ -16455,6 +16588,12 @@ impl AppShell {
                         | bot_browser::BrowserControlMode::Idle
                 ) {
                     self.bot_browser.active_takeover_reasons.remove(&session_id);
+                    if let Some(ref bw) = self.browser_workspace {
+                        let sid_clear = session_id.clone();
+                        bw.update(cx, |w, wcx| {
+                            w.set_tab_takeover_reason(&sid_clear, None, wcx);
+                        });
+                    }
                 }
                 if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
                 {
@@ -16476,18 +16615,31 @@ impl AppShell {
                         );
                     });
                 }
-                let cid_u64 =
-                    Self::extract_chat_id_from_browser_session_id(&session_id).or_else(|| {
+                let cid_u64 = self
+                    .bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&session_id)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+                    .or_else(|| Self::extract_chat_id_from_browser_session_id(&session_id))
+                    .or_else(|| self.bot_fusion.browser_tab_owner_chat(&session_id))
+                    .or_else(|| {
                         resolve_active_target_chat_id(
                             self.stage.read(cx).active_chat_id,
                             self.sidebar.read(cx).active_chat_id,
                         )
                     });
+                let owner_thread_id = cid_u64.and_then(|cid| {
+                    self.resolve_browser_session_thread_id(cid, &session_id, None, cx)
+                });
                 let card_id = cid_u64
                     .and_then(|cid| {
                         self.stage
                             .read(cx)
-                            .find_active_browser_live_card_id(cid, &session_id)
+                            .find_pending_browser_live_card_id_any_in_thread(
+                                cid,
+                                owner_thread_id.as_deref(),
+                                &session_id,
+                            )
                     })
                     .unwrap_or_else(|| format!("browser_live_{session_id}"));
                 let existing_status = self
@@ -16605,15 +16757,25 @@ impl AppShell {
                 is_loopback,
                 display_warning,
             } => {
-                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
+                let chat_id_opt = self
+                    .bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&session_id)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+                    .or_else(|| Self::extract_chat_id_from_browser_session_id(&session_id))
+                    .or_else(|| self.bot_fusion.browser_tab_owner_chat(&session_id))
                     .or_else(|| {
                         resolve_active_target_chat_id(
                             self.stage.read(cx).active_chat_id,
                             self.sidebar.read(cx).active_chat_id,
                         )
                     });
-                self.handle_browser_domain_approval_requested(
+                let thread_id_opt = chat_id_opt.and_then(|cid| {
+                    self.resolve_browser_session_thread_id(cid, &session_id, None, cx)
+                });
+                self.handle_browser_domain_approval_requested_in_thread(
                     chat_id_opt,
+                    thread_id_opt,
                     approval_id,
                     subagent_session_id,
                     session_id,
@@ -16899,8 +17061,12 @@ impl AppShell {
                         }
                         _ => unreachable!(),
                     };
-                    self.handle_browser_structured_takeover_requested(
+                    let owner_thread_id = chat_id_opt.and_then(|cid| {
+                        self.resolve_browser_session_thread_id(cid, &sid, None, cx)
+                    });
+                    self.handle_browser_structured_takeover_requested_in_thread(
                         chat_id_opt,
+                        owner_thread_id,
                         None,
                         sid,
                         reason,
@@ -16912,11 +17078,23 @@ impl AppShell {
                 else {
                     return;
                 };
+                let sid_for_thread = payload.session_id().to_string();
+                let owner_thread_id =
+                    self.resolve_browser_session_thread_id(chat_id, &sid_for_thread, None, cx);
                 let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+                self.bot_browser
+                    .card_threads
+                    .insert(card_id.clone(), owner_thread_id.clone());
                 let ts =
                     format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
                 self.stage.update(cx, |st, st_cx| {
-                    st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
+                    st.upsert_bot_assist_card_in_thread(
+                        chat_id,
+                        owner_thread_id.as_deref(),
+                        local_msg_id,
+                        payload,
+                        ts,
+                    );
                     st_cx.notify();
                 });
                 self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
@@ -17422,39 +17600,7 @@ impl AppShell {
                 card_id,
                 session_id,
             } => {
-                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
-                {
-                    live_sess.user_cancel_ai();
-                }
-                if let Some(ref bw) = self.browser_workspace {
-                    let sid = session_id.clone();
-                    bw.update(cx, |w, wcx| {
-                        if w.active_session_id == sid || sid.trim().is_empty() {
-                            w.user_cancel_ai(wcx);
-                        } else {
-                            w.clear_tab_user_control(&sid, wcx);
-                        }
-                    });
-                }
-                let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
-                if let Some(cid) = cid_u64 {
-                    self.bot_browser.pending_takeover_resumes.remove(&cid);
-                }
-                self.stage.update(cx, |st, st_cx| {
-                    st.update_bot_assist_card_status(
-                        cid_u64,
-                        &card_id,
-                        AssistCardStatus::Cancelled,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                    st_cx.notify();
-                });
-                self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
-                self.sync_side_browser_pane_from_workspace(cx);
-                cx.notify();
+                self.cancel_browser_takeover_session(Some(card_id), session_id, cx);
             }
             BotAssistCardAction::OpenConnectorPage { app_id, .. } => {
                 self.open_marketplace_app_detail(app_id, cx);
@@ -17937,11 +18083,26 @@ impl AppShell {
             entry.mark_completed();
             let snapshot = entry.clone();
             let card_id = snapshot.card_id.clone();
+            let owner_thread_id = self
+                .bot_browser
+                .card_threads
+                .get(&card_id)
+                .cloned()
+                .flatten()
+                .or_else(|| {
+                    self.resolve_browser_session_thread_id(
+                        chat_id,
+                        &snapshot.browser_session_id,
+                        None,
+                        cx,
+                    )
+                });
             last_summary = Some(snapshot.summary_line(is_zh));
             let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
             self.stage.update(cx, |st, st_cx| {
-                st.upsert_subagent_card(
+                st.upsert_subagent_card_in_thread(
                     chat_id,
+                    owner_thread_id.as_deref(),
                     local_msg_id,
                     crate::views::stage::cards::BotAssistCard::BrowserSubagentActivity(snapshot),
                     ts.clone(),
@@ -17965,9 +18126,7 @@ impl AppShell {
         }
     }
 
-    /// Handles a `HermesEvent::BrowserSubagentStep` event: updates the collapsible timeline
-    /// activity card, syncs isolated sandbox downloads, and auto-slides the right-side live
-    /// browser panel on first step when `auto_open_agent_pages == true`.
+    /// Handles a `HermesEvent::BrowserSubagentStep` event in Main Chat.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_browser_subagent_step_event(
         &mut self,
@@ -17981,6 +18140,46 @@ impl AppShell {
         screenshot_path: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.handle_browser_subagent_step_event_in_thread(
+            chat_id,
+            None,
+            subagent_session_id,
+            browser_session_id,
+            step_index,
+            operation,
+            target,
+            status,
+            screenshot_path,
+            cx,
+        );
+    }
+
+    /// Handles a `HermesEvent::BrowserSubagentStep` event inside `(chat_id, thread_id)`: updates
+    /// the collapsible timeline activity card, syncs isolated sandbox downloads, and auto-slides
+    /// the right-side live browser panel on first step when `auto_open_agent_pages == true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_browser_subagent_step_event_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id_opt: Option<String>,
+        subagent_session_id: String,
+        browser_session_id: String,
+        step_index: usize,
+        operation: String,
+        target: Option<String>,
+        status: String,
+        screenshot_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved_thread_id = self.resolve_browser_session_thread_id(
+            chat_id,
+            &browser_session_id,
+            thread_id_opt.as_deref(),
+            cx,
+        );
+        self.bot_browser
+            .browser_session_threads
+            .insert(browser_session_id.clone(), (chat_id, resolved_thread_id.clone()));
         let is_first_for_session = self
             .bot_browser
             .active_browser_subagent_sessions
@@ -18037,10 +18236,14 @@ impl AppShell {
         let card_id = card_snapshot.card_id.clone();
         let summary_line = card_snapshot.summary_line(self.active_lang_id().starts_with("zh"));
         let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+        self.bot_browser
+            .card_threads
+            .insert(card_id.clone(), resolved_thread_id.clone());
         let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
         self.stage.update(cx, |st, st_cx| {
-            st.upsert_subagent_card(
+            st.upsert_subagent_card_in_thread(
                 chat_id,
+                resolved_thread_id.as_deref(),
                 local_msg_id,
                 crate::views::stage::cards::BotAssistCard::BrowserSubagentActivity(card_snapshot),
                 ts,
@@ -18095,6 +18298,36 @@ impl AppShell {
         display_warning: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.handle_browser_domain_approval_requested_in_thread(
+            chat_id_opt,
+            None,
+            approval_id,
+            subagent_session_id,
+            browser_session_id,
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+            cx,
+        );
+    }
+
+    /// Thread-aware handler for `HermesEvent::BrowserDomainApprovalRequired` and
+    /// `BrowserAutomationEvent::DomainApprovalRequested`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_browser_domain_approval_requested_in_thread(
+        &mut self,
+        chat_id_opt: Option<u64>,
+        thread_id_opt: Option<String>,
+        approval_id: String,
+        subagent_session_id: Option<String>,
+        browser_session_id: String,
+        origin: String,
+        host: String,
+        is_loopback: bool,
+        display_warning: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if subagent_session_id.is_some() {
             self.bot_browser
                 .active_browser_subagent_sessions
@@ -18118,7 +18351,14 @@ impl AppShell {
             .insert(approval_id.clone(), card.clone());
 
         let resolved_chat_id = chat_id_opt
+            .or_else(|| {
+                self.bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&browser_session_id)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+            })
             .or_else(|| Self::extract_chat_id_from_browser_session_id(&browser_session_id))
+            .or_else(|| self.bot_fusion.browser_tab_owner_chat(&browser_session_id))
             .or_else(|| {
                 resolve_active_target_chat_id(
                     self.stage.read(cx).active_chat_id,
@@ -18126,12 +18366,26 @@ impl AppShell {
                 )
             });
         if let Some(chat_id) = resolved_chat_id {
+            let resolved_thread_id = self.resolve_browser_session_thread_id(
+                chat_id,
+                &browser_session_id,
+                thread_id_opt.as_deref(),
+                cx,
+            );
+            self.bot_browser.browser_session_threads.insert(
+                browser_session_id.clone(),
+                (chat_id, resolved_thread_id.clone()),
+            );
             let card_id = card.card_id.clone();
             let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+            self.bot_browser
+                .card_threads
+                .insert(card_id.clone(), resolved_thread_id.clone());
             let ts = format_authoritative_timestamp(Some(card.created_at_ms));
             self.stage.update(cx, |st, st_cx| {
-                st.upsert_subagent_card(
+                st.upsert_subagent_card_in_thread(
                     chat_id,
+                    resolved_thread_id.as_deref(),
                     local_msg_id,
                     crate::views::stage::cards::BotAssistCard::BrowserDomainApproval(card.clone()),
                     ts,
@@ -18180,6 +18434,26 @@ impl AppShell {
         reason: bot_browser::TakeoverReason,
         cx: &mut Context<Self>,
     ) {
+        self.handle_browser_structured_takeover_requested_in_thread(
+            chat_id_opt,
+            None,
+            subagent_session_id,
+            browser_session_id,
+            reason,
+            cx,
+        );
+    }
+
+    /// Thread-aware handler for `HermesEvent::BrowserTakeoverRequired` (or converged legacy card).
+    pub fn handle_browser_structured_takeover_requested_in_thread(
+        &mut self,
+        chat_id_opt: Option<u64>,
+        thread_id_opt: Option<String>,
+        subagent_session_id: Option<String>,
+        browser_session_id: String,
+        reason: bot_browser::TakeoverReason,
+        cx: &mut Context<Self>,
+    ) {
         if subagent_session_id.is_some() {
             self.bot_browser
                 .active_browser_subagent_sessions
@@ -18194,12 +18468,20 @@ impl AppShell {
 
         let bw = self.ensure_browser_workspace_background(cx);
         let reason_bw = reason.clone();
+        let sid_bw = browser_session_id.clone();
         bw.update(cx, |w, wcx| {
-            w.set_active_takeover_reason(Some(reason_bw), wcx);
+            w.set_tab_takeover_reason(&sid_bw, Some(reason_bw), wcx);
         });
 
         let resolved_chat_id = chat_id_opt
+            .or_else(|| {
+                self.bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&browser_session_id)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+            })
             .or_else(|| Self::extract_chat_id_from_browser_session_id(&browser_session_id))
+            .or_else(|| self.bot_fusion.browser_tab_owner_chat(&browser_session_id))
             .or_else(|| {
                 resolve_active_target_chat_id(
                     self.stage.read(cx).active_chat_id,
@@ -18207,31 +18489,98 @@ impl AppShell {
                 )
             });
         if let Some(chat_id) = resolved_chat_id {
+            let resolved_thread_id = self.resolve_browser_session_thread_id(
+                chat_id,
+                &browser_session_id,
+                thread_id_opt.as_deref(),
+                cx,
+            );
+            self.bot_browser.browser_session_threads.insert(
+                browser_session_id.clone(),
+                (chat_id, resolved_thread_id.clone()),
+            );
             let card_id = self
                 .stage
                 .read(cx)
-                .next_browser_live_card_id_for_session(chat_id, &browser_session_id);
+                .next_browser_live_card_id_for_session_in_thread(
+                    chat_id,
+                    resolved_thread_id.as_deref(),
+                    &browser_session_id,
+                );
+            let existing_meta = self.stage.read(cx).find_bot_assist_card(&card_id).and_then(
+                |c| match &c.payload {
+                    AssistCardPayload::BrowserLivePreview {
+                        target_url,
+                        page_title,
+                        png_bytes,
+                        ..
+                    } => Some((target_url.clone(), page_title.clone(), png_bytes.clone())),
+                    _ => None,
+                },
+            );
+            let (effective_url, effective_title, effective_png) = match existing_meta {
+                Some((prev_url, prev_title, prev_png)) => {
+                    let u = if !prev_url.trim().is_empty()
+                        && !prev_url.trim().eq_ignore_ascii_case("about:blank")
+                        && !prev_url.trim().eq_ignore_ascii_case("unknown")
+                    {
+                        prev_url
+                    } else if !origin_str.trim().is_empty()
+                        && !origin_str.trim().eq_ignore_ascii_case("unknown")
+                    {
+                        origin_str.clone()
+                    } else {
+                        String::new()
+                    };
+                    let t = if !prev_title.trim().is_empty() {
+                        prev_title
+                    } else {
+                        spec.title.clone()
+                    };
+                    (u, t, prev_png)
+                }
+                None => {
+                    let u = if !origin_str.trim().is_empty()
+                        && !origin_str.trim().eq_ignore_ascii_case("unknown")
+                    {
+                        origin_str.clone()
+                    } else {
+                        String::new()
+                    };
+                    (u, spec.title.clone(), Vec::new())
+                }
+            };
             let now_ms = chrono::Utc::now().timestamp_millis();
             let payload = AssistCardPayload::BrowserLivePreview {
                 card_id: card_id.clone(),
                 task_id: browser_session_id.clone(),
                 session_id: browser_session_id.clone(),
                 chat_id: Some(chat_id as i64),
-                origin: origin_str.clone(),
-                target_url: origin_str.clone(),
-                page_title: spec.title.clone(),
+                origin: if !origin_str.trim().is_empty()
+                    && !origin_str.trim().eq_ignore_ascii_case("unknown")
+                {
+                    origin_str.clone()
+                } else {
+                    Self::derive_browser_origin(&effective_url)
+                },
+                target_url: effective_url,
+                page_title: effective_title,
                 status_label: spec.badge_label.clone(),
                 reason: Some(spec.guidance.clone()),
-                png_bytes: Vec::new(),
+                png_bytes: effective_png,
                 status: AssistCardStatus::AwaitingUser,
                 status_note: None,
                 created_at_ms: now_ms,
             };
             let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+            self.bot_browser
+                .card_threads
+                .insert(card_id.clone(), resolved_thread_id.clone());
             let ts = format_authoritative_timestamp(Some(now_ms));
             self.stage.update(cx, |st, st_cx| {
-                st.upsert_bot_assist_card_with_takeover_reason(
+                st.upsert_bot_assist_card_with_takeover_reason_in_thread(
                     chat_id,
+                    resolved_thread_id.as_deref(),
                     local_msg_id,
                     payload,
                     Some(reason.clone()),
@@ -18245,12 +18594,125 @@ impl AppShell {
         if self.preferences.browser.auto_open_agent_pages
             && self.active_panel == ActiveWorkspacePanel::Chats
         {
-            let url_opt = (!origin_str.trim().is_empty()).then_some(origin_str.as_str());
+            let url_opt = (!origin_str.trim().is_empty()
+                && !origin_str.trim().eq_ignore_ascii_case("unknown"))
+            .then_some(origin_str.as_str());
             self.open_browser_live_preview_in_side_panel(Some(&browser_session_id), url_opt, cx);
         } else {
             self.sync_side_browser_pane_from_workspace(cx);
             cx.notify();
         }
+    }
+
+    /// Unified handler for cancelling an active browser takeover from ANY UI surface
+    /// (chat `BrowserTakeoverCard` or Side Panel Browser takeover prompt banner).
+    pub fn cancel_browser_takeover_session(
+        &mut self,
+        explicit_card_id: Option<String>,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_sid = session_id.trim().to_string();
+        let explicit_cid = explicit_card_id
+            .as_deref()
+            .and_then(|cid| self.resolve_bot_card_chat_id(cid, None, cx));
+        let cid_u64 = explicit_cid
+            .or_else(|| {
+                self.bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&initial_sid)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+            })
+            .or_else(|| Self::extract_chat_id_from_browser_session_id(&initial_sid))
+            .or_else(|| self.bot_fusion.browser_tab_owner_chat(&initial_sid))
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            });
+        let target_thread_id = explicit_card_id
+            .as_deref()
+            .and_then(|card_id| {
+                self.stage
+                    .read(cx)
+                    .find_bot_assist_card_message_with_thread(cid_u64, card_id)
+                    .and_then(|(_, tid, _)| tid)
+            })
+            .or_else(|| {
+                explicit_card_id
+                    .as_deref()
+                    .and_then(|card_id| self.bot_browser.card_threads.get(card_id).cloned().flatten())
+            })
+            .or_else(|| {
+                cid_u64.and_then(|cid| {
+                    self.resolve_browser_session_thread_id(cid, &initial_sid, None, cx)
+                })
+            });
+        let resolved_card_id = explicit_card_id.or_else(|| {
+            cid_u64.and_then(|cid| {
+                self.stage
+                    .read(cx)
+                    .find_pending_browser_live_card_id_any_in_thread(
+                        cid,
+                        target_thread_id.as_deref(),
+                        &initial_sid,
+                    )
+            })
+        });
+        let effective_sid = if !initial_sid.is_empty() {
+            initial_sid
+        } else {
+            self.browser_workspace
+                .as_ref()
+                .map(|bw| bw.read(cx).active_session_id.clone())
+                .unwrap_or_default()
+        };
+        if !effective_sid.is_empty() {
+            self.bot_browser
+                .active_takeover_reasons
+                .remove(&effective_sid);
+            if let Some(live_sess) = self
+                .bot_browser
+                .browser_registry
+                .get_session(&effective_sid)
+            {
+                live_sess.user_cancel_ai();
+            }
+        }
+        if let Some(ref bw) = self.browser_workspace {
+            let sid = effective_sid.clone();
+            bw.update(cx, |w, wcx| {
+                w.set_tab_takeover_reason(&sid, None, wcx);
+                if w.active_session_id == sid || sid.trim().is_empty() {
+                    w.user_cancel_ai(wcx);
+                } else {
+                    w.clear_tab_user_control(&sid, wcx);
+                }
+            });
+        }
+        if let Some(cid) = cid_u64 {
+            self.bot_browser
+                .pending_takeover_resumes
+                .remove(&(cid, target_thread_id));
+        }
+        if let Some(ref card_id) = resolved_card_id {
+            self.stage.update(cx, |st, st_cx| {
+                st.update_bot_assist_card_status(
+                    cid_u64,
+                    card_id,
+                    AssistCardStatus::Cancelled,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                st_cx.notify();
+            });
+            self.persist_bot_assist_card_by_id(cid_u64, card_id, cx);
+        }
+        self.sync_side_browser_pane_from_workspace(cx);
+        cx.notify();
     }
 
     /// Builds the continuation prompt sent to wake a bot when the user clicks "我已完成" /
@@ -18303,8 +18765,8 @@ impl AppShell {
 
     /// Unified handler for completing a browser takeover from ANY UI surface:
     /// - Chat `BrowserTakeoverCard` ("我已完成" / "I'm done")
-    /// - Side Panel Browser header ("继续执行" / "Resume")
-    /// - Full Browser View floating dock ("完成" / "Done")
+    /// - Side Panel Browser takeover prompt box ("我已完成" / "I'm done") & header ("继续执行" / "Resume")
+    /// - Full Browser View floating dock ("完成" / "Done") & takeover banner
     ///
     /// Guarantees the bot ALWAYS continues:
     /// 1. If a live agent tool call (`request_takeover_and_wait`, `prepare_step`, `human_assist_qr`)
@@ -18313,7 +18775,8 @@ impl AppShell {
     /// 2. If NO live coroutine is suspended (e.g. `wait_for_finish = false`, long idle / QR expiry,
     ///    app restart with SQLite-hydrated card, or prior turn finished), binds any live CEF tab in
     ///    `BrowserWorkspace` back to `session_id` in `browser_registry` and automatically spawns (or
-    ///    queues behind an in-flight turn) a continuation turn on the canonical conversation session.
+    ///    queues behind an in-flight turn) a continuation turn on the canonical conversation session
+    ///    (preserving Main Chat vs Side Chat thread isolation).
     pub fn complete_browser_takeover_and_resume(
         &mut self,
         explicit_card_id: Option<String>,
@@ -18326,7 +18789,14 @@ impl AppShell {
             .as_deref()
             .and_then(|cid| self.resolve_bot_card_chat_id(cid, None, cx));
         let cid_u64 = explicit_cid
+            .or_else(|| {
+                self.bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&initial_sid)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+            })
             .or_else(|| Self::extract_chat_id_from_browser_session_id(&initial_sid))
+            .or_else(|| self.bot_fusion.browser_tab_owner_chat(&initial_sid))
             .or_else(|| {
                 resolve_active_target_chat_id(
                     self.stage.read(cx).active_chat_id,
@@ -18334,12 +18804,43 @@ impl AppShell {
                 )
             });
 
+        let initial_thread_id = explicit_card_id
+            .as_deref()
+            .and_then(|card_id| {
+                self.stage
+                    .read(cx)
+                    .find_bot_assist_card_message_with_thread(cid_u64, card_id)
+                    .and_then(|(_, tid, _)| tid)
+            })
+            .or_else(|| {
+                explicit_card_id
+                    .as_deref()
+                    .and_then(|card_id| self.bot_browser.card_threads.get(card_id).cloned().flatten())
+            })
+            .or_else(|| {
+                cid_u64.and_then(|cid| {
+                    self.resolve_browser_session_thread_id(cid, &initial_sid, None, cx)
+                })
+            });
+
         let resolved_card_id = explicit_card_id.clone().or_else(|| {
             cid_u64.and_then(|cid| {
                 self.stage
                     .read(cx)
-                    .find_pending_browser_live_card_id_any(cid, &initial_sid)
+                    .find_pending_browser_live_card_id_any_in_thread(
+                        cid,
+                        initial_thread_id.as_deref(),
+                        &initial_sid,
+                    )
             })
+        });
+
+        let card_thread_id = resolved_card_id.as_deref().and_then(|card_id| {
+            self.stage
+                .read(cx)
+                .find_bot_assist_card_message_with_thread(cid_u64, card_id)
+                .and_then(|(_, tid, _)| tid)
+                .or_else(|| self.bot_browser.card_threads.get(card_id).cloned().flatten())
         });
 
         let card_meta = resolved_card_id.as_deref().and_then(|cid| {
@@ -18396,8 +18897,19 @@ impl AppShell {
                 .unwrap_or_default()
         };
 
-        let final_cid =
-            cid_u64.or_else(|| Self::extract_chat_id_from_browser_session_id(&effective_sid));
+        let final_cid = cid_u64
+            .or_else(|| {
+                self.bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&effective_sid)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+            })
+            .or_else(|| Self::extract_chat_id_from_browser_session_id(&effective_sid));
+        let target_thread_id = card_thread_id.or(initial_thread_id).or_else(|| {
+            final_cid.and_then(|cid| {
+                self.resolve_browser_session_thread_id(cid, &effective_sid, None, cx)
+            })
+        });
 
         if !effective_sid.is_empty() {
             self.bot_browser
@@ -18405,8 +18917,9 @@ impl AppShell {
                 .remove(&effective_sid);
         }
         if let Some(ref bw) = self.browser_workspace {
+            let sid_clear = effective_sid.clone();
             bw.update(cx, |w, wcx| {
-                w.set_active_takeover_reason(None, wcx);
+                w.set_tab_takeover_reason(&sid_clear, None, wcx);
             });
         }
 
@@ -18443,7 +18956,7 @@ impl AppShell {
             }
         }
 
-        // 2. Mark the takeover card Completed and persist to SQLite.
+        // 2. Mark the takeover card Completed and persist to SQLite (Main Chat or Side Chat).
         if let Some(ref card_id) = resolved_card_id {
             self.stage.update(cx, |st, st_cx| {
                 st.update_bot_assist_card_status(
@@ -18475,19 +18988,24 @@ impl AppShell {
         //    state (in case switching chats/tabs had reset `stage.bot_activity_state` to `idle`).
         if woke_active_waiter {
             if let Some(cid) = final_cid.filter(|&c| c > 0) {
-                self.sidebar.update(cx, |sb, sb_cx| {
-                    sb.set_typing(cid, Some(resuming_txt.clone()));
-                    sb.set_bot_execution_state(cid, "working");
-                    sb_cx.notify();
-                });
-                self.stage.update(cx, |st, st_cx| {
-                    if st.active_chat_id == Some(cid) {
+                if target_thread_id.is_none() {
+                    self.sidebar.update(cx, |sb, sb_cx| {
+                        sb.set_typing(cid, Some(resuming_txt.clone()));
+                        sb.set_bot_execution_state(cid, "working");
+                        sb_cx.notify();
+                    });
+                }
+                let viewing_target = self.stage.update(cx, |st, st_cx| {
+                    if st.is_viewing_thread(cid, target_thread_id.as_deref()) {
                         st.set_bot_activity("thinking", Some(resuming_txt.clone()));
                         st.start_bot_activity_ticker(st_cx);
                         st_cx.notify();
+                        true
+                    } else {
+                        false
                     }
                 });
-                if self.stage.read(cx).active_chat_id == Some(cid) {
+                if viewing_target {
                     self.composer.update(cx, |c, ccx| {
                         c.set_agent_busy(true);
                         ccx.notify();
@@ -18657,31 +19175,41 @@ impl AppShell {
             return;
         };
 
-        // Always keep the canonical Hermes conversation session (`local_chat_{cid}_bot_{bot_uid}`)
-        // so full conversation history is preserved even if the browser tab had a custom ID.
-        if self.has_running_local_turn(cid) {
+        // Always keep the canonical Hermes conversation session (`local_chat_{cid}_bot_{bot_uid}`
+        // or `_thread_{tid}`) so full conversation history is preserved in Main Chat or Side Chat.
+        let turn_key: LocalTurnKey = (cid, target_thread_id.clone());
+        if self.has_running_local_turn_in_thread(cid, target_thread_id.as_deref()) {
             self.bot_browser.pending_takeover_resumes.insert(
-                cid,
+                turn_key,
                 PendingBrowserTakeoverResume {
                     target,
                     hermes_session_id: None,
                     prompt,
                 },
             );
-            self.sidebar.update(cx, |sb, sb_cx| {
-                sb.set_typing(cid, Some(resuming_txt.clone()));
-                sb.set_bot_execution_state(cid, "working");
-                sb_cx.notify();
-            });
+            if target_thread_id.is_none() {
+                self.sidebar.update(cx, |sb, sb_cx| {
+                    sb.set_typing(cid, Some(resuming_txt.clone()));
+                    sb.set_bot_execution_state(cid, "working");
+                    sb_cx.notify();
+                });
+            }
             self.stage.update(cx, |st, st_cx| {
-                if st.active_chat_id == Some(cid) {
+                if st.is_viewing_thread(cid, target_thread_id.as_deref()) {
                     st.set_bot_activity("thinking", Some(resuming_txt));
                     st.start_bot_activity_ticker(st_cx);
                     st_cx.notify();
                 }
             });
         } else {
-            self.spawn_local_fabushi_turn(cid, target, None, prompt, cx);
+            self.spawn_local_fabushi_turn_in_thread(
+                cid,
+                target_thread_id,
+                target,
+                None,
+                prompt,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -18846,7 +19374,6 @@ impl AppShell {
                     armed_unlocked,
                 }
             });
-            let active_takeover_reason = r.active_takeover_reason.clone();
             let subagent_step_summary = r.subagent_step_summary.clone();
             let owned_entries: Vec<&crate::views::browser::BrowserTabEntry> = owned_browser_ids
                 .iter()
@@ -18872,9 +19399,25 @@ impl AppShell {
                 && r.session.active_tab_id == resolved_active_id;
             let ctrl = if ws_matches_owned {
                 r.control_mode()
+            } else if let Some(ref aid) = resolved_active_id {
+                self.bot_browser
+                    .browser_registry
+                    .get_session(aid)
+                    .map(|s| s.control_mode())
+                    .unwrap_or(bot_browser::BrowserControlMode::Idle)
             } else {
                 bot_browser::BrowserControlMode::Idle
             };
+            let active_takeover_reason = resolved_active_id
+                .as_deref()
+                .and_then(|aid| {
+                    self.bot_browser
+                        .active_takeover_reasons
+                        .get(aid)
+                        .cloned()
+                        .or_else(|| r.takeover_reason_for_tab(aid))
+                })
+                .or_else(|| ws_matches_owned.then(|| r.active_takeover_reason.clone()).flatten());
             let needs_takeover = matches!(
                 ctrl,
                 bot_browser::BrowserControlMode::WaitingForTakeover { .. }

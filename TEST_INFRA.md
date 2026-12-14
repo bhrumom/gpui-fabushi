@@ -6294,3 +6294,13 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants untouched).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `fabushi_harness` `.rs` files strictly `<= 800` lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` missing inherited/target paths or symbols, `0` non-`dist/` Gate 6.7 violations; `inherited/`, `apps/browser-engine/**`, and `crates/browser-policy/**` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-14 — Release `v2.65.1` (macOS Arm64 `engine_surface` Edition 2024 & `ObjectFit` Move Fix — Clean 3-OS Publication of `v2.65` Zero-Flicker Overhaul)
+- **macOS Arm64 Compile Fixes**:
+  - `crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs:793`: removed explicit `ref` modifiers inside implicitly-borrowing `&Option` tuple pattern (`if let (Some(cached_io), Some(frame_io)) = (&self.io_surface_weak, &frame.io_surface)`) for Rust Edition 2024 compliance.
+  - `crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs:4621-4644`: replaced `.map(...).or_else(...)` closure chain with mutually exclusive `if let Some(surface_src) = ...` / `else` branches so non-`Copy` `gpui::ObjectFit` is moved once cleanly on macOS.
+  - `crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs:5725`: removed redundant nested `unsafe` inside `autoreleasepool(|| unsafe { ... })` eliminating the macOS `unused_unsafe` warning.
+- **Lockstep Release & Verification (`v2.65.1`, `--offline --locked`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - Bumped `Cargo.toml`, `Cargo.lock`, `scripts/macos/{FabushiInstaller.swift,generate_dmg_background.py}`, `scripts/windows/FabushiSetup.iss`, and top unpublished draft entry in `crates/gpui_telegram_desktop/assets/whats_new_releases.json` from `2.65.0 -> 2.65.1`.
+  - Verified `cargo test --offline --locked -p gpui_telegram_desktop --lib -- views::browser::engine_surface`, `cargo test --offline --locked -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests` (`2.65.1` == `CARGO_PKG_VERSION`), `cargo check --offline --locked -p gpui_telegram_desktop --all-targets`, `clean_build_garbage.py`, `check_opencode_guardrails.py` (6/6), `check_fabushi_harness_guardrails.py` (7/7), and `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates 1–6.6 PASS, 0 non-`dist/` Gate 6.7 violations; strictly append-only `TEST_INFRA.md` & `TEST_READY.md`).

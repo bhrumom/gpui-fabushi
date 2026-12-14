@@ -790,9 +790,7 @@ impl CachedFrameKey {
             return false;
         }
         #[cfg(target_os = "macos")]
-        if let (Some(ref cached_io), Some(ref frame_io)) =
-            (&self.io_surface_weak, &frame.io_surface)
-        {
+        if let (Some(cached_io), Some(frame_io)) = (&self.io_surface_weak, &frame.io_surface) {
             return cached_io.strong_count() > 0
                 && std::ptr::eq(cached_io.as_ptr(), Arc::as_ptr(frame_io));
         }
@@ -4620,26 +4618,30 @@ impl Render for CefEngineSurface {
         } else {
             fit_mode
         };
-        let active_frame_elem: Option<AnyElement> = {
-            #[cfg(target_os = "macos")]
-            let mac_surface_elem = self.rendered_surface.clone().map(|surface_src| {
-                gpui::surface(surface_src)
-                    .size_full()
-                    .object_fit(effective_fit)
-                    .into_any_element()
-            });
-            #[cfg(not(target_os = "macos"))]
-            let mac_surface_elem: Option<AnyElement> = None;
-
-            mac_surface_elem.or_else(|| {
+        #[cfg(target_os = "macos")]
+        let active_frame_elem: Option<AnyElement> =
+            if let Some(surface_src) = self.rendered_surface.clone() {
+                Some(
+                    gpui::surface(surface_src)
+                        .size_full()
+                        .object_fit(effective_fit)
+                        .into_any_element(),
+                )
+            } else {
                 self.rendered_frame.clone().map(|render_img| {
                     img(render_img)
                         .size_full()
                         .object_fit(effective_fit)
                         .into_any_element()
                 })
-            })
-        };
+            };
+        #[cfg(not(target_os = "macos"))]
+        let active_frame_elem: Option<AnyElement> = self.rendered_frame.clone().map(|render_img| {
+            img(render_img)
+                .size_full()
+                .object_fit(effective_fit)
+                .into_any_element()
+        });
 
         let page_content: AnyElement = if let Some(frame_elem) = active_frame_elem {
             if let Some(ref dev) = device {

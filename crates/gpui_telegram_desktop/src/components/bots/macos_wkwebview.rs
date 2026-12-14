@@ -5722,7 +5722,7 @@ async fn send_native_key_event_with_shared(
         }
         let restore_opt = autoreleasepool(|| unsafe {
             let _: *mut Object = msg_send![webview, retain];
-            let res = (|| unsafe {
+            let res = (|| {
                 let is_hidden: BOOL = msg_send![webview, isHidden];
                 if is_hidden != NO {
                     return None;

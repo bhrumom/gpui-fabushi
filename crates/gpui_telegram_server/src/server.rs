@@ -4205,32 +4205,36 @@ fn is_synthetic_test_email(email: &str) -> bool {
         || email.ends_with("@localhost")
 }
 
+fn bridge_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 async fn curl_http_request(
     method: &str,
     url: &str,
     body: Option<&Value>,
     timeout_secs: u64,
 ) -> Option<(u16, String)> {
-    let mut cmd = tokio::process::Command::new("curl");
-    cmd.arg("-sS")
-        .arg("-X")
-        .arg(method)
-        .arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("-w")
-        .arg("\n%{http_code}");
+    let parsed_method = reqwest::Method::from_bytes(method.as_bytes()).ok()?;
+    let mut req = bridge_http_client()
+        .request(parsed_method, url)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .header(reqwest::header::ACCEPT, "application/json");
     if let Some(json_body) = body {
-        cmd.arg("-H")
-            .arg("Content-Type: application/json")
-            .arg("-d")
-            .arg(json_body.to_string());
+        req = req.json(json_body);
     }
-    cmd.arg(url);
-    let output = cmd.output().await.ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let (body_str, code_str) = stdout.rsplit_once('\n')?;
-    let status = code_str.trim().parse::<u16>().ok()?;
-    Some((status, body_str.to_string()))
+    let resp = req.send().await.ok()?;
+    let status = resp.status().as_u16();
+    let body_str = resp.text().await.unwrap_or_default();
+    Some((status, body_str))
 }
 
 async fn auth_email_send_code(
@@ -4684,80 +4688,117 @@ fn persist_alipay_user_and_session(
     (user, session, token)
 }
 
-async fn start_upstream_canonical_alipay_oauth(
-    state: &AppState,
-) -> Option<(String, String, String)> {
-    if !is_cloud_bridge_enabled(state) {
-        return None;
+const DEFAULT_ALIPAY_APP_ID: &str = "2021005193647715";
+const DEFAULT_ALIPAY_CLOUD_GATEWAY: &str = "https://api.ombhrum.com";
+
+fn resolve_alipay_app_id() -> String {
+    alipay_env_non_empty("ALIPAY_APP_ID").unwrap_or_else(|| DEFAULT_ALIPAY_APP_ID.to_string())
+}
+
+fn resolve_alipay_cloud_gateway_base() -> String {
+    alipay_env_non_empty("FABUSHI_CLOUD_GATEWAY_URL")
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_ALIPAY_CLOUD_GATEWAY.to_string())
+}
+
+/// Resolves the Alipay OAuth `redirect_uri` for QR authorization.
+///
+/// Defaults to `{gateway}/api/auth/oauth/callback` on the custom domain (`api.ombhrum.com`)
+/// rather than `/api/auth/alipay/callback`, because `/api/auth/alipay/callback` responds with a
+/// 302 redirect to `*.workers.dev` (unreachable on mainland China mobile networks without VPN),
+/// whereas `/api/auth/oauth/callback` is served directly on `api.ombhrum.com` via Cloudflare
+/// internal Service Binding with zero `workers.dev` hop.
+pub(crate) fn resolve_alipay_oauth_redirect_uri(gateway_base: &str) -> String {
+    if let Some(explicit) = alipay_env_non_empty("FABUSHI_ALIPAY_OAUTH_REDIRECT_URI") {
+        return explicit;
     }
-    let gateway_base = std::env::var("FABUSHI_CLOUD_GATEWAY_URL")
-        .unwrap_or_else(|_| "https://api.ombhrum.com".to_string());
-    let start_url = format!(
-        "{}/api/auth/oauth/start",
+    format!(
+        "{}/api/auth/oauth/callback",
         gateway_base.trim_end_matches('/')
-    );
-    let payload = json!({
-        "provider": "alipay",
-        "platform": "macos",
-        "deviceId": "gpui-telegram-google-cloud"
-    });
-    let (status, body_str) = curl_http_request("POST", &start_url, Some(&payload), 5).await?;
-    if !(200..300).contains(&status) {
-        return None;
+    )
+}
+
+/// Constructs an Alipay `publicAppAuthorize.htm` URL with `state` placed before `redirect_uri`
+/// as recommended by Alipay Open Platform documentation (`https://opendocs.alipay.com/support/01rg6o`).
+pub(crate) fn build_alipay_openauth_url(
+    app_id: &str,
+    state_token: &str,
+    redirect_uri: &str,
+) -> String {
+    let mut url =
+        url::Url::parse("https://openauth.alipay.com/oauth2/publicAppAuthorize.htm")
+            .expect("static Alipay openauth URL must be valid");
+    url.query_pairs_mut()
+        .append_pair("app_id", app_id)
+        .append_pair("scope", "auth_user")
+        .append_pair("state", state_token)
+        .append_pair("redirect_uri", redirect_uri);
+    url.into()
+}
+
+/// Builds the canonical RSA2 signing string for Alipay OpenAPI gateway requests
+/// (`alipay.system.oauth.token`, `alipay.user.info.share`, etc.).
+///
+/// Unlike async notification verification (which excludes `sign_type`), OpenAPI gateway requests
+/// MUST include `sign_type` and exclude only `sign` and empty values.
+pub(crate) fn alipay_openapi_request_sign_content(
+    params: &std::collections::BTreeMap<String, String>,
+) -> String {
+    params
+        .iter()
+        .filter(|(k, v)| k.as_str() != "sign" && !v.is_empty())
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn extract_state_from_authorization_url(authorization_url: &str) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(authorization_url) {
+        if let Some((_, value)) = parsed.query_pairs().find(|(k, _)| k == "state") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
     }
-    let val: Value = serde_json::from_str(&body_str).ok()?;
-    let upstream_attempt_id = val.get("attemptId")?.as_str()?.to_string();
-    let authorization_url = val.get("authorizationUrl")?.as_str()?.to_string();
-    let state_param = authorization_url
+    authorization_url
         .split("state=")
         .nth(1)
         .and_then(|s| s.split('&').next())
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let direct_openauth_url = format!(
-        "https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?app_id=2021005193647715&scope=auth_user&redirect_uri=https%3A%2F%2Fapi.ombhrum.com%2Fapi%2Fauth%2Falipay%2Fcallback&state={}",
-        state_param
-    );
-    Some((upstream_attempt_id, direct_openauth_url, state_param))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
-async fn poll_upstream_canonical_alipay_oauth(
-    state: &AppState,
+fn extract_upstream_alipay_identity(
+    val: &Value,
     upstream_attempt_id: &str,
-) -> Option<(String, String)> {
-    if !is_cloud_bridge_enabled(state) {
-        return None;
-    }
-    let gateway_base = std::env::var("FABUSHI_CLOUD_GATEWAY_URL")
-        .unwrap_or_else(|_| "https://api.ombhrum.com".to_string());
-    let poll_url = format!(
-        "{}/api/auth/oauth/attempts/{}",
-        gateway_base.trim_end_matches('/'),
-        upstream_attempt_id
-    );
-    let (status_code, body_str) = curl_http_request("GET", &poll_url, None, 5).await?;
-    if !(200..300).contains(&status_code) {
-        return None;
-    }
-    let val: Value = serde_json::from_str(&body_str).ok()?;
-    let status = val
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if status != "completed" && status != "complete" {
-        return None;
-    }
-    let user_obj = val
-        .get("session")
+) -> (String, String) {
+    let session_obj = val.get("session");
+    let user_obj = session_obj
         .and_then(|s| s.get("user"))
         .or_else(|| val.get("user"));
+    let read_id_value = |v: &Value| -> Option<String> {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+    };
     let alipay_uid = user_obj
         .and_then(|u| {
-            u.get("alipayUserId").or_else(|| u.get("id")).and_then(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-            })
+            u.get("alipayProviderSubject")
+                .or_else(|| u.get("alipayUserId"))
+                .or_else(|| u.get("id"))
+                .or_else(|| u.get("userId"))
+                .and_then(read_id_value)
+        })
+        .or_else(|| {
+            session_obj
+                .and_then(|s| s.get("userId"))
+                .and_then(read_id_value)
         })
         .unwrap_or_else(|| {
             format!(
@@ -4771,10 +4812,294 @@ async fn poll_upstream_canonical_alipay_oauth(
                 .or_else(|| u.get("nickname"))
                 .or_else(|| u.get("username"))
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            session_obj
+                .and_then(|s| s.get("username"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
         .unwrap_or("支付宝用户")
         .to_string();
-    Some((alipay_uid, nickname))
+    (alipay_uid, nickname)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpstreamAlipayPollOutcome {
+    Pending,
+    Completed { alipay_uid: String, nickname: String },
+    Failed(String),
+    Cancelled,
+    Expired,
+    AlreadyDelivered,
+}
+
+fn alipay_attempt_poll_lock(attempt_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let registry = LOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut map = registry.lock();
+    if map.len() >= 4_096 {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    map.entry(attempt_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn store_alipay_upstream_link(
+    state: &AppState,
+    attempt_id: &str,
+    state_token: &str,
+    upstream_id: &str,
+    now_ms: i64,
+) {
+    if let Err(err) = state
+        .db
+        .save_oauth_upstream_link(attempt_id, state_token, upstream_id, now_ms)
+    {
+        tracing::warn!(
+            attempt_id = %attempt_id,
+            error = %err,
+            "Failed to persist Alipay upstream link to SQLite"
+        );
+    }
+    let mut map = state.alipay_upstream_attempts.write();
+    if map.len() >= 4_096 {
+        map.clear();
+    }
+    map.insert(attempt_id.to_string(), upstream_id.to_string());
+    map.insert(state_token.to_string(), upstream_id.to_string());
+}
+
+fn lookup_alipay_upstream_id(
+    state: &AppState,
+    attempt_id: &str,
+    state_token: &str,
+) -> Option<String> {
+    {
+        let map = state.alipay_upstream_attempts.read();
+        if let Some(found) = map.get(attempt_id).or_else(|| map.get(state_token)) {
+            return Some(found.clone());
+        }
+    }
+    if let Ok(Some(upstream_id)) = state
+        .db
+        .get_oauth_upstream_attempt_id(attempt_id, state_token)
+    {
+        let mut map = state.alipay_upstream_attempts.write();
+        if map.len() < 4_096 {
+            map.insert(attempt_id.to_string(), upstream_id.clone());
+            map.insert(state_token.to_string(), upstream_id.clone());
+        }
+        return Some(upstream_id);
+    }
+    None
+}
+
+async fn start_upstream_canonical_alipay_oauth(
+    state: &AppState,
+) -> Result<Option<(String, String, String)>, String> {
+    if !is_cloud_bridge_enabled(state) {
+        return Ok(None);
+    }
+    let gateway_base = resolve_alipay_cloud_gateway_base();
+    let app_id = resolve_alipay_app_id();
+    let redirect_uri = resolve_alipay_oauth_redirect_uri(&gateway_base);
+    let start_url = format!("{}/api/auth/oauth/start", gateway_base);
+    let payload = json!({
+        "provider": "alipay",
+        "platform": "macos",
+        "deviceId": "gpui-telegram-google-cloud"
+    });
+
+    let mut last_err = String::from("upstream Alipay OAuth start failed");
+    for attempt_no in 0..2 {
+        match curl_http_request("POST", &start_url, Some(&payload), 10).await {
+            Some((status, body_str)) if (200..300).contains(&status) => {
+                let val: Value = serde_json::from_str(&body_str)
+                    .map_err(|e| format!("invalid upstream OAuth start JSON: {e}"))?;
+                let upstream_attempt_id = val
+                    .get("attemptId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "upstream OAuth start response missing attemptId".to_string())?
+                    .to_string();
+                let authorization_url = val
+                    .get("authorizationUrl")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "upstream OAuth start response missing authorizationUrl".to_string()
+                    })?;
+                let state_param = extract_state_from_authorization_url(authorization_url)
+                    .filter(|s| s.starts_with("fbs_"))
+                    .ok_or_else(|| {
+                        "upstream OAuth start response missing canonical fbs_ state".to_string()
+                    })?;
+                let direct_openauth_url =
+                    build_alipay_openauth_url(&app_id, &state_param, &redirect_uri);
+                return Ok(Some((
+                    upstream_attempt_id,
+                    direct_openauth_url,
+                    state_param,
+                )));
+            }
+            Some((status, body_str)) => {
+                last_err = format!("upstream OAuth start returned HTTP {status}: {body_str}");
+                if status < 500 && status != 429 {
+                    break;
+                }
+            }
+            None => {
+                last_err = "upstream OAuth start transport timeout or connection error".to_string();
+            }
+        }
+        if attempt_no == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    tracing::warn!(error = %last_err, "Failed to start upstream Alipay OAuth attempt");
+    Err(last_err)
+}
+
+async fn poll_upstream_canonical_alipay_oauth(
+    state: &AppState,
+    upstream_attempt_id: &str,
+) -> UpstreamAlipayPollOutcome {
+    if !is_cloud_bridge_enabled(state) {
+        return UpstreamAlipayPollOutcome::Pending;
+    }
+    let gateway_base = resolve_alipay_cloud_gateway_base();
+    let poll_url = format!("{}/api/auth/oauth/attempts/{}", gateway_base, upstream_attempt_id);
+    let Some((status_code, body_str)) = curl_http_request("GET", &poll_url, None, 8).await else {
+        return UpstreamAlipayPollOutcome::Pending;
+    };
+    if status_code == 404 {
+        return UpstreamAlipayPollOutcome::Expired;
+    }
+    if status_code == 410 {
+        return UpstreamAlipayPollOutcome::AlreadyDelivered;
+    }
+    if !(200..300).contains(&status_code) {
+        return UpstreamAlipayPollOutcome::Pending;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body_str) else {
+        return UpstreamAlipayPollOutcome::Pending;
+    };
+    let status = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    match status {
+        "completed" | "complete" => {
+            let (alipay_uid, nickname) = extract_upstream_alipay_identity(&val, upstream_attempt_id);
+            UpstreamAlipayPollOutcome::Completed {
+                alipay_uid,
+                nickname,
+            }
+        }
+        "failed" => {
+            let msg = val
+                .get("message")
+                .or_else(|| val.get("error"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("支付宝身份验证未完成，请刷新二维码重试")
+                .to_string();
+            UpstreamAlipayPollOutcome::Failed(msg)
+        }
+        "cancelled" | "canceled" => UpstreamAlipayPollOutcome::Cancelled,
+        "expired" => UpstreamAlipayPollOutcome::Expired,
+        _ => UpstreamAlipayPollOutcome::Pending,
+    }
+}
+
+async fn sync_upstream_alipay_attempt_if_pending(
+    state: &AppState,
+    attempt: &mut crate::db::schema::OAuthAttemptRecord,
+    device_name: &str,
+) -> Option<String> {
+    if attempt.status != "pending" {
+        return None;
+    }
+    let upstream_id = lookup_alipay_upstream_id(state, &attempt.attempt_id, &attempt.state)?;
+    let poll_lock = alipay_attempt_poll_lock(&attempt.attempt_id);
+    let _guard = poll_lock.lock().await;
+
+    // Re-read attempt after acquiring per-attempt lock so concurrent polls cannot double-consume
+    // the upstream one-time session delivery (which returns HTTP 410 on the second read).
+    if let Ok(Some(fresh)) = state.db.get_oauth_attempt(&attempt.attempt_id) {
+        *attempt = fresh;
+        if attempt.status != "pending" {
+            return None;
+        }
+    }
+
+    match poll_upstream_canonical_alipay_oauth(state, &upstream_id).await {
+        UpstreamAlipayPollOutcome::Completed {
+            alipay_uid,
+            nickname,
+        } => {
+            let (user, session, token) =
+                persist_alipay_user_and_session(state, &alipay_uid, &nickname, device_name);
+            let session_json = json!({
+                "user_id": user.user_id.raw(),
+                "username": user.username,
+                "first_name": user.first_name,
+                "session_id": session.session_id,
+                "token": token,
+                "expires_at": session.expires_at,
+                "alipay_user_id": alipay_uid
+            });
+            let _ = state
+                .db
+                .complete_oauth_attempt(&attempt.attempt_id, &session_json.to_string());
+            attempt.status = "completed".into();
+            attempt.session_json = Some(session_json.to_string());
+            None
+        }
+        UpstreamAlipayPollOutcome::Failed(msg) => {
+            let _ = state
+                .db
+                .update_oauth_attempt_status_if_pending(&attempt.attempt_id, "failed");
+            attempt.status = "failed".into();
+            Some(msg)
+        }
+        UpstreamAlipayPollOutcome::Cancelled => {
+            let _ = state
+                .db
+                .update_oauth_attempt_status_if_pending(&attempt.attempt_id, "cancelled");
+            attempt.status = "cancelled".into();
+            Some("已取消支付宝授权，请重新扫码".to_string())
+        }
+        UpstreamAlipayPollOutcome::Expired => {
+            let _ = state
+                .db
+                .update_oauth_attempt_status_if_pending(&attempt.attempt_id, "expired");
+            attempt.status = "expired".into();
+            Some("二维码已过期，请刷新重试".to_string())
+        }
+        UpstreamAlipayPollOutcome::AlreadyDelivered => {
+            if let Ok(Some(fresh)) = state.db.get_oauth_attempt(&attempt.attempt_id) {
+                *attempt = fresh;
+                if attempt.status == "completed" {
+                    return None;
+                }
+            }
+            let _ = state
+                .db
+                .update_oauth_attempt_status_if_pending(&attempt.attempt_id, "expired");
+            attempt.status = "expired".into();
+            Some("登录会话已领取或已失效，请刷新二维码重试".to_string())
+        }
+        UpstreamAlipayPollOutcome::Pending => None,
+    }
 }
 
 async fn auth_alipay_start(
@@ -4787,24 +5112,29 @@ async fn auth_alipay_start(
     let now_ms = Utc::now().timestamp_millis();
     let expires_at_ms = now_ms + 600_000;
 
-    let app_id = "2021005193647715";
-    let callback_url = "https%3A%2F%2Fapi.ombhrum.com%2Fapi%2Fauth%2Falipay%2Fcallback";
-    let mut auth_url = format!(
-        "https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?app_id={}&scope=auth_user&redirect_uri={}&state={}",
-        app_id, callback_url, state_token
-    );
+    let app_id = resolve_alipay_app_id();
+    let gateway_base = resolve_alipay_cloud_gateway_base();
+    let redirect_uri = resolve_alipay_oauth_redirect_uri(&gateway_base);
+    let mut auth_url = build_alipay_openauth_url(&app_id, &state_token, &redirect_uri);
 
-    if let Some((upstream_id, upstream_url, upstream_state)) =
-        start_upstream_canonical_alipay_oauth(&state).await
-    {
-        auth_url = upstream_url;
-        state_token = upstream_state;
-        let mut map = state.alipay_upstream_attempts.write();
-        if map.len() >= 4_096 {
-            map.clear();
+    match start_upstream_canonical_alipay_oauth(&state).await {
+        Ok(Some((upstream_id, upstream_url, upstream_state))) => {
+            auth_url = upstream_url;
+            state_token = upstream_state;
+            store_alipay_upstream_link(&state, &attempt_id, &state_token, &upstream_id, now_ms);
         }
-        map.insert(attempt_id.clone(), upstream_id.clone());
-        map.insert(state_token.clone(), upstream_id);
+        Ok(None) => {}
+        Err(reason) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "alipay_upstream_unavailable",
+                    "message": "支付宝登录服务暂时不可用，请点击刷新重试",
+                    "detail": reason
+                })),
+            )
+                .into_response();
+        }
     }
 
     let attempt = crate::db::schema::OAuthAttemptRecord {
@@ -4863,45 +5193,32 @@ async fn auth_alipay_poll(
 
     let now_ms = Utc::now().timestamp_millis();
     if attempt.expires_at_ms <= now_ms && attempt.status == "pending" {
-        let _ = state.db.update_oauth_attempt_status(&attempt_id, "expired");
-        return (StatusCode::OK, Json(json!({ "status": "expired" }))).into_response();
+        let _ = state
+            .db
+            .update_oauth_attempt_status_if_pending(&attempt_id, "expired");
+        return (
+            StatusCode::OK,
+            Json(json!({ "status": "expired", "message": "二维码已过期，请刷新重试" })),
+        )
+            .into_response();
     }
 
-    if attempt.status == "pending" {
-        let maybe_upstream_id = {
-            let map = state.alipay_upstream_attempts.read();
-            map.get(&attempt_id)
-                .or_else(|| map.get(&attempt.state))
-                .cloned()
-        };
-        if let Some(upstream_id) = maybe_upstream_id {
-            if let Some((alipay_uid, nickname)) =
-                poll_upstream_canonical_alipay_oauth(&state, &upstream_id).await
-            {
-                let (user, session, token) = persist_alipay_user_and_session(
-                    &state,
-                    &alipay_uid,
-                    &nickname,
-                    "GPUI Desktop Client",
-                );
-                let session_json = json!({
-                    "user_id": user.user_id.raw(),
-                    "username": user.username,
-                    "first_name": user.first_name,
-                    "session_id": session.session_id,
-                    "token": token,
-                    "expires_at": session.expires_at
-                });
-                let _ = state
-                    .db
-                    .complete_oauth_attempt(&attempt_id, &session_json.to_string());
-                attempt.status = "completed".into();
-            }
-        }
-    }
+    let status_message =
+        sync_upstream_alipay_attempt_if_pending(&state, &mut attempt, "GPUI Desktop Client").await;
 
     if attempt.status != "completed" {
-        return (StatusCode::OK, Json(json!({ "status": attempt.status }))).into_response();
+        let mut resp = json!({ "status": attempt.status });
+        if let Some(msg) = status_message {
+            resp["message"] = Value::String(msg);
+        } else if attempt.status == "failed" {
+            resp["error"] = Value::String("alipay_auth_failed".into());
+            resp["message"] = Value::String("支付宝身份验证未完成，请刷新二维码重试".into());
+        } else if attempt.status == "cancelled" {
+            resp["message"] = Value::String("已取消支付宝授权，请重新扫码".into());
+        } else if attempt.status == "expired" {
+            resp["message"] = Value::String("二维码已过期，请刷新重试".into());
+        }
+        return (StatusCode::OK, Json(resp)).into_response();
     }
 
     match state.db.claim_oauth_attempt_session(&attempt_id, now_ms) {
@@ -4957,6 +5274,102 @@ async fn auth_alipay_poll(
     }
 }
 
+async fn exchange_alipay_auth_code_direct(auth_code: &str) -> Option<(String, String)> {
+    let private_key = alipay_env_non_empty("ALIPAY_PRIVATE_KEY")?;
+    let app_id = resolve_alipay_app_id();
+    let gateway_url = if alipay_env_non_empty("ALIPAY_USE_SANDBOX").as_deref() == Some("true") {
+        "https://openapi-sandbox.dl.alipaydev.com/gateway.do"
+    } else {
+        "https://openapi.alipay.com/gateway.do"
+    };
+
+    let shanghai_now = Utc::now() + chrono::Duration::hours(8);
+    let timestamp = shanghai_now.format("%Y-%m-%d %H:%M:%S").to_string();
+
+    let mut token_params = std::collections::BTreeMap::new();
+    token_params.insert("app_id".to_string(), app_id.clone());
+    token_params.insert("method".to_string(), "alipay.system.oauth.token".to_string());
+    token_params.insert("format".to_string(), "JSON".to_string());
+    token_params.insert("charset".to_string(), "utf-8".to_string());
+    token_params.insert("sign_type".to_string(), "RSA2".to_string());
+    token_params.insert("timestamp".to_string(), timestamp.clone());
+    token_params.insert("version".to_string(), "1.0".to_string());
+    token_params.insert("grant_type".to_string(), "authorization_code".to_string());
+    token_params.insert("code".to_string(), auth_code.to_string());
+
+    let canonical = alipay_openapi_request_sign_content(&token_params);
+    let sign = alipay_sign_rsa2(&canonical, &private_key).ok()?;
+    token_params.insert("sign".to_string(), sign);
+
+    let resp = bridge_http_client()
+        .post(gateway_url)
+        .timeout(std::time::Duration::from_secs(8))
+        .form(&token_params)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let token_resp = val.get("alipay_system_oauth_token_response")?;
+    let access_token = token_resp
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let uid = token_resp
+        .get("open_id")
+        .or_else(|| token_resp.get("user_id"))
+        .or_else(|| token_resp.get("alipay_user_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    // Best-effort profile lookup: if `alipay.user.info.share` returns a permission/partial error,
+    // gracefully retain the verified `uid` and default nickname rather than failing the login.
+    let mut nickname = "支付宝用户".to_string();
+    let mut info_params = std::collections::BTreeMap::new();
+    info_params.insert("app_id".to_string(), app_id);
+    info_params.insert("method".to_string(), "alipay.user.info.share".to_string());
+    info_params.insert("format".to_string(), "JSON".to_string());
+    info_params.insert("charset".to_string(), "utf-8".to_string());
+    info_params.insert("sign_type".to_string(), "RSA2".to_string());
+    info_params.insert("timestamp".to_string(), timestamp);
+    info_params.insert("version".to_string(), "1.0".to_string());
+    info_params.insert("auth_token".to_string(), access_token.to_string());
+    if let Ok(info_sign) =
+        alipay_sign_rsa2(&alipay_openapi_request_sign_content(&info_params), &private_key)
+    {
+        info_params.insert("sign".to_string(), info_sign);
+        if let Ok(info_resp) = bridge_http_client()
+            .post(gateway_url)
+            .timeout(std::time::Duration::from_secs(6))
+            .form(&info_params)
+            .send()
+            .await
+        {
+            if let Ok(info_val) = info_resp.json::<Value>().await {
+                if let Some(share) = info_val.get("alipay_user_info_share_response") {
+                    if share.get("code").and_then(|v| v.as_str()) == Some("10000") {
+                        if let Some(nick) = share
+                            .get("nick_name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            nickname = nick.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some((uid, nickname))
+}
+
 async fn resolve_alipay_identity_from_auth_code(
     state: &AppState,
     auth_code: &str,
@@ -4979,20 +5392,35 @@ async fn resolve_alipay_identity_from_auth_code(
         return (default_uid, default_nick);
     }
 
-    let gateway_base = std::env::var("FABUSHI_CLOUD_GATEWAY_URL")
-        .unwrap_or_else(|_| "https://api.ombhrum.com".to_string());
-    let sdk_url = format!(
-        "{}/api/auth/alipay/sdk-login",
-        gateway_base.trim_end_matches('/')
-    );
-    let payload = json!({ "authCode": auth_code });
-    if let Some((_status, body_str)) = curl_http_request("POST", &sdk_url, Some(&payload), 6).await
+    if let Some(direct_identity) = exchange_alipay_auth_code_direct(auth_code).await {
+        return direct_identity;
+    }
+
+    let gateway_base = resolve_alipay_cloud_gateway_base();
+    let sdk_url = format!("{}/api/auth/alipay/sdk-login", gateway_base);
+    // Upstream `/api/auth/alipay/sdk-login` requires `auth_code` (snake_case); send both keys
+    // for backwards/forwards compatibility across bridge deployments.
+    let payload = json!({ "auth_code": auth_code, "authCode": auth_code });
+    if let Some((_status, body_str)) = curl_http_request("POST", &sdk_url, Some(&payload), 8).await
     {
         if let Ok(val) = serde_json::from_str::<Value>(&body_str) {
             let uid = val
                 .get("user")
-                .and_then(|u| u.get("alipayUserId").and_then(|v| v.as_str()))
+                .and_then(|u| {
+                    u.get("alipayProviderSubject")
+                        .or_else(|| u.get("alipayUserId"))
+                        .and_then(|v| v.as_str())
+                })
+                .or_else(|| {
+                    val.get("alipayUser").and_then(|u| {
+                        u.get("providerSubject")
+                            .or_else(|| u.get("userId"))
+                            .and_then(|v| v.as_str())
+                    })
+                })
                 .or_else(|| val.get("alipayUserId").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let nick = val
                 .get("user")
@@ -5002,15 +5430,19 @@ async fn resolve_alipay_identity_from_auth_code(
                         .and_then(|v| v.as_str())
                 })
                 .or_else(|| {
+                    val.get("alipayUser")
+                        .and_then(|u| u.get("nickname").and_then(|v| v.as_str()))
+                })
+                .or_else(|| {
                     val.get("alipayInfo")
                         .and_then(|i| i.get("nickname"))
                         .and_then(|v| v.as_str())
                 })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             if let Some(real_uid) = uid {
-                if !real_uid.is_empty() {
-                    return (real_uid, nick.unwrap_or(default_nick));
-                }
+                return (real_uid, nick.unwrap_or(default_nick));
             }
         }
     }
@@ -5064,6 +5496,34 @@ async fn auth_alipay_callback(
             .into_response();
     }
 
+    let wants_html = body_payload.is_none()
+        && (query_params.get("format").map(|s| s.as_str()) == Some("html")
+            || headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.contains("text/html"))
+                .unwrap_or(false));
+
+    if query_params.contains_key("error") {
+        let _ = state
+            .db
+            .update_oauth_attempt_status_if_pending(&attempt.attempt_id, "cancelled");
+        if wants_html {
+            let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>已取消支付宝授权 — Fabushi 发布士</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;max-width:420px;text-align:center;box-shadow:0 20px 40px rgba(0,0,0,.4)}h1{margin:0 0 12px;font-size:22px;color:#f59e0b}p{margin:0;color:#94a3b8;line-height:1.6}</style></head><body><div class="card"><h1>已取消支付宝授权</h1><p>您已取消本次支付宝登录，请返回 Fabushi 发布士 客户端重新扫码。</p></div></body></html>"#;
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                html,
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": false, "status": "cancelled", "message": "已取消支付宝授权" })),
+        )
+            .into_response();
+    }
+
     let (alipay_user_id, nickname) =
         resolve_alipay_identity_from_auth_code(&state, &auth_code).await;
 
@@ -5082,14 +5542,6 @@ async fn auth_alipay_callback(
     let _ = state
         .db
         .complete_oauth_attempt(&attempt.attempt_id, &session_json.to_string());
-
-    let wants_html = body_payload.is_none()
-        && (query_params.get("format").map(|s| s.as_str()) == Some("html")
-            || headers
-                .get(header::ACCEPT)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.contains("text/html"))
-                .unwrap_or(false));
 
     if wants_html {
         let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>支付宝登录成功 — Fabushi 发布士</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI", sans-serif}.card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;max-width:420px;text-align:center;box-shadow:0 20px 40px rgba(0,0,0,.4)}h1{margin:0 0 12px;font-size:22px;color:#38bdf8}p{margin:0;color:#94a3b8;line-height:1.6}</style></head><body><div class="card"><h1>支付宝登录成功</h1><p>凭证已同步至 Google Cloud 服务器，正在返回 Fabushi 发布士 客户端，您可以直接关闭此网页。</p></div><script>setTimeout(()=>{try{window.close()}catch(_){}},1200);</script></body></html>"#;
@@ -5187,24 +5639,30 @@ async fn auth_alipay_login_url(
     let now_ms = Utc::now().timestamp_millis();
     let expires_at_ms = now_ms + 600_000;
 
-    let app_id = "2021005193647715";
-    let callback_url = "https%3A%2F%2Fapi.ombhrum.com%2Fapi%2Fauth%2Falipay%2Fcallback";
-    let mut auth_url = format!(
-        "https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?app_id={}&scope=auth_user&redirect_uri={}&state={}",
-        app_id, callback_url, state_token
-    );
+    let app_id = resolve_alipay_app_id();
+    let gateway_base = resolve_alipay_cloud_gateway_base();
+    let redirect_uri = resolve_alipay_oauth_redirect_uri(&gateway_base);
+    let mut auth_url = build_alipay_openauth_url(&app_id, &state_token, &redirect_uri);
 
-    if let Some((upstream_id, upstream_url, upstream_state)) =
-        start_upstream_canonical_alipay_oauth(&state).await
-    {
-        auth_url = upstream_url;
-        state_token = upstream_state;
-        let mut map = state.alipay_upstream_attempts.write();
-        if map.len() >= 4_096 {
-            map.clear();
+    match start_upstream_canonical_alipay_oauth(&state).await {
+        Ok(Some((upstream_id, upstream_url, upstream_state))) => {
+            auth_url = upstream_url;
+            state_token = upstream_state;
+            store_alipay_upstream_link(&state, &attempt_id, &state_token, &upstream_id, now_ms);
         }
-        map.insert(attempt_id.clone(), upstream_id.clone());
-        map.insert(state_token.clone(), upstream_id);
+        Ok(None) => {}
+        Err(reason) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "success": false,
+                    "error": "alipay_upstream_unavailable",
+                    "message": "支付宝登录服务暂时不可用，请点击刷新重试",
+                    "detail": reason
+                })),
+            )
+                .into_response();
+        }
     }
 
     let attempt = crate::db::schema::OAuthAttemptRecord {
@@ -5261,7 +5719,7 @@ async fn auth_alipay_cli_session(
     if attempt.expires_at_ms <= now_ms && attempt.status == "pending" {
         let _ = state
             .db
-            .update_oauth_attempt_status(&attempt.attempt_id, "expired");
+            .update_oauth_attempt_status_if_pending(&attempt.attempt_id, "expired");
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "登录状态已过期，请重新发起登录" })),
@@ -5269,48 +5727,22 @@ async fn auth_alipay_cli_session(
             .into_response();
     }
 
-    if attempt.status == "pending" {
-        let maybe_upstream_id = {
-            let map = state.alipay_upstream_attempts.read();
-            map.get(&state_token)
-                .or_else(|| map.get(&attempt.attempt_id))
-                .cloned()
-        };
-        if let Some(upstream_id) = maybe_upstream_id {
-            if let Some((alipay_uid, nickname)) =
-                poll_upstream_canonical_alipay_oauth(&state, &upstream_id).await
-            {
-                let (user, session, token) = persist_alipay_user_and_session(
-                    &state,
-                    &alipay_uid,
-                    &nickname,
-                    "GPUI Desktop CLI",
-                );
-                let session_json = json!({
-                    "user_id": user.user_id.raw(),
-                    "username": user.username,
-                    "first_name": user.first_name,
-                    "session_id": session.session_id,
-                    "token": token,
-                    "expires_at": session.expires_at,
-                    "alipay_user_id": alipay_uid
-                });
-                let _ = state
-                    .db
-                    .complete_oauth_attempt(&attempt.attempt_id, &session_json.to_string());
-                attempt.status = "completed".into();
-                attempt.session_json = Some(session_json.to_string());
-            }
-        }
-    }
+    let status_message =
+        sync_upstream_alipay_attempt_if_pending(&state, &mut attempt, "GPUI Desktop CLI").await;
 
     if attempt.status != "completed" {
+        let message = status_message.unwrap_or_else(|| match attempt.status.as_str() {
+            "failed" => "支付宝身份验证未完成，请重新扫码".to_string(),
+            "cancelled" => "已取消支付宝授权，请重新扫码".to_string(),
+            "expired" => "登录状态已过期，请重新发起登录".to_string(),
+            _ => "等待用户在浏览器中完成支付宝授权...".to_string(),
+        });
         return (
             StatusCode::OK,
             Json(json!({
                 "success": false,
-                "status": "pending",
-                "message": "等待用户在浏览器中完成支付宝授权..."
+                "status": attempt.status,
+                "message": message
             })),
         )
             .into_response();
@@ -11647,5 +12079,339 @@ mod alipay_rsa2_tests {
             .err()
             .expect("must return Err(Response) instead of panicking");
         assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn test_alipay_openauth_url_uses_direct_oauth_callback_and_state_before_redirect_uri() {
+        let _guard = AlipayEnvGuard::new(&[("FABUSHI_ALIPAY_OAUTH_REDIRECT_URI", None)]);
+        let redirect = resolve_alipay_oauth_redirect_uri("https://api.ombhrum.com/");
+        assert_eq!(redirect, "https://api.ombhrum.com/api/auth/oauth/callback");
+        assert!(!redirect.contains("/api/auth/alipay/callback"));
+        assert!(!redirect.contains("workers.dev"));
+
+        let url = build_alipay_openauth_url(
+            "2021005193647715",
+            "fbs_0123456789abcdef0123456789abcdef",
+            &redirect,
+        );
+        assert!(url.starts_with("https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?"));
+        assert!(url.contains("app_id=2021005193647715"));
+        assert!(url.contains("scope=auth_user"));
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fapi.ombhrum.com%2Fapi%2Fauth%2Foauth%2Fcallback"));
+        let state_pos = url.find("state=fbs_0123456789abcdef0123456789abcdef").unwrap();
+        let redirect_pos = url.find("redirect_uri=").unwrap();
+        assert!(
+            state_pos < redirect_pos,
+            "state must precede redirect_uri per Alipay docs: {url}"
+        );
+    }
+
+    #[test]
+    fn test_alipay_openapi_request_sign_content_includes_sign_type_and_skips_sign_and_empty() {
+        let mut params = BTreeMap::new();
+        params.insert("method".into(), "alipay.system.oauth.token".into());
+        params.insert("app_id".into(), "2021005193647715".into());
+        params.insert("sign_type".into(), "RSA2".into());
+        params.insert("sign".into(), "MUST_BE_EXCLUDED".into());
+        params.insert("empty_field".into(), "".into());
+        params.insert("charset".into(), "utf-8".into());
+        params.insert("version".into(), "1.0".into());
+
+        let sign_content = alipay_openapi_request_sign_content(&params);
+        assert_eq!(
+            sign_content,
+            "app_id=2021005193647715&charset=utf-8&method=alipay.system.oauth.token&sign_type=RSA2&version=1.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alipay_upstream_bridge_sqlite_persistence_fail_closed_and_terminal_statuses() {
+        use axum::body::to_bytes;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let start_seq = Arc::new(AtomicUsize::new(0));
+        let ok_poll_hits = Arc::new(AtomicUsize::new(0));
+        let start_seq_srv = start_seq.clone();
+        let ok_poll_hits_srv = ok_poll_hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let start_seq_srv = start_seq_srv.clone();
+                let ok_poll_hits_srv = ok_poll_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    let (status_line, body) = if first_line.starts_with("POST /api/auth/oauth/start") {
+                        match start_seq_srv.fetch_add(1, Ordering::SeqCst) {
+                            0 => (
+                                "HTTP/1.1 200 OK",
+                                r#"{"attemptId":"up_ok_1","authorizationUrl":"https://api.ombhrum.com/api/internal/auth-provider/alipay/authorize?state=fbs_0123456789abcdef0123456789abcdef"}"#,
+                            ),
+                            1 => (
+                                "HTTP/1.1 200 OK",
+                                r#"{"attemptId":"up_fail_2","authorizationUrl":"https://api.ombhrum.com/api/internal/auth-provider/alipay/authorize?state=fbs_11111111111111111111111111111111"}"#,
+                            ),
+                            2 => (
+                                "HTTP/1.1 200 OK",
+                                r#"{"attemptId":"up_cancel_3","authorizationUrl":"https://api.ombhrum.com/api/internal/auth-provider/alipay/authorize?state=fbs_22222222222222222222222222222222"}"#,
+                            ),
+                            _ => (
+                                "HTTP/1.1 502 Bad Gateway",
+                                r#"{"error":"upstream_down"}"#,
+                            ),
+                        }
+                    } else if first_line.starts_with("GET /api/auth/oauth/attempts/up_ok_1") {
+                        let hit = ok_poll_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        // Add a tiny delay on the first poll to exercise concurrent poll serialization
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        if hit == 0 {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"status":"completed","session":{"user":{"alipayProviderSubject":"2088102199990001","alipayNickname":"测试行者"}}}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 410 Gone",
+                                r#"{"error":"oauth_session_already_delivered"}"#,
+                            )
+                        }
+                    } else if first_line.starts_with("GET /api/auth/oauth/attempts/up_fail_2") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"status":"failed","message":"身份验证失败，请返回 Fabushi 重试"}"#,
+                        )
+                    } else if first_line.starts_with("GET /api/auth/oauth/attempts/up_cancel_3") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"status":"cancelled"}"#,
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", r#"{"error":"not_found"}"#)
+                    };
+
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let gateway_base = format!("http://{}", addr);
+        let _guard = AlipayEnvGuard::new(&[
+            ("GPUI_ENABLE_CLOUD_BRIDGE", Some("1")),
+            ("FABUSHI_CLOUD_GATEWAY_URL", Some(&gateway_base)),
+            ("FABUSHI_ALIPAY_OAUTH_REDIRECT_URI", None),
+        ]);
+
+        let dir = tempfile::Builder::new()
+            .prefix("gpui_alipay_bridge_")
+            .tempdir()
+            .expect("tempdir");
+        let mut cfg = ServerConfig::default();
+        cfg.database_url = format!("sqlite://{}", dir.path().join("alipay.db").display());
+        cfg.media_storage_path = dir.path().join("media").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&cfg.media_storage_path).unwrap();
+
+        let state = Arc::new(AppState::new(cfg));
+        let app = build_router_with_state(state.clone());
+
+        // Case A: Start -> evict RAM map -> concurrent polls recover link from SQLite and hit upstream once
+        let start_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/alipay/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_ok.status(), StatusCode::OK);
+        let start_ok_json: Value = serde_json::from_slice(
+            &to_bytes(start_ok.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        let attempt_ok = start_ok_json["attempt_id"].as_str().unwrap().to_string();
+        let auth_url_ok = start_ok_json["auth_url"].as_str().unwrap();
+        assert!(auth_url_ok.contains("state=fbs_0123456789abcdef0123456789abcdef"));
+        assert!(auth_url_ok.contains("api%2Fauth%2Foauth%2Fcallback"));
+        assert!(!auth_url_ok.contains("api%2Fauth%2Falipay%2Fcallback"));
+        assert!(
+            auth_url_ok.find("state=").unwrap() < auth_url_ok.find("redirect_uri=").unwrap()
+        );
+
+        // Simulate server restart / RAM map eviction — SQLite table must still resolve upstream link.
+        state.alipay_upstream_attempts.write().clear();
+
+        let poll_uri = format!("/api/v1/auth/alipay/poll/{}", attempt_ok);
+        let (p1, p2) = tokio::join!(
+            app.clone().oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&poll_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+            app.clone().oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&poll_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        let r1 = p1.unwrap();
+        let r2 = p2.unwrap();
+        assert_eq!(
+            ok_poll_hits.load(Ordering::SeqCst),
+            1,
+            "per-attempt lock must prevent concurrent polls from hitting upstream twice"
+        );
+        let statuses = [r1.status(), r2.status()];
+        assert!(
+            statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::GONE),
+            "expected one 200 OK delivery and one 410 GONE already-delivered, got: {:?}",
+            statuses
+        );
+        let winner_body = if r1.status() == StatusCode::OK {
+            to_bytes(r1.into_body(), usize::MAX).await.unwrap()
+        } else {
+            to_bytes(r2.into_body(), usize::MAX).await.unwrap()
+        };
+        let winner_json: Value = serde_json::from_slice(&winner_body).unwrap();
+        assert_eq!(winner_json["status"], "completed");
+        assert!(winner_json["token"].as_str().unwrap().len() > 10);
+
+        // Case B: Upstream returns failed -> local poll surfaces failed + message immediately
+        let start_fail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/alipay/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_fail.status(), StatusCode::OK);
+        let attempt_fail = serde_json::from_slice::<Value>(
+            &to_bytes(start_fail.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap()["attempt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let poll_fail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_fail))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_fail.status(), StatusCode::OK);
+        let poll_fail_json: Value = serde_json::from_slice(
+            &to_bytes(poll_fail.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll_fail_json["status"], "failed");
+        assert_eq!(
+            poll_fail_json["message"],
+            "身份验证失败，请返回 Fabushi 重试"
+        );
+
+        // Case C: Upstream returns cancelled -> local poll surfaces cancelled immediately
+        let start_cancel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/alipay/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_cancel.status(), StatusCode::OK);
+        let attempt_cancel = serde_json::from_slice::<Value>(
+            &to_bytes(start_cancel.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap()["attempt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let poll_cancel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_cancel))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_cancel.status(), StatusCode::OK);
+        let poll_cancel_json: Value = serde_json::from_slice(
+            &to_bytes(poll_cancel.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll_cancel_json["status"], "cancelled");
+
+        // Case D: Upstream start returns 502 -> fail closed with 503 instead of unregistered local fbs_ state
+        let start_err = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/alipay/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let start_err_json: Value = serde_json::from_slice(
+            &to_bytes(start_err.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(start_err_json["error"], "alipay_upstream_unavailable");
+
+        let login_url_err = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/alipay/login-url?platform=cli")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_url_err.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

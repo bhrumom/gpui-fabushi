@@ -310,6 +310,16 @@ CREATE TABLE IF NOT EXISTS account_oauth_attempts (
 CREATE INDEX IF NOT EXISTS idx_oauth_attempts_state ON account_oauth_attempts(state);
 "#;
 
+pub const MIGRATION_V71_ALIPAY_UPSTREAM_LINKS: &str = r#"
+CREATE TABLE IF NOT EXISTS account_oauth_upstream_links (
+    attempt_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    upstream_attempt_id TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_oauth_upstream_links_state ON account_oauth_upstream_links(state);
+"#;
+
 pub const MIGRATION_V32_DEVICE_PUSH_TOKENS: &str = r#"
 CREATE TABLE IF NOT EXISTS device_push_tokens (
     token TEXT NOT NULL,

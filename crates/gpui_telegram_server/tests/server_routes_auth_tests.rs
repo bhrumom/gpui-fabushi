@@ -933,7 +933,14 @@ async fn test_alipay_oauth_callback_flow() {
     let auth_url = json_start["auth_url"].as_str().unwrap();
 
     // Extract state parameter from auth_url
-    let state_param = auth_url.split("state=").nth(1).unwrap().to_string();
+    let state_param = auth_url
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
 
     // 2. Trigger callback with auth_code and state
     let cb_body = json!({
@@ -1767,5 +1774,100 @@ async fn test_passkey_full_lifecycle_uv_enforcement_rename_and_replay_protection
         serde_json::from_slice(&to_bytes(verify_deleted.into_body(), usize::MAX).await.unwrap())
             .unwrap();
     assert_eq!(err_deleted["error"], "unknown_credential");
+}
+
+#[tokio::test]
+async fn test_alipay_callback_error_marks_attempt_cancelled_and_renders_html() {
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = gpui_telegram_server::server::build_router_with_state(state.clone());
+
+    let start_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/alipay/start")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), StatusCode::OK);
+    let start_json: Value = serde_json::from_slice(
+        &to_bytes(start_res.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let attempt_id = start_json["attempt_id"].as_str().unwrap().to_string();
+    let auth_url = start_json["auth_url"].as_str().unwrap().to_string();
+
+    // Verify OpenAuth URL never points to /api/auth/alipay/callback or workers.dev
+    // and places state before redirect_uri.
+    assert!(
+        auth_url.contains("api%2Fauth%2Foauth%2Fcallback"),
+        "expected /api/auth/oauth/callback in auth_url, got: {auth_url}"
+    );
+    assert!(!auth_url.contains("api%2Fauth%2Falipay%2Fcallback"));
+    assert!(!auth_url.contains("workers.dev"));
+    let state_idx = auth_url.find("state=").expect("state param present");
+    let redirect_idx = auth_url
+        .find("redirect_uri=")
+        .expect("redirect_uri param present");
+    assert!(
+        state_idx < redirect_idx,
+        "state must precede redirect_uri in Alipay auth_url: {auth_url}"
+    );
+
+    let parsed = url::Url::parse(&auth_url).expect("valid auth_url");
+    let state_token = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .expect("state query param");
+
+    // Simulate user cancelling on Alipay mobile page with browser Accept: text/html
+    let cb_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/auth/alipay/callback?error=access_denied&state={}",
+                    state_token
+                ))
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_res.status(), StatusCode::OK);
+    let html = String::from_utf8_lossy(
+        &to_bytes(cb_res.into_body(), usize::MAX).await.unwrap(),
+    )
+    .into_owned();
+    assert!(
+        html.contains("已取消支付宝授权"),
+        "expected cancelled HTML copy, got: {html}"
+    );
+
+    // Polling must immediately observe cancelled instead of hanging in pending
+    let poll_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_res.status(), StatusCode::OK);
+    let poll_json: Value = serde_json::from_slice(
+        &to_bytes(poll_res.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(poll_json["status"], "cancelled");
 }
 

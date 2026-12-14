@@ -762,6 +762,8 @@ function initFabushiOAuthLoginPage() {
       alipayGen: "正在生成支付宝二维码...",
       alipayConfirmed: "支付宝扫码成功，正在完成 OAuth 授权绑定...",
       alipayExpired: "二维码已过期，请点击下方刷新",
+      alipayFailed: "支付宝登录未完成，请点击下方刷新重试",
+      alipayCancelled: "已取消支付宝授权，请点击下方刷新重试",
       alipayErr: "获取支付宝二维码失败，请重试",
       alipayOpen: "在浏览器打开支付宝授权",
       alipayRefresh: "刷新二维码",
@@ -796,6 +798,8 @@ function initFabushiOAuthLoginPage() {
       alipayGen: "Generating Alipay QR...",
       alipayConfirmed: "Alipay verified! Linking OAuth session...",
       alipayExpired: "QR code expired — click Refresh below",
+      alipayFailed: "Alipay sign-in did not complete — click Refresh below",
+      alipayCancelled: "Alipay authorization was cancelled — click Refresh below",
       alipayErr: "Failed to load Alipay QR. Please retry.",
       alipayOpen: "Open Alipay Authorization in Browser",
       alipayRefresh: "Refresh QR Code",
@@ -1079,7 +1083,14 @@ function initFabushiOAuthLoginPage() {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      if (!resp.ok) {
+        let errMsg = "";
+        try {
+          const ej = await resp.json();
+          errMsg = (ej && (ej.message || ej.error)) || "";
+        } catch (_) {}
+        throw new Error(errMsg || "HTTP " + resp.status);
+      }
       const data = await resp.json();
       const payload = data.qr_payload || data.auth_url || "";
       if (!payload || !data.attempt_id) throw new Error("Missing Alipay QR payload");
@@ -1105,12 +1116,21 @@ function initFabushiOAuthLoginPage() {
             if (!ok) showError("Alipay OAuth bridge failed. Please try password login.");
           } else if (pj.status === "expired") {
             stopAlipayPoll();
-            if (alipayStatus) alipayStatus.textContent = tr("alipayExpired");
+            if (alipayStatus) alipayStatus.textContent = pj.message || tr("alipayExpired");
+          } else if (pj.status === "cancelled" || pj.status === "canceled") {
+            stopAlipayPoll();
+            if (alipayStatus) alipayStatus.textContent = pj.message || tr("alipayCancelled");
+          } else if (pj.status === "failed") {
+            stopAlipayPoll();
+            if (alipayStatus) alipayStatus.textContent = pj.message || tr("alipayFailed");
           }
         } catch (_) {}
       }, 1500);
-    } catch (_) {
-      if (alipayStatus) alipayStatus.textContent = tr("alipayErr");
+    } catch (err) {
+      if (alipayStatus) {
+        const msg = err && err.message && !/^HTTP \d+$/.test(err.message) ? err.message : "";
+        alipayStatus.textContent = msg || tr("alipayErr");
+      }
     }
   }
   if (alipayRefreshBtn) {

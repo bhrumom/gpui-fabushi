@@ -156,6 +156,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             70,
             crate::db::moments_store::MIGRATION_V70_MOMENTS_PROACTIVE_BUTLER,
         ),
+        (
+            71,
+            crate::db::schema::MIGRATION_V71_ALIPAY_UPSTREAM_LINKS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

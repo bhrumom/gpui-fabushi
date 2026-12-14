@@ -494,8 +494,11 @@ impl LiveComputerUseCoordinator {
         target: StreamTargetKind,
         frame: WindowStreamFrameDto,
     ) -> usize {
+        let node_str = node_id.into();
+        self.trajectories
+            .note_scope_frame(bound_chat_id, &node_str, &frame.payload_b64);
         self.stream_events
-            .emit_frame_updated(session_id, bound_chat_id, node_id, target, frame)
+            .emit_frame_updated(session_id, bound_chat_id, node_str, target, frame)
     }
 
     /// Emits `AgentCursorMoved` whenever the Agent executes a pointer or semantic CUA action.

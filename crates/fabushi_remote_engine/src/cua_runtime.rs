@@ -1064,7 +1064,9 @@ impl FabushiCuaRuntime {
     ) -> EngineResult<TargetedActionResult> {
         let capture_thumbs = self.trajectory.capture_thumbnails_enabled();
         let before_frame = if capture_thumbs {
-            self.capture_trajectory_thumbnail_frame(&req.target)
+            self.window_streams
+                .find_fresh_frame_for_target(&req.target, 350)
+                .or_else(|| self.capture_trajectory_thumbnail_frame(&req.target))
         } else {
             None
         };
@@ -1077,10 +1079,14 @@ impl FabushiCuaRuntime {
             }
         };
         let duration_ms = started.elapsed().as_millis() as u64;
-        let after_frame = if capture_thumbs {
-            self.capture_trajectory_thumbnail_frame(&req.target)
+        let (after_frame, after_frame_b64) = if capture_thumbs {
+            if let Some(ref post_url) = result.post_frame_data_url {
+                (None, Some(post_url.clone()))
+            } else {
+                (self.capture_trajectory_thumbnail_frame(&req.target), None)
+            }
         } else {
-            None
+            (None, result.post_frame_data_url.clone())
         };
 
         let traj_id = req
@@ -1089,7 +1095,7 @@ impl FabushiCuaRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
-        let (cursor_x, cursor_y) = self.resolve_recorded_cursor_coords(req);
+        let (cursor_x, cursor_y, cursor_nx, cursor_ny) = self.resolve_recorded_cursor_coords(req);
         let target_summary = format_action_target_summary(req, &result);
         if self
             .trajectory
@@ -1101,11 +1107,13 @@ impl FabushiCuaRuntime {
                     target_summary,
                     cursor_x,
                     cursor_y,
+                    cursor_nx,
+                    cursor_ny,
                     delivery_mode: result.delivered_mode,
                     before_frame,
                     after_frame,
                     before_frame_b64: None,
-                    after_frame_b64: None,
+                    after_frame_b64,
                     verify_passed: None,
                     verify_summary: None,
                     duration_ms,
@@ -1123,16 +1131,20 @@ impl FabushiCuaRuntime {
         target: &ActionTarget,
     ) -> Option<crate::capture::CapturedFrame> {
         match target {
-            ActionTarget::Window { window_id, .. } => self
-                .capture
-                .capture_window_by_id(
-                    *window_id,
-                    0,
-                    None,
-                    Some(480),
-                    CaptureFormat::Jpeg { quality: 68 },
-                )
-                .ok(),
+            ActionTarget::Window { window_id, .. } => {
+                if *window_id == 0 {
+                    return None;
+                }
+                self.capture
+                    .capture_window_by_id(
+                        *window_id,
+                        0,
+                        None,
+                        Some(480),
+                        CaptureFormat::Jpeg { quality: 68 },
+                    )
+                    .ok()
+            }
             ActionTarget::Desktop { display_id } => {
                 let idx = display_id.parse::<u32>().unwrap_or(0);
                 self.capture
@@ -1150,7 +1162,7 @@ impl FabushiCuaRuntime {
     fn resolve_recorded_cursor_coords(
         &self,
         req: &TargetedActionRequest,
-    ) -> (Option<i32>, Option<i32>) {
+    ) -> (Option<i32>, Option<i32>, Option<f32>, Option<f32>) {
         if let Some(sid) = req
             .session_id
             .as_deref()
@@ -1163,10 +1175,34 @@ impl FabushiCuaRuntime {
                 .into_iter()
                 .find(|c| c.session_id == sid)
             {
-                return (Some(entry.x), Some(entry.y));
+                let (nx, ny) = if entry.nx > 0.0 || entry.ny > 0.0 {
+                    (Some(entry.nx.clamp(0.0, 1.0)), Some(entry.ny.clamp(0.0, 1.0)))
+                } else if let Some([bx, by, bw, bh]) = entry.target_window_bounds {
+                    if bw > 0 && bh > 0 {
+                        let rel_x = if entry.x > bw && entry.x >= bx {
+                            entry.x - bx
+                        } else {
+                            entry.x
+                        };
+                        let rel_y = if entry.y > bh && entry.y >= by {
+                            entry.y - by
+                        } else {
+                            entry.y
+                        };
+                        (
+                            Some((rel_x as f32 / bw as f32).clamp(0.0, 1.0)),
+                            Some((rel_y as f32 / bh as f32).clamp(0.0, 1.0)),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                return (Some(entry.x), Some(entry.y), nx, ny);
             }
         }
-        (req.x, req.y)
+        (req.x, req.y, None, None)
     }
 
     async fn execute_targeted_action_inner(

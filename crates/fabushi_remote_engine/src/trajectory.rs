@@ -48,7 +48,7 @@ impl Default for TrajectoryRecorderConfig {
             max_steps_per_trajectory: DEFAULT_MAX_STEPS_PER_TRAJECTORY,
             thumbnail_max_dim: DEFAULT_THUMBNAIL_MAX_DIM,
             thumbnail_max_bytes: DEFAULT_THUMBNAIL_MAX_BYTES,
-            capture_thumbnails: false,
+            capture_thumbnails: true,
         }
     }
 }
@@ -75,6 +75,10 @@ pub struct RecordStepInput {
     pub target_summary: String,
     pub cursor_x: Option<i32>,
     pub cursor_y: Option<i32>,
+    /// Optional normalized `[0.0, 1.0]` cursor position within the captured target frame so
+    /// click markers land accurately even after downscaling Retina captures into thumbnails.
+    pub cursor_nx: Option<f32>,
+    pub cursor_ny: Option<f32>,
     pub delivery_mode: InputDeliveryMode,
     pub before_frame: Option<CapturedFrame>,
     pub after_frame: Option<CapturedFrame>,
@@ -545,19 +549,53 @@ fn decode_captured_frame_to_rgba(frame: &CapturedFrame) -> Option<RgbaImage> {
     Some(img.to_rgba8())
 }
 
-fn clamp_preencoded_b64(raw: Option<String>, max_raw_bytes: usize) -> Option<String> {
+fn decode_b64_image_to_rgba(raw: &str) -> Option<RgbaImage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = trimmed
+        .strip_prefix("data:image/")
+        .and_then(|rest| rest.split_once(',').map(|(_, b)| b.trim()))
+        .unwrap_or(trimmed);
+    if clean.is_empty() || clean.len() > 12 * 1024 * 1024 {
+        return None;
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(clean)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(clean))
+        .ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    Some(img.to_rgba8())
+}
+
+fn clamp_preencoded_b64(
+    raw: Option<String>,
+    max_dim: u32,
+    max_raw_bytes: usize,
+) -> Option<String> {
     let s = raw?;
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let clean = trimmed
+        .strip_prefix("data:image/")
+        .and_then(|rest| rest.split_once(',').map(|(_, b)| b.trim()))
+        .unwrap_or(trimmed);
+    if clean.is_empty() {
+        return None;
+    }
     // Base64 expands raw bytes by ~4/3; cap strictly so caller cannot inject unbounded strings.
     let max_b64_chars = (max_raw_bytes.saturating_mul(4) / 3).saturating_add(16);
-    if trimmed.len() <= max_b64_chars {
-        Some(trimmed.to_string())
-    } else {
-        None
+    if clean.len() <= max_b64_chars {
+        return Some(clean.to_string());
     }
+    // Oversized valid screenshot (e.g. full-res post_frame_data_url): downscale & re-encode cleanly
+    // instead of silently dropping the replay frame.
+    let rgba = decode_b64_image_to_rgba(clean)?;
+    encode_bounded_rgba_thumbnail_b64(&rgba, max_dim, max_raw_bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -767,19 +805,51 @@ impl TrajectoryRecorder {
             .and_then(|f| {
                 encode_bounded_thumbnail_b64(f, cfg.thumbnail_max_dim, cfg.thumbnail_max_bytes)
             })
-            .or_else(|| clamp_preencoded_b64(input.before_frame_b64, cfg.thumbnail_max_bytes));
+            .or_else(|| {
+                clamp_preencoded_b64(
+                    input.before_frame_b64.clone(),
+                    cfg.thumbnail_max_dim,
+                    cfg.thumbnail_max_bytes,
+                )
+            });
         let after_b64 = input
             .after_frame
             .as_ref()
             .and_then(|f| {
                 encode_bounded_thumbnail_b64(f, cfg.thumbnail_max_dim, cfg.thumbnail_max_bytes)
             })
-            .or_else(|| clamp_preencoded_b64(input.after_frame_b64, cfg.thumbnail_max_bytes));
+            .or_else(|| {
+                clamp_preencoded_b64(
+                    input.after_frame_b64.clone(),
+                    cfg.thumbnail_max_dim,
+                    cfg.thumbnail_max_bytes,
+                )
+            });
         let click_marker_b64 = if is_click_trajectory_action(&action_name) {
-            if let (Some(frame), Some(cx), Some(cy)) =
-                (input.before_frame.as_ref(), input.cursor_x, input.cursor_y)
-            {
-                decode_captured_frame_to_rgba(frame).and_then(|rgba| {
+            let base_rgba = input
+                .before_frame
+                .as_ref()
+                .and_then(decode_captured_frame_to_rgba)
+                .or_else(|| before_b64.as_deref().and_then(decode_b64_image_to_rgba))
+                .or_else(|| input.after_frame.as_ref().and_then(decode_captured_frame_to_rgba))
+                .or_else(|| after_b64.as_deref().and_then(decode_b64_image_to_rgba));
+            if let Some(rgba) = base_rgba {
+                let marker_xy = match (input.cursor_nx, input.cursor_ny) {
+                    (Some(nx), Some(ny))
+                        if nx.is_finite()
+                            && ny.is_finite()
+                            && (0.0..=1.0).contains(&nx)
+                            && (0.0..=1.0).contains(&ny)
+                            && (nx > 0.0 || ny > 0.0) =>
+                    {
+                        Some((
+                            (nx * rgba.width().saturating_sub(1) as f32).round() as i32,
+                            (ny * rgba.height().saturating_sub(1) as f32).round() as i32,
+                        ))
+                    }
+                    _ => input.cursor_x.zip(input.cursor_y),
+                };
+                marker_xy.and_then(|(cx, cy)| {
                     let marked = render_click_marker_rgba(&rgba, cx, cy);
                     encode_bounded_rgba_thumbnail_b64(
                         &marked,

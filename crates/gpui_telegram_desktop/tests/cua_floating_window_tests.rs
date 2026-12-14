@@ -1074,3 +1074,142 @@ fn cua_raw_bgra8_owned_zero_copy_render_image_validation() {
     assert!(img.is_some());
 }
 
+#[test]
+fn cua_trajectory_replay_state_playback_merging_and_no_stuck_connecting() {
+    use gpui_telegram_desktop::views::app_shell::shell_floating_cua::{
+        FLOATING_CUA_REPLAY_H, FLOATING_CUA_REPLAY_W, merge_cua_trajectories,
+    };
+
+    assert!(FLOATING_CUA_REPLAY_W >= 400.0);
+    assert!(FLOATING_CUA_REPLAY_H >= 320.0);
+
+    let before_png = sample_png_base64(32, 24);
+    let marker_png = sample_png_base64(32, 24);
+    let after_png = sample_png_base64(32, 24);
+
+    // 1. Coordinator trajectory without thumbnails merged with local engine trajectory WITH thumbnails
+    //    must preserve coordinator metadata while hydrating real frame payloads.
+    let coord_traj = CuaTrajectoryDto {
+        trajectory_id: "coord-chat-88".to_string(),
+        chat_id: Some(88),
+        node_id: "local:desktop".to_string(),
+        title: "QuickTime Replay".to_string(),
+        started_at_ms: 1_765_000_000_000,
+        ended_at_ms: Some(1_765_000_002_000),
+        steps: vec![TrajectoryStepDto {
+            step_index: 0,
+            timestamp_ms: 1_765_000_001_000,
+            action_name: "click".to_string(),
+            target_summary: "Window #20683".to_string(),
+            cursor_x: Some(120),
+            cursor_y: Some(80),
+            delivery_mode: InputDeliveryMode::Background,
+            before_frame_b64: None,
+            click_marker_frame_b64: None,
+            after_frame_b64: None,
+            verify_passed: Some(true),
+            verify_summary: Some("校验通过".to_string()),
+            duration_ms: 666,
+        }],
+        ffmpeg_render_available: false,
+    };
+    let engine_traj = CuaTrajectoryDto {
+        trajectory_id: "engine-sess-1".to_string(),
+        chat_id: None,
+        node_id: "local".to_string(),
+        title: "Local CUA".to_string(),
+        started_at_ms: 1_765_000_000_500,
+        ended_at_ms: None,
+        steps: vec![TrajectoryStepDto {
+            step_index: 0,
+            timestamp_ms: 1_765_000_001_100,
+            action_name: "click".to_string(),
+            target_summary: "window:20683".to_string(),
+            cursor_x: Some(120),
+            cursor_y: Some(80),
+            delivery_mode: InputDeliveryMode::Background,
+            before_frame_b64: Some(before_png.clone()),
+            click_marker_frame_b64: Some(marker_png.clone()),
+            after_frame_b64: Some(after_png.clone()),
+            verify_passed: Some(true),
+            verify_summary: None,
+            duration_ms: 666,
+        }],
+        ffmpeg_render_available: true,
+    };
+    let merged = merge_cua_trajectories(Some(coord_traj), Some(engine_traj))
+        .expect("merged trajectory must be Some");
+    assert_eq!(merged.trajectory_id, "coord-chat-88");
+    assert_eq!(merged.chat_id, Some(88));
+    assert!(merged.ffmpeg_render_available);
+    assert_eq!(merged.steps[0].verify_summary.as_deref(), Some("校验通过"));
+    assert_eq!(
+        merged.steps[0].before_frame_b64.as_deref(),
+        Some(before_png.as_str())
+    );
+    assert_eq!(
+        merged.steps[0].click_marker_frame_b64.as_deref(),
+        Some(marker_png.as_str())
+    );
+    assert_eq!(
+        merged.steps[0].after_frame_b64.as_deref(),
+        Some(after_png.as_str())
+    );
+
+    // 2. Dedicated Trajectory Replay window MUST NEVER start in `Connecting`, MUST open timeline
+    //    immediately, and MUST decode `replay_cached_frame` right away.
+    let mut replay_state = FloatingComputerStreamState::new_trajectory_replay(merged.clone());
+    assert!(replay_state.is_replay_only);
+    assert!(replay_state.timeline_open);
+    assert!(
+        !matches!(replay_state.status, FloatingCuaConnectionStatus::Connecting),
+        "replay-only window must never show stuck Connecting status"
+    );
+    assert!(
+        replay_state.replay_cached_frame.is_some(),
+        "replay_cached_frame must decode immediately from trajectory thumbnails"
+    );
+    assert_eq!(replay_state.replay_cached_dims, (32, 24));
+    assert_eq!(replay_state.resolved_replay_frame_view(), Some(0));
+
+    // Cycling frame view walks After (0) -> ClickMarker (1) -> Before (2) -> After (0).
+    replay_state.cycle_timeline_frame_view();
+    assert_eq!(replay_state.timeline_frame_view, 1);
+    assert_eq!(replay_state.resolved_replay_frame_view(), Some(1));
+    assert!(replay_state.replay_cached_frame.is_some());
+    replay_state.cycle_timeline_frame_view();
+    assert_eq!(replay_state.timeline_frame_view, 2);
+    assert_eq!(replay_state.resolved_replay_frame_view(), Some(2));
+    assert!(!replay_state.timeline_show_after);
+    replay_state.cycle_timeline_frame_view();
+    assert_eq!(replay_state.timeline_frame_view, 0);
+
+    // 3. Single-step trajectory playback animates Before (2) -> ClickMarker (1) -> After (0) -> stops.
+    assert!(replay_state.prepare_replay_playback_start());
+    assert!(replay_state.timeline_playing);
+    assert_eq!(replay_state.timeline_frame_view, 2);
+    assert!(replay_state.advance_replay_playback_tick());
+    assert_eq!(replay_state.timeline_frame_view, 1);
+    assert!(replay_state.advance_replay_playback_tick());
+    assert_eq!(replay_state.timeline_frame_view, 0);
+    assert!(!replay_state.advance_replay_playback_tick());
+    assert!(!replay_state.timeline_playing);
+
+    // 4. Multi-step trajectory playback rewinds from final step to step 0 and steps through cleanly.
+    let mut multi = merged;
+    let mut step2 = multi.steps[0].clone();
+    step2.step_index = 1;
+    step2.action_name = "type".to_string();
+    multi.steps.push(step2);
+    replay_state.set_trajectory(multi);
+    replay_state.scrub_step(1);
+    assert_eq!(replay_state.timeline_selected_step, Some(1));
+    assert!(replay_state.prepare_replay_playback_start());
+    assert_eq!(replay_state.timeline_selected_step, Some(0));
+    assert!(replay_state.advance_replay_playback_tick());
+    assert_eq!(replay_state.timeline_selected_step, Some(1));
+    assert!(!replay_state.advance_replay_playback_tick());
+    assert!(!replay_state.timeline_playing);
+}
+
+

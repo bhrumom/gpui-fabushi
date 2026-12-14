@@ -1306,3 +1306,213 @@ fn window_stream_60fps_tuning_and_target_idle_clears_on_fresh_frame_after_dedup(
         "target_idle must clear immediately when live frames resume"
     );
 }
+
+struct NotFoundCaptureBackend;
+
+impl ScreenCaptureBackend for NotFoundCaptureBackend {
+    fn list_displays(&self) -> EngineResult<Vec<DisplayInfoDto>> {
+        Ok(vec![])
+    }
+
+    fn capture_display(&self, _idx: u32, _fmt: CaptureFormat) -> EngineResult<CapturedFrame> {
+        Err(RemoteEngineError::NotFound(
+            "target display closed".to_string(),
+        ))
+    }
+
+    fn capture_rgba(&self, _idx: u32) -> EngineResult<Option<RgbaImage>> {
+        Err(RemoteEngineError::NotFound(
+            "target display closed".to_string(),
+        ))
+    }
+
+    fn capture_window_rgba(&self, window_id: u64) -> EngineResult<Option<RgbaImage>> {
+        Err(RemoteEngineError::NotFound(format!(
+            "window #{window_id} no longer exists"
+        )))
+    }
+}
+
+#[tokio::test]
+async fn trajectory_default_captures_thumbnails_and_downscales_oversized_data_urls() {
+    init_headless();
+    reset_headless_fixture_state();
+
+    assert!(
+        TrajectoryRecorderConfig::default().capture_thumbnails,
+        "TrajectoryRecorderConfig::default() must enable capture_thumbnails so production replay has real frames"
+    );
+
+    // Without calling set_capture_thumbnails(true), FabushiCuaRuntime::headless() must still
+    // automatically capture before_frame_b64, after_frame_b64, and click_marker_frame_b64.
+    let runtime = FabushiCuaRuntime::headless();
+    let windows = runtime.list_windows(None).unwrap();
+    let target = &windows[0];
+    let sess = make_agent_session("cua-default-thumb-1");
+    let _ = runtime.control_hub().register_session(sess);
+
+    runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some("cua-default-thumb-1".to_string()),
+            expected_override_epoch: Some(0),
+            target: ActionTarget::Window {
+                pid: target.pid,
+                window_id: target.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "click".to_string(),
+            x: Some(120),
+            y: Some(80),
+            ..Default::default()
+        })
+        .await
+        .expect("targeted click action succeeds");
+
+    let traj = runtime
+        .trajectory()
+        .get_trajectory("cua-default-thumb-1")
+        .expect("trajectory recorded automatically");
+    assert_eq!(traj.steps.len(), 1);
+    let step = &traj.steps[0];
+    let before = step
+        .before_frame_b64
+        .as_deref()
+        .expect("default runtime must record before_frame_b64");
+    let after = step
+        .after_frame_b64
+        .as_deref()
+        .expect("default runtime must record after_frame_b64");
+    let marker = step
+        .click_marker_frame_b64
+        .as_deref()
+        .expect("default runtime click must render click_marker_frame_b64");
+    assert!(!before.is_empty() && !before.starts_with("data:"));
+    assert!(!after.is_empty() && !after.starts_with("data:"));
+    assert!(!marker.is_empty() && !marker.starts_with("data:"));
+
+    // Oversized data:image/png;base64,... pre-encoded screenshot must be downscaled cleanly instead of dropped!
+    let recorder = TrajectoryRecorder::with_config(TrajectoryRecorderConfig {
+        max_trajectories: 4,
+        max_steps_per_trajectory: 8,
+        thumbnail_max_dim: 240,
+        thumbnail_max_bytes: 24 * 1024,
+        capture_thumbnails: true,
+    });
+    recorder
+        .start_trajectory("traj-downscale", Some(9), "local", "Downscale test")
+        .unwrap();
+    let mut big_img = RgbaImage::new(640, 480);
+    for (x, y, px) in big_img.enumerate_pixels_mut() {
+        *px = Rgba([
+            ((x * 13 + y * 7) % 256) as u8,
+            ((x * 5 + y * 19) % 256) as u8,
+            ((x ^ y) % 256) as u8,
+            255,
+        ]);
+    }
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(big_img)
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+    let raw_png = png_bytes.into_inner();
+    assert!(
+        raw_png.len() > 24 * 1024,
+        "test fixture PNG should exceed thumbnail_max_bytes (got {})",
+        raw_png.len()
+    );
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw_png)
+    );
+    let rec_step = recorder
+        .record_step(
+            "traj-downscale",
+            RecordStepInput {
+                action_name: "click".to_string(),
+                target_summary: "canvas".to_string(),
+                cursor_x: Some(320),
+                cursor_y: Some(240),
+                cursor_nx: Some(0.5),
+                cursor_ny: Some(0.5),
+                after_frame_b64: Some(data_url),
+                duration_ms: 55,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let clamped = rec_step
+        .after_frame_b64
+        .as_deref()
+        .expect("oversized valid PNG data URL must be downscaled, not dropped");
+    assert!(!clamped.starts_with("data:"));
+    assert!(clamped.len() <= (24 * 1024 * 4) / 3 + 32);
+    assert!(
+        rec_step.click_marker_frame_b64.is_some(),
+        "click_marker_frame_b64 should be generated from pre-encoded frame fallback"
+    );
+}
+
+#[tokio::test]
+async fn window_stream_pump_closes_with_reason_and_wakes_subscribers_on_terminal_error() {
+    init_headless();
+    let presence = Arc::new(CursorPresenceHub::new());
+
+    // 1. PermissionDenied immediately marks session closed with permission_denied=true and wakes subscriber.
+    let perm_capture = Arc::new(ScreenCaptureEngine::with_backend(Arc::new(
+        PermissionDeniedCaptureBackend,
+    )));
+    let perm_hub = WindowStreamHub::new(perm_capture, presence.clone());
+    let perm_session = perm_hub
+        .open_session_with_id(
+            "perm-denied-stream",
+            WindowStreamConfig::for_window(900, 20683, "QuickTime Player", "Movie"),
+        )
+        .unwrap();
+    let mut perm_rx = perm_session.subscribe_latest();
+    let perm_handle = perm_session.spawn_background_pump();
+    tokio::time::timeout(std::time::Duration::from_secs(2), perm_rx.changed())
+        .await
+        .expect("subscriber must wake promptly on permission denied")
+        .expect("watch channel remains readable");
+    let _ = perm_handle.await;
+    let perm_m = perm_session.metrics();
+    assert!(perm_m.closed);
+    assert!(perm_m.permission_denied);
+    assert!(
+        perm_m
+            .close_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Screen Recording")),
+        "unexpected close_reason: {:?}",
+        perm_m.close_reason
+    );
+
+    // 2. NotFound (closed window #20683) immediately marks session closed with permission_denied=false.
+    let nf_capture = Arc::new(ScreenCaptureEngine::with_backend(Arc::new(
+        NotFoundCaptureBackend,
+    )));
+    let nf_hub = WindowStreamHub::new(nf_capture, presence);
+    let nf_session = nf_hub
+        .open_session_with_id(
+            "not-found-stream",
+            WindowStreamConfig::for_window(900, 20683, "QuickTime Player", "Movie"),
+        )
+        .unwrap();
+    let mut nf_rx = nf_session.subscribe_latest();
+    let nf_handle = nf_session.spawn_background_pump();
+    tokio::time::timeout(std::time::Duration::from_secs(2), nf_rx.changed())
+        .await
+        .expect("subscriber must wake promptly on window NotFound")
+        .expect("watch channel remains readable");
+    let _ = nf_handle.await;
+    let nf_m = nf_session.metrics();
+    assert!(nf_m.closed);
+    assert!(!nf_m.permission_denied);
+    assert!(
+        nf_m.close_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("20683")),
+        "unexpected close_reason: {:?}",
+        nf_m.close_reason
+    );
+}

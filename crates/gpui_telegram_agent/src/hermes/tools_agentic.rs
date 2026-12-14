@@ -3082,7 +3082,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                                     cursor_y: y,
                                     delivery_mode: delivery,
                                     before_frame_b64: None,
-                                    after_frame_b64: out.frame_data_url.clone(),
+                                    after_frame_b64: effective_frame_url.map(ToString::to_string),
                                     click_marker_frame_b64: None,
                                     verify_passed: Some(out.ok),
                                     verify_summary: (!out.ok && !out.stderr.trim().is_empty())
@@ -3317,7 +3317,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                                     cursor_y: cy,
                                     delivery_mode: InputDeliveryMode::Auto,
                                     before_frame_b64: None,
-                                    after_frame_b64: out.frame_data_url.clone(),
+                                    after_frame_b64: eff_url.map(ToString::to_string),
                                     click_marker_frame_b64: None,
                                     verify_passed: Some(out.ok),
                                     verify_summary: (!out.ok && !out.stderr.trim().is_empty())
@@ -4023,7 +4023,11 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
                         cursor_y: y,
                         delivery_mode: InputDeliveryMode::Auto,
                         before_frame_b64: None,
-                        after_frame_b64: out.frame_data_url.clone(),
+                        after_frame_b64: out
+                            .frame_data_url
+                            .as_deref()
+                            .or(stdout_url.as_deref())
+                            .map(ToString::to_string),
                         click_marker_frame_b64: None,
                         verify_passed: Some(out.ok),
                         verify_summary: (!out.ok && !out.stderr.trim().is_empty())
@@ -5684,7 +5688,7 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
                             cursor_y: step.y,
                             delivery_mode: planned.delivery,
                             before_frame_b64: None,
-                            after_frame_b64: out.frame_data_url.clone(),
+                            after_frame_b64: frame_url.map(ToString::to_string),
                             click_marker_frame_b64: None,
                             verify_passed: Some(out.ok),
                             verify_summary: (!out.ok && !out.stderr.trim().is_empty())

@@ -23,8 +23,7 @@ use crate::views::app_shell::shell_floating_tabs::{
     FloatingTabContent, TabDragGhostView, TabDragPayload,
 };
 use crate::views::computer_workbench::remote_viewer::cursors::{
-    decode_frame_payload_to_render_image, filter_cursors_for_cua_viewport,
-    render_agent_cursors_overlay_layer,
+    filter_cursors_for_cua_viewport, render_agent_cursors_overlay_layer,
 };
 use crate::views::computer_workbench::remote_viewer::geometry::{
     ViewportFitMode, compute_rendered_image_rect,
@@ -54,17 +53,26 @@ impl AppShell {
         let ob = pal.openbot_palette();
         let is_zh = lang.starts_with("zh");
         let is_interactive = state.is_interactive();
+        let is_replay_only = state.is_replay_only;
+        let is_replay_mode = state.timeline_open;
         let is_checkpoint = matches!(
             state.status,
             FloatingCuaConnectionStatus::HumanCheckpoint { .. }
         );
-        let is_local_window = matches!(state.source, FloatingCuaSourceKind::LocalWindow { .. });
-        let source_color = state.source.badge_color_hex();
+        let is_local_window =
+            !is_replay_only && matches!(state.source, FloatingCuaSourceKind::LocalWindow { .. });
+        let source_color = if is_replay_only {
+            pal.accent
+        } else {
+            state.source.badge_color_hex()
+        };
         let title = state.display_title(is_zh);
         let next_interactive = !is_interactive;
         let next_paused = !state.paused;
 
-        let status_dot_col = if is_checkpoint || state.paused {
+        let status_dot_col = if is_replay_mode {
+            pal.accent
+        } else if is_checkpoint || state.paused {
             0xF59E0B
         } else if is_interactive {
             0x22C55E
@@ -79,7 +87,16 @@ impl AppShell {
             source_color
         };
 
-        let fps_chip = if state.target_idle {
+        let fps_chip = if is_replay_mode {
+            Some(
+                if state.timeline_playing {
+                    tr_str(lang, "回放中", "Playing")
+                } else {
+                    tr_str(lang, "回放", "Replay")
+                }
+                .to_string(),
+            )
+        } else if state.target_idle {
             Some(tr_str(lang, "静止", "Idle").to_string())
         } else if state.fps_estimate >= 0.5 {
             Some(format!("{:.0}fps", state.fps_estimate))
@@ -150,10 +167,18 @@ impl AppShell {
                                 .px(px(4.0))
                                 .py(px(0.5))
                                 .rounded(px(4.0))
-                                .bg(rgba(0xFFFFFF12))
+                                .bg(if is_replay_mode {
+                                    TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.24)
+                                } else {
+                                    rgba(0xFFFFFF12)
+                                })
                                 .text_size(px(8.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.text_muted())
+                                .text_color(if is_replay_mode {
+                                    ob.accent()
+                                } else {
+                                    ob.text_muted()
+                                })
                                 .child(chip),
                         )
                     }),
@@ -164,101 +189,103 @@ impl AppShell {
                     .flex()
                     .items_center()
                     .gap(px(2.5))
-                    .child(
-                        div()
-                            .id(("cua-float-mode-btn", idx))
-                            .cursor_pointer()
-                            .px(px(5.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(if is_interactive {
-                                rgb(0x16A34A)
-                            } else {
-                                rgb(pal.accent)
-                            })
-                            .hover(|s| s.opacity(0.9))
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.set_floating_cua_interactive_mode(
-                                        &wid_mode,
-                                        next_interactive,
-                                        cx,
-                                    );
+                    .when(!is_replay_only, |row| {
+                        row.child(
+                            div()
+                                .id(("cua-float-mode-btn", idx))
+                                .cursor_pointer()
+                                .px(px(5.5))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if is_interactive {
+                                    rgb(0x16A34A)
+                                } else {
+                                    rgb(pal.accent)
+                                })
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_floating_cua_interactive_mode(
+                                            &wid_mode,
+                                            next_interactive,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if is_interactive {
+                                    tr_str(lang, "交还", "Back")
+                                } else {
+                                    tr_str(lang, "接管", "Take")
                                 }),
-                            )
-                            .child(if is_interactive {
-                                tr_str(lang, "交还", "Back")
-                            } else {
-                                tr_str(lang, "接管", "Take")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-pause-btn", idx))
-                            .cursor_pointer()
-                            .px(px(4.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(if state.paused {
-                                rgb(0xF59E0B)
-                            } else {
-                                rgba(0xFFFFFF12)
-                            })
-                            .hover(|s| s.opacity(0.9))
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if state.paused {
-                                rgb(0x0B1120).into()
-                            } else {
-                                ob.text_secondary()
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.set_floating_cua_paused(&wid_pause, next_paused, cx);
+                        )
+                        .child(
+                            div()
+                                .id(("cua-float-pause-btn", idx))
+                                .cursor_pointer()
+                                .px(px(4.5))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if state.paused {
+                                    rgb(0xF59E0B)
+                                } else {
+                                    rgba(0xFFFFFF12)
+                                })
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if state.paused {
+                                    rgb(0x0B1120).into()
+                                } else {
+                                    ob.text_secondary()
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_floating_cua_paused(&wid_pause, next_paused, cx);
+                                    }),
+                                )
+                                .child(if state.paused {
+                                    tr_str(lang, "继续", "Run")
+                                } else {
+                                    tr_str(lang, "暂停", "Pause")
                                 }),
-                            )
-                            .child(if state.paused {
-                                tr_str(lang, "继续", "Run")
-                            } else {
-                                tr_str(lang, "暂停", "Pause")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("cua-float-stop-btn", idx))
-                            .cursor_pointer()
-                            .px(px(4.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(0xDC2626))
-                            .hover(|s| s.opacity(0.9))
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let cid = this
-                                        .floating_tabs
-                                        .windows
-                                        .iter()
-                                        .find(|w| w.id == wid_stop)
-                                        .map(|w| w.bound_chat_id)
-                                        .or_else(|| this.stage.read(cx).active_chat_id)
-                                        .unwrap_or(0);
-                                    this.stop_floating_cua_agent_turn(cid, &wid_stop, cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "停止", "Stop")),
-                    )
+                        )
+                        .child(
+                            div()
+                                .id(("cua-float-stop-btn", idx))
+                                .cursor_pointer()
+                                .px(px(4.5))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(0xDC2626))
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let cid = this
+                                            .floating_tabs
+                                            .windows
+                                            .iter()
+                                            .find(|w| w.id == wid_stop)
+                                            .map(|w| w.bound_chat_id)
+                                            .or_else(|| this.stage.read(cx).active_chat_id)
+                                            .unwrap_or(0);
+                                        this.stop_floating_cua_agent_turn(cid, &wid_stop, cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "停止", "Stop")),
+                        )
+                    })
                     .when(is_local_window, |row| {
                         row.child(
                             div()
@@ -282,27 +309,29 @@ impl AppShell {
                                 .child(tr_str(lang, "原窗", "App")),
                         )
                     })
-                    .child(
-                        div()
-                            .id(("cua-float-pip-btn", idx))
-                            .cursor_pointer()
-                            .px(px(4.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(rgba(0xFFFFFF10))
-                            .hover(|s| s.bg(ob.bg_control_hover()))
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_secondary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_cua_system_pip_for_window(&wid_pip, cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "置顶", "PiP")),
-                    )
+                    .when(!is_replay_only, |row| {
+                        row.child(
+                            div()
+                                .id(("cua-float-pip-btn", idx))
+                                .cursor_pointer()
+                                .px(px(4.5))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(rgba(0xFFFFFF10))
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_secondary())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_cua_system_pip_for_window(&wid_pip, cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "置顶", "PiP")),
+                        )
+                    })
                     .child(
                         div()
                             .id(("chat-floating-win-collapse", idx))
@@ -460,7 +489,324 @@ impl AppShell {
         .absolute()
         .inset_0();
 
-        let media_layer: AnyElement = if let Some(ref frame) = state.latest_frame {
+        let traj_steps = state.trajectory.as_ref().map(|t| t.steps.len()).unwrap_or(0);
+        let wid_open_replay_placeholder = win_id.clone();
+        let wid_exit_replay = win_id.clone();
+        let wid_toggle_play_overlay = win_id.clone();
+
+        let media_layer: AnyElement = if state.timeline_open {
+            let total_steps = traj_steps;
+            let sel_idx = state
+                .timeline_selected_step
+                .unwrap_or_else(|| total_steps.saturating_sub(1))
+                .min(total_steps.saturating_sub(1));
+            let selected_step = state.selected_trajectory_step();
+            let effective_view = state
+                .resolved_replay_frame_view()
+                .unwrap_or(state.timeline_frame_view);
+            let view_label = match effective_view {
+                1 => tr_str(lang, "点击标点", "Click Marker"),
+                2 => tr_str(lang, "执行前画面", "Before"),
+                _ => tr_str(lang, "执行后画面", "After"),
+            };
+
+            let replay_content: AnyElement = if let Some(ref replay_frame) = state.replay_cached_frame {
+                let (rw, rh) = state.replay_cached_dims;
+                let replay_rect = state
+                    .viewport_bounds
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .map(|b| {
+                        compute_rendered_image_rect(
+                            f32::from(b.size.width),
+                            f32::from(b.size.height),
+                            rw.max(1) as f32,
+                            rh.max(1) as f32,
+                            ViewportFitMode::Fit,
+                        )
+                    });
+                let click_marker_pos = if effective_view != 1 {
+                    selected_step
+                        .and_then(|st| st.cursor_x.zip(st.cursor_y))
+                        .zip(replay_rect)
+                        .map(|((cx_px, cy_px), rect)| {
+                            let (ref_w, ref_h) = match state.target_logical_bounds {
+                                Some([_, _, bw, bh]) if bw > 0 && bh > 0 => (bw as f32, bh as f32),
+                                _ => (rw.max(1) as f32, rh.max(1) as f32),
+                            };
+                            let (ox, oy) = match state.target_logical_bounds {
+                                Some([bx, by, bw, bh])
+                                    if bw > 0 && bh > 0 && cx_px > bw && cx_px >= bx && cy_px >= by =>
+                                {
+                                    (bx, by)
+                                }
+                                _ => (0, 0),
+                            };
+                            let nx = ((cx_px - ox) as f32 / ref_w.max(1.0)).clamp(0.0, 1.0);
+                            let ny = ((cy_px - oy) as f32 / ref_h.max(1.0)).clamp(0.0, 1.0);
+                            (rect.x + nx * rect.width, rect.y + ny * rect.height)
+                        })
+                } else {
+                    None
+                };
+
+                div()
+                    .relative()
+                    .size_full()
+                    .bg(rgb(0x050811))
+                    .child(
+                        img(ImageSource::Render(Arc::clone(replay_frame)))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .when_some(click_marker_pos, |vp, (mx, my)| {
+                        vp.child(
+                            div()
+                                .absolute()
+                                .left(px((mx - 10.0).max(0.0)))
+                                .top(px((my - 10.0).max(0.0)))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0xEF444438))
+                                .border_2()
+                                .border_color(rgb(0xEF4444))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(5.0))
+                                        .rounded(px(999.0))
+                                        .bg(rgb(0xFFFFFF)),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            } else if let Some(step) = selected_step {
+                let (verify_lbl, verify_col) = match step.verify_passed {
+                    Some(true) => (tr_str(lang, "校验通过", "Verified"), 0x22C55E),
+                    Some(false) => (tr_str(lang, "校验失败", "Failed"), 0xEF4444),
+                    None => (tr_str(lang, "未校验", "Unverified"), 0x94A3B8),
+                };
+                let cursor_txt = match (step.cursor_x, step.cursor_y) {
+                    (Some(x), Some(y)) => format!(" · @({x},{y})"),
+                    _ => String::new(),
+                };
+                let detail_line = step
+                    .verify_summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&step.target_summary)
+                    .to_string();
+                div()
+                    .size_full()
+                    .bg(rgb(0x070B14))
+                    .p(px(14.0))
+                    .pt(px(30.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.25))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ob.accent())
+                                    .child(format!("#{}/{}", sel_idx + 1, total_steps)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xF8FAFC))
+                                    .child(format!(
+                                        "{}{} ({}ms)",
+                                        step.action_name, cursor_txt, step.duration_ms
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(verify_col, 0.22))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(verify_col))
+                                    .child(verify_lbl),
+                            ),
+                    )
+                    .when(!detail_line.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .max_w(px(320.0))
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xCBD5E1))
+                                .child(detail_line),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_w(px(320.0))
+                            .text_size(px(9.5))
+                            .text_color(rgb(0x64748B))
+                            .child(tr_str(
+                                lang,
+                                "此步骤未捕获到窗口截图（仅记录了动作轨迹元数据）",
+                                "No window screenshot captured for this step (action metadata recorded)",
+                            )),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .bg(rgb(0x070B14))
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .child(tg_icon(IconName::ComputerDesktop, 22.0, pal.accent))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF1F5F9))
+                            .child(tr_str(lang, "暂无可回放轨迹步骤", "No Trajectory Steps Yet")),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(280.0))
+                            .text_size(px(9.5))
+                            .text_color(rgb(0x94A3B8))
+                            .child(tr_str(
+                                lang,
+                                "助手执行桌面 GUI 动作后将自动记录每步前后画面",
+                                "Before/after screenshots will appear here once the assistant runs GUI actions",
+                            )),
+                    )
+                    .into_any_element()
+            };
+
+            div()
+                .relative()
+                .size_full()
+                .child(replay_content)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.0))
+                        .left(px(6.0))
+                        .right(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(("cua-replay-hud-pill", idx))
+                                .cursor_pointer()
+                                .px(px(6.5))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0x090E1AD9))
+                                .border_1()
+                                .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                    pal.accent, 0.55,
+                                ))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_floating_cua_timeline_playback(
+                                            &wid_toggle_play_overlay,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(999.0))
+                                        .bg(if state.timeline_playing {
+                                            rgb(0x22C55E)
+                                        } else {
+                                            rgb(pal.accent)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xF8FAFC))
+                                        .child(if total_steps > 0 {
+                                            format!(
+                                                "{} {}/{} · {}",
+                                                if state.timeline_playing {
+                                                    tr_str(lang, "回放中", "Playing")
+                                                } else {
+                                                    tr_str(lang, "轨迹回放", "Replay")
+                                                },
+                                                sel_idx + 1,
+                                                total_steps,
+                                                view_label
+                                            )
+                                        } else {
+                                            tr_str(lang, "轨迹回放", "Replay").to_string()
+                                        }),
+                                ),
+                        )
+                        .when(!state.is_replay_only, |bar| {
+                            bar.child(
+                                div()
+                                    .id(("cua-replay-exit-live", idx))
+                                    .cursor_pointer()
+                                    .px(px(6.5))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0x090E1AD9))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF26))
+                                    .hover(|s| s.bg(rgba(0x1E293BE6)))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xE2E8F0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_floating_cua_timeline_open(
+                                                &wid_exit_replay,
+                                                false,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "返回实时", "Live")),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else if let Some(ref frame) = state.latest_frame {
             img(ImageSource::Render(Arc::clone(frame)))
                 .size_full()
                 .object_fit(ObjectFit::Contain)
@@ -498,7 +844,7 @@ impl AppShell {
                     0xF59E0B,
                 ),
                 FloatingCuaConnectionStatus::Closed(reason) => (
-                    tr_str(lang, "窗口流已关闭", "Stream Closed").to_string(),
+                    tr_str(lang, "目标窗口流已结束", "Window Stream Ended").to_string(),
                     reason.clone(),
                     0x64748B,
                 ),
@@ -527,6 +873,39 @@ impl AppShell {
                         .text_color(rgb(0x94A3B8))
                         .child(detail),
                 )
+                .when(traj_steps > 0, |box_el| {
+                    box_el.child(
+                        div()
+                            .id(("cua-placeholder-open-replay", idx))
+                            .cursor_pointer()
+                            .mt(px(4.0))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.25))
+                            .border_1()
+                            .border_color(rgb(pal.accent))
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF8FAFC))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_floating_cua_timeline_open(
+                                        &wid_open_replay_placeholder,
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(format!(
+                                "{} ({traj_steps})",
+                                tr_str(lang, "查看轨迹回放", "Open Trajectory Replay")
+                            )),
+                    )
+                })
                 .when(is_sandbox, |box_el| {
                     box_el.child(
                         div()
@@ -549,17 +928,22 @@ impl AppShell {
                 .into_any_element()
         };
 
-        // Suppress redundant local human takeover ghost cursors during Interactive takeover so
-        // the user sees only their native zero-latency OS mouse pointer!
-        let visible_cursors = filter_cursors_for_cua_viewport(&state.agent_cursors, is_interactive);
-        let cursor_layer = render_agent_cursors_overlay_layer(
-            &visible_cursors,
-            frame_rect,
-            pal,
-            lang,
-            "cua-float-cursor",
-            true,
-        );
+        // Suppress redundant local human takeover ghost cursors during Interactive takeover and
+        // hide live cursors while inspecting Trajectory Replay.
+        let cursor_layer = if state.timeline_open {
+            None
+        } else {
+            let visible_cursors =
+                filter_cursors_for_cua_viewport(&state.agent_cursors, is_interactive);
+            render_agent_cursors_overlay_layer(
+                &visible_cursors,
+                frame_rect,
+                pal,
+                lang,
+                "cua-float-cursor",
+                true,
+            )
+        };
 
         let wid_down_l = win_id.clone();
         let wid_down_r = win_id.clone();
@@ -594,6 +978,14 @@ impl AppShell {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    let in_replay = this
+                        .floating_tabs
+                        .cua_stream_state(&wid_down_l)
+                        .is_some_and(|s| s.timeline_open || s.is_replay_only);
+                    if in_replay {
+                        this.toggle_floating_cua_timeline_playback(&wid_down_l, cx);
+                        return;
+                    }
                     let interactive_now = this
                         .floating_tabs
                         .cua_stream_state(&wid_down_l)
@@ -635,7 +1027,7 @@ impl AppShell {
                     let Some(coords) = this
                         .floating_tabs
                         .cua_stream_state_mut(&wid_down_r)
-                        .filter(|s| s.is_interactive())
+                        .filter(|s| s.is_interactive() && !s.timeline_open && !s.is_replay_only)
                         .map(|s| {
                             s.active_mouse_button = Some(MouseButton::Right);
                             s.map_pointer_coords(ev.position)
@@ -665,7 +1057,7 @@ impl AppShell {
                     let Some(coords) = this
                         .floating_tabs
                         .cua_stream_state_mut(&wid_down_m)
-                        .filter(|s| s.is_interactive())
+                        .filter(|s| s.is_interactive() && !s.timeline_open && !s.is_replay_only)
                         .map(|s| {
                             s.active_mouse_button = Some(MouseButton::Middle);
                             s.map_pointer_coords(ev.position)
@@ -698,7 +1090,7 @@ impl AppShell {
                             if s.active_mouse_button == Some(MouseButton::Left) {
                                 s.active_mouse_button = None;
                             }
-                            if !s.is_interactive() {
+                            if !s.is_interactive() || s.timeline_open || s.is_replay_only {
                                 return None;
                             }
                             Some(s.map_pointer_coords(ev.position))
@@ -730,7 +1122,7 @@ impl AppShell {
                             if s.active_mouse_button == Some(MouseButton::Right) {
                                 s.active_mouse_button = None;
                             }
-                            if !s.is_interactive() {
+                            if !s.is_interactive() || s.timeline_open || s.is_replay_only {
                                 return None;
                             }
                             Some(s.map_pointer_coords(ev.position))
@@ -762,7 +1154,7 @@ impl AppShell {
                             if s.active_mouse_button == Some(MouseButton::Middle) {
                                 s.active_mouse_button = None;
                             }
-                            if !s.is_interactive() {
+                            if !s.is_interactive() || s.timeline_open || s.is_replay_only {
                                 return None;
                             }
                             Some(s.map_pointer_coords(ev.position))
@@ -789,7 +1181,7 @@ impl AppShell {
                     .floating_tabs
                     .cua_stream_state_mut(&wid_move)
                     .and_then(|s| {
-                        if !s.is_interactive() {
+                        if !s.is_interactive() || s.timeline_open || s.is_replay_only {
                             return None;
                         }
                         let now = Instant::now();
@@ -831,7 +1223,7 @@ impl AppShell {
                 let Some(coords) = this
                     .floating_tabs
                     .cua_stream_state(&wid_scroll)
-                    .filter(|s| s.is_interactive())
+                    .filter(|s| s.is_interactive() && !s.timeline_open && !s.is_replay_only)
                     .map(|s| s.map_pointer_coords(ev.position))
                 else {
                     return;
@@ -861,8 +1253,20 @@ impl AppShell {
         let wid_launch = win_id.clone();
         let wid_tp = win_id.clone();
         let wid_wb = win_id;
-        let traj_steps = state.trajectory.as_ref().map(|t| t.steps.len()).unwrap_or(0);
-        let status_label = if is_interactive {
+        let next_timeline_open = !state.timeline_open;
+        let status_label = if state.timeline_open {
+            state
+                .selected_trajectory_step()
+                .map(|st| {
+                    format!(
+                        "#{} · {} ({}ms)",
+                        st.step_index + 1,
+                        st.action_name.trim(),
+                        st.duration_ms
+                    )
+                })
+                .unwrap_or_else(|| tr_str(lang, "轨迹回放", "Trajectory Replay").to_string())
+        } else if is_interactive {
             chord_hint.to_string()
         } else {
             state.active_step_label.clone().unwrap_or_else(|| {
@@ -901,17 +1305,32 @@ impl AppShell {
                             .px(px(4.0))
                             .py(px(0.5))
                             .rounded(px(4.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(source_color, 0.20))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                if state.is_replay_only {
+                                    pal.accent
+                                } else {
+                                    source_color
+                                },
+                                0.20,
+                            ))
                             .text_size(px(8.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(source_color))
-                            .child(source_badge),
+                            .text_color(rgb(if state.is_replay_only {
+                                pal.accent
+                            } else {
+                                source_color
+                            }))
+                            .child(if state.is_replay_only {
+                                tr_str(lang, "轨迹回放", "Replay")
+                            } else {
+                                source_badge
+                            }),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_size(px(8.5))
-                            .text_color(if is_interactive {
+                            .text_color(if is_interactive && !state.timeline_open {
                                 rgb(0xFDE68A).into()
                             } else {
                                 ob.text_muted()
@@ -982,38 +1401,11 @@ impl AppShell {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let active_cid = this.stage.read(cx).active_chat_id;
-                                    let coord_traj = active_cid.and_then(|cid| {
-                                        this.ensure_fabushi_harness()
-                                            .computer_use_coordinator()
-                                            .list_chat_trajectories(cid)
-                                            .into_iter()
-                                            .next()
-                                    });
-                                    let engine_traj = gpui_telegram_client::net::api_computers::shared_remote_engine()
-                                        .cua_runtime
-                                        .list_trajectories()
-                                        .into_iter()
-                                        .last();
-                                    let cached_traj = coord_traj
-                                        .or_else(|| {
-                                            active_cid.and_then(|cid| {
-                                                this.cua_runtime
-                                                    .latest_trajectory_for_chat(cid)
-                                                    .cloned()
-                                            })
-                                        })
-                                        .or(engine_traj);
-                                    if let Some(s) = this.floating_tabs.cua_stream_state_mut(&wid_tl)
-                                    {
-                                        s.timeline_open = !s.timeline_open;
-                                        if s.timeline_open {
-                                            if let Some(t) = cached_traj {
-                                                s.set_trajectory(t);
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
+                                    this.set_floating_cua_timeline_open(
+                                        &wid_tl,
+                                        next_timeline_open,
+                                        cx,
+                                    );
                                 }),
                             )
                             .child(if traj_steps > 0 {
@@ -1342,6 +1734,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ob = pal.openbot_palette();
+        let wid_play = window_id.to_string();
         let wid_prev = window_id.to_string();
         let wid_next = window_id.to_string();
         let wid_ba = window_id.to_string();
@@ -1349,18 +1742,18 @@ impl AppShell {
 
         let Some(traj) = state.trajectory.as_ref() else {
             return div()
-                .h(px(76.0))
+                .h(px(64.0))
                 .w_full()
                 .flex_shrink_0()
                 .px(px(10.0))
-                .py(px(8.0))
+                .py(px(6.0))
                 .bg(ob.bg_surface())
                 .border_t_1()
                 .border_color(ob.border_hairline())
                 .flex()
                 .flex_col()
                 .justify_center()
-                .gap(px(3.0))
+                .gap(px(2.0))
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -1388,31 +1781,11 @@ impl AppShell {
             .min(total.saturating_sub(1));
         let selected_step = traj.steps.get(sel_idx);
         let frame_view = state.timeline_frame_view;
+        let is_playing = state.timeline_playing;
         let has_click_marker = selected_step
             .and_then(|st| st.click_marker_frame_b64.as_deref())
             .is_some_and(|s| !s.trim().is_empty());
         let ffmpeg_ok = traj.ffmpeg_render_available;
-
-        let step_preview_img = selected_step.and_then(|st| {
-            let b64 = match frame_view {
-                1 => st
-                    .click_marker_frame_b64
-                    .as_deref()
-                    .or(st.after_frame_b64.as_deref())
-                    .or(st.before_frame_b64.as_deref()),
-                2 => st
-                    .before_frame_b64
-                    .as_deref()
-                    .or(st.click_marker_frame_b64.as_deref())
-                    .or(st.after_frame_b64.as_deref()),
-                _ => st
-                    .after_frame_b64
-                    .as_deref()
-                    .or(st.click_marker_frame_b64.as_deref())
-                    .or(st.before_frame_b64.as_deref()),
-            }?;
-            decode_frame_payload_to_render_image("png", b64, 0, 0)
-        });
 
         let mut step_chips = div()
             .flex_1()
@@ -1454,6 +1827,7 @@ impl AppShell {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
+                            this.stop_floating_cua_timeline_playback(&wid_chip);
                             if let Some(s) = this.floating_tabs.cua_stream_state_mut(&wid_chip) {
                                 s.scrub_step(s_i);
                             }
@@ -1480,7 +1854,7 @@ impl AppShell {
             .border_color(ob.border_hairline())
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(4.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -1527,12 +1901,11 @@ impl AppShell {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.stop_floating_cua_timeline_playback(&wid_ba);
                                             if let Some(s) =
                                                 this.floating_tabs.cua_stream_state_mut(&wid_ba)
                                             {
-                                                s.timeline_frame_view =
-                                                    (s.timeline_frame_view + 1) % 3;
-                                                s.timeline_show_after = s.timeline_frame_view != 2;
+                                                s.cycle_timeline_frame_view();
                                             }
                                             cx.notify();
                                         }),
@@ -1583,6 +1956,45 @@ impl AppShell {
                     .gap(px(4.0))
                     .child(
                         div()
+                            .id(("cua-tl-play-btn", idx))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(6.5))
+                            .py(px(2.0))
+                            .rounded(px(4.5))
+                            .bg(if is_playing {
+                                rgba(0xF59E0B33)
+                            } else {
+                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.26)
+                            })
+                            .border_1()
+                            .border_color(if is_playing {
+                                rgb(0xF59E0B).into()
+                            } else {
+                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.55)
+                            })
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_playing {
+                                rgb(0xFDE68A).into()
+                            } else {
+                                ob.text_primary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_floating_cua_timeline_playback(&wid_play, cx);
+                                }),
+                            )
+                            .child(if is_playing {
+                                tr_str(lang, "⏸ 暂停", "⏸ Pause")
+                            } else {
+                                tr_str(lang, "▶ 播放", "▶ Play")
+                            }),
+                    )
+                    .child(
+                        div()
                             .id(("cua-tl-prev", idx))
                             .cursor_pointer()
                             .px(px(5.0))
@@ -1595,6 +2007,7 @@ impl AppShell {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.stop_floating_cua_timeline_playback(&wid_prev);
                                     if let Some(s) =
                                         this.floating_tabs.cua_stream_state_mut(&wid_prev)
                                     {
@@ -1620,6 +2033,7 @@ impl AppShell {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.stop_floating_cua_timeline_playback(&wid_next);
                                     if let Some(s) =
                                         this.floating_tabs.cua_stream_state_mut(&wid_next)
                                     {
@@ -1638,106 +2052,63 @@ impl AppShell {
                     None => (tr_str(lang, "未校验", "Unverified"), 0x64748B),
                 };
                 let cursor_txt = match (step.cursor_x, step.cursor_y) {
-                    (Some(x), Some(y)) => format!("@({x},{y})"),
+                    (Some(x), Some(y)) => format!(" @({x},{y})"),
                     _ => String::new(),
                 };
+                let summary_txt = step
+                    .verify_summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&step.target_summary)
+                    .to_string();
                 col.child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .when_some(step_preview_img, |row, (img_arc, iw, ih)| {
-                            let thumb_w = 88.0_f32;
-                            let thumb_h = 54.0_f32;
-                            let marker = step.cursor_x.zip(step.cursor_y).map(|(cx_px, cy_px)| {
-                                let nx = (cx_px as f32 / iw.max(1) as f32).clamp(0.0, 1.0);
-                                let ny = (cy_px as f32 / ih.max(1) as f32).clamp(0.0, 1.0);
-                                (nx * thumb_w, ny * thumb_h)
-                            });
-                            row.child(
-                                div()
-                                    .relative()
-                                    .w(px(thumb_w))
-                                    .h(px(thumb_h))
-                                    .flex_shrink_0()
-                                    .rounded(px(5.0))
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(ob.border_hairline())
-                                    .bg(rgb(0x050811))
-                                    .child(
-                                        img(ImageSource::Render(img_arc))
-                                            .size_full()
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                    .when_some(marker, |t, (mx, my)| {
-                                        t.child(
-                                            div()
-                                                .absolute()
-                                                .left(px((mx - 4.0).max(0.0)))
-                                                .top(px((my - 4.0).max(0.0)))
-                                                .w(px(8.0))
-                                                .h(px(8.0))
-                                                .rounded(px(999.0))
-                                                .bg(rgb(pal.accent))
-                                                .border_1()
-                                                .border_color(rgb(0xFFFFFF)),
-                                        )
-                                    }),
-                            )
-                        })
+                        .flex_col()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.0))
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(ob.text_primary())
-                                                .child(format!(
-                                                    "{} {} ({}ms)",
-                                                    step.action_name, cursor_txt, step.duration_ms
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(4.5))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(TdesktopThemePalette::rgba_with_alpha(
-                                                    verify_col, 0.22,
-                                                ))
-                                                .text_size(px(9.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(verify_col))
-                                                .child(verify_lbl),
-                                        ),
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(format!(
+                                            "{}{} ({}ms)",
+                                            step.action_name, cursor_txt, step.duration_ms
+                                        )),
                                 )
                                 .child(
                                     div()
-                                        .truncate()
-                                        .text_size(px(9.5))
-                                        .text_color(ob.text_muted())
-                                        .child(
-                                            step.verify_summary
-                                                .as_deref()
-                                                .filter(|s| !s.trim().is_empty())
-                                                .unwrap_or(&step.target_summary)
-                                                .to_string(),
-                                        ),
+                                        .flex_shrink_0()
+                                        .px(px(4.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(
+                                            verify_col, 0.22,
+                                        ))
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(verify_col))
+                                        .child(verify_lbl),
                                 ),
-                        ),
+                        )
+                        .when(!summary_txt.trim().is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(9.5))
+                                    .text_color(ob.text_muted())
+                                    .child(summary_txt),
+                            )
+                        }),
                 )
             })
             .when_some(state.ffmpeg_export_status.clone(), |col, status| {
@@ -2186,13 +2557,19 @@ impl AppShell {
             .rev()
             .find_map(|fw| {
                 if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                    let is_zh = lang.starts_with("zh");
+                    let (badge, badge_col) = if s.is_replay_only {
+                        (tr_str(lang, "轨迹回放", "Replay"), pal.accent)
+                    } else {
+                        (s.source.badge_label(is_zh), s.source.badge_color_hex())
+                    };
                     Some((
                         fw.id.clone(),
                         fw.collapsed,
                         s.pip_open,
-                        s.display_title(lang.starts_with("zh")),
-                        s.source.badge_label(lang.starts_with("zh")),
-                        s.source.badge_color_hex(),
+                        s.display_title(is_zh),
+                        badge,
+                        badge_col,
                         s.timeline_open,
                         s.trajectory.as_ref().map(|t| t.steps.len()).unwrap_or(0),
                     ))
@@ -2205,14 +2582,26 @@ impl AppShell {
             .latest_trajectory_for_chat(chat_id)
             .map(|t| t.steps.len())
             .unwrap_or(0);
-        if active_cua.is_none() && cached_traj_steps == 0 {
+        let coord_traj_steps = self
+            .fabushi_harness
+            .as_ref()
+            .and_then(|h| {
+                h.computer_use_coordinator()
+                    .list_chat_trajectories(chat_id)
+                    .into_iter()
+                    .next()
+            })
+            .map(|t| t.steps.len())
+            .unwrap_or(0);
+        let best_traj_steps = cached_traj_steps.max(coord_traj_steps);
+        if active_cua.is_none() && best_traj_steps == 0 {
             return None;
         }
         let ob = pal.openbot_palette();
         let (win_id_opt, collapsed, pip_open, label, badge, badge_col, tl_open, steps) =
             match active_cua {
                 Some((wid, col, pip, title, b, c, tl, st)) => {
-                    (Some(wid), col, pip, title, b, c, tl, st.max(cached_traj_steps))
+                    (Some(wid), col, pip, title, b, c, tl, st.max(best_traj_steps))
                 }
                 None => (
                     None,
@@ -2222,7 +2611,7 @@ impl AppShell {
                     tr_str(lang, "轨迹", "Replay"),
                     pal.accent,
                     false,
-                    cached_traj_steps,
+                    best_traj_steps,
                 ),
             };
         let wid_focus = win_id_opt.clone();
@@ -2349,10 +2738,6 @@ impl AppShell {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        let traj = this
-                                            .cua_runtime
-                                            .latest_trajectory_for_chat(chat_id)
-                                            .cloned();
                                         if let Some(ref wid) = wid_tl {
                                             if this
                                                 .floating_tabs
@@ -2361,40 +2746,20 @@ impl AppShell {
                                             {
                                                 this.dock_cua_pip_back_to_chat(wid, cx);
                                             }
-                                            if let Some(fw) = this
+                                            let (currently_open, is_replay_only) = this
                                                 .floating_tabs
-                                                .windows
-                                                .iter_mut()
-                                                .find(|w| w.id == *wid)
-                                            {
-                                                fw.collapsed = false;
-                                                if let FloatingTabContent::ComputerWindowStream(
-                                                    ref mut s,
-                                                ) = fw.content
-                                                {
-                                                    s.timeline_open = !s.timeline_open;
-                                                    if s.timeline_open && s.trajectory.is_none() {
-                                                        if let Some(t) = traj {
-                                                            s.set_trajectory(t);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            this.floating_tabs.bring_to_front(wid);
-                                        } else if let Some(t) = traj {
-                                            let mut st = FloatingComputerStreamState::new_local_window(
-                                                0,
-                                                0,
-                                                t.title.clone(),
-                                                String::new(),
-                                            );
-                                            st.timeline_open = true;
-                                            st.set_trajectory(t);
-                                            this.floating_tabs
-                                                .add_cua_window_bottom_right(chat_id, st);
-                                            this.sync_floating_counts_to_sidebar(cx);
+                                                .cua_stream_state(wid)
+                                                .map(|s| (s.timeline_open, s.is_replay_only))
+                                                .unwrap_or((false, false));
+                                            let next_open = if is_replay_only {
+                                                true
+                                            } else {
+                                                !currently_open
+                                            };
+                                            this.set_floating_cua_timeline_open(wid, next_open, cx);
+                                        } else {
+                                            this.open_chat_trajectory_replay_window(chat_id, cx);
                                         }
-                                        cx.notify();
                                     }),
                                 )
                                 .child(if steps > 0 {

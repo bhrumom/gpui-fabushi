@@ -57,12 +57,128 @@ pub const FLOATING_CUA_DEFAULT_H: f32 = 220.0;
 /// Auto-expanded comfortable interactive takeover width/height when entering Take Over mode.
 pub const FLOATING_CUA_INTERACTIVE_W: f32 = 440.0;
 pub const FLOATING_CUA_INTERACTIVE_H: f32 = 308.0;
+/// Auto-expanded comfortable replay width/height when opening the Trajectory Replay drawer so
+/// the main replay viewport and timeline controls are both cleanly visible without clipping.
+pub const FLOATING_CUA_REPLAY_W: f32 = 420.0;
+pub const FLOATING_CUA_REPLAY_H: f32 = 340.0;
 /// Extra vertical reserve at the bottom of the chat column so the floating window sits cleanly
 /// above the chat composer without covering the send button.
 const FLOATING_CUA_COMPOSER_CLEARANCE_PX: f32 = 96.0;
 const MAX_CACHED_TRAJECTORIES_PER_CHAT: usize = 16;
 const MAX_DISCRETE_INPUT_QUEUE: usize = 64;
 const INTERACTIVE_INPUT_BURST_MS: u64 = 1_200;
+
+fn non_empty_frame(opt: &Option<String>) -> bool {
+    opt.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn step_has_any_frame(step: &TrajectoryStepDto) -> bool {
+    non_empty_frame(&step.after_frame_b64)
+        || non_empty_frame(&step.click_marker_frame_b64)
+        || non_empty_frame(&step.before_frame_b64)
+}
+
+fn normalize_action_match_key(action: &str) -> String {
+    let low = action.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "left_click" | "click_at" | "tap" => "click".to_string(),
+        "type_string" | "type_text" | "set_value" => "type".to_string(),
+        "key_press" | "press_key" => "key".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Merges two CUA trajectory snapshots (for example a chat-bound coordinator trajectory carrying
+/// authoritative `chat_id`/`verify_passed`/`duration_ms` and a local engine trajectory carrying
+/// OS-captured `before_frame_b64`/`click_marker_frame_b64`/`after_frame_b64` thumbnails).
+pub fn merge_cua_trajectories(
+    primary: Option<CuaTrajectoryDto>,
+    supplemental: Option<CuaTrajectoryDto>,
+) -> Option<CuaTrajectoryDto> {
+    match (primary, supplemental) {
+        (None, None) => None,
+        (Some(p), None) => Some(p),
+        (None, Some(s)) => Some(s),
+        (Some(mut p), Some(s)) => {
+            if p.steps.is_empty() && !s.steps.is_empty() {
+                return Some(s);
+            }
+            p.ffmpeg_render_available = p.ffmpeg_render_available || s.ffmpeg_render_available;
+            if p.ended_at_ms.is_none() {
+                p.ended_at_ms = s.ended_at_ms;
+            }
+            if s.steps.is_empty() {
+                return Some(p);
+            }
+            let mut used = vec![false; s.steps.len()];
+            for (p_idx, ps) in p.steps.iter_mut().enumerate() {
+                let p_act = normalize_action_match_key(&ps.action_name);
+                // Prefer a supplemental step with matching action and closest timestamp within 20s;
+                // fall back to same index when both trajectories share the same trajectory_id.
+                let mut best_match: Option<(usize, i64)> = None;
+                for (s_idx, ss) in s.steps.iter().enumerate() {
+                    if used[s_idx] {
+                        continue;
+                    }
+                    let dt = ps.timestamp_ms.saturating_sub(ss.timestamp_ms).abs();
+                    if dt > 20_000 && p.trajectory_id != s.trajectory_id {
+                        continue;
+                    }
+                    let s_act = normalize_action_match_key(&ss.action_name);
+                    let action_penalty = if p_act == s_act {
+                        0
+                    } else if step_has_any_frame(ss) {
+                        4_000
+                    } else {
+                        10_000
+                    };
+                    let idx_penalty = (p_idx as i64 - s_idx as i64).abs() * 250;
+                    let frame_bonus = if step_has_any_frame(ss) { 0 } else { 2_000 };
+                    let score = dt + action_penalty + idx_penalty + frame_bonus;
+                    if best_match.is_none_or(|(_, best_score)| score < best_score) {
+                        best_match = Some((s_idx, score));
+                    }
+                }
+                if let Some((s_idx, _)) = best_match {
+                    used[s_idx] = true;
+                    let ss = &s.steps[s_idx];
+                    if !non_empty_frame(&ps.before_frame_b64) && non_empty_frame(&ss.before_frame_b64)
+                    {
+                        ps.before_frame_b64 = ss.before_frame_b64.clone();
+                    }
+                    if !non_empty_frame(&ps.after_frame_b64) && non_empty_frame(&ss.after_frame_b64)
+                    {
+                        ps.after_frame_b64 = ss.after_frame_b64.clone();
+                    }
+                    if !non_empty_frame(&ps.click_marker_frame_b64)
+                        && non_empty_frame(&ss.click_marker_frame_b64)
+                    {
+                        ps.click_marker_frame_b64 = ss.click_marker_frame_b64.clone();
+                    }
+                    if ps.cursor_x.is_none() && ps.cursor_y.is_none() {
+                        ps.cursor_x = ss.cursor_x;
+                        ps.cursor_y = ss.cursor_y;
+                    }
+                    if ps.verify_passed.is_none() {
+                        ps.verify_passed = ss.verify_passed;
+                    }
+                    if ps
+                        .verify_summary
+                        .as_deref()
+                        .is_none_or(|v| v.trim().is_empty())
+                        && ss
+                            .verify_summary
+                            .as_deref()
+                            .is_some_and(|v| !v.trim().is_empty())
+                    {
+                        ps.verify_summary = ss.verify_summary.clone();
+                    }
+                }
+            }
+            Some(p)
+        }
+    }
+}
 
 /// Single Active Surface invariant: returns `true` iff the in-app chat floating card should render.
 /// When the stream is popped out into the OS System PiP window (`state.pip_open == true`), the
@@ -957,12 +1073,18 @@ pub struct FloatingComputerStreamState {
     pub timeline_show_after: bool,
     /// 0 = After frame, 1 = Click-Marker frame (`click_marker_frame_b64`), 2 = Before frame.
     pub timeline_frame_view: u8,
+    pub timeline_playing: bool,
+    pub is_replay_only: bool,
+    pub replay_cached_frame: Option<Arc<gpui::RenderImage>>,
+    pub replay_cached_dims: (u32, u32),
+    pub replay_cached_key: Option<(String, usize, u8, usize)>,
     pub trajectory: Option<CuaTrajectoryDto>,
     pub ffmpeg_export_status: Option<String>,
     pub quick_launcher_open: bool,
     pub pip_open: bool,
     pub pip_presentation: CuaPipPresentationMode,
     pub pre_takeover_window_size: Option<(f32, f32, f32, f32)>,
+    pub pre_timeline_window_size: Option<(f32, f32, f32, f32)>,
     pub active_mouse_button: Option<MouseButton>,
     pub last_mouse_move_at: Option<Instant>,
     pub last_error: Option<String>,
@@ -1017,16 +1139,95 @@ impl FloatingComputerStreamState {
             timeline_selected_step: None,
             timeline_show_after: true,
             timeline_frame_view: 0,
+            timeline_playing: false,
+            is_replay_only: false,
+            replay_cached_frame: None,
+            replay_cached_dims: (0, 0),
+            replay_cached_key: None,
             trajectory: None,
             ffmpeg_export_status: None,
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
             pre_takeover_window_size: None,
+            pre_timeline_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
         }
+    }
+
+    /// Constructs a dedicated Trajectory Replay window (never stuck in `Connecting` live stream
+    /// state) pre-loaded with `trajectory` and its decoded replay frame cache.
+    pub fn new_trajectory_replay(trajectory: CuaTrajectoryDto) -> Self {
+        let title_clean = if trajectory.title.trim().is_empty() {
+            "Fabushi Trajectory Replay".to_string()
+        } else {
+            trajectory.title.clone()
+        };
+        let stream_id = format!("trajectory-replay-{}", trajectory.trajectory_id);
+        let node_id = if trajectory.node_id.trim().is_empty() {
+            "local:desktop".to_string()
+        } else {
+            trajectory.node_id.clone()
+        };
+        let mut st = Self {
+            stream_id,
+            node_id,
+            source: FloatingCuaSourceKind::LocalWindow {
+                pid: 0,
+                window_id: 0,
+                app_name: title_clean.clone(),
+                window_title: String::new(),
+            },
+            target: StreamTargetKind::Window {
+                pid: 0,
+                window_id: 0,
+                app_name: title_clean,
+                title: String::new(),
+            },
+            mode: WindowStreamMode::Watch,
+            controller: TakeoverController::Agent,
+            status: FloatingCuaConnectionStatus::Closed("trajectory_replay".to_string()),
+            media_ticket: None,
+            guestd_endpoint_loopback: None,
+            latest_frame: None,
+            frame_width: 0,
+            frame_height: 0,
+            target_logical_bounds: None,
+            frame_seq: 0,
+            fps_estimate: 0.0,
+            last_frame_ms: 0,
+            last_frame_age_ms: 0,
+            target_idle: false,
+            paused: false,
+            active_step_label: None,
+            agent_cursors: Vec::new(),
+            checkpoint_banner: None,
+            viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
+            human_lease_session_id: None,
+            timeline_open: true,
+            timeline_selected_step: None,
+            timeline_show_after: true,
+            timeline_frame_view: 0,
+            timeline_playing: false,
+            is_replay_only: true,
+            replay_cached_frame: None,
+            replay_cached_dims: (0, 0),
+            replay_cached_key: None,
+            trajectory: None,
+            ffmpeg_export_status: None,
+            quick_launcher_open: false,
+            pip_open: false,
+            pip_presentation: CuaPipPresentationMode::ExpandedPip,
+            pre_takeover_window_size: None,
+            pre_timeline_window_size: None,
+            active_mouse_button: None,
+            last_mouse_move_at: None,
+            last_error: None,
+        };
+        st.set_trajectory(trajectory);
+        st
     }
 
     /// Constructs a local desktop live stream state backed directly by `WindowStreamHub`.
@@ -1068,12 +1269,18 @@ impl FloatingComputerStreamState {
             timeline_selected_step: None,
             timeline_show_after: true,
             timeline_frame_view: 0,
+            timeline_playing: false,
+            is_replay_only: false,
+            replay_cached_frame: None,
+            replay_cached_dims: (0, 0),
+            replay_cached_key: None,
             trajectory: None,
             ffmpeg_export_status: None,
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
             pre_takeover_window_size: None,
+            pre_timeline_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -1144,12 +1351,18 @@ impl FloatingComputerStreamState {
             timeline_selected_step: None,
             timeline_show_after: true,
             timeline_frame_view: 0,
+            timeline_playing: false,
+            is_replay_only: false,
+            replay_cached_frame: None,
+            replay_cached_dims: (0, 0),
+            replay_cached_key: None,
             trajectory: None,
             ffmpeg_export_status: None,
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
             pre_takeover_window_size: None,
+            pre_timeline_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -1216,12 +1429,18 @@ impl FloatingComputerStreamState {
             timeline_selected_step: None,
             timeline_show_after: true,
             timeline_frame_view: 0,
+            timeline_playing: false,
+            is_replay_only: false,
+            replay_cached_frame: None,
+            replay_cached_dims: (0, 0),
+            replay_cached_key: None,
             trajectory: None,
             ffmpeg_export_status: None,
             quick_launcher_open: false,
             pip_open: false,
             pip_presentation: CuaPipPresentationMode::ExpandedPip,
             pre_takeover_window_size: None,
+            pre_timeline_window_size: None,
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
@@ -1469,16 +1688,112 @@ impl FloatingComputerStreamState {
         }
     }
 
+    /// Resolves `(base64_payload, actual_frame_view)` for `step` given requested `frame_view`
+    /// (`0 = After`, `1 = ClickMarker`, `2 = Before`), falling back cleanly to any available frame.
+    pub fn resolve_step_frame_payload(
+        step: &TrajectoryStepDto,
+        frame_view: u8,
+    ) -> Option<(&str, u8)> {
+        fn non_empty(opt: &Option<String>) -> Option<&str> {
+            opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        let candidates: [(Option<&str>, u8); 3] = match frame_view {
+            1 => [
+                (non_empty(&step.click_marker_frame_b64), 1),
+                (non_empty(&step.before_frame_b64), 2),
+                (non_empty(&step.after_frame_b64), 0),
+            ],
+            2 => [
+                (non_empty(&step.before_frame_b64), 2),
+                (non_empty(&step.click_marker_frame_b64), 1),
+                (non_empty(&step.after_frame_b64), 0),
+            ],
+            _ => [
+                (non_empty(&step.after_frame_b64), 0),
+                (non_empty(&step.click_marker_frame_b64), 1),
+                (non_empty(&step.before_frame_b64), 2),
+            ],
+        };
+        candidates
+            .into_iter()
+            .find_map(|(opt, actual)| opt.map(|b64| (b64, actual)))
+    }
+
+    /// Returns the effective frame view (`0 = After`, `1 = ClickMarker`, `2 = Before`) currently
+    /// displayed for the selected trajectory step.
+    pub fn resolved_replay_frame_view(&self) -> Option<u8> {
+        let step = self.selected_trajectory_step()?;
+        Self::resolve_step_frame_payload(step, self.timeline_frame_view).map(|(_, v)| v)
+    }
+
+    /// Refreshes `replay_cached_frame` for the currently selected trajectory step and frame view
+    /// without re-decoding unchanged frames or leaking GPU texture atlas handles.
+    pub fn sync_replay_frame_cache(&mut self) -> bool {
+        let resolved = self.trajectory.as_ref().and_then(|traj| {
+            if traj.steps.is_empty() {
+                return None;
+            }
+            let sel_idx = self
+                .timeline_selected_step
+                .unwrap_or(traj.steps.len().saturating_sub(1))
+                .min(traj.steps.len().saturating_sub(1));
+            let step = traj.steps.get(sel_idx)?;
+            let payload_opt = Self::resolve_step_frame_payload(step, self.timeline_frame_view);
+            let payload_len = payload_opt.map(|(b64, _)| b64.len()).unwrap_or(0);
+            let key = (
+                traj.trajectory_id.clone(),
+                sel_idx,
+                self.timeline_frame_view,
+                payload_len,
+            );
+            Some((key, payload_opt.map(|(b64, _)| b64.to_string())))
+        });
+
+        let Some((key, payload_opt)) = resolved else {
+            self.replay_cached_key = None;
+            self.replay_cached_dims = (0, 0);
+            replace_render_image_slot(&mut self.replay_cached_frame, None);
+            return false;
+        };
+
+        if self.replay_cached_key.as_ref() == Some(&key)
+            && (self.replay_cached_frame.is_some() || payload_opt.is_none())
+        {
+            return self.replay_cached_frame.is_some();
+        }
+
+        let decoded = payload_opt
+            .as_deref()
+            .and_then(|b64| decode_frame_payload_to_render_image("auto", b64, 0, 0));
+        match decoded {
+            Some((img, w, h)) => {
+                replace_render_image_slot(&mut self.replay_cached_frame, Some(img));
+                self.replay_cached_dims = (w, h);
+                self.replay_cached_key = Some(key);
+                true
+            }
+            None => {
+                replace_render_image_slot(&mut self.replay_cached_frame, None);
+                self.replay_cached_dims = (0, 0);
+                self.replay_cached_key = Some(key);
+                false
+            }
+        }
+    }
+
     pub fn set_trajectory(&mut self, trajectory: CuaTrajectoryDto) {
-        let last_idx = trajectory.steps.len().checked_sub(1);
-        if let Some(last_step) = trajectory.steps.last() {
+        let prev = self.trajectory.take();
+        let merged = merge_cua_trajectories(Some(trajectory), prev)
+            .expect("primary trajectory is Some");
+        let last_idx = merged.steps.len().checked_sub(1);
+        if let Some(last_step) = merged.steps.last() {
             let step_num = last_step.step_index + 1;
             self.active_step_label = Some(format!(
                 "#{step_num} · {}",
                 last_step.action_name.trim()
             ));
         }
-        self.trajectory = Some(trajectory);
+        self.trajectory = Some(merged);
         if self.timeline_selected_step.is_none() {
             self.timeline_selected_step = last_idx;
         } else if let (Some(sel), Some(max_i)) = (self.timeline_selected_step, last_idx) {
@@ -1486,6 +1801,7 @@ impl FloatingComputerStreamState {
                 self.timeline_selected_step = Some(max_i);
             }
         }
+        self.sync_replay_frame_cache();
     }
 
     pub fn selected_trajectory_step(&self) -> Option<&TrajectoryStepDto> {
@@ -1506,6 +1822,7 @@ impl FloatingComputerStreamState {
                 self.timeline_selected_step = Some(idx.min(traj.steps.len() - 1));
             }
         }
+        self.sync_replay_frame_cache();
     }
 
     pub fn step_prev(&mut self) {
@@ -1516,6 +1833,7 @@ impl FloatingComputerStreamState {
                 self.timeline_selected_step = Some(traj.steps.len() - 1);
             }
         }
+        self.sync_replay_frame_cache();
     }
 
     pub fn step_next(&mut self) {
@@ -1527,6 +1845,102 @@ impl FloatingComputerStreamState {
             let cur = self.timeline_selected_step.unwrap_or(0);
             self.timeline_selected_step = Some((cur + 1).min(max_i));
         }
+        self.sync_replay_frame_cache();
+    }
+
+    pub fn set_timeline_frame_view(&mut self, view: u8) {
+        self.timeline_frame_view = view % 3;
+        self.timeline_show_after = self.timeline_frame_view != 2;
+        self.sync_replay_frame_cache();
+    }
+
+    pub fn cycle_timeline_frame_view(&mut self) {
+        self.set_timeline_frame_view((self.timeline_frame_view + 1) % 3);
+    }
+
+    /// Prepares the trajectory selection for starting auto-playback:
+    /// - Multi-step trajectories at the final step rewind cleanly to step 0.
+    /// - Single-step trajectories rewind to the earliest available frame (`Before -> ClickMarker -> After`)
+    ///   so even a 1-step trajectory visibly replays the action transition.
+    pub fn prepare_replay_playback_start(&mut self) -> bool {
+        let Some(traj) = self.trajectory.as_ref() else {
+            self.timeline_playing = false;
+            return false;
+        };
+        if traj.steps.is_empty() {
+            self.timeline_playing = false;
+            return false;
+        }
+        if traj.steps.len() == 1 {
+            self.timeline_selected_step = Some(0);
+            let step = &traj.steps[0];
+            let views = Self::available_chronological_views(step);
+            if let Some(&first_view) = views.first() {
+                self.timeline_frame_view = first_view;
+                self.timeline_show_after = first_view != 2;
+            }
+        } else {
+            let max_i = traj.steps.len() - 1;
+            let cur = self.timeline_selected_step.unwrap_or(max_i);
+            if cur >= max_i {
+                self.timeline_selected_step = Some(0);
+            }
+        }
+        self.timeline_playing = true;
+        self.sync_replay_frame_cache();
+        true
+    }
+
+    /// Advances trajectory playback by one tick. Returns `true` while playback should keep
+    /// running, or `false` once the final step/frame has finished playing.
+    pub fn advance_replay_playback_tick(&mut self) -> bool {
+        if !self.timeline_playing || !self.timeline_open {
+            self.timeline_playing = false;
+            return false;
+        }
+        let Some(traj) = self.trajectory.as_ref() else {
+            self.timeline_playing = false;
+            return false;
+        };
+        if traj.steps.is_empty() {
+            self.timeline_playing = false;
+            return false;
+        }
+        if traj.steps.len() == 1 {
+            let views = Self::available_chronological_views(&traj.steps[0]);
+            if let Some(pos) = views.iter().position(|&v| v == self.timeline_frame_view) {
+                if pos + 1 < views.len() {
+                    let next_view = views[pos + 1];
+                    self.set_timeline_frame_view(next_view);
+                    return true;
+                }
+            }
+            self.timeline_playing = false;
+            return false;
+        }
+        let max_i = traj.steps.len() - 1;
+        let cur = self.timeline_selected_step.unwrap_or(0);
+        if cur < max_i {
+            self.scrub_step(cur + 1);
+            true
+        } else {
+            self.timeline_playing = false;
+            false
+        }
+    }
+
+    fn available_chronological_views(step: &TrajectoryStepDto) -> Vec<u8> {
+        let mut views = Vec::with_capacity(3);
+        if non_empty_frame(&step.before_frame_b64) {
+            views.push(2);
+        }
+        if non_empty_frame(&step.click_marker_frame_b64) {
+            views.push(1);
+        }
+        if non_empty_frame(&step.after_frame_b64) {
+            views.push(0);
+        }
+        views
     }
 
     /// Produces a safe observational summary for `<fabushi_chat_floating_tabs nonce="...">`
@@ -2159,6 +2573,7 @@ pub struct ShellCuaRuntimeState {
     pub cached_sandbox_summary: Option<String>,
     pub trajectories_by_chat: HashMap<u64, Vec<CuaTrajectoryDto>>,
     pub stream_loop_generations: HashMap<String, u64>,
+    pub timeline_playback_generations: HashMap<String, u64>,
     /// Stream IDs whose detached System PiP window was explicitly closed by the user; routine
     /// updates won't spam-reopen the PiP mid-session, while a new session or HumanCheckpoint will.
     pub auto_pip_dismissed_streams: HashSet<String>,
@@ -2218,7 +2633,9 @@ impl ShellCuaRuntimeState {
             .iter_mut()
             .find(|t| t.trajectory_id == trajectory.trajectory_id)
         {
-            *existing = trajectory;
+            if let Some(merged) = merge_cua_trajectories(Some(trajectory), Some(existing.clone())) {
+                *existing = merged;
+            }
         } else {
             list.push(trajectory);
             if list.len() > MAX_CACHED_TRAJECTORIES_PER_CHAT {
@@ -2243,6 +2660,22 @@ impl ShellCuaRuntimeState {
 
     pub fn current_stream_generation(&self, window_id: &str) -> u64 {
         self.stream_loop_generations
+            .get(window_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn bump_timeline_playback_generation(&mut self, window_id: &str) -> u64 {
+        let entry = self
+            .timeline_playback_generations
+            .entry(window_id.to_string())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    pub fn current_timeline_playback_generation(&self, window_id: &str) -> u64 {
+        self.timeline_playback_generations
             .get(window_id)
             .copied()
             .unwrap_or(0)
@@ -2273,6 +2706,7 @@ impl ShellCuaRuntimeState {
         self.cached_local_windows.clear();
         self.trajectories_by_chat.clear();
         self.stream_loop_generations.clear();
+        self.timeline_playback_generations.clear();
         self.auto_pip_dismissed_streams.clear();
         self.coordinator_subscription_started = false;
     }
@@ -2313,17 +2747,28 @@ impl AppShell {
             while let Some(ev) = rx_ui.recv().await {
                 let alive = weak
                     .update(app, |shell, cx| {
-                        let chat_opt = ev.bound_chat_id;
+                        let chat_opt = ev.bound_chat_id.or_else(|| shell.stage.read(cx).active_chat_id);
                         shell.handle_incoming_cua_stream_event(ev, cx);
                         if let Some(cid) = chat_opt {
-                            if let Some(traj) = shell
-                                .ensure_fabushi_harness()
-                                .computer_use_coordinator()
-                                .list_chat_trajectories(cid)
-                                .into_iter()
-                                .next()
+                            if let Some(traj) = shell.resolve_best_trajectory_for_chat(Some(cid), None)
                             {
-                                shell.cua_runtime.record_trajectory(cid, traj);
+                                shell.cua_runtime.record_trajectory(cid, traj.clone());
+                                let mut updated_any = false;
+                                for fw in &mut shell.floating_tabs.windows {
+                                    if fw.bound_chat_id == cid {
+                                        if let FloatingTabContent::ComputerWindowStream(ref mut st) =
+                                            fw.content
+                                        {
+                                            if !st.is_replay_only {
+                                                st.set_trajectory(traj.clone());
+                                                updated_any = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if updated_any {
+                                    cx.notify();
+                                }
                             }
                         }
                         true
@@ -2589,6 +3034,289 @@ impl AppShell {
         }
     }
 
+    /// Resolves the freshest merged CUA trajectory for `chat_id` by combining:
+    /// 1. Layer-1 `LiveComputerUseCoordinator` chat-bound trajectory (authoritative `chat_id`,
+    ///    action names, durations, verify outcomes),
+    /// 2. `ShellCuaRuntimeState` cached trajectory for that chat,
+    /// 3. In-process `FabushiCuaRuntime::trajectory()` (OS-captured before/after/click-marker frames),
+    /// and any `existing` trajectory already attached to the floating window.
+    pub fn resolve_best_trajectory_for_chat(
+        &mut self,
+        chat_id: Option<u64>,
+        existing: Option<&CuaTrajectoryDto>,
+    ) -> Option<CuaTrajectoryDto> {
+        let coord_traj = chat_id.and_then(|cid| {
+            self.ensure_fabushi_harness()
+                .computer_use_coordinator()
+                .list_chat_trajectories(cid)
+                .into_iter()
+                .next()
+        });
+        let cached_traj =
+            chat_id.and_then(|cid| self.cua_runtime.latest_trajectory_for_chat(cid).cloned());
+        let engine_traj = shared_remote_engine()
+            .cua_runtime
+            .list_trajectories()
+            .into_iter()
+            .last();
+
+        let primary = merge_cua_trajectories(coord_traj, cached_traj);
+        let with_existing = merge_cua_trajectories(primary, existing.cloned());
+        merge_cua_trajectories(with_existing, engine_traj)
+    }
+
+    fn auto_expand_cua_window_for_timeline(&mut self, window_id: &str) {
+        let (chat_w, chat_h) = self
+            .floating_tabs
+            .last_chat_column_size
+            .filter(|(cw, ch)| cw.is_finite() && ch.is_finite() && *cw >= 160.0 && *ch >= 160.0)
+            .unwrap_or((760.0, 660.0));
+        let max_w = (chat_w - 24.0).max(200.0);
+        let max_h = (chat_h - 32.0).max(180.0);
+        let Some(fw) = self
+            .floating_tabs
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+        else {
+            return;
+        };
+        let FloatingTabContent::ComputerWindowStream(ref mut s) = fw.content else {
+            return;
+        };
+        if s.pip_open {
+            return;
+        }
+        if fw.width < FLOATING_CUA_REPLAY_W || fw.height < FLOATING_CUA_REPLAY_H {
+            let old_w = fw.width;
+            let old_h = fw.height;
+            let new_w = fw
+                .width
+                .max(FLOATING_CUA_REPLAY_W)
+                .clamp(FLOATING_WINDOW_MIN_W.min(max_w), max_w);
+            let new_h = fw
+                .height
+                .max(FLOATING_CUA_REPLAY_H)
+                .clamp(FLOATING_WINDOW_MIN_H.min(max_h), max_h);
+            let dw = new_w - old_w;
+            let dh = new_h - old_h;
+            fw.width = new_w;
+            fw.height = new_h;
+            let max_x = (chat_w - new_w - 12.0).max(12.0);
+            let max_y = (chat_h - new_h - 16.0).max(12.0);
+            fw.pos_x = (fw.pos_x - dw).clamp(12.0, max_x);
+            fw.pos_y = (fw.pos_y - dh).clamp(12.0, max_y);
+            if s.pre_timeline_window_size.is_none() {
+                s.pre_timeline_window_size = Some((old_w, old_h, new_w, new_h));
+            }
+        }
+    }
+
+    fn maybe_restore_cua_window_after_timeline(&mut self, window_id: &str) {
+        let (chat_w, chat_h) = self
+            .floating_tabs
+            .last_chat_column_size
+            .filter(|(cw, ch)| cw.is_finite() && ch.is_finite() && *cw >= 160.0 && *ch >= 160.0)
+            .unwrap_or((760.0, 660.0));
+        let Some(fw) = self
+            .floating_tabs
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+        else {
+            return;
+        };
+        let FloatingTabContent::ComputerWindowStream(ref mut s) = fw.content else {
+            return;
+        };
+        if s.is_interactive() {
+            s.pre_timeline_window_size = None;
+            return;
+        }
+        let Some((old_w, old_h, exp_w, exp_h)) = s.pre_timeline_window_size.take() else {
+            return;
+        };
+        if (fw.width - exp_w).abs() < 2.0 && (fw.height - exp_h).abs() < 2.0 {
+            let dw = fw.width - old_w;
+            let dh = fw.height - old_h;
+            fw.width = old_w;
+            fw.height = old_h;
+            let max_x = (chat_w - old_w - 12.0).max(12.0);
+            let max_y = (chat_h - old_h - 16.0).max(12.0);
+            fw.pos_x = (fw.pos_x + dw).clamp(12.0, max_x);
+            fw.pos_y = (fw.pos_y + dh).clamp(12.0, max_y);
+        }
+    }
+
+    /// Stops any active auto-playback timer for `window_id`'s Trajectory Replay drawer.
+    pub fn stop_floating_cua_timeline_playback(&mut self, window_id: &str) {
+        self.cua_runtime.bump_timeline_playback_generation(window_id);
+        if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            s.timeline_playing = false;
+        }
+    }
+
+    /// Opens or closes the Trajectory Replay drawer for `window_id`, hydrating the latest merged
+    /// trajectory + decoded replay frame cache and expanding/restoring the floating window cleanly.
+    pub fn set_floating_cua_timeline_open(
+        &mut self,
+        window_id: &str,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let win_info = self.floating_tabs.windows.iter().find_map(|fw| {
+            if fw.id == window_id {
+                if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                    return Some((fw.bound_chat_id, s.trajectory.clone(), s.is_replay_only));
+                }
+            }
+            None
+        });
+        let Some((bound_chat_id, existing_traj, is_replay_only)) = win_info else {
+            return;
+        };
+        let chat_opt = if bound_chat_id > 0 {
+            Some(bound_chat_id)
+        } else {
+            self.stage.read(cx).active_chat_id
+        };
+        let effective_open = if is_replay_only { true } else { open };
+        if !effective_open {
+            self.stop_floating_cua_timeline_playback(window_id);
+            if let Some(s) = self.floating_tabs.cua_stream_state_mut(window_id) {
+                s.timeline_open = false;
+            }
+            self.maybe_restore_cua_window_after_timeline(window_id);
+            cx.notify();
+            return;
+        }
+
+        let merged = self.resolve_best_trajectory_for_chat(chat_opt, existing_traj.as_ref());
+        if let (Some(cid), Some(t)) = (chat_opt, merged.as_ref()) {
+            self.cua_runtime.record_trajectory(cid, t.clone());
+        }
+        if let Some(fw) = self
+            .floating_tabs
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+        {
+            fw.collapsed = false;
+            if let FloatingTabContent::ComputerWindowStream(ref mut s) = fw.content {
+                s.timeline_open = true;
+                if let Some(t) = merged {
+                    s.set_trajectory(t);
+                } else {
+                    s.sync_replay_frame_cache();
+                }
+            }
+        }
+        self.auto_expand_cua_window_for_timeline(window_id);
+        self.floating_tabs.bring_to_front(window_id);
+        cx.notify();
+    }
+
+    /// Starts or pauses automatic step-by-step Trajectory Replay playback inside `window_id`.
+    pub fn toggle_floating_cua_timeline_playback(
+        &mut self,
+        window_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let currently_playing = self
+            .floating_tabs
+            .cua_stream_state(window_id)
+            .is_some_and(|s| s.timeline_playing);
+        if currently_playing {
+            self.stop_floating_cua_timeline_playback(window_id);
+            cx.notify();
+            return;
+        }
+
+        let started = self
+            .floating_tabs
+            .cua_stream_state_mut(window_id)
+            .is_some_and(|s| {
+                s.timeline_open = true;
+                s.prepare_replay_playback_start()
+            });
+        if !started {
+            cx.notify();
+            return;
+        }
+        self.auto_expand_cua_window_for_timeline(window_id);
+        let my_gen = self.cua_runtime.bump_timeline_playback_generation(window_id);
+        let wid = window_id.to_string();
+        let runtime = self.client.runtime().clone();
+        cx.notify();
+
+        if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+            return;
+        }
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                let tick_delay_ms = weak
+                    .update(app, |shell, _| {
+                        if shell.cua_runtime.current_timeline_playback_generation(&wid) != my_gen {
+                            return None;
+                        }
+                        let st = shell.floating_tabs.cua_stream_state(&wid)?;
+                        if !st.timeline_playing || !st.timeline_open {
+                            return None;
+                        }
+                        let step_dur = st
+                            .selected_trajectory_step()
+                            .map(|s| s.duration_ms)
+                            .unwrap_or(850);
+                        Some(step_dur.clamp(650, 1_400))
+                    })
+                    .unwrap_or(None);
+                let Some(delay_ms) = tick_delay_ms else {
+                    break;
+                };
+                let _ = runtime
+                    .spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    })
+                    .await;
+                let keep_playing = weak
+                    .update(app, |shell, cx| {
+                        if shell.cua_runtime.current_timeline_playback_generation(&wid) != my_gen {
+                            return false;
+                        }
+                        let Some(st) = shell.floating_tabs.cua_stream_state_mut(&wid) else {
+                            return false;
+                        };
+                        let more = st.advance_replay_playback_tick();
+                        cx.notify();
+                        more
+                    })
+                    .unwrap_or(false);
+                if !keep_playing {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Opens or focuses a dedicated Trajectory Replay card for `chat_id` when no live CUA stream
+    /// window is currently open (e.g. from the chat action pill's "轨迹回放" button).
+    pub fn open_chat_trajectory_replay_window(
+        &mut self,
+        chat_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(traj) = self.resolve_best_trajectory_for_chat(Some(chat_id), None) else {
+            return;
+        };
+        self.cua_runtime.record_trajectory(chat_id, traj.clone());
+        let st = FloatingComputerStreamState::new_trajectory_replay(traj);
+        let wid = self.floating_tabs.add_cua_window_bottom_right(chat_id, st);
+        self.auto_expand_cua_window_for_timeline(&wid);
+        self.sync_floating_counts_to_sidebar(cx);
+        cx.notify();
+    }
+
     /// Ensures a single persistent coalesced input worker exists for `window_id`'s active human
     /// takeover lease and refreshes its target geometry metadata.
     fn ensure_human_input_dispatcher(
@@ -2640,11 +3368,25 @@ impl AppShell {
         if ev.bound_chat_id.is_none() {
             ev.bound_chat_id = self.stage.read(cx).active_chat_id.or(Some(0));
         }
+        let is_opened_ev = matches!(ev.kind, ComputerWindowStreamEventKind::StreamOpened { .. });
         let is_closed_ev = matches!(ev.kind, ComputerWindowStreamEventKind::StreamClosed { .. });
         let is_checkpoint_ev = matches!(
             ev.kind,
             ComputerWindowStreamEventKind::HumanCheckpointTriggered { .. }
         );
+        let prev_target_for_match = ev.bound_chat_id.and_then(|cid| {
+            let stream_key = if !ev.session_id.trim().is_empty() {
+                ev.session_id.clone()
+            } else {
+                format!("cua-stream-{}", ev.node_id)
+            };
+            let existing_wid = self
+                .floating_tabs
+                .find_cua_window_id(cid, &stream_key, &ev.node_id)?;
+            self.floating_tabs
+                .cua_stream_state(&existing_wid)
+                .map(|s| s.target.clone())
+        });
         let local_dev = self.client.device_id();
         let host_nid = self.computers.current_host_node_id.clone();
         let outcome = self.floating_tabs.apply_cua_stream_event_with_local_device(
@@ -2684,6 +3426,24 @@ impl AppShell {
                 surfaced_checkpoint,
                 chat_id,
             } => {
+                if is_opened_ev {
+                    let target_changed = prev_target_for_match
+                        .as_ref()
+                        .is_some_and(|prev| prev != &ev.target);
+                    let no_active_loop = !self
+                        .cua_runtime
+                        .local_stream_sessions
+                        .get(&window_id)
+                        .is_some_and(|sess| !sess.is_closed())
+                        && !self.cua_runtime.guestd_ws_senders.contains_key(&window_id);
+                    let replay_only = self
+                        .floating_tabs
+                        .cua_stream_state(&window_id)
+                        .is_some_and(|s| s.is_replay_only);
+                    if !replay_only && (target_changed || no_active_loop) {
+                        self.spawn_floating_cua_frame_loop(window_id.clone(), cx);
+                    }
+                }
                 if is_closed_ev {
                     self.release_floating_cua_human_lease(&window_id);
                     clear_desktop_local_agent_cursor(Some(&ev.session_id));
@@ -3101,10 +3861,18 @@ impl AppShell {
         mut state: FloatingComputerStreamState,
         cx: &mut Context<Self>,
     ) {
-        self.floating_tabs
-            .mark_cua_stream_dismissed(bound_chat_id, &state.stream_id);
+        if let Some(traj) = state.trajectory.take() {
+            if bound_chat_id > 0 && !traj.steps.is_empty() {
+                self.cua_runtime.record_trajectory(bound_chat_id, traj);
+            }
+        }
+        if !state.is_replay_only {
+            self.floating_tabs
+                .mark_cua_stream_dismissed(bound_chat_id, &state.stream_id);
+        }
         self.cua_runtime.mark_auto_pip_dismissed(&state.stream_id);
         self.cua_runtime.bump_stream_generation(window_id);
+        self.cua_runtime.bump_timeline_playback_generation(window_id);
         hide_desktop_local_cursor_overlay();
         if let Some(ws_tx) = self.cua_runtime.guestd_ws_senders.remove(window_id) {
             let _ = ws_tx.send(GuestdMediaClientCmd::Close);
@@ -3120,10 +3888,13 @@ impl AppShell {
         }
         shared_remote_engine().set_local_ai_control_enabled(true);
         replace_render_image_slot(&mut state.latest_frame, None);
-        shared_remote_engine()
-            .cua_runtime
-            .window_streams()
-            .close_session(&state.stream_id);
+        replace_render_image_slot(&mut state.replay_cached_frame, None);
+        if !state.is_replay_only {
+            shared_remote_engine()
+                .cua_runtime
+                .window_streams()
+                .close_session(&state.stream_id);
+        }
         self.close_cua_pip_window_for(window_id, cx);
     }
 
@@ -3286,21 +4057,8 @@ impl AppShell {
                 }
                 // Single Active Surface: close System PiP and open the timeline drawer in-app.
                 self.dock_cua_pip_back_to_chat(&window_id, cx);
-                let cached_traj = if chat_id > 0 {
-                    self.cua_runtime.latest_trajectory_for_chat(chat_id).cloned()
-                } else {
-                    None
-                };
-                if let Some(s) = self.floating_tabs.cua_stream_state_mut(&window_id) {
-                    s.timeline_open = true;
-                    if s.trajectory.is_none() {
-                        if let Some(t) = cached_traj {
-                            s.set_trajectory(t);
-                        }
-                    }
-                }
+                self.set_floating_cua_timeline_open(&window_id, true, cx);
                 cx.activate(true);
-                cx.notify();
                 false
             }
             CuaPipAction::FocusTargetApp { window_id } => {
@@ -3830,6 +4588,9 @@ impl AppShell {
         let init_info = self.floating_tabs.windows.iter().find_map(|fw| {
             if fw.id == window_id {
                 if let FloatingTabContent::ComputerWindowStream(ref s) = fw.content {
+                    if s.is_replay_only {
+                        return None;
+                    }
                     let display_w = if s.pip_open {
                         CUA_PIP_DEFAULT_W
                     } else {
@@ -3876,6 +4637,24 @@ impl AppShell {
                 window_title,
             } => {
                 if pid == std::process::id() {
+                    if let Some(st) = self.floating_tabs.cua_stream_state_mut(&window_id) {
+                        st.status = FloatingCuaConnectionStatus::Unavailable(
+                            "Blocked capturing Fabushi's own window to prevent mirror recursion"
+                                .to_string(),
+                        );
+                    }
+                    self.sync_cua_pip_window_state(&window_id, cx);
+                    cx.notify();
+                    return;
+                }
+                if wid == 0 {
+                    if let Some(st) = self.floating_tabs.cua_stream_state_mut(&window_id) {
+                        st.status = FloatingCuaConnectionStatus::Closed(
+                            "Target window is no longer active (window_id=0)".to_string(),
+                        );
+                    }
+                    self.sync_cua_pip_window_state(&window_id, cx);
+                    cx.notify();
                     return;
                 }
                 let mut cfg =
@@ -4102,7 +4881,21 @@ impl AppShell {
                             if shell.cua_runtime.current_stream_generation(&window_id) != my_gen {
                                 return false;
                             }
-                            if let Some(ref t) = latest_traj {
+                            let merged_traj = if latest_traj.is_some() {
+                                let chat_opt = (bound_chat_id > 0).then_some(bound_chat_id);
+                                let existing_traj = shell
+                                    .floating_tabs
+                                    .cua_stream_state(&window_id)
+                                    .and_then(|s| s.trajectory.clone());
+                                let best = shell.resolve_best_trajectory_for_chat(
+                                    chat_opt,
+                                    existing_traj.as_ref(),
+                                );
+                                merge_cua_trajectories(best, latest_traj)
+                            } else {
+                                None
+                            };
+                            if let Some(ref t) = merged_traj {
                                 if bound_chat_id > 0 {
                                     shell.cua_runtime.record_trajectory(bound_chat_id, t.clone());
                                 }
@@ -4113,6 +4906,7 @@ impl AppShell {
                                 u32,
                                 u32,
                             )> = None;
+                            let mut should_keep = true;
                             if let Some(st) = shell.floating_tabs.cua_stream_state_mut(&window_id) {
                                 st.last_frame_age_ms = metrics.last_frame_age_ms;
                                 st.target_idle = metrics.target_idle;
@@ -4148,7 +4942,7 @@ impl AppShell {
                                 if !cursors.is_empty() {
                                     st.agent_cursors = cursors;
                                 }
-                                if let Some(t) = latest_traj {
+                                if let Some(t) = merged_traj {
                                     st.set_trajectory(t);
                                 }
                                 if let Some(decoded) = decoded_opt {
@@ -4173,6 +4967,7 @@ impl AppShell {
                                     st.frame_height = decoded.height;
                                     st.frame_seq = decoded.seq;
                                     st.last_frame_ms = decoded.timestamp_ms;
+                                    st.last_error = None;
                                     if !matches!(
                                         st.status,
                                         FloatingCuaConnectionStatus::HumanCheckpoint { .. }
@@ -4182,6 +4977,36 @@ impl AppShell {
                                     if !decoded.cursor_overlay.is_empty() {
                                         st.agent_cursors = decoded.cursor_overlay;
                                     }
+                                }
+                                if let Some(ref err_str) = metrics.last_error {
+                                    st.last_error = Some(err_str.clone());
+                                }
+                                if metrics.closed {
+                                    let reason = metrics
+                                        .close_reason
+                                        .clone()
+                                        .or_else(|| metrics.last_error.clone())
+                                        .unwrap_or_else(|| {
+                                            "Target window stream ended".to_string()
+                                        });
+                                    let low = reason.to_ascii_lowercase();
+                                    st.status = if metrics.permission_denied
+                                        || low.contains("permission")
+                                        || low.contains("screen_recording")
+                                        || low.contains("screen recording")
+                                        || low.contains("-3801")
+                                    {
+                                        FloatingCuaConnectionStatus::PermissionRequired(reason)
+                                    } else if low.contains("not found")
+                                        || low.contains("closed")
+                                        || low.contains("invalid")
+                                        || low.contains("no longer")
+                                    {
+                                        FloatingCuaConnectionStatus::Closed(reason)
+                                    } else {
+                                        FloatingCuaConnectionStatus::Unavailable(reason)
+                                    };
+                                    should_keep = false;
                                 }
                                 dispatcher_geom = Some((
                                     st.target.clone(),
@@ -4199,10 +5024,12 @@ impl AppShell {
                                     d.update_geometry(tgt, bnd, fw_w, fw_h);
                                 }
                             }
-                            shell.apply_adaptive_cua_stream_tuning(&window_id);
+                            if should_keep {
+                                shell.apply_adaptive_cua_stream_tuning(&window_id);
+                            }
                             shell.sync_cua_pip_window_state(&window_id, cx);
                             cx.notify();
-                            true
+                            should_keep
                         })
                         .unwrap_or(false);
                     if !keep || matches!(wait_res, Ok(Err(_))) {

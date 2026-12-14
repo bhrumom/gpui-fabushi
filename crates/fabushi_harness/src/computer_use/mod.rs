@@ -35,6 +35,8 @@ mod tests_cua_v2;
 mod tests_cua_v2_parity;
 #[cfg(test)]
 mod tests_sandbox_router;
+#[cfg(test)]
+mod tests_trajectory_replay;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

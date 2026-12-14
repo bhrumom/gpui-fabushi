@@ -302,6 +302,8 @@ struct TrajectoryRecord {
 struct TrajectoryStoreInner {
     order: VecDeque<String>,
     entries: HashMap<String, TrajectoryRecord>,
+    /// Most recent bounded base64 thumbnail observed per `(chat_id, node_id)` scope.
+    scope_frames: HashMap<(Option<u64>, String), (i64, String)>,
 }
 
 /// Bounded in-memory per-chat and per-node store of [`CuaTrajectoryDto`] recordings for
@@ -445,6 +447,60 @@ impl TrajectoryStore {
         Ok(step)
     }
 
+    /// Caches a bounded observed frame for `(chat_id, node_id)` and backfills the latest
+    /// step's missing `after_frame_b64` when recorded shortly before this frame arrived.
+    pub fn note_scope_frame(&self, chat_id: Option<u64>, node_id: &str, raw_frame: &str) {
+        let Some(clean) = sanitize_bounded_thumbnail(raw_frame) else {
+            return;
+        };
+        let node_clean = node_id.trim();
+        let node_key = if node_clean.is_empty() {
+            "local:desktop".to_string()
+        } else {
+            node_clean.to_string()
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let mut guard = self.inner.write();
+        if guard.scope_frames.len() >= 64
+            && !guard.scope_frames.contains_key(&(chat_id, node_key.clone()))
+        {
+            if let Some(oldest_k) = guard
+                .scope_frames
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.scope_frames.remove(&oldest_k);
+            }
+        }
+        guard
+            .scope_frames
+            .insert((chat_id, node_key.clone()), (now_ms, clean.clone()));
+
+        let matching_id = guard.order.iter().rev().find_map(|id| {
+            let rec = guard.entries.get(id)?;
+            if rec.dto.ended_at_ms.is_none()
+                && rec.dto.chat_id == chat_id
+                && rec.dto.node_id == node_key
+            {
+                Some(id.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(tid) = matching_id {
+            if let Some(rec) = guard.entries.get_mut(&tid) {
+                if let Some(last_step) = rec.dto.steps.last_mut() {
+                    if last_step.after_frame_b64.is_none()
+                        && now_ms.saturating_sub(last_step.timestamp_ms) <= 10_000
+                    {
+                        last_step.after_frame_b64 = Some(clean);
+                    }
+                }
+            }
+        }
+    }
+
     /// Appends a step to the latest open trajectory matching `(chat_id, node_id)`, creating one
     /// automatically if no open trajectory exists for that scope.
     pub fn record_step_for_scope(
@@ -452,31 +508,56 @@ impl TrajectoryStore {
         chat_id: Option<u64>,
         node_id: &str,
         title_hint: &str,
-        step: TrajectoryStepDto,
+        mut step: TrajectoryStepDto,
     ) -> (String, TrajectoryStepDto) {
         let node_clean = node_id.trim();
-        let existing_id = {
+        let node_key = if node_clean.is_empty() {
+            "local:desktop"
+        } else {
+            node_clean
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let (existing_id, cached_before) = {
             let guard = self.inner.read();
-            guard.order.iter().rev().find_map(|id| {
+            let eid = guard.order.iter().rev().find_map(|id| {
                 let rec = guard.entries.get(id)?;
                 if rec.dto.ended_at_ms.is_none()
                     && rec.dto.chat_id == chat_id
-                    && rec.dto.node_id == node_clean
+                    && rec.dto.node_id == node_key
                 {
                     Some(id.clone())
                 } else {
                     None
                 }
-            })
+            });
+            let before = if step.before_frame_b64.is_none() {
+                guard
+                    .scope_frames
+                    .get(&(chat_id, node_key.to_string()))
+                    .filter(|(ts, _)| now_ms.saturating_sub(*ts) <= 60_000)
+                    .map(|(_, frame)| frame.clone())
+            } else {
+                None
+            };
+            (eid, before)
         };
 
+        if step.before_frame_b64.is_none() {
+            step.before_frame_b64 = cached_before;
+        }
         let traj_id = match existing_id {
             Some(id) => id,
-            None => self.start_trajectory(chat_id, node_clean, title_hint).trajectory_id,
+            None => self.start_trajectory(chat_id, node_key, title_hint).trajectory_id,
         };
         let recorded = self
             .record_step(&traj_id, step.clone())
             .unwrap_or(step);
+        if let Some(ref after) = recorded.after_frame_b64 {
+            let mut guard = self.inner.write();
+            guard
+                .scope_frames
+                .insert((chat_id, node_key.to_string()), (now_ms, after.clone()));
+        }
         (traj_id, recorded)
     }
 
@@ -618,26 +699,32 @@ pub fn trajectory_summary_json(dto: &CuaTrajectoryDto) -> Value {
     })
 }
 
+fn sanitize_bounded_thumbnail(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = trimmed
+        .strip_prefix("data:image/")
+        .and_then(|rest| rest.split_once(',').map(|(_, b)| b.trim()))
+        .unwrap_or(trimmed);
+    if clean.is_empty() || clean.len() > MAX_TRAJECTORY_THUMBNAIL_B64_BYTES {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
 fn cap_step_thumbnails(step: &mut TrajectoryStepDto) {
-    if step
+    step.before_frame_b64 = step
         .before_frame_b64
-        .as_ref()
-        .is_some_and(|s| s.len() > MAX_TRAJECTORY_THUMBNAIL_B64_BYTES)
-    {
-        step.before_frame_b64 = None;
-    }
-    if step
+        .as_deref()
+        .and_then(sanitize_bounded_thumbnail);
+    step.after_frame_b64 = step
         .after_frame_b64
-        .as_ref()
-        .is_some_and(|s| s.len() > MAX_TRAJECTORY_THUMBNAIL_B64_BYTES)
-    {
-        step.after_frame_b64 = None;
-    }
-    if step
+        .as_deref()
+        .and_then(sanitize_bounded_thumbnail);
+    step.click_marker_frame_b64 = step
         .click_marker_frame_b64
-        .as_ref()
-        .is_some_and(|s| s.len() > MAX_TRAJECTORY_THUMBNAIL_B64_BYTES)
-    {
-        step.click_marker_frame_b64 = None;
-    }
+        .as_deref()
+        .and_then(sanitize_bounded_thumbnail);
 }

@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.64.1",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.64.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Fabushi 电脑操作浮窗中「轨迹回放」点击无画面、主视图一直卡在「正在连接实时窗口画面...」的问题：开启轨迹回放后主画面直接切换并渲染当前步骤的真实操作截图（支持「执行后画面 / 点击标点 / 执行前画面」三态切换与点击红圈定位），无截屏数据时诚实展示步骤详情摘要卡片且绝不伪造占位图。",
+            "修复生产环境轨迹记录默认未开启缩略图采集及超大截图被静默丢弃的问题：`TrajectoryRecorderConfig` 默认开启 `capture_thumbnails`、复用窗口流新鲜帧并自动等比压缩超限截图与 `data:image/...;base64,` 数据；同时打通实时流帧与协调器轨迹库的前后帧自动补全及本地引擎缩略图合并，确保每一步操作均具备可回放的真实前后画面与点击标点。",
+            "修复目标窗口已关闭、窗口句柄无效或缺少录屏权限时实时窗口流后台泵静默退出导致界面无限等待连接的问题：终态错误立即记录原因、标记权限状态并唤醒监听者，界面准确提示权限缺失或窗口已关闭并提供一键「查看轨迹回放」入口；同步修复对话顶部「轨迹回放」快捷按钮在无活窗口时构造无效连接态的问题，改为直接打开专用轨迹回放卡片。",
+            "新增轨迹回放抽屉内「▶ 播放 / ⏸ 暂停」自动步进回放控制（单步轨迹自动演示执行前→点击标点→执行后变化，多步轨迹依次播放），并在打开轨迹回放时自动将 220px 紧凑浮窗扩展至清晰可视尺寸（关闭后自动还原），彻底消除底部信息被裁切以及每帧重绘重复 Base64 解码的开销。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Fabushi Computer-Use Trajectory Replay failing to render and leaving the floating window viewport stuck on 'Connecting to live window stream...': opening Replay now switches the main viewport directly to the selected step's cached frame with After / Click Marker / Before view toggling and click-target overlay, falling back honestly to a structured step summary card without synthetic placeholder frames.",
+            "Fixed missing production trajectory thumbnails and silent drops of oversized screenshots: enabled `capture_thumbnails` by default in `TrajectoryRecorderConfig`, reused fresh cached window-stream frames, automatically downscaled oversized screenshots and `data:image/...;base64,` payloads into bounded JPEG thumbnails, hydrated before/after frames from live coordinator frames, and merged local engine thumbnails with chat-bound coordinator trajectories.",
+            "Fixed live window streams spinning forever in 'Connecting' when the target window closes, becomes invalid, or lacks Screen Recording permission: `WindowStreamSession` now records terminal close reasons and permission flags and wakes subscribers immediately so the UI surfaces honest permission/closed diagnostics with a one-click 'Open Trajectory Replay' button; also fixed the chat pill Replay shortcut to open a dedicated replay card instead of an unbacked connecting window.",
+            "Added one-click Play / Pause auto-playback in the Trajectory Replay drawer (animating Before -> Click Marker -> After for single-step runs and stepping cleanly across multi-step runs), cached decoded `RenderImage` frames with GPU texture eviction instead of per-paint base64 decoding, and auto-expanded compact 220px floating cards while Replay is open (restoring dimensions on close) to prevent drawer clipping."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.64.0",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.64.0",

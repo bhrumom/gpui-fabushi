@@ -467,6 +467,12 @@ pub struct WindowStreamMetrics {
     pub current_max_dimension: u32,
     pub backend: WindowStreamBackendKind,
     pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
+    #[serde(default)]
+    pub permission_denied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Summary descriptor for listing active streams on [`WindowStreamHub`].
@@ -490,6 +496,9 @@ struct SessionInner {
     frames_captured: u64,
     frames_deduplicated: u64,
     backend: WindowStreamBackendKind,
+    close_reason: Option<String>,
+    permission_denied: bool,
+    last_error: Option<String>,
     #[cfg(target_os = "macos")]
     macos_sck_stream: Option<crate::capture::macos_window::MacOsWindowStreamHandle>,
     #[cfg(target_os = "macos")]
@@ -532,6 +541,9 @@ impl WindowStreamSession {
                 frames_captured: 0,
                 frames_deduplicated: 0,
                 backend: initial_backend,
+                close_reason: None,
+                permission_denied: false,
+                last_error: None,
                 #[cfg(target_os = "macos")]
                 macos_sck_stream: None,
                 #[cfg(target_os = "macos")]
@@ -1128,6 +1140,7 @@ impl WindowStreamSession {
                 match result {
                     Ok(Ok(Some(_))) => {
                         consecutive_errors = 0;
+                        session.inner.lock().last_error = None;
                         let now = Instant::now();
                         if let Some(prev) = last_emit_instant {
                             if let Some(remaining) =
@@ -1159,13 +1172,47 @@ impl WindowStreamSession {
                             }
                         }
                     }
-                    Ok(Err(RemoteEngineError::PermissionDenied(_)))
-                    | Ok(Err(RemoteEngineError::NotFound(_))) => {
-                        session.close();
+                    Ok(Err(RemoteEngineError::PermissionDenied(msg))) => {
+                        session.close_with_reason(msg, true);
                         break;
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(RemoteEngineError::NotFound(msg)))
+                    | Ok(Err(RemoteEngineError::InvalidArgument(msg))) => {
+                        session.close_with_reason(msg, false);
+                        break;
+                    }
+                    Ok(Err(err)) => {
                         consecutive_errors = consecutive_errors.saturating_add(1).min(8);
+                        let err_msg = err.to_string();
+                        let had_any_frame = {
+                            let mut guard = session.inner.lock();
+                            guard.last_error = Some(err_msg.clone());
+                            guard.frames_captured > 0
+                        };
+                        if !had_any_frame && consecutive_errors >= 5 {
+                            session.close_with_reason(err_msg, false);
+                            break;
+                        }
+                        if !had_any_frame {
+                            let _ = session.latest_tx.send_modify(|_| {});
+                        }
+                        let base_ms = (1000u64 / u64::from(fps)).max(16);
+                        let backoff_ms =
+                            (base_ms * u64::from(1u32 << consecutive_errors.min(4))).min(2000);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                    Err(join_err) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1).min(8);
+                        let err_msg = format!("capture worker failed: {join_err}");
+                        let had_any_frame = {
+                            let mut guard = session.inner.lock();
+                            guard.last_error = Some(err_msg.clone());
+                            guard.frames_captured > 0
+                        };
+                        if !had_any_frame && consecutive_errors >= 3 {
+                            session.close_with_reason(err_msg, false);
+                            break;
+                        }
                         let base_ms = (1000u64 / u64::from(fps)).max(16);
                         let backoff_ms =
                             (base_ms * u64::from(1u32 << consecutive_errors.min(4))).min(2000);
@@ -1203,7 +1250,30 @@ impl WindowStreamSession {
             current_max_dimension: guard.config.max_dimension,
             backend: guard.backend,
             closed: self.is_closed(),
+            close_reason: guard.close_reason.clone(),
+            permission_denied: guard.permission_denied,
+            last_error: guard.last_error.clone(),
         }
+    }
+
+    /// Closes this streaming session with an honest terminal reason and immediately wakes any
+    /// `subscribe_latest()` listeners so UI never remains stuck in `Connecting`.
+    pub fn close_with_reason(&self, reason: impl Into<String>, permission_denied: bool) {
+        let reason_str = reason.into();
+        {
+            let mut guard = self.inner.lock();
+            if guard.close_reason.is_none() && !reason_str.trim().is_empty() {
+                guard.close_reason = Some(reason_str.clone());
+            }
+            if permission_denied {
+                guard.permission_denied = true;
+            }
+            if !reason_str.trim().is_empty() {
+                guard.last_error = Some(reason_str);
+            }
+        }
+        self.close();
+        let _ = self.latest_tx.send_modify(|_| {});
     }
 
     /// Closes this streaming session and releases any active native capture handles.
@@ -1293,6 +1363,63 @@ impl WindowStreamHub {
             .get(session_id.trim())
             .filter(|s| !s.is_closed())
             .cloned()
+    }
+
+    /// Returns a fresh cached [`crate::capture::CapturedFrame`] from any open stream session
+    /// matching `target` (when captured within `max_age_ms`) so trajectory step recording can
+    /// reuse a live frame with zero extra OS capture overhead.
+    pub fn find_fresh_frame_for_target(
+        &self,
+        target: &gpui_telegram_proto::ActionTarget,
+        max_age_ms: u64,
+    ) -> Option<crate::capture::CapturedFrame> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let sessions: Vec<Arc<WindowStreamSession>> = self
+            .sessions
+            .read()
+            .values()
+            .filter(|s| !s.is_closed())
+            .cloned()
+            .collect();
+        for sess in sessions {
+            let cfg_target = sess.config().target;
+            let matches_target = match (target, &cfg_target) {
+                (
+                    gpui_telegram_proto::ActionTarget::Window { window_id, .. },
+                    StreamTargetKind::Window {
+                        window_id: swid, ..
+                    },
+                ) => *window_id > 0 && *window_id == *swid,
+                (
+                    gpui_telegram_proto::ActionTarget::Desktop { display_id },
+                    StreamTargetKind::Desktop {
+                        display_id: sdisp,
+                    },
+                ) => {
+                    let wanted = display_id.parse::<u32>().ok().unwrap_or(0);
+                    sdisp.unwrap_or(0) == wanted
+                }
+                _ => false,
+            };
+            if !matches_target {
+                continue;
+            }
+            if let Some(frame) = sess.latest_frame() {
+                let age_ms = now_ms.saturating_sub(frame.timestamp_ms).max(0) as u64;
+                if age_ms <= max_age_ms && !frame.data.is_empty() && frame.width > 0 && frame.height > 0 {
+                    return Some(crate::capture::CapturedFrame {
+                        width: frame.width,
+                        height: frame.height,
+                        mime_type: frame.mime_type.clone(),
+                        data: frame.data.clone(),
+                        captured_at_ms: frame.timestamp_ms,
+                        display_id: 0,
+                        seq: frame.seq,
+                    });
+                }
+            }
+        }
+        None
     }
 
     pub fn list_sessions(&self) -> Vec<WindowStreamSessionSummary> {

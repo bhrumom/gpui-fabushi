@@ -2255,6 +2255,50 @@ pub fn resolve_channel_brief_avatar_style(
     }
 }
 
+/// Deterministic horizontal geometry for an overlapping row of fixed-size avatar slots.
+///
+/// Positioned via `.absolute().left(px(left_px))` inside a `.relative().w(px(total_width_px))`
+/// container so Taffy's flex intrinsic-size pass never collapses the row width to `0.0` under
+/// negative margins on `flex_shrink_0` items (which otherwise shifts centered group headers right
+/// by half their width and misaligns them with the group name pill below).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlappingAvatarRowLayout {
+    pub slot_lefts_px: Vec<f32>,
+    pub total_width_px: f32,
+}
+
+/// Computes exact `(slot_lefts_px, total_width_px)` for a left-to-right overlapping avatar strip.
+///
+/// `overlaps_px[idx]` (typically negative for `idx > 0`) shifts slot `idx` relative to the right
+/// edge of slot `idx - 1`, clamped so no slot starts before `0.0`.
+pub fn compute_overlapping_avatar_row_layout(
+    slot_widths_px: &[f32],
+    overlaps_px: &[f32],
+) -> OverlappingAvatarRowLayout {
+    let mut slot_lefts_px = Vec::with_capacity(slot_widths_px.len());
+    let mut cursor_x = 0.0_f32;
+    let mut total_width_px = 0.0_f32;
+    for (idx, &raw_w) in slot_widths_px.iter().enumerate() {
+        let w = if raw_w.is_finite() {
+            raw_w.max(0.0)
+        } else {
+            0.0
+        };
+        if idx > 0 {
+            let raw_ov = overlaps_px.get(idx).copied().unwrap_or(0.0);
+            let ov = if raw_ov.is_finite() { raw_ov } else { 0.0 };
+            cursor_x = (cursor_x + ov).max(0.0);
+        }
+        slot_lefts_px.push(cursor_x);
+        cursor_x += w;
+        total_width_px = total_width_px.max(cursor_x);
+    }
+    OverlappingAvatarRowLayout {
+        slot_lefts_px,
+        total_width_px,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_channel_avatar_with_hover(
     members: &[ChannelMember],
@@ -2341,19 +2385,39 @@ pub fn render_channel_avatar_with_hover(
             } else {
                 0.0
             };
-            let mut row = div().flex().items_center().h(px(eval.size_px));
+            let slot_specs: Vec<(bool, f32)> = eval
+                .shown_member_ids
+                .iter()
+                .enumerate()
+                .map(|(idx, agent_id)| {
+                    let brief = find_agent(agent_id);
+                    let has_custom_photo = brief
+                        .and_then(|b| b.avatar_url.as_deref())
+                        .is_some_and(crate::components::avatar::is_usable_custom_avatar_url);
+                    let visual_overlap = if idx == 0 {
+                        0.0
+                    } else if has_custom_photo {
+                        -(eval.size_px * 0.24).clamp(4.0, 11.0)
+                    } else {
+                        -(eval.size_px * 0.16).clamp(3.0, 9.0)
+                    };
+                    (has_custom_photo, visual_overlap)
+                })
+                .collect();
+            let slot_widths = vec![eval.size_px; shown_count];
+            let slot_overlaps: Vec<f32> = slot_specs.iter().map(|(_, ov)| *ov).collect();
+            let row_layout = compute_overlapping_avatar_row_layout(&slot_widths, &slot_overlaps);
+            let mut row = div()
+                .relative()
+                .w(px(row_layout.total_width_px))
+                .h(px(eval.size_px))
+                .flex_shrink_0();
             for (idx, agent_id) in eval.shown_member_ids.iter().enumerate() {
                 let brief = find_agent(agent_id);
-                let has_custom_photo = brief
-                    .and_then(|b| b.avatar_url.as_deref())
-                    .is_some_and(crate::components::avatar::is_usable_custom_avatar_url);
+                let has_custom_photo = slot_specs[idx].0;
+                let left_px = row_layout.slot_lefts_px[idx];
                 let border_px = if has_custom_photo { photo_border_px } else { 0.0 };
                 let inner_px = (eval.size_px - 2.0 * border_px).max(8.0);
-                let visual_overlap = if has_custom_photo {
-                    -(eval.size_px * 0.24).clamp(4.0, 11.0)
-                } else {
-                    -(eval.size_px * 0.16).clamp(3.0, 9.0)
-                };
                 let (resolved_seed, resolved_prism, resolved_candy) =
                     resolve_channel_brief_avatar_style(brief, agent_id);
                 let mut p = AgentAvatarProps::new(resolved_seed)
@@ -2382,9 +2446,11 @@ pub fn render_channel_avatar_with_hover(
                 );
                 row = row.child(
                     div()
+                        .absolute()
+                        .left(px(left_px))
+                        .top(px(0.0))
                         .w(px(eval.size_px))
                         .h(px(eval.size_px))
-                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2395,7 +2461,6 @@ pub fn render_channel_avatar_with_hover(
                                     .border_color(rgb(cutout_rgb))
                             })
                         })
-                        .when(idx > 0, |el| el.ml(px(visual_overlap)))
                         .child(face_el),
                 );
             }
@@ -2717,15 +2782,41 @@ impl ChannelActivityIndicatorState {
         let snap = self.snapshot((now_sec.max(0.0) * 1000.0) as u64);
         let cutout_rgb = if dark_scheme { 0x1C1C1E } else { 0xF5F5F7 };
         let use_cutout = self.face_ids.len() >= 2;
-        let mut faces_row = div().flex().items_center().flex_shrink_0();
+        let mut face_positions: Vec<(f32, f32, f32, bool)> =
+            Vec::with_capacity(self.face_ids.len());
+        let mut cursor_x = 0.0_f32;
+        let mut total_faces_w = 0.0_f32;
+        let mut has_active_face = false;
+        for id in &self.face_ids {
+            let is_leaving = self.leaving_ids.contains(id);
+            let face_size: f32 = if is_leaving { 14.0 } else { 22.0 };
+            if is_leaving {
+                let left_px = cursor_x.max(0.0);
+                face_positions.push((left_px, 4.0, face_size, true));
+                cursor_x = (cursor_x + face_size + CHANNEL_ACTIVITY_LEAVING_MARGIN_END_PX).max(0.0);
+            } else {
+                if has_active_face {
+                    cursor_x = (cursor_x + snap.overlap_px).max(0.0);
+                }
+                let left_px = cursor_x;
+                face_positions.push((left_px, 0.0, face_size, false));
+                cursor_x += face_size;
+                total_faces_w = total_faces_w.max(cursor_x);
+                has_active_face = true;
+            }
+        }
+        let mut faces_row = div()
+            .relative()
+            .w(px(total_faces_w))
+            .h(px(22.0))
+            .flex_shrink_0();
         for (idx, id) in self.face_ids.iter().enumerate() {
             let brief = self
                 .active_workers
                 .iter()
                 .find(|w| w.id == *id)
                 .or_else(|| self.last_seen.get(id));
-            let is_leaving = self.leaving_ids.contains(id);
-            let face_size: f32 = if is_leaving { 14.0 } else { 22.0 };
+            let (left_px, top_px, face_size, is_leaving) = face_positions[idx];
             let border_px: f32 = if use_cutout { 1.5 } else { 0.0 };
             let inner_size = (face_size - 2.0 * border_px).max(8.0);
             let mut p = AgentAvatarProps::new(
@@ -2745,9 +2836,11 @@ impl ChannelActivityIndicatorState {
 
             faces_row = faces_row.child(
                 div()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
                     .w(px(face_size))
                     .h(px(face_size))
-                    .flex_shrink_0()
                     .rounded_full()
                     .overflow_hidden()
                     .flex()
@@ -2758,12 +2851,7 @@ impl ChannelActivityIndicatorState {
                             .border(px(border_px))
                             .border_color(rgb(cutout_rgb))
                     })
-                    .when(idx > 0, |el| el.ml(px(snap.overlap_px)))
-                    .when(is_leaving, |el| {
-                        el.mr(px(CHANNEL_ACTIVITY_LEAVING_MARGIN_END_PX))
-                            .mt(px(4.0))
-                            .opacity(0.0)
-                    })
+                    .when(is_leaving, |el| el.opacity(0.0))
                     .child(render_agent_avatar(&p, None, now_sec)),
             );
         }

@@ -6341,10 +6341,24 @@ impl Render for ConversationStage {
                                     workers.push(to_label);
                                 }
                             }
+                            let shown_workers: Vec<&String> = workers.iter().take(3).collect();
+                            let worker_slot_px = 36.0_f32;
+                            let worker_widths = vec![worker_slot_px; shown_workers.len()];
+                            let worker_overlaps: Vec<f32> = (0..shown_workers.len())
+                                .map(|i| if i == 0 { 0.0 } else { -10.0 })
+                                .collect();
+                            let worker_row =
+                                crate::components::bloub_avatar::compute_overlapping_avatar_row_layout(
+                                    &worker_widths,
+                                    &worker_overlaps,
+                                );
                             let avatar_stack = div()
-                                .flex()
-                                .items_center()
-                                .children(workers.iter().take(3).enumerate().map(|(i, name)| {
+                                .relative()
+                                .w(px(worker_row.total_width_px))
+                                .h(px(worker_slot_px))
+                                .flex_shrink_0()
+                                .children(shown_workers.into_iter().enumerate().map(|(i, name)| {
+                                    let left_px = worker_row.slot_lefts_px[i];
                                     let h = name
                                         .bytes()
                                         .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
@@ -6353,10 +6367,17 @@ impl Render for ConversationStage {
                                         TdesktopThemePalette::bot_hue_name_for_id(h),
                                     );
                                     div()
-                                        .when(i > 0, |d| d.ml(px(-10.0)))
+                                        .absolute()
+                                        .left(px(left_px))
+                                        .top(px(0.0))
+                                        .w(px(worker_slot_px))
+                                        .h(px(worker_slot_px))
                                         .rounded_full()
                                         .border_2()
                                         .border_color(ob.bg_canvas())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .child(crate::components::avatar::render_plush_bot_avatar_interactive(
                                             format!(
                                                 "stage-channel-worker:{}:{i}:{}",

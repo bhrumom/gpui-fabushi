@@ -1739,3 +1739,102 @@ fn top_chrome_avatar_and_decluttered_chrome_invariants() {
         "Apple/Fabushi sidebar stories strip must stay hidden when 0 stories are active"
     );
 }
+
+#[test]
+fn group_header_overlapping_avatar_row_centering_and_alignment_invariants() {
+    use gpui_telegram_desktop::components::bloub_avatar::compute_overlapping_avatar_row_layout;
+
+    // 1. Empty strip -> zero width, zero slots.
+    let empty = compute_overlapping_avatar_row_layout(&[], &[]);
+    assert!(empty.slot_lefts_px.is_empty());
+    assert!((empty.total_width_px - 0.0).abs() < 0.01);
+
+    // 2. Single 46px group avatar -> exact 46px box centered at 23px.
+    let one = compute_overlapping_avatar_row_layout(&[46.0], &[0.0]);
+    assert_eq!(one.slot_lefts_px, vec![0.0]);
+    assert!((one.total_width_px - 46.0).abs() < 0.01);
+
+    // 3. Three 46px 3D figurine avatars with -7px overlap -> exact 124px box with
+    //    middle avatar centered at 39 + 23 = 62px == total_width_px / 2.
+    let three_3d = compute_overlapping_avatar_row_layout(&[46.0, 46.0, 46.0], &[0.0, -7.0, -7.0]);
+    assert_eq!(three_3d.slot_lefts_px, vec![0.0, 39.0, 78.0]);
+    assert!((three_3d.total_width_px - 124.0).abs() < 0.01);
+    let mid_avatar_center = three_3d.slot_lefts_px[1] + 46.0 * 0.5;
+    assert!(
+        (mid_avatar_center - three_3d.total_width_px * 0.5).abs() < 0.01,
+        "middle avatar must align with strip midpoint so 3-avatar header centers over group name pill"
+    );
+
+    // 4. Three 46px custom photo avatars with -10px overlap -> exact 118px box.
+    let three_photo =
+        compute_overlapping_avatar_row_layout(&[46.0, 46.0, 46.0], &[0.0, -10.0, -10.0]);
+    assert_eq!(three_photo.slot_lefts_px, vec![0.0, 36.0, 72.0]);
+    assert!((three_photo.total_width_px - 118.0).abs() < 0.01);
+
+    // 5. Four 46px avatars -> symmetric 163px strip; mixed custom photo + 3D figurine;
+    //    and non-finite/oversized overlap clamping guards.
+    let four_3d =
+        compute_overlapping_avatar_row_layout(&[46.0; 4], &[0.0, -7.0, -7.0, -7.0]);
+    assert_eq!(four_3d.slot_lefts_px, vec![0.0, 39.0, 78.0, 117.0]);
+    assert!((four_3d.total_width_px - 163.0).abs() < 0.01);
+
+    let mixed = compute_overlapping_avatar_row_layout(&[46.0, 46.0, 46.0], &[0.0, -10.0, -7.0]);
+    assert_eq!(mixed.slot_lefts_px, vec![0.0, 36.0, 75.0]);
+    assert!((mixed.total_width_px - 121.0).abs() < 0.01);
+
+    let extreme = compute_overlapping_avatar_row_layout(
+        &[f32::NAN, 46.0, f32::INFINITY],
+        &[f32::NAN, -999.0, -10.0],
+    );
+    assert!(extreme.total_width_px.is_finite());
+    assert!(extreme.slot_lefts_px.iter().all(|x| x.is_finite() && *x >= 0.0));
+
+    // 6. Structural Taffy 0.9.0 regression guard: floating group header avatars,
+    //    ChannelAvatarLayout::Row, and ChannelActivityIndicatorState::render must use
+    //    explicit-width relative containers with absolute left offsets instead of negative
+    //    margin-left on flex_shrink_0 items (which collapses intrinsic container width to 0px
+    //    and shifts centered group avatars right by half their width off the group name pill).
+    let bars_src = include_str!("../src/views/stage/stage_bars.rs");
+    let group_start = bars_src
+        .find("if img_url.is_none() && !props.group_header_members.is_empty()")
+        .expect("group header members branch must exist in render_muse_avatar_and_pill_column");
+    let group_end = bars_src[group_start..]
+        .find("} else if is_bot {")
+        .expect("group branch must precede is_bot branch");
+    let group_branch = &bars_src[group_start..group_start + group_end];
+    assert!(
+        group_branch.contains("compute_overlapping_avatar_row_layout("),
+        "floating group header must compute explicit strip width via compute_overlapping_avatar_row_layout"
+    );
+    assert!(
+        group_branch.contains(".w(px(row_layout.total_width_px))"),
+        "floating group header strip must carry explicit width so flex_col().items_center() centers it over the group name pill"
+    );
+    assert!(
+        !group_branch.contains(".ml(px(overlap_px))") && !group_branch.contains(".ml(px(-4.0))"),
+        "floating group header must not use negative margin-left inside auto-width flex rows"
+    );
+
+    let cluster_src = include_str!("../src/components/bloub_avatar/clusters_and_editor.rs");
+    let row_start = cluster_src
+        .find("ChannelAvatarLayout::Row => {")
+        .and_then(|first| {
+            cluster_src[first + 1..]
+                .find("ChannelAvatarLayout::Row => {")
+                .map(|off| first + 1 + off)
+        })
+        .expect("render_channel_avatar_with_hover Row match arm must exist");
+    let row_end = cluster_src[row_start..]
+        .find("ChannelAvatarLayout::Cluster => {")
+        .expect("Row arm must precede Cluster arm");
+    let row_arm = &cluster_src[row_start..row_start + row_end];
+    assert!(
+        row_arm.contains("compute_overlapping_avatar_row_layout(")
+            && row_arm.contains(".w(px(row_layout.total_width_px))"),
+        "ChannelAvatarLayout::Row must compute and apply explicit strip width"
+    );
+    assert!(
+        !row_arm.contains(".ml(px(visual_overlap))"),
+        "ChannelAvatarLayout::Row must not apply negative margin-left on flex_shrink_0 items"
+    );
+}

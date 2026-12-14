@@ -3679,24 +3679,49 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
             let shown_members: Vec<&crate::components::avatar::GroupHeaderMemberInfo> =
                 props.group_header_members.iter().take(4).collect();
             let shown_count = shown_members.len();
-            let mut row = div().flex().items_center().h(px(slot_px));
+            let slot_specs: Vec<(bool, f32)> = shown_members
+                .iter()
+                .enumerate()
+                .map(|(idx, member)| {
+                    let has_custom_photo = member
+                        .brief
+                        .avatar_url
+                        .as_deref()
+                        .is_some_and(crate::components::avatar::is_usable_custom_avatar_url);
+                    let overlap_px = if idx == 0 {
+                        0.0
+                    } else if has_custom_photo {
+                        -10.0
+                    } else {
+                        -7.0
+                    };
+                    (has_custom_photo, overlap_px)
+                })
+                .collect();
+            let slot_widths = vec![slot_px; shown_count];
+            let slot_overlaps: Vec<f32> = slot_specs.iter().map(|(_, ov)| *ov).collect();
+            let row_layout = crate::components::bloub_avatar::compute_overlapping_avatar_row_layout(
+                &slot_widths,
+                &slot_overlaps,
+            );
+            let mut strip = div()
+                .relative()
+                .w(px(row_layout.total_width_px))
+                .h(px(slot_px))
+                .flex_shrink_0();
             for (idx, member) in shown_members.into_iter().enumerate() {
                 let uid = member.user_id;
                 let m_hover_key = format!("muse-stage-group-member:{chat_id_val}:{uid}");
                 let m_hover_cb = m_hover_key.clone();
                 let a_click = a_member_click.clone();
-                let has_custom_photo = member
-                    .brief
-                    .avatar_url
-                    .as_deref()
-                    .is_some_and(crate::components::avatar::is_usable_custom_avatar_url);
+                let has_custom_photo = slot_specs[idx].0;
+                let left_px = row_layout.slot_lefts_px[idx];
                 let border_px = if has_custom_photo && shown_count >= 2 {
                     2.0
                 } else {
                     0.0
                 };
                 let inner_px = (slot_px - 2.0 * border_px).max(16.0);
-                let overlap_px = if has_custom_photo { -10.0 } else { -7.0 };
                 let (resolved_seed, resolved_prism, resolved_candy) =
                     crate::components::avatar::resolve_channel_brief_avatar_style(
                         Some(&member.brief),
@@ -3725,13 +3750,14 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
                     palette.accent,
                     if is_dark { 0.20 } else { 0.14 },
                 );
-                row = row.child(
+                strip = strip.child(
                     div()
                         .id(("topbar-group-member-avatar", uid))
-                        .relative()
+                        .absolute()
+                        .left(px(left_px))
+                        .top(px(0.0))
                         .w(px(slot_px))
                         .h(px(slot_px))
-                        .flex_shrink_0()
                         .cursor_pointer()
                         .occlude()
                         .rounded_full()
@@ -3739,7 +3765,6 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(idx > 0, |el| el.ml(px(overlap_px)))
                         .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
                             if crate::components::bloub_avatar::set_live_avatar_group_hover(
                                 &m_hover_cb,
@@ -3782,8 +3807,8 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
                             el.child(
                                 div()
                                     .absolute()
-                                    .bottom(px(0.0))
-                                    .right(px(0.0))
+                                    .bottom(px(4.0))
+                                    .right(px(1.0))
                                     .w(px(14.0))
                                     .h(px(14.0))
                                     .rounded_full()
@@ -3803,29 +3828,38 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
             }
             if props.group_header_members.len() > 4 {
                 let extra = props.group_header_members.len() - 4;
-                row = row.child(
-                    div()
-                        .ml(px(-4.0))
-                        .px(px(6.0))
-                        .h(px(22.0))
-                        .rounded_full()
-                        .bg(if is_dark {
-                            rgb(0x2E2E34)
-                        } else {
-                            rgb(0xE2E2E8)
-                        })
-                        .border_1()
-                        .border_color(canvas_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ob.text_primary())
-                        .child(format!("+{extra}")),
-                );
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(slot_px))
+                    .flex_shrink_0()
+                    .gap(px(2.0))
+                    .child(strip)
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if is_dark {
+                                rgb(0x2E2E34)
+                            } else {
+                                rgb(0xE2E2E8)
+                            })
+                            .border_1()
+                            .border_color(canvas_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .child(format!("+{extra}")),
+                    )
+                    .into_any_element()
+            } else {
+                strip.into_any_element()
             }
-            row.into_any_element()
         } else {
             let (members, agents) = build_channel_avatar_inputs(
                 chat_id_val,
@@ -3988,6 +4022,7 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
         .child(
             div()
                 .id("topbar-peer-header")
+                .flex_shrink_0()
                 .cursor_pointer()
                 .occlude()
                 .flex()

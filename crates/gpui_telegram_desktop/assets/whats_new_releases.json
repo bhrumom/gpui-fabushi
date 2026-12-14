@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.63.5",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 Fabushi 群聊顶部悬浮头像未水平居中且与下方群聊名称胶囊错位偏右的问题：将重叠多成员头像行改为确定性显式宽度的绝对定位排版，彻底避免底层 Flex 引擎在带负边距的 `flex_shrink_0` 子项上将容器固有宽度塌缩为 0，确保 1~4 人及 5 人以上（含 `+N` 溢出徽章）群聊头像均精确居中并与群聊名称完美对齐。",
+            "同步优化群主星标徽章的垂直位置，避免居中后被下方群聊名称胶囊遮挡；同时统一修复群聊空状态欢迎页、内联标题栏及多智能体并发活动条中的重叠头像行宽度计算。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed centered Fabushi group chat floating header avatars drifting to the right and misaligning with the group name pill below: replaced negative left margins on `flex_shrink_0` avatar slots with a deterministic explicit-width positioned strip so Taffy's intrinsic flex sizing never collapses the row width to 0, keeping 1–4 member and 5+ member (`+N` badge) group avatars dead-center above the group title.",
+            "Adjusted the group owner star badge vertical offset so it stays clear of the centered group name pill below, and applied the same explicit-width overlapping avatar row layout across the group empty state, inline header, and live multi-agent activity strip."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.63.4",
     "date": "2026-12-13",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.63.4",

@@ -1480,6 +1480,7 @@ pub fn apply_workflow_ui_action(
                             .rename_workflow(&state.workflow_id, tmpl_title);
                     }
                 }
+                state.view_mode = WorkflowStudioViewMode::Canvas;
                 state.fit_to_live_viewport();
                 if let Some(rt) = runtime {
                     persist_graph_to_runtime(state, rt, lang);
@@ -1487,6 +1488,7 @@ pub fn apply_workflow_ui_action(
             }
         }
         WorkflowUiAction::StartBlankCanvas => {
+            state.view_mode = WorkflowStudioViewMode::Canvas;
             state.dismissed_starter_for = Some(state.workflow_id.clone());
         }
         WorkflowUiAction::CloseTab(wf_id) => {
@@ -1696,6 +1698,7 @@ pub fn apply_workflow_ui_action(
                                 state.graph = probe.graph;
                                 state.has_active_workflow = true;
                             }
+                            state.view_mode = WorkflowStudioViewMode::Canvas;
                             state.import_dialog_open = false;
                             state.import_error = None;
                             state.active_text_input = WorkflowTextInputTarget::None;

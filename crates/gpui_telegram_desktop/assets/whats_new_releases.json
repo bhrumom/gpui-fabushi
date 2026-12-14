@@ -1,8 +1,8 @@
 [
   {
-    "version": "2.66.0",
+    "version": "2.66.1",
     "date": "2026-12-14",
-    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.66.0",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.66.1",
     "zh": {
       "notices": [],
       "groups": [
@@ -25,7 +25,7 @@
         {
           "type": "fixed",
           "items": [
-            "修复内置 3D 场景包中 3 处上游历史 JavaScript 语法缺陷（`lanternfall.fapp`、`tokyo-qwen4-l.fapp` 行首 BOM 转义与 `taj-mahal-ergo-v1.fapp` 十六进制字面量拼写错误），并修复 Linux / Windows 从 CEF 卡片滑入原生 3D `.fbscene` 世界时后台未挂载 `CefEngineSurface` 抢占 GPUI 键盘焦点导致 `WASD`/`QE`/`B`/`C`/`T` 快捷键失效的问题。"
+            "修复内置 3D 场景包中 3 处上游历史 JavaScript 语法缺陷（`lanternfall.fapp`、`tokyo-qwen4-l.fapp` 行首 BOM 转义与 `taj-mahal-ergo-v1.fapp` 十六进制字面量拼写错误），修复 Linux / Windows 从 CEF 卡片滑入原生 3D `.fbscene` 世界时后台未挂载 `CefEngineSurface` 抢占 GPUI 键盘焦点导致 `WASD`/`QE`/`B`/`C`/`T` 快捷键失效的问题，并修复工作流画布导入 JSON / 应用模板 / 新建空白画布后未自动切换至 `Canvas` 视图模式导致 `+` 缩放与 `Cmd/Ctrl+F` 搜索快捷键不响应的问题。"
           ]
         }
       ]
@@ -52,7 +52,7 @@
         {
           "type": "fixed",
           "items": [
-            "Healed 3 upstream JavaScript `SyntaxError`s across bundled 3D `.fapp` packages (`lanternfall.fapp`, `tokyo-qwen4-l.fapp` stray line-leading BOM escapes, and `taj-mahal-ergo-v1.fapp` hex literal typo) and fixed a Linux/Windows focus-steal bug where an unmounted `CefEngineSurface` could capture GPUI keyboard focus away from Native 3D `.fbscene` worlds."
+            "Healed 3 upstream JavaScript `SyntaxError`s across bundled 3D `.fapp` packages (`lanternfall.fapp`, `tokyo-qwen4-l.fapp` stray line-leading BOM escapes, and `taj-mahal-ergo-v1.fapp` hex literal typo), fixed a Linux/Windows focus-steal bug where an unmounted `CefEngineSurface` could capture GPUI keyboard focus away from Native 3D `.fbscene` worlds, and ensured Workflows Studio transitions to `Canvas` view mode upon JSON import, template application, or blank canvas creation so `+` zoom and `Cmd/Ctrl+F` node search shortcuts respond immediately."
           ]
         }
       ]

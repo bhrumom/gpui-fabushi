@@ -1253,7 +1253,7 @@ static id<MTLBuffer> fabushi_make_uma_buffer(
 @property (nonatomic, strong) id<MTLRenderPipelineState> skyBackgroundMotionPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> worldNoMotionPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> worldMotionPipeline;
-@property (nonatomic, strong) id<MTLRenderPipelineState> copyDownsamplePipeline;
+@property (nonatomic, strong) id<MTLRenderPipelineState> hdrDownsamplePipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseDownPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseUpPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> tonemapPresentPipeline;
@@ -1535,7 +1535,7 @@ static id<MTLBuffer> fabushi_make_uma_buffer(
     _worldMotionPipeline = makeRender(
         fnWorldVert, fnWorldFrag, MTLPixelFormatRGBA16Float, MTLPixelFormatRG16Float, MTLPixelFormatDepth32Float
     );
-    _copyDownsamplePipeline = makeRender(
+    _hdrDownsamplePipeline = makeRender(
         fnFsVert, fnCopyDown, MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, MTLPixelFormatInvalid
     );
     _kawaseDownPipeline = makeRender(
@@ -1550,7 +1550,7 @@ static id<MTLBuffer> fabushi_make_uma_buffer(
 
     if (!_resetIndirectPipeline || !_cullInstancesPipeline || !_quarterCloudPipeline ||
         !_skyBackgroundNoMotionPipeline || !_skyBackgroundMotionPipeline ||
-        !_worldNoMotionPipeline || !_worldMotionPipeline || !_copyDownsamplePipeline ||
+        !_worldNoMotionPipeline || !_worldMotionPipeline || !_hdrDownsamplePipeline ||
         !_kawaseDownPipeline || !_kawaseUpPipeline || !_tonemapPresentPipeline) {
         return NO;
     }
@@ -2115,7 +2115,7 @@ static id<MTLBuffer> fabushi_make_uma_buffer(
     // ------------------------------------------------------------------------
     [self encodeFullscreenPassOnCommandBuffer:cmdBuf
                                 targetTexture:_prevFrameHdrMipTexture
-                                     pipeline:_copyDownsamplePipeline
+                                     pipeline:_hdrDownsamplePipeline
                                          tex0:_sceneHdrTexture
                                          tex1:nil
                                    postParams:NULL];
@@ -2352,9 +2352,9 @@ static id<MTLBuffer> fabushi_make_uma_buffer(
 - (void)play;
 - (void)pause;
 - (void)seekToSeconds:(double)seconds;
-- (nullable IOSurfaceRef)copyLatestFrameWithTimestamp:(double *)outTimeSecs
-                                                width:(uint32_t *)outWidth
-                                               height:(uint32_t *)outHeight;
+- (nullable IOSurfaceRef)pollRetainedFrameWithTimestamp:(double *)outTimeSecs
+                                                  width:(uint32_t *)outWidth
+                                                 height:(uint32_t *)outHeight;
 - (void)teardown;
 
 @end
@@ -2477,9 +2477,9 @@ static id<MTLBuffer> fabushi_make_uma_buffer(
     }
 }
 
-- (nullable IOSurfaceRef)copyLatestFrameWithTimestamp:(double *)outTimeSecs
-                                                width:(uint32_t *)outWidth
-                                               height:(uint32_t *)outHeight {
+- (nullable IOSurfaceRef)pollRetainedFrameWithTimestamp:(double *)outTimeSecs
+                                                  width:(uint32_t *)outWidth
+                                                 height:(uint32_t *)outHeight {
     if (_playerItem != nil && _videoOutput != nil) {
         CMTime itemTime = [_videoOutput itemTimeForHostTime:CACurrentMediaTime()];
         if (!CMTIME_IS_NUMERIC(itemTime)) {
@@ -2736,9 +2736,9 @@ void *fabushi_video_twin_copy_frame(
             return NULL;
         }
         FabushiVideoTwinPlayer *player = (__bridge FabushiVideoTwinPlayer *)player_ptr;
-        IOSurfaceRef surf = [player copyLatestFrameWithTimestamp:out_time_secs
-                                                           width:out_width
-                                                          height:out_height];
+        IOSurfaceRef surf = [player pollRetainedFrameWithTimestamp:out_time_secs
+                                                             width:out_width
+                                                            height:out_height];
         return (void *)surf;
     }
 }

@@ -45,8 +45,9 @@ use crate::engine::prompts::{
 };
 use crate::engine::protocol::{
     ContextKind, ContextMenuCommand, CursorKind, DialogKind, DownloadFile, DownloadState,
-    EngineCapabilities, EngineMsg, HostMsg, PageContextMenu, PageDialog, PermissionKind,
-    PickedElement, PointerBtn, RemoteProxyConfig, SitePermissionEntry, TabSnapshot, WireCookie,
+    EngineCapabilities, EngineMsg, FileDialogKind, HostMsg, PageContextMenu, PageDialog,
+    PermissionKind, PickedElement, PointerBtn, RemoteProxyConfig, SitePermissionEntry,
+    TabSnapshot, WireCookie,
 };
 use sha2::{Digest, Sha256};
 use crate::engine::residency::{ResidencyEvent, TabResidency, step_residency};
@@ -347,6 +348,18 @@ pub enum CefHostUiEvent {
         origin: String,
         kind: String,
         options_json: String,
+    },
+    /// A human-controlled tab requested a native OS file open/save dialog to be presented by the
+    /// foreground desktop app (`CefEngineHost::answer_file_dialog`).
+    FileDialogRequested {
+        tab_id: u64,
+        id: u64,
+        mode: FileDialogKind,
+        title: String,
+        default_file_path: String,
+        accept_filters: Vec<String>,
+        accept_extensions: Vec<String>,
+        accept_descriptions: Vec<String>,
     },
 }
 
@@ -953,6 +966,7 @@ struct InnerState {
     target_frame_rate_fps: Option<u32>,
     dark_mode: bool,
     host_passkeys: bool,
+    host_file_dialogs: bool,
     share_sign_ins: bool,
     /// Configurable MV3 extensions toggle advertised in `HostMsg::Hello`.
     extensions_enabled: bool,
@@ -1683,6 +1697,7 @@ impl CefEngineHost {
                 target_frame_rate_fps: None,
                 dark_mode: true,
                 host_passkeys: false,
+                host_file_dialogs: false,
                 share_sign_ins: false,
                 extensions_enabled,
                 extension_paths: Vec::new(),
@@ -2928,21 +2943,29 @@ impl CefEngineHost {
 
         let (outbox_tx, outbox_rx) = mpsc::channel::<HostMsg>();
 
-        let (host_passkeys, extensions_enabled, daily_driver, target_frame_rate_fps, initial_priority_tab) =
-            self.inner
-                .lock()
-                .map(|mut g| {
-                    g.dmabuf_pools.clear();
-                    g.dmabuf_fallback_sent = false;
-                    (
-                        g.host_passkeys,
-                        g.extensions_enabled || !g.extension_paths.is_empty(),
-                        g.daily_driver,
-                        g.target_frame_rate_fps,
-                        g.focused_tab.or(g.user_visible_tab),
-                    )
-                })
-                .unwrap_or((false, false, false, None, None));
+        let (
+            host_passkeys,
+            host_file_dialogs,
+            extensions_enabled,
+            daily_driver,
+            target_frame_rate_fps,
+            initial_priority_tab,
+        ) = self
+            .inner
+            .lock()
+            .map(|mut g| {
+                g.dmabuf_pools.clear();
+                g.dmabuf_fallback_sent = false;
+                (
+                    g.host_passkeys,
+                    g.host_file_dialogs,
+                    g.extensions_enabled || !g.extension_paths.is_empty(),
+                    g.daily_driver,
+                    g.target_frame_rate_fps,
+                    g.focused_tab.or(g.user_visible_tab),
+                )
+            })
+            .unwrap_or((false, false, false, false, None, None));
 
         // Queue Hello + color scheme (+ explicit frame rate if configured) immediately.
         let _ = outbox_tx.send(HostMsg::Hello {
@@ -2954,6 +2977,7 @@ impl CefEngineHost {
             tab_lifecycle: true,
             host_passkeys,
             daily_driver,
+            host_file_dialogs,
         });
         let _ = outbox_tx.send(HostMsg::SetColorScheme { dark: dark_mode });
         if let Some(fps) = target_frame_rate_fps {
@@ -3411,6 +3435,7 @@ impl CefEngineHost {
                     host_clipboard,
                     x11_clipboard,
                     fingerprint_profiles,
+                    host_file_dialogs,
                     ..
                 } => {
                     guard.status = EngineStatus::Ready;
@@ -3439,6 +3464,7 @@ impl CefEngineHost {
                         host_clipboard,
                         x11_clipboard,
                         fingerprint_profiles,
+                        host_file_dialogs,
                     };
                     if permission_sync {
                         let entries: Vec<SitePermissionEntry> = guard
@@ -3987,6 +4013,27 @@ impl CefEngineHost {
                         origin,
                         kind,
                         options_json,
+                    });
+                }
+                EngineMsg::FileDialogRequest {
+                    tab_id,
+                    id,
+                    mode,
+                    title,
+                    default_file_path,
+                    accept_filters,
+                    accept_extensions,
+                    accept_descriptions,
+                } => {
+                    guard.push_ui_event(CefHostUiEvent::FileDialogRequested {
+                        tab_id,
+                        id,
+                        mode,
+                        title,
+                        default_file_path,
+                        accept_filters,
+                        accept_extensions,
+                        accept_descriptions,
                     });
                 }
                 EngineMsg::ContextMenu { tab_id, menu } => {
@@ -6929,6 +6976,24 @@ impl CefEngineHost {
             error_name,
             error_message,
         });
+        self.wake();
+    }
+
+    /// Configures whether the host desktop app presents native OS file open/save dialogs on behalf
+    /// of this windowless CEF sidecar (advertised in `HostMsg::Hello`).
+    pub fn set_host_file_dialogs(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.host_file_dialogs = enabled;
+        }
+    }
+
+    pub fn host_file_dialogs(&self) -> bool {
+        self.inner.lock().map(|g| g.host_file_dialogs).unwrap_or(false)
+    }
+
+    /// Sends the host desktop app's native file picker result (`None` or empty cancels) back to CEF.
+    pub fn answer_file_dialog(&self, tab_id: u64, id: u64, paths: Option<Vec<String>>) {
+        self.send(HostMsg::AnswerFileDialog { tab_id, id, paths });
         self.wake();
     }
 

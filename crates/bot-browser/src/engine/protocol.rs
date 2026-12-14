@@ -243,6 +243,15 @@ pub enum DialogKind {
     Leave,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileDialogKind {
+    Open,
+    OpenMultiple,
+    OpenFolder,
+    Save,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionKind {
@@ -480,6 +489,7 @@ pub struct EngineCapabilities {
     pub host_clipboard: bool,
     pub x11_clipboard: bool,
     pub fingerprint_profiles: bool,
+    pub host_file_dialogs: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -504,6 +514,10 @@ pub enum HostMsg {
         /// non-agent human tabs while keeping agent-driven & preview tabs hardened.
         #[serde(default)]
         daily_driver: bool,
+        /// True when the foreground desktop app presents native OS file open/save dialogs on behalf
+        /// of the windowless CEF sidecar (`EngineMsg::FileDialogRequest` -> `HostMsg::AnswerFileDialog`).
+        #[serde(default)]
+        host_file_dialogs: bool,
     },
     OpenTab {
         tab_id: u64,
@@ -653,6 +667,12 @@ pub enum HostMsg {
     SyncSitePermissions { entries: Vec<SitePermissionEntry> },
     AnswerAuth { tab_id: u64, id: u64, username: Option<String>, password: Option<String> },
     AnswerDownloadSave { tab_id: u64, id: u64, path: Option<String> },
+    AnswerFileDialog {
+        tab_id: u64,
+        id: u64,
+        #[serde(default)]
+        paths: Option<Vec<String>>,
+    },
     StartDownload {
         tab_id: u64,
         url: String,
@@ -742,6 +762,8 @@ pub enum EngineMsg {
         x11_clipboard: bool,
         #[serde(default)]
         fingerprint_profiles: bool,
+        #[serde(default)]
+        host_file_dialogs: bool,
     },
     CopiedImage { tab_id: u64, png_b64: String },
     CopiedText { tab_id: u64, text: String },
@@ -797,6 +819,21 @@ pub enum EngineMsg {
         options_json: String,
     },
     FileChooserBlocked { tab_id: u64 },
+    FileDialogRequest {
+        tab_id: u64,
+        id: u64,
+        mode: FileDialogKind,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        default_file_path: String,
+        #[serde(default)]
+        accept_filters: Vec<String>,
+        #[serde(default)]
+        accept_extensions: Vec<String>,
+        #[serde(default)]
+        accept_descriptions: Vec<String>,
+    },
     FindResult { tab_id: u64, count: u32, active_match: u32, final_update: bool },
     ContextMenu { tab_id: u64, menu: PageContextMenu },
     PageDiagnostic { tab_id: u64, level: String, event: String, fields: Value },

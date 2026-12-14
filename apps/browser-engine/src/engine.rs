@@ -246,6 +246,10 @@ impl EngineManager {
             let prev = self.mach_port.swap(0, Ordering::AcqRel);
             crate::handlers::deallocate_mach_port(prev);
         }
+        self.prompt_shared.host_file_dialogs.store(false, Ordering::Release);
+        for tab in self.tabs.values() {
+            tab.prompts.cancel_file_dialogs();
+        }
         self.previews.cancel_all_proxies();
         self.downloads.cancel_all_pending_saves();
         self.on_disconnect_lifecycle();
@@ -263,8 +267,21 @@ impl EngineManager {
 
     fn handle_msg(&mut self, msg: HostMsg) -> bool {
         match msg {
-            HostMsg::Hello { mach_service, prompts, extensions, download_save, tab_lifecycle, host_passkeys, daily_driver, .. } => {
+            HostMsg::Hello {
+                mach_service,
+                prompts,
+                extensions,
+                download_save,
+                tab_lifecycle,
+                host_passkeys,
+                daily_driver,
+                host_file_dialogs,
+                ..
+            } => {
                 self.prompt_shared.enabled.store(prompts, Ordering::Relaxed);
+                self.prompt_shared
+                    .host_file_dialogs
+                    .store(host_file_dialogs, Ordering::Release);
                 self.app_handles_ext_tabs = extensions;
                 self.host_passkeys = host_passkeys;
                 let effective_daily_driver = self.cli_daily_driver || daily_driver;
@@ -320,6 +337,7 @@ impl EngineManager {
                     x11_clipboard: false,
                     daily_driver: true,
                     fingerprint_profiles: true,
+                    host_file_dialogs: true,
                 });
                 for (&tab_id, t) in &self.tabs {
                     t.menu.cancel_all();
@@ -809,6 +827,12 @@ impl EngineManager {
                     && t.browser.can_go_back() == 0 && !t.prompts.agent_owns_dialogs()
                 {
                     let _ = self.out_tx.send(EngineMsg::DownloadOnlyTab { tab_id });
+                }
+            }
+            HostMsg::AnswerFileDialog { tab_id, id, paths } => {
+                if let Some(t) = self.tabs.get_mut(&tab_id) {
+                    t.held_buttons = 0;
+                    t.prompts.answer_file_dialog(id, paths.as_deref());
                 }
             }
             HostMsg::StartDownload { tab_id, url, filename, auto_open, agent_download } => {
@@ -1636,6 +1660,7 @@ impl EngineManager {
         let dialog = crate::prompts::TabFileDialogHandler::new(
             tab_id,
             is_preview,
+            self.prompt_shared.clone(),
             prompts.clone(),
             self.out_tx.clone(),
         );

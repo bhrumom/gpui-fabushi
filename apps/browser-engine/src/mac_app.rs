@@ -315,10 +315,49 @@ pub fn is_developer_id_signed() -> bool {
     }
 }
 
+/// Drains pending AppKit `NSEvent`s and ready CoreFoundation run-loop sources without blocking.
+///
+/// Pumping AppKit's event queue inside an autorelease pool ensures that any fallback native panel
+/// owned by the sidecar (such as a legacy-host `NSOpenPanel`, `NSPrintPanel`, or DevTools window)
+/// keeps acknowledging WindowServer events and Powerbox XPC callbacks instead of stalling with
+/// macOS's spinning wait cursor.
 pub fn pump_run_loop(seconds: f64) {
-    unsafe {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 1);
-    }
+    const K_CF_RUN_LOOP_RUN_HANDLED_SOURCE: i32 = 4;
+    const MAX_APPKIT_EVENTS: usize = 64;
+    const MAX_CF_SOURCES: usize = 32;
+
+    objc2::rc::autoreleasepool(|_| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApp(mtm);
+            let past = objc2_foundation::NSDate::distantPast();
+            let mode = unsafe { objc2_foundation::NSDefaultRunLoopMode };
+            let mut dispatched = 0usize;
+            for _ in 0..MAX_APPKIT_EVENTS {
+                let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    objc2_app_kit::NSEventMask::Any,
+                    Some(&past),
+                    mode,
+                    true,
+                ) else {
+                    break;
+                };
+                app.sendEvent(&event);
+                dispatched += 1;
+            }
+            if dispatched > 0 {
+                app.updateWindows();
+            }
+        }
+        unsafe {
+            for i in 0..MAX_CF_SOURCES {
+                let timeout = if i == 0 { seconds } else { 0.0 };
+                let res = CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeout, 1);
+                if res != K_CF_RUN_LOOP_RUN_HANDLED_SOURCE {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

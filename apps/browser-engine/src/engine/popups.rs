@@ -305,6 +305,7 @@ impl PopupFactory {
         let dialog = crate::prompts::TabFileDialogHandler::new(
             popup_tab_id,
             false,
+            self.prompt_shared.clone(),
             prompts.clone(),
             self.out_tx.clone(),
         );

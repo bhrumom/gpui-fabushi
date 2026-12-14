@@ -19413,6 +19413,9 @@ impl AppShell {
                 h.set_host_passkeys(
                     crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
                 );
+                h.set_host_file_dialogs(
+                    !crate::views::browser::BrowserWorkspace::is_headless_or_offline_env(),
+                );
                 h
             })
             .clone();
@@ -19644,6 +19647,9 @@ impl AppShell {
             #[cfg(target_os = "macos")]
             created.set_host_passkeys(
                 crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
+            );
+            created.set_host_file_dialogs(
+                !crate::views::browser::BrowserWorkspace::is_headless_or_offline_env(),
             );
             self.bot_browser.cef_host_pool = Some(Arc::clone(&created));
             created

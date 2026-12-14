@@ -10594,6 +10594,7 @@ mod native_viewport_tests {
                                 host_clipboard: true,
                                 x11_clipboard: false,
                                 fingerprint_profiles: true,
+                                host_file_dialogs: true,
                             });
                         }
                         HostMsg::Navigate { tab_id, url } => {
@@ -10840,6 +10841,7 @@ mod native_viewport_tests {
                                 host_clipboard: true,
                                 x11_clipboard: false,
                                 fingerprint_profiles: true,
+                                host_file_dialogs: true,
                             });
                         }
                         HostMsg::OpenTab { tab_id, url, .. } => {
@@ -11199,6 +11201,7 @@ mod native_viewport_tests {
                                 host_clipboard: true,
                                 x11_clipboard: false,
                                 fingerprint_profiles: true,
+                                host_file_dialogs: true,
                             });
                         }
                         HostMsg::OpenTab { tab_id, url, .. } => {

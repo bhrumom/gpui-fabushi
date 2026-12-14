@@ -590,6 +590,7 @@ fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
                             host_clipboard: true,
                             x11_clipboard: false,
                             fingerprint_profiles: true,
+                            host_file_dialogs: true,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {

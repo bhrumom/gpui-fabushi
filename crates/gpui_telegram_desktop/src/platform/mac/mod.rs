@@ -2,6 +2,7 @@
 
 pub mod current_geo_location_mac;
 pub mod file_bookmark_mac;
+pub mod file_dialog_mac;
 pub mod file_utilities_mac;
 pub mod global_menu_mac;
 pub mod integration_mac;

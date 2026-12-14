@@ -4624,24 +4624,36 @@ extern "C" fn ui_run_open_panel(
             }
         }
 
-        let mut selected_urls: *mut Object = ptr::null_mut();
-        if !is_headless_or_offline_test_env() {
-            let panel: *mut Object = msg_send![class!(NSOpenPanel), openPanel];
-            if !panel.is_null() {
-                let _: () = msg_send![panel, setCanChooseFiles: YES];
-                let _: () = msg_send![panel, setCanChooseDirectories: allow_dirs];
-                let _: () = msg_send![panel, setAllowsMultipleSelection: allow_multi];
-                let response: isize = msg_send![panel, runModal];
-                if response == 1 {
-                    selected_urls = msg_send![panel, URLs];
-                }
+        if !is_headless_or_offline_test_env() && !completion_handler.is_null() {
+            let copied = _Block_copy(completion_handler);
+            if !copied.is_null() {
+                let completion = MacOsFileChooserCompletion {
+                    block_ptr: copied as usize,
+                };
+                let req =
+                    crate::platform::mac::file_dialog_mac::build_wkwebview_open_panel_request(
+                        allow_multi != NO,
+                        allow_dirs != NO,
+                    );
+                crate::platform::mac::file_dialog_mac::present_macos_file_dialog_async(
+                    req,
+                    move |paths| {
+                        let mut completion = completion;
+                        let path_bufs: Option<Vec<PathBuf>> =
+                            paths.map(|ps| ps.into_iter().map(PathBuf::from).collect());
+                        run_on_main_thread(move || unsafe {
+                            completion.complete_on_main_thread(path_bufs.as_deref());
+                        });
+                    },
+                );
+                return;
             }
         }
         if !completion_handler.is_null() {
             let blk = completion_handler as *mut ObjcBlockLayout;
             let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
                 std::mem::transmute((*blk).invoke);
-            f(blk, selected_urls);
+            f(blk, ptr::null_mut());
         }
     }
 }

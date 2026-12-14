@@ -36,6 +36,7 @@ pub struct CefEngineHostPool {
     max_concurrent_hosts: usize,
     idle_ttl: Duration,
     host_passkeys: AtomicBool,
+    host_file_dialogs: AtomicBool,
     entries: Mutex<HashMap<String, PoolEntry>>,
 }
 
@@ -47,6 +48,10 @@ impl fmt::Debug for CefEngineHostPool {
             .field("max_concurrent_hosts", &self.max_concurrent_hosts)
             .field("idle_ttl", &self.idle_ttl)
             .field("host_passkeys", &self.host_passkeys.load(Ordering::Relaxed))
+            .field(
+                "host_file_dialogs",
+                &self.host_file_dialogs.load(Ordering::Relaxed),
+            )
             .field("active_hosts", &self.len())
             .finish()
     }
@@ -82,6 +87,7 @@ impl CefEngineHostPool {
             max_concurrent_hosts: max_concurrent_hosts.max(1),
             idle_ttl,
             host_passkeys: AtomicBool::new(false),
+            host_file_dialogs: AtomicBool::new(false),
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -103,6 +109,25 @@ impl CefEngineHostPool {
 
     pub fn host_passkeys(&self) -> bool {
         self.host_passkeys.load(Ordering::Acquire)
+    }
+
+    /// Configures whether the desktop host presents native OS file open/save dialogs on behalf of
+    /// all current and future pooled per-profile CEF hosts (`Hello.host_file_dialogs`).
+    pub fn set_host_file_dialogs(&self, enabled: bool) {
+        self.host_file_dialogs.store(enabled, Ordering::Release);
+        let hosts: Vec<Arc<CefEngineHost>> = self
+            .entries
+            .lock()
+            .values()
+            .map(|e| Arc::clone(&e.host))
+            .collect();
+        for h in hosts {
+            h.set_host_file_dialogs(enabled);
+        }
+    }
+
+    pub fn host_file_dialogs(&self) -> bool {
+        self.host_file_dialogs.load(Ordering::Acquire)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -196,6 +221,7 @@ impl CefEngineHostPool {
                 locale,
             );
             created.set_host_passkeys(self.host_passkeys.load(Ordering::Acquire));
+            created.set_host_file_dialogs(self.host_file_dialogs.load(Ordering::Acquire));
             guard.insert(
                 pid.to_owned(),
                 PoolEntry {
@@ -294,16 +320,24 @@ mod tests {
             .get_or_create_host("fp_alpha", "en-US")
             .expect("create alpha host");
         pool.set_host_passkeys(true);
+        pool.set_host_file_dialogs(true);
         assert!(pool.host_passkeys());
+        assert!(pool.host_file_dialogs());
+        assert!(h1.host_file_dialogs());
 
         let h2 = pool
             .get_or_create_host("fp_beta", "zh-CN")
             .expect("create beta host");
         assert_eq!(pool.len(), 2);
+        assert!(h2.host_file_dialogs());
 
         // Toggle back to false and verify pool tracks the change cleanly without panicking.
         pool.set_host_passkeys(false);
+        pool.set_host_file_dialogs(false);
         assert!(!pool.host_passkeys());
+        assert!(!pool.host_file_dialogs());
+        assert!(!h1.host_file_dialogs());
+        assert!(!h2.host_file_dialogs());
 
         drop(h1);
         drop(h2);

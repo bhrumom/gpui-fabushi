@@ -32,16 +32,18 @@ use cef::{
 
 use crate::output::Output;
 use crate::wire::{
-    AuthChallenge, DialogKind, EngineMsg, PageDialog, PermissionKind, PermissionPrompt,
-    RemoteProxyConfig, TabSnapshot,
+    AuthChallenge, DialogKind, EngineMsg, FileDialogKind, PageDialog, PermissionKind,
+    PermissionPrompt, RemoteProxyConfig, TabSnapshot,
 };
 
 /// Shared across all tabs in the engine: whether the connected app handles prompts (`Hello.prompts`),
-/// a monotonic prompt ID generator, and the engine-wide single active trace owner (`0` = idle;
-/// Chromium's `TracingController` is browser-wide, matching official `shared.trace`).
+/// whether the host app presents native OS file dialogs (`Hello.host_file_dialogs`), a monotonic
+/// prompt ID generator, and the engine-wide single active trace owner (`0` = idle; Chromium's
+/// `TracingController` is browser-wide, matching official `shared.trace`).
 #[derive(Clone, Default)]
 pub struct PromptShared {
     pub enabled: Arc<AtomicBool>,
+    pub host_file_dialogs: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
     active_trace_tab: Arc<AtomicU64>,
 }
@@ -101,6 +103,12 @@ const MEDIA_GATE_ALLOW_TTL: std::time::Duration = std::time::Duration::from_secs
 const MAX_HELD_MEDIA_GATES: usize = 16;
 /// Page-authored JS dialogs held for agent handling (`Page.handleJavaScriptDialog`) per tab.
 const MAX_HELD_AGENT_DIALOGS: usize = 16;
+/// Host-bridged native file dialogs held concurrently per tab (oldest stale callback is cancelled).
+const MAX_HELD_FILE_DIALOGS: usize = 4;
+/// Upper bound on file paths accepted in a single `AnswerFileDialog` reply.
+const MAX_FILE_DIALOG_PATHS: usize = 1024;
+/// Upper bound on filter/extension/description entries forwarded in `EngineMsg::FileDialogRequest`.
+const MAX_FILE_DIALOG_FILTER_ENTRIES: usize = 64;
 
 enum AgentDialogContinuation {
     Cef(JsdialogCallback),
@@ -120,6 +128,47 @@ impl AgentDialogContinuation {
                 *slot.lock().unwrap() = Some((accept, prompt_text.map(str::to_owned)));
             }
         }
+    }
+}
+
+enum FileDialogContinuation {
+    Cef(FileDialogCallback),
+    #[cfg(test)]
+    Test(Arc<Mutex<Option<Option<Vec<String>>>>>),
+}
+
+impl FileDialogContinuation {
+    fn finish(self, paths: Option<&[String]>) {
+        let filtered: Vec<&str> = paths
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.trim().is_empty())
+            .take(MAX_FILE_DIALOG_PATHS)
+            .collect();
+        match self {
+            Self::Cef(cb) => {
+                if filtered.is_empty() {
+                    cb.cancel();
+                } else {
+                    let mut list = CefStringList::new();
+                    for path in filtered {
+                        list.append(path);
+                    }
+                    cb.cont(Some(&mut list));
+                }
+            }
+            #[cfg(test)]
+            Self::Test(slot) => {
+                let out = (!filtered.is_empty())
+                    .then(|| filtered.into_iter().map(str::to_owned).collect());
+                *slot.lock().unwrap() = Some(out);
+            }
+        }
+    }
+
+    fn cancel(self) {
+        self.finish(None);
     }
 }
 
@@ -164,6 +213,8 @@ pub struct TabPrompts {
     agent_dialogs: Mutex<Vec<(PageDialog, AgentDialogContinuation)>>,
     permissions: Mutex<Vec<HeldPermission>>,
     auth: Mutex<Vec<(AuthChallenge, AuthCallback)>>,
+    /// Held human `FileDialogCallback`s awaiting `HostMsg::AnswerFileDialog`.
+    file_dialogs: Mutex<Vec<(u64, FileDialogContinuation)>>,
     pending_top_url: Mutex<Option<String>>,
     /// Tracks in-flight (pre-commit) `chrome-extension://` sub-frame navigations keyed by CEF
     /// frame identifier until commit, cancel/error, main-frame nav, or renderer crash — NO
@@ -328,13 +379,15 @@ impl TabPrompts {
 
 
     /// Whether a user-facing prompt (user JS dialog, `beforeunload` leave dialog, HTTP auth
-    /// challenge, or OS/browser permission prompt) is currently covering the tab.
+    /// challenge, OS/browser permission prompt, or host-bridged native file dialog) is currently
+    /// covering the tab.
     /// Page-authored JS dialogs held for agent handling (`agent_dialogs`) do NOT count as user
     /// cover, so `Page.handleJavaScriptDialog` remains permitted while they are open.
     pub fn is_covered(&self) -> bool {
         !self.dialogs.lock().unwrap().is_empty()
             || !self.auth.lock().unwrap().is_empty()
             || !self.permissions.lock().unwrap().is_empty()
+            || !self.file_dialogs.lock().unwrap().is_empty()
     }
 
     /// Returns `true` when `Page.handleJavaScriptDialog` is permitted (no leave dialog, user JS
@@ -716,11 +769,49 @@ impl TabPrompts {
         }
         self.clear_permissions_on_origin_change(tab_id, None, out_tx);
         self.clear_auth_on_nav(tab_id, out_tx);
+        self.cancel_file_dialogs();
     }
 
-    /// Dismisses user-owned modals (`dialogs`, `permissions`, `auth`) without disturbing held
-    /// `agent_dialogs`, so reconnecting headless/CLI clients (`Hello { prompts: false }`) never
-    /// silently kill a live agent-owned JS dialog.
+    fn hold_file_dialog_inner(&self, id: u64, cont: FileDialogContinuation) {
+        let evicted = {
+            let mut list = self.file_dialogs.lock().unwrap();
+            let mut dropped = Vec::new();
+            while list.len() >= MAX_HELD_FILE_DIALOGS {
+                dropped.push(list.remove(0).1);
+            }
+            list.push((id, cont));
+            dropped
+        };
+        for old in evicted {
+            old.cancel();
+        }
+    }
+
+    pub fn hold_file_dialog(&self, id: u64, callback: FileDialogCallback) {
+        self.hold_file_dialog_inner(id, FileDialogContinuation::Cef(callback));
+    }
+
+    pub fn answer_file_dialog(&self, id: u64, paths: Option<&[String]>) -> bool {
+        let cont = {
+            let mut list = self.file_dialogs.lock().unwrap();
+            let Some(pos) = list.iter().position(|(held_id, _)| *held_id == id) else {
+                return false;
+            };
+            list.remove(pos).1
+        };
+        cont.finish(paths);
+        true
+    }
+
+    pub fn cancel_file_dialogs(&self) {
+        for (_, cont) in std::mem::take(&mut *self.file_dialogs.lock().unwrap()) {
+            cont.cancel();
+        }
+    }
+
+    /// Dismisses user-owned modals (`dialogs`, `permissions`, `auth`, `file_dialogs`) without
+    /// disturbing held `agent_dialogs`, so reconnecting headless/CLI clients (`Hello { prompts: false }`)
+    /// never silently kill a live agent-owned JS dialog.
     pub fn dismiss_user_prompts(&self) {
         for (_, cb) in std::mem::take(&mut *self.dialogs.lock().unwrap()) {
             cb.cont(0, None);
@@ -737,6 +828,7 @@ impl TabPrompts {
         for (_, cb) in std::mem::take(&mut *self.auth.lock().unwrap()) {
             cb.cancel();
         }
+        self.cancel_file_dialogs();
     }
 
     pub fn dismiss_all(&self) {
@@ -1549,10 +1641,31 @@ wrap_permission_handler! {
     }
 }
 
+fn map_cef_file_dialog_mode(mode: sys::cef_file_dialog_mode_t) -> FileDialogKind {
+    use sys::cef_file_dialog_mode_t as M;
+    match mode {
+        M::FILE_DIALOG_OPEN_MULTIPLE => FileDialogKind::OpenMultiple,
+        M::FILE_DIALOG_OPEN_FOLDER => FileDialogKind::OpenFolder,
+        M::FILE_DIALOG_SAVE => FileDialogKind::Save,
+        _ => FileDialogKind::Open,
+    }
+}
+
+fn sanitize_file_dialog_list(list: Option<&mut CefStringList>) -> Vec<String> {
+    list.map(|l| crate::menu::read_cef_string_list(l))
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_FILE_DIALOG_FILTER_ENTRIES)
+        .map(|s| sanitize_wire_line(&s, 128))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 wrap_dialog_handler! {
     pub struct TabFileDialogHandler {
         tab_id: u64,
         is_preview: bool,
+        shared: PromptShared,
         prompts: Arc<TabPrompts>,
         out_tx: Output,
     }
@@ -1561,12 +1674,12 @@ wrap_dialog_handler! {
         fn on_file_dialog(
             &self,
             _browser: Option<&mut Browser>,
-            _mode: FileDialogMode,
-            _title: Option<&CefString>,
-            _default_file_path: Option<&CefString>,
-            _accept_filters: Option<&mut CefStringList>,
-            _accept_extensions: Option<&mut CefStringList>,
-            _accept_descriptions: Option<&mut CefStringList>,
+            mode: FileDialogMode,
+            title: Option<&CefString>,
+            default_file_path: Option<&CefString>,
+            accept_filters: Option<&mut CefStringList>,
+            accept_extensions: Option<&mut CefStringList>,
+            accept_descriptions: Option<&mut CefStringList>,
             callback: Option<&mut FileDialogCallback>,
         ) -> ::std::os::raw::c_int {
             if self.is_preview || self.prompts.agent_owns_dialogs() {
@@ -1574,6 +1687,34 @@ wrap_dialog_handler! {
                     cb.cancel();
                 }
                 let _ = self.out_tx.send(EngineMsg::FileChooserBlocked { tab_id: self.tab_id });
+                return 1;
+            }
+            if self.shared.host_file_dialogs.load(Ordering::Acquire) {
+                let Some(cb) = callback else { return 1 };
+                let id = self.shared.next_id();
+                let kind = map_cef_file_dialog_mode(*mode.as_ref());
+                let clean_title = sanitize_wire_line(
+                    &title.map(CefString::to_string).unwrap_or_default(),
+                    256,
+                );
+                let clean_default = sanitize_wire_line(
+                    &default_file_path.map(CefString::to_string).unwrap_or_default(),
+                    1024,
+                );
+                let filters = sanitize_file_dialog_list(accept_filters);
+                let extensions = sanitize_file_dialog_list(accept_extensions);
+                let descriptions = sanitize_file_dialog_list(accept_descriptions);
+                self.prompts.hold_file_dialog(id, cb.clone());
+                let _ = self.out_tx.send(EngineMsg::FileDialogRequest {
+                    tab_id: self.tab_id,
+                    id,
+                    mode: kind,
+                    title: clean_title,
+                    default_file_path: clean_default,
+                    accept_filters: filters,
+                    accept_extensions: extensions,
+                    accept_descriptions: descriptions,
+                });
                 return 1;
             }
             0
@@ -1881,5 +2022,55 @@ mod tests {
         prompts.popup_credit.store(true, Ordering::Release);
         assert!(prompts.consume_popup_credit());
         assert!(!prompts.consume_popup_credit());
+    }
+
+    #[test]
+    fn host_bridged_file_dialog_lifecycle_and_mode_mapping() {
+        use sys::cef_file_dialog_mode_t as M;
+        assert_eq!(map_cef_file_dialog_mode(M::FILE_DIALOG_OPEN), FileDialogKind::Open);
+        assert_eq!(
+            map_cef_file_dialog_mode(M::FILE_DIALOG_OPEN_MULTIPLE),
+            FileDialogKind::OpenMultiple
+        );
+        assert_eq!(
+            map_cef_file_dialog_mode(M::FILE_DIALOG_OPEN_FOLDER),
+            FileDialogKind::OpenFolder
+        );
+        assert_eq!(map_cef_file_dialog_mode(M::FILE_DIALOG_SAVE), FileDialogKind::Save);
+
+        let prompts = TabPrompts::default();
+        assert!(!prompts.is_covered());
+
+        let slot1 = Arc::new(Mutex::new(None));
+        prompts.hold_file_dialog_inner(10, FileDialogContinuation::Test(slot1.clone()));
+        assert!(prompts.is_covered());
+
+        // Answering with valid paths resolves the callback and clears `is_covered`.
+        let chosen = vec!["/tmp/a.png".to_owned(), "  ".to_owned(), "/tmp/b.pdf".to_owned()];
+        assert!(prompts.answer_file_dialog(10, Some(&chosen)));
+        assert!(!prompts.is_covered());
+        assert_eq!(
+            *slot1.lock().unwrap(),
+            Some(Some(vec!["/tmp/a.png".to_owned(), "/tmp/b.pdf".to_owned()]))
+        );
+        // Duplicate answer is a clean no-op.
+        assert!(!prompts.answer_file_dialog(10, None));
+
+        // Exceeding MAX_HELD_FILE_DIALOGS cancels the oldest stale dialog cleanly.
+        let mut slots = Vec::new();
+        for id in 1..=(MAX_HELD_FILE_DIALOGS as u64 + 1) {
+            let s = Arc::new(Mutex::new(None));
+            prompts.hold_file_dialog_inner(id, FileDialogContinuation::Test(s.clone()));
+            slots.push(s);
+        }
+        assert_eq!(*slots[0].lock().unwrap(), Some(None));
+        assert!(slots[1].lock().unwrap().is_none());
+
+        // `dismiss_user_prompts` cancels all remaining held file dialogs.
+        prompts.dismiss_user_prompts();
+        assert!(!prompts.is_covered());
+        for s in &slots[1..] {
+            assert_eq!(*s.lock().unwrap(), Some(None));
+        }
     }
 }

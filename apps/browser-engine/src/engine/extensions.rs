@@ -606,7 +606,13 @@ impl EngineManager {
             prompts.clone(),
             null_out.clone(),
         );
-        let dialog = TabFileDialogHandler::new(u64::MAX, false, prompts.clone(), null_out.clone());
+        let dialog = TabFileDialogHandler::new(
+            u64::MAX,
+            false,
+            prompt_shared.clone(),
+            prompts.clone(),
+            null_out.clone(),
+        );
         let find = crate::find::TabFindHandler::new(
             u64::MAX,
             null_out.clone(),
@@ -1084,6 +1090,7 @@ impl EngineManager {
             | M::AnswerPermission { .. }
             | M::AnswerAuth { .. }
             | M::AnswerDownloadSave { .. }
+            | M::AnswerFileDialog { .. }
             | M::AnswerPasskey { .. }
             | M::StartDownload { .. }
             | M::SetInspect { enabled: false, .. }

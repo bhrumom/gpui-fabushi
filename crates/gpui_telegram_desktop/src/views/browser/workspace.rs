@@ -1280,6 +1280,7 @@ impl BrowserWorkspace {
         cef_host.set_host_passkeys(
             crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
         );
+        cef_host.set_host_file_dialogs(!Self::is_headless_or_offline_env());
 
         let cef_available = cef_host.is_installed() || cfg!(not(target_os = "macos"));
         let initial_engine = BrowserEngineKind::from_preference_with_cef_available(
@@ -1346,11 +1347,12 @@ impl BrowserWorkspace {
                     cef_host.engine_root(),
                 )))
             });
-        #[cfg(target_os = "macos")]
         if let Some(ref pool) = cef_host_pool {
+            #[cfg(target_os = "macos")]
             pool.set_host_passkeys(
                 crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
             );
+            pool.set_host_file_dialogs(!Self::is_headless_or_offline_env());
         }
         let mut fingerprint_state = FingerprintStudioState::new();
         if let Some(ref mgr) = fingerprint_manager {
@@ -5201,6 +5203,122 @@ impl BrowserWorkspace {
                             Some("NotSupportedError".to_string()),
                             Some("Host Passkey bridge is only available on macOS.".to_string()),
                         );
+                    }
+                }
+                CefHostUiEvent::FileDialogRequested {
+                    tab_id: fd_tab_id,
+                    id: fd_id,
+                    mode,
+                    title,
+                    default_file_path,
+                    accept_filters,
+                    accept_extensions,
+                    accept_descriptions: _,
+                } => {
+                    let host_reply = Arc::clone(&surface_host);
+                    if Self::is_headless_or_offline_env() {
+                        host_reply.answer_file_dialog(fd_tab_id, fd_id, None);
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let req =
+                                crate::platform::mac::file_dialog_mac::build_cef_file_dialog_request(
+                                    mode,
+                                    &title,
+                                    &default_file_path,
+                                    &accept_filters,
+                                    &accept_extensions,
+                                );
+                            crate::platform::mac::file_dialog_mac::present_macos_file_dialog_async(
+                                req,
+                                move |paths| {
+                                    host_reply.answer_file_dialog(fd_tab_id, fd_id, paths);
+                                },
+                            );
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = (&accept_filters, &accept_extensions);
+                            struct FileDialogReplyGuard {
+                                host: Arc<CefEngineHost>,
+                                tab_id: u64,
+                                id: u64,
+                                answered: bool,
+                            }
+                            impl FileDialogReplyGuard {
+                                fn reply(mut self, paths: Option<Vec<String>>) {
+                                    self.answered = true;
+                                    self.host.answer_file_dialog(self.tab_id, self.id, paths);
+                                }
+                            }
+                            impl Drop for FileDialogReplyGuard {
+                                fn drop(&mut self) {
+                                    if !self.answered {
+                                        self.host.answer_file_dialog(self.tab_id, self.id, None);
+                                    }
+                                }
+                            }
+                            let guard = FileDialogReplyGuard {
+                                host: host_reply,
+                                tab_id: fd_tab_id,
+                                id: fd_id,
+                                answered: false,
+                            };
+                            if mode == bot_browser::engine::FileDialogKind::Save {
+                                let (dir_str, suggested) =
+                                    crate::platform::mac::file_dialog_mac::split_default_file_path(
+                                        mode,
+                                        &default_file_path,
+                                    );
+                                let dir_path = if !dir_str.is_empty() {
+                                    std::path::PathBuf::from(&dir_str)
+                                } else {
+                                    std::env::var_os("HOME")
+                                        .or_else(|| std::env::var_os("USERPROFILE"))
+                                        .map(std::path::PathBuf::from)
+                                        .map(|home| {
+                                            let dl = home.join("Downloads");
+                                            if dl.is_dir() { dl } else { home }
+                                        })
+                                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                                };
+                                let suggested_opt =
+                                    (!suggested.is_empty()).then_some(suggested.as_str());
+                                let rx = cx.prompt_for_new_path(&dir_path, suggested_opt);
+                                cx.spawn(async move |_, _| {
+                                    let chosen = match rx.await {
+                                        Ok(Ok(Some(path))) => {
+                                            Some(vec![path.to_string_lossy().into_owned()])
+                                        }
+                                        _ => None,
+                                    };
+                                    guard.reply(chosen);
+                                })
+                                .detach();
+                            } else {
+                                let prompt_label =
+                                    (!title.trim().is_empty()).then(|| gpui::SharedString::from(title));
+                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                    files: mode != bot_browser::engine::FileDialogKind::OpenFolder,
+                                    directories: mode == bot_browser::engine::FileDialogKind::OpenFolder,
+                                    multiple: mode == bot_browser::engine::FileDialogKind::OpenMultiple,
+                                    prompt: prompt_label,
+                                });
+                                cx.spawn(async move |_, _| {
+                                    let chosen = match rx.await {
+                                        Ok(Ok(Some(paths))) if !paths.is_empty() => Some(
+                                            paths
+                                                .into_iter()
+                                                .map(|p| p.to_string_lossy().into_owned())
+                                                .collect(),
+                                        ),
+                                        _ => None,
+                                    };
+                                    guard.reply(chosen);
+                                })
+                                .detach();
+                            }
+                        }
                     }
                 }
                 CefHostUiEvent::PickedElement { element, .. } => {

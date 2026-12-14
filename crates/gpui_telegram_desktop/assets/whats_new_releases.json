@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.65.2",
+    "date": "2026-12-14",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源彻底修复内置浏览器在上传/选择本地文件时文件选择框严重卡顿、反复出现旋转彩虹球（点击一次消失、进入新文件夹后再次转圈）的问题：升级内嵌浏览器引擎至 CEF 156.0.26.17，将人工标签页的文件打开/多选/目录选择/另存为对话框通过主机协议桥接至前台 Fabushi 桌面主进程以原生异步 Sheet（`beginSheetModalForWindow:completionHandler:`）弹出，彻底告别后台无窗口引擎子进程运行 `NSOpenPanel` 导致的 AppKit/Powerbox XPC 饥饿与 WindowServer 假死。",
+            "重写 macOS 文件选择框原生桥接层：基于 `UniformTypeIdentifiers`（`UTType`）在系统独立的 Open/Save Panel 服务进程内原生完成 MIME/扩展名过滤（零 `shouldEnableURL:` 逐文件跨进程回调），并将可选初始目录检测移出主线程，大幅提升大目录浏览与深层文件夹切换流畅度；同时同步支持 Windows / Linux 宿主机异步原生文件对话框，并在连接断开、标签页关闭或代理接管时自动安全取消挂起回调。",
+            "修复 macOS 原生 WebView 内置浏览模式点击文件上传时调用同步阻塞 `[NSOpenPanel runModal]` 导致整窗冻结的问题，统一收口至非阻塞异步 Sheet 桥接，保持对话与多标签页面在选文件期间始终响应。",
+            "加固浏览器引擎子进程 macOS 运行循环（`pump_run_loop`）：在独立 `autoreleasepool` 中有界排空 AppKit `NSEvent` 事件队列与就绪的 CoreFoundation 运行循环源，为打印面板、开发者工具与旧宿主回退面板提供纵深防卡顿保护。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed severe lag and recurring spinning beachball cursor (clearing on click, returning on every folder change) when opening local file pickers in the built-in browser: upgraded the embedded browser engine to CEF 156.0.26.17 and bridged human file open/multi-select/folder/save dialogs over the host IPC protocol to foreground Fabushi.app as native asynchronous sheets (`beginSheetModalForWindow:completionHandler:`), eliminating AppKit/Powerbox XPC starvation inside the background windowless sidecar.",
+            "Added a native macOS `NSOpenPanel`/`NSSavePanel` sheet bridge using `UniformTypeIdentifiers` (`UTType` `allowedContentTypes`) evaluated directly in macOS's out-of-process Open/Save Panel service with zero per-file `shouldEnableURL:` XPC round-trips, plus off-main-queue initial directory probing so navigating large or nested folders stays instantaneous; also wired non-blocking host file dialogs on Linux and Windows with fail-closed cancellation on disconnect, tab close, or agent ownership.",
+            "Replaced the blocking synchronous `[NSOpenPanel runModal]` call in macOS native WebView file choosers with the shared asynchronous sheet bridge so Fabushi windows and tabs remain fully responsive while browsing files.",
+            "Hardened the macOS browser-engine sidecar run-loop pump (`pump_run_loop`) to drain queued AppKit `NSEvent`s and ready CoreFoundation sources inside an autorelease pool as defense-in-depth for fallback native panels, print dialogs, and DevTools."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.65.1",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.65.1",

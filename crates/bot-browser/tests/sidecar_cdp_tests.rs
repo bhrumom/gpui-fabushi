@@ -422,6 +422,7 @@ async fn test_mock_cef_engine_socket_e2e_frames_prompts_and_cdp_bridge() {
                             host_clipboard: true,
                             x11_clipboard: false,
                             fingerprint_profiles: true,
+                            host_file_dialogs: true,
                         },
                     );
                 }
@@ -1085,6 +1086,7 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
                             host_clipboard: true,
                             x11_clipboard: false,
                             fingerprint_profiles: true,
+                            host_file_dialogs: true,
                         },
                     );
                 }
@@ -1432,6 +1434,7 @@ async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_rel
                             host_clipboard: true,
                             x11_clipboard: false,
                             fingerprint_profiles: true,
+                            host_file_dialogs: true,
                         },
                     );
                 }
@@ -1703,6 +1706,216 @@ async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_rel
     assert!(
         after_opens > before_opens,
         "reloading a non-blank tab with 0 painted frames must respawn cleanly"
+    );
+
+    drop(trigger_tx);
+    host.shutdown();
+    let _ = server_handle.join();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_host_bridged_file_dialog_roundtrip() {
+    use bot_browser::engine::{CefHostUiEvent, EngineMsg, FileDialogKind, HostMsg};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("mock-file-dialog.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+    let recorded_hello_fd = Arc::new(Mutex::new(None::<bool>));
+    let recorded_answers = Arc::new(Mutex::new(Vec::<(u64, u64, Option<Vec<String>>)>::new()));
+    let hello_fd_srv = Arc::clone(&recorded_hello_fd);
+    let answers_srv = Arc::clone(&recorded_answers);
+
+    let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<EngineMsg>();
+
+    let server_handle = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().expect("clone stream");
+        let writer_trigger = stream.try_clone().expect("clone stream for trigger");
+        let mut reader = BufReader::new(stream);
+        let send = |w: &mut std::os::unix::net::UnixStream, msg: &EngineMsg| {
+            let mut s = serde_json::to_string(msg).unwrap();
+            s.push('\n');
+            let _ = w.write_all(s.as_bytes());
+            let _ = w.flush();
+        };
+
+        let trigger_thread = std::thread::spawn(move || {
+            let mut w = writer_trigger;
+            while let Ok(ev) = trigger_rx.recv() {
+                let mut s = serde_json::to_string(&ev).unwrap();
+                s.push('\n');
+                if w.write_all(s.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = w.flush();
+            }
+        });
+
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                line.clear();
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) else {
+                line.clear();
+                continue;
+            };
+            line.clear();
+            match msg {
+                HostMsg::Hello {
+                    host_file_dialogs, ..
+                } => {
+                    *hello_fd_srv.lock().unwrap() = Some(host_file_dialogs);
+                    send(
+                        &mut writer,
+                        &EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: std::process::id(),
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: false,
+                            permission_sync: true,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: false,
+                            passkeys: true,
+                            trace_isolation: false,
+                            menu_extras: false,
+                            tab_lifecycle: true,
+                            tab_hibernation: true,
+                            host_clipboard: true,
+                            x11_clipboard: false,
+                            fingerprint_profiles: true,
+                            host_file_dialogs: true,
+                        },
+                    );
+                }
+                HostMsg::AnswerFileDialog { tab_id, id, paths } => {
+                    answers_srv.lock().unwrap().push((tab_id, id, paths));
+                }
+                HostMsg::Shutdown => break,
+                _ => {}
+            }
+        }
+        drop(trigger_thread);
+    });
+
+    let host = CefEngineHost::new(dir.path().join("data"));
+    assert!(!host.host_file_dialogs());
+    host.set_host_file_dialogs(true);
+    assert!(host.host_file_dialogs());
+
+    {
+        let _guard = ENV_SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by ENV_SOCKET_LOCK across all tests in this binary.
+        unsafe {
+            std::env::set_var(bot_browser::engine::ENV_ENGINE_SOCKET, &sock_path);
+        }
+        let res = host.ensure_connected();
+        unsafe {
+            std::env::remove_var(bot_browser::engine::ENV_ENGINE_SOCKET);
+        }
+        res.expect("connect to mock socket");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !host.status().is_ready() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(host.status().is_ready());
+    assert_eq!(*recorded_hello_fd.lock().unwrap(), Some(true));
+    assert!(host.capabilities().host_file_dialogs);
+
+    let _ = trigger_tx.send(EngineMsg::FileDialogRequest {
+        tab_id: 9,
+        id: 501,
+        mode: FileDialogKind::OpenMultiple,
+        title: "Choose images".to_owned(),
+        default_file_path: String::new(),
+        accept_filters: vec!["image/*".to_owned(), ".pdf".to_owned()],
+        accept_extensions: vec![".png;.jpg".to_owned()],
+        accept_descriptions: vec!["Images".to_owned()],
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_event = None;
+    while Instant::now() < deadline {
+        if let Some(ev) = host
+            .drain_ui_events()
+            .into_iter()
+            .find(|e| matches!(e, CefHostUiEvent::FileDialogRequested { id: 501, .. }))
+        {
+            got_event = Some(ev);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    match got_event.expect("must emit CefHostUiEvent::FileDialogRequested") {
+        CefHostUiEvent::FileDialogRequested {
+            tab_id,
+            id,
+            mode,
+            title,
+            accept_filters,
+            accept_extensions,
+            accept_descriptions,
+            ..
+        } => {
+            assert_eq!(tab_id, 9);
+            assert_eq!(id, 501);
+            assert_eq!(mode, FileDialogKind::OpenMultiple);
+            assert_eq!(title, "Choose images");
+            assert_eq!(accept_filters, vec!["image/*", ".pdf"]);
+            assert_eq!(accept_extensions, vec![".png;.jpg"]);
+            assert_eq!(accept_descriptions, vec!["Images"]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    host.answer_file_dialog(
+        9,
+        501,
+        Some(vec!["/Users/test/a.png".to_owned(), "/Users/test/b.jpg".to_owned()]),
+    );
+    host.answer_file_dialog(9, 502, None);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && recorded_answers.lock().unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let answers = recorded_answers.lock().unwrap().clone();
+    assert_eq!(
+        answers,
+        vec![
+            (
+                9,
+                501,
+                Some(vec![
+                    "/Users/test/a.png".to_owned(),
+                    "/Users/test/b.jpg".to_owned()
+                ])
+            ),
+            (9, 502, None),
+        ]
     );
 
     drop(trigger_tx);

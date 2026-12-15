@@ -18,6 +18,7 @@ pub mod conversation_stage;
 pub mod cua_pip_window;
 pub mod drawer;
 pub mod field_autocomplete;
+pub mod fworld_stage;
 pub mod global_tasks_workspace;
 pub mod main_menu_drawer;
 pub mod media_viewer;

@@ -611,7 +611,7 @@ def render_finder_preview(
     bg_2x: Image.Image,
     app_icon_path: Path,
     preview_out: Path,
-    version: str = "2.66.2",
+    version: str = "2.67.0",
 ) -> None:
     """Renders a realistic macOS Finder popup window preview at 2x for visual verification."""
     title_h = 56  # 28pt @2x

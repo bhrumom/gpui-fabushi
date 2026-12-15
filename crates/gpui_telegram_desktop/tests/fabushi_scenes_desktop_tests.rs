@@ -1528,3 +1528,540 @@ fn flagship_3d_worlds_use_authentic_live_webview_4_slot_deck_without_synthetic_h
         assert_eq!(active.ui_plugin_app_id(), Some(app_id));
     }
 }
+
+#[test]
+fn compiled_fworld_flagships_route_to_native_engine_while_miniapps_stay_on_webview_deck() {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use fabushi_harness::fworld::FWorldStore;
+
+    let worlds_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/market_worlds");
+    let store = FWorldStore::with_dirs(None, vec![worlds_dir]);
+
+    let mut state = ScenesWorkspaceState::new();
+    let flagships = [
+        ("io.fabushi.showcase.world-slices-xxl", "world-slices-xxl"),
+        ("io.fabushi.showcase.world-slices-xl-gemini", "world-slices-xl-gemini"),
+        ("io.fabushi.showcase.world-slices-xl-sonnet", "world-slices-xl-sonnet"),
+        ("io.fabushi.showcase.time-slices-xl", "time-slices-xl"),
+        ("io.fabushi.showcase.spectrum-slices", "spectrum-slices"),
+    ];
+    let mut items: Vec<ImmersiveFeedItem> = flagships
+        .iter()
+        .enumerate()
+        .map(|(i, (app_id, slug))| {
+            sample_ui_plugin_item(
+                app_id,
+                slug,
+                slug,
+                false,
+                Some((i + 1) as u32),
+                InteractiveAssetKind::Scene3d,
+                None,
+            )
+        })
+        .collect();
+    // Non-`.fworld` UI miniapp (`全球法布施`) and 2D Canvas game MUST stay on the WebView deck!
+    items.push(sample_ui_plugin_item(
+        "com.fabushi.global-dharma",
+        "global-dharma",
+        "全球法布施",
+        false,
+        Some(6),
+        InteractiveAssetKind::UiPlugin,
+        None,
+    ));
+    items.push(sample_ui_plugin_item(
+        "community.fabushi-studio.neon-snake",
+        "neon-snake",
+        "霓虹贪吃蛇",
+        false,
+        Some(7),
+        InteractiveAssetKind::Game2d,
+        None,
+    ));
+    state.set_ui_plugins(items);
+
+    for (app_id, expected_slug) in flagships {
+        assert!(state.focus_by_id_or_app_id(app_id));
+        let active = state.active_item().expect("active flagship");
+        assert_eq!(
+            active.resolve_fworld_slug(&store).as_deref(),
+            Some(expected_slug),
+            "compiled flagship {expected_slug} must resolve to native .fworld"
+        );
+    }
+
+    // Non-`.fworld` miniapp & 2D game MUST NOT resolve to `.fworld`.
+    assert!(state.focus_by_id_or_app_id("com.fabushi.global-dharma"));
+    assert_eq!(
+        state.active_item().unwrap().resolve_fworld_slug(&store),
+        None,
+        "全球法布施 must stay on 4-slot WebView deck"
+    );
+    assert!(state.focus_by_id_or_app_id("community.fabushi-studio.neon-snake"));
+    assert_eq!(
+        state.active_item().unwrap().resolve_fworld_slug(&store),
+        None,
+        "2D Canvas game must stay on 4-slot WebView deck"
+    );
+
+    // `[N-1, N, N+1, N+2]` `.fworld` window slugs and `.fapp` prefetch exclusion.
+    assert!(state.focus_by_id_or_app_id("io.fabushi.showcase.world-slices-xl-gemini"));
+    let empty_failed = HashSet::new();
+    let window_slugs = state.fworld_window_slugs(1, &store, &empty_failed);
+    assert_eq!(
+        window_slugs,
+        vec![
+            "world-slices-xl-gemini",
+            "world-slices-xl-sonnet",
+            "time-slices-xl",
+            "world-slices-xxl",
+        ]
+    );
+    // Focus on `spectrum-slices` (index 4): neighbors +1 (`global-dharma`) and +2 (`neon-snake`)
+    // should prefetch `.fapp`, whereas `.fworld` neighbors (`world-slices-xxl`, `time-slices-xl`)
+    // MUST be skipped from cloud `.fapp` ZIP prefetch!
+    assert!(state.focus_by_id_or_app_id("io.fabushi.showcase.spectrum-slices"));
+    let prefetches = state.next_prefetch_plugins_skipping_fworld(4, &store, &empty_failed);
+    let ids: Vec<&str> = prefetches.iter().map(|p| p.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "com.fabushi.global-dharma",
+            "community.fabushi-studio.neon-snake",
+        ]
+    );
+}
+
+#[test]
+fn ram_mounted_fapp_sha256_refresh_invalidates_stale_cache_when_version_unchanged() {
+    let mut state = ScenesWorkspaceState::new();
+    let app_id = "io.fabushi.showcase.demo-world";
+    let sha_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sha_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Initially unmounted -> never matches.
+    assert!(!state.ram_mounted_matches_version_and_sha256(app_id, None, "1.0.0", Some(sha_v1)));
+
+    // Mounted with matching version + SHA-256 -> instant 0ms RAM reuse.
+    state.mark_plugin_ram_mounted_with_sha(app_id, Some(sha_v1));
+    assert_eq!(state.ram_mounted_plugin_sha256(app_id), Some(sha_v1));
+    assert!(state.ram_mounted_matches_version_and_sha256(
+        app_id,
+        Some("1.0.0"),
+        "1.0.0",
+        Some(sha_v1),
+    ));
+
+    // Remote catalog publishes updated `.fapp` keeping `version == "1.0.0"` with new SHA-256:
+    // MUST return `false` so `shell_scenes.rs` refreshes the updated package cleanly!
+    assert!(!state.ram_mounted_matches_version_and_sha256(
+        app_id,
+        Some("1.0.0"),
+        "1.0.0",
+        Some(sha_v2),
+    ));
+
+    // Version bump also invalidates cleanly.
+    assert!(!state.ram_mounted_matches_version_and_sha256(
+        app_id,
+        Some("1.0.0"),
+        "1.0.1",
+        Some(sha_v1),
+    ));
+
+    // When catalog has no SHA-256 (offline/dev), version match alone still reuses RAM cache.
+    assert!(state.ram_mounted_matches_version_and_sha256(app_id, Some("1.0.0"), "1.0.0", None));
+
+    // Unrecorded SHA-256 when catalog DOES expect a specific SHA-256 -> fail-safe refresh.
+    state.ram_mounted_plugin_sha256.clear();
+    assert!(!state.ram_mounted_matches_version_and_sha256(
+        app_id,
+        Some("1.0.0"),
+        "1.0.0",
+        Some(sha_v1),
+    ));
+}
+
+#[test]
+fn fworld_active_workspace_enforces_zero_webview_and_safe_keyboard_focus_ownership() {
+    const CHILD_ENV: &str = "FABUSHI_SCENES_FWORLD_FOCUS_CHILD";
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .env("GPUI_TEST_HEADLESS", "1")
+            .arg("--exact")
+            .arg("fworld_active_workspace_enforces_zero_webview_and_safe_keyboard_focus_ownership")
+            .arg("--nocapture")
+            .output()
+            .expect("spawn headless fworld workspace test child");
+        assert!(
+            output.status.success(),
+            "headless child failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    use std::path::PathBuf;
+
+    use fabushi_harness::fworld::FWorldStore;
+    use gpui::{
+        App, AppContext, Application, Bounds, Focusable, WindowBounds, WindowOptions, px, size,
+    };
+    use gpui_telegram_desktop::theme::TdesktopThemePalette;
+    use gpui_telegram_desktop::views::fworld_stage::FWorldCameraMode;
+    use gpui_telegram_desktop::views::scenes::ScenesWorkspace;
+
+    let worlds_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/market_worlds");
+    let store = FWorldStore::with_dirs(None, vec![worlds_dir]);
+    let xxl_world = store
+        .load_world("world-slices-xxl")
+        .expect("load real compiled world-slices-xxl.fworld");
+
+    Application::headless().run(move |cx: &mut App| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let store_for_ws = store.clone();
+            let ws = cx.new(|wcx| {
+                ScenesWorkspace::new_with_fworld_store(
+                    TdesktopThemePalette::default(),
+                    "zh-CN".to_string(),
+                    None,
+                    store_for_ws,
+                    wcx,
+                )
+            });
+
+            ws.update(cx, |w, wcx| {
+                w.set_ui_plugins(
+                    vec![
+                        sample_ui_plugin_item(
+                            "io.fabushi.showcase.world-slices-xxl",
+                            "world-slices-xxl",
+                            "世界切片 XXL",
+                            false,
+                            Some(1),
+                            InteractiveAssetKind::Scene3d,
+                            None,
+                        ),
+                        sample_ui_plugin_item(
+                            "com.fabushi.global-dharma",
+                            "global-dharma",
+                            "全球法布施",
+                            true,
+                            Some(2),
+                            InteractiveAssetKind::UiPlugin,
+                            None,
+                        ),
+                    ],
+                    wcx,
+                );
+            });
+
+            // 1. Active compiled `.fworld` slide: ZERO WebView, ZERO CEF focus hijack!
+            let ws_fh = ws.read(cx).focus_handle(cx);
+            {
+                let r = ws.read(cx);
+                assert!(r.is_fworld_active(), "world-slices-xxl must activate native .fworld");
+                assert_eq!(r.active_fworld_slug().as_deref(), Some("world-slices-xxl"));
+                assert!(
+                    !r.should_display_native_webview(),
+                    "native WebView MUST be hidden while .fworld is active"
+                );
+                assert!(
+                    !r.should_native_webview_own_keyboard(),
+                    "WKWebView MUST NOT own keyboard while .fworld is active"
+                );
+                assert_eq!(
+                    r.preferred_focus_handle(cx),
+                    ws_fh,
+                    "preferred_focus_handle MUST stay on ScenesWorkspace while .fworld is active"
+                );
+                assert!(r.fworld_hud_badge().contains(".fworld"));
+            }
+
+            // 2. Deliver real decoded `world-slices-xxl.fworld` and test interactive controls!
+            ws.update(cx, |w, wcx| {
+                w.on_fworld_loaded("world-slices-xxl", xxl_world.clone(), false, wcx);
+            });
+            {
+                let r = ws.read(cx);
+                assert!(r.is_fworld_ready());
+                let st = r.fworld_stats();
+                assert!(st.has_train, "world-slices-xxl must expose rideable bullet train");
+                assert!(st.has_great_turn, "world-slices-xxl must expose Great-Turn rig");
+                assert_eq!(st.camera_mode, FWorldCameraMode::AutoTour);
+            }
+            ws.update(cx, |w, wcx| {
+                w.toggle_fworld_ride_train(None, wcx);
+                assert!(w.fworld_stats().riding_train);
+                w.toggle_fworld_great_turn(None, wcx);
+                assert!(w.fworld_stats().great_turn_active);
+                w.resume_tour(wcx);
+                assert_eq!(w.fworld_stats().camera_mode, FWorldCameraMode::AutoTour);
+            });
+
+            // 3. Verify `is_live_cef_stage_focused` is strictly `false` on a headless GPUI window.
+            let ws_for_win = ws.clone();
+            let _ = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1024.0), px(720.0)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                move |window, app| {
+                    assert!(
+                        !ws_for_win.read(app).is_live_cef_stage_focused(window, app),
+                        "is_live_cef_stage_focused MUST be false while .fworld is active"
+                    );
+                    ws_for_win.clone()
+                },
+            );
+
+            // 4. Switching to `全球法布施` cleanly deactivates `.fworld` and returns to WebView deck.
+            ws.update(cx, |w, wcx| {
+                w.focus_plugin_or_item("com.fabushi.global-dharma", wcx);
+            });
+            {
+                let r = ws.read(cx);
+                assert!(!r.is_fworld_active());
+                assert!(!r.is_fworld_ready());
+                assert!(r.active_fworld_slug().is_none());
+            }
+        }));
+        match result {
+            Ok(()) => std::process::exit(0),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("panic");
+                eprintln!("[fworld_active_workspace headless panic]: {msg}");
+                std::process::exit(101);
+            }
+        }
+    });
+}
+
+#[test]
+fn fresh_dmg_millisecond_0_fworld_streaming_prefetch_and_offline_fallback() {
+    const CHILD_ENV: &str = "FABUSHI_SCENES_DMG_STREAM_CHILD";
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .env("GPUI_TEST_HEADLESS", "1")
+            .arg("--exact")
+            .arg("fresh_dmg_millisecond_0_fworld_streaming_prefetch_and_offline_fallback")
+            .arg("--nocapture")
+            .output()
+            .expect("spawn headless fresh DMG streaming test child");
+        assert!(
+            output.status.success(),
+            "headless child failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use fabushi_harness::fworld::FWorldStore;
+    use gpui::{App, AppContext, Application};
+    use gpui_telegram_desktop::theme::TdesktopThemePalette;
+    use gpui_telegram_desktop::views::scenes::{ScenesWorkspace, ScenesWorkspaceEvent};
+
+    // Load a real compiled world from repo assets to simulate a finished cloud download,
+    // while giving `ScenesWorkspace` a completely empty local cache & search dir (fresh DMG!).
+    let repo_worlds_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/market_worlds");
+    let xxl_world = FWorldStore::with_dirs(None, vec![repo_worlds_dir])
+        .load_world("world-slices-xxl")
+        .expect("load real world-slices-xxl.fworld for simulated cloud response");
+
+    let empty_cache = std::env::temp_dir().join(format!(
+        "fabushi-fresh-dmg-fworld-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&empty_cache);
+    let fresh_dmg_store = FWorldStore::with_dirs(Some(empty_cache.clone()), Vec::new());
+
+    Application::headless().run(move |cx: &mut App| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Built-in manifest must immediately recognize all flagship worlds at ms 0 with 0 local files!
+            assert!(
+                !fresh_dmg_store.has_local_fworld("world-slices-xxl"),
+                "fresh DMG cache must start with zero local .fworld files"
+            );
+            assert_eq!(
+                fresh_dmg_store
+                    .resolve_fworld_slug_for_item(
+                        "io.fabushi.showcase.world-slices-xxl",
+                        "world-slices-xxl"
+                    )
+                    .as_deref(),
+                Some("world-slices-xxl"),
+                "built-in manifest must resolve world-slices-xxl at millisecond 0"
+            );
+
+            let emitted: Rc<RefCell<Vec<ScenesWorkspaceEvent>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let store_for_ws = fresh_dmg_store.clone();
+            let ws = cx.new(|wcx| {
+                ScenesWorkspace::new_with_fworld_store(
+                    TdesktopThemePalette::default(),
+                    "zh-CN".to_string(),
+                    None,
+                    store_for_ws,
+                    wcx,
+                )
+            });
+            let emitted_sub = Rc::clone(&emitted);
+            cx.subscribe(&ws, move |_entity, event: &ScenesWorkspaceEvent, _cx| {
+                emitted_sub.borrow_mut().push(event.clone());
+            })
+            .detach();
+
+            // 1. Millisecond 0 feed load on fresh DMG: active slide MUST immediately emit
+            //    `FetchFWorldBundle { slug: "world-slices-xxl", prefetch_only: false }` and
+            //    NEVER prematurely boot slow `.fapp` WebView (`EnsureFappPluginInstalled`)!
+            ws.update(cx, |w, wcx| {
+                w.set_ui_plugins(
+                    vec![
+                        sample_ui_plugin_item(
+                            "io.fabushi.showcase.world-slices-xxl",
+                            "world-slices-xxl",
+                            "世界切片 XXL",
+                            false,
+                            Some(1),
+                            InteractiveAssetKind::Scene3d,
+                            None,
+                        ),
+                        sample_ui_plugin_item(
+                            "io.fabushi.showcase.world-slices-xl-gemini",
+                            "world-slices-xl-gemini",
+                            "世界切片 Gemini",
+                            false,
+                            Some(2),
+                            InteractiveAssetKind::Scene3d,
+                            None,
+                        ),
+                        sample_ui_plugin_item(
+                            "io.fabushi.showcase.world-slices-xl-sonnet",
+                            "world-slices-xl-sonnet",
+                            "世界切片 Sonnet",
+                            false,
+                            Some(3),
+                            InteractiveAssetKind::Scene3d,
+                            None,
+                        ),
+                    ],
+                    wcx,
+                );
+            });
+
+            {
+                let r = ws.read(cx);
+                assert!(r.is_fworld_active());
+                assert!(!r.is_fworld_ready());
+                assert!(!r.should_display_native_webview());
+            }
+            {
+                let evs = emitted.borrow();
+                assert!(
+                    evs.iter().any(|e| matches!(
+                        e,
+                        ScenesWorkspaceEvent::FetchFWorldBundle {
+                            slug,
+                            prefetch_only: false,
+                            ..
+                        } if slug == "world-slices-xxl"
+                    )),
+                    "active .fworld slide must immediately trigger non-prefetch FetchFWorldBundle"
+                );
+                assert!(
+                    !evs.iter().any(|e| matches!(
+                        e,
+                        ScenesWorkspaceEvent::EnsureFappPluginInstalled { app_id, .. }
+                            if app_id.contains("world-slices")
+                    )),
+                    "must NEVER prematurely download/boot .fapp WebView while .fworld is streaming"
+                );
+            }
+
+            // 2. Active `.fworld` finishes streaming -> immediately activates `FWorldStageEngine`
+            //    AND launches background cloud prefetches for `[N+1, N+2]`!
+            emitted.borrow_mut().clear();
+            ws.update(cx, |w, wcx| {
+                w.on_fworld_loaded("world-slices-xxl", xxl_world.clone(), false, wcx);
+            });
+            assert!(ws.read(cx).is_fworld_ready());
+            {
+                let evs = emitted.borrow();
+                let prefetched_slugs: Vec<String> = evs
+                    .iter()
+                    .filter_map(|e| match e {
+                        ScenesWorkspaceEvent::FetchFWorldBundle {
+                            slug,
+                            prefetch_only: true,
+                            ..
+                        } => Some(slug.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    prefetched_slugs.contains(&"world-slices-xl-gemini".to_string()),
+                    "must prefetch N+1 (world-slices-xl-gemini), got {prefetched_slugs:?}"
+                );
+                assert!(
+                    prefetched_slugs.contains(&"world-slices-xl-sonnet".to_string()),
+                    "must prefetch N+2 (world-slices-xl-sonnet), got {prefetched_slugs:?}"
+                );
+            }
+
+            // 3. Explicit offline `.fworld` fetch failure falls back cleanly to `.fapp` WebView!
+            ws.update(cx, |w, wcx| {
+                w.focus_plugin_or_item("io.fabushi.showcase.world-slices-xl-gemini", wcx);
+                assert!(w.is_fworld_active());
+                w.on_fworld_load_failed(
+                    "world-slices-xl-gemini",
+                    "Desktop host is in offline mode".to_string(),
+                    false,
+                    wcx,
+                );
+                assert!(
+                    !w.is_fworld_active(),
+                    "explicit offline .fworld failure must cleanly fall back to .fapp WebView"
+                );
+            });
+        }));
+        let _ = std::fs::remove_dir_all(&empty_cache);
+        match result {
+            Ok(()) => std::process::exit(0),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("panic");
+                eprintln!("[fresh_dmg_fworld_streaming headless panic]: {msg}");
+                std::process::exit(101);
+            }
+        }
+    });
+}
+
+

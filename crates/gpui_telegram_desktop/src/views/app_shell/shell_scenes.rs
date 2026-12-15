@@ -33,12 +33,20 @@ use crate::views::scenes::{
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
 const MAX_REMOTE_COVER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REMOTE_FWORLD_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Concurrency cap for background cloud `.fapp` lookahead prefetches (`N+1`, `N+2`, `N+3`).
 /// Active-slide downloads bypass this semaphore so the slide on screen always wins highest priority.
 fn cloud_prefetch_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_CLOUD_PREFETCHES)))
+}
+
+/// Concurrency cap for background cloud `.fworld` neighbor prefetches (`[N-1, N+1, N+2]`).
+/// Active-slide `.fworld` fetches bypass this semaphore for lowest latency.
+fn cloud_fworld_prefetch_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
 }
 
 /// Concurrency cap for lightweight remote cover artwork fetches (`N`, `N+1`, `N+2`).
@@ -54,6 +62,17 @@ fn cloud_cover_http_client() -> &'static reqwest::Client {
         fabushi_harness::gateway::build_proxy_aware_http_client(
             Some(Duration::from_secs(5)),
             Some(Duration::from_secs(10)),
+        )
+    })
+}
+
+/// Shared pooled proxy-aware HTTP client for `.fworld` v2 manifest & binary archive streaming.
+fn cloud_fworld_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        fabushi_harness::gateway::build_proxy_aware_http_client(
+            Some(Duration::from_secs(8)),
+            Some(Duration::from_secs(45)),
         )
     })
 }
@@ -156,6 +175,7 @@ impl AppShell {
         })
         .detach();
         self.scenes_workspace = Some(created.clone());
+        self.refresh_remote_fworld_manifest(cx);
         created
     }
 
@@ -463,6 +483,7 @@ impl AppShell {
         });
         self.refresh_scenes_feed_from_server(active_tab, cx);
         self.refresh_remote_fapp_catalog_for_swipe_feed(cx);
+        self.refresh_remote_fworld_manifest(cx);
         cx.notify();
     }
 
@@ -631,15 +652,25 @@ impl AppShell {
             .scenes_workspace
             .as_ref()
             .and_then(|sw| sw.read(cx).runtime_server_arc());
-        if let Some(ref srv) = runtime_server
-            && srv
-                .ram_mounted_app_version(&app_id)
-                .is_some_and(|v| version.trim().is_empty() || v == version)
-        {
-            if let Some(sw) = self.scenes_workspace.clone() {
-                sw.update(cx, |w, wcx| w.on_plugin_ram_mounted(&app_id, wcx));
+        if let Some(ref srv) = runtime_server {
+            let mounted_ver = srv.ram_mounted_app_version(&app_id);
+            let ram_hit = self.scenes_workspace.as_ref().is_some_and(|sw| {
+                sw.read(cx).state.ram_mounted_matches_version_and_sha256(
+                    &app_id,
+                    mounted_ver.as_deref(),
+                    &version,
+                    expected_sha256.as_deref(),
+                )
+            });
+            if ram_hit {
+                if let Some(sw) = self.scenes_workspace.clone() {
+                    let mounted_sha = sw.read(cx).ram_mounted_plugin_sha256(&app_id);
+                    sw.update(cx, |w, wcx| {
+                        w.on_plugin_ram_mounted_with_sha(&app_id, mounted_sha, wcx)
+                    });
+                }
+                return;
             }
-            return;
         }
 
         let client = Arc::clone(&self.client);
@@ -686,7 +717,7 @@ impl AppShell {
         }
 
         enum SwipeHydrateOutcome {
-            RamMounted,
+            RamMounted { package_sha256: String },
             DiskInstalled { has_shell_contribs: bool },
         }
 
@@ -715,7 +746,7 @@ impl AppShell {
                         // Ephemeral RAM + bounded persistent disk cache (`~/.fabushi/cache/scenes`)
                         // hydration path for Swipe Feed cloud items (NOT already installed in
                         // `~/.fabushi/apps/`):
-                        // 1. Existing RAM mount (`0 ms`)
+                        // 1. Existing RAM mount (`0 ms`, verified version + SHA-256)
                         // 2. Persistent `~/.fabushi/cache/scenes` disk cache (`< 2 ms`, zero RTT)
                         // 3. Single-RTT `.fapp` ZIP fetch (`download_fapp_package_for_single_rtt`
                         //    with `If-None-Match` / `304` revalidation + `spawn_blocking` unpack)
@@ -730,17 +761,24 @@ impl AppShell {
 
                             let archive_client = Arc::clone(&client);
                             let archive_cache = disk_cache.clone();
+                            let archive_expected_sha = expected_sha256.clone();
                             let archive_fetcher: fabushi_harness::scenes::RemoteFappArchiveFetcher =
                                 Arc::new(move |aid, ver| {
                                     let cli = Arc::clone(&archive_client);
                                     let cache_opt = archive_cache.clone();
+                                    let expected_sha = archive_expected_sha.clone();
                                     Box::pin(async move {
                                         let cached_entry = match &cache_opt {
                                             Some(cache) => cache
                                                 .get_by_app_version(aid.clone(), ver.clone(), None)
                                                 .await
                                                 .ok()
-                                                .flatten(),
+                                                .flatten()
+                                                .filter(|entry| {
+                                                    expected_sha.as_deref().is_none_or(|exp| {
+                                                        entry.meta.sha256.eq_ignore_ascii_case(exp)
+                                                    })
+                                                }),
                                             None => None,
                                         };
                                         let cached_etag = cached_entry
@@ -869,7 +907,11 @@ impl AppShell {
                                 )
                                 .await;
                             match hydrate_res {
-                                Ok(_) => return Ok(SwipeHydrateOutcome::RamMounted),
+                                Ok(summary) => {
+                                    return Ok(SwipeHydrateOutcome::RamMounted {
+                                        package_sha256: summary.package_sha256,
+                                    });
+                                }
                                 Err(_) => {
                                     // Final fallback for oversized (> 16 MiB) legacy packages when
                                     // `/stream` is unavailable: conditional full download + async unpack.
@@ -888,13 +930,16 @@ impl AppShell {
                                             ));
                                         }
                                     };
-                                    srv.mount_ram_fapp_bytes_async(
-                                        Some(aid_bg.clone()),
-                                        downloaded.bytes,
-                                        verification_policy,
-                                    )
-                                    .await?;
-                                    return Ok(SwipeHydrateOutcome::RamMounted);
+                                    let summary = srv
+                                        .mount_ram_fapp_bytes_async(
+                                            Some(aid_bg.clone()),
+                                            downloaded.bytes,
+                                            verification_policy,
+                                        )
+                                        .await?;
+                                    return Ok(SwipeHydrateOutcome::RamMounted {
+                                        package_sha256: summary.package_sha256,
+                                    });
                                 }
                             }
                         }
@@ -934,9 +979,11 @@ impl AppShell {
                     .await;
 
             let _ = weak.update(app, |shell, cx| match install_res {
-                Ok(Ok(SwipeHydrateOutcome::RamMounted)) => {
+                Ok(Ok(SwipeHydrateOutcome::RamMounted { package_sha256 })) => {
                     if let Some(sw) = shell.scenes_workspace.clone() {
-                        sw.update(cx, |w, wcx| w.on_plugin_ram_mounted(&app_id, wcx));
+                        sw.update(cx, |w, wcx| {
+                            w.on_plugin_ram_mounted_with_sha(&app_id, Some(package_sha256), wcx)
+                        });
                     }
                 }
                 Ok(Ok(SwipeHydrateOutcome::DiskInstalled { has_shell_contribs })) => {
@@ -1196,6 +1243,250 @@ impl AppShell {
         }
     }
 
+    /// Fetches the compiled `.fworld` v2 world manifest from `GET /api/v1/fabushi/worlds/manifest`
+    /// and merges it into `ScenesWorkspace`'s `FWorldStore` so remote compiled worlds route directly
+    /// to `FWorldStageEngine` without downloading `.fapp` HTML.
+    pub fn refresh_remote_fworld_manifest(&mut self, cx: &mut Context<Self>) {
+        let base_url = self
+            .client
+            .http_client
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if base_url.is_empty() {
+            return;
+        }
+        let url = format!("{base_url}/api/v1/fabushi/worlds/manifest");
+        let token = self.client.token().filter(|t| !t.trim().is_empty());
+        let handle = resolve_browser_tokio_handle(None);
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let fetched = handle
+                .spawn(async move {
+                    let mut req = cloud_fworld_http_client().get(&url);
+                    if let Some(ref tok) = token {
+                        req = req.bearer_auth(tok);
+                    }
+                    let mut resp = req.send().await.ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    if resp
+                        .content_length()
+                        .is_some_and(|n| n > MAX_REMOTE_FWORLD_MANIFEST_BYTES as u64)
+                    {
+                        return None;
+                    }
+                    let mut bytes = Vec::with_capacity(
+                        resp.content_length()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .map(|n| n.min(MAX_REMOTE_FWORLD_MANIFEST_BYTES).min(128 * 1024))
+                            .unwrap_or(8 * 1024),
+                    );
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if bytes.len().saturating_add(chunk.len())
+                            > MAX_REMOTE_FWORLD_MANIFEST_BYTES
+                        {
+                            return None;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    fabushi_harness::fworld::FWorldManifest::from_json_bytes(&bytes).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+
+            if let Some(manifest) = fetched {
+                let _ = weak.update(app, |shell, cx| {
+                    if let Some(sw) = shell.scenes_workspace.clone() {
+                        sw.update(cx, |w, wcx| w.register_remote_fworld_manifest(manifest, wcx));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Streams a compiled `.fworld` v2 bundle from `GET /api/v1/fabushi/worlds/{slug}`, verifies
+    /// SHA-256 + `FBWLD002` integrity off-thread, persists atomically into `~/.fabushi/cache/fworlds/`,
+    /// and delivers the decoded `Arc<OwnedFWorld>` back to `ScenesWorkspace`.
+    fn fetch_fworld_bundle_from_server(
+        &mut self,
+        slug: String,
+        expected_sha256: Option<String>,
+        prefetch_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(clean_slug) = fabushi_harness::fworld::validate_fworld_slug(&slug) else {
+            if let Some(sw) = self.scenes_workspace.clone() {
+                sw.update(cx, |w, wcx| {
+                    w.on_fworld_load_failed(&slug, format!("invalid slug `{slug}`"), prefetch_only, wcx);
+                });
+            }
+            return;
+        };
+        let Some(store) = self
+            .scenes_workspace
+            .as_ref()
+            .map(|sw| sw.read(cx).fworld_store())
+        else {
+            return;
+        };
+        if self
+            .miniapps
+            .fapp_host
+            .as_ref()
+            .is_some_and(|h| h.is_offline_mode())
+        {
+            if let Some(sw) = self.scenes_workspace.clone() {
+                sw.update(cx, |w, wcx| {
+                    w.on_fworld_load_failed(
+                        &clean_slug,
+                        "Desktop host is in offline mode".to_string(),
+                        prefetch_only,
+                        wcx,
+                    );
+                });
+            }
+            return;
+        }
+        let base_url = self
+            .client
+            .http_client
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if base_url.is_empty() {
+            if let Some(sw) = self.scenes_workspace.clone() {
+                sw.update(cx, |w, wcx| {
+                    w.on_fworld_load_failed(
+                        &clean_slug,
+                        "server base_url unavailable".to_string(),
+                        prefetch_only,
+                        wcx,
+                    );
+                });
+            }
+            return;
+        }
+        let url = format!("{base_url}/api/v1/fabushi/worlds/{clean_slug}");
+        let token = self.client.token().filter(|t| !t.trim().is_empty());
+        let handle = resolve_browser_tokio_handle(None);
+        let slug_bg = clean_slug.clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let max_bytes = fabushi_harness::fworld::FBWORLD_MAX_COMPRESSED_BYTES;
+            let res: Result<
+                Result<Arc<fabushi_harness::fworld::OwnedFWorld>, String>,
+                tokio::task::JoinError,
+            > = handle
+                .spawn(async move {
+                    let _permit = if prefetch_only {
+                        Some(
+                            Arc::clone(cloud_fworld_prefetch_semaphore())
+                                .acquire_owned()
+                                .await
+                                .map_err(|e| format!("fworld prefetch semaphore closed: {e}"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut req = cloud_fworld_http_client().get(&url);
+                    if let Some(ref tok) = token {
+                        req = req.bearer_auth(tok);
+                    }
+                    let mut resp = req
+                        .send()
+                        .await
+                        .map_err(|e| format!("GET /worlds/{slug_bg} failed: {e}"))?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        return Err(format!("GET /worlds/{slug_bg} returned HTTP {status}"));
+                    }
+                    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+                        return Err(format!(
+                            "GET /worlds/{slug_bg} exceeded {max_bytes} byte compressed limit"
+                        ));
+                    }
+                    let header_sha = resp
+                        .headers()
+                        .get("x-fabushi-fworld-sha256")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s.len() == 64);
+                    // Prefer the authoritative server header digest (so updated server `.fworld`
+                    // archives stream cleanly even before `/worlds/manifest` replaces an older
+                    // DMG built-in manifest), falling back to manifest SHA-256 when stripped.
+                    let effective_sha = header_sha.or_else(|| {
+                        expected_sha256
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| s.len() == 64)
+                    });
+
+                    let mut bytes = Vec::with_capacity(
+                        resp.content_length()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .map(|n| n.min(max_bytes).min(4 * 1024 * 1024))
+                            .unwrap_or(256 * 1024),
+                    );
+                    while let Some(chunk) = resp
+                        .chunk()
+                        .await
+                        .map_err(|e| format!("reading /worlds/{slug_bg} chunk failed: {e}"))?
+                    {
+                        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                            return Err(format!(
+                                "streamed /worlds/{slug_bg} exceeded {max_bytes} byte limit"
+                            ));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if bytes.is_empty() {
+                        return Err(format!("empty .fworld payload for {slug_bg}"));
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        store
+                            .store_downloaded_world(&slug_bg, &bytes, effective_sha.as_deref())
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("fworld decode join error: {e}")))
+                })
+                .await;
+
+            let _ = weak.update(app, |shell, cx| {
+                if let Some(sw) = shell.scenes_workspace.clone() {
+                    match res {
+                        Ok(Ok(world)) => {
+                            sw.update(cx, |w, wcx| {
+                                w.on_fworld_loaded(&clean_slug, world, prefetch_only, wcx)
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            sw.update(cx, |w, wcx| {
+                                w.on_fworld_load_failed(&clean_slug, err, prefetch_only, wcx)
+                            });
+                        }
+                        Err(err) => {
+                            sw.update(cx, |w, wcx| {
+                                w.on_fworld_load_failed(
+                                    &clean_slug,
+                                    format!("fworld fetch task failed: {err}"),
+                                    prefetch_only,
+                                    wcx,
+                                )
+                            });
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Hides and media-suspends the Scenes native WebView when navigating away.
     pub fn leave_scenes_panel_if_active(&mut self, cx: &mut Context<Self>) {
         if let Some(sw) = self.scenes_workspace.clone() {
@@ -1222,6 +1513,7 @@ impl AppShell {
             ScenesWorkspaceEvent::RefreshFeed { tab } => {
                 self.refresh_scenes_feed_from_server(tab, cx);
                 self.refresh_remote_fapp_catalog_for_swipe_feed(cx);
+                self.refresh_remote_fworld_manifest(cx);
             }
             ScenesWorkspaceEvent::ToggleLike { item_id, payload } => match payload {
                 ImmersiveItemPayload::CodeScene(_) => {
@@ -1286,6 +1578,13 @@ impl AppShell {
                     prefetch_only,
                     cx,
                 );
+            }
+            ScenesWorkspaceEvent::FetchFWorldBundle {
+                slug,
+                expected_sha256,
+                prefetch_only,
+            } => {
+                self.fetch_fworld_bundle_from_server(slug, expected_sha256, prefetch_only, cx);
             }
             ScenesWorkspaceEvent::FetchPluginCover { item_id, app_id } => {
                 self.fetch_plugin_cover_from_server(item_id, app_id, cx);

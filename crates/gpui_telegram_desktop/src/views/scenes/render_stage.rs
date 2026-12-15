@@ -878,29 +878,51 @@ pub(super) fn render_douyin_bottom_caption_bar(
     let code_scene = item.code_scene();
     let has_video = code_scene.is_some_and(|s| s.video_url.is_some());
     let is_video = ws.state.playback_mode == CodeScenePlaybackMode::Video && has_video;
-    let is_explore =
-        ws.state.interaction_mode == fabushi_harness::scenes::SceneInteractionMode::Explore;
+    let is_fworld = ws.is_fworld_active();
+    let fworld_stats = is_fworld.then(|| ws.fworld_stats());
+    let is_explore = if let Some(st) = fworld_stats {
+        st.camera_mode != crate::views::fworld_stage::FWorldCameraMode::AutoTour
+    } else {
+        ws.state.interaction_mode == fabushi_harness::scenes::SceneInteractionMode::Explore
+    };
     let is_hosted = item.is_hosted_url_plugin();
     let is_game = item.is_playable_game();
     let cap_str = ws.state.effective_capability();
-    let is_passive_cinema = cap_str == Some("passive_cinema");
-    let is_keyboard_game = cap_str == Some("keyboard_game") || (cap_str.is_none() && is_game);
-    let is_interactive_3d = !is_passive_cinema && !is_keyboard_game;
+    let is_passive_cinema = !is_fworld && cap_str == Some("passive_cinema");
+    let is_keyboard_game = !is_fworld && (cap_str == Some("keyboard_game") || (cap_str.is_none() && is_game));
+    let is_interactive_3d = !is_fworld && !is_passive_cinema && !is_keyboard_game;
     let tour_supported =
         !is_hosted && !is_passive_cinema && !is_keyboard_game && (ws.state.tour_supported || item.supports_tour());
     let tour_state = ws.state.tour_state;
     let is_muted = ws.state.is_muted;
     let perf_tier = ws.state.perf_tier;
-    let displayed_fps = ws.state.displayed_fps();
+    let displayed_fps = if let Some(st) = fworld_stats {
+        (st.fps > 0).then(|| super::state::displayed_fps_bucket(st.fps))
+    } else {
+        ws.state.displayed_fps()
+    };
     let cinema_mode = ws.state.cinema_mode;
     let show_keycaps = ws.state.keycaps_visible && !is_passive_cinema;
     let keycaps = if is_passive_cinema {
         Vec::new()
+    } else if let Some(st) = fworld_stats {
+        let mut caps = vec![
+            tr_str(lang, "拖拽旋转", "Drag Orbit").to_string(),
+            tr_str(lang, "WASD 飞行", "WASD Fly").to_string(),
+        ];
+        if st.has_train {
+            caps.push(tr_str(lang, "C 乘车", "C Train").to_string());
+        }
+        if st.has_great_turn {
+            caps.push(tr_str(lang, "B 大翻转", "B Flip").to_string());
+        }
+        caps.push(tr_str(lang, "T 游览", "T Tour").to_string());
+        caps
     } else {
         super::pool::extract_keycap_chips(item.controls_hint(), is_keyboard_game, lang)
     };
 
-    let perf_badge_label = if !ws.state.scene_ready {
+    let perf_badge_label = if !ws.state.scene_ready && fworld_stats.is_none_or(|s| s.frames_rendered == 0) {
         format!(
             "{} · {}",
             perf_tier.localized_label(lang),
@@ -1081,6 +1103,192 @@ pub(super) fn render_douyin_bottom_caption_bar(
                                 tr_str(lang, "切视频", "Video")
                             }),
                     )
+                })
+                .when_some(fworld_stats, |row, st| {
+                    use crate::views::fworld_stage::FWorldCameraMode;
+                    let in_auto_tour = st.camera_mode == FWorldCameraMode::AutoTour;
+                    let in_ride = st.riding_train;
+                    row.when(in_auto_tour && !st.tour_paused, |r| {
+                        r.child(
+                            div()
+                                .id("scenes-fworld-autotour-pill")
+                                .px(px(10.0))
+                                .h(px(28.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0x10B98122))
+                                .border_1()
+                                .border_color(rgba(0x10B98166))
+                                .hover(|s| s.bg(rgba(0x10B98136)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0x6EE7B7))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pause_tour_and_interact(cx);
+                                }))
+                                .child(tr_str(lang, "🌐 自动游览中", "🌐 Auto Tour")),
+                        )
+                    })
+                    .when(in_auto_tour && st.tour_paused, |r| {
+                        r.child(
+                            div()
+                                .id("scenes-fworld-resume-paused-btn")
+                                .px(px(10.0))
+                                .h(px(28.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0x10B9812A))
+                                .border_1()
+                                .border_color(rgba(0x10B98177))
+                                .hover(|s| s.bg(rgba(0x10B98140)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x6EE7B7))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.resume_tour(cx);
+                                }))
+                                .child(tr_str(lang, "▶ 恢复游览", "▶ Resume Tour")),
+                        )
+                    })
+                    .when(!in_auto_tour, |r| {
+                        r.child(
+                            div()
+                                .id("scenes-fworld-explore-pill")
+                                .px(px(10.0))
+                                .h(px(28.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0xA855F72E))
+                                .border_1()
+                                .border_color(rgba(0xA855F780))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xE9D5FF))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus_active_stage_surface(Some(window), cx);
+                                }))
+                                .child(if in_ride {
+                                    tr_str(lang, "🚄 乘车跟随中", "🚄 Riding Train")
+                                } else {
+                                    tr_str(lang, "🌐 自由漫游中", "🌐 Free Explore")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("scenes-fworld-resume-tour-btn")
+                                .px(px(10.0))
+                                .h(px(28.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0x10B9812A))
+                                .border_1()
+                                .border_color(rgba(0x10B98177))
+                                .hover(|s| s.bg(rgba(0x10B98140)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x6EE7B7))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.resume_tour(cx);
+                                }))
+                                .child(tr_str(lang, "▶ 恢复游览", "▶ Resume Tour")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("scenes-fworld-replay-btn")
+                            .px(px(9.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xFFFFFF10))
+                            .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xCBD5E1))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.restart_tour(cx);
+                            }))
+                            .child(tr_str(lang, "重播", "Replay")),
+                    )
+                    .when(st.has_train, |r| {
+                        r.child(
+                            div()
+                                .id("scenes-fworld-train-btn")
+                                .px(px(9.0))
+                                .h(px(28.0))
+                                .rounded(px(999.0))
+                                .bg(if st.riding_train {
+                                    rgba(0x38BDF838)
+                                } else {
+                                    rgba(0xFFFFFF10)
+                                })
+                                .border_1()
+                                .border_color(if st.riding_train {
+                                    rgba(0x38BDF888)
+                                } else {
+                                    rgba(0xFFFFFF1A)
+                                })
+                                .hover(|s| s.bg(rgba(0x38BDF82C)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if st.riding_train {
+                                    rgb(0xBAE6FD)
+                                } else {
+                                    rgb(0xE2E8F0)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_fworld_ride_train(Some(window), cx);
+                                }))
+                                .child(tr_str(lang, "🚄 乘车 (C)", "🚄 Ride (C)")),
+                        )
+                    })
+                    .when(st.has_great_turn, |r| {
+                        r.child(
+                            div()
+                                .id("scenes-fworld-turn-btn")
+                                .px(px(9.0))
+                                .h(px(28.0))
+                                .rounded(px(999.0))
+                                .bg(if st.great_turn_active {
+                                    rgba(0xF59E0B38)
+                                } else {
+                                    rgba(0xFFFFFF10)
+                                })
+                                .border_1()
+                                .border_color(if st.great_turn_active {
+                                    rgba(0xF59E0B88)
+                                } else {
+                                    rgba(0xFFFFFF1A)
+                                })
+                                .hover(|s| s.bg(rgba(0xF59E0B2C)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if st.great_turn_active {
+                                    rgb(0xFDE68A)
+                                } else {
+                                    rgb(0xE2E8F0)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_fworld_great_turn(Some(window), cx);
+                                }))
+                                .child(tr_str(lang, "🌀 大翻转 (B)", "🌀 Flip (B)")),
+                        )
+                    })
                 })
                 .when(is_passive_cinema, |row| {
                     row.child(

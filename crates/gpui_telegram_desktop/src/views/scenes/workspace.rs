@@ -20,6 +20,7 @@ use std::time::Instant;
 use bot_browser::engine::CefEngineHost;
 #[cfg(not(target_os = "macos"))]
 use bot_browser::engine::{EngineStatus, OpenTabOptions};
+use fabushi_harness::fworld::{FWorldError, FWorldManifest, FWorldStore, OwnedFWorld};
 use fabushi_harness::scenes::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
     SceneDprMode, SceneInteractionMode, ScenePosterCache, sanitize_scene_slug,
@@ -42,6 +43,7 @@ use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette};
 use crate::views::browser::engine_surface::CefEngineSurface;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
+use crate::views::fworld_stage::{FWorldCameraMode, FWorldStageEngine, FWorldStageTelemetry};
 
 #[cfg(not(target_os = "macos"))]
 use super::pool::{SWIPE_TRANSITION_FRAME_MS, cover_card_accent_colors};
@@ -78,6 +80,16 @@ const fn scene_perf_tier_to_dpr_mode(tier: ScenePerfTier) -> SceneDprMode {
         ScenePerfTier::Turbo => SceneDprMode::Turbo,
         ScenePerfTier::Extreme => SceneDprMode::Extreme,
         ScenePerfTier::Crisp => SceneDprMode::Crisp,
+    }
+}
+
+#[inline]
+const fn scene_perf_tier_to_fworld_scale(tier: ScenePerfTier) -> f32 {
+    match tier {
+        ScenePerfTier::Auto => 0.72,
+        ScenePerfTier::Turbo => 0.62,
+        ScenePerfTier::Extreme => 0.50,
+        ScenePerfTier::Crisp => 1.0,
     }
 }
 
@@ -138,6 +150,11 @@ pub enum ScenesWorkspaceEvent {
         version: String,
         download_url: Option<String>,
         local_fapp_path: Option<String>,
+        prefetch_only: bool,
+    },
+    FetchFWorldBundle {
+        slug: String,
+        expected_sha256: Option<String>,
         prefetch_only: bool,
     },
     FetchPluginCover {
@@ -470,10 +487,23 @@ pub struct ScenesWorkspace {
     cef_surface: Option<Entity<CefEngineSurface>>,
     #[cfg(not(target_os = "macos"))]
     cef_pool: LiveStagePool<u64>,
+    fworld_engine: FWorldStageEngine,
+    fworld_loading_slugs: HashSet<String>,
+    fworld_fetching_slugs: HashSet<String>,
+    fworld_failed_slugs: HashSet<String>,
+    fworld_loop_gen: u64,
+    fworld_loop_running: bool,
+    fworld_last_tick_at: Option<Instant>,
+    fworld_stage_size_px: (u32, u32),
+    fworld_dragging: bool,
+    fworld_last_mouse_pos: Option<Point<Pixels>>,
 }
 
 impl Drop for ScenesWorkspace {
     fn drop(&mut self) {
+        self.fworld_loop_gen = self.fworld_loop_gen.wrapping_add(1).max(1);
+        self.fworld_loop_running = false;
+        self.fworld_engine.clear_active_world();
         #[cfg(target_os = "macos")]
         {
             self.set_wkwebview_freeze_image(None);
@@ -507,6 +537,16 @@ impl ScenesWorkspace {
         palette: TdesktopThemePalette,
         language_id: String,
         cef_host: Option<Arc<CefEngineHost>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_fworld_store(palette, language_id, cef_host, FWorldStore::open_default(), cx)
+    }
+
+    pub fn new_with_fworld_store(
+        palette: TdesktopThemePalette,
+        language_id: String,
+        cef_host: Option<Arc<CefEngineHost>>,
+        fworld_store: FWorldStore,
         cx: &mut Context<Self>,
     ) -> Self {
         #[cfg(target_os = "macos")]
@@ -575,6 +615,16 @@ impl ScenesWorkspace {
             cef_surface: None,
             #[cfg(not(target_os = "macos"))]
             cef_pool: LiveStagePool::new(MAX_LIVE_POOL_SLOTS),
+            fworld_engine: FWorldStageEngine::new(fworld_store),
+            fworld_loading_slugs: HashSet::new(),
+            fworld_fetching_slugs: HashSet::new(),
+            fworld_failed_slugs: HashSet::new(),
+            fworld_loop_gen: 1,
+            fworld_loop_running: false,
+            fworld_last_tick_at: None,
+            fworld_stage_size_px: (1280, 720),
+            fworld_dragging: false,
+            fworld_last_mouse_pos: None,
         };
         ws.ensure_runtime_server_started(cx);
         ws
@@ -829,13 +879,390 @@ impl ScenesWorkspace {
     }
 
     // -------------------------------------------------------------------------
+    // Native `.fworld` v2 Stage Engine Integration & Preloading
+    // -------------------------------------------------------------------------
+
+    /// Shared handle to the `.fworld` store (local/bundled + `~/.fabushi/cache/fworlds` + cloud manifest).
+    pub fn fworld_store(&self) -> FWorldStore {
+        self.fworld_engine.store().clone()
+    }
+
+    /// Resolves a verified `.fworld` slug for `item` unless a prior remote download failed for it.
+    pub fn resolve_fworld_slug_for_item(&self, item: &ImmersiveFeedItem) -> Option<String> {
+        if let Some(scene) = item.code_scene()
+            && self.state.playback_mode == CodeScenePlaybackMode::Video
+            && scene.video_url.is_some()
+        {
+            return None;
+        }
+        let slug = item.resolve_fworld_slug(self.fworld_engine.store())?;
+        if self.fworld_failed_slugs.contains(&slug) {
+            return None;
+        }
+        Some(slug)
+    }
+
+    /// Returns the verified `.fworld` slug for the currently focused slide, if any.
+    pub fn active_fworld_slug(&self) -> Option<String> {
+        let item = self.state.active_item()?;
+        self.resolve_fworld_slug_for_item(&item)
+    }
+
+    /// Returns `true` when the currently focused slide routes directly to `FWorldStageEngine`
+    /// (ZERO `WKWebView` / ZERO `CefEngineSurface` / ZERO `.fapp` HTML!).
+    pub fn is_fworld_active(&self) -> bool {
+        self.active_fworld_slug().is_some()
+    }
+
+    /// Returns `true` when the active `.fworld` slide is decoded and mounted in `FWorldStageEngine`.
+    pub fn is_fworld_ready(&self) -> bool {
+        self.active_fworld_slug().is_some_and(|slug| {
+            self.fworld_engine.active_slug() == Some(slug.as_str())
+                && self.fworld_engine.is_active()
+        })
+    }
+
+    /// Live telemetry snapshot from `FWorldStageEngine`.
+    pub fn fworld_stats(&self) -> FWorldStageTelemetry {
+        self.fworld_engine.stats()
+    }
+
+    /// Honest HUD badge text (`⚡ .fworld 原生引擎 · {FPS} FPS` + `· MetalFX` on macOS when active).
+    pub fn fworld_hud_badge(&self) -> String {
+        self.fworld_engine.format_hud_badge(&self.language_id)
+    }
+
+    /// Merges a verified remote `/api/v1/fabushi/worlds/manifest` payload into `FWorldStore`.
+    pub fn register_remote_fworld_manifest(
+        &mut self,
+        manifest: FWorldManifest,
+        cx: &mut Context<Self>,
+    ) {
+        self.fworld_engine
+            .store()
+            .register_remote_manifest(manifest);
+        self.fworld_failed_slugs.clear();
+        self.sync_active_stage(cx);
+        cx.notify();
+    }
+
+    /// Receives a decoded `Arc<OwnedFWorld>` (from off-thread local read or cloud `/worlds/{slug}`),
+    /// activating it immediately if still focused and warming neighbor `[N-1, N, N+1, N+2]` bundles.
+    pub fn on_fworld_loaded(
+        &mut self,
+        slug: &str,
+        world: Arc<OwnedFWorld>,
+        prefetch_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = slug.trim().to_ascii_lowercase();
+        self.fworld_loading_slugs.remove(&clean);
+        self.fworld_fetching_slugs.remove(&clean);
+        self.fworld_failed_slugs.remove(&clean);
+        if self.active_fworld_slug().as_deref() == Some(clean.as_str()) {
+            self.activate_loaded_fworld(&clean, world, cx);
+        } else if !prefetch_only {
+            cx.notify();
+        }
+        self.schedule_fworld_neighbor_preloads(cx);
+    }
+
+    /// Records a `.fworld` download/decode failure; falls back cleanly to `.fapp` WebView when active.
+    pub fn on_fworld_load_failed(
+        &mut self,
+        slug: &str,
+        _err: String,
+        prefetch_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = slug.trim().to_ascii_lowercase();
+        self.fworld_loading_slugs.remove(&clean);
+        self.fworld_fetching_slugs.remove(&clean);
+        let was_active = self.active_fworld_slug().as_deref() == Some(clean.as_str());
+        self.fworld_failed_slugs.insert(clean);
+        if was_active || !prefetch_only {
+            self.deactivate_fworld_stage();
+            self.sync_active_stage(cx);
+            cx.notify();
+        }
+    }
+
+    fn sync_fworld_telemetry_to_state(&mut self) {
+        if !self.is_fworld_ready() {
+            return;
+        }
+        let st = self.fworld_engine.stats();
+        self.state.scene_ready = true;
+        self.state.stage_loading = false;
+        self.state.stage_error = None;
+        self.state.tour_supported = true;
+        self.state.is_paused = st.tour_paused;
+        self.state.tour_elapsed_secs = Some(st.tour_elapsed_secs);
+        self.state.tour_duration_secs = (st.tour_duration_secs > 0.0).then_some(st.tour_duration_secs);
+        if st.fps > 0 {
+            self.state.live_fps = Some(st.fps);
+        }
+        if st.gpu_ms.is_finite() && st.gpu_ms > 0.0 {
+            self.state.live_frame_ms = Some(st.gpu_ms);
+        }
+        match st.camera_mode {
+            FWorldCameraMode::AutoTour => {
+                self.state.interaction_mode = SceneInteractionMode::Browse;
+                self.state.tour_state = if st.tour_paused {
+                    TourPlaybackState::Paused
+                } else {
+                    TourPlaybackState::Playing
+                };
+            }
+            FWorldCameraMode::FreeExplore | FWorldCameraMode::RideNode { .. } => {
+                self.state.interaction_mode = SceneInteractionMode::Explore;
+                self.state.tour_state = TourPlaybackState::Interactive;
+            }
+        }
+    }
+
+    fn stop_fworld_loop(&mut self) {
+        self.fworld_loop_gen = self.fworld_loop_gen.wrapping_add(1).max(1);
+        self.fworld_loop_running = false;
+        self.fworld_last_tick_at = None;
+        self.fworld_dragging = false;
+        self.fworld_last_mouse_pos = None;
+    }
+
+    fn deactivate_fworld_stage(&mut self) {
+        self.stop_fworld_loop();
+        self.fworld_engine.clear_active_world();
+    }
+
+    fn ensure_fworld_loop_running(&mut self, cx: &mut Context<Self>) {
+        if is_headless_test_env() || self.is_stage_occluded() || !self.is_fworld_ready() {
+            self.stop_fworld_loop();
+            return;
+        }
+        if self.fworld_loop_running {
+            return;
+        }
+        self.fworld_loop_gen = self.fworld_loop_gen.wrapping_add(1).max(1);
+        let target_gen = self.fworld_loop_gen;
+        self.fworld_loop_running = true;
+        self.fworld_last_tick_at = Some(Instant::now());
+
+        let target_frame_ms: u64 = if cfg!(target_os = "macos") { 8 } else { 16 };
+        let min_yield_ms: u64 = if cfg!(target_os = "macos") { 1 } else { 4 };
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut sleep_ms = target_frame_ms;
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(sleep_ms))
+                    .await;
+                let mut keep_going = false;
+                let mut next_sleep_ms = target_frame_ms;
+                let alive = weak
+                    .update(app, |this, cx| {
+                        if this.fworld_loop_gen != target_gen
+                            || this.is_stage_occluded()
+                            || !this.is_fworld_ready()
+                        {
+                            this.fworld_loop_running = false;
+                            return;
+                        }
+                        let tick_start = Instant::now();
+                        let dt_secs = this
+                            .fworld_last_tick_at
+                            .map(|prev| tick_start.saturating_duration_since(prev).as_secs_f32())
+                            .unwrap_or(target_frame_ms as f32 / 1000.0)
+                            .clamp(0.001, 0.05);
+                        this.fworld_last_tick_at = Some(tick_start);
+                        let (w, h) = this.fworld_stage_size_px;
+                        if this.fworld_engine.tick_and_render(w, h, dt_secs) {
+                            this.sync_fworld_telemetry_to_state();
+                            cx.notify();
+                        }
+                        let elapsed_ms = tick_start.elapsed().as_millis() as u64;
+                        next_sleep_ms = target_frame_ms
+                            .saturating_sub(elapsed_ms)
+                            .max(min_yield_ms);
+                        keep_going = true;
+                    })
+                    .is_ok();
+                if !alive || !keep_going {
+                    break;
+                }
+                sleep_ms = next_sleep_ms;
+            }
+        })
+        .detach();
+    }
+
+    fn activate_loaded_fworld(
+        &mut self,
+        slug: &str,
+        world: Arc<OwnedFWorld>,
+        cx: &mut Context<Self>,
+    ) {
+        self.fworld_engine
+            .set_render_scale(scene_perf_tier_to_fworld_scale(self.state.perf_tier));
+        self.fworld_engine.set_active_world(slug, world);
+        if !is_headless_test_env() {
+            let (w, h) = self.fworld_stage_size_px;
+            let _ = self.fworld_engine.tick_and_render(w, h, 0.0);
+        }
+        self.sync_fworld_telemetry_to_state();
+        self.active_ready_at = Some(Instant::now());
+        self.pending_focus_claim = true;
+        self.mark_native_sync_dirty();
+        self.ensure_fworld_loop_running(cx);
+        self.schedule_fworld_neighbor_preloads(cx);
+        cx.notify();
+    }
+
+    /// Preloads neighboring `.fworld` bundles (`[N-1, N, N+1, N+2]`) off-thread into `FWorldStore`
+    /// RAM LRU (`0` GPU FBO bytes) for `< 8 ms` slide switches — streaming missing remote worlds
+    /// into `~/.fabushi/cache/fworlds/` in the background.
+    fn schedule_fworld_neighbor_preloads(&mut self, cx: &mut Context<Self>) {
+        let store = self.fworld_engine.store().clone();
+        let window_slugs =
+            self.state
+                .fworld_window_slugs(self.last_swipe_dir, &store, &self.fworld_failed_slugs);
+        let mut local_to_decode = Vec::new();
+        for slug in window_slugs {
+            if store.get_cached(&slug).is_some() {
+                continue;
+            }
+            if store.has_local_fworld(&slug) {
+                if !is_headless_test_env() {
+                    local_to_decode.push(slug);
+                }
+            } else if let Some(entry) = store.manifest_entry(&slug)
+                && self.fworld_fetching_slugs.insert(slug.clone())
+            {
+                cx.emit(ScenesWorkspaceEvent::FetchFWorldBundle {
+                    slug,
+                    expected_sha256: (!entry.sha256.trim().is_empty()).then_some(entry.sha256),
+                    prefetch_only: true,
+                });
+            }
+        }
+        if !local_to_decode.is_empty() {
+            self.fworld_engine.preload_neighbors(&local_to_decode);
+        }
+    }
+
+    fn activate_or_load_fworld(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let clean = slug.trim().to_ascii_lowercase();
+        if self.fworld_engine.active_slug() == Some(clean.as_str())
+            && self.fworld_engine.is_active()
+        {
+            self.sync_fworld_telemetry_to_state();
+            self.ensure_fworld_loop_running(cx);
+            self.schedule_fworld_neighbor_preloads(cx);
+            return;
+        }
+        // Instant `< 8 ms` RAM LRU hit!
+        if let Some(cached) = self.fworld_engine.store().get_cached(&clean) {
+            self.activate_loaded_fworld(&clean, cached, cx);
+            return;
+        }
+
+        self.stop_fworld_loop();
+        self.fworld_engine.clear_active_world();
+        self.state.scene_ready = false;
+        self.state.stage_loading = true;
+        self.state.stage_error = None;
+
+        let store = self.fworld_engine.store().clone();
+        if store.has_local_fworld(&clean) {
+            if self.fworld_loading_slugs.insert(clean.clone()) {
+                let slug_bg = clean.clone();
+                let manifest_sha = store
+                    .manifest_entry(&clean)
+                    .map(|e| e.sha256)
+                    .filter(|s| !s.trim().is_empty());
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let slug_read = slug_bg.clone();
+                    let res = app
+                        .background_executor()
+                        .spawn(async move { store.load_world(&slug_read) })
+                        .await;
+                    let _ = weak.update(app, |this, cx| match res {
+                        Ok(world) => this.on_fworld_loaded(&slug_bg, world, false, cx),
+                        Err(FWorldError::Sha256Mismatch { .. } | FWorldError::NotFound(_))
+                            if manifest_sha.is_some() =>
+                        {
+                            this.fworld_loading_slugs.remove(&slug_bg);
+                            if this.fworld_fetching_slugs.insert(slug_bg.clone()) {
+                                cx.emit(ScenesWorkspaceEvent::FetchFWorldBundle {
+                                    slug: slug_bg,
+                                    expected_sha256: manifest_sha,
+                                    prefetch_only: false,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            this.on_fworld_load_failed(&slug_bg, err.to_string(), false, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            self.schedule_fworld_neighbor_preloads(cx);
+            return;
+        }
+
+        // Fresh DMG / uncached cloud `.fworld`: give the active slide 100% network priority first;
+        // once `on_fworld_loaded` fires, `schedule_fworld_neighbor_preloads` immediately streams
+        // `[N+1, N+2, N-1]` into `~/.fabushi/cache/fworlds/` in the background.
+        if let Some(entry) = store.manifest_entry(&clean) {
+            if self.fworld_fetching_slugs.insert(clean.clone()) {
+                cx.emit(ScenesWorkspaceEvent::FetchFWorldBundle {
+                    slug: clean,
+                    expected_sha256: (!entry.sha256.trim().is_empty()).then_some(entry.sha256),
+                    prefetch_only: false,
+                });
+            }
+        }
+    }
+
+    pub fn toggle_fworld_ride_train(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_fworld_ready() {
+            return;
+        }
+        if self.fworld_engine.toggle_ride_train() {
+            self.sync_fworld_telemetry_to_state();
+        }
+        self.focus_active_stage_surface(window, cx);
+    }
+
+    pub fn toggle_fworld_great_turn(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_fworld_ready() {
+            return;
+        }
+        if self.fworld_engine.toggle_great_turn() {
+            self.sync_fworld_telemetry_to_state();
+        }
+        self.focus_active_stage_surface(window, cx);
+    }
+
+    // -------------------------------------------------------------------------
     // Keyboard & Focus Ownership (AppShell Integration)
     // -------------------------------------------------------------------------
 
     /// Returns `true` on macOS when an unoccluded, visually-ready active `WKWebView` inside Swipe
     /// Feed should retain AppKit `NSWindow.firstResponder` so arrow keys, WASD, and Space drive
-    /// the game directly.
+    /// the game directly. Always returns `false` while a native `.fworld` slide is active.
     pub fn should_native_webview_own_keyboard(&self) -> bool {
+        if self.is_fworld_active() {
+            return false;
+        }
         #[cfg(target_os = "macos")]
         {
             if self.is_stage_occluded()
@@ -858,8 +1285,12 @@ impl ScenesWorkspace {
     }
 
     /// Returns `true` on Linux/Windows when the live `CefEngineSurface` holds GPUI focus without
-    /// any occluding overlay or modal text input.
+    /// any occluding overlay or modal text input. Always returns `false` while a native `.fworld`
+    /// slide is active so an unmounted CEF surface NEVER steals keyboard focus!
     pub fn is_live_cef_stage_focused(&self, window: &Window, cx: &App) -> bool {
+        if self.is_fworld_active() {
+            return false;
+        }
         #[cfg(not(target_os = "macos"))]
         {
             if self.is_stage_occluded()
@@ -881,9 +1312,13 @@ impl ScenesWorkspace {
 
     /// Returns the GPUI `FocusHandle` that `AppShell::render()` should keep focused while
     /// `ActiveWorkspacePanel::Scenes` is active:
-    /// - Linux/Windows live game/scene: `CefEngineSurface`'s focus handle (zero-click gameplay!)
+    /// - Active `.fworld` native 3D slide (all platforms): ALWAYS `ScenesWorkspace`'s handle!
+    /// - Linux/Windows live WebView game/scene: `CefEngineSurface`'s focus handle (zero-click gameplay!)
     /// - Modals / Drawers / Loading / macOS GPUI fallback: `ScenesWorkspace`'s handle.
     pub fn preferred_focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.is_fworld_active() {
+            return self.focus_handle.clone();
+        }
         #[cfg(not(target_os = "macos"))]
         {
             if !self.is_stage_occluded()
@@ -913,6 +1348,14 @@ impl ScenesWorkspace {
     ) {
         self.pending_focus_claim = true;
         if self.is_stage_occluded() || self.state.active_input != SceneInputField::None {
+            return;
+        }
+        if self.is_fworld_active() {
+            if let Some(win) = window {
+                self.focus_handle.focus(win);
+                self.pending_focus_claim = false;
+            }
+            cx.notify();
             return;
         }
         #[cfg(target_os = "macos")]
@@ -1012,8 +1455,24 @@ impl ScenesWorkspace {
         self.runtime_server.clone()
     }
 
+    pub fn ram_mounted_plugin_sha256(&self, app_id: &str) -> Option<String> {
+        self.state
+            .ram_mounted_plugin_sha256(app_id)
+            .map(ToString::to_string)
+    }
+
     pub fn on_plugin_ram_mounted(&mut self, app_id: &str, cx: &mut Context<Self>) {
-        self.state.mark_plugin_ram_mounted(app_id);
+        self.on_plugin_ram_mounted_with_sha(app_id, None, cx);
+    }
+
+    pub fn on_plugin_ram_mounted_with_sha(
+        &mut self,
+        app_id: &str,
+        package_sha256: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .mark_plugin_ram_mounted_with_sha(app_id, package_sha256.as_deref());
         let active_item = self.state.active_item();
         let is_active = active_item
             .as_ref()
@@ -1285,6 +1744,9 @@ impl ScenesWorkspace {
     }
 
     fn active_slot_is_warm_ready(&self) -> bool {
+        if self.is_fworld_active() {
+            return self.is_fworld_ready();
+        }
         if self.state.scene_ready {
             return true;
         }
@@ -1305,6 +1767,17 @@ impl ScenesWorkspace {
         let Some(next) = self.state.directional_neighbor_item(self.last_swipe_dir) else {
             return NextSlotPrewarmStatus::Idle;
         };
+        if let Some(slug) = self.resolve_fworld_slug_for_item(&next) {
+            return if self.fworld_engine.store().get_cached(&slug).is_some() {
+                NextSlotPrewarmStatus::Ready
+            } else if self.fworld_loading_slugs.contains(&slug)
+                || self.fworld_fetching_slugs.contains(&slug)
+            {
+                NextSlotPrewarmStatus::Prewarming
+            } else {
+                NextSlotPrewarmStatus::Idle
+            };
+        }
         #[cfg(target_os = "macos")]
         {
             if self.wk_pool.is_warm_ready(&next.id) {
@@ -1327,7 +1800,10 @@ impl ScenesWorkspace {
         }
     }
 
-    fn should_display_native_webview(&self) -> bool {
+    pub fn should_display_native_webview(&self) -> bool {
+        if self.is_fworld_active() {
+            return false;
+        }
         #[cfg(target_os = "macos")]
         {
             !self.is_stage_occluded()
@@ -1342,6 +1818,20 @@ impl ScenesWorkspace {
             !self.is_stage_occluded()
                 && self.state.stage_error.is_none()
                 && self.active_stage_target().is_some()
+        }
+    }
+
+    fn suspend_all_cef_slots(&mut self) {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(host) = self.cef_host.clone() {
+            for slot in self.cef_pool.iter_mut() {
+                if !slot.meta.preloaded_paused {
+                    Self::eval_js_on_cef_tab(Arc::clone(&host), slot.handle, SCENE_SUSPEND_JS);
+                    slot.meta.preloaded_paused = true;
+                }
+                slot.is_prewarming = false;
+                host.sleep_pooled_tab(slot.handle);
+            }
         }
     }
 
@@ -1398,10 +1888,15 @@ impl ScenesWorkspace {
         let now_occluded = self.is_stage_occluded();
         if now_occluded {
             self.cancel_pending_prewarm();
+            self.stop_fworld_loop();
         }
         self.apply_native_occlusion_transition(was_occluded, now_occluded, popover_passthrough);
-        if !now_occluded && self.active_slot_is_warm_ready() {
-            self.schedule_staggered_prewarm(cx);
+        if !now_occluded {
+            if self.is_fworld_ready() {
+                self.ensure_fworld_loop_running(cx);
+            } else if self.active_slot_is_warm_ready() {
+                self.schedule_staggered_prewarm(cx);
+            }
         }
         cx.notify();
     }
@@ -1414,6 +1909,7 @@ impl ScenesWorkspace {
     ) {
         if now_occluded {
             self.cancel_pending_prewarm();
+            self.stop_fworld_loop();
         }
         #[cfg(target_os = "macos")]
         {
@@ -1430,6 +1926,7 @@ impl ScenesWorkspace {
                 .as_ref()
                 .is_some_and(ImmersiveFeedItem::should_autoplay_tour);
             let deck_visible = !now_occluded
+                && !self.is_fworld_active()
                 && self.state.stage_error.is_none()
                 && active_item.as_ref().is_some_and(ImmersiveFeedItem::uses_live_webview);
             let show_active = deck_visible
@@ -1588,6 +2085,7 @@ impl ScenesWorkspace {
 
     pub fn hide_native_surfaces(&mut self, cx: &mut Context<Self>) {
         self.cancel_pending_prewarm();
+        self.stop_fworld_loop();
         self.swipe_spring.cancel();
         self.outgoing_slide_snapshot = None;
         self.suspend_active_scene_media();
@@ -1647,6 +2145,13 @@ impl ScenesWorkspace {
         self.pending_focus_claim = true;
         self.ensure_runtime_server_started(cx);
         self.mark_native_sync_dirty();
+        if self.is_fworld_active() {
+            self.hide_all_wk_pool_slots();
+            self.suspend_all_cef_slots();
+            self.sync_active_stage(cx);
+            cx.notify();
+            return;
+        }
         let active_item = self.state.active_item();
         let auto_tour = active_item
             .as_ref()
@@ -2728,11 +3233,14 @@ impl ScenesWorkspace {
         let Some(ref srv) = self.runtime_server else {
             return;
         };
-        // Keep `ram_mounted_plugin_ids` synchronized with the bounded RAM LRU store so
-        // previously evicted slides re-stream cleanly when approached again.
+        // Keep `ram_mounted_plugin_ids` and `ram_mounted_plugin_sha256` synchronized with the
+        // bounded RAM LRU store so evicted slides re-stream cleanly when approached again.
         self.state
             .ram_mounted_plugin_ids
             .retain(|id| srv.has_ram_mounted_app(id));
+        self.state
+            .ram_mounted_plugin_sha256
+            .retain(|id, _| srv.has_ram_mounted_app(id));
 
         let active_app_id = self
             .state
@@ -2752,7 +3260,11 @@ impl ScenesWorkspace {
         if budget == 0 {
             return;
         }
-        for (next_app_id, next_ver, next_dl, _) in self.state.next_prefetch_plugins(budget) {
+        let store = self.fworld_engine.store().clone();
+        for (next_app_id, next_ver, next_dl, _) in
+            self.state
+                .next_prefetch_plugins_skipping_fworld(budget, &store, &self.fworld_failed_slugs)
+        {
             if self
                 .state
                 .downloading_plugin_ids
@@ -2979,6 +3491,16 @@ impl ScenesWorkspace {
             self.freeze_outgoing_slot_immediately(oid);
         }
 
+        // Native `.fworld` slide: hide/park MacSceneDeck + all WKWebView slots immediately and
+        // activate directly in `FWorldStageEngine` (`< 8 ms` from RAM LRU, ZERO WebView!).
+        if self.is_fworld_active() {
+            self.hide_all_wk_pool_slots();
+            self.loaded_stage_url.clear();
+            self.sync_active_stage(cx);
+            cx.notify();
+            return;
+        }
+
         let occluded = self.is_stage_occluded();
         let incoming_is_warm = active_id
             .as_deref()
@@ -3173,6 +3695,13 @@ impl ScenesWorkspace {
             self.sync_ram_pinned_window();
             self.suspend_non_active_slots();
             self.pending_focus_claim = true;
+            if self.is_fworld_active() {
+                self.suspend_all_cef_slots();
+                self.loaded_stage_url.clear();
+                self.sync_active_stage(cx);
+                cx.notify();
+                return;
+            }
             if let Some(active) = self.state.active_item() {
                 let resume_js = build_scene_resume_and_focus_js_with_tour(
                     self.state.is_muted,
@@ -3212,9 +3741,28 @@ impl ScenesWorkspace {
     pub fn sync_active_stage(&mut self, cx: &mut Context<Self>) {
         self.sync_ram_pinned_window();
         let Some(item) = self.state.active_item() else {
+            self.deactivate_fworld_stage();
             self.hide_all_wk_pool_slots();
             return;
         };
+
+        // Route every world with a real compiled `.fworld` directly to `FWorldStageEngine`
+        // (ZERO `WKWebView` / ZERO `CefEngineSurface` / ZERO `.fapp` HTML!).
+        if let Some(fworld_slug) = self.resolve_fworld_slug_for_item(&item) {
+            self.hide_all_wk_pool_slots();
+            self.suspend_all_cef_slots();
+            self.loaded_stage_url.clear();
+            self.activate_or_load_fworld(&fworld_slug, cx);
+            self.schedule_cover_prefetches(cx);
+            self.schedule_poster_disk_prefetches(cx);
+            self.schedule_background_cloud_prefetches(cx);
+            return;
+        }
+
+        // Non-`.fworld` slide: pause/release active `.fworld` viewport while keeping RAM LRU warm.
+        self.deactivate_fworld_stage();
+        self.schedule_fworld_neighbor_preloads(cx);
+
         if !item.uses_live_webview() {
             self.state.stage_loading = false;
             self.hide_all_wk_pool_slots();
@@ -3290,6 +3838,20 @@ impl ScenesWorkspace {
         self.state.live_drs_scale = None;
         self.loaded_stage_url.clear();
         self.pending_focus_claim = true;
+
+        if let Some(raw_slug) = self
+            .state
+            .active_item()
+            .and_then(|it| it.resolve_fworld_slug(self.fworld_engine.store()))
+        {
+            self.fworld_failed_slugs.remove(&raw_slug);
+            self.fworld_loading_slugs.remove(&raw_slug);
+            self.fworld_fetching_slugs.remove(&raw_slug);
+            self.deactivate_fworld_stage();
+            self.sync_active_stage(cx);
+            cx.notify();
+            return;
+        }
 
         if let Some(item) = self.state.active_item() {
             #[cfg(target_os = "macos")]
@@ -3552,6 +4114,9 @@ impl ScenesWorkspace {
             keep_owned.insert(0, active.id.clone());
         }
         for candidate in self.state.directional_lookahead_items(self.last_swipe_dir) {
+            if self.resolve_fworld_slug_for_item(&candidate).is_some() {
+                continue;
+            }
             if self.cef_pool.is_warm_ready(&candidate.id) {
                 continue;
             }
@@ -4275,6 +4840,9 @@ impl ScenesWorkspace {
                 && !self.wk_pool.has_background_slot_prewarming(Some(&active.id))
             {
                 for target_neighbor in self.state.directional_lookahead_items(self.last_swipe_dir) {
+                    if self.resolve_fworld_slug_for_item(&target_neighbor).is_some() {
+                        continue;
+                    }
                     if self.wk_pool.is_warm_ready(&target_neighbor.id) {
                         continue;
                     }
@@ -4585,14 +5153,19 @@ impl ScenesWorkspace {
     }
 
     /// Cycles adaptive WebGL2 Governor performance tier (`Auto -> Turbo -> Extreme -> Crisp`) live,
-    /// updates proactive AOT pre-prepare DPR mode, and returns keyboard focus straight back to the game.
+    /// updates proactive AOT pre-prepare DPR mode (and `.fworld` internal render scale), and
+    /// returns keyboard focus straight back to the active stage.
     pub fn cycle_perf_tier(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.state.perf_tier = self.state.perf_tier.next_cycle();
+        self.fworld_engine
+            .set_render_scale(scene_perf_tier_to_fworld_scale(self.state.perf_tier));
         if let Some(ref srv) = self.runtime_server {
             srv.set_active_dpr_mode(scene_perf_tier_to_dpr_mode(self.state.perf_tier));
         }
-        let js = build_scene_set_dpr_js(self.state.perf_tier.as_dpr_param());
-        self.eval_scene_js(&js);
+        if !self.is_fworld_active() {
+            let js = build_scene_set_dpr_js(self.state.perf_tier.as_dpr_param());
+            self.eval_scene_js(&js);
+        }
         self.focus_active_stage_surface(window, cx);
     }
 
@@ -4613,6 +5186,12 @@ impl ScenesWorkspace {
     /// Pauses any active guided camera tour and hands full mouse/wheel/keyboard interaction over
     /// to the 3D scene or plugin.
     pub fn pause_tour_and_interact(&mut self, cx: &mut Context<Self>) {
+        if self.is_fworld_ready() {
+            self.fworld_engine.handle_mouse_drag(0.0, 0.0);
+            self.sync_fworld_telemetry_to_state();
+            self.focus_active_stage_surface(None, cx);
+            return;
+        }
         self.state.interaction_mode = SceneInteractionMode::Explore;
         self.state.tour_state = TourPlaybackState::Interactive;
         self.state.is_paused = false;
@@ -4624,6 +5203,12 @@ impl ScenesWorkspace {
 
     /// Resumes the guided camera tour and returns to swipe-friendly `Browse` mode.
     pub fn resume_tour(&mut self, cx: &mut Context<Self>) {
+        if self.is_fworld_ready() {
+            self.fworld_engine.resume_tour();
+            self.sync_fworld_telemetry_to_state();
+            cx.notify();
+            return;
+        }
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
@@ -4635,6 +5220,12 @@ impl ScenesWorkspace {
 
     /// Restarts the guided camera tour from `t = 0`.
     pub fn restart_tour(&mut self, cx: &mut Context<Self>) {
+        if self.is_fworld_ready() {
+            self.fworld_engine.restart_tour();
+            self.sync_fworld_telemetry_to_state();
+            cx.notify();
+            return;
+        }
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
@@ -4668,6 +5259,14 @@ impl ScenesWorkspace {
     }
 
     pub fn toggle_interaction_mode(&mut self, cx: &mut Context<Self>) {
+        if self.is_fworld_ready() {
+            if self.fworld_engine.camera().mode() == FWorldCameraMode::AutoTour {
+                self.pause_tour_and_interact(cx);
+            } else {
+                self.resume_tour(cx);
+            }
+            return;
+        }
         self.state.interaction_mode = match self.state.interaction_mode {
             SceneInteractionMode::Browse => SceneInteractionMode::Explore,
             SceneInteractionMode::Explore => SceneInteractionMode::Browse,
@@ -5070,6 +5669,12 @@ impl ScenesWorkspace {
                 cx.notify();
                 return true;
             }
+            if self.is_fworld_ready()
+                && self.fworld_engine.camera().mode() != FWorldCameraMode::AutoTour
+            {
+                self.resume_tour(cx);
+                return true;
+            }
             // Do not hijack `Escape` from playable games (games use Esc to pause/release pointer lock).
             if protect_game_keys {
                 return false;
@@ -5106,6 +5711,30 @@ impl ScenesWorkspace {
             }
         }
 
+        // Native `.fworld` engine keyboard controls (WASD/QE/Shift 6DoF flight, B Great-Turn,
+        // C ride bullet train, 1..9 bookmarks, T resume tour, R restart, Space pause/resume).
+        // In AutoTour mode, plain Up/Down switches slides just like Douyin Browse mode.
+        if self.is_fworld_ready() && !self.is_stage_occluded() {
+            if !mods.platform && !mods.control && !mods.alt {
+                if self.fworld_engine.camera().mode() == FWorldCameraMode::AutoTour {
+                    if key == "down" {
+                        self.go_next_item(cx);
+                        return true;
+                    }
+                    if key == "up" {
+                        self.go_prev_item(cx);
+                        return true;
+                    }
+                }
+                if self.fworld_engine.handle_key_down(key, mods.shift) {
+                    self.sync_fworld_telemetry_to_state();
+                    cx.notify();
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // Protect ALL gameplay & camera-control keys (`Arrow*`, `WASD`, `Space`, `J`/`K`/`R`/`T`/`G`/`E`)
         // whenever a playable game or `Explore` mode is active!
         if protect_game_keys {
@@ -5127,6 +5756,12 @@ impl ScenesWorkspace {
             }
         }
         false
+    }
+
+    pub fn handle_key_up_event(&mut self, event: &KeyUpEvent) {
+        if self.is_fworld_ready() {
+            self.fworld_engine.handle_key_up(event.keystroke.key.as_str());
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -5387,8 +6022,34 @@ impl ScenesWorkspace {
             )
         };
 
-        // Compact real-time GPU WebGL2 HUD telemetry pill (coarse 5-FPS buckets -> 0 steady-state jitter).
-        let telemetry_badge: Option<(u32, String)> = if self.state.scene_ready && !is_hosted {
+        let is_fworld = self.is_fworld_active();
+
+        // Compact real-time GPU HUD telemetry pill:
+        // - `.fworld` slides show `⚡ .fworld 原生引擎 · {FPS} FPS` (+ `· MetalFX` on macOS when active)
+        // - WebView/WebGL2 slides keep coarse 5-FPS buckets (0 steady-state jitter).
+        let telemetry_badge: Option<(u32, String, bool)> = if is_fworld {
+            let st = self.fworld_stats();
+            let dot_rgb = if !self.is_fworld_ready() {
+                0x38BDF8
+            } else if st.fps >= 50 || st.fps == 0 {
+                0x34D399
+            } else if st.fps >= 30 {
+                0xFBBF24
+            } else {
+                0xFB7185
+            };
+            let label = if self.is_fworld_ready() {
+                self.fworld_hud_badge()
+            } else {
+                tr_str(
+                    lang,
+                    "⚡ .fworld 原生引擎 · 加载中...",
+                    "⚡ .fworld Native Engine · Loading...",
+                )
+                .to_string()
+            };
+            Some((dot_rgb, label, true))
+        } else if self.state.scene_ready && !is_hosted {
             self.state.displayed_fps().map(|fps| {
                 let dot_rgb = if fps >= 50 {
                     0x34D399
@@ -5397,7 +6058,7 @@ impl ScenesWorkspace {
                 } else {
                     0xFB7185
                 };
-                (dot_rgb, format!("{fps} FPS"))
+                (dot_rgb, format!("{fps} FPS"), false)
             })
         } else {
             None
@@ -5458,16 +6119,28 @@ impl ScenesWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .when_some(telemetry_badge, |row, (dot_rgb, label)| {
+                    .when_some(telemetry_badge, |row, (dot_rgb, label, is_native_fworld)| {
                         row.child(
                             div()
-                                .id("scenes-governor-telemetry-pill")
+                                .id(if is_native_fworld {
+                                    "scenes-fworld-engine-pill"
+                                } else {
+                                    "scenes-governor-telemetry-pill"
+                                })
                                 .px(px(8.5))
                                 .py(px(2.5))
                                 .rounded(px(999.0))
-                                .bg(rgba(0xFFFFFF0D))
+                                .bg(if is_native_fworld {
+                                    rgba(0x38BDF820)
+                                } else {
+                                    rgba(0xFFFFFF0D)
+                                })
                                 .border_1()
-                                .border_color(rgba(0xFFFFFF18))
+                                .border_color(if is_native_fworld {
+                                    rgba(0x38BDF866)
+                                } else {
+                                    rgba(0xFFFFFF18)
+                                })
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
@@ -5481,8 +6154,16 @@ impl ScenesWorkspace {
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xE2E8F0))
+                                        .font_weight(if is_native_fworld {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_native_fworld {
+                                            rgb(0xBAE6FD)
+                                        } else {
+                                            rgb(0xE2E8F0)
+                                        })
                                         .child(label),
                                 ),
                         )
@@ -5873,8 +6554,16 @@ impl ScenesWorkspace {
     }
 
     fn render_live_stage(&self, item: &ImmersiveFeedItem, cx: &mut Context<Self>) -> AnyElement {
+        let is_fworld = self.is_fworld_active();
+        let fworld_ready = self.is_fworld_ready();
+        let fworld_element = if is_fworld && fworld_ready {
+            self.fworld_engine.render_gpui_element()
+        } else {
+            None
+        };
+
         #[cfg(not(target_os = "macos"))]
-        let spring_active = self.swipe_spring.is_active();
+        let spring_active = !is_fworld && self.swipe_spring.is_active();
         #[cfg(target_os = "macos")]
         let spring_active = false;
         let incoming_offset_y = if spring_active {
@@ -5895,7 +6584,11 @@ impl ScenesWorkspace {
         };
 
         let show_native = self.should_display_native_webview();
-        let has_ready_url = self.active_stage_target().is_some();
+        let has_ready_url = if is_fworld {
+            fworld_ready
+        } else {
+            self.active_stage_target().is_some()
+        };
         let active_warm = self.active_slot_is_warm_ready();
         let stage_error = self.state.stage_error.clone();
         #[cfg(target_os = "macos")]
@@ -5906,12 +6599,37 @@ impl ScenesWorkspace {
         // cold-boot posters & loading cards seamlessly at `z = 10` — NEVER flashing GPUI's
         // loading overlay on warm swipes or competing with `CAMetalLayer`.
         let show_cover_card = stage_error.is_some()
-            || (!deck_handles_cover
-                && (!has_ready_url || (!active_warm && self.state.stage_loading)));
-        let download_hint = item
-            .ui_plugin_app_id()
-            .and_then(|aid| self.state.plugin_download_status.get(aid))
-            .cloned();
+            || if is_fworld {
+                !fworld_ready || fworld_element.is_none()
+            } else {
+                !deck_handles_cover
+                    && (!has_ready_url || (!active_warm && self.state.stage_loading))
+            };
+        let download_hint = if is_fworld && !fworld_ready {
+            let is_streaming_cloud = self
+                .active_fworld_slug()
+                .is_some_and(|slug| self.fworld_fetching_slugs.contains(&slug));
+            Some(
+                if is_streaming_cloud {
+                    tr_str(
+                        &self.language_id,
+                        "正在流式加载 .fworld 原生 3D 世界...",
+                        "Streaming native .fworld 3D world...",
+                    )
+                } else {
+                    tr_str(
+                        &self.language_id,
+                        "正在加载 .fworld 原生 3D 世界...",
+                        "Loading native .fworld 3D world...",
+                    )
+                }
+                .to_string(),
+            )
+        } else {
+            item.ui_plugin_app_id()
+                .and_then(|aid| self.state.plugin_download_status.get(aid))
+                .cloned()
+        };
         let cover_image = if show_cover_card {
             self.resolve_item_cover_image(item)
         } else {
@@ -5919,7 +6637,7 @@ impl ScenesWorkspace {
         };
 
         #[cfg(target_os = "macos")]
-        let freeze_img = if self.is_stage_occluded() {
+        let freeze_img = if !is_fworld && self.is_stage_occluded() {
             self.wkwebview_freeze_image.clone()
         } else {
             None
@@ -5950,10 +6668,13 @@ impl ScenesWorkspace {
                     canvas(
                         |bounds, _, _| bounds,
                         move |bounds, _, _, cx| {
+                            let w = f32::from(bounds.size.width);
                             let h = f32::from(bounds.size.height);
-                            if h.is_finite() && h > 40.0 {
+                            if w.is_finite() && h.is_finite() && w > 64.0 && h > 40.0 {
                                 entity_for_height.update(cx, |this, _| {
                                     this.latest_stage_height_px = h;
+                                    this.fworld_stage_size_px =
+                                        ((w.round() as u32).clamp(160, 1920), (h.round() as u32).clamp(90, 1080));
                                 });
                             }
                         },
@@ -5962,21 +6683,93 @@ impl ScenesWorkspace {
                     .inset_0(),
                 )
             })
-            .when(cfg!(not(target_os = "macos")) && stage_error.is_none(), |el| {
-                if let Some(ref cef_surf) = self.cef_surface {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(incoming_offset_y))
-                            .left_0()
-                            .w_full()
-                            .h_full()
-                            .child(cef_surf.clone()),
-                    )
-                } else {
-                    el
-                }
+            .when(is_fworld, |el| {
+                el.child(
+                    div()
+                        .id("scenes-fworld-native-viewport")
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .overflow_hidden()
+                        .cursor_grab()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                if this.is_stage_occluded() {
+                                    return;
+                                }
+                                this.focus_handle.focus(window);
+                                this.pending_focus_claim = false;
+                                this.fworld_dragging = true;
+                                this.fworld_last_mouse_pos = Some(ev.position);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                            if !this.fworld_dragging {
+                                return;
+                            }
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.fworld_dragging = false;
+                                this.fworld_last_mouse_pos = None;
+                                return;
+                            }
+                            if let Some(prev) = this.fworld_last_mouse_pos {
+                                let dx = f32::from(ev.position.x) - f32::from(prev.x);
+                                let dy = f32::from(ev.position.y) - f32::from(prev.y);
+                                this.fworld_last_mouse_pos = Some(ev.position);
+                                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                    this.fworld_engine.handle_mouse_drag(dx, dy);
+                                    this.sync_fworld_telemetry_to_state();
+                                    cx.notify();
+                                }
+                            } else {
+                                this.fworld_last_mouse_pos = Some(ev.position);
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.fworld_dragging = false;
+                                this.fworld_last_mouse_pos = None;
+                            }),
+                        )
+                        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                            if this.is_stage_occluded() || !this.is_fworld_ready() {
+                                return;
+                            }
+                            if this.fworld_engine.camera().mode() != FWorldCameraMode::AutoTour {
+                                let dy = match ev.delta {
+                                    ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                                    ScrollDelta::Lines(pt) => pt.y * 28.0,
+                                };
+                                this.fworld_engine.handle_scroll_zoom(dy);
+                                this.sync_fworld_telemetry_to_state();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .when_some(fworld_element, |vp, elem| vp.child(elem)),
+                )
             })
+            .when(
+                !is_fworld && cfg!(not(target_os = "macos")) && stage_error.is_none(),
+                |el| {
+                    if let Some(ref cef_surf) = self.cef_surface {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(incoming_offset_y))
+                                .left_0()
+                                .w_full()
+                                .h_full()
+                                .child(cef_surf.clone()),
+                        )
+                    } else {
+                        el
+                    }
+                },
+            )
             .when(show_cover_card, |el| {
                 el.child(
                     div()
@@ -6010,10 +6803,16 @@ impl ScenesWorkspace {
                                 // deferred post-paint sync via `window.defer`.
                                 #[cfg(target_os = "macos")]
                                 {
+                                    let scale = window.scale_factor().clamp(1.0, 3.0);
                                     let should_defer = entity_for_canvas.update(cx, |this, _| {
+                                        let w = f32::from(bounds.size.width);
                                         let h = f32::from(bounds.size.height);
-                                        if h.is_finite() && h > 40.0 {
+                                        if w.is_finite() && h.is_finite() && w > 64.0 && h > 40.0 {
                                             this.latest_stage_height_px = h;
+                                            this.fworld_stage_size_px = (
+                                                ((w * scale).round() as u32).clamp(160, 3840),
+                                                ((h * scale).round() as u32).clamp(90, 2160),
+                                            );
                                         }
                                         let bounds_changed =
                                             this.latest_stage_bounds.is_none_or(|prev| {
@@ -6087,22 +6886,35 @@ impl ScenesWorkspace {
 
 impl Render for ScenesWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(not(target_os = "macos"))]
+        if !self.is_stage_occluded()
+            && self.is_fworld_ready()
+            && !self.fworld_loop_running
+            && !is_headless_test_env()
+        {
+            self.ensure_fworld_loop_running(cx);
+        }
+
         if self.pending_focus_claim
             && !self.is_stage_occluded()
             && self.state.active_input == SceneInputField::None
             && self.state.stage_error.is_none()
         {
-            if let Some(ref surf) = self.cef_surface {
-                let fh = surf.read(cx).focus_handle(cx);
-                if !fh.is_focused(window) {
-                    fh.focus(window);
+            if self.is_fworld_active() {
+                if !self.focus_handle.is_focused(window) {
+                    self.focus_handle.focus(window);
                 }
                 self.pending_focus_claim = false;
+            } else {
+                #[cfg(not(target_os = "macos"))]
+                if let Some(ref surf) = self.cef_surface {
+                    let fh = surf.read(cx).focus_handle(cx);
+                    if !fh.is_focused(window) {
+                        fh.focus(window);
+                    }
+                    self.pending_focus_claim = false;
+                }
             }
         }
-        #[cfg(target_os = "macos")]
-        let _ = window;
 
         let visible_arc = self.state.visible_items_arc();
         let visible_count = visible_arc.len();
@@ -6127,6 +6939,9 @@ impl Render for ScenesWorkspace {
                 if this.handle_key_event(ev, cx) {
                     cx.stop_propagation();
                 }
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| {
+                this.handle_key_up_event(ev);
             }))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 if this.is_stage_occluded()

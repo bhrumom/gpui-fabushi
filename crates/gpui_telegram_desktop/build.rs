@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/macos_global_hotkey.m");
     println!("cargo:rerun-if-changed=native/macos_keep_awake.m");
     println!("cargo:rerun-if-changed=native/macos_scene_deck.m");
+    println!("cargo:rerun-if-changed=native/macos_fworld_engine.m");
     println!("cargo:rerun-if-changed=native/macos_file_dialog.m");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
@@ -21,6 +22,7 @@ fn main() {
                 .file("native/macos_global_hotkey.m")
                 .file("native/macos_keep_awake.m")
                 .file("native/macos_scene_deck.m")
+                .file("native/macos_fworld_engine.m")
                 .file("native/macos_file_dialog.m")
                 .flag("-fobjc-arc")
                 .flag("-Wno-deprecated-declarations")
@@ -31,6 +33,9 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=Speech");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");
+            println!("cargo:rustc-link-lib=framework=CoreVideo");
+            println!("cargo:rustc-link-lib=framework=IOSurface");
+            println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=ImageIO");
             println!("cargo:rustc-link-lib=framework=QuartzCore");
             println!("cargo:rustc-link-lib=framework=WebKit");

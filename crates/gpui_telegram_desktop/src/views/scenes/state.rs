@@ -600,6 +600,27 @@ impl ImmersiveFeedItem {
         )
     }
 
+    /// Resolves a verified `.fworld` v2 slug from `store` (bundled/local disk or cloud manifest)
+    /// when this feed item has a real compiled `.fworld` archive. Returns `None` for non-compiled
+    /// UI miniapps (e.g. `全球法布施`), 2D games, `HostedUrl` apps, Books, and Moments.
+    pub fn resolve_fworld_slug(&self, store: &fabushi_harness::fworld::FWorldStore) -> Option<String> {
+        if !self.uses_live_webview() || self.is_hosted_url_plugin() {
+            return None;
+        }
+        match &self.payload {
+            ImmersiveItemPayload::UiPlugin { app_id, slug, .. } => {
+                store.resolve_fworld_slug_for_item(app_id, slug)
+            }
+            ImmersiveItemPayload::CodeScene(scene) => {
+                store.resolve_fworld_slug_for_item("", &scene.slug)
+            }
+            ImmersiveItemPayload::Game { id, app_id, .. } => {
+                store.resolve_fworld_slug_for_item(app_id.as_deref().unwrap_or(""), id)
+            }
+            _ => None,
+        }
+    }
+
     pub fn moderation_domain_and_target(
         &self,
     ) -> (
@@ -1157,6 +1178,7 @@ pub struct ScenesWorkspaceState {
     pub fetching_bundle_ids: HashSet<String>,
     pub downloading_plugin_ids: HashSet<String>,
     pub ram_mounted_plugin_ids: HashSet<String>,
+    pub ram_mounted_plugin_sha256: HashMap<String, String>,
     pub plugin_download_status: HashMap<String, String>,
     pub plugin_cover_bytes: HashMap<String, Arc<Vec<u8>>>,
     pub pending_dynamic_scenes: HashMap<String, (String, DynamicSceneRegistration)>,
@@ -1223,6 +1245,7 @@ impl ScenesWorkspaceState {
             fetching_bundle_ids: HashSet::new(),
             downloading_plugin_ids: HashSet::new(),
             ram_mounted_plugin_ids: HashSet::new(),
+            ram_mounted_plugin_sha256: HashMap::new(),
             plugin_download_status: HashMap::new(),
             plugin_cover_bytes: HashMap::new(),
             pending_dynamic_scenes: HashMap::new(),
@@ -1706,6 +1729,100 @@ impl ScenesWorkspaceState {
         out
     }
 
+    /// Returns deduplicated verified `.fworld` slugs for the 4-slide window `[N, N+dir, N+2*dir, N-dir]`
+    /// (excluding any slug in `failed_slugs`) so `FWorldStore` can keep `[N-1, N, N+1, N+2]` hot in
+    /// RAM with 0 GPU FBO bytes.
+    pub fn fworld_window_slugs(
+        &self,
+        dir: i8,
+        store: &fabushi_harness::fworld::FWorldStore,
+        failed_slugs: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut out = Vec::with_capacity(MAX_LIVE_POOL_SLOTS);
+        for item in self.live_pool_window_items(dir) {
+            if let Some(slug) = item.resolve_fworld_slug(store)
+                && !failed_slugs.contains(&slug)
+                && !out.iter().any(|existing| existing == &slug)
+            {
+                out.push(slug);
+            }
+        }
+        out
+    }
+
+    /// Like [`Self::next_prefetch_plugins`], but skips any slide that resolves to a compiled
+    /// `.fworld` world so zero cloud `.fapp` ZIP bandwidth is wasted on native `.fworld` slides.
+    pub fn next_prefetch_plugins_skipping_fworld(
+        &self,
+        count: usize,
+        store: &fabushi_harness::fworld::FWorldStore,
+        failed_slugs: &HashSet<String>,
+    ) -> Vec<(String, String, Option<String>, Option<String>)> {
+        let items = self.visible_items_arc();
+        let len = items.len();
+        if len <= 1 || count == 0 {
+            return Vec::new();
+        }
+        let cur = self.active_index.min(len - 1);
+        let step_by = |offset: isize| -> usize {
+            let n = len as isize;
+            (((cur as isize + offset) % n) + n) as usize % len
+        };
+        let sign: isize = if self.last_transition_dir < 0 { -1 } else { 1 };
+        let mut candidate_indices: Vec<usize> = Vec::with_capacity(4);
+        for offset in [1usize, 2, 3] {
+            if len > offset {
+                let idx = step_by((offset as isize) * sign);
+                if idx != cur && !candidate_indices.contains(&idx) {
+                    candidate_indices.push(idx);
+                }
+            }
+        }
+        if len > 2 {
+            let back1 = step_by(-sign);
+            if back1 != cur && !candidate_indices.contains(&back1) {
+                candidate_indices.push(back1);
+            }
+        }
+        let mut out = Vec::new();
+        for idx in candidate_indices {
+            if out.len() >= count {
+                break;
+            }
+            let Some(item) = items.get(idx) else {
+                continue;
+            };
+            if item
+                .resolve_fworld_slug(store)
+                .is_some_and(|slug| !failed_slugs.contains(&slug))
+            {
+                continue;
+            }
+            if let ImmersiveItemPayload::UiPlugin {
+                app_id,
+                version,
+                distribution_kind: AppDistributionKind::FappBundle,
+                installed: false,
+                download_url,
+                local_fapp_path,
+                ..
+            } = &item.payload
+            {
+                if !self.downloading_plugin_ids.contains(app_id)
+                    && !self.ram_mounted_plugin_ids.contains(app_id)
+                {
+                    out.push((
+                        app_id.clone(),
+                        version.clone(),
+                        download_url.clone(),
+                        local_fapp_path.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// Returns `(item_id, app_id, cover_rel)` triples for `[N, N+1, ..., N+lookahead]` whose
     /// declared relative `cover_asset` can be loaded off-thread (either from verified local
     /// `~/.fabushi/apps/` or `/api/v1/fabushi/apps/packages/{app_id}/cover`).
@@ -1999,9 +2116,57 @@ impl ScenesWorkspaceState {
     }
 
     pub fn mark_plugin_ram_mounted(&mut self, app_id: &str) {
+        self.mark_plugin_ram_mounted_with_sha(app_id, None);
+    }
+
+    /// Marks `app_id` as RAM-mounted and records its verified package SHA-256 so future catalog
+    /// refreshes detect updated `.fapp` content even when `version == "1.0.0"` is unchanged.
+    pub fn mark_plugin_ram_mounted_with_sha(&mut self, app_id: &str, package_sha256: Option<&str>) {
         self.downloading_plugin_ids.remove(app_id);
         self.plugin_download_status.remove(app_id);
         self.ram_mounted_plugin_ids.insert(app_id.to_string());
+        let key = app_id.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            if let Some(sha) = package_sha256
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                self.ram_mounted_plugin_sha256.insert(key, sha);
+            }
+        }
+    }
+
+    pub fn ram_mounted_plugin_sha256(&self, app_id: &str) -> Option<&str> {
+        let key = app_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.ram_mounted_plugin_sha256.get(&key).map(String::as_str)
+    }
+
+    /// Returns `true` ONLY when an already RAM-mounted `.fapp` satisfies BOTH the requested
+    /// `expected_version` AND `expected_sha256` (so updated `.fapp` bundles with unchanged
+    /// `version == "1.0.0"` always refresh cleanly!).
+    pub fn ram_mounted_matches_version_and_sha256(
+        &self,
+        app_id: &str,
+        mounted_version: Option<&str>,
+        expected_version: &str,
+        expected_sha256: Option<&str>,
+    ) -> bool {
+        let Some(mv) = mounted_version else {
+            return false;
+        };
+        let version_ok = expected_version.trim().is_empty() || mv == expected_version.trim();
+        if !version_ok {
+            return false;
+        }
+        match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(exp_sha) => self
+                .ram_mounted_plugin_sha256(app_id)
+                .is_some_and(|mounted_sha| mounted_sha.eq_ignore_ascii_case(exp_sha)),
+        }
     }
 
     pub fn reset_active_item_playback_flags(&mut self) {

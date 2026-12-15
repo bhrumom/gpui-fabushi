@@ -325,6 +325,40 @@ pub struct AppState {
     pub extension_hub: Arc<bot_browser::ExtensionHub>,
     pub extension_sign_in_limiter: Arc<crate::routes::extension_sign_in::ExtensionSignInLimiter>,
     pub fabushi_miniapp_storage: Arc<fabushi_miniapp::storage::MiniAppStorage>,
+    pub market_worlds_dir: Option<std::path::PathBuf>,
+}
+
+/// Resolves the directory containing compiled `.fworld` v2 bundles and `manifest.json`.
+///
+/// Precedence:
+/// 1. `FABUSHI_MARKET_WORLDS_DIR` env var (always honored when set, including in-memory test mode)
+/// 2. `/opt/fabushi/market_worlds` (Cloud VM deployment path)
+/// 3. `./assets/market_worlds` (workspace / source checkout)
+/// 4. `<exe_dir>/market_worlds` and `<exe_dir>/assets/market_worlds`
+pub fn resolve_market_worlds_dir(in_memory: bool) -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("FABUSHI_MARKET_WORLDS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    if in_memory {
+        return None;
+    }
+    let mut candidates = vec![
+        std::path::PathBuf::from("/opt/fabushi/market_worlds"),
+        std::path::PathBuf::from("assets/market_worlds"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("market_worlds"));
+            candidates.push(exe_dir.join("assets").join("market_worlds"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_dir())
 }
 
 impl Default for AppState {
@@ -1295,6 +1329,7 @@ impl AppState {
         }
 
         let started_at = std::time::Instant::now();
+        let market_worlds_dir = resolve_market_worlds_dir(config.is_in_memory());
         Ok(Self {
             _shutdown_guard,
             config,
@@ -1368,6 +1403,7 @@ impl AppState {
                 crate::routes::extension_sign_in::ExtensionSignInLimiter::new(),
             ),
             fabushi_miniapp_storage,
+            market_worlds_dir,
         })
     }
 
@@ -1757,6 +1793,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::fabushi_moments::router())
         .merge(routes::fabushi_proactive::router())
         .merge(routes::fabushi_scenes::router())
+        .merge(routes::fabushi_scenes::worlds_router())
         .merge(routes::fabushi_shop::router())
         .merge(routes::moderation::router())
         .merge(routes::fapp_apps::router())

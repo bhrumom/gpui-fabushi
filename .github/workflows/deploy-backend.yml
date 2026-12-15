@@ -29,6 +29,7 @@ on:
       - "crates/bot-browser/**"
       - "inherited/**"
       - "assets/market_plugins/**"
+      - "assets/market_worlds/**"
       - "infra/cloudflare-connect-gateway/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -283,6 +284,11 @@ jobs:
             gcloud compute scp "${gce_flags[@]}" "$ssh_dir/market_plugins.tar" "$dest:$stage/market_plugins.tar"
             rm -f -- "$ssh_dir/market_plugins.tar"
           fi
+          if [ -d "assets/market_worlds" ] && [ -n "$(find assets/market_worlds -maxdepth 1 \( -name '*.fworld' -o -name 'manifest.json' \) -print -quit)" ]; then
+            tar -cf "$ssh_dir/market_worlds.tar" -C assets market_worlds
+            gcloud compute scp "${gce_flags[@]}" "$ssh_dir/market_worlds.tar" "$dest:$stage/market_worlds.tar"
+            rm -f -- "$ssh_dir/market_worlds.tar"
+          fi
           if [ -n "${FABUSHI_GITHUB_CLIENT_SECRET:-}" ]; then
             secret_file="$ssh_dir/github-oauth.env"
             (umask 077; printf 'FABUSHI_GITHUB_CLIENT_SECRET=%s\n' "$FABUSHI_GITHUB_CLIENT_SECRET" > "$secret_file")
@@ -351,6 +357,18 @@ jobs:
             sudo rm -rf /opt/fabushi/market_plugins.prev
             sudo chown -R ubuntu:ubuntu /opt/fabushi/market_plugins
             echo "Deployed market_plugins bundle to /opt/fabushi/market_plugins"
+          fi
+          if [ -f "${stage}/market_worlds.tar" ]; then
+            sudo rm -rf /opt/fabushi/market_worlds.deploy-new /opt/fabushi/market_worlds.prev
+            sudo mkdir -p /opt/fabushi/market_worlds.deploy-new
+            sudo tar -xf "${stage}/market_worlds.tar" -C /opt/fabushi/market_worlds.deploy-new --strip-components=1
+            if sudo test -d /opt/fabushi/market_worlds; then
+              sudo mv /opt/fabushi/market_worlds /opt/fabushi/market_worlds.prev
+            fi
+            sudo mv /opt/fabushi/market_worlds.deploy-new /opt/fabushi/market_worlds
+            sudo rm -rf /opt/fabushi/market_worlds.prev
+            sudo chown -R ubuntu:ubuntu /opt/fabushi/market_worlds
+            echo "Deployed market_worlds bundle to /opt/fabushi/market_worlds"
           fi
           # Retain at most the 2 most recent backup directories so VM disk never exhausts
           mapfile -t excess_backups < <(sudo find /opt/fabushi -maxdepth 1 -mindepth 1 -type d -name 'gpui-release-backup.*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR>2 {print \$2}')
@@ -692,6 +710,11 @@ jobs:
             sudo mkdir -p /opt/fabushi/market_plugins
             sudo rsync -a --delete "${REMOTE_DIR}/assets/market_plugins/" /opt/fabushi/market_plugins/
             sudo chown -R ubuntu:ubuntu /opt/fabushi/market_plugins
+          fi
+          if sudo test -d "${REMOTE_DIR}/assets/market_worlds"; then
+            sudo mkdir -p /opt/fabushi/market_worlds
+            sudo rsync -a --delete "${REMOTE_DIR}/assets/market_worlds/" /opt/fabushi/market_worlds/
+            sudo chown -R ubuntu:ubuntu /opt/fabushi/market_worlds
           fi
 
           sudo python3 - "${REMOTE_DIR}/.env" <<'PYEOF'

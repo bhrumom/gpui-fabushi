@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.67.0",
+    "date": "2026-12-15",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.67.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新发布真实场景图编译 `.fworld` v2（`FBWLD002`）原生二进制 3D 世界格式与离线 Three.js 场景图编译器（`scripts/compile_fworld.mjs`、`scripts/compile_fworld_fleet.py` 与 `fabushi_harness::fworld`）：彻底告别任何合成占位几何体，直接执行真实 Three.js 场景脚本并无损提取 14 座完整 3D 世界（总计 `59.86 MiB` zstd 压缩），涵盖《世界切片 XXL · 大翻转十六国》（`1,315 万`真实世界三角面、`21.4 万`实例化批次、`3,600` 去重网格、`32` 条大翻转大陆/新干线/巨鲸/载具动态骨骼轨道、`385` 个 192 秒导览镜头关键帧、`256` 盏真实灯源与 16 国书签）、《世界切片 XL (Gemini)》《世界切片 XL (Sonnet)》《时间切片 XL》《光谱切片》《雪花水晶球》《八音盒之城》《泰姬陵》《吉萨金字塔》系列、《东京》系列与《巴黎》系列——100% 真实还原富士山、金字塔、阿尔卑斯、红岩大峡谷、悉尼歌剧院、新干线高速列车与海穹巨鲸等全部地标与动画骨骼。",
+            "全新发布零 WebView 原生 Metal 3 GPU 驱动 120Hz 渲染引擎（`macos_fworld_engine.m` 与 `views/fworld_stage/*`）：单一共享视口 FBO 池搭配三缓冲 `32BGRA` `IOSurface` 零拷贝直通 `gpui::surface`（非活动卡片 `0` 字节显存占用），在 Apple Silicon 上启用 `MTLStorageModeMemoryless` 片上深度缓冲、GPU Compute Gribb-Hartmann 视锥与屏幕像素尺寸间接剔除（`MTLDrawIndexedPrimitivesIndirectArguments`）、`24` 套高保真程序化 PBR/水体/岩层/城镇/树叶/鲸体/列车着色器、`1024x1024` 硬件 PCF 阴影、半透明海洋水族馆只读深度测试、半分辨率 Dual-Kawase 泛光、ACES 电影级色调映射以及动态 `dlopen` Apple `MTLFXTemporalScaler`（`0.72x -> 1.0x` 时域超分）；Linux 与 Windows 自动切换至跨平台分块光栅化原生渲染引擎。",
+            "支持全新安装包第 0 毫秒 `.fworld` 原生流式加载与零显存邻域预热：客户端内置 `BUILTIN_FWORLD_MANIFEST_JSON` 清单，首次启动直接路由至原生引擎并经 `/api/v1/fabushi/worlds/{slug}`（强 `ETag`/`304` 与双层 SHA-256 校验）流式下载至 `~/.fabushi/cache/fworlds/` 原子缓存，同时后台零显存预加载 `[N-1, N, N+1, N+2]` 邻域世界；顶部状态栏实时显示 `⚡ .fworld 原生引擎 · {FPS} FPS`（支持 `· MetalFX` 标识），完整支持鼠标轨道旋转、滚轮缩放、6DoF `WASD`/`QE`/`Shift` 自由漫游、`C` 乘车跟随新干线、`B` 触发大翻转、`T`/`Space`/`R` 导览控制及 `1..9` 国家书签瞬移。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复小程序 `.fapp` 内存缓存仅比对版本号未校验内容哈希的问题：热挂载校验现同时验证 `version` 与 `SHA-256` 摘要，确保同版本号更新后的界面小程序在无需重启客户端的情况下立即刷新生效。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the true native `.fworld` v2 (`FBWLD002`) binary world format and offline Real Three.js Scene-Graph Compiler (`scripts/compile_fworld.mjs`, `scripts/compile_fworld_fleet.py`, `fabushi_harness::fworld`): eliminates fake synthetic wedges forever by executing real Three.js scenes headlessly and extracting 14 complete worlds (`59.86 MiB` zstd total), including `world-slices-xxl` (`13.15M` real world triangles, `214K` instances, `3,600` deduplicated meshes, `32` dynamic continent/Shinkansen/whale/vehicle rig tracks, `385` camera keys across `192s`, `256` practical lights, and 16 country bookmarks), `world-slices-xl-gemini`, `world-slices-xl-sonnet`, `time-slices-xl`, `spectrum-slices`, `snow-globe`, `music-box-city`, `taj-mahal-opus`, `giza-*`, `tokyo-*`, and `paris-*` — preserving 100% authentic landmarks, buildings, Shinkansen bullet train, whales, Mt. Fuji, pyramids, Alps, and animated rigs.",
+            "Shipped the Zero-WebView Native Metal 3 GPU-Driven 120Hz Engine (`macos_fworld_engine.m` + `views/fworld_stage/*`): single shared viewport FBO pool with triple-buffered `32BGRA` `IOSurface` zero-copy presentation via `gpui::surface` (`0` GPU FBO bytes for inactive cards), Apple Silicon `MTLStorageModeMemoryless` depth, GPU Compute Gribb-Hartmann frustum and screen-size indirect culling, 24 authentic procedural PBR/water/rock/town/leaf/whale/train shaders, `1024x1024` hardware PCF shadow pass, read-only depth translucent ocean aquarium blending, half-res Dual-Kawase Bloom, ACES tonemapping, and dynamic `dlopen` Apple `MTLFXTemporalScaler` (`0.72x -> 1.0x`), paired with a cross-platform tile-binned native renderer on Linux and Windows.",
+            "Added millisecond-0 fresh-install `.fworld` streaming and 0-VRAM neighbor preloading: embedded `BUILTIN_FWORLD_MANIFEST_JSON` resolves all 14 worlds on first launch, streaming bundles on demand from `/api/v1/fabushi/worlds/{slug}` (with strong `ETag`/`304` and dual outer+inner SHA-256 verification) into `~/.fabushi/cache/fworlds/` atomic cache while preloading `[N-1, N, N+1, N+2]` in the background with zero GPU FBO allocation; top HUD displays `⚡ .fworld 原生引擎 · {FPS} FPS` (`· MetalFX` when active) with full 6DoF `WASD`/`QE`/`Shift`, Orbit drag/zoom, Ride Train (`C`), Great-Turn (`B`), Tour (`T`/`Space`/`R`), and `1..9` bookmark controls."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed `.fapp` RAM mount cache reuse for UI miniapps to validate both `version` and `SHA-256` digest so updated `.fapp` packages refresh immediately without stale in-memory assets."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.66.2",
     "date": "2026-12-15",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.66.2",

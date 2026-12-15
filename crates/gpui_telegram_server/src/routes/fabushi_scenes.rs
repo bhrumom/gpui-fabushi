@@ -961,3 +961,405 @@ async fn scenes_delete(
         Err(err) => map_telegram_err(err),
     }
 }
+
+/// Maximum size for `assets/market_worlds/manifest.json` (4 MiB).
+const MAX_WORLDS_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Builds the Axum router mounting read-only `.fworld` v2 delivery routes:
+/// - `GET /api/v1/fabushi/worlds/manifest`
+/// - `GET /api/v1/fabushi/worlds/{slug}`
+pub fn worlds_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/fabushi/worlds/manifest", get(worlds_manifest))
+        .route("/api/v1/fabushi/worlds/{slug}", get(worlds_download))
+}
+
+fn etag_matches(req_headers: &axum::http::HeaderMap, etag: &str) -> bool {
+    req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|cand| {
+                let c = cand
+                    .trim()
+                    .trim_start_matches("W/")
+                    .trim_start_matches("w/")
+                    .trim();
+                c == "*" || c == etag
+            })
+        })
+}
+
+fn read_contained_world_file(
+    worlds_dir: &std::path::Path,
+    file_name: &str,
+    max_bytes: u64,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    let Ok(canon_dir) = std::fs::canonicalize(worlds_dir) else {
+        return Ok(None);
+    };
+    let target = canon_dir.join(file_name);
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat world asset failed: {e}")),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "world asset exceeds maximum allowed size ({} > {max_bytes})",
+            meta.len()
+        ));
+    }
+    let canon_target = std::fs::canonicalize(&target)
+        .map_err(|e| format!("canonicalize world asset failed: {e}"))?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err("world asset escaped market_worlds root".to_string());
+    }
+    let bytes = std::fs::read(&canon_target)
+        .map_err(|e| format!("read world asset failed: {e}"))?;
+    let sha256 = fabushi_harness::apps::package::sha256_hex(&bytes);
+    Ok(Some((bytes, sha256)))
+}
+
+/// `GET /api/v1/fabushi/worlds/manifest`
+/// Serves compiled `.fworld` manifest JSON with strong `ETag`/`304` and `x-fabushi-fworld-sha256`.
+async fn worlds_manifest(
+    State(state): State<Arc<AppState>>,
+    req_headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(worlds_dir) = state
+        .market_worlds_dir
+        .clone()
+        .or_else(|| crate::server::resolve_market_worlds_dir(state.config.is_in_memory()))
+    else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "Worlds manifest not found");
+    };
+
+    let loaded = tokio::task::spawn_blocking(move || {
+        read_contained_world_file(&worlds_dir, "manifest.json", MAX_WORLDS_MANIFEST_BYTES)
+    })
+    .await;
+
+    match loaded {
+        Ok(Ok(Some((bytes, sha256)))) => {
+            let etag = format!("\"fworld-manifest-{}\"", &sha256[..sha256.len().min(32)]);
+            if etag_matches(&req_headers, &etag) {
+                let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                let headers = resp.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(&etag) {
+                    headers.insert(header::ETAG, v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&sha256) {
+                    headers.insert(
+                        axum::http::HeaderName::from_static("x-fabushi-fworld-sha256"),
+                        v,
+                    );
+                }
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=300"),
+                );
+                return resp;
+            }
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            let headers = resp.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                headers.insert(header::ETAG, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&sha256) {
+                headers.insert(
+                    axum::http::HeaderName::from_static("x-fabushi-fworld-sha256"),
+                    v,
+                );
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+        Ok(Ok(None)) => err_resp(StatusCode::NOT_FOUND, "not_found", "Worlds manifest not found"),
+        Ok(Err(msg)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "worlds_manifest_failed", &msg),
+        Err(_) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "worlds_manifest_failed",
+            "Worlds manifest task failed",
+        ),
+    }
+}
+
+/// `GET /api/v1/fabushi/worlds/{slug}`
+/// Streams a compiled `.fworld` v2 archive with strong `ETag`/`304`, `x-fabushi-fworld-sha256`,
+/// path-traversal sanitization, and `public, max-age=31536000, immutable` caching.
+async fn worlds_download(
+    State(state): State<Arc<AppState>>,
+    Path(raw_slug): Path<String>,
+    req_headers: axum::http::HeaderMap,
+) -> Response {
+    let trimmed = raw_slug.trim();
+    let stripped = trimmed.strip_suffix(".fworld").unwrap_or(trimmed);
+    let clean_slug = match fabushi_harness::fworld::validate_fworld_slug(stripped) {
+        Ok(s) => s,
+        Err(_) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_world_slug",
+                "Invalid .fworld slug",
+            );
+        }
+    };
+
+    let Some(worlds_dir) = state
+        .market_worlds_dir
+        .clone()
+        .or_else(|| crate::server::resolve_market_worlds_dir(state.config.is_in_memory()))
+    else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "World bundle not found");
+    };
+
+    let file_name = format!("{clean_slug}.fworld");
+    let max_bytes = fabushi_harness::fworld::FBWORLD_MAX_COMPRESSED_BYTES as u64;
+    let loaded = tokio::task::spawn_blocking(move || {
+        read_contained_world_file(&worlds_dir, &file_name, max_bytes)
+    })
+    .await;
+
+    match loaded {
+        Ok(Ok(Some((bytes, sha256)))) => {
+            let etag = format!("\"fworld-{sha256}\"");
+            if etag_matches(&req_headers, &etag) {
+                let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                let headers = resp.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(&etag) {
+                    headers.insert(header::ETAG, v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&sha256) {
+                    headers.insert(
+                        axum::http::HeaderName::from_static("x-fabushi-fworld-sha256"),
+                        v,
+                    );
+                }
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                return resp;
+            }
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            let headers = resp.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                headers.insert(header::ETAG, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&sha256) {
+                headers.insert(
+                    axum::http::HeaderName::from_static("x-fabushi-fworld-sha256"),
+                    v,
+                );
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+        Ok(Ok(None)) => err_resp(StatusCode::NOT_FOUND, "not_found", "World bundle not found"),
+        Ok(Err(msg)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "worlds_download_failed", &msg),
+        Err(_) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "worlds_download_failed",
+            "World bundle read task failed",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod worlds_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use fabushi_harness::fworld::{
+        FWorldBuildInput, FWorldMetaJson, OwnedFWorld, encode_fworld_zstd,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn worlds_routes_serve_manifest_and_fworld_with_etag_304_sha256_and_block_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worlds_dir = dir.path().join("market_worlds");
+        std::fs::create_dir_all(&worlds_dir).expect("mkdir worlds");
+
+        let mut input = FWorldBuildInput::default();
+        input.meta = FWorldMetaJson {
+            slug: "demo-slice".to_string(),
+            app_id: "io.fabushi.showcase.demo-slice".to_string(),
+            title: "Demo Slice".to_string(),
+            ..FWorldMetaJson::default()
+        };
+        let fworld_bytes = encode_fworld_zstd(&input, 3).expect("encode .fworld");
+        let expected_sha = fabushi_harness::apps::package::sha256_hex(&fworld_bytes);
+        std::fs::write(worlds_dir.join("demo-slice.fworld"), &fworld_bytes).expect("write fworld");
+
+        let manifest_json = serde_json::json!({
+            "schema": "fabushi.market-worlds-manifest/v1",
+            "version": 2,
+            "worlds": [{
+                "slug": "demo-slice",
+                "app_id": "io.fabushi.showcase.demo-slice",
+                "file": "demo-slice.fworld",
+                "sha256": expected_sha,
+                "size_bytes": fworld_bytes.len(),
+            }]
+        })
+        .to_string();
+        std::fs::write(worlds_dir.join("manifest.json"), &manifest_json).expect("write manifest");
+
+        let mut cfg = crate::config::ServerConfig::default();
+        cfg.database_url = ":memory:".to_string();
+        cfg.media_storage_path = dir.path().join("media").to_string_lossy().to_string();
+        let mut state = AppState::try_new(cfg).expect("AppState");
+        state.market_worlds_dir = Some(worlds_dir);
+        let app = crate::server::build_router_with_state(Arc::new(state));
+
+        // 1. Manifest returns 200 + ETag + SHA256, then 304 on If-None-Match.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/fabushi/worlds/manifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let manifest_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .expect("manifest ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(resp.headers().get("x-fabushi-fworld-sha256").is_some());
+
+        let resp_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/fabushi/worlds/manifest")
+                    .header(header::IF_NONE_MATCH, &manifest_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 2. Download `.fworld` returns 200 octet-stream + immutable cache + exact sha256 + valid FBWLD002.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/fabushi/worlds/demo-slice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            resp.headers().get("x-fabushi-fworld-sha256").unwrap(),
+            expected_sha.as_str()
+        );
+        let world_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed = OwnedFWorld::from_zstd_bytes(&body, true).expect("parse streamed .fworld");
+        assert_eq!(parsed.meta().slug, "demo-slice");
+
+        // 3. Strong ETag returns 304 Not Modified.
+        let resp_world_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/fabushi/worlds/demo-slice")
+                    .header(header::IF_NONE_MATCH, &world_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_world_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 4. Path traversal and invalid slugs are rejected with 400 Bad Request.
+        for bad_uri in [
+            "/api/v1/fabushi/worlds/..%2Fsecret",
+            "/api/v1/fabushi/worlds/.hidden",
+            "/api/v1/fabushi/worlds/bad.slug.name",
+        ] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(bad_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        }
+
+        // 5. Unknown valid slug returns honest 404 Not Found.
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/fabushi/worlds/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+}

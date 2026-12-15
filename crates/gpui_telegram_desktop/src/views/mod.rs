@@ -27,7 +27,6 @@ pub mod openbot;
 pub mod point_and_chat;
 pub mod remote_terminal_view;
 pub mod scenes;
-pub mod scenes_native;
 pub mod settings;
 pub mod settings_workspace;
 pub mod shell;

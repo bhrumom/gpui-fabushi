@@ -42,10 +42,6 @@ use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette};
 use crate::views::browser::engine_surface::CefEngineSurface;
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
-use crate::views::scenes_native::{
-    CameraKeyCommandOutcome, Native3DBackendKind, Native3DStageEngine, Native3DStageSnapshot,
-    NativeCameraMode,
-};
 
 #[cfg(not(target_os = "macos"))]
 use super::pool::{SWIPE_TRANSITION_FRAME_MS, cover_card_accent_colors};
@@ -433,17 +429,7 @@ pub struct ScenesWorkspace {
     last_swipe_dir: i8,
     swipe_spring: SwipeSpringTransition,
     outgoing_slide_snapshot: Option<OutgoingSlideSnapshot>,
-    pub(super) latest_stage_width_px: f32,
     pub(super) latest_stage_height_px: f32,
-    native_3d_engine: Native3DStageEngine,
-    native_3d_enabled: bool,
-    native_3d_active_item_id: Option<String>,
-    native_3d_ticker_gen: u64,
-    native_3d_last_tick_at: Option<Instant>,
-    native_3d_pointer_dragging: bool,
-    native_3d_boot_instant: Instant,
-    prewarmed_native_3d_keys: HashSet<String>,
-    prewarming_native_3d_keys: HashSet<String>,
     poster_cache: Arc<ScenePosterCache>,
     cover_image_cache: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
     cover_raw_bytes_cache: RefCell<HashMap<String, Option<Arc<Vec<u8>>>>>,
@@ -488,7 +474,6 @@ pub struct ScenesWorkspace {
 
 impl Drop for ScenesWorkspace {
     fn drop(&mut self) {
-        self.native_3d_engine.suspend();
         #[cfg(target_os = "macos")]
         {
             self.set_wkwebview_freeze_image(None);
@@ -549,17 +534,7 @@ impl ScenesWorkspace {
             last_swipe_dir: 1,
             swipe_spring: SwipeSpringTransition::new(),
             outgoing_slide_snapshot: None,
-            latest_stage_width_px: 960.0,
             latest_stage_height_px: 640.0,
-            native_3d_engine: Native3DStageEngine::new(),
-            native_3d_enabled: true,
-            native_3d_active_item_id: None,
-            native_3d_ticker_gen: 1,
-            native_3d_last_tick_at: None,
-            native_3d_pointer_dragging: false,
-            native_3d_boot_instant: Instant::now(),
-            prewarmed_native_3d_keys: HashSet::new(),
-            prewarming_native_3d_keys: HashSet::new(),
             poster_cache: ScenePosterCache::open_default_lazy(),
             cover_image_cache: RefCell::new(HashMap::new()),
             cover_raw_bytes_cache: RefCell::new(HashMap::new()),
@@ -763,15 +738,12 @@ impl ScenesWorkspace {
     fn capture_outgoing_slide_snapshot(&self, cx: &App) -> Option<OutgoingSlideSnapshot> {
         let item = self.state.active_item()?;
         let (accent_rgb, glow_rgba) = cover_card_accent_colors(&item.id, item.is_playable_game());
-        let image = if self.is_native_3d_active() {
-            self.resolve_item_cover_image(&item)
-        } else {
-            self.cef_surface
-                .as_ref()
-                .and_then(|surf| surf.read(cx).rendered_image().cloned())
-                .map(ImageSource::Render)
-                .or_else(|| self.resolve_item_cover_image(&item))
-        };
+        let image = self
+            .cef_surface
+            .as_ref()
+            .and_then(|surf| surf.read(cx).rendered_image().cloned())
+            .map(ImageSource::Render)
+            .or_else(|| self.resolve_item_cover_image(&item));
         let icon_emoji = item.icon_emoji().to_string();
         Some(OutgoingSlideSnapshot {
             title: item.title,
@@ -864,9 +836,6 @@ impl ScenesWorkspace {
     /// Feed should retain AppKit `NSWindow.firstResponder` so arrow keys, WASD, and Space drive
     /// the game directly.
     pub fn should_native_webview_own_keyboard(&self) -> bool {
-        if self.is_native_3d_active() {
-            return false;
-        }
         #[cfg(target_os = "macos")]
         {
             if self.is_stage_occluded()
@@ -891,10 +860,6 @@ impl ScenesWorkspace {
     /// Returns `true` on Linux/Windows when the live `CefEngineSurface` holds GPUI focus without
     /// any occluding overlay or modal text input.
     pub fn is_live_cef_stage_focused(&self, window: &Window, cx: &App) -> bool {
-        if self.is_native_3d_active() {
-            let _ = (window, cx);
-            return false;
-        }
         #[cfg(not(target_os = "macos"))]
         {
             if self.is_stage_occluded()
@@ -916,18 +881,12 @@ impl ScenesWorkspace {
 
     /// Returns the GPUI `FocusHandle` that `AppShell::render()` should keep focused while
     /// `ActiveWorkspacePanel::Scenes` is active:
-    /// - Zero-WebView Native 3D `.fbscene` world: `ScenesWorkspace`'s handle (`WASD`/`B`/`C`/`T`!)
-    /// - Linux/Windows live WebGL2/CEF game/scene: `CefEngineSurface`'s focus handle
+    /// - Linux/Windows live game/scene: `CefEngineSurface`'s focus handle (zero-click gameplay!)
     /// - Modals / Drawers / Loading / macOS GPUI fallback: `ScenesWorkspace`'s handle.
     pub fn preferred_focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.is_native_3d_active() {
-            let _ = cx;
-            return self.focus_handle.clone();
-        }
         #[cfg(not(target_os = "macos"))]
         {
-            if !self.is_native_3d_active()
-                && !self.is_stage_occluded()
+            if !self.is_stage_occluded()
                 && self.state.active_input == SceneInputField::None
                 && self.state.stage_error.is_none()
                 && self
@@ -954,14 +913,6 @@ impl ScenesWorkspace {
     ) {
         self.pending_focus_claim = true;
         if self.is_stage_occluded() || self.state.active_input != SceneInputField::None {
-            return;
-        }
-        if self.is_native_3d_active() {
-            if let Some(win) = window {
-                win.focus(&self.focus_handle);
-                self.pending_focus_claim = false;
-            }
-            cx.notify();
             return;
         }
         #[cfg(target_os = "macos")]
@@ -1323,297 +1274,6 @@ impl ScenesWorkspace {
     }
 
     // -------------------------------------------------------------------------
-    // Zero-WebView Native 3D (.fbscene + Metal/MetalFX + VideoToolbox Twin) Host
-    // -------------------------------------------------------------------------
-
-    #[inline]
-    pub fn is_native_3d_active(&self) -> bool {
-        self.native_3d_active_item_id.is_some()
-    }
-
-    #[inline]
-    pub fn is_native_3d_enabled(&self) -> bool {
-        self.native_3d_enabled
-    }
-
-    pub fn set_native_3d_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.native_3d_enabled == enabled {
-            return;
-        }
-        self.native_3d_enabled = enabled;
-        if !enabled {
-            self.deactivate_native_3d_stage();
-        }
-        self.loaded_stage_url.clear();
-        self.sync_active_stage(cx);
-        cx.notify();
-    }
-
-    #[inline]
-    pub fn native_3d_engine(&self) -> &Native3DStageEngine {
-        &self.native_3d_engine
-    }
-
-    #[inline]
-    pub fn native_3d_engine_mut(&mut self) -> &mut Native3DStageEngine {
-        &mut self.native_3d_engine
-    }
-
-    #[inline]
-    pub fn native_3d_snapshot(&self) -> Option<Native3DStageSnapshot> {
-        self.is_native_3d_active()
-            .then(|| self.native_3d_engine.snapshot())
-    }
-
-    fn stop_native_3d_ticker(&mut self) {
-        self.native_3d_ticker_gen = self.native_3d_ticker_gen.wrapping_add(1).max(1);
-        self.native_3d_last_tick_at = None;
-        self.native_3d_pointer_dragging = false;
-    }
-
-    fn deactivate_native_3d_stage(&mut self) {
-        self.stop_native_3d_ticker();
-        if self.native_3d_active_item_id.take().is_some() {
-            self.native_3d_engine.suspend();
-            self.mark_native_sync_dirty();
-        }
-    }
-
-    fn resolved_native_3d_render_dims(&self) -> (u32, u32) {
-        let logical_w = self.latest_stage_width_px.max(160.0);
-        let logical_h = self.latest_stage_height_px.max(120.0);
-        #[cfg(target_os = "macos")]
-        {
-            let scale = match self.state.perf_tier {
-                ScenePerfTier::Crisp => 2.0_f32,
-                ScenePerfTier::Auto => 1.75_f32,
-                ScenePerfTier::Turbo => 1.5_f32,
-                ScenePerfTier::Extreme => 1.25_f32,
-            };
-            let w = ((logical_w * scale).round() as u32).clamp(320, 3840);
-            let h = ((logical_h * scale).round() as u32).clamp(240, 2160);
-            (w, h)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let max_dim: f32 = match self.state.perf_tier {
-                ScenePerfTier::Crisp => 720.0,
-                ScenePerfTier::Auto => 640.0,
-                ScenePerfTier::Turbo => 512.0,
-                ScenePerfTier::Extreme => 416.0,
-            };
-            let longest = logical_w.max(logical_h).max(1.0);
-            let scale = (max_dim / longest).min(1.0);
-            let w = ((logical_w * scale).round() as u32).clamp(160, 1280);
-            let h = ((logical_h * scale).round() as u32).clamp(120, 720);
-            (w, h)
-        }
-    }
-
-    fn sync_native_3d_telemetry_to_state(&mut self, snap: &Native3DStageSnapshot) {
-        self.state.scene_ready = snap.has_presentable_frame;
-        self.state.stage_loading = !snap.has_presentable_frame;
-        self.state.stage_error = None;
-        self.state.tour_supported = true;
-        self.state.tour_state = match snap.camera_mode {
-            NativeCameraMode::AutoTour => {
-                if self.state.is_paused {
-                    TourPlaybackState::Paused
-                } else {
-                    TourPlaybackState::Playing
-                }
-            }
-            NativeCameraMode::FreeRoam6DoF | NativeCameraMode::AboardBulletTrain => {
-                TourPlaybackState::Interactive
-            }
-        };
-        self.state.tour_elapsed_secs = Some(snap.handoff.live_tour_t_secs);
-        if let Some(meta) = self.native_3d_engine.active_metadata() {
-            self.state.tour_duration_secs = Some(meta.tour_duration_secs);
-        }
-        let frame_ms = if snap.telemetry.last_gpu_frame_ms > 0.01 {
-            snap.telemetry.last_gpu_frame_ms
-        } else {
-            snap.telemetry.last_cpu_encode_ms
-        };
-        if frame_ms > 0.01 && frame_ms.is_finite() {
-            self.state.live_frame_ms = Some(frame_ms);
-            let est_fps = ((1000.0 / frame_ms.max(8.3333)).round() as u32).clamp(1, 120);
-            self.state.live_fps = Some(est_fps);
-        }
-        if snap.telemetry.output_width > 0 && snap.telemetry.internal_width > 0 {
-            self.state.live_drs_scale = Some(
-                (snap.telemetry.internal_width as f32 / snap.telemetry.output_width as f32)
-                    .clamp(0.25, 2.0),
-            );
-        }
-        self.state.governor_active = snap.telemetry.metalfx_active != 0;
-        self.state.active_capability = Some(
-            match snap.backend {
-                Native3DBackendKind::MacMetalIoSurface if snap.telemetry.metalfx_active != 0 => {
-                    "Native MetalFX 120Hz"
-                }
-                Native3DBackendKind::MacMetalIoSurface => "Native Metal 120Hz",
-                Native3DBackendKind::MacVideoToolboxTwin => "VideoToolbox Twin",
-                Native3DBackendKind::CpuTileBgraRenderImage => "Native 3D",
-            }
-            .to_string(),
-        );
-    }
-
-    /// Pre-bakes / warms `.fbscene` bundles in RAM + `~/.fabushi/cache/native_scenes/` off-thread
-    /// for upcoming `[N + dir, N + 2*dir]` Native 3D cards with **0 bytes** of GPU FBO allocation
-    /// and **0** UI-thread disk I/O.
-    fn prewarm_native_3d_lookahead_bundles(&mut self, cx: &mut Context<Self>) {
-        if is_headless_test_env() || !self.native_3d_enabled {
-            return;
-        }
-        let Some(store) = self.native_3d_engine.cache_store().cloned() else {
-            return;
-        };
-        for item in self.state.directional_lookahead_items(self.last_swipe_dir) {
-            let Some(cand_key) = item.native_3d_candidate_key() else {
-                continue;
-            };
-            if self.prewarmed_native_3d_keys.contains(&cand_key)
-                || !self.prewarming_native_3d_keys.insert(cand_key.clone())
-            {
-                continue;
-            }
-            let store_bg = Arc::clone(&store);
-            let key_bg = cand_key.clone();
-            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                let ok = app
-                    .background_executor()
-                    .spawn(async move { store_bg.get_or_bake_flagship(&key_bg).is_ok() })
-                    .await;
-                let _ = weak.update(app, |this, cx| {
-                    this.prewarming_native_3d_keys.remove(&cand_key);
-                    if ok {
-                        this.prewarmed_native_3d_keys.insert(cand_key);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
-    }
-
-    fn ensure_native_3d_vsync_ticker(&mut self, cx: &mut Context<Self>) {
-        if is_headless_test_env()
-            || !self.is_native_3d_active()
-            || self.is_stage_occluded()
-            || self.state.is_paused
-        {
-            return;
-        }
-        self.native_3d_ticker_gen = self.native_3d_ticker_gen.wrapping_add(1).max(1);
-        let target_gen = self.native_3d_ticker_gen;
-        self.native_3d_last_tick_at = Some(Instant::now());
-        #[cfg(target_os = "macos")]
-        let frame_interval_ms: u64 = 8; // 120Hz ProMotion cadence
-        #[cfg(not(target_os = "macos"))]
-        let frame_interval_ms: u64 = 16; // 60Hz software tile cadence
-        let interval = std::time::Duration::from_millis(frame_interval_ms);
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            loop {
-                app.background_executor().timer(interval).await;
-                let keep_going = weak
-                    .update(app, |this, cx| {
-                        if this.native_3d_ticker_gen != target_gen
-                            || !this.is_native_3d_active()
-                            || this.is_stage_occluded()
-                            || this.state.is_paused
-                        {
-                            return false;
-                        }
-                        let now = Instant::now();
-                        let dt_ms = this
-                            .native_3d_last_tick_at
-                            .map_or(frame_interval_ms, |prev| {
-                                now.saturating_duration_since(prev)
-                                    .as_millis()
-                                    .clamp(4, 50) as u64
-                            });
-                        this.native_3d_last_tick_at = Some(now);
-                        let (w, h) = this.resolved_native_3d_render_dims();
-                        let snap = this.native_3d_engine.tick_and_render(dt_ms, w, h);
-                        this.sync_native_3d_telemetry_to_state(&snap);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Auto-activates Zero-WebView Native 3D `.fbscene` rendering for `item` at millisecond 0.
-    /// Parks all `WKWebView` / `CEF` slots so 100% of GPU bandwidth belongs to `Native3DStageEngine`.
-    /// Returns `false` if `.fbscene` loading fails (gracefully falling back to the 4-slot WebGL2 deck).
-    pub fn activate_native_3d_for_item(
-        &mut self,
-        item: &ImmersiveFeedItem,
-        candidate_key: &str,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.stop_native_3d_ticker();
-        self.native_3d_engine
-            .set_prefer_metalfx(self.state.perf_tier != ScenePerfTier::Crisp);
-        let video_twin_url = item.code_scene().and_then(|s| s.video_url.as_deref());
-        let clock_ms = self
-            .native_3d_boot_instant
-            .elapsed()
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        if self
-            .native_3d_engine
-            .activate_flagship_card(candidate_key, clock_ms, video_twin_url)
-            .is_err()
-        {
-            self.deactivate_native_3d_stage();
-            return false;
-        }
-
-        self.prewarming_native_3d_keys.remove(candidate_key);
-        self.prewarmed_native_3d_keys
-            .insert(candidate_key.to_string());
-        self.native_3d_active_item_id = Some(item.id.clone());
-        self.loaded_stage_url = format!("native-fbscene://{candidate_key}");
-        self.pending_focus_claim = true;
-
-        // Park all WebViews (`MacSceneDeck` hides cleanly via `should_display_native_webview() == false`
-        // so zero-copy GPUI `gpui::surface(IOSurface)` renders unobstructed at 120Hz!).
-        self.hide_all_wk_pool_slots();
-        #[cfg(not(target_os = "macos"))]
-        if let Some(host) = self.cef_host.clone() {
-            for slot in self.cef_pool.iter_mut() {
-                if !slot.meta.preloaded_paused {
-                    Self::eval_js_on_cef_tab(Arc::clone(&host), slot.handle, SCENE_SUSPEND_JS);
-                    slot.meta.preloaded_paused = true;
-                }
-                slot.is_prewarming = false;
-                host.sleep_pooled_tab(slot.handle);
-            }
-        }
-
-        let (w, h) = self.resolved_native_3d_render_dims();
-        let snap = self.native_3d_engine.tick_and_render(8, w, h);
-        self.sync_native_3d_telemetry_to_state(&snap);
-
-        self.active_was_warm_promoted = true;
-        self.active_ready_at = Some(Instant::now());
-        self.prewarm_native_3d_lookahead_bundles(cx);
-        self.request_active_item_hydration(cx);
-        self.schedule_staggered_prewarm(cx);
-        self.ensure_native_3d_vsync_ticker(cx);
-        true
-    }
-
-    // -------------------------------------------------------------------------
     // Occlusion, Pool Status & Native WebView Lifecycle
     // -------------------------------------------------------------------------
 
@@ -1625,9 +1285,6 @@ impl ScenesWorkspace {
     }
 
     fn active_slot_is_warm_ready(&self) -> bool {
-        if self.is_native_3d_active() {
-            return self.native_3d_engine.has_presentable_frame();
-        }
         if self.state.scene_ready {
             return true;
         }
@@ -1648,17 +1305,6 @@ impl ScenesWorkspace {
         let Some(next) = self.state.directional_neighbor_item(self.last_swipe_dir) else {
             return NextSlotPrewarmStatus::Idle;
         };
-        if self.native_3d_enabled
-            && next.uses_native_3d_stage(self.state.playback_mode)
-            && let Some(cand_key) = next.native_3d_candidate_key()
-        {
-            if self.prewarmed_native_3d_keys.contains(&cand_key) {
-                return NextSlotPrewarmStatus::Ready;
-            }
-            if self.prewarming_native_3d_keys.contains(&cand_key) {
-                return NextSlotPrewarmStatus::Prewarming;
-            }
-        }
         #[cfg(target_os = "macos")]
         {
             if self.wk_pool.is_warm_ready(&next.id) {
@@ -1682,9 +1328,6 @@ impl ScenesWorkspace {
     }
 
     fn should_display_native_webview(&self) -> bool {
-        if self.is_native_3d_active() {
-            return false;
-        }
         #[cfg(target_os = "macos")]
         {
             !self.is_stage_occluded()
@@ -1757,13 +1400,8 @@ impl ScenesWorkspace {
             self.cancel_pending_prewarm();
         }
         self.apply_native_occlusion_transition(was_occluded, now_occluded, popover_passthrough);
-        if !now_occluded {
-            if self.is_native_3d_active() {
-                self.ensure_native_3d_vsync_ticker(cx);
-            }
-            if self.active_slot_is_warm_ready() {
-                self.schedule_staggered_prewarm(cx);
-            }
+        if !now_occluded && self.active_slot_is_warm_ready() {
+            self.schedule_staggered_prewarm(cx);
         }
         cx.notify();
     }
@@ -1776,10 +1414,6 @@ impl ScenesWorkspace {
     ) {
         if now_occluded {
             self.cancel_pending_prewarm();
-            self.stop_native_3d_ticker();
-            if self.is_native_3d_active() {
-                self.native_3d_engine.suspend();
-            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -1796,7 +1430,6 @@ impl ScenesWorkspace {
                 .as_ref()
                 .is_some_and(ImmersiveFeedItem::should_autoplay_tour);
             let deck_visible = !now_occluded
-                && !self.is_native_3d_active()
                 && self.state.stage_error.is_none()
                 && active_item.as_ref().is_some_and(ImmersiveFeedItem::uses_live_webview);
             let show_active = deck_visible
@@ -1955,10 +1588,6 @@ impl ScenesWorkspace {
 
     pub fn hide_native_surfaces(&mut self, cx: &mut Context<Self>) {
         self.cancel_pending_prewarm();
-        self.stop_native_3d_ticker();
-        if self.is_native_3d_active() {
-            self.native_3d_engine.suspend();
-        }
         self.swipe_spring.cancel();
         self.outgoing_slide_snapshot = None;
         self.suspend_active_scene_media();
@@ -3246,11 +2875,9 @@ impl ScenesWorkspace {
         }
 
         // Prefetch lightweight covers, warm persistent `ScenePosterCache` posters from disk into
-        // RAM off-thread, prewarm lookahead `.fbscene` Native 3D worlds (0 GPU FBO bytes), and
-        // maintain up to 3 concurrent cloud zero-disk RAM streams.
+        // RAM off-thread, and maintain up to 3 concurrent cloud zero-disk RAM streams.
         self.schedule_cover_prefetches(cx);
         self.schedule_poster_disk_prefetches(cx);
-        self.prewarm_native_3d_lookahead_bundles(cx);
         self.schedule_background_cloud_prefetches(cx);
     }
 
@@ -3279,9 +2906,8 @@ impl ScenesWorkspace {
     /// - Immediately freezes outgoing slot `rAF`/WebGL/audio at millisecond 0 (`SCENE_SUSPEND_JS`)
     ///   BEFORE gliding the outgoing layer out so 100% of GPU bandwidth goes to the incoming slide.
     /// - macOS: drives a locked-120Hz ProMotion hardware `CASpringAnimation` (`195 ms`) in
-    ///   `MacSceneDeck` directly on WindowServer GPU (or zero-copy `gpui::surface(IOSurface)` for
-    ///   Native 3D `.fbscene` worlds).
-    /// - Linux/Windows: drives the 180ms 120Hz GPUI damped-spring transition.
+    ///   `MacSceneDeck` directly on WindowServer GPU.
+    /// - Linux/Windows: drives the 180ms 120Hz GPUI damped-spring transition around `CefEngineSurface`.
     fn transition_to_current_slide_with_spring(
         &mut self,
         prev_active_id: Option<String>,
@@ -3303,9 +2929,6 @@ impl ScenesWorkspace {
                 && new_active_id.as_deref() != Some(oid.as_str())
             {
                 self.freeze_outgoing_slot_immediately(oid);
-                if self.native_3d_active_item_id.as_deref() == Some(oid.as_str()) {
-                    self.deactivate_native_3d_stage();
-                }
             }
             self.begin_swipe_spring_transition(dir, outgoing, cx);
             self.transition_to_current_slide(cx);
@@ -3328,7 +2951,7 @@ impl ScenesWorkspace {
         false
     }
 
-    /// macOS zero-flicker hardware `MacSceneDeck` + Zero-WebView Native 3D `.fbscene` slide transition.
+    /// macOS zero-flicker hardware `MacSceneDeck` slide transition (`195 ms` 120Hz ProMotion spring).
     #[cfg(target_os = "macos")]
     fn transition_to_current_slide_macos(
         &mut self,
@@ -3350,27 +2973,11 @@ impl ScenesWorkspace {
         let outgoing_id = prev_active_id
             .filter(|oid| active_id.as_deref() != Some(oid.as_str()));
 
-        // Millisecond 0: freeze outgoing slot's WebGL rAF & WebAudio (or outgoing Native 3D twin)
-        // BEFORE gliding so 100% GPU bandwidth goes to the incoming slide!
+        // Millisecond 0: freeze outgoing slot's WebGL rAF & WebAudio BEFORE `animate_swipe`
+        // glides its last rendered Metal IOSurface out so 100% GPU bandwidth goes to incoming!
         if let Some(ref oid) = outgoing_id {
             self.freeze_outgoing_slot_immediately(oid);
-            if self.native_3d_active_item_id.as_deref() == Some(oid.as_str()) {
-                self.deactivate_native_3d_stage();
-            }
         }
-
-        // Auto-activate Zero-WebView Native 3D `.fbscene` rendering (`MacNative3DEngine` +
-        // `MacVideoTwinPlayer` -> zero-copy `32BGRA` `IOSurface`) for native-baked 3D worlds!
-        if self.native_3d_enabled
-            && let Some(ref active) = active_item
-            && active.uses_native_3d_stage(self.state.playback_mode)
-            && let Some(cand_key) = active.native_3d_candidate_key()
-            && self.activate_native_3d_for_item(active, &cand_key, cx)
-        {
-            cx.notify();
-            return;
-        }
-        self.deactivate_native_3d_stage();
 
         let occluded = self.is_stage_occluded();
         let incoming_is_warm = active_id
@@ -3567,16 +3174,6 @@ impl ScenesWorkspace {
             self.suspend_non_active_slots();
             self.pending_focus_claim = true;
             if let Some(active) = self.state.active_item() {
-                if self.native_3d_enabled
-                    && active.uses_native_3d_stage(self.state.playback_mode)
-                    && let Some(cand_key) = active.native_3d_candidate_key()
-                    && self.activate_native_3d_for_item(&active, &cand_key, cx)
-                {
-                    cx.notify();
-                    return;
-                }
-                self.deactivate_native_3d_stage();
-
                 let resume_js = build_scene_resume_and_focus_js_with_tour(
                     self.state.is_muted,
                     self.state.perf_tier.as_dpr_param(),
@@ -3605,8 +3202,6 @@ impl ScenesWorkspace {
                 if self.resolve_item_poster_bytes(&active).is_none() {
                     self.trigger_nonblocking_cover_extraction(&active, cx);
                 }
-            } else {
-                self.deactivate_native_3d_stage();
             }
             self.loaded_stage_url.clear();
             self.sync_active_stage(cx);
@@ -3617,35 +3212,14 @@ impl ScenesWorkspace {
     pub fn sync_active_stage(&mut self, cx: &mut Context<Self>) {
         self.sync_ram_pinned_window();
         let Some(item) = self.state.active_item() else {
-            self.deactivate_native_3d_stage();
             self.hide_all_wk_pool_slots();
             return;
         };
         if !item.uses_live_webview() {
-            self.deactivate_native_3d_stage();
             self.state.stage_loading = false;
             self.hide_all_wk_pool_slots();
             return;
         };
-
-        // Auto-activate Zero-WebView Native 3D `.fbscene` rendering for native-baked 3D worlds
-        // while preserving the 4-slot WebGL2 deck for all general `.fapp` / web apps!
-        if self.native_3d_enabled
-            && item.uses_native_3d_stage(self.state.playback_mode)
-            && let Some(cand_key) = item.native_3d_candidate_key()
-        {
-            if self.native_3d_active_item_id.as_deref() == Some(item.id.as_str())
-                && self.native_3d_engine.active_card_key() == cand_key
-                && self.native_3d_engine.has_presentable_frame()
-            {
-                self.ensure_native_3d_vsync_ticker(cx);
-                return;
-            }
-            if self.activate_native_3d_for_item(&item, &cand_key, cx) {
-                return;
-            }
-        }
-        self.deactivate_native_3d_stage();
 
         self.request_active_item_hydration(cx);
         let Some(target) = self.active_stage_target() else {
@@ -3705,7 +3279,6 @@ impl ScenesWorkspace {
     /// user reloads so cache is bypassed only on demand).
     pub fn reload_active_stage(&mut self, cx: &mut Context<Self>) {
         self.cancel_pending_prewarm();
-        self.deactivate_native_3d_stage();
         self.swipe_spring.cancel();
         self.outgoing_slide_snapshot = None;
         self.state.bump_slide_gen();
@@ -5011,21 +4584,12 @@ impl ScenesWorkspace {
         cx.notify();
     }
 
-    /// Cycles adaptive performance tier (`Auto -> Turbo -> Extreme -> Crisp`) live across both
-    /// Native 3D (`MTLFXTemporalScaler` / internal resolution) and WebGL2 Governor, then refocuses.
+    /// Cycles adaptive WebGL2 Governor performance tier (`Auto -> Turbo -> Extreme -> Crisp`) live,
+    /// updates proactive AOT pre-prepare DPR mode, and returns keyboard focus straight back to the game.
     pub fn cycle_perf_tier(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.state.perf_tier = self.state.perf_tier.next_cycle();
         if let Some(ref srv) = self.runtime_server {
             srv.set_active_dpr_mode(scene_perf_tier_to_dpr_mode(self.state.perf_tier));
-        }
-        self.native_3d_engine
-            .set_prefer_metalfx(self.state.perf_tier != ScenePerfTier::Crisp);
-        if self.is_native_3d_active() {
-            let (w, h) = self.resolved_native_3d_render_dims();
-            let snap = self.native_3d_engine.tick_and_render(8, w, h);
-            self.sync_native_3d_telemetry_to_state(&snap);
-            self.focus_active_stage_surface(window, cx);
-            return;
         }
         let js = build_scene_set_dpr_js(self.state.perf_tier.as_dpr_param());
         self.eval_scene_js(&js);
@@ -5052,15 +4616,6 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Explore;
         self.state.tour_state = TourPlaybackState::Interactive;
         self.state.is_paused = false;
-        if self.is_native_3d_active() {
-            self.native_3d_engine.camera_rig_mut().enter_free_roam();
-            let (w, h) = self.resolved_native_3d_render_dims();
-            let snap = self.native_3d_engine.tick_and_render(8, w, h);
-            self.sync_native_3d_telemetry_to_state(&snap);
-            self.ensure_native_3d_vsync_ticker(cx);
-            self.focus_active_stage_surface(None, cx);
-            return;
-        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){if(typeof window.__FABUSHI_SCENE_HOST__.interact==='function'){window.__FABUSHI_SCENE_HOST__.interact();}else{window.__FABUSHI_SCENE_HOST__.command('tour_pause');window.__FABUSHI_SCENE_HOST__.setInteractionMode('explore');}}",
         );
@@ -5072,15 +4627,6 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
-        if self.is_native_3d_active() {
-            let _ = self.native_3d_engine.handle_key_event("t", true, false);
-            let (w, h) = self.resolved_native_3d_render_dims();
-            let snap = self.native_3d_engine.tick_and_render(8, w, h);
-            self.sync_native_3d_telemetry_to_state(&snap);
-            self.ensure_native_3d_vsync_ticker(cx);
-            cx.notify();
-            return;
-        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){window.__FABUSHI_SCENE_HOST__.setInteractionMode('browse');window.__FABUSHI_SCENE_HOST__.command('tour_resume');}",
         );
@@ -5092,14 +4638,6 @@ impl ScenesWorkspace {
         self.state.interaction_mode = SceneInteractionMode::Browse;
         self.state.tour_state = TourPlaybackState::Playing;
         self.state.is_paused = false;
-        if self.is_native_3d_active()
-            && let Some(active) = self.state.active_item()
-            && let Some(cand_key) = active.native_3d_candidate_key()
-        {
-            let _ = self.activate_native_3d_for_item(&active, &cand_key, cx);
-            cx.notify();
-            return;
-        }
         self.eval_scene_js(
             "if(window.__FABUSHI_SCENE_HOST__){window.__FABUSHI_SCENE_HOST__.setInteractionMode('browse');window.__FABUSHI_SCENE_HOST__.command('tour_restart');}",
         );
@@ -5134,21 +4672,6 @@ impl ScenesWorkspace {
             SceneInteractionMode::Browse => SceneInteractionMode::Explore,
             SceneInteractionMode::Explore => SceneInteractionMode::Browse,
         };
-        if self.is_native_3d_active() {
-            match self.state.interaction_mode {
-                SceneInteractionMode::Explore => {
-                    self.state.tour_state = TourPlaybackState::Interactive;
-                    self.native_3d_engine.camera_rig_mut().enter_free_roam();
-                    self.focus_active_stage_surface(None, cx);
-                }
-                SceneInteractionMode::Browse => {
-                    self.state.tour_state = TourPlaybackState::Playing;
-                    let _ = self.native_3d_engine.handle_key_event("t", true, false);
-                    cx.notify();
-                }
-            }
-            return;
-        }
         if self.state.tour_supported {
             self.state.tour_state = match self.state.interaction_mode {
                 SceneInteractionMode::Explore => TourPlaybackState::Interactive,
@@ -5168,40 +4691,15 @@ impl ScenesWorkspace {
 
     pub fn send_scene_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
         match cmd {
-            "toggle_pause" | "tour_toggle" => {
-                self.state.is_paused = !self.state.is_paused;
-                if self.is_native_3d_active() {
-                    if self.state.is_paused {
-                        self.stop_native_3d_ticker();
-                    } else {
-                        self.ensure_native_3d_vsync_ticker(cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
-            "replay" | "restart" | "tour_restart" => {
-                self.state.is_paused = false;
-                if self.is_native_3d_active() {
-                    self.restart_tour(cx);
-                    return;
-                }
-            }
+            "toggle_pause" | "tour_toggle" => self.state.is_paused = !self.state.is_paused,
+            "replay" | "restart" | "tour_restart" => self.state.is_paused = false,
             "explore" | "interact" => {
-                if self.is_native_3d_active() {
-                    self.pause_tour_and_interact(cx);
-                    return;
-                }
                 self.state.interaction_mode = SceneInteractionMode::Explore;
                 if self.state.tour_supported {
                     self.state.tour_state = TourPlaybackState::Interactive;
                 }
             }
             "browse" => {
-                if self.is_native_3d_active() {
-                    self.resume_tour(cx);
-                    return;
-                }
                 self.state.interaction_mode = SceneInteractionMode::Browse;
             }
             _ => {}
@@ -5608,41 +5106,6 @@ impl ScenesWorkspace {
             }
         }
 
-        // Zero-WebView Native 3D stage: forward 6DoF flight (`WASD`, `QE`, `Shift`), `B` Great-Turn,
-        // `C` Aboard Bullet Train, `T` Auto-Tour resume, and `'1'..='9'` country/era bookmarks!
-        if self.is_native_3d_active()
-            && !self.is_stage_occluded()
-            && !mods.platform
-            && !mods.control
-            && !mods.alt
-        {
-            let outcome = self
-                .native_3d_engine
-                .handle_key_event(key, true, mods.shift);
-            if outcome != CameraKeyCommandOutcome::Ignored {
-                match outcome {
-                    CameraKeyCommandOutcome::ResumedAutoTour => {
-                        self.state.interaction_mode = SceneInteractionMode::Browse;
-                    }
-                    CameraKeyCommandOutcome::MovementUpdated
-                    | CameraKeyCommandOutcome::ToggledAboardTrain(_)
-                    | CameraKeyCommandOutcome::JumpedToBookmark(_) => {
-                        if self.native_3d_engine.camera_rig().mode() != NativeCameraMode::AutoTour {
-                            self.state.interaction_mode = SceneInteractionMode::Explore;
-                        }
-                    }
-                    CameraKeyCommandOutcome::TriggeredGreatTurn
-                    | CameraKeyCommandOutcome::Ignored => {}
-                }
-                let (w, h) = self.resolved_native_3d_render_dims();
-                let snap = self.native_3d_engine.tick_and_render(8, w, h);
-                self.sync_native_3d_telemetry_to_state(&snap);
-                self.ensure_native_3d_vsync_ticker(cx);
-                cx.notify();
-                return true;
-            }
-        }
-
         // Protect ALL gameplay & camera-control keys (`Arrow*`, `WASD`, `Space`, `J`/`K`/`R`/`T`/`G`/`E`)
         // whenever a playable game or `Explore` mode is active!
         if protect_game_keys {
@@ -5662,22 +5125,6 @@ impl ScenesWorkspace {
                 }
                 _ => {}
             }
-        }
-        false
-    }
-
-    pub fn handle_key_up_event(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
-        if !self.is_native_3d_active() || self.state.active_input != SceneInputField::None {
-            return false;
-        }
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-        let outcome = self
-            .native_3d_engine
-            .handle_key_event(key, false, mods.shift);
-        if outcome != CameraKeyCommandOutcome::Ignored {
-            cx.notify();
-            return true;
         }
         false
     }
@@ -6455,16 +5902,11 @@ impl ScenesWorkspace {
         let deck_handles_cover = self.scene_deck.is_some() && show_native;
         #[cfg(not(target_os = "macos"))]
         let deck_handles_cover = false;
-        let native_3d_active = self.is_native_3d_active();
-        let native_3d_element = if native_3d_active && stage_error.is_none() {
-            self.native_3d_engine.render_gpui_element(ObjectFit::Cover)
-        } else {
-            None
-        };
+        // On macOS, once `MacSceneDeck` is attached, its opaque hardware `coverLayer` handles
+        // cold-boot posters & loading cards seamlessly at `z = 10` — NEVER flashing GPUI's
+        // loading overlay on warm swipes or competing with `CAMetalLayer`.
         let show_cover_card = stage_error.is_some()
-            || (native_3d_active && native_3d_element.is_none())
-            || (!native_3d_active
-                && !deck_handles_cover
+            || (!deck_handles_cover
                 && (!has_ready_url || (!active_warm && self.state.stage_loading)));
         let download_hint = item
             .ui_plugin_app_id()
@@ -6477,7 +5919,7 @@ impl ScenesWorkspace {
         };
 
         #[cfg(target_os = "macos")]
-        let freeze_img = if self.is_stage_occluded() && !native_3d_active {
+        let freeze_img = if self.is_stage_occluded() {
             self.wkwebview_freeze_image.clone()
         } else {
             None
@@ -6508,13 +5950,9 @@ impl ScenesWorkspace {
                     canvas(
                         |bounds, _, _| bounds,
                         move |bounds, _, _, cx| {
-                            let w = f32::from(bounds.size.width);
                             let h = f32::from(bounds.size.height);
                             if h.is_finite() && h > 40.0 {
                                 entity_for_height.update(cx, |this, _| {
-                                    if w.is_finite() && w > 40.0 {
-                                        this.latest_stage_width_px = w;
-                                    }
                                     this.latest_stage_height_px = h;
                                 });
                             }
@@ -6524,105 +5962,21 @@ impl ScenesWorkspace {
                     .inset_0(),
                 )
             })
-            .when_some(native_3d_element, |el, native_el| {
-                el.child(
-                    div()
-                        .id("scenes-native-3d-stage")
-                        .absolute()
-                        .top(px(incoming_offset_y))
-                        .left_0()
-                        .w_full()
-                        .h_full()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                if this.is_stage_occluded() || !this.is_native_3d_active() {
-                                    return;
-                                }
-                                this.native_3d_pointer_dragging = true;
-                                this.state.interaction_mode = SceneInteractionMode::Explore;
-                                this.state.tour_state = TourPlaybackState::Interactive;
-                                this.native_3d_engine.handle_pointer_down(
-                                    f32::from(ev.position.x),
-                                    f32::from(ev.position.y),
-                                );
-                                window.focus(&this.focus_handle);
-                                this.pending_focus_claim = false;
-                                let (w, h) = this.resolved_native_3d_render_dims();
-                                let snap = this.native_3d_engine.tick_and_render(8, w, h);
-                                this.sync_native_3d_telemetry_to_state(&snap);
-                                this.ensure_native_3d_vsync_ticker(cx);
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                            if !this.native_3d_pointer_dragging || !this.is_native_3d_active() {
-                                return;
-                            }
-                            if ev.pressed_button != Some(MouseButton::Left) {
-                                this.native_3d_pointer_dragging = false;
-                                this.native_3d_engine.handle_pointer_up();
-                                return;
-                            }
-                            if this.native_3d_engine.handle_pointer_move(
-                                f32::from(ev.position.x),
-                                f32::from(ev.position.y),
-                            ) && !this.is_stage_occluded()
-                            {
-                                let (w, h) = this.resolved_native_3d_render_dims();
-                                let snap = this.native_3d_engine.tick_and_render(8, w, h);
-                                this.sync_native_3d_telemetry_to_state(&snap);
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseUpEvent, _, _| {
-                                if this.native_3d_pointer_dragging {
-                                    this.native_3d_pointer_dragging = false;
-                                    this.native_3d_engine.handle_pointer_up();
-                                }
-                            }),
-                        )
-                        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                            if this.is_stage_occluded()
-                                || !this.is_native_3d_active()
-                                || this.state.interaction_mode != SceneInteractionMode::Explore
-                            {
-                                return;
-                            }
-                            let dy = match ev.delta {
-                                ScrollDelta::Pixels(pt) => f32::from(pt.y),
-                                ScrollDelta::Lines(pt) => pt.y * 40.0,
-                            };
-                            this.native_3d_engine.handle_wheel_zoom(dy);
-                            let (w, h) = this.resolved_native_3d_render_dims();
-                            let snap = this.native_3d_engine.tick_and_render(8, w, h);
-                            this.sync_native_3d_telemetry_to_state(&snap);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(native_el),
-                )
+            .when(cfg!(not(target_os = "macos")) && stage_error.is_none(), |el| {
+                if let Some(ref cef_surf) = self.cef_surface {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(incoming_offset_y))
+                            .left_0()
+                            .w_full()
+                            .h_full()
+                            .child(cef_surf.clone()),
+                    )
+                } else {
+                    el
+                }
             })
-            .when(
-                cfg!(not(target_os = "macos")) && !native_3d_active && stage_error.is_none(),
-                |el| {
-                    if let Some(ref cef_surf) = self.cef_surface {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(incoming_offset_y))
-                                .left_0()
-                                .w_full()
-                                .h_full()
-                                .child(cef_surf.clone()),
-                        )
-                    } else {
-                        el
-                    }
-                },
-            )
             .when(show_cover_card, |el| {
                 el.child(
                     div()
@@ -6657,12 +6011,8 @@ impl ScenesWorkspace {
                                 #[cfg(target_os = "macos")]
                                 {
                                     let should_defer = entity_for_canvas.update(cx, |this, _| {
-                                        let w = f32::from(bounds.size.width);
                                         let h = f32::from(bounds.size.height);
                                         if h.is_finite() && h > 40.0 {
-                                            if w.is_finite() && w > 40.0 {
-                                                this.latest_stage_width_px = w;
-                                            }
                                             this.latest_stage_height_px = h;
                                         }
                                         let bounds_changed =
@@ -6737,20 +6087,8 @@ impl ScenesWorkspace {
 
 impl Render for ScenesWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.is_native_3d_active()
-            && self.pending_focus_claim
-            && !self.is_stage_occluded()
-            && self.state.active_input == SceneInputField::None
-            && self.state.stage_error.is_none()
-        {
-            if !self.focus_handle.is_focused(window) {
-                window.focus(&self.focus_handle);
-            }
-            self.pending_focus_claim = false;
-        }
         #[cfg(not(target_os = "macos"))]
-        if !self.is_native_3d_active()
-            && self.pending_focus_claim
+        if self.pending_focus_claim
             && !self.is_stage_occluded()
             && self.state.active_input == SceneInputField::None
             && self.state.stage_error.is_none()
@@ -6763,6 +6101,8 @@ impl Render for ScenesWorkspace {
                 self.pending_focus_claim = false;
             }
         }
+        #[cfg(target_os = "macos")]
+        let _ = window;
 
         let visible_arc = self.state.visible_items_arc();
         let visible_count = visible_arc.len();
@@ -6785,11 +6125,6 @@ impl Render for ScenesWorkspace {
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if this.handle_key_event(ev, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
-                if this.handle_key_up_event(ev, cx) {
                     cx.stop_propagation();
                 }
             }))

@@ -1492,99 +1492,39 @@ fn four_slot_directional_lookahead_40ms_warm_promotion_cascade_outgoing_freeze_a
 }
 
 #[test]
-fn native_3d_fbscene_auto_activation_coexists_with_4_slot_webgl2_deck_and_video_mode() {
-    use gpui_telegram_desktop::views::scenes_native::{
-        CameraKeyCommandOutcome, Native3DStageEngine, NativeCameraMode,
-    };
-    use gpui_telegram_proto::fabushi_scenes_contracts::CodeScenePlaybackMode;
-
-    // 1. Flagship `.fapp` (`io.fabushi.showcase.world-slices-xxl`) auto-detects as Native 3D `.fbscene`.
-    let world_slices = sample_ui_plugin_item(
-        "io.fabushi.showcase.world-slices-xxl",
-        "world-slices-xxl",
-        "World Slices XXL",
-        true,
-        Some(1),
-        InteractiveAssetKind::Scene3d,
-        None,
-    );
-    assert_eq!(
-        world_slices.native_3d_candidate_key().as_deref(),
-        Some("world-slices-xxl")
-    );
-    assert!(world_slices.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
-
-    // 2. General `.fapp` (`io.fabushi.showcase.custom-mini-game`) and `HostedUrl` web apps stay on
-    //    the 4-slot WebGL2 `MacSceneDeck` / `CefEngineSurface` pool (`native_3d_candidate_key == None`).
-    let general_fapp = sample_ui_plugin_item(
-        "io.fabushi.showcase.custom-mini-game",
-        "custom-mini-game",
-        "Custom Mini Game",
-        true,
-        Some(2),
-        InteractiveAssetKind::Game3d,
-        None,
-    );
-    assert!(general_fapp.native_3d_candidate_key().is_none());
-    assert!(!general_fapp.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
-
-    let mut hosted_variant = world_slices.clone();
-    if let ImmersiveItemPayload::UiPlugin {
-        ref mut distribution_kind,
-        ref mut launch_url,
-        ..
-    } = hosted_variant.payload
-    {
-        *distribution_kind = AppDistributionKind::HostedUrl;
-        *launch_url = Some("https://games.example.com/world".to_string());
+fn flagship_3d_worlds_use_authentic_live_webview_4_slot_deck_without_synthetic_hijack() {
+    let mut state = ScenesWorkspaceState::new();
+    let flagships = [
+        ("io.fabushi.showcase.world-slices-xxl", "world-slices-xxl"),
+        ("io.fabushi.showcase.world-slices-xl-gemini", "world-slices-xl-gemini"),
+        ("io.fabushi.showcase.world-slices-xl-sonnet", "world-slices-xl-sonnet"),
+        ("io.fabushi.showcase.time-slices-xl", "time-slices-xl"),
+        ("io.fabushi.showcase.spectrum-slices", "spectrum-slices"),
+    ];
+    let items: Vec<ImmersiveFeedItem> = flagships
+        .iter()
+        .enumerate()
+        .map(|(i, (app_id, slug))| {
+            sample_ui_plugin_item(
+                app_id,
+                slug,
+                slug,
+                true,
+                Some((i + 1) as u32),
+                InteractiveAssetKind::Scene3d,
+                None,
+            )
+        })
+        .collect();
+    state.set_ui_plugins(items);
+    assert_eq!(state.visible_count(), 5);
+    for (app_id, slug) in flagships {
+        assert!(state.focus_by_id_or_app_id(app_id));
+        let active = state.active_item().expect("active flagship 3D world");
+        assert!(
+            active.uses_live_webview(),
+            "flagship {slug} must render authentic Three.js/WebGL2 .fapp via live WebView deck"
+        );
+        assert_eq!(active.ui_plugin_app_id(), Some(app_id));
     }
-    assert!(hosted_variant.native_3d_candidate_key().is_none());
-    assert!(!hosted_variant.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
-
-    // 3. `CodeScene` with explicit `CodeScenePlaybackMode::Video` respects video preview toggle.
-    let mut cs = sample_bot_scene("cs-xxl", "world-slices-xxl", "World Slices Code Scene", 4001, 100);
-    cs.video_url = Some("https://cdn.example.com/world-slices-xxl.mp4".to_string());
-    let mut cs_state = ScenesWorkspaceState::new();
-    cs_state.merge_server_scenes(vec![cs]);
-    let cs_item = cs_state.active_item().expect("active code scene item");
-    assert_eq!(
-        cs_item.native_3d_candidate_key().as_deref(),
-        Some("world-slices-xxl")
-    );
-    assert!(cs_item.uses_native_3d_stage(CodeScenePlaybackMode::CodeScene));
-    assert!(!cs_item.uses_native_3d_stage(CodeScenePlaybackMode::Video));
-
-    // 4. End-to-end `Native3DStageEngine` activation -> Frame 1 render -> 6DoF `C`/`B`/`T` -> suspend
-    //    when swiping to `general_fapp`.
-    let mut engine = Native3DStageEngine::with_cache_store(None, None);
-    let cand = world_slices
-        .native_3d_candidate_key()
-        .expect("flagship key");
-    engine
-        .activate_flagship_card(&cand, 0, None)
-        .expect("activate flagship world-slices-xxl .fbscene");
-    let snap0 = engine.tick_and_render(60, 320, 180);
-    assert!(snap0.has_presentable_frame);
-    assert_eq!(snap0.camera_mode, NativeCameraMode::AutoTour);
-
-    // Mount bullet train (`C`), trigger Great-Turn (`B`), then resume Auto-Tour (`T`).
-    assert_eq!(
-        engine.handle_key_event("c", true, false),
-        CameraKeyCommandOutcome::ToggledAboardTrain(true)
-    );
-    assert_eq!(engine.camera_rig().mode(), NativeCameraMode::AboardBulletTrain);
-    assert_eq!(
-        engine.handle_key_event("b", true, false),
-        CameraKeyCommandOutcome::TriggeredGreatTurn
-    );
-    assert_eq!(
-        engine.handle_key_event("t", true, false),
-        CameraKeyCommandOutcome::ResumedAutoTour
-    );
-    assert_eq!(engine.camera_rig().mode(), NativeCameraMode::AutoTour);
-
-    // Millisecond 0 swipe away to `general_fapp`: `suspend()` cleanly halts Native 3D rig/twin.
-    engine.suspend();
-    assert_eq!(engine.camera_rig().mode(), NativeCameraMode::AutoTour);
 }
-

@@ -358,54 +358,6 @@ impl ImmersiveFeedItem {
         }
     }
 
-    /// Returns the canonical flagship `.fbscene` Native 3D world slug when this feed item has an
-    /// AOT-baked zero-WebView Native 3D scene (`world-slices-xxl`, `world-slices-xl*`,
-    /// `time-slices-xl`, `spectrum-slices`), or `None` for general `.fapp` / WebGL2 / hosted apps.
-    pub fn native_3d_candidate_key(&self) -> Option<String> {
-        let eligible = matches!(
-            &self.payload,
-            ImmersiveItemPayload::CodeScene(_)
-                | ImmersiveItemPayload::UiPlugin {
-                    distribution_kind: AppDistributionKind::FappBundle,
-                    ..
-                }
-                | ImmersiveItemPayload::Game {
-                    launch_url: None,
-                    ..
-                }
-        );
-        if !eligible {
-            return None;
-        }
-        if let Some(aid) = self.ui_plugin_app_id()
-            && crate::views::scenes_native::is_native_3d_scene_candidate(aid)
-        {
-            return Some(fabushi_harness::native_scene::canonical_flagship_slug(aid).to_string());
-        }
-        let slug = self.stage_slug();
-        if crate::views::scenes_native::is_native_3d_scene_candidate(&slug) {
-            return Some(fabushi_harness::native_scene::canonical_flagship_slug(&slug).to_string());
-        }
-        if crate::views::scenes_native::is_native_3d_scene_candidate(&self.id) {
-            return Some(
-                fabushi_harness::native_scene::canonical_flagship_slug(&self.id).to_string(),
-            );
-        }
-        None
-    }
-
-    /// Returns `true` when this item should auto-activate the Zero-WebView Native 3D `.fbscene`
-    /// stage (`Native3DStageEngine`) rather than a `WKWebView` / `CEF` WebGL2 slot.
-    pub fn uses_native_3d_stage(&self, playback_mode: CodeScenePlaybackMode) -> bool {
-        if let ImmersiveItemPayload::CodeScene(scene) = &self.payload
-            && playback_mode == CodeScenePlaybackMode::Video
-            && scene.video_url.is_some()
-        {
-            return false;
-        }
-        self.native_3d_candidate_key().is_some()
-    }
-
     /// Stable cache key used by `fabushi_harness::scenes::ScenePosterCache` to persist
     /// auto-captured first-frame JPEG posters across restarts.
     pub fn poster_cache_key(&self) -> String {

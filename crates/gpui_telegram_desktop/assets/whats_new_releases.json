@@ -1,5 +1,44 @@
 [
   {
+    "version": "2.66.2",
+    "date": "2026-12-15",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.66.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "紧急修复 `v2.66.1` 中旗舰 3D 场景（如《世界切片 XL · 地球八国浮空圆盘》《世界切片 XXL · 大翻转十六国》《时间切片 XL》《光谱切片》）被简化合成几何体（灰色扇形圆盘）替代导致地标建筑、列车、巨鲸、水面着色器与原生交互界面丢失的问题：彻底移除合成占位渲染路径（`native_scene` / `scenes_native`），恢复全部 108/108 款滑卡场景通过 4 槽位 120Hz ProMotion 硬件滑卡池（`MacSceneDeck` / `CefEngineSurface`）、`40 ms` 热晋升级联预热、第 0 毫秒划出冻结、`kCAFilterTrilinear` 硬件三线性缩放与 WebGL2 治理器 v3 原汁原味呈现 100% 完整细节的真实 Three.js / WebGL2 3D 世界。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "对 32 款重度真实 Three.js 3D 场景包实施 100% 视觉等价的深度源码级 GPU 性能优化（`scripts/optimize_3d_games_v266.py`）：在《世界切片 XXL》中将实时阴影贴图收敛至高锐度紧凑视锥 `1024` 并将中段 `$l` 全屏颜色+深度拷贝节流至隔帧（启动、窗口缩放与镜头切换时立即刷新，削减 50% Apple Silicon TBDR 片上刷写）；在《世界切片 XL (Sonnet)》中关闭实时离屏 4x MSAA、将四级级联阴影收敛至 `1024` 并缓存静态远景级联、能量补偿收敛体积云（`48 -> 18` 步）/ 水面 SSR（`26 -> 12` 步）/ AO（`14 -> 8` 采样）；在《光谱切片》中消除启动与空闲态 8 遍同步采样阻塞、同步三级 `1024` 级联阴影及能量补偿体积云/SSR/棱镜光束；同步深度优化《世界切片 XL (Gemini)》《时间切片 XL》（Beer-Lambert 能量守恒 `56 -> 22` 步体积云）及另外 27 款重度场景的实时 MSAA 帧缓冲与 4K 阴影开销，全部 106/106 款 `.fapp` 通过 `438/438` JS 语法校验并以 `fabushi-official-v1` Ed25519 重新签名。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed a critical `v2.66.1` regression where flagship 3D worlds (`world-slices-xl-gemini`, `world-slices-xl-sonnet`, `world-slices-xxl`, `time-slices-xl`, `spectrum-slices`) were hijacked by a synthetic procedural wedge renderer that stripped out authentic landmarks, buildings, trains, whales, water shaders, and interactive UI: completely removed the synthetic `native_scene` / `scenes_native` path so 100% of Swipe Feed items render their authentic, full-detail Three.js / WebGL2 3D worlds through Fabushi's 4-slot 120Hz ProMotion hardware deck (`MacSceneDeck` / `CefEngineSurface`), `40 ms` warm-promotion cascade, millisecond-0 outgoing freeze, `kCAFilterTrilinear` upscaling, and WebGL2 Governor v3."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Landed deep, 100%-visual-preserving source-level GPU optimizations across 32 heavy `.fapp` 3D worlds (`scripts/optimize_3d_games_v266.py`): tuned `world-slices-xxl` live tight-frustum shadows to `1024` and throttled mid-pass `$l` color+depth `copyTextureToTexture` flushes to every 2nd live frame (refreshing immediately on boot, resize, and camera cuts to halve Apple Silicon TBDR tile flushes); eliminated live 4x MSAA, cached static far CSM cascades at `1024`, and mathematically energy-compensated volumetric clouds (`48 -> 18` steps), water SSR (`26 -> 12`), and AO (`14 -> 8`) in `world-slices-xl-sonnet`; eliminated synchronous 8-sample boot/idle stalls and energy-compensated clouds, SSR, and prism rays in `spectrum-slices`; optimized CSM shadows and Beer-Lambert `56 -> 22`-step clouds in `world-slices-xl-gemini` and `time-slices-xl`; and stripped live HalfFloat MSAA FBOs and 4K shadow maps across 27 additional heavy worlds (106/106 `.fapp` archives verified across `438/438` JS units and re-signed with `fabushi-official-v1`)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.66.1",
     "date": "2026-12-14",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.66.1",

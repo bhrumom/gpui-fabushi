@@ -1479,6 +1479,217 @@ impl SandboxStreamAttachmentDto {
     }
 }
 
+// ============================================================================
+// Fabushi Computer-Use 3.0 Fusion Wire Contracts
+// ============================================================================
+
+/// Execution mode governing how Fabushi interacts with the host desktop or target app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CuaInteractionModeDto {
+    /// Plans commands and verifies targeting without synthesizing OS input.
+    #[default]
+    #[serde(alias = "dry-run")]
+    DryRun,
+    /// Acts inside a target app via AX/UIA/AT-SPI or PID-scoped events without moving the user's pointer.
+    Background,
+    /// Real foreground HID mouse & keyboard control; requires explicit `drive_consent`.
+    Drive,
+    /// Teaching & screen-annotation mode only; never synthesizes OS input.
+    Guide,
+}
+
+impl CuaInteractionModeDto {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DryRun => "dry_run",
+            Self::Background => "background",
+            Self::Drive => "drive",
+            Self::Guide => "guide",
+        }
+    }
+}
+
+/// Capture privacy scope negotiated for a Fabushi Computer-Use session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum CapturePrivacyScopeDto {
+    /// Full-display capture (excluding Fabushi's own protected windows).
+    #[default]
+    Screen,
+    /// Private single-application capture bound to process identity (`pid` + `process_start_time_us`).
+    #[serde(alias = "app-private")]
+    AppPrivate {
+        #[serde(default)]
+        pid: u32,
+        #[serde(default)]
+        process_start_time_us: u64,
+        #[serde(default)]
+        app_name: String,
+    },
+}
+
+/// Pointer movement tolerance preset governing automatic human-priority yield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerToleranceDto {
+    /// 2 pointer moves within 250ms.
+    Sensitive,
+    /// 3 pointer moves within 250ms (default).
+    #[default]
+    Standard,
+    /// 3 pointer moves within 500ms and >= 48pt straight-line displacement (assistive pointers).
+    Assistive,
+}
+
+impl PointerToleranceDto {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sensitive => "sensitive",
+            Self::Standard => "standard",
+            Self::Assistive => "assistive",
+        }
+    }
+}
+
+/// Active Fabushi screen overlay annotation or Markdown answer card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaDrawItemDto {
+    pub id: String,
+    pub verb: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub color_hex: String,
+    pub keep: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_index: Option<u32>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub brand_header: String,
+    pub brand_mark: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Six-Clock latency waterfall breakdown for a single Fabushi Computer-Use command (milliseconds).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaSixClocksDto {
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_response_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_wait_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<f64>,
+}
+
+/// Per-vendor screen-sharing disclosure status & explicit user consent record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaVendorDisclosureDto {
+    pub vendor: String,
+    pub consented: bool,
+    pub status_label: String,
+}
+
+/// Synchronized Fabushi Computer-Use 3.0 session state snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaFusionStateDto {
+    pub session_id: String,
+    pub mode: CuaInteractionModeDto,
+    pub drive_consent: bool,
+    pub capture_scope: CapturePrivacyScopeDto,
+    pub pointer_tolerance: PointerToleranceDto,
+    pub draw_visible: bool,
+    pub consented_vendors: Vec<String>,
+    pub active_drawings: Vec<CuaDrawItemDto>,
+    pub recent_clocks: Vec<CuaSixClocksDto>,
+    pub private_guard_tripped: bool,
+    pub repeat_strikes: u32,
+}
+
+/// Request updating mode, consent, capture scope, pointer tolerance, draw visibility, or vendor disclosure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaModeUpdateRequestDto {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CuaInteractionModeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_scope: Option<CapturePrivacyScopeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_tolerance: Option<PointerToleranceDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draw_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_disclosure_grant: Option<CuaVendorDisclosureDto>,
+}
+
+/// Request applying or clearing a Fabushi Guide / Draw overlay command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaDrawRequestDto {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draw_visible: Option<bool>,
+}
+
+/// Request evaluating a zero-model deterministic instant command against the active session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaInstantRequestDto {
+    pub session_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_height: Option<u32>,
+}
+
+/// Response from evaluating a zero-model deterministic instant command through safety & mode preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CuaInstantResponseDto {
+    pub matched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<String>,
+    #[serde(default)]
+    pub requires_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2361,5 +2572,156 @@ mod tests {
                 "unexpected loopback check result for {endpoint}"
             );
         }
+    }
+
+    #[test]
+    fn cua_fusion_v3_dtos_roundtrip_and_backwards_compatible_defaults() {
+        assert_eq!(CuaInteractionModeDto::DryRun.as_str(), "dry_run");
+        assert_eq!(CuaInteractionModeDto::Background.as_str(), "background");
+        assert_eq!(CuaInteractionModeDto::Drive.as_str(), "drive");
+        assert_eq!(CuaInteractionModeDto::Guide.as_str(), "guide");
+        assert_eq!(PointerToleranceDto::Sensitive.as_str(), "sensitive");
+        assert_eq!(PointerToleranceDto::Standard.as_str(), "standard");
+        assert_eq!(PointerToleranceDto::Assistive.as_str(), "assistive");
+
+        // Kebab-case wire aliases deserialize identically to snake_case.
+        let kebab_mode: CuaInteractionModeDto =
+            serde_json::from_str(r#""dry-run""#).expect("kebab-case dry-run mode");
+        assert_eq!(kebab_mode, CuaInteractionModeDto::DryRun);
+        let kebab_scope: CapturePrivacyScopeDto = serde_json::from_str(
+            r#"{"scope":"app-private","pid":4242,"process_start_time_us":999999,"app_name":"Notes"}"#,
+        )
+        .expect("kebab-case app-private scope");
+        assert_eq!(
+            kebab_scope,
+            CapturePrivacyScopeDto::AppPrivate {
+                pid: 4242,
+                process_start_time_us: 999_999,
+                app_name: "Notes".to_string(),
+            }
+        );
+
+        let state = CuaFusionStateDto {
+            session_id: "sess-fusion-1".to_string(),
+            mode: CuaInteractionModeDto::Guide,
+            drive_consent: false,
+            capture_scope: kebab_scope,
+            pointer_tolerance: PointerToleranceDto::Assistive,
+            draw_visible: true,
+            consented_vendors: vec!["OpenAI".to_string(), "Anthropic".to_string()],
+            active_drawings: vec![CuaDrawItemDto {
+                id: "step-1".to_string(),
+                verb: "arrow".to_string(),
+                label: Some("Click Settings".to_string()),
+                text: None,
+                color_hex: "#FF9500FF".to_string(),
+                keep: true,
+                element_index: Some(12),
+                x: 120.0,
+                y: 80.0,
+                width: 140.0,
+                height: 36.0,
+                brand_header: "Fabushi".to_string(),
+                brand_mark: "F".to_string(),
+                expires_at_ms: None,
+            }],
+            recent_clocks: vec![CuaSixClocksDto {
+                turn_id: "c_000000000001".to_string(),
+                observation_ms: Some(14.5),
+                transport_ms: Some(42.0),
+                inference_ms: Some(310.0),
+                line_ms: Some(18.0),
+                dispatch_ms: Some(7.5),
+                app_response_ms: Some(95.0),
+                feedback_ms: Some(12.0),
+                confirm_wait_ms: Some(0.0),
+                total_ms: Some(392.0),
+            }],
+            private_guard_tripped: false,
+            repeat_strikes: 1,
+        };
+        let parsed_state: CuaFusionStateDto = serde_json::from_str(
+            &serde_json::to_string(&state).expect("serialize CuaFusionStateDto"),
+        )
+        .expect("deserialize CuaFusionStateDto");
+        assert_eq!(parsed_state, state);
+
+        let mode_req = CuaModeUpdateRequestDto {
+            session_id: "sess-fusion-1".to_string(),
+            mode: Some(CuaInteractionModeDto::Background),
+            drive_consent: Some(false),
+            capture_scope: Some(CapturePrivacyScopeDto::Screen),
+            pointer_tolerance: Some(PointerToleranceDto::Sensitive),
+            draw_visible: Some(false),
+            vendor_disclosure_grant: Some(CuaVendorDisclosureDto {
+                vendor: "Anthropic".to_string(),
+                consented: true,
+                status_label: "Shared with Anthropic when you ask".to_string(),
+            }),
+        };
+        let parsed_mode_req: CuaModeUpdateRequestDto = serde_json::from_str(
+            &serde_json::to_string(&mode_req).expect("serialize CuaModeUpdateRequestDto"),
+        )
+        .expect("deserialize CuaModeUpdateRequestDto");
+        assert_eq!(parsed_mode_req, mode_req);
+
+        let draw_req = CuaDrawRequestDto {
+            session_id: "sess-fusion-1".to_string(),
+            line: Some(r#"box #12 "Confirm" color=orange keep"#.to_string()),
+            clear: false,
+            draw_visible: Some(true),
+        };
+        let parsed_draw_req: CuaDrawRequestDto = serde_json::from_str(
+            &serde_json::to_string(&draw_req).expect("serialize CuaDrawRequestDto"),
+        )
+        .expect("deserialize CuaDrawRequestDto");
+        assert_eq!(parsed_draw_req, draw_req);
+
+        let instant_req = CuaInstantRequestDto {
+            session_id: "sess-fusion-1".to_string(),
+            text: "scroll down half page".to_string(),
+            pointer_x: Some(640.0),
+            pointer_y: Some(400.0),
+            frame_width: Some(1280),
+            frame_height: Some(800),
+        };
+        let parsed_instant_req: CuaInstantRequestDto = serde_json::from_str(
+            &serde_json::to_string(&instant_req).expect("serialize CuaInstantRequestDto"),
+        )
+        .expect("deserialize CuaInstantRequestDto");
+        assert_eq!(parsed_instant_req, instant_req);
+
+        let instant_resp = CuaInstantResponseDto {
+            matched: true,
+            action_summary: Some("scroll 640 400 0 680".to_string()),
+            verb: Some("scroll".to_string()),
+            requires_confirmation: false,
+            refused_reason: None,
+        };
+        let parsed_instant_resp: CuaInstantResponseDto = serde_json::from_str(
+            &serde_json::to_string(&instant_resp).expect("serialize CuaInstantResponseDto"),
+        )
+        .expect("deserialize CuaInstantResponseDto");
+        assert_eq!(parsed_instant_resp, instant_resp);
+
+        // Sparse / legacy JSON payloads deserialize cleanly via #[serde(default)].
+        let legacy_state: CuaFusionStateDto =
+            serde_json::from_str(r#"{"session_id":"legacy-1"}"#).expect("legacy CuaFusionStateDto");
+        assert_eq!(legacy_state.session_id, "legacy-1");
+        assert_eq!(legacy_state.mode, CuaInteractionModeDto::DryRun);
+        assert_eq!(legacy_state.capture_scope, CapturePrivacyScopeDto::Screen);
+        assert_eq!(legacy_state.pointer_tolerance, PointerToleranceDto::Standard);
+        assert!(!legacy_state.drive_consent);
+        assert!(legacy_state.active_drawings.is_empty());
+
+        let legacy_mode_req: CuaModeUpdateRequestDto =
+            serde_json::from_str("{}").expect("empty CuaModeUpdateRequestDto");
+        assert!(legacy_mode_req.mode.is_none());
+        let legacy_draw_req: CuaDrawRequestDto =
+            serde_json::from_str("{}").expect("empty CuaDrawRequestDto");
+        assert!(!legacy_draw_req.clear);
+        let legacy_instant_resp: CuaInstantResponseDto =
+            serde_json::from_str("{}").expect("empty CuaInstantResponseDto");
+        assert!(!legacy_instant_resp.matched);
     }
 }

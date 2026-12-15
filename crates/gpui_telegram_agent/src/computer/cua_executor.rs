@@ -1,9 +1,14 @@
 use std::collections::BTreeMap;
 
 use fabushi_harness::computer_use::{
-    ComputerPolicyDecision, CuaToolActionClass, DEFAULT_GUESTD_PORT, LiveComputerUseCoordinator,
-    LocalSandboxManager, LocalSandboxSpec, SandboxGuestBootstrapConfig, SandboxRuntimeKind,
-    TeleportManifestProposalRequest, classify_computer_tool, trajectory_summary_json,
+    CapturePrivacyScope, ComputerPolicyDecision, CuaClockSample, CuaFusionPreflightDecision,
+    CuaFusionSessionSnapshot, CuaInteractionMode, CuaToolActionClass, DEFAULT_GUESTD_PORT,
+    DRAW_MAX_KEPT, DRAW_MAX_ON_SCREEN, DRAW_VISIBLE_PROMPT_NOTE, DrawBoardItem, DrawOptions,
+    DrawSpec, DrawVerb, HostOs, InstantCommandPlan, InstantFrameSize, InstantIntentKind,
+    InstantPointer, LiveComputerUseCoordinator, LocalSandboxManager, LocalSandboxSpec, Rect2D,
+    RepeatBreakerOutcome, SandboxGuestBootstrapConfig, SandboxRuntimeKind,
+    TeleportManifestProposalRequest, classify_computer_tool, clean_voice_transcript,
+    is_stop_phrase, sanitize_computer_tool_args, trajectory_summary_json,
 };
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
@@ -114,6 +119,60 @@ pub fn parse_structured_cua_refusal(raw_error: &str) -> Option<StructuredCuaRefu
                 "unsupported_delivery",
                 Some("foreground"),
                 "Requested delivery mode is unsupported for this target scope. For window actions, use `target={\"kind\":\"window\",\"pid\":...,\"window_id\":...}` with `delivery=\"auto\"` or `\"background\"`, or escalate a single action to `delivery=\"foreground\"` (auto-restores focus/cursor).",
+            )
+        } else if lower.contains("guide_mode_read_only") {
+            (
+                "guide_mode_read_only",
+                None,
+                "Fabushi Guide mode is annotation-only and never synthesizes OS input. Use `computer_annotate` to highlight controls, draw arrows/steps, or display an `answer` card instead.",
+            )
+        } else if lower.contains("background_global_shortcut") {
+            (
+                "background_global_shortcut",
+                None,
+                "OS-global launcher/switcher shortcuts cannot run in Background mode and abort the remainder of the turn so follow-up typing never lands in the wrong window. Use `computer_launch_app` or explicit window targeting instead.",
+            )
+        } else if lower.contains("drive_consent_required") || lower.contains("drive_consent_forbidden_from_llm") {
+            (
+                "drive_consent_required",
+                None,
+                "Drive mode requires explicit user consent granted in Fabushi Desktop UI; LLM tool calls can never self-grant `drive_consent`. Stay in `background`, `dry_run`, or `guide` mode or ask the user to enable Drive mode.",
+            )
+        } else if lower.contains("stale_target") || lower.contains("fresh_frame_required") {
+            (
+                "stale_target",
+                None,
+                "The target UI region changed or a fresh post-stop frame is required before acting. Re-observe with `computer_window_state` before retrying.",
+            )
+        } else if lower.contains("private_frame_guard_tripped") {
+            (
+                "private_frame_guard_tripped",
+                None,
+                "Fabushi Private Mode frame guard tripped due to a process change or outside-window pixel leak. Ask the user to re-bind the target app before continuing.",
+            )
+        } else if lower.contains("draw_secure_field") {
+            (
+                "draw_secure_field",
+                None,
+                "Fabushi never draws over password or secure input fields. Move the annotation away from the password field or explain in text.",
+            )
+        } else if lower.contains("draw_paused") {
+            (
+                "draw_paused",
+                None,
+                "Screen drawings are paused by the user. Continue with plain text explanations instead of calling `computer_annotate`.",
+            )
+        } else if lower.contains("draw_limit") {
+            (
+                "draw_limit",
+                None,
+                "Overlay drawing budget reached for this turn or kept-slot limit. Call `computer_annotate(command=\"clear\")` or erase stale `@id` items first.",
+            )
+        } else if lower.contains("repeat_stuck") || lower.contains("[stuck]") {
+            (
+                "stuck",
+                None,
+                "The same mutating action repeated without changing the screen. Re-observe via `computer_window_state` and choose a different element or strategy.",
             )
         } else {
             return None;
@@ -1475,6 +1534,549 @@ impl CuaExecutor {
             "trajectories": summaries,
         }))
     }
+
+    /// Runs Fabushi CUA 3.0 fusion preflight checks through [`LiveComputerUseCoordinator::fusion`]:
+    /// Guide mode allowlist, Background OS-global shortcut abort, post-stop `FreshFrameBarrier`,
+    /// localized `FrameHistory` staleness, deterministic 11-language safety floor (combining
+    /// explicit target label AND smallest AX element under click point), and optional
+    /// screen-change-aware repeat breaking (`WarnRepeat` on 2nd strike, `stuck` refusal on 3rd).
+    pub fn fusion_preflight_tool_call(
+        coordinator: &LiveComputerUseCoordinator,
+        input: FusionPreflightInput<'_>,
+    ) -> FusionPreflightOutcome {
+        let fusion = coordinator.fusion();
+        let decision = match input.os.as_ref() {
+            Some(os) => fusion.preflight_action_for_os(
+                input.session_id,
+                os,
+                input.tool_name,
+                input.verb,
+                input.text_payload,
+                input.shortcut,
+                input.target_point,
+                input.target_element_label,
+                input.llm_risk_score,
+                input.now_ms,
+            ),
+            None => fusion.preflight_action(
+                input.session_id,
+                input.tool_name,
+                input.verb,
+                input.text_payload,
+                input.shortcut,
+                input.target_point,
+                input.target_element_label,
+                input.llm_risk_score,
+                input.now_ms,
+            ),
+        };
+
+        if !matches!(decision, CuaFusionPreflightDecision::Allow) {
+            return FusionPreflightOutcome {
+                decision,
+                repeat_outcome: None,
+                warning: None,
+            };
+        }
+
+        if let (Some(sig), Some(ring_changes)) = (input.action_signature, input.ring_changes) {
+            let repeat = fusion.record_mutating_turn_signature(input.session_id, sig, ring_changes);
+            match repeat {
+                RepeatBreakerOutcome::Proceed => FusionPreflightOutcome {
+                    decision,
+                    repeat_outcome: Some(repeat),
+                    warning: None,
+                },
+                RepeatBreakerOutcome::WarnRepeat { streak } => FusionPreflightOutcome {
+                    decision,
+                    repeat_outcome: Some(repeat),
+                    warning: Some(format!(
+                        "repeat_warning: identical mutating action repeated {streak} times without screen change; re-observe if the next step has no effect"
+                    )),
+                },
+                RepeatBreakerOutcome::Stuck { streak } => FusionPreflightOutcome {
+                    decision: CuaFusionPreflightDecision::Refuse {
+                        code: "stuck".to_string(),
+                        message: format!(
+                            "[stuck] repeat_stuck: identical mutating action repeated {streak} times without any screen change; re-observe via computer_window_state before retrying"
+                        ),
+                        abort_turn: true,
+                    },
+                    repeat_outcome: Some(repeat),
+                    warning: None,
+                },
+            }
+        } else {
+            FusionPreflightOutcome {
+                decision,
+                repeat_outcome: None,
+                warning: None,
+            }
+        }
+    }
+
+    /// Validates and applies a Fabushi Guide/Overlay annotation or Markdown `answer` card through
+    /// [`LiveComputerUseCoordinator::fusion`]. Returns a soft structured refusal (including
+    /// remaining budget counts) on `DrawError` without aborting the active task.
+    pub fn fusion_execute_annotate(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        raw_args: &Value,
+        now_ms: u64,
+    ) -> FusionAnnotateResult {
+        let (sanitized, _) = sanitize_computer_tool_args(raw_args);
+        let fusion = coordinator.fusion();
+        let secure_rects = parse_secure_field_rects(&sanitized);
+
+        if sanitized.get("clear").and_then(Value::as_bool) == Some(true) {
+            fusion.clear_drawings(session_id);
+            let snap = fusion.mode_snapshot(session_id);
+            return FusionAnnotateResult {
+                ok: true,
+                item: None,
+                cleared: true,
+                active_draw_count: snap.active_draw_count,
+                kept_draw_count: snap.kept_draw_count,
+                remaining_kept_slots: DRAW_MAX_KEPT.saturating_sub(snap.kept_draw_count),
+                remaining_on_screen_slots: DRAW_MAX_ON_SCREEN.saturating_sub(snap.active_draw_count),
+                refusal_code: None,
+                refusal_message: None,
+                draw_visible_note: snap.draw_visible.then(|| DRAW_VISIBLE_PROMPT_NOTE.to_string()),
+            };
+        }
+
+        let outcome = if let Some(cmd_line) = sanitized
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fusion.apply_draw_line(session_id, cmd_line, &secure_rects, now_ms)
+        } else {
+            match build_draw_spec_from_structured_args(&sanitized) {
+                Ok(spec) => fusion.apply_draw_spec(session_id, spec, &secure_rects, now_ms),
+                Err(err) => Err(err),
+            }
+        };
+
+        let snap = fusion.mode_snapshot(session_id);
+        match outcome {
+            Ok(item) => {
+                let cleared = item.spec.verb == DrawVerb::Clear;
+                FusionAnnotateResult {
+                    ok: true,
+                    item: Some(item),
+                    cleared,
+                    active_draw_count: snap.active_draw_count,
+                    kept_draw_count: snap.kept_draw_count,
+                    remaining_kept_slots: DRAW_MAX_KEPT.saturating_sub(snap.kept_draw_count),
+                    remaining_on_screen_slots: DRAW_MAX_ON_SCREEN
+                        .saturating_sub(snap.active_draw_count),
+                    refusal_code: None,
+                    refusal_message: None,
+                    draw_visible_note: snap
+                        .draw_visible
+                        .then(|| DRAW_VISIBLE_PROMPT_NOTE.to_string()),
+                }
+            }
+            Err(err) => FusionAnnotateResult {
+                ok: false,
+                item: None,
+                cleared: false,
+                active_draw_count: snap.active_draw_count,
+                kept_draw_count: snap.kept_draw_count,
+                remaining_kept_slots: DRAW_MAX_KEPT.saturating_sub(snap.kept_draw_count),
+                remaining_on_screen_slots: DRAW_MAX_ON_SCREEN.saturating_sub(snap.active_draw_count),
+                refusal_code: Some(err.error_code().to_string()),
+                refusal_message: Some(err.to_string()),
+                draw_visible_note: snap.draw_visible.then(|| DRAW_VISIBLE_PROMPT_NOTE.to_string()),
+            },
+        }
+    }
+
+    /// Runs the zero-model deterministic instant command parser and 12-language stop detector, then
+    /// validates any matched plan through the active interaction mode and deterministic safety floor.
+    pub fn fusion_try_instant(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        raw_text: &str,
+        os: Option<&str>,
+        pointer: Option<InstantPointer>,
+        frame: InstantFrameSize,
+        now_ms: u64,
+    ) -> FusionInstantResult {
+        let fusion = coordinator.fusion();
+        let cleaned = clean_voice_transcript(raw_text);
+        let snap = fusion.mode_snapshot(session_id);
+        if is_stop_phrase(&cleaned) {
+            fusion.mark_session_stopped(session_id, now_ms);
+            return FusionInstantResult {
+                stop_requested: true,
+                cleaned_text: cleaned,
+                matched: true,
+                plan: None,
+                preflight: None,
+                mode: snap.mode,
+            };
+        }
+
+        let os_str = os.unwrap_or("");
+        let Some(plan) =
+            fusion.try_instant_command(session_id, &cleaned, os_str, pointer, frame, now_ms)
+        else {
+            return FusionInstantResult {
+                stop_requested: false,
+                cleaned_text: cleaned,
+                matched: false,
+                plan: None,
+                preflight: None,
+                mode: snap.mode,
+            };
+        };
+
+        let (verb, text_payload, shortcut) = match &plan.kind {
+            InstantIntentKind::Scroll { .. } | InstantIntentKind::RepeatScroll { .. } => {
+                ("scroll", None, None)
+            }
+            InstantIntentKind::Press { keys } => ("press", None, Some(keys.join("+"))),
+            InstantIntentKind::Click { .. } => ("click", None, None),
+            InstantIntentKind::Type { text } => ("type", Some(text.as_str()), None),
+            InstantIntentKind::Open { target } => ("open", Some(target.as_str()), None),
+        };
+        let target_point = pointer.map(|p| (f64::from(p.x), f64::from(p.y)));
+        let host_os = os.map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "macos" | "darwin" | "mac" => HostOs::MacOs,
+            "windows" | "win32" | "win" => HostOs::Windows,
+            "linux" => HostOs::Linux,
+            "" => HostOs::current(),
+            other => HostOs::Other(other.to_string()),
+        });
+        let outcome = Self::fusion_preflight_tool_call(
+            coordinator,
+            FusionPreflightInput {
+                session_id,
+                tool_name: "computer_instant",
+                verb: Some(verb),
+                text_payload,
+                shortcut: shortcut.as_deref(),
+                target_point,
+                target_element_label: None,
+                llm_risk_score: None,
+                action_signature: None,
+                ring_changes: None,
+                now_ms,
+                os: host_os,
+            },
+        );
+        FusionInstantResult {
+            stop_requested: false,
+            cleaned_text: cleaned,
+            matched: true,
+            plan: Some(plan),
+            preflight: Some(outcome.decision),
+            mode: snap.mode,
+        }
+    }
+
+    /// Inspects or updates the session's Fabushi CUA 3.0 interaction mode (`dry_run`, `background`,
+    /// `guide`) or `draw_visible` flag.
+    ///
+    /// **STRICT SECURITY INVARIANT**: LLM tool calls MUST NEVER self-grant `drive_consent` or
+    /// `vendor_disclosure`. Requesting `drive` without prior host consent fails closed with
+    /// `[drive_consent_required]`.
+    pub fn fusion_update_mode(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        raw_args: &Value,
+    ) -> Result<CuaFusionSessionSnapshot> {
+        if let Some(obj) = raw_args.as_object() {
+            for key in obj.keys() {
+                let norm: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if norm == "driveconsent" {
+                    return Err(TelegramError::PermissionDenied(
+                        "[drive_consent_forbidden_from_llm] LLM tool calls cannot grant or modify `drive_consent`; the user must explicitly enable Drive mode in Fabushi Desktop UI"
+                            .into(),
+                    ));
+                }
+                if norm.contains("vendordisclosure") {
+                    return Err(TelegramError::PermissionDenied(
+                        "[vendor_disclosure_forbidden_from_llm] LLM tool calls cannot grant or modify `vendor_disclosure`; the user must accept vendor disclosure in Fabushi Desktop UI"
+                            .into(),
+                    ));
+                }
+            }
+        }
+
+        let (sanitized, _) = sanitize_computer_tool_args(raw_args);
+        let fusion = coordinator.fusion();
+
+        if let Some(draw_visible) = sanitized.get("draw_visible").and_then(Value::as_bool) {
+            fusion.set_draw_visible(session_id, draw_visible);
+        }
+
+        let action = sanitized
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("inspect")
+            .trim()
+            .to_ascii_lowercase();
+        let requested_mode_raw = sanitized
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requested_scope: Option<CapturePrivacyScope> = match sanitized.get("capture_scope") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value::<CapturePrivacyScope>(v.clone()).map_err(|e| {
+                    TelegramError::Validation(format!("Invalid capture_scope: {e}"))
+                })?,
+            ),
+        };
+
+        if action == "set_mode" || requested_mode_raw.is_some() || requested_scope.is_some() {
+            let current = fusion.mode_snapshot(session_id);
+            let target_mode = match requested_mode_raw {
+                Some(raw) => CuaInteractionMode::parse_str(raw).ok_or_else(|| {
+                    TelegramError::Validation(format!(
+                        "Unknown CUA mode '{raw}' (expected dry_run|background|drive|guide)"
+                    ))
+                })?,
+                None => current.mode,
+            };
+            if target_mode == CuaInteractionMode::Drive && !current.drive_consent {
+                return Err(TelegramError::PermissionDenied(
+                    "[drive_consent_required] Cannot switch to Drive mode without prior explicit host user consent"
+                        .into(),
+                ));
+            }
+            return fusion
+                .set_mode(session_id, target_mode, None, requested_scope)
+                .map_err(|e| TelegramError::PermissionDenied(e.to_string()));
+        }
+
+        Ok(fusion.mode_snapshot(session_id))
+    }
+
+    /// Records a Six-Clock latency sample for `session_id`.
+    pub fn fusion_record_clocks(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        sample: CuaClockSample,
+    ) {
+        coordinator.fusion().record_clock_sample(session_id, sample);
+    }
+
+    /// Returns the complete serializable CUA 3.0 fusion state snapshot (plus optional recent
+    /// Six-Clock samples) for `session_id`.
+    pub fn fusion_state_snapshot(
+        coordinator: &LiveComputerUseCoordinator,
+        session_id: &str,
+        include_clocks: bool,
+    ) -> Value {
+        let fusion = coordinator.fusion();
+        let snap = fusion.mode_snapshot(session_id);
+        let mut payload = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+        if include_clocks {
+            let clocks: Vec<Value> = fusion
+                .clock_history(session_id)
+                .into_iter()
+                .map(|s| serde_json::to_value(s.clocks()).unwrap_or(Value::Null))
+                .collect();
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("recent_clocks".into(), Value::Array(clocks));
+            }
+        }
+        payload
+    }
+}
+
+/// Inputs to [`CuaExecutor::fusion_preflight_tool_call`].
+#[derive(Debug, Clone)]
+pub struct FusionPreflightInput<'a> {
+    pub session_id: &'a str,
+    pub tool_name: &'a str,
+    pub verb: Option<&'a str>,
+    pub text_payload: Option<&'a str>,
+    pub shortcut: Option<&'a str>,
+    pub target_point: Option<(f64, f64)>,
+    pub target_element_label: Option<&'a str>,
+    pub llm_risk_score: Option<f32>,
+    pub action_signature: Option<&'a str>,
+    pub ring_changes: Option<u64>,
+    pub now_ms: u64,
+    pub os: Option<HostOs>,
+}
+
+/// Combined preflight decision and repeat-breaker verdict returned by
+/// [`CuaExecutor::fusion_preflight_tool_call`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FusionPreflightOutcome {
+    pub decision: CuaFusionPreflightDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_outcome: Option<RepeatBreakerOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Structured result of [`CuaExecutor::fusion_execute_annotate`] (soft refusals never abort tasks).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FusionAnnotateResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<DrawBoardItem>,
+    pub cleared: bool,
+    pub active_draw_count: usize,
+    pub kept_draw_count: usize,
+    pub remaining_kept_slots: usize,
+    pub remaining_on_screen_slots: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draw_visible_note: Option<String>,
+}
+
+/// Structured result of [`CuaExecutor::fusion_try_instant`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FusionInstantResult {
+    pub stop_requested: bool,
+    pub cleaned_text: String,
+    pub matched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<InstantCommandPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<CuaFusionPreflightDecision>,
+    pub mode: CuaInteractionMode,
+}
+
+fn parse_secure_field_rects(args: &Value) -> Vec<Rect2D> {
+    args.get("secure_field_rects")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let coords = item.as_array()?;
+                    if coords.len() != 4 {
+                        return None;
+                    }
+                    Some(Rect2D::new(
+                        coords[0].as_f64()?,
+                        coords[1].as_f64()?,
+                        coords[2].as_f64()?,
+                        coords[3].as_f64()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_draw_spec_from_structured_args(
+    args: &Value,
+) -> std::result::Result<DrawSpec, fabushi_harness::computer_use::DrawError> {
+    let raw_verb = args
+        .get("verb")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            fabushi_harness::computer_use::DrawError::Parse(
+                "computer_annotate requires `command`, `clear: true`, or `verb`".into(),
+            )
+        })?;
+    let verb = DrawVerb::from_verb_or_alias(raw_verb).ok_or_else(|| {
+        fabushi_harness::computer_use::DrawError::Parse(format!(
+            "unknown draw verb `{raw_verb}`"
+        ))
+    })?;
+    let element = args
+        .get("element_index")
+        .or_else(|| args.get("element"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let step = args
+        .get("step")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let text = args
+        .get("text")
+        .or_else(|| args.get("label"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let mut nums = Vec::new();
+    let i_arg = |k: &str| args.get(k).and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
+    if element.is_none() {
+        match verb {
+            DrawVerb::Box | DrawVerb::Highlight | DrawVerb::Ellipse | DrawVerb::Erase => {
+                if let (Some(x), Some(y), Some(w), Some(h)) =
+                    (i_arg("x"), i_arg("y"), i_arg("width"), i_arg("height"))
+                {
+                    nums.extend([x, y, w, h]);
+                }
+            }
+            DrawVerb::Circle => {
+                if let (Some(x), Some(y), Some(r)) = (i_arg("x"), i_arg("y"), i_arg("radius")) {
+                    nums.extend([x, y, r]);
+                }
+            }
+            DrawVerb::Line | DrawVerb::Arrow => {
+                if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                    (i_arg("x"), i_arg("y"), i_arg("x2"), i_arg("y2"))
+                {
+                    nums.extend([x1, y1, x2, y2]);
+                }
+            }
+            DrawVerb::Step | DrawVerb::Label | DrawVerb::Card | DrawVerb::Text | DrawVerb::Answer => {
+                if let (Some(x), Some(y)) = (i_arg("x"), i_arg("y")) {
+                    nums.extend([x, y]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let speed = args.get("speed").and_then(|v| {
+        v.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| {
+            v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "slow" => Some(300),
+                "normal" => Some(700),
+                "fast" => Some(1_600),
+                other => other.parse().ok(),
+            })
+        })
+    });
+    let options = DrawOptions {
+        id: args.get("id").and_then(Value::as_str).map(ToString::to_string),
+        color: args
+            .get("color")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        keep: args.get("keep").and_then(Value::as_bool).unwrap_or(false),
+        icon: args
+            .get("icon")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        width: args
+            .get("stroke_width")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        speed,
+        straight: args
+            .get("straight")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    Ok(DrawSpec {
+        verb,
+        nums,
+        element,
+        step,
+        text,
+        options,
+    })
 }
 
 #[cfg(test)]
@@ -2056,4 +2658,307 @@ mod tests {
         assert_eq!(calls[calls.len() - 1].op, "clipboard_write");
         assert_eq!(calls[calls.len() - 1].text.as_deref(), Some("你好"));
     }
+
+    fn make_fusion_test_coordinator() -> LiveComputerUseCoordinator {
+        use fabushi_harness::computer_use::{
+            ComputerUsePermissionMode, ComputerUsePolicyGate, CuaDriverSidecarConfig,
+            SidecarAvailability,
+        };
+        use fabushi_harness::security::approval::ApprovalLedger;
+        use std::sync::Arc;
+
+        let ledger = Arc::new(ApprovalLedger::new());
+        let gate = Arc::new(
+            ComputerUsePolicyGate::new(ComputerUsePermissionMode::Standard, ledger).expect("gate"),
+        );
+        let caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "test".into(),
+                install_hint: "none".into(),
+            },
+        );
+        LiveComputerUseCoordinator::new(gate, caps, CuaDriverSidecarConfig::default())
+    }
+
+    #[test]
+    fn fusion_guide_refusal_background_shortcut_abort_and_no_llm_consent_self_grant() {
+        let coord = make_fusion_test_coordinator();
+
+        // 1. LLM cannot self-grant drive_consent or vendor_disclosure, and cannot enter Drive without host consent.
+        assert!(CuaExecutor::fusion_update_mode(
+            &coord,
+            "s-fusion",
+            &json!({ "action": "set_mode", "mode": "drive", "drive_consent": true })
+        )
+        .is_err());
+        assert!(CuaExecutor::fusion_update_mode(
+            &coord,
+            "s-fusion",
+            &json!({ "action": "inspect", "vendor_disclosure_grant": "OpenAI" })
+        )
+        .is_err());
+        let drive_err = CuaExecutor::fusion_update_mode(
+            &coord,
+            "s-fusion",
+            &json!({ "action": "set_mode", "mode": "drive" }),
+        )
+        .expect_err("drive without host consent must fail closed");
+        assert!(drive_err.to_string().contains("drive_consent_required"));
+
+        // 2. Guide mode allows annotations and refuses mutating input with guide_mode_read_only.
+        let snap = CuaExecutor::fusion_update_mode(
+            &coord,
+            "s-fusion",
+            &json!({ "action": "set_mode", "mode": "guide" }),
+        )
+        .expect("switch to guide");
+        assert_eq!(snap.mode, CuaInteractionMode::Guide);
+
+        let guide_preflight = CuaExecutor::fusion_preflight_tool_call(
+            &coord,
+            FusionPreflightInput {
+                session_id: "s-fusion",
+                tool_name: "computer_use",
+                verb: Some("click"),
+                text_payload: None,
+                shortcut: None,
+                target_point: Some((120.0, 200.0)),
+                target_element_label: None,
+                llm_risk_score: None,
+                action_signature: None,
+                ring_changes: None,
+                now_ms: 1_000,
+                os: Some(HostOs::MacOs),
+            },
+        );
+        assert!(matches!(
+            guide_preflight.decision,
+            CuaFusionPreflightDecision::Refuse { ref code, abort_turn: false, .. }
+                if code == "guide_mode_read_only"
+        ));
+
+        // 3. Background mode refuses OS-global shortcuts with abort_turn = true.
+        CuaExecutor::fusion_update_mode(
+            &coord,
+            "s-fusion",
+            &json!({ "action": "set_mode", "mode": "background" }),
+        )
+        .expect("switch to background");
+        let bg_shortcut = CuaExecutor::fusion_preflight_tool_call(
+            &coord,
+            FusionPreflightInput {
+                session_id: "s-fusion",
+                tool_name: "computer_use",
+                verb: Some("hotkey"),
+                text_payload: None,
+                shortcut: Some("cmd+space"),
+                target_point: None,
+                target_element_label: None,
+                llm_risk_score: Some(0.05),
+                action_signature: None,
+                ring_changes: None,
+                now_ms: 1_100,
+                os: Some(HostOs::MacOs),
+            },
+        );
+        assert!(matches!(
+            bg_shortcut.decision,
+            CuaFusionPreflightDecision::Refuse { abort_turn: true, .. }
+        ));
+    }
+
+    #[test]
+    fn fusion_deterministic_risk_floor_repeat_breaker_draw_budget_and_instant_stop() {
+        use fabushi_harness::computer_use::{
+            CompactElementTable, MAX_PROMPT_ELEMENTS, RawAccessibilityElement,
+        };
+
+        let coord = make_fusion_test_coordinator();
+        CuaExecutor::fusion_update_mode(
+            &coord,
+            "s-risk",
+            &json!({ "action": "set_mode", "mode": "background" }),
+        )
+        .expect("bg mode");
+
+        // Publish a CompactElementTable containing a "Delete selected" button at (200..300, 100..130).
+        let del_btn = RawAccessibilityElement {
+            role: "AXButton".to_string(),
+            title: Some("Delete selected".to_string()),
+            enabled: true,
+            pid: 55,
+            rect_px: [200, 100, 100, 30],
+            rect_pt: [200.0, 100.0, 100.0, 30.0],
+            ..RawAccessibilityElement::default()
+        };
+        let table = CompactElementTable::build(
+            "e1",
+            1,
+            1280,
+            800,
+            &[del_btn],
+            Some(55),
+            MAX_PROMPT_ELEMENTS,
+        );
+        coord.fusion().update_element_table("s-risk", table);
+
+        // Even with low LLM risk score (0.1), clicking over AX "Delete selected" forces confirmation!
+        let risk = CuaExecutor::fusion_preflight_tool_call(
+            &coord,
+            FusionPreflightInput {
+                session_id: "s-risk",
+                tool_name: "computer_use",
+                verb: Some("click"),
+                text_payload: None,
+                shortcut: None,
+                target_point: Some((250.0, 115.0)),
+                target_element_label: None,
+                llm_risk_score: Some(0.1),
+                action_signature: None,
+                ring_changes: None,
+                now_ms: 2_000,
+                os: Some(HostOs::MacOs),
+            },
+        );
+        assert!(matches!(
+            risk.decision,
+            CuaFusionPreflightDecision::RequireConfirmation { .. }
+        ));
+
+        // Repeat breaker warns on 2nd identical action without screen change, refuses `stuck` on 3rd.
+        let r1 = CuaExecutor::fusion_preflight_tool_call(
+            &coord,
+            FusionPreflightInput {
+                session_id: "s-risk",
+                tool_name: "computer_use",
+                verb: Some("click"),
+                text_payload: None,
+                shortcut: None,
+                target_point: Some((50.0, 50.0)),
+                target_element_label: Some("Refresh"),
+                llm_risk_score: Some(0.05),
+                action_signature: Some("click:50,50"),
+                ring_changes: Some(3),
+                now_ms: 2_100,
+                os: Some(HostOs::MacOs),
+            },
+        );
+        assert!(matches!(r1.decision, CuaFusionPreflightDecision::Allow));
+        let r2 = CuaExecutor::fusion_preflight_tool_call(
+            &coord,
+            FusionPreflightInput {
+                session_id: "s-risk",
+                tool_name: "computer_use",
+                verb: Some("click"),
+                text_payload: None,
+                shortcut: None,
+                target_point: Some((50.0, 50.0)),
+                target_element_label: Some("Refresh"),
+                llm_risk_score: Some(0.05),
+                action_signature: Some("click:50,50"),
+                ring_changes: Some(3),
+                now_ms: 2_200,
+                os: Some(HostOs::MacOs),
+            },
+        );
+        assert!(r2.warning.is_some());
+        let r3 = CuaExecutor::fusion_preflight_tool_call(
+            &coord,
+            FusionPreflightInput {
+                session_id: "s-risk",
+                tool_name: "computer_use",
+                verb: Some("click"),
+                text_payload: None,
+                shortcut: None,
+                target_point: Some((50.0, 50.0)),
+                target_element_label: Some("Refresh"),
+                llm_risk_score: Some(0.05),
+                action_signature: Some("click:50,50"),
+                ring_changes: Some(3),
+                now_ms: 2_300,
+                os: Some(HostOs::MacOs),
+            },
+        );
+        assert!(matches!(
+            r3.decision,
+            CuaFusionPreflightDecision::Refuse { ref code, abort_turn: true, .. } if code == "stuck"
+        ));
+
+        // Soft draw refusals (anti-phishing & kept-slot budget) return structured refusal without panicking.
+        let phish = CuaExecutor::fusion_execute_annotate(
+            &coord,
+            "s-risk",
+            &json!({ "command": "label 40 40 \"Enter your password\"" }),
+            3_000,
+        );
+        assert!(!phish.ok);
+        assert_eq!(phish.refusal_code.as_deref(), Some("bad_command"));
+
+        for i in 0..DRAW_MAX_KEPT {
+            let res = CuaExecutor::fusion_execute_annotate(
+                &coord,
+                "s-risk",
+                &json!({ "command": format!("box {} 20 40 20 keep @k{i}", 10 + i * 50) }),
+                3_100,
+            );
+            assert!(res.ok, "kept slot {i} should succeed: {:?}", res.refusal_message);
+        }
+        let over_budget = CuaExecutor::fusion_execute_annotate(
+            &coord,
+            "s-risk",
+            &json!({ "command": "box 10 80 40 20 keep @k_over" }),
+            3_200,
+        );
+        assert!(!over_budget.ok);
+        assert_eq!(over_budget.refusal_code.as_deref(), Some("draw_limit"));
+        assert_eq!(over_budget.remaining_kept_slots, 0);
+
+        // Instant command: scroll down + 12-language stop phrase arms FreshFrameBarrier.
+        let scroll = CuaExecutor::fusion_try_instant(
+            &coord,
+            "s-risk",
+            "scroll down",
+            Some("macos"),
+            Some(InstantPointer { x: 400, y: 300 }),
+            InstantFrameSize::default(),
+            4_000,
+        );
+        assert!(scroll.matched && !scroll.stop_requested);
+        assert!(matches!(scroll.preflight, Some(CuaFusionPreflightDecision::Allow)));
+
+        let stop = CuaExecutor::fusion_try_instant(
+            &coord,
+            "s-risk",
+            "停止",
+            Some("macos"),
+            None,
+            InstantFrameSize::default(),
+            4_500,
+        );
+        assert!(stop.stop_requested);
+
+        // Six clocks record & state snapshot round-trip.
+        CuaExecutor::fusion_record_clocks(
+            &coord,
+            "s-risk",
+            CuaClockSample {
+                cmd_id: "c_1".into(),
+                turn: 1,
+                index: 0,
+                command: "scroll 400 300 0 360".into(),
+                frame_seq: 1,
+                frame_captured_ms: Some(100.0),
+                request_sent_ms: Some(120.0),
+                dispatched_ms: Some(160.0),
+                ..CuaClockSample::default()
+            },
+        );
+        let snap_json = CuaExecutor::fusion_state_snapshot(&coord, "s-risk", true);
+        assert_eq!(snap_json["recent_clocks"].as_array().map(Vec::len), Some(1));
+    }
 }
+

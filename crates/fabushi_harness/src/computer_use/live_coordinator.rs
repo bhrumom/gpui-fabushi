@@ -45,7 +45,7 @@ use super::sidecar_driver::{
 use super::stream_events::{ComputerStreamEventBus, TrajectoryStore, TrajectoryStoreError};
 use super::teleport::{TeleportCoordinator, TeleportError, TeleportManifestProposalRequest};
 use super::vm_sandbox::{LocalSandboxManager, SandboxError};
-use super::ComputerUsePermissionMode;
+use super::{ComputerUsePermissionMode, session_fusion::CuaFusionSessionController};
 use crate::mcp::FabushiMcpHub;
 use crate::security::approval::ApprovalLedger;
 use crate::tools::catalog::FabushiToolCatalog;
@@ -80,6 +80,7 @@ pub struct LiveComputerUseCoordinator {
     trajectories: Arc<TrajectoryStore>,
     batch_nudge: BatchNudgeTracker,
     budget_registry: CuaSessionBudgetRegistry,
+    fusion: Arc<CuaFusionSessionController>,
     prefer_sidecar: bool,
 }
 
@@ -121,6 +122,7 @@ impl LiveComputerUseCoordinator {
             trajectories: Arc::new(TrajectoryStore::new()),
             batch_nudge: BatchNudgeTracker::new(),
             budget_registry: CuaSessionBudgetRegistry::default(),
+            fusion: Arc::new(CuaFusionSessionController::new()),
             prefer_sidecar: false,
         }
     }
@@ -202,6 +204,9 @@ impl LiveComputerUseCoordinator {
     pub fn policy_gate(&self) -> &Arc<ComputerUsePolicyGate> {
         &self.policy_gate
     }
+
+    /// Returns the unified CUA 3.0 [`CuaFusionSessionController`].
+    pub fn fusion(&self) -> &Arc<CuaFusionSessionController> { &self.fusion }
 
     /// Returns the active [`CuaDriverSidecarConfig`].
     pub fn sidecar_config(&self) -> &CuaDriverSidecarConfig {

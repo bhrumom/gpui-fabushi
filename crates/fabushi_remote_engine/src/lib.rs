@@ -16,14 +16,17 @@ pub mod cursor_motion;
 pub mod cursor_overlay;
 pub mod desktop_capture_scale;
 pub mod display_privacy;
+pub mod draw_overlay_bridge;
 pub mod error;
 pub mod file_transfer;
 pub mod focus_guard;
 pub mod grounding;
 pub mod input;
+pub mod input_arbiter;
 pub mod input_pacing;
 pub mod ipc;
 pub mod macos_permissions;
+pub mod platform_guards;
 pub mod power;
 pub mod presence;
 pub mod snapshot_store;
@@ -42,7 +45,20 @@ pub use control_lease::LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX;
 pub use cua_runtime::{
     HumanTakeoverInputKind, HumanTakeoverInputRequest, HumanTakeoverInputResult,
 };
+pub use draw_overlay_bridge::{
+    NativeDrawKind, NativeDrawOverlayManager, NativeDrawOverlayState, NativeDrawPrimitive,
+};
 pub use error::{EngineResult, RemoteEngineError};
+pub use input_arbiter::{
+    ArbiterDecision, ArbiterMode, FABUSHI_EVENT_TAG, HeldInputItem, HeldInputStep,
+    HeldInputTracker, HumanInputArbiter, HumanInputEvent, KillSwitch, KillSwitchOutcome,
+    PointerTolerance, ProcessIdentity, probe_process_identity,
+};
+pub use platform_guards::{
+    CompositePaintTracker, GuardRect, OcclusionResult, ScreenWindowLayer, UiaActionPattern,
+    UiaActionPatternLadder, UwpWindowInfo, WaylandPrivateSourceCheck, WaylandSourceType,
+    WinHookPumpStatus,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

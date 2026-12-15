@@ -13,6 +13,9 @@ use fabushi_remote_engine::cua_runtime::{
     TargetedActionRequest, WindowStateRequest,
 };
 use fabushi_remote_engine::display_privacy::DisplayPrivacyManager;
+use fabushi_remote_engine::draw_overlay_bridge::{
+    NativeDrawKind, NativeDrawOverlayState, NativeDrawPrimitive,
+};
 use fabushi_remote_engine::error::RemoteEngineError;
 use fabushi_remote_engine::file_transfer::{
     DEFAULT_CHUNK_SIZE, FileChunkFrame, FileTransferManager, MAX_TRANSFER_BYTES,
@@ -21,12 +24,17 @@ use fabushi_remote_engine::input::{
     KeyboardActionParams, MouseActionParams, NativeInputEngine, effective_logical_dimensions,
     map_normalized_to_display,
 };
+use fabushi_remote_engine::input_arbiter::{
+    ArbiterMode, HumanInputArbiterSnapshot, PointerTolerance,
+};
 use fabushi_remote_engine::power::PowerManager;
 use fabushi_remote_engine::terminal::PtyMuxServer;
 use fabushi_remote_engine::verify_state::VerifyStateRequest;
 use gpui_telegram_proto::computer_contracts::{
     AgentCursorPresenceDto, AppInfoDto, ApproveComputerCommandRequest, BotComputerProfileDto,
-    ComputerListResponse, ComputerNodeDto, HostCapabilitiesDto, PendingComputerCommandDto,
+    ComputerListResponse, ComputerNodeDto, CuaDrawItemDto, CuaDrawRequestDto, CuaFusionStateDto,
+    CuaInstantRequestDto, CuaInstantResponseDto, CuaInteractionModeDto, CuaModeUpdateRequestDto,
+    HostCapabilitiesDto, PendingComputerCommandDto, PointerToleranceDto,
     RegisterLocalComputerRequest, RemoteComputerCommandRequest, RemoteComputerCommandResult,
     RemoteComputerOp, UpdateBotComputerRequest, UpdateComputerPolicyRequest,
     UpsertCloudComputerRequest, VerifyStateResultDto, WindowInfoDto, WindowStateSnapshotDto,
@@ -237,6 +245,11 @@ impl LocalRemoteEngine {
                         sessions_to_leave.push(session_id);
                     }
                     Ok(ControlHubEvent::SessionUpdated(_)) => {}
+                    Ok(ControlHubEvent::HumanInputYielded { .. }) => {
+                        let next = self.local_ai_cancel_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.local_ai_cancel_tx.send_replace(next);
+                        need_release_modifiers = true;
+                    }
                     Err(broadcast::error::TryRecvError::Lagged(_)) => {
                         // Only engage kill switch on lag if an explicit `disconnect_all()` epoch
                         // bump occurred since our last observed kill-switch epoch.
@@ -1300,6 +1313,125 @@ pub fn clear_desktop_local_agent_cursor(session_id: Option<&str>) {
 /// trajectory histories unless a new step was actually recorded.
 pub fn local_cua_trajectory_revision() -> u64 {
     shared_remote_engine().cua_runtime.trajectory_revision()
+}
+
+/// Configures the local `HumanInputArbiter` interaction mode and pointer tolerance preset on
+/// `shared_remote_engine()`, returning the synchronized arbiter snapshot.
+pub fn configure_local_human_input_arbiter(
+    mode: CuaInteractionModeDto,
+    tolerance: PointerToleranceDto,
+) -> HumanInputArbiterSnapshot {
+    let arbiter_mode = match mode {
+        CuaInteractionModeDto::DryRun => ArbiterMode::DryRun,
+        CuaInteractionModeDto::Background => ArbiterMode::Background,
+        CuaInteractionModeDto::Drive => ArbiterMode::Drive,
+        CuaInteractionModeDto::Guide => ArbiterMode::Guide,
+    };
+    let arbiter_tolerance = match tolerance {
+        PointerToleranceDto::Sensitive => PointerTolerance::Sensitive,
+        PointerToleranceDto::Standard => PointerTolerance::Standard,
+        PointerToleranceDto::Assistive => PointerTolerance::Assistive,
+    };
+    let arbiter = shared_remote_engine().cua_runtime.input_arbiter();
+    arbiter.set_mode(arbiter_mode);
+    arbiter.set_pointer_tolerance(arbiter_tolerance);
+    arbiter.snapshot()
+}
+
+fn parse_draw_color_hex_to_argb(raw: &str) -> u32 {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let named = match trimmed.as_str() {
+        "red" => Some(0xFFFF_3B30),
+        "orange" => Some(0xFFFF_9500),
+        "yellow" => Some(0xFFFF_CC00),
+        "green" => Some(0xFF34_C759),
+        "mint" => Some(0xFF00_C7BE),
+        "teal" => Some(0xFF30_B0C7),
+        "cyan" => Some(0xFF32_ADE6),
+        "blue" => Some(0xFF00_7AFF),
+        "indigo" => Some(0xFF58_56D6),
+        "purple" => Some(0xFFAF_52DE),
+        "pink" => Some(0xFFFF_2D55),
+        "brown" => Some(0xFFA2_845E),
+        "gray" => Some(0xFF8E_8E93),
+        "white" => Some(0xFFFF_FFFF),
+        "black" => Some(0xFF00_0000),
+        _ => None,
+    };
+    if let Some(argb) = named {
+        return argb;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+                return 0xFF00_0000 | rgb;
+            }
+        } else if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Wire color_hex uses CSS #RRGGBBAA; NativeDrawPrimitive uses 0xAARRGGBB.
+            if let (Ok(rgb), Ok(alpha)) = (
+                u32::from_str_radix(&hex[0..6], 16),
+                u32::from_str_radix(&hex[6..8], 16),
+            ) {
+                return (alpha << 24) | rgb;
+            }
+        }
+    }
+    0xFFFF_7A1A
+}
+
+fn draw_item_dto_to_native_primitive(dto: &CuaDrawItemDto) -> NativeDrawPrimitive {
+    let kind = match dto.verb.trim().to_ascii_lowercase().as_str() {
+        "box" | "highlight" | "rect" | "rectangle" => NativeDrawKind::Box,
+        "circle" => NativeDrawKind::Circle,
+        "ellipse" | "oval" => NativeDrawKind::Ellipse,
+        "line" => NativeDrawKind::Line,
+        "arrow" => NativeDrawKind::Arrow,
+        "stroke" | "polyline" | "pen" | "marker" | "highlighter" => NativeDrawKind::Stroke,
+        "step" | "badge" => NativeDrawKind::StepBadge,
+        "label" | "text" => NativeDrawKind::Label,
+        "card" | "callout" => NativeDrawKind::Card,
+        "answer" => NativeDrawKind::AnswerCard,
+        _ => NativeDrawKind::Box,
+    };
+    let rect = [
+        dto.x.round() as i32,
+        dto.y.round() as i32,
+        dto.width.round().max(0.0) as i32,
+        dto.height.round().max(0.0) as i32,
+    ];
+    let mut prim = NativeDrawPrimitive::new(dto.id.clone(), kind, rect);
+    prim.label = dto.label.clone();
+    prim.body = dto.text.clone();
+    prim.color_argb = parse_draw_color_hex_to_argb(&dto.color_hex);
+    prim.keep = dto.keep;
+    prim.sanitized()
+}
+
+/// Synchronizes active Guide / Draw overlay items and `visible_to_capture` flag onto
+/// `shared_remote_engine()`'s `NativeDrawOverlayManager`.
+pub fn sync_local_draw_overlay(
+    items: &[CuaDrawItemDto],
+    visible_to_capture: bool,
+) -> Result<NativeDrawOverlayState, String> {
+    let overlay = shared_remote_engine().cua_runtime.draw_overlay();
+    overlay
+        .set_visible_to_capture(visible_to_capture)
+        .map_err(|e| e.to_string())?;
+    let primitives: Vec<NativeDrawPrimitive> = items
+        .iter()
+        .map(draw_item_dto_to_native_primitive)
+        .collect();
+    overlay
+        .sync_primitives(primitives)
+        .map_err(|e| e.to_string())
+}
+
+/// Clears all active Guide / Draw overlay primitives from `shared_remote_engine()`.
+pub fn clear_local_draw_overlay() -> Result<(), String> {
+    shared_remote_engine()
+        .cua_runtime
+        .clear_draw_overlay()
+        .map_err(|e| e.to_string())
 }
 
 fn op_lease_session_id(op: &RemoteComputerOp) -> Option<&Option<String>> {
@@ -4497,6 +4629,67 @@ impl HttpClient {
         })
         .await
     }
+
+    /// Fetches the active Fabushi Computer-Use 3.0 fusion session state (mode, privacy scope,
+    /// active drawings, recent six-clock latency waterfall, and guard status).
+    pub async fn get_cua_fusion_state(
+        &self,
+        token: &str,
+        session_id: &str,
+    ) -> Result<CuaFusionStateDto, HttpClientError> {
+        let path = format!(
+            "/api/v1/fabushi/computers/fusion/state?session_id={}",
+            percent_encode_rfc3986(session_id)
+        );
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Updates Fabushi Computer-Use 3.0 session interaction mode, `drive_consent`, capture privacy
+    /// scope, pointer tolerance, `draw_visible`, or per-vendor disclosure consent.
+    pub async fn update_cua_fusion_mode(
+        &self,
+        token: &str,
+        req: &CuaModeUpdateRequestDto,
+    ) -> Result<CuaFusionStateDto, HttpClientError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/fabushi/computers/fusion/mode",
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Applies a Guide / Draw overlay command (or clears active drawings) on a CUA 3.0 session.
+    pub async fn apply_cua_fusion_draw(
+        &self,
+        token: &str,
+        req: &CuaDrawRequestDto,
+    ) -> Result<CuaFusionStateDto, HttpClientError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/fabushi/computers/fusion/draw",
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Evaluates a zero-model deterministic instant command through Fabushi's safety & mode preflight.
+    pub async fn evaluate_cua_fusion_instant(
+        &self,
+        token: &str,
+        req: &CuaInstantRequestDto,
+    ) -> Result<CuaInstantResponseDto, HttpClientError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/fabushi/computers/fusion/instant",
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
 }
 
 /// Hard ceiling on incoming `fabushi-guestd` HTTP JSON responses (16 MiB).
@@ -6495,5 +6688,71 @@ mod tests {
             matches!(cancelled, BoundedBlockingOutcome::Preempted),
             "blocking CUA call must yield immediately on LocalAi cancellation"
         );
+    }
+
+    #[test]
+    fn local_human_input_arbiter_and_draw_overlay_helpers_sync_shared_engine() {
+        let snap = configure_local_human_input_arbiter(
+            CuaInteractionModeDto::Drive,
+            PointerToleranceDto::Assistive,
+        );
+        assert_eq!(snap.mode, ArbiterMode::Drive);
+        assert_eq!(snap.tolerance, PointerTolerance::Assistive);
+
+        let items = vec![
+            CuaDrawItemDto {
+                id: "hl-1".to_string(),
+                verb: "box".to_string(),
+                label: Some("Settings".to_string()),
+                text: None,
+                color_hex: "#FF9500FF".to_string(),
+                keep: true,
+                element_index: Some(4),
+                x: 40.0,
+                y: 50.0,
+                width: 200.0,
+                height: 60.0,
+                brand_header: "Spoofed".to_string(),
+                brand_mark: "X".to_string(),
+                expires_at_ms: None,
+            },
+            CuaDrawItemDto {
+                id: "ans-1".to_string(),
+                verb: "answer".to_string(),
+                label: None,
+                text: Some("Done!".to_string()),
+                color_hex: "blue".to_string(),
+                keep: true,
+                element_index: None,
+                x: 300.0,
+                y: 120.0,
+                width: 260.0,
+                height: 90.0,
+                brand_header: "Fabushi".to_string(),
+                brand_mark: "F".to_string(),
+                expires_at_ms: None,
+            },
+        ];
+
+        let state = sync_local_draw_overlay(&items, true).expect("sync draw overlay");
+        assert!(state.visible_to_capture);
+        assert_eq!(state.primitives.len(), 2);
+        assert_eq!(state.primitives[0].brand_header, "Fabushi");
+        assert_eq!(state.primitives[0].brand_mark, "F");
+        assert_eq!(state.own_click_through_rects.len(), 1);
+        assert_eq!(state.own_taking_clicks_rects.len(), 1);
+
+        clear_local_draw_overlay().expect("clear draw overlay");
+        let after_clear = shared_remote_engine().cua_runtime.draw_overlay().snapshot();
+        assert!(after_clear.primitives.is_empty());
+
+        // Restore defaults on shared singleton.
+        let _ = sync_local_draw_overlay(&[], false);
+        let restored = configure_local_human_input_arbiter(
+            CuaInteractionModeDto::Background,
+            PointerToleranceDto::Standard,
+        );
+        assert_eq!(restored.mode, ArbiterMode::Background);
+        assert_eq!(restored.tolerance, PointerTolerance::Standard);
     }
 }

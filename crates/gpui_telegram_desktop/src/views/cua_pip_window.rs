@@ -96,6 +96,17 @@ pub enum CuaPipStatus {
     Closed(String),
 }
 
+/// Compact hover-to-pause confirmation prompt surfaced in PiP / Dynamic-Notch HUD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CuaPipConfirmPrompt {
+    pub confirm_id: String,
+    pub target_description: String,
+    pub risk_reason: String,
+    pub remaining_secs: u64,
+    pub progress: f32,
+    pub hovered: bool,
+}
+
 /// Thread-safe live state synchronized from `AppShell` into an open [`CuaPipWindowView`].
 #[derive(Clone)]
 pub struct CuaPipSharedState {
@@ -106,6 +117,11 @@ pub struct CuaPipSharedState {
     pub source_color_hex: u32,
     pub mode: CuaPipDisplayMode,
     pub presentation: CuaPipPresentationMode,
+    pub interaction_mode_label: String,
+    pub interaction_mode_color_hex: u32,
+    pub human_yielded_banner: Option<String>,
+    pub active_draw_count: usize,
+    pub pending_confirm: Option<CuaPipConfirmPrompt>,
     pub paused: bool,
     pub controller: String,
     pub status: CuaPipStatus,
@@ -145,6 +161,15 @@ impl CuaPipSharedState {
             source_color_hex,
             mode: CuaPipDisplayMode::Watch,
             presentation: CuaPipPresentationMode::ExpandedPip,
+            interaction_mode_label: if is_zh {
+                "后台".to_string()
+            } else {
+                "Background".to_string()
+            },
+            interaction_mode_color_hex: 0x3B82F6,
+            human_yielded_banner: None,
+            active_draw_count: 0,
+            pending_confirm: None,
             paused: false,
             controller: "agent".to_string(),
             status: CuaPipStatus::Connecting,
@@ -210,6 +235,17 @@ pub enum CuaPipAction {
     },
     HandBackToAgent {
         window_id: String,
+    },
+    ClearDrawings {
+        window_id: String,
+    },
+    ResolveConfirm {
+        window_id: String,
+        approved: bool,
+    },
+    SetConfirmHovered {
+        window_id: String,
+        hovered: bool,
     },
     PointerEvent {
         window_id: String,
@@ -566,13 +602,19 @@ impl CuaPipWindowView {
         let wid_pause = snap.window_id.clone();
         let wid_stop = snap.window_id.clone();
         let wid_close = snap.window_id.clone();
+        let wid_clear_draw = snap.window_id.clone();
+        let wid_confirm_ok = snap.window_id.clone();
+        let wid_confirm_no = snap.window_id.clone();
+        let wid_confirm_hover = snap.window_id.clone();
         let chat_stop = snap.bound_chat_id;
         let next_interactive = !is_interactive;
         let next_paused = !snap.paused;
+        let has_yield = snap.human_yielded_banner.is_some();
 
         let step_ticker = snap
-            .active_step_label
+            .human_yielded_banner
             .clone()
+            .or_else(|| snap.active_step_label.clone())
             .or_else(|| {
                 if snap.paused {
                     Some(tr_str(lang, "已暂停", "Paused").to_string())
@@ -586,6 +628,12 @@ impl CuaPipWindowView {
             })
             .unwrap_or_default();
 
+        let notch_border = if has_yield || snap.pending_confirm.is_some() {
+            rgb(0xF59E0B)
+        } else {
+            border_col
+        };
+
         div()
             .id("cua-notch-pill-root")
             .track_focus(&self.focus_handle)
@@ -593,12 +641,12 @@ impl CuaPipWindowView {
             .px(px(10.0))
             .bg(rgba(0x090E1AF5))
             .border_2()
-            .border_color(border_col)
+            .border_color(notch_border)
             .rounded(px(22.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 this.handle_key_down(ev, cx);
             }))
@@ -610,19 +658,36 @@ impl CuaPipWindowView {
                     .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .w(px(8.0))
                             .h(px(8.0))
                             .flex_shrink_0()
                             .rounded(px(999.0))
-                            .bg(rgb(indicator_col)),
+                            .bg(rgb(if has_yield { 0xF59E0B } else { indicator_col })),
                     )
+                    .when(!snap.interaction_mode_label.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.5))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(
+                                    snap.interaction_mode_color_hex,
+                                    0.28,
+                                ))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xF8FAFC))
+                                .child(snap.interaction_mode_label.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(11.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xF8FAFC))
                             .child(snap.title.clone()),
@@ -634,10 +699,51 @@ impl CuaPipWindowView {
                                 .px(px(5.0))
                                 .py(px(1.5))
                                 .rounded(px(5.0))
-                                .bg(rgba(0xFFFFFF14))
-                                .text_size(px(9.5))
-                                .text_color(rgb(0xCBD5E1))
+                                .bg(if has_yield {
+                                    rgba(0x78350FE6)
+                                } else {
+                                    rgba(0xFFFFFF14)
+                                })
+                                .text_size(px(9.0))
+                                .text_color(if has_yield {
+                                    rgb(0xFEF3C7)
+                                } else {
+                                    rgb(0xCBD5E1)
+                                })
                                 .child(step_ticker),
+                        )
+                    })
+                    .when(snap.active_draw_count > 0, |row| {
+                        let wid_cd = wid_clear_draw.clone();
+                        row.child(
+                            div()
+                                .id("cua-notch-clear-draw-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.5))
+                                .bg(rgba(0xF9731633))
+                                .border_1()
+                                .border_color(rgb(0xFB923C))
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFEDD5))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.action_tx.send(CuaPipAction::ClearDrawings {
+                                            window_id: wid_cd.clone(),
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!(
+                                    "{} {} ×",
+                                    tr_str(lang, "标注", "Ink"),
+                                    snap.active_draw_count
+                                )),
                         )
                     })
                     .when_some(snap.key_combo_chip.clone(), |row, combo| {
@@ -657,12 +763,105 @@ impl CuaPipWindowView {
                         )
                     }),
             )
+            .when_some(snap.pending_confirm.clone(), |row, conf| {
+                let wid_ok = wid_confirm_ok.clone();
+                let wid_no = wid_confirm_no.clone();
+                let wid_hv = wid_confirm_hover.clone();
+                row.child(
+                    div()
+                        .id("cua-notch-confirm-strip")
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(rgba(0x78350FEE))
+                        .border_1()
+                        .border_color(rgb(0xF59E0B))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
+                            let _ = this.action_tx.send(CuaPipAction::SetConfirmHovered {
+                                window_id: wid_hv.clone(),
+                                hovered: *hovered,
+                            });
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFEF3C7))
+                                .child(if conf.hovered {
+                                    format!("{} (⏸)", conf.target_description)
+                                } else {
+                                    format!("{} {}s", conf.target_description, conf.remaining_secs)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("cua-notch-confirm-cancel")
+                                .cursor_pointer()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0xFFFFFF18))
+                                .text_size(px(8.5))
+                                .text_color(rgb(0xF8FAFC))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.action_tx.send(CuaPipAction::ResolveConfirm {
+                                            window_id: wid_no.clone(),
+                                            approved: false,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "取消", "No")),
+                        )
+                        .child(
+                            div()
+                                .id("cua-notch-confirm-ok")
+                                .cursor_pointer()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0xF59E0B))
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x0B1120))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.action_tx.send(CuaPipAction::ResolveConfirm {
+                                            window_id: wid_ok.clone(),
+                                            approved: true,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tr_str(lang, "允许", "Allow")),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0xFFFFFF0E))
+                            .text_size(px(8.0))
+                            .text_color(rgb(0x94A3B8))
+                            .child("Esc×2"),
+                    )
                     .child(
                         div()
                             .id("cua-notch-expand-btn")
@@ -957,6 +1156,10 @@ impl Render for CuaPipWindowView {
         let wid_mode = snap.window_id.clone();
         let wid_stop = snap.window_id.clone();
         let wid_close = snap.window_id.clone();
+        let wid_clear_draw = snap.window_id.clone();
+        let wid_confirm_ok = snap.window_id.clone();
+        let wid_confirm_no = snap.window_id.clone();
+        let wid_confirm_hover = snap.window_id.clone();
         let chat_id_open = snap.bound_chat_id;
         let chat_id_tl = snap.bound_chat_id;
         let chat_id_stop = snap.bound_chat_id;
@@ -973,7 +1176,10 @@ impl Render for CuaPipWindowView {
             true,
         );
 
-        let border_col = if is_checkpoint {
+        let border_col = if is_checkpoint
+            || snap.human_yielded_banner.is_some()
+            || snap.pending_confirm.is_some()
+        {
             rgb(0xF59E0B)
         } else if snap.paused {
             rgb(0xF59E0B)
@@ -1051,12 +1257,32 @@ impl Render for CuaPipWindowView {
                                     .rounded(px(999.0))
                                     .bg(if is_interactive {
                                         rgb(0x22C55E)
-                                    } else if snap.paused || is_checkpoint {
+                                    } else if snap.paused
+                                        || is_checkpoint
+                                        || snap.human_yielded_banner.is_some()
+                                    {
                                         rgb(0xF59E0B)
                                     } else {
                                         rgb(0x10B981)
                                     }),
                             )
+                            .when(!snap.interaction_mode_label.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(
+                                            snap.interaction_mode_color_hex,
+                                            0.28,
+                                        ))
+                                        .text_size(px(8.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xF8FAFC))
+                                        .child(snap.interaction_mode_label.clone()),
+                                )
+                            })
                             .child(
                                 div()
                                     .truncate()
@@ -1286,6 +1512,160 @@ impl Render for CuaPipWindowView {
                             ),
                     ),
             )
+            .when_some(snap.human_yielded_banner.clone(), |root, yield_msg| {
+                root.child(
+                    div()
+                        .id("cua-pip-human-yield-banner")
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .bg(rgba(0x78350FE6))
+                        .border_b_1()
+                        .border_color(rgb(0xF59E0B))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFEF3C7))
+                                .child(yield_msg),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(rgb(0xFDE68A))
+                                .child("Esc×2"),
+                        ),
+                )
+            })
+            .when_some(snap.pending_confirm.clone(), |root, conf| {
+                let wid_ok = wid_confirm_ok.clone();
+                let wid_no = wid_confirm_no.clone();
+                let wid_hv = wid_confirm_hover.clone();
+                let pct = conf.progress.clamp(0.0, 1.0);
+                root.child(
+                    div()
+                        .id("cua-pip-confirm-strip")
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(4.5))
+                        .bg(rgba(0x78350FF0))
+                        .border_b_1()
+                        .border_color(rgb(0xF59E0B))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
+                            let _ = this.action_tx.send(CuaPipAction::SetConfirmHovered {
+                                window_id: wid_hv.clone(),
+                                hovered: *hovered,
+                            });
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFEF3C7))
+                                        .child(format!(
+                                            "{} · {} ({})",
+                                            conf.target_description,
+                                            conf.risk_reason,
+                                            if conf.hovered {
+                                                tr_str(lang, "悬停暂停", "Paused").to_string()
+                                            } else {
+                                                format!("{}s", conf.remaining_secs)
+                                            }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("cua-pip-confirm-cancel")
+                                                .cursor_pointer()
+                                                .px(px(5.5))
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .bg(rgba(0xFFFFFF18))
+                                                .text_size(px(9.0))
+                                                .text_color(rgb(0xF8FAFC))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = this.action_tx.send(
+                                                            CuaPipAction::ResolveConfirm {
+                                                                window_id: wid_no.clone(),
+                                                                approved: false,
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "取消", "Cancel")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cua-pip-confirm-approve")
+                                                .cursor_pointer()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .bg(rgb(0xF59E0B))
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0x0B1120))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = this.action_tx.send(
+                                                            CuaPipAction::ResolveConfirm {
+                                                                window_id: wid_ok.clone(),
+                                                                approved: true,
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "确认", "Confirm")),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(2.5))
+                                .rounded(px(2.0))
+                                .bg(rgba(0xFFFFFF22))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(pct))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(0xFBBF24)),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("cua-pip-viewport")
@@ -1428,6 +1808,48 @@ impl Render for CuaPipWindowView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .when(snap.active_draw_count > 0, |row| {
+                                let wid_cd = wid_clear_draw.clone();
+                                row.child(
+                                    div()
+                                        .id("cua-pip-clear-draw-btn")
+                                        .cursor_pointer()
+                                        .px(px(4.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.5))
+                                        .bg(rgba(0xF9731630))
+                                        .text_size(px(8.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFEDD5))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = this.action_tx.send(
+                                                    CuaPipAction::ClearDrawings {
+                                                        window_id: wid_cd.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(format!(
+                                            "{} {} ×",
+                                            tr_str(lang, "标注", "Ink"),
+                                            snap.active_draw_count
+                                        )),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px(px(3.5))
+                                    .py(px(0.5))
+                                    .rounded(px(3.5))
+                                    .bg(rgba(0xFFFFFF10))
+                                    .text_size(px(8.0))
+                                    .text_color(rgb(0x94A3B8))
+                                    .child("Esc×2"),
+                            )
                             .when(is_interactive, |row| {
                                 row.child(
                                     div()

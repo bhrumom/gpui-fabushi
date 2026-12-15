@@ -1670,3 +1670,26 @@ pub fn execute_window_background_human_fast(
         }
     }
 }
+
+/// Returns the canonical `dwExtraInfo` tag stamped onto Fabushi-synthesized Windows `SendInput`
+/// events so low-level `WH_KEYBOARD_LL` / `WH_MOUSE_LL` monitors ignore self-injected input.
+#[inline]
+pub const fn windows_fabushi_extra_info_tag() -> usize {
+    crate::input_arbiter::FABUSHI_EVENT_TAG as usize
+}
+
+/// Computes the exact LIFO dangling key/button up-releases required when Windows `SendInput`
+/// returns `sent_count < steps.len()` due to UIPI or a secure desktop transition.
+pub fn windows_partial_send_recovery_ups(
+    steps: &[crate::input_arbiter::HeldInputStep],
+    sent_count: usize,
+) -> Vec<crate::input_arbiter::HeldInputItem> {
+    crate::input_arbiter::HeldInputTracker::partial_send_recovery_ups(steps, sent_count)
+}
+
+/// Classifies a Win32 `GetMessageW` return code on the low-level hook pump (`-1 => HooksLost`
+/// triggering a fail-safe emergency stop instead of spinning).
+#[inline]
+pub const fn classify_windows_hook_pump_return(rc: i32) -> crate::platform_guards::WinHookPumpStatus {
+    crate::platform_guards::WinHookPumpStatus::from_get_message_return(rc)
+}

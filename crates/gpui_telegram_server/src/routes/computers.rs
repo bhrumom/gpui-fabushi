@@ -11,11 +11,16 @@ use crate::routes::{
 };
 use crate::server::{AppState, AuthBearer};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 use base64::Engine as _;
+use fabushi_harness::computer_use::{
+    CapturePrivacyScope, CuaClockSample, CuaFusionPreflightDecision, CuaFusionSessionController,
+    CuaInteractionMode, DrawBoardItem, InstantFrameSize, InstantIntentKind, InstantPointer,
+    parse_draw_color,
+};
 use gpui_telegram_agent::computer::cloud_bridge::{
     AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
     AgentComputerNodeSummary, BoxFuture, ComputerCloudProvider, redact_cloud_secrets,
@@ -24,11 +29,14 @@ use gpui_telegram_core::error::{Result as CoreResult, TelegramError};
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::computer_contracts::{
     ActionTarget, ApproveComputerCommandRequest, AuthorizedControllerKind, BotComputerProfileDto,
-    CapabilityEntryDto, CloudAuthMethod, ComputerListResponse, ComputerNodeDto, ComputerNodeKind,
-    ComputerRunPolicy, HostCapabilitiesDto, InputDeliveryMode, PendingComputerCommandDto,
-    RegisterLocalComputerRequest, RemoteComputerCommandRequest, RemoteComputerCommandResult,
-    RemoteComputerOp, StatePredicateDto, UpdateBotComputerRequest, UpdateComputerPolicyRequest,
-    UpsertCloudComputerRequest, WindowCaptureMode,
+    CapabilityEntryDto, CapturePrivacyScopeDto, CloudAuthMethod, ComputerListResponse,
+    ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy, CuaDrawItemDto, CuaDrawRequestDto,
+    CuaFusionStateDto, CuaInstantRequestDto, CuaInstantResponseDto, CuaInteractionModeDto,
+    CuaModeUpdateRequestDto, CuaSixClocksDto, HostCapabilitiesDto, InputDeliveryMode,
+    PendingComputerCommandDto, PointerToleranceDto, RegisterLocalComputerRequest,
+    RemoteComputerCommandRequest, RemoteComputerCommandResult, RemoteComputerOp, StatePredicateDto,
+    UpdateBotComputerRequest, UpdateComputerPolicyRequest, UpsertCloudComputerRequest,
+    WindowCaptureMode,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
@@ -131,6 +139,8 @@ pub struct ComputerControlService {
     gateway_hub: RwLock<Option<std::sync::Weak<crate::ws::GatewayHub>>>,
     approval_timeout_override: RwLock<Option<Duration>>,
     exec_timeout_override: RwLock<Option<Duration>>,
+    fusion_controller: Arc<CuaFusionSessionController>,
+    fusion_pointer_tolerances: Mutex<HashMap<String, PointerToleranceDto>>,
 }
 
 impl ComputerControlService {
@@ -146,6 +156,8 @@ impl ComputerControlService {
             gateway_hub: RwLock::new(None),
             approval_timeout_override: RwLock::new(None),
             exec_timeout_override: RwLock::new(None),
+            fusion_controller: Arc::new(CuaFusionSessionController::new()),
+            fusion_pointer_tolerances: Mutex::new(HashMap::new()),
         }
     }
 
@@ -167,7 +179,31 @@ impl ComputerControlService {
             gateway_hub: RwLock::new(None),
             approval_timeout_override: RwLock::new(None),
             exec_timeout_override: RwLock::new(None),
+            fusion_controller: Arc::new(CuaFusionSessionController::new()),
+            fusion_pointer_tolerances: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn fusion_controller(&self) -> &Arc<CuaFusionSessionController> {
+        &self.fusion_controller
+    }
+
+    pub fn set_fusion_pointer_tolerance(&self, scoped_sid: &str, tol: PointerToleranceDto) {
+        let mut map = self.fusion_pointer_tolerances.lock();
+        if map.len() >= 256 && !map.contains_key(scoped_sid) {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(scoped_sid.to_string(), tol);
+    }
+
+    pub fn fusion_pointer_tolerance(&self, scoped_sid: &str) -> PointerToleranceDto {
+        self.fusion_pointer_tolerances
+            .lock()
+            .get(scoped_sid)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn set_ssrf_allow_private_nets(&self, allow: bool) {
@@ -4845,6 +4881,361 @@ pub async fn computer_agent_exec(
     (StatusCode::OK, Json(res)).into_response()
 }
 
+// ============================================================================
+// Fabushi Computer-Use 3.0 Fusion HTTP Route Handlers
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FusionStateQuery {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+fn normalize_fusion_session_ids(user_id: u64, raw_sid: Option<&str>) -> (String, String) {
+    let public_sid = raw_sid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    let scoped_sid = format!("u{user_id}:{public_sid}");
+    (public_sid, scoped_sid)
+}
+
+fn fusion_mode_from_dto(dto: CuaInteractionModeDto) -> CuaInteractionMode {
+    match dto {
+        CuaInteractionModeDto::DryRun => CuaInteractionMode::DryRun,
+        CuaInteractionModeDto::Background => CuaInteractionMode::Background,
+        CuaInteractionModeDto::Drive => CuaInteractionMode::Drive,
+        CuaInteractionModeDto::Guide => CuaInteractionMode::Guide,
+    }
+}
+
+fn fusion_mode_to_dto(mode: CuaInteractionMode) -> CuaInteractionModeDto {
+    match mode {
+        CuaInteractionMode::DryRun => CuaInteractionModeDto::DryRun,
+        CuaInteractionMode::Background => CuaInteractionModeDto::Background,
+        CuaInteractionMode::Drive => CuaInteractionModeDto::Drive,
+        CuaInteractionMode::Guide => CuaInteractionModeDto::Guide,
+    }
+}
+
+fn fusion_scope_from_dto(dto: CapturePrivacyScopeDto) -> CapturePrivacyScope {
+    match dto {
+        CapturePrivacyScopeDto::Screen => CapturePrivacyScope::Screen,
+        CapturePrivacyScopeDto::AppPrivate {
+            pid,
+            process_start_time_us,
+            app_name,
+        } => CapturePrivacyScope::AppPrivate {
+            pid,
+            process_start_time_us,
+            app_name,
+        },
+    }
+}
+
+fn fusion_scope_to_dto(scope: CapturePrivacyScope) -> CapturePrivacyScopeDto {
+    match scope {
+        CapturePrivacyScope::Screen => CapturePrivacyScopeDto::Screen,
+        CapturePrivacyScope::AppPrivate {
+            pid,
+            process_start_time_us,
+            app_name,
+        } => CapturePrivacyScopeDto::AppPrivate {
+            pid,
+            process_start_time_us,
+            app_name,
+        },
+    }
+}
+
+fn fusion_draw_item_to_dto(item: &DrawBoardItem) -> CuaDrawItemDto {
+    let color_hex = item
+        .spec
+        .options
+        .color
+        .as_deref()
+        .and_then(|raw| parse_draw_color(raw).ok())
+        .map(|(_, c)| format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a))
+        .unwrap_or_else(|| "#FF9500FF".to_string());
+    let (label, text) = if item.spec.verb.takes_label() {
+        (item.spec.text.clone(), None)
+    } else if item.spec.verb.needs_text() {
+        (None, item.spec.text.clone())
+    } else {
+        (None, item.spec.text.clone())
+    };
+    CuaDrawItemDto {
+        id: item
+            .spec
+            .options
+            .id
+            .clone()
+            .unwrap_or_else(|| item.item_id.clone()),
+        verb: item.spec.verb.as_str().to_string(),
+        label,
+        text,
+        color_hex,
+        keep: item.is_kept(),
+        element_index: item.spec.element,
+        x: item.bounds[0],
+        y: item.bounds[1],
+        width: item.bounds[2],
+        height: item.bounds[3],
+        brand_header: item.brand_header.clone(),
+        brand_mark: item.brand_mark.clone(),
+        expires_at_ms: item.expires_at_ms,
+    }
+}
+
+fn fusion_clock_sample_to_dto(sample: &CuaClockSample) -> CuaSixClocksDto {
+    let clocks = sample.clocks();
+    CuaSixClocksDto {
+        turn_id: clocks.cmd_id,
+        observation_ms: clocks.observation_ms,
+        transport_ms: clocks.transport_ms,
+        inference_ms: clocks.inference_ms,
+        line_ms: clocks.line_ms,
+        dispatch_ms: clocks.dispatch_ms,
+        app_response_ms: clocks.app_response_ms,
+        feedback_ms: clocks.feedback_ms,
+        confirm_wait_ms: clocks.confirm_wait_ms,
+        total_ms: clocks.total_ms,
+    }
+}
+
+fn build_fusion_state_dto(
+    service: &ComputerControlService,
+    scoped_sid: &str,
+    public_sid: &str,
+    now_ms: u64,
+) -> CuaFusionStateDto {
+    let controller = service.fusion_controller();
+    let snap = controller.mode_snapshot(scoped_sid);
+    let active_drawings = controller
+        .draw_items(scoped_sid, now_ms)
+        .iter()
+        .map(fusion_draw_item_to_dto)
+        .collect();
+    let recent_clocks = controller
+        .clock_history(scoped_sid)
+        .iter()
+        .map(fusion_clock_sample_to_dto)
+        .collect();
+    let pointer_tolerance = service.fusion_pointer_tolerance(scoped_sid);
+    CuaFusionStateDto {
+        session_id: public_sid.to_string(),
+        mode: fusion_mode_to_dto(snap.mode),
+        drive_consent: snap.drive_consent,
+        capture_scope: fusion_scope_to_dto(snap.capture_scope),
+        pointer_tolerance,
+        draw_visible: snap.draw_visible,
+        consented_vendors: snap.consented_vendors,
+        active_drawings,
+        recent_clocks,
+        private_guard_tripped: snap.private_guard_tripped,
+        repeat_strikes: snap.repeat_strikes,
+    }
+}
+
+/// `GET /api/v1/fabushi/computers/fusion/state?session_id=...` (and `/api/v1/computers/fusion/state`).
+pub async fn computers_fusion_state(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FusionStateQuery>,
+) -> Response {
+    let (public_sid, scoped_sid) =
+        normalize_fusion_session_ids(auth.user_id.0, query.session_id.as_deref());
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let dto = build_fusion_state_dto(&state.computers, &scoped_sid, &public_sid, now_ms);
+    (StatusCode::OK, Json(dto)).into_response()
+}
+
+/// `POST /api/v1/fabushi/computers/fusion/mode` (and `/api/v1/computers/fusion/mode`).
+pub async fn computers_fusion_mode(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CuaModeUpdateRequestDto>,
+) -> Response {
+    let (public_sid, scoped_sid) =
+        normalize_fusion_session_ids(auth.user_id.0, Some(req.session_id.as_str()));
+    let controller = state.computers.fusion_controller();
+
+    if req.drive_consent == Some(false) && req.mode.is_none() {
+        let _ = controller.revoke_drive_consent(&scoped_sid);
+    }
+
+    if req.mode.is_some() || req.capture_scope.is_some() || req.drive_consent == Some(true) {
+        let target_mode = match req.mode {
+            Some(m) => fusion_mode_from_dto(m),
+            None => controller.mode_snapshot(&scoped_sid).mode,
+        };
+        if let Err(err) = controller.set_mode(
+            &scoped_sid,
+            target_mode,
+            req.drive_consent,
+            req.capture_scope.map(fusion_scope_from_dto),
+        ) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_mode_transition",
+                &err.to_string(),
+            );
+        }
+    }
+
+    if let Some(visible) = req.draw_visible {
+        let _ = controller.set_draw_visible(&scoped_sid, visible);
+    }
+    if let Some(grant) = req.vendor_disclosure_grant {
+        let vendor = grant.vendor.trim();
+        if vendor.is_empty() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_vendor_disclosure",
+                "vendor_disclosure_grant.vendor must be non-empty",
+            );
+        }
+        let _ = controller.set_vendor_disclosure(&scoped_sid, vendor, grant.consented);
+    }
+    if let Some(tolerance) = req.pointer_tolerance {
+        state
+            .computers
+            .set_fusion_pointer_tolerance(&scoped_sid, tolerance);
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let dto = build_fusion_state_dto(&state.computers, &scoped_sid, &public_sid, now_ms);
+    (StatusCode::OK, Json(dto)).into_response()
+}
+
+/// `POST /api/v1/fabushi/computers/fusion/draw` (and `/api/v1/computers/fusion/draw`).
+pub async fn computers_fusion_draw(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CuaDrawRequestDto>,
+) -> Response {
+    let (public_sid, scoped_sid) =
+        normalize_fusion_session_ids(auth.user_id.0, Some(req.session_id.as_str()));
+    let controller = state.computers.fusion_controller();
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+
+    if let Some(visible) = req.draw_visible {
+        let _ = controller.set_draw_visible(&scoped_sid, visible);
+    }
+    if req.clear {
+        controller.clear_drawings(&scoped_sid);
+    }
+    if let Some(line) = req.line.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(err) = controller.apply_draw_line(&scoped_sid, line, &[], now_ms) {
+            return err_resp(StatusCode::BAD_REQUEST, err.error_code(), &err.to_string());
+        }
+    }
+
+    let dto = build_fusion_state_dto(&state.computers, &scoped_sid, &public_sid, now_ms);
+    (StatusCode::OK, Json(dto)).into_response()
+}
+
+/// `POST /api/v1/fabushi/computers/fusion/instant` (and `/api/v1/computers/fusion/instant`).
+pub async fn computers_fusion_instant(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CuaInstantRequestDto>,
+) -> Response {
+    let (_public_sid, scoped_sid) =
+        normalize_fusion_session_ids(auth.user_id.0, Some(req.session_id.as_str()));
+    let controller = state.computers.fusion_controller();
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+
+    let pointer = req
+        .pointer_x
+        .zip(req.pointer_y)
+        .map(|(x, y)| InstantPointer {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        });
+    let frame = InstantFrameSize {
+        width: req.frame_width.unwrap_or(0),
+        height: req.frame_height.unwrap_or(0),
+    };
+
+    let Some(plan) = controller.try_instant_command(
+        &scoped_sid,
+        &req.text,
+        std::env::consts::OS,
+        pointer,
+        frame,
+        now_ms,
+    ) else {
+        return (StatusCode::OK, Json(CuaInstantResponseDto::default())).into_response();
+    };
+
+    let (verb, text_payload, shortcut): (&str, Option<&str>, Option<String>) = match &plan.kind {
+        InstantIntentKind::Scroll { .. } | InstantIntentKind::RepeatScroll { .. } => {
+            ("scroll", None, None)
+        }
+        InstantIntentKind::Press { keys } => ("press", None, Some(keys.join("+"))),
+        InstantIntentKind::Click { count, .. } => {
+            (if *count == 2 { "double" } else { "click" }, None, None)
+        }
+        InstantIntentKind::Type { text } => ("type", Some(text.as_str()), None),
+        InstantIntentKind::Open { target } => ("open", Some(target.as_str()), None),
+    };
+
+    if let Err(err) = controller.begin_turn(&scoped_sid) {
+        return (
+            StatusCode::OK,
+            Json(CuaInstantResponseDto {
+                matched: true,
+                action_summary: Some(plan.summary),
+                verb: Some(verb.to_string()),
+                requires_confirmation: false,
+                refused_reason: Some(err.to_string()),
+            }),
+        )
+            .into_response();
+    }
+
+    let decision = controller.preflight_action(
+        &scoped_sid,
+        "computer_instant",
+        Some(verb),
+        text_payload,
+        shortcut.as_deref(),
+        req.pointer_x.zip(req.pointer_y),
+        None,
+        None,
+        now_ms,
+    );
+    controller.end_turn(&scoped_sid);
+
+    let resp = match decision {
+        CuaFusionPreflightDecision::Allow => CuaInstantResponseDto {
+            matched: true,
+            action_summary: Some(plan.summary),
+            verb: Some(verb.to_string()),
+            requires_confirmation: false,
+            refused_reason: None,
+        },
+        CuaFusionPreflightDecision::RequireConfirmation { reason, .. } => CuaInstantResponseDto {
+            matched: true,
+            action_summary: Some(plan.summary),
+            verb: Some(verb.to_string()),
+            requires_confirmation: true,
+            refused_reason: Some(reason),
+        },
+        CuaFusionPreflightDecision::Refuse { code, message, .. } => CuaInstantResponseDto {
+            matched: true,
+            action_summary: Some(plan.summary),
+            verb: Some(verb.to_string()),
+            requires_confirmation: false,
+            refused_reason: Some(format!("{code}: {message}")),
+        },
+    };
+
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5764,6 +6155,232 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn computers_fusion_v3_routes_enforce_auth_modes_draw_guard_instant_and_isolation() {
+        let (state, _media) = make_test_state();
+        let token_u1 = seed_user_and_token(&state, 4101, false, "dev-fusion-1");
+        let token_u2 = seed_user_and_token(&state, 4102, false, "dev-fusion-2");
+        let app = build_router_with_state(state);
+
+        // 1. AuthBearer is strictly enforced (no auth bypass).
+        let (unauth_status, _) = json_request(
+            &app,
+            "GET",
+            "/api/v1/fabushi/computers/fusion/state?session_id=s1",
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+        // 2. Default state is dry_run / screen / standard.
+        let (status, val) = json_request(
+            &app,
+            "GET",
+            "/api/v1/fabushi/computers/fusion/state?session_id=s1",
+            Some(&token_u1),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected state response: {val}");
+        let initial: CuaFusionStateDto = serde_json::from_value(val).expect("parse initial state");
+        assert_eq!(initial.session_id, "s1");
+        assert_eq!(initial.mode, CuaInteractionModeDto::DryRun);
+        assert!(!initial.drive_consent);
+
+        // 3. Switching to Drive without drive_consent fails closed (400).
+        let (bad_drive_status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/fabushi/computers/fusion/mode",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "mode": "drive",
+            })),
+        )
+        .await;
+        assert_eq!(bad_drive_status, StatusCode::BAD_REQUEST);
+
+        // 4. Explicit drive_consent=true permits Drive; revoking reverts to DryRun.
+        let (drive_ok_status, drive_val) = json_request(
+            &app,
+            "POST",
+            "/api/v1/fabushi/computers/fusion/mode",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "mode": "drive",
+                "drive_consent": true,
+                "pointer_tolerance": "assistive",
+                "draw_visible": true,
+                "vendor_disclosure_grant": {
+                    "vendor": "Anthropic",
+                    "consented": true,
+                    "status_label": "Shared with Anthropic when you ask"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(drive_ok_status, StatusCode::OK, "drive update failed: {drive_val}");
+        let drive_state: CuaFusionStateDto =
+            serde_json::from_value(drive_val).expect("parse drive state");
+        assert_eq!(drive_state.mode, CuaInteractionModeDto::Drive);
+        assert!(drive_state.drive_consent);
+        assert_eq!(drive_state.pointer_tolerance, PointerToleranceDto::Assistive);
+        assert!(drive_state.draw_visible);
+        assert!(drive_state.consented_vendors.iter().any(|v| v == "Anthropic"));
+
+        let (revoke_status, revoke_val) = json_request(
+            &app,
+            "POST",
+            "/api/v1/computers/fusion/mode",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "drive_consent": false
+            })),
+        )
+        .await;
+        assert_eq!(revoke_status, StatusCode::OK);
+        let revoked: CuaFusionStateDto =
+            serde_json::from_value(revoke_val).expect("parse revoked state");
+        assert_eq!(revoked.mode, CuaInteractionModeDto::DryRun);
+        assert!(!revoked.drive_consent);
+
+        // 5. Draw route applies valid annotation with Fabushi brand, rejects phishing, and clears.
+        let (draw_status, draw_val) = json_request(
+            &app,
+            "POST",
+            "/api/v1/fabushi/computers/fusion/draw",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "line": "box 10 20 120 40 \"Click here\" color=orange keep"
+            })),
+        )
+        .await;
+        assert_eq!(draw_status, StatusCode::OK, "draw failed: {draw_val}");
+        let drawn: CuaFusionStateDto = serde_json::from_value(draw_val).expect("parse drawn state");
+        assert_eq!(drawn.active_drawings.len(), 1);
+        assert_eq!(drawn.active_drawings[0].brand_header, "Fabushi");
+        assert_eq!(drawn.active_drawings[0].brand_mark, "F");
+
+        let (phish_status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/fabushi/computers/fusion/draw",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "line": "card 10 20 \"Enter your password now\""
+            })),
+        )
+        .await;
+        assert_eq!(phish_status, StatusCode::BAD_REQUEST);
+
+        let (clear_status, clear_val) = json_request(
+            &app,
+            "POST",
+            "/api/v1/fabushi/computers/fusion/draw",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "clear": true
+            })),
+        )
+        .await;
+        assert_eq!(clear_status, StatusCode::OK);
+        let cleared: CuaFusionStateDto =
+            serde_json::from_value(clear_val).expect("parse cleared state");
+        assert!(cleared.active_drawings.is_empty());
+
+        // 6. Instant command matches in dry-run, and is refused in Guide mode.
+        let (inst_status, inst_val) = json_request(
+            &app,
+            "POST",
+            "/api/v1/fabushi/computers/fusion/instant",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "text": "scroll down",
+                "frame_width": 1280,
+                "frame_height": 800
+            })),
+        )
+        .await;
+        assert_eq!(inst_status, StatusCode::OK);
+        let inst: CuaInstantResponseDto =
+            serde_json::from_value(inst_val).expect("parse instant resp");
+        assert!(inst.matched);
+        assert_eq!(inst.verb.as_deref(), Some("scroll"));
+        assert!(inst.refused_reason.is_none());
+
+        let (guide_status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/fabushi/computers/fusion/mode",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "mode": "guide"
+            })),
+        )
+        .await;
+        assert_eq!(guide_status, StatusCode::OK);
+
+        let (guide_inst_status, guide_inst_val) = json_request(
+            &app,
+            "POST",
+            "/api/v1/computers/fusion/instant",
+            Some(&token_u1),
+            None,
+            Some(json!({
+                "session_id": "s1",
+                "text": "scroll down",
+                "frame_width": 1280,
+                "frame_height": 800
+            })),
+        )
+        .await;
+        assert_eq!(guide_inst_status, StatusCode::OK);
+        let guide_inst: CuaInstantResponseDto =
+            serde_json::from_value(guide_inst_val).expect("parse guide instant resp");
+        assert!(guide_inst.matched);
+        assert!(
+            guide_inst
+                .refused_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("guide_mode_read_only")),
+            "Guide mode must refuse scroll instant action: {guide_inst:?}"
+        );
+
+        // 7. Tenant isolation: user 2 with same session_id sees clean DryRun defaults.
+        let (u2_status, u2_val) = json_request(
+            &app,
+            "GET",
+            "/api/v1/fabushi/computers/fusion/state?session_id=s1",
+            Some(&token_u2),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(u2_status, StatusCode::OK);
+        let u2_state: CuaFusionStateDto = serde_json::from_value(u2_val).expect("parse u2 state");
+        assert_eq!(u2_state.mode, CuaInteractionModeDto::DryRun);
+        assert!(u2_state.consented_vendors.is_empty());
     }
 }
 

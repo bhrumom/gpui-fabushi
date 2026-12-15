@@ -1,5 +1,56 @@
 [
   {
+    "version": "2.68.0",
+    "date": "2026-12-15",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "重磅发布 Fabushi Computer Use 3.0 四模式交互引擎与隐私作用域（`Dry-Run` / `Background` / `Drive` / `Guide` + `AppPrivate`）：支持零注入预演（`Dry-Run`）、不移动光标/不抢焦点且自动拦截系统全局热键防串窗的后台操作（`Background`）、需显式同意且撤权即秒停回退 `Dry-Run` 的真实键鼠直控（`Drive`），以及双端强制只读的「只教不点」引导模式（`Guide`）；新增绑定进程身份 `(pid, start_time_us)` 与双重黑底遮罩的 `AppPrivate` 单应用隐私模式，以及按 AI 供应商维度的实时披露状态与一键同意门控。",
+            "全新推出 Guide / Overlay 16 动词屏幕标注系统与防伪造 Markdown 回答卡（`computer_annotate`）：支持 `box`/`highlight`/`circle`/`ellipse`/`line`/`arrow`/`stroke`/`pen`/`marker`/`step`/`label`/`card`/`text`/`erase`/`clear`/`answer` 与 `#N` 元素锚定、描边选择性点击穿透（高亮框内部仍可直接点击底层应用）、8Hz 随窗/随元素追踪与可选 `draw_visible` 截图可见开关；全链路强制佩戴 `F` / `Fabushi` 防伪标识，内置防钓鱼诱导口令拦截、Markdown 与裸 URL 链接剥离、禁系统图标及密码框重叠拒绝（`draw_secure_field`）。",
+            "新增零模型毫秒级即时指令与 12 语种语音即停（`computer_instant`）：本地确定性解析滚动、翻页、标签切换、缩放、快捷键、点击、键入、打开应用及 15 秒窗口内 `again`/`a little more` 复读，复合任务自动转交模型规划，全部经由同一安全门与当前交互模式执行，并内置 12 语种全句即停词与语音降噪清洗。",
+            "引入 256×160 非漂移 `FrameGate` 感知门控、17×17 目标块 / ±48px 局部防过期与紧凑 `#N` `ElementTable` 三层实时定位：通过 BT.601 非漂移亮度网格与 `verified_t` 消除渐进变化漏检与误判过期，叠加 `FreshFrameBarrier` 停机后强制新帧、3 次无变化 `Stuck` 断路器、0.5% 窗外亮像素锁存熔断 `PrivateFrameGuard`，以及跳过密码子树、无变更空包节流、值无关 ±1pt 动作前复核的紧凑 `#N` 元素表与三层 `LiveTargetResolver`。",
+            "内置 11 语种确定性安全底线（`SafetyFloor`）与全链路六时钟延迟瀑布流（`CuaSixClocks`）：对 `$IFS`/反斜杠/引号拆词 Shell 混淆实施硬拦截，对删除组合键与多行键入强制确认，覆盖 11 语种高危按钮（发送/删除/支付/提交等）即使模型风险分偏低仍强制弹窗；新增桌面端浮动窗口与动态刘海 Pill 的悬停暂停 60s 倒计时确认条、`See / Send / Think / Act / App / Check / Confirm` 六时钟瀑布流与「Dry-Run 安全回放」。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面加固 macOS / Linux / Windows 三端原生桌面操控引擎（`fabushi_remote_engine`）：macOS 启用全屏 `SCContentFilter` 排除 Fabushi 自身窗口、listen-only `CGEventTap` 人类优先被动自动礼让与全模式 `Esc × 2` 紧急熔断（自发事件统一标记 `0x05C7D1FE` + `Sensitive`/`Standard`/`Assistive` 三档指针容差）、Carbon `TIS` / `UCKeyTranslate` 动态多语言键盘布局与 ≤20 UTF-16 分片、`IsSecureEventInputEnabled()` 安全输入检测、`CGEventField(91/92)` 精准后台路由与 Electron/Chromium 200ms `axType` 稳定轮询；Linux 加固 X11 Composite+Damage `CompositePaintTracker`、AT-SPI2 数字密码角色 `40` + 白名单动作与 Wayland `AppPrivate` 禁选整屏；Windows 加固 `ApplicationFrameHost.exe` UWP 核验、Fail-Closed UIA 密码过滤、6 步动作阶梯、`GetMessageW == -1` 钩子丢失熔断与 `SendInput` 半发抬键恢复。",
+            "全面升级离线 CLI 体检命令 `fabushi computer doctor | status | permissions`（支持 JSON 与 `--format text` 双输出）：一站式诊断三端系统权限与精确 System Settings 修复路径、四模式与隐私作用域矩阵、指针容差、`Esc × 2` 熔断就绪度、键盘布局与安全输入、多屏 HiDPI 缩放、本地 `fabushi-remote-daemon`、沙盒运行时（`lume`/`docker`/`podman`/`qemu`）及零密钥值泄露的 AI Provider 环境变量名探针。",
+            "新增规范 `/api/v1/fabushi/computers/fusion/{state,mode,draw,instant}`（含 `/api/v1/computers/fusion/*` 兼容路由）带租户隔离与 `AuthBearer` 鉴权的 CUA 3.0 会话控制接口与前后端契约，与既有沙盒、会话传送（Teleport）、64 步批处理、三值状态验证及零 Token 工作流深度融合。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched Fabushi Computer Use 3.0 with a 4-mode interaction state machine and privacy scopes (`Dry-Run` / `Background` / `Drive` / `Guide` + `AppPrivate`): supports zero-injection simulation (`Dry-Run`), cursor-free background control that refuses OS-global shortcuts to prevent cross-app typing leaks (`Background`), explicit-consent foreground HID control that halts immediately and reverts to `Dry-Run` upon consent revocation (`Drive`), and a dual-enforced read-only `Guide` mode; adds `AppPrivate` capture bound to `(pid, process_start_time_us)` with double black masking plus per-vendor visual disclosure status and one-click consent.",
+            "Added the 16-verb Guide / Overlay screen annotation system and anti-spoofing Markdown Answer Cards (`computer_annotate`): supports `box`, `highlight`, `circle`, `ellipse`, `line`, `arrow`, `stroke`, `pen`, `marker`, `step`, `label`, `card`, `text`, `erase`, `clear`, and `answer` with `#N` element anchoring, stroked-outline-only selective click-through (keeping highlighted interiors clickable), 8Hz window/element tracking, and opt-in `draw_visible` capture visibility; enforces mandatory `F` / `Fabushi` attribution marks, anti-phishing credential-prompt blocking, Markdown + bare-URL link stripping, system-icon bans, and secure-field overlap refusal (`draw_secure_field`).",
+            "Added zero-model sub-millisecond Instant Commands and 12-language voice stop detection (`computer_instant`): deterministically handles scroll, paging, tab switching, zoom, chords, click, type, app open, and 15s `again` / `a little more` repeats while routing compound tasks back to the model planner—all governed by the same safety floor and active interaction mode.",
+            "Introduced the 256×160 non-drifting `FrameGate`, 17×17 target-patch & ±48px localized staleness gating, and compact `#N` `ElementTable` with 3-tier `LiveTargetResolver`: eliminates slow-drift misses via BT.601 luma grids and `verified_t`, adds post-stop `FreshFrameBarrier`, screen-aware 3-strike `Stuck` circuit breaking, latching `PrivateFrameGuard` (0.5% outside-rect lit-pixel trip), password-subtree exclusion, unchanged-table delta throttling, and value-free ±1pt pre-action element freshness checks.",
+            "Added an 11-language Deterministic Safety Floor (`SafetyFloor`) and Six-Clock Latency Waterfall (`CuaSixClocks`): strips `$IFS`/backslash/quote-split shell obfuscations for POSIX/Windows hard-deny rules, enforces confirmation on destructive delete chords and multiline typing, and forces confirmation on high-risk actions across 11 languages even when model risk scores are low; surfaces hover-to-pause 60s inline confirmation pills, `See / Send / Think / Act / App / Check / Confirm` latency waterfalls, and safe `Replay in Dry-Run` inside Floating CUA and Dynamic-Notch PiP."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Hardened the native cross-platform desktop control engine (`fabushi_remote_engine`) across macOS, Linux, and Windows: on macOS, added own-app `SCContentFilter` exclusion, listen-only `CGEventTap` human-priority auto-yield and global `Esc × 2` kill switch (self-tagged `0x05C7D1FE` + `Sensitive`/`Standard`/`Assistive` pointer tolerance presets), Carbon `TIS`/`UCKeyTranslate` international keyboard layout resolution with ≤20 UTF-16 chunking, `IsSecureEventInputEnabled()` guards, `CGEventField(91/92)` background routing, and an Electron/Chromium 200ms `axType` settle loop; on Linux, added X11 Composite+Damage `CompositePaintTracker`, numeric AT-SPI2 password role `40` + whitelisted actions, and fail-closed Wayland `AppPrivate` window-only checks; on Windows, added `ApplicationFrameHost.exe` UWP verification, fail-closed UIA password filtering, 6-step UIA action ladder, `GetMessageW == -1` hook-loss failsafe, and `SendInput` partial-send key-up recovery.",
+            "Upgraded the offline `fabushi computer doctor | status | permissions` CLI diagnostics (JSON and `--format text`): inspects macOS/Linux/Windows permissions with exact System Settings remediation paths, execution mode & capture scope matrices, pointer tolerance presets, `Esc × 2` kill-switch readiness, keyboard layout & secure-input guards, multi-display HiDPI scaling, local `fabushi-remote-daemon`, sandbox runtimes (`lume`/`docker`/`podman`/`qemu`), and zero-secret-leak AI provider env-var name presence.",
+            "Added tenant-scoped, `AuthBearer`-protected `/api/v1/fabushi/computers/fusion/{state,mode,draw,instant}` (and `/api/v1/computers/fusion/*`) APIs and backwards-compatible wire DTOs, seamlessly unified with Fabushi's local sandboxes, Consented Session Teleport, 64-step batching, Kleene 3-valued `VerifyStateEngine`, and zero-token workflows."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.67.0",
     "date": "2026-12-15",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.67.0",

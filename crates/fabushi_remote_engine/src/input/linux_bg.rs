@@ -1395,19 +1395,33 @@ fn send_x11_key(
     }
 
     let mut state_bits = 0u16;
+    let mut pressed_mods: Vec<(u8, u16)> = Vec::with_capacity(mod_codes.len());
     for &(mc, mask) in &mod_codes {
-        send_x11_key_event(conn, root, xid, mc, KeyButMask::from(state_bits), true)?;
+        if let Err(err) =
+            send_x11_key_event(conn, root, xid, mc, KeyButMask::from(state_bits), true)
+        {
+            for &(rmc, rmask) in pressed_mods.iter().rev() {
+                let _ = send_x11_key_event(conn, root, xid, rmc, KeyButMask::from(state_bits), false);
+                state_bits &= !rmask;
+            }
+            let _ = conn.flush();
+            return Err(err);
+        }
+        pressed_mods.push((mc, mask));
         state_bits |= mask;
     }
     let full_state = KeyButMask::from(state_bits);
-    send_x11_key_event(conn, root, xid, keycode, full_state, true)?;
-    let _ = conn.flush();
-    sleep(Duration::from_millis(KEY_HOLD_MS));
-    send_x11_key_event(conn, root, xid, keycode, full_state, false)?;
-    for &(mc, mask) in mod_codes.iter().rev() {
-        send_x11_key_event(conn, root, xid, mc, KeyButMask::from(state_bits), false)?;
+    let key_res = (|| -> Result<(), BackgroundRefusal> {
+        send_x11_key_event(conn, root, xid, keycode, full_state, true)?;
+        let _ = conn.flush();
+        sleep(Duration::from_millis(KEY_HOLD_MS));
+        send_x11_key_event(conn, root, xid, keycode, full_state, false)?;
+        Ok(())
+    })();
+    for &(mc, mask) in pressed_mods.iter().rev() {
+        let _ = send_x11_key_event(conn, root, xid, mc, KeyButMask::from(state_bits), false);
         state_bits &= !mask;
     }
     let _ = conn.flush();
-    Ok(())
+    key_res
 }

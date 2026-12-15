@@ -85,7 +85,8 @@ mod win32_uia {
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
         IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-        IUIAutomationRangeValuePattern, IUIAutomationScrollItemPattern, IUIAutomationScrollPattern,
+        IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
+        IUIAutomationScrollItemPattern, IUIAutomationScrollPattern,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
         ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
         ToggleState_Off, ToggleState_On, TreeScope, TreeScope_Children, TreeScope_Element,
@@ -94,8 +95,8 @@ mod win32_uia {
         UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId,
         UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
         UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-        UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-        UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
+        UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+        UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
         UIA_RangeValuePatternId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
         UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
         UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TogglePatternId,
@@ -763,12 +764,12 @@ mod win32_uia {
             .ok()
             .map(|b| b.to_string())
             .filter(|s| !s.trim().is_empty());
-        let is_password = read_cached_is_password(element);
-        let raw_value = read_cached_bstr(element, UIA_ValueValuePropertyId);
-        let value = if is_password == Some(true) {
+        let is_password =
+            crate::platform_guards::uia_is_password_fail_closed(read_cached_is_password(element));
+        let value = if is_password {
             None
         } else {
-            raw_value
+            read_cached_bstr(element, UIA_ValueValuePropertyId)
         };
         let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
         let focused = read_cached_bool(element, UIA_HasKeyboardFocusPropertyId);
@@ -1075,8 +1076,23 @@ mod win32_uia {
                         });
                     }
                 }
+                if let Ok(ct) = unsafe { element.CurrentControlType() } {
+                    if ct == UIA_EditControlTypeId && unsafe { element.SetFocus() }.is_ok() {
+                        return Ok(());
+                    }
+                }
+                if let Ok(pat) = unsafe { element.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) }
+                {
+                    if let Ok(legacy) = pat.cast::<IUIAutomationLegacyIAccessiblePattern>() {
+                        return unsafe { legacy.DoDefaultAction() }.map_err(|e| {
+                            RemoteEngineError::Other(format!(
+                                "UIA LegacyIAccessible.DoDefaultAction failed: {e}"
+                            ))
+                        });
+                    }
+                }
                 Err(RemoteEngineError::Unavailable(
-                    "target UIA element exposes no Invoke/Toggle/SelectionItem/ExpandCollapse pattern"
+                    "target UIA element exposes no Invoke/Toggle/SelectionItem/ExpandCollapse/SetFocus/LegacyIAccessible pattern"
                         .to_string(),
                 ))
             }
@@ -1673,7 +1689,8 @@ mod win32_uia {
             .ok()
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let is_password = read_cached_is_password(element) == Some(true);
+        let is_password =
+            crate::platform_guards::uia_is_password_fail_closed(read_cached_is_password(element));
         let value = if is_password {
             String::new()
         } else {

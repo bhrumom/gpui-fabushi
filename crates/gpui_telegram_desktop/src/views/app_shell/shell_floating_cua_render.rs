@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fabushi_harness::computer_use::{CuaInteractionMode, CuaSixClocks};
+use fabushi_remote_engine::input_arbiter::PointerTolerance;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::computer_contracts::{
@@ -1488,17 +1490,800 @@ impl AppShell {
             None
         };
 
+        // 5. CUA 3.0 Mode/Privacy Strip, Vendor Disclosure, Inline Hover-to-Pause Confirm, and Draw/Answer Strip
+        let mode_privacy_strip =
+            self.render_floating_cua_mode_privacy_strip(idx, window_id, state, pal, lang, cx);
+        let vendor_bar =
+            self.render_floating_cua_vendor_disclosure_bar(idx, window_id, state, pal, lang, cx);
+        let human_yield_banner = state.fusion_ui.human_yielded_banner.clone().map(|msg| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.5))
+                .bg(rgba(0x78350FE6))
+                .border_b_1()
+                .border_color(rgb(0xF59E0B))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFEF3C7))
+                        .child(msg),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(0xFDE68A))
+                        .child("Esc×2"),
+                )
+        });
+        let confirm_pill =
+            self.render_floating_cua_inline_confirm_pill(idx, window_id, state, pal, lang, cx);
+        let draw_answer_strip =
+            self.render_floating_cua_draw_and_answer_strip(idx, window_id, state, pal, lang, cx);
+
         div()
             .flex_1()
             .w_full()
             .min_h(px(0.0))
             .flex()
             .flex_col()
+            .child(mode_privacy_strip)
+            .child(vendor_bar)
+            .when_some(human_yield_banner, |col, b| col.child(b))
             .when_some(checkpoint_banner, |col, b| col.child(b))
+            .when_some(confirm_pill, |col, p| col.child(p))
             .child(viewport)
+            .when_some(draw_answer_strip, |col, strip| col.child(strip))
             .child(bottom_strip)
             .when_some(timeline_drawer, |col, drawer| col.child(drawer))
             .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_floating_cua_mode_privacy_strip(
+        &self,
+        idx: usize,
+        window_id: &str,
+        state: &FloatingComputerStreamState,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let is_zh = lang.starts_with("zh");
+        let cur_mode = state.fusion_ui.interaction_mode;
+        let drive_consented = state.fusion_ui.drive_consent;
+        let modes = [
+            (CuaInteractionMode::DryRun, tr_str(lang, "演练", "Dry-Run"), 0x64748B_u32),
+            (CuaInteractionMode::Background, tr_str(lang, "后台", "Background"), 0x3B82F6_u32),
+            (CuaInteractionMode::Drive, tr_str(lang, "直控", "Drive"), 0xF59E0B_u32),
+            (CuaInteractionMode::Guide, tr_str(lang, "引导", "Guide"), 0x8B5CF6_u32),
+        ];
+
+        let mut mode_pills = div().flex().items_center().gap(px(2.5));
+        for (m_i, (mode, label, accent)) in modes.into_iter().enumerate() {
+            let active = cur_mode == mode;
+            let wid_m = window_id.to_string();
+            let next_drive_consent = mode == CuaInteractionMode::Drive && !(active && drive_consented);
+            let pill_label = if mode == CuaInteractionMode::Drive && active && drive_consented {
+                if is_zh { "直控·撤销" } else { "Drive · Revoke" }.to_string()
+            } else {
+                label.to_string()
+            };
+            mode_pills = mode_pills.child(
+                div()
+                    .id(("cua-fusion-mode-pill", idx * 16 + m_i))
+                    .cursor_pointer()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(4.5))
+                    .bg(if active {
+                        TdesktopThemePalette::rgba_with_alpha(accent, 0.30)
+                    } else {
+                        rgba(0xFFFFFF0A)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(accent).into()
+                    } else {
+                        rgba(0xFFFFFF12)
+                    })
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .text_size(px(8.5))
+                    .font_weight(if active {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        rgb(0xF8FAFC).into()
+                    } else {
+                        ob.text_secondary()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_floating_cua_interaction_mode(
+                                &wid_m,
+                                mode,
+                                next_drive_consent,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(pill_label),
+            );
+        }
+
+        let wid_priv = window_id.to_string();
+        let wid_dvis = window_id.to_string();
+        let wid_tol = window_id.to_string();
+        let tol_label = match state.fusion_ui.pointer_tolerance {
+            PointerTolerance::Sensitive => tr_str(lang, "敏", "Sen"),
+            PointerTolerance::Standard => tr_str(lang, "标", "Std"),
+            PointerTolerance::Assistive => tr_str(lang, "辅", "Ast"),
+        };
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(7.0))
+            .py(px(3.0))
+            .bg(ob.bg_surface())
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(mode_pills)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .id(("cua-fusion-private-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.5))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if state.fusion_ui.private_app_scope {
+                                rgba(0x10B9812E)
+                            } else {
+                                rgba(0xFFFFFF0B)
+                            })
+                            .border_1()
+                            .border_color(if state.fusion_ui.private_app_scope {
+                                rgb(0x10B981).into()
+                            } else {
+                                rgba(0xFFFFFF12)
+                            })
+                            .text_size(px(8.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if state.fusion_ui.private_app_scope {
+                                rgb(0xA7F3D0).into()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_floating_cua_private_scope(&wid_priv, cx);
+                                }),
+                            )
+                            .child(if state.fusion_ui.private_app_scope {
+                                tr_str(lang, "隐私应用", "Private App")
+                            } else {
+                                tr_str(lang, "全屏", "Screen")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-fusion-draw-vis-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.5))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if state.fusion_ui.draw_visible {
+                                rgba(0x8B5CF630)
+                            } else {
+                                rgba(0xFFFFFF0B)
+                            })
+                            .text_size(px(8.0))
+                            .text_color(if state.fusion_ui.draw_visible {
+                                rgb(0xDDD6FE).into()
+                            } else {
+                                ob.text_muted()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_floating_cua_draw_visible(&wid_dvis, cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "标注可见", "Draw Vis")),
+                    )
+                    .child(
+                        div()
+                            .id(("cua-fusion-tol-btn", idx))
+                            .cursor_pointer()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0xFFFFFF0B))
+                            .text_size(px(8.0))
+                            .text_color(ob.text_muted())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cycle_floating_cua_pointer_tolerance(&wid_tol, cx);
+                                }),
+                            )
+                            .child(format!("{}:{tol_label}", tr_str(lang, "灵敏", "Tol"))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_floating_cua_vendor_disclosure_bar(
+        &self,
+        idx: usize,
+        window_id: &str,
+        state: &FloatingComputerStreamState,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let is_zh = lang.starts_with("zh");
+        let active_streaming = state.status == FloatingCuaConnectionStatus::Live && !state.paused;
+        let status_label = state
+            .fusion_ui
+            .vendor_disclosure_status(active_streaming, is_zh);
+        let needs_consent = !state.fusion_ui.vendor_consented;
+        let wid_grant = window_id.to_string();
+        let vendor_name = state.fusion_ui.active_vendor.clone();
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(7.0))
+            .py(px(2.5))
+            .bg(if needs_consent {
+                rgba(0x78350FD8)
+            } else {
+                rgba(0x0B1120B8)
+            })
+            .border_b_1()
+            .border_color(if needs_consent {
+                rgb(0xF59E0B).into()
+            } else {
+                ob.border_hairline()
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(8.5))
+                    .text_color(if needs_consent {
+                        rgb(0xFEF3C7).into()
+                    } else {
+                        ob.text_muted()
+                    })
+                    .child(if needs_consent {
+                        format!(
+                            "{}: {}",
+                            tr_str(lang, "需确认共享给新模型商", "New AI vendor disclosure"),
+                            vendor_name
+                        )
+                    } else {
+                        status_label
+                    }),
+            )
+            .when(needs_consent, |row| {
+                row.child(
+                    div()
+                        .id(("cua-fusion-vendor-consent-btn", idx))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(5.5))
+                        .py(px(1.5))
+                        .rounded(px(4.5))
+                        .bg(rgb(0xF59E0B))
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0x0B1120))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.grant_floating_cua_vendor_disclosure(
+                                    &wid_grant,
+                                    vendor_name.clone(),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(tr_str(lang, "同意共享", "Allow Vendor")),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_floating_cua_inline_confirm_pill(
+        &self,
+        idx: usize,
+        window_id: &str,
+        state: &FloatingComputerStreamState,
+        _pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let conf = state
+            .fusion_ui
+            .pending_confirm
+            .as_ref()
+            .filter(|c| c.resolved.is_none())?;
+        let wid_hover = window_id.to_string();
+        let wid_cancel = window_id.to_string();
+        let wid_confirm = window_id.to_string();
+        let pct = conf.progress_fraction();
+        let timer_txt = if conf.hovered {
+            tr_str(lang, "悬停暂停", "Paused on hover").to_string()
+        } else {
+            format!("{}s", conf.remaining_secs())
+        };
+
+        Some(
+            div()
+                .id(("cua-fusion-inline-confirm", idx))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(5.0))
+                .bg(rgba(0x78350FF0))
+                .border_b_1()
+                .border_color(rgb(0xF59E0B))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_floating_cua_confirm_hovered(&wid_hover, *hovered, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xFEF3C7))
+                                        .child(format!(
+                                            "{} · {}",
+                                            conf.target_description, timer_txt
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(8.5))
+                                        .text_color(rgb(0xFDE68A))
+                                        .child(conf.risk_reason.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("cua-fusion-confirm-cancel", idx))
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.5))
+                                        .bg(rgba(0xFFFFFF18))
+                                        .text_size(px(9.0))
+                                        .text_color(rgb(0xF8FAFC))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.resolve_floating_cua_inline_confirm(
+                                                    &wid_cancel,
+                                                    false,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "取消 (Esc)", "Cancel (Esc)")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cua-fusion-confirm-ok", idx))
+                                        .cursor_pointer()
+                                        .px(px(6.5))
+                                        .py(px(2.0))
+                                        .rounded(px(4.5))
+                                        .bg(rgb(0xF59E0B))
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x0B1120))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.resolve_floating_cua_inline_confirm(
+                                                    &wid_confirm,
+                                                    true,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "确认 (Enter)", "Confirm (Enter)")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(3.0))
+                        .rounded(px(2.0))
+                        .bg(rgba(0xFFFFFF22))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(pct))
+                                .rounded(px(2.0))
+                                .bg(rgb(0xFBBF24)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_floating_cua_draw_and_answer_strip(
+        &self,
+        idx: usize,
+        window_id: &str,
+        state: &FloatingComputerStreamState,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let draw_cnt = state.fusion_ui.active_draw_count;
+        let kept_cnt = state.fusion_ui.kept_draw_count;
+        let answer_card = state.fusion_ui.active_answer_card.as_ref();
+        if draw_cnt == 0 && answer_card.is_none() {
+            return None;
+        }
+        let ob = pal.openbot_palette();
+        let wid_clear = window_id.to_string();
+        let wid_copy = window_id.to_string();
+        let wid_insert = window_id.to_string();
+        let wid_dismiss = window_id.to_string();
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(5.0))
+                .bg(ob.bg_surface())
+                .border_t_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when(draw_cnt > 0, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_secondary())
+                                    .child(format!(
+                                        "{}: {} ({} {})",
+                                        tr_str(lang, "屏幕引导标注", "Guide Drawings"),
+                                        draw_cnt,
+                                        kept_cnt,
+                                        tr_str(lang, "固定", "kept")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id(("cua-fusion-clear-draw", idx))
+                                    .cursor_pointer()
+                                    .px(px(5.5))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0xF9731628))
+                                    .border_1()
+                                    .border_color(rgb(0xFB923C))
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFEDD5))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_floating_cua_drawings(&wid_clear, cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "清除标注", "Clear Drawings")),
+                            ),
+                    )
+                })
+                .when_some(answer_card, |col, card| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .px(px(7.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(0x0F172AE6))
+                            .border_1()
+                            .border_color(rgb(0x8B5CF6))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.5))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .w(px(14.0))
+                                                    .h(px(14.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(0x8B5CF6))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(8.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .child("F"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xE2E8F0))
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        card.brand_header, card.title
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .id(("cua-answer-copy", idx))
+                                                    .cursor_pointer()
+                                                    .px(px(4.5))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xFFFFFF14))
+                                                    .text_size(px(8.0))
+                                                    .text_color(rgb(0xE2E8F0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.handle_floating_cua_answer_card_action(
+                                                                &wid_copy, "copy", cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "复制", "Copy")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("cua-answer-insert", idx))
+                                                    .cursor_pointer()
+                                                    .px(px(4.5))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0x8B5CF638))
+                                                    .text_size(px(8.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xDDD6FE))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.handle_floating_cua_answer_card_action(
+                                                                &wid_insert, "insert", cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "插入", "Insert")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("cua-answer-dismiss", idx))
+                                                    .cursor_pointer()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xFFFFFF10))
+                                                    .text_size(px(8.0))
+                                                    .text_color(rgb(0x94A3B8))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.handle_floating_cua_answer_card_action(
+                                                                &wid_dismiss, "dismiss", cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("×"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(0xF1F5F9))
+                                    .child(card.sanitized_body.clone()),
+                            )
+                            .when_some(state.fusion_ui.last_answer_status.clone(), |c, note| {
+                                c.child(
+                                    div()
+                                        .text_size(px(8.0))
+                                        .text_color(rgb(0xA5B4FC))
+                                        .child(note),
+                                )
+                            }),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_floating_cua_six_clocks_waterfall(
+        clocks: &[CuaSixClocks],
+        pal: &TdesktopThemePalette,
+        lang: &str,
+    ) -> Option<AnyElement> {
+        if clocks.is_empty() {
+            return None;
+        }
+        let ob = pal.openbot_palette();
+        let mut rows = div().flex().flex_col().gap(px(2.5));
+        for entry in clocks.iter().rev().take(4).rev() {
+            let see = entry.observation_ms.unwrap_or(0.0).max(0.0);
+            let send = entry.transport_ms.unwrap_or(0.0).max(0.0);
+            let think = entry.inference_ms.unwrap_or(0.0).max(0.0);
+            let act = entry.dispatch_ms.unwrap_or(0.0).max(0.0);
+            let app = entry.app_response_ms.unwrap_or(0.0).max(0.0);
+            let chk = entry.feedback_ms.unwrap_or(0.0).max(0.0);
+            let wait = entry.confirm_wait_ms.unwrap_or(0.0).max(0.0);
+            let sum = (see + send + think + act + app + chk + wait).max(1.0);
+            let total_disp = entry.total_ms.unwrap_or(sum).round() as u64;
+            let segments: [(f64, u32); 7] = [
+                (see, 0x38BDF8),
+                (send, 0x60A5FA),
+                (think, 0xA78BFA),
+                (act, 0x34D399),
+                (app, 0x2DD4BF),
+                (chk, 0x22D3EE),
+                (wait, 0xF59E0B),
+            ];
+            let mut bar = div()
+                .flex_1()
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .overflow_hidden()
+                .bg(rgba(0xFFFFFF12))
+                .flex()
+                .items_center();
+            for (ms, color) in segments {
+                if ms > 0.1 {
+                    let frac = (ms / sum) as f32;
+                    bar = bar.child(div().h_full().w(relative(frac)).bg(rgb(color)));
+                }
+            }
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w(px(74.0))
+                            .truncate()
+                            .text_size(px(8.0))
+                            .text_color(ob.text_secondary())
+                            .child(entry.command.clone()),
+                    )
+                    .child(bar)
+                    .child(
+                        div()
+                            .w(px(38.0))
+                            .text_size(px(8.0))
+                            .text_color(ob.text_muted())
+                            .child(format!("{total_disp}ms")),
+                    ),
+            );
+        }
+
+        Some(
+            div()
+                .w_full()
+                .pt(px(3.0))
+                .border_t_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_secondary())
+                        .child(tr_str(
+                            lang,
+                            "六时钟延迟瀑布 (观测/传输/推理/执行/响应/复核/确认)",
+                            "Six-Clock Waterfall (See/Send/Think/Act/App/Check/Confirm)",
+                        )),
+                )
+                .child(rows)
+                .into_any_element(),
+        )
     }
 
     fn render_floating_cua_quick_launcher(
@@ -1739,10 +2524,12 @@ impl AppShell {
         let wid_next = window_id.to_string();
         let wid_ba = window_id.to_string();
         let wid_exp = window_id.to_string();
+        let wid_dry_replay = window_id.to_string();
+        let waterfall_opt =
+            Self::render_floating_cua_six_clocks_waterfall(&state.fusion_ui.recent_clocks, pal, lang);
 
         let Some(traj) = state.trajectory.as_ref() else {
             return div()
-                .h(px(64.0))
                 .w_full()
                 .flex_shrink_0()
                 .px(px(10.0))
@@ -1753,7 +2540,7 @@ impl AppShell {
                 .flex()
                 .flex_col()
                 .justify_center()
-                .gap(px(2.0))
+                .gap(px(3.0))
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -1771,6 +2558,7 @@ impl AppShell {
                             "No trajectory steps recorded yet — GUI actions will appear here with before/after frames and verify badges",
                         )),
                 )
+                .when_some(waterfall_opt, |col, wf| col.child(wf))
                 .into_any_element();
         };
 
@@ -1915,6 +2703,33 @@ impl AppShell {
                                         2 => tr_str(lang, "执行前画面", "Before"),
                                         _ => tr_str(lang, "执行后画面", "After"),
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .id(("cua-tl-dry-run-replay", idx))
+                                    .cursor_pointer()
+                                    .px(px(5.5))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(if state.fusion_ui.dry_run_replay_active {
+                                        rgba(0x64748B44)
+                                    } else {
+                                        rgba(0xFFFFFF12)
+                                    })
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.start_floating_cua_dry_run_replay(
+                                                &wid_dry_replay,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "演练回放", "Replay in Dry-Run")),
                             )
                             .child(
                                 div()
@@ -2111,6 +2926,7 @@ impl AppShell {
                         }),
                 )
             })
+            .when_some(waterfall_opt, |col, wf| col.child(wf))
             .when_some(state.ffmpeg_export_status.clone(), |col, status| {
                 col.child(
                     div()

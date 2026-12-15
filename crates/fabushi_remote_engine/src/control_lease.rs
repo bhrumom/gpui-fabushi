@@ -18,6 +18,7 @@ pub enum ControlHubEvent {
     SessionUpdated(RemoteSessionDto),
     SessionDisconnected { session_id: String },
     AllDisconnected { count: usize, override_epoch: u64 },
+    HumanInputYielded { reason: String, override_epoch: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -640,5 +641,39 @@ impl RemoteControlHub {
             override_epoch: epoch,
         });
         count
+    }
+
+    /// Preempts active AI MCP sessions when passive human input (key/click/scroll/drag or
+    /// qualified pointer motion) triggers automatic human-priority yield.
+    pub fn preempt_by_human_input(&self, reason: &str) -> u64 {
+        let evicted_ids: Vec<String> = {
+            let mut guard = self.sessions.write();
+            let ids: Vec<String> = guard
+                .values()
+                .filter(|entry| entry.dto.controller_kind == RemoteControllerKind::AiMcp)
+                .map(|entry| entry.dto.session_id.clone())
+                .collect();
+            for id in &ids {
+                guard.remove(id);
+            }
+            ids
+        };
+        let epoch = self.bump_user_override();
+        for session_id in &evicted_ids {
+            let _ = self.event_tx.send(ControlHubEvent::SessionDisconnected {
+                session_id: session_id.clone(),
+            });
+        }
+        tracing::info!(
+            reason,
+            evicted_ai_sessions = evicted_ids.len(),
+            override_epoch = epoch,
+            "human input arbiter preempted active AI control"
+        );
+        let _ = self.event_tx.send(ControlHubEvent::HumanInputYielded {
+            reason: reason.to_string(),
+            override_epoch: epoch,
+        });
+        epoch
     }
 }

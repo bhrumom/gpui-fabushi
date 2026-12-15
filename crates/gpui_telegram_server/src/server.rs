@@ -2749,6 +2749,39 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             post(routes::computers::computer_agent_exec)
                 .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
+        // --- Fabushi Computer-Use 3.0 Fusion Session Controls ---
+        .route(
+            "/api/v1/fabushi/computers/fusion/state",
+            get(routes::computers::computers_fusion_state),
+        )
+        .route(
+            "/api/v1/fabushi/computers/fusion/mode",
+            post(routes::computers::computers_fusion_mode),
+        )
+        .route(
+            "/api/v1/fabushi/computers/fusion/draw",
+            post(routes::computers::computers_fusion_draw),
+        )
+        .route(
+            "/api/v1/fabushi/computers/fusion/instant",
+            post(routes::computers::computers_fusion_instant),
+        )
+        .route(
+            "/api/v1/computers/fusion/state",
+            get(routes::computers::computers_fusion_state),
+        )
+        .route(
+            "/api/v1/computers/fusion/mode",
+            post(routes::computers::computers_fusion_mode),
+        )
+        .route(
+            "/api/v1/computers/fusion/draw",
+            post(routes::computers::computers_fusion_draw),
+        )
+        .route(
+            "/api/v1/computers/fusion/instant",
+            post(routes::computers::computers_fusion_instant),
+        )
         // --- Tailscale-style Mesh Coordination, STUN & Built-in DERP WebSocket ---
         .route(
             "/api/v1/tailnet/register",

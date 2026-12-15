@@ -863,14 +863,13 @@ fn is_xaml_host_hwnd(hwnd: HWND) -> bool {
         return false;
     }
     let full = String::from_utf16_lossy(&path_buf[..len as usize]).to_ascii_lowercase();
+    if crate::platform_guards::is_application_frame_host_image(&full) {
+        return true;
+    }
     let exe = full.rsplit(['\\', '/']).next().unwrap_or("");
     matches!(
         exe,
-        "calculatorapp.exe"
-            | "calc.exe"
-            | "applicationframehost.exe"
-            | "photos.exe"
-            | "systemsettings.exe"
+        "calculatorapp.exe" | "calc.exe" | "photos.exe" | "systemsettings.exe"
     ) || (exe == "notepad.exe"
         && (full.contains("\\windowsapps\\") || full.contains("/windowsapps/")))
 }

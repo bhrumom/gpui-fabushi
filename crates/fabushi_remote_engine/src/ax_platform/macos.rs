@@ -1281,12 +1281,15 @@ mod imp {
         }
         *visited += 1;
         let role = ax_string(el, "AXRole").unwrap_or_else(|| "unknown".into());
+        let subrole = ax_string(el, "AXSubrole");
+        let is_secure_field =
+            role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField");
         let name = ax_string(el, "AXTitle")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| ax_string(el, "AXDescription").filter(|s| !s.trim().is_empty()))
             .or_else(|| ax_string(el, "AXHelp").filter(|s| !s.trim().is_empty()))
             .or_else(|| ax_string(el, "AXPlaceholderValue").filter(|s| !s.trim().is_empty()));
-        let value = if role == "AXSecureTextField" {
+        let value = if is_secure_field {
             None
         } else {
             ax_string(el, "AXValue").filter(|s| !s.trim().is_empty())
@@ -1306,6 +1309,7 @@ mod imp {
 
         let has_interactive_actions = actions.iter().any(|a| a != "focus");
         let is_empty_layout_wrapper = !is_root
+            && !is_secure_field
             && is_collapsible_layout_role(&role)
             && name.is_none()
             && value.is_none()
@@ -1321,7 +1325,8 @@ mod imp {
         } else {
             depth + 1
         };
-        if depth < max_depth
+        if !is_secure_field
+            && depth < max_depth
             && raw_depth < MAX_AX_RAW_DEPTH
             && *visited < MAX_AX_WALK_NODES
             && Instant::now() < deadline
@@ -1535,7 +1540,7 @@ mod imp {
                     )
                 }
             }
-            "set_value" => {
+            "set_value" | "type" | "type_text" => {
                 let attr = CFString::new("AXValue");
                 let text = value.unwrap_or("");
                 let role = ax_string(el, "AXRole").unwrap_or_default();
@@ -1562,13 +1567,61 @@ mod imp {
                         }
                     }
                 } else {
-                    let cf_str = CFString::new(text);
-                    unsafe {
-                        AXUIElementSetAttributeValue(
-                            el,
-                            attr.as_concrete_TypeRef(),
-                            cf_str.as_CFTypeRef(),
-                        )
+                    // For text inputs (especially async Electron/Chromium contenteditable fields),
+                    // try AXSelectedText first and poll AXValue every 10ms up to 200ms before
+                    // falling back to AXValue (stripping Electron's lone "\n" sentinel).
+                    let before_val = ax_string(el, "AXValue").unwrap_or_default();
+                    let is_append_like = matches!(lower.as_str(), "type" | "type_text");
+                    let mut settled_via_selected = false;
+                    if is_append_like && !text.is_empty() {
+                        let sel_attr = CFString::new("AXSelectedText");
+                        let cf_ins = CFString::new(text);
+                        let sel_rc = unsafe {
+                            AXUIElementSetAttributeValue(
+                                el,
+                                sel_attr.as_concrete_TypeRef(),
+                                cf_ins.as_CFTypeRef(),
+                            )
+                        };
+                        if sel_rc == AX_OK {
+                            let settle_deadline = Instant::now() + Duration::from_millis(200);
+                            while Instant::now() < settle_deadline {
+                                if let Some(after) = ax_string(el, "AXValue") {
+                                    if crate::platform_guards::did_ax_insert_settle(
+                                        &before_val,
+                                        &after,
+                                        text,
+                                    ) {
+                                        settled_via_selected = true;
+                                        break;
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                    }
+                    if settled_via_selected {
+                        AX_OK
+                    } else {
+                        let target_text = if is_append_like {
+                            let base =
+                                crate::platform_guards::strip_electron_empty_sentinel(&before_val);
+                            if base.is_empty() {
+                                text.to_string()
+                            } else {
+                                format!("{base}{text}")
+                            }
+                        } else {
+                            text.to_string()
+                        };
+                        let cf_str = CFString::new(&target_text);
+                        unsafe {
+                            AXUIElementSetAttributeValue(
+                                el,
+                                attr.as_concrete_TypeRef(),
+                                cf_str.as_CFTypeRef(),
+                            )
+                        }
                     }
                 }
             }

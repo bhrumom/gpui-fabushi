@@ -8,9 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fabushi_harness::computer_use::{
-    ComputerDeliveryMode, ComputerExecutionBackend, CuaToolActionClass,
-    LiveComputerUseCoordinator, RouteRefusalCode, RouteRequest, RouteTargetSpec,
-    SidecarDriverError, classify_computer_tool,
+    ComputerDeliveryMode, ComputerExecutionBackend, CuaClockSample, CuaFusionPreflightDecision,
+    CuaInteractionMode, CuaToolActionClass, DrawBoardItem, DrawVerb, InstantFrameSize,
+    InstantPointer, LiveComputerUseCoordinator, RouteRefusalCode, RouteRequest, RouteTargetSpec,
+    SidecarDriverError, classify_computer_tool, is_stop_phrase, parse_draw_color,
+    sanitize_answer_insert_text,
+};
+use fabushi_remote_engine::draw_overlay_bridge::{NativeDrawKind, NativeDrawPrimitive};
+use fabushi_remote_engine::input_arbiter::{
+    ArbiterDecision, ArbiterMode, HumanInputTapStatus, start_native_human_input_tap,
+    stop_native_human_input_tap,
 };
 use gpui_telegram_agent::computer::cloud_bridge::BoxFuture;
 use gpui_telegram_agent::computer::{
@@ -25,9 +32,11 @@ use gpui_telegram_core::error::{Result as CoreResult, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
     ActionTarget, AgentCursorPresenceDto, CloudAuthMethod, ComputerNodeDto, ComputerNodeKind,
     ComputerRunPolicy, ComputerWindowStreamEventKind, HostCapabilitiesDto, InputDeliveryMode,
-    RemoteComputerCommandRequest, RemoteComputerOp, RichCuaAction, StatePredicateDto,
-    UpdateBotComputerRequest, UpsertCloudComputerRequest, WindowCaptureMode,
+    RemoteComputerCommandRequest, RemoteComputerOp, StatePredicateDto, UpdateBotComputerRequest,
+    UpsertCloudComputerRequest, WindowCaptureMode,
 };
+#[cfg(test)]
+use gpui_telegram_proto::computer_contracts::RichCuaAction;
 use gpui_telegram_proto::remote_control_contracts::{
     CursorMotionStyle, CursorShape, StreamTargetKind, WindowStreamFrameDto, WindowStreamMode,
 };
@@ -333,7 +342,9 @@ impl DesktopComputerCloudProvider {
             }
         }
 
+        let started_ms = now_unix_ms_u64() as f64;
         let res = execute_desktop_local_ai_op(node_id, &cmd_id, caller_label, remote_op).await;
+        let finished_ms = now_unix_ms_u64() as f64;
         let out = AgentComputerExecOutput {
             node_id: res.node_id,
             ok: res.ok,
@@ -346,9 +357,585 @@ impl DesktopComputerCloudProvider {
         };
         reconcile_local_cursor_overlay_after_op(req_session_id, remote_op, &out);
         if let Some(coord) = self.computer_use.as_ref() {
+            let sid = req_session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            coord.fusion().record_clock_sample(
+                sid,
+                CuaClockSample {
+                    cmd_id: cmd_id.clone(),
+                    turn: 1,
+                    index: 0,
+                    command: format!("{remote_op:?}").chars().take(64).collect(),
+                    frame_seq: PROVIDER_FRAME_SEQ.load(Ordering::Relaxed),
+                    frame_captured_ms: Some((started_ms - 8.0).max(0.0)),
+                    frame_verified_ms: Some(started_ms),
+                    request_sent_ms: Some(started_ms),
+                    headers_received_ms: Some(started_ms),
+                    line_start_ms: Some(started_ms),
+                    line_done_ms: Some(started_ms),
+                    dispatched_ms: Some(finished_ms),
+                    confirm_wait_ms: None,
+                    app_response_ms: Some(finished_ms),
+                    app_frame_seq: None,
+                    feedback_sent_ms: Some(finished_ms),
+                    verdict: Some(if out.ok { "ok".to_string() } else { "err".to_string() }),
+                    error: (!out.ok && !out.stderr.is_empty()).then(|| out.stderr.clone()),
+                },
+            );
             emit_provider_cua_events(coord, node_id, caller_label, req_session_id, remote_op, &out);
         }
         out
+    }
+
+    /// Handles CUA 3.0 local fusion ops (`computer_mode`, `computer_annotate`,
+    /// `computer_instant`, `answer_insert`) directly through [`LiveComputerUseCoordinator::fusion`]
+    /// and `shared_remote_engine()` while upholding strict trust boundaries (LLM callers can
+    /// NEVER self-grant `drive_consent` or `vendor_disclosure`).
+    async fn try_execute_local_fusion_op(
+        &self,
+        node_id: &str,
+        req: &AgentComputerExecInput,
+    ) -> Option<AgentComputerExecOutput> {
+        let op = req.op.trim().to_ascii_lowercase();
+        if !matches!(
+            op.as_str(),
+            "computer_mode" | "computer_annotate" | "computer_instant" | "answer_insert"
+        ) {
+            return None;
+        }
+        let coord = self.computer_use.as_ref()?;
+        let fusion = coord.fusion();
+        let sid = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let now_ms = now_unix_ms_u64();
+
+        match op.as_str() {
+            "computer_mode" => {
+                if let Some(requested_mode_raw) = req
+                    .action
+                    .as_deref()
+                    .or(req.delivery_mode.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Some(next_mode) = CuaInteractionMode::parse_str(requested_mode_raw) else {
+                        return Some(AgentComputerExecOutput {
+                            node_id: node_id.to_string(),
+                            ok: false,
+                            exit_code: 400,
+                            stdout: String::new(),
+                            stderr: format!(
+                                "invalid_argument: unsupported CUA mode '{requested_mode_raw}' (expected dry-run|background|drive|guide)"
+                            ),
+                            entries: Vec::new(),
+                            frame_data_url: None,
+                            executed_by: "fabushi-cua-fusion".to_string(),
+                        });
+                    };
+                    // Trust boundary: LLM tool calls may NEVER self-grant drive_consent!
+                    let current = fusion.mode_snapshot(sid);
+                    if next_mode == CuaInteractionMode::Drive && !current.drive_consent {
+                        return Some(AgentComputerExecOutput {
+                            node_id: node_id.to_string(),
+                            ok: false,
+                            exit_code: 403,
+                            stdout: String::new(),
+                            stderr: "drive_consent_required: explicit host UI consent is required before entering Drive mode".to_string(),
+                            entries: Vec::new(),
+                            frame_data_url: None,
+                            executed_by: "fabushi-cua-fusion".to_string(),
+                        });
+                    }
+                    match fusion.set_mode(sid, next_mode, None, None) {
+                        Ok(snap) => {
+                            shared_remote_engine()
+                                .cua_runtime
+                                .input_arbiter()
+                                .set_mode(interaction_mode_to_arbiter_mode(snap.mode));
+                            return Some(AgentComputerExecOutput {
+                                node_id: node_id.to_string(),
+                                ok: true,
+                                exit_code: 0,
+                                stdout: serde_json::to_string(&snap).unwrap_or_default(),
+                                stderr: String::new(),
+                                entries: Vec::new(),
+                                frame_data_url: None,
+                                executed_by: "fabushi-cua-fusion".to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            return Some(AgentComputerExecOutput {
+                                node_id: node_id.to_string(),
+                                ok: false,
+                                exit_code: 409,
+                                stdout: String::new(),
+                                stderr: err.to_string(),
+                                entries: Vec::new(),
+                                frame_data_url: None,
+                                executed_by: "fabushi-cua-fusion".to_string(),
+                            });
+                        }
+                    }
+                }
+                let snap = fusion.mode_snapshot(sid);
+                Some(AgentComputerExecOutput {
+                    node_id: node_id.to_string(),
+                    ok: true,
+                    exit_code: 0,
+                    stdout: serde_json::to_string(&snap).unwrap_or_default(),
+                    stderr: String::new(),
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by: "fabushi-cua-fusion".to_string(),
+                })
+            }
+            "computer_annotate" => {
+                let raw_line = req
+                    .command
+                    .as_deref()
+                    .or(req.text.as_deref())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if raw_line.eq_ignore_ascii_case("clear")
+                    || req
+                        .action
+                        .as_deref()
+                        .is_some_and(|a| a.trim().eq_ignore_ascii_case("clear"))
+                {
+                    fusion.clear_drawings(sid);
+                    let _ = shared_remote_engine().cua_runtime.clear_draw_overlay();
+                    return Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: true,
+                        exit_code: 0,
+                        stdout: serde_json::json!({ "cleared": true, "active_draw_count": 0 })
+                            .to_string(),
+                        stderr: String::new(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    });
+                }
+                match fusion.apply_draw_line(sid, raw_line, &[], now_ms) {
+                    Ok(item) => {
+                        sync_session_draw_overlay(coord, sid);
+                        Some(AgentComputerExecOutput {
+                            node_id: node_id.to_string(),
+                            ok: true,
+                            exit_code: 0,
+                            stdout: serde_json::to_string(&item).unwrap_or_default(),
+                            stderr: String::new(),
+                            entries: Vec::new(),
+                            frame_data_url: None,
+                            executed_by: "fabushi-cua-fusion".to_string(),
+                        })
+                    }
+                    Err(err) => Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: false,
+                        exit_code: 400,
+                        stdout: String::new(),
+                        stderr: format!("{}: {err}", err.error_code()),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    }),
+                }
+            }
+            "computer_instant" => {
+                let phrase = req
+                    .text
+                    .as_deref()
+                    .or(req.command.as_deref())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if is_stop_phrase(phrase) {
+                    fusion.mark_session_stopped(sid, now_ms);
+                    let _ = shared_remote_engine().cua_runtime.clear_draw_overlay();
+                    shared_remote_engine().engage_kill_switch();
+                    return Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: true,
+                        exit_code: 0,
+                        stdout: serde_json::json!({ "matched": true, "stopped": true }).to_string(),
+                        stderr: String::new(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    });
+                }
+                let pointer = req.x.zip(req.y).map(|(x, y)| InstantPointer { x, y });
+                let frame = InstantFrameSize {
+                    width: req.width.unwrap_or(1280),
+                    height: req.height.unwrap_or(800),
+                };
+                let Some(plan) =
+                    fusion.try_instant_command(sid, phrase, std::env::consts::OS, pointer, frame, now_ms)
+                else {
+                    return Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: true,
+                        exit_code: 0,
+                        stdout: serde_json::json!({ "matched": false }).to_string(),
+                        stderr: String::new(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    });
+                };
+                let first_line = plan.command_lines.first().map(String::as_str);
+                let verb = first_line.and_then(|l| l.split_whitespace().next());
+                let preflight = fusion.preflight_action(
+                    sid,
+                    "computer_instant",
+                    verb,
+                    Some(phrase),
+                    None,
+                    pointer.map(|p| (f64::from(p.x), f64::from(p.y))),
+                    None,
+                    None,
+                    now_ms,
+                );
+                match preflight {
+                    CuaFusionPreflightDecision::Allow => Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: true,
+                        exit_code: 0,
+                        stdout: serde_json::json!({
+                            "matched": true,
+                            "summary": plan.summary,
+                            "command_lines": plan.command_lines,
+                            "requires_confirmation": false,
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    }),
+                    CuaFusionPreflightDecision::RequireConfirmation {
+                        reason,
+                        risk_score,
+                        target_description,
+                    } => Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: false,
+                        exit_code: 403,
+                        stdout: serde_json::json!({
+                            "matched": true,
+                            "summary": plan.summary,
+                            "requires_confirmation": true,
+                            "reason": reason,
+                            "risk_score": risk_score,
+                            "target_description": target_description,
+                        })
+                        .to_string(),
+                        stderr: format!("confirmation_required: {reason}"),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    }),
+                    CuaFusionPreflightDecision::Refuse {
+                        code,
+                        message,
+                        abort_turn,
+                    } => Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: false,
+                        exit_code: 403,
+                        stdout: serde_json::json!({
+                            "matched": true,
+                            "refused_code": code,
+                            "abort_turn": abort_turn,
+                        })
+                        .to_string(),
+                        stderr: format!("{code}: {message}"),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    }),
+                }
+            }
+            "answer_insert" => {
+                let raw = req
+                    .text
+                    .as_deref()
+                    .or(req.content.as_deref())
+                    .unwrap_or("");
+                let target = match (req.pid, req.window_id) {
+                    (Some(pid), Some(window_id)) if pid > 0 && window_id > 0 => {
+                        ActionTarget::Window { pid, window_id }
+                    }
+                    _ => ActionTarget::Desktop {
+                        display_id: req
+                            .display_id
+                            .clone()
+                            .unwrap_or_else(|| "primary".to_string()),
+                    },
+                };
+                match execute_safe_answer_insert(coord, sid, raw, target).await {
+                    Ok(sanitized) => Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: true,
+                        exit_code: 0,
+                        stdout: serde_json::json!({
+                            "inserted": true,
+                            "chars": sanitized.chars().count(),
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    }),
+                    Err(reason) => Some(AgentComputerExecOutput {
+                        node_id: node_id.to_string(),
+                        ok: false,
+                        exit_code: 403,
+                        stdout: String::new(),
+                        stderr: reason,
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "fabushi-cua-fusion".to_string(),
+                    }),
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn now_unix_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Maps Layer-1 [`CuaInteractionMode`] to native engine [`ArbiterMode`].
+pub fn interaction_mode_to_arbiter_mode(mode: CuaInteractionMode) -> ArbiterMode {
+    match mode {
+        CuaInteractionMode::DryRun => ArbiterMode::DryRun,
+        CuaInteractionMode::Background => ArbiterMode::Background,
+        CuaInteractionMode::Drive => ArbiterMode::Drive,
+        CuaInteractionMode::Guide => ArbiterMode::Guide,
+    }
+}
+
+/// Converts a Layer-1 [`DrawBoardItem`] into a native OS [`NativeDrawPrimitive`]
+/// carrying mandatory Fabushi brand attribution (`"F"` / `"Fabushi"`).
+pub fn draw_board_item_to_native_primitive(item: &DrawBoardItem) -> NativeDrawPrimitive {
+    let kind = match item.spec.verb {
+        DrawVerb::Box | DrawVerb::Highlight => NativeDrawKind::Box,
+        DrawVerb::Circle => NativeDrawKind::Circle,
+        DrawVerb::Ellipse => NativeDrawKind::Ellipse,
+        DrawVerb::Line => NativeDrawKind::Line,
+        DrawVerb::Arrow => NativeDrawKind::Arrow,
+        DrawVerb::Stroke | DrawVerb::Pen | DrawVerb::Marker => NativeDrawKind::Stroke,
+        DrawVerb::Step => NativeDrawKind::StepBadge,
+        DrawVerb::Label | DrawVerb::Text => NativeDrawKind::Label,
+        DrawVerb::Card => NativeDrawKind::Card,
+        DrawVerb::Answer => NativeDrawKind::AnswerCard,
+        DrawVerb::Erase | DrawVerb::Clear => NativeDrawKind::Box,
+    };
+    let rect = [
+        item.bounds[0].round() as i32,
+        item.bounds[1].round() as i32,
+        item.bounds[2].round().max(1.0) as i32,
+        item.bounds[3].round().max(1.0) as i32,
+    ];
+    let mut prim = NativeDrawPrimitive::new(item.item_id.clone(), kind, rect);
+    prim.points = item
+        .points
+        .iter()
+        .map(|[x, y]| [x.round() as i32, y.round() as i32])
+        .collect();
+    if item.spec.verb.is_card() {
+        prim.body = item.spec.text.clone();
+        prim.label = item.spec.options.id.clone();
+    } else {
+        prim.label = item.spec.text.clone();
+    }
+    prim.step_number = item.spec.step.and_then(|s| u8::try_from(s).ok());
+    if let Some(color_str) = item.spec.options.color.as_deref() {
+        if let Ok((_, rgba)) = parse_draw_color(color_str) {
+            prim.color_argb = (u32::from(rgba.a) << 24)
+                | (u32::from(rgba.r) << 16)
+                | (u32::from(rgba.g) << 8)
+                | u32::from(rgba.b);
+        }
+    }
+    if let Some(w) = item.spec.options.width {
+        prim.line_width = w as f32;
+    }
+    prim.straight = item.spec.options.straight;
+    prim.keep = item.spec.options.keep;
+    prim.sanitized()
+}
+
+/// Synchronizes all active [`DrawBoardItem`]s and the `draw_visible` flag for `session_id`
+/// into `shared_remote_engine().cua_runtime.draw_overlay()`.
+pub fn sync_session_draw_overlay(coord: &LiveComputerUseCoordinator, session_id: &str) {
+    let now_ms = now_unix_ms_u64();
+    let snap = coord.fusion().mode_snapshot(session_id);
+    let items = coord.fusion().draw_items(session_id, now_ms);
+    let native_items: Vec<NativeDrawPrimitive> = items
+        .iter()
+        .filter(|it| !matches!(it.spec.verb, DrawVerb::Erase | DrawVerb::Clear))
+        .map(draw_board_item_to_native_primitive)
+        .collect();
+    let runtime = &shared_remote_engine().cua_runtime;
+    let _ = runtime.draw_overlay().set_visible_to_capture(snap.draw_visible);
+    if native_items.is_empty() {
+        let _ = runtime.clear_draw_overlay();
+    } else {
+        let _ = runtime.apply_draw_primitives(native_items);
+    }
+}
+
+/// Starts the native listen-only human-input monitor (`CGEventTap` on macOS) when explicit
+/// Drive consent is active, wiring `Esc × 2` kill-switch and human pointer/key takeover back
+/// into both [`CuaFusionSessionController`] and `shared_remote_engine()`.
+pub fn activate_drive_human_input_tap(
+    coord: Arc<LiveComputerUseCoordinator>,
+    session_id: String,
+    on_human_yield: Option<Arc<dyn Fn(String) + Send + Sync>>,
+) -> HumanInputTapStatus {
+    let runtime = Arc::clone(&shared_remote_engine().cua_runtime);
+    let arbiter = Arc::clone(runtime.input_arbiter());
+    arbiter.set_mode(ArbiterMode::Drive);
+    start_native_human_input_tap(
+        arbiter,
+        Arc::new(move |decision| match decision {
+            ArbiterDecision::ClearOverlayAndSpeech => {
+                coord.fusion().clear_drawings(&session_id);
+                let _ = runtime.clear_draw_overlay();
+                runtime.cursor_overlay().hide();
+            }
+            ArbiterDecision::YieldToHuman { reason, .. } => {
+                coord
+                    .fusion()
+                    .mark_session_stopped(&session_id, now_unix_ms_u64());
+                runtime.release_dangling_held_inputs();
+                runtime.cursor_overlay().hide();
+                let _ = runtime.control_hub().preempt_by_human_input(&reason);
+                shared_remote_engine().set_local_ai_control_enabled(false);
+                if let Some(cb) = on_human_yield.as_ref() {
+                    cb(reason);
+                }
+            }
+            ArbiterDecision::KillAll { reason } => {
+                let _ = coord.fusion().revoke_drive_consent(&session_id);
+                coord.fusion().clear_drawings(&session_id);
+                coord
+                    .fusion()
+                    .mark_session_stopped(&session_id, now_unix_ms_u64());
+                runtime.release_dangling_held_inputs();
+                let _ = runtime.clear_draw_overlay();
+                runtime.cursor_overlay().hide();
+                shared_remote_engine().engage_kill_switch();
+                stop_native_human_input_tap();
+                if let Some(cb) = on_human_yield.as_ref() {
+                    cb(reason);
+                }
+            }
+            ArbiterDecision::IgnoredSelfEvent | ArbiterDecision::PassThrough => {}
+        }),
+    )
+}
+
+/// Immediately revokes Drive consent, reverts mode -> `DryRun`, stops the listen-only tap,
+/// and disarms local AI control.
+pub fn deactivate_drive_human_input_tap(coord: &LiveComputerUseCoordinator, session_id: &str) {
+    let _ = coord.fusion().revoke_drive_consent(session_id);
+    coord
+        .fusion()
+        .mark_session_stopped(session_id, now_unix_ms_u64());
+    let runtime = &shared_remote_engine().cua_runtime;
+    runtime.input_arbiter().set_mode(ArbiterMode::DryRun);
+    runtime.release_dangling_held_inputs();
+    stop_native_human_input_tap();
+}
+
+/// Sanitizes an Answer Card's text (`Cc`/`Cf` controls + links stripped), runs it through
+/// Layer-1 [`CuaFusionSessionController::preflight_action`], and inserts it into the focused
+/// target field only when policy allows.
+pub async fn execute_safe_answer_insert(
+    coord: &LiveComputerUseCoordinator,
+    session_id: &str,
+    raw_markdown: &str,
+    target: ActionTarget,
+) -> Result<String, String> {
+    let stripped = fabushi_harness::computer_use::strip_links(raw_markdown);
+    let Some(sanitized) = sanitize_answer_insert_text(
+        &stripped,
+        fabushi_harness::computer_use::MAX_LINE_TYPE_CHARS,
+    ) else {
+        return Err("answer_insert_empty: nothing printable left after sanitization".to_string());
+    };
+    let decision = coord.fusion().preflight_action(
+        session_id,
+        "computer_use",
+        Some("type"),
+        Some(&sanitized),
+        None,
+        None,
+        Some("answer_card_insert"),
+        None,
+        now_unix_ms_u64(),
+    );
+    match decision {
+        CuaFusionPreflightDecision::Allow => {}
+        CuaFusionPreflightDecision::RequireConfirmation { reason, .. } => {
+            return Err(format!("confirmation_required: {reason}"));
+        }
+        CuaFusionPreflightDecision::Refuse { code, message, .. } => {
+            return Err(format!("{code}: {message}"));
+        }
+    }
+    let delivery = match coord.fusion().mode_snapshot(session_id).mode {
+        CuaInteractionMode::Drive => InputDeliveryMode::Foreground,
+        CuaInteractionMode::Background => InputDeliveryMode::Background,
+        CuaInteractionMode::DryRun => return Ok(sanitized),
+        CuaInteractionMode::Guide => {
+            return Err("guide_mode_read_only: Guide mode never inserts text".to_string());
+        }
+    };
+    let op = RemoteComputerOp::TargetedAction {
+        session_id: Some(session_id.to_string()),
+        target,
+        delivery,
+        action: "type".to_string(),
+        element_token: None,
+        x: None,
+        y: None,
+        end_x: None,
+        end_y: None,
+        scroll_x: None,
+        scroll_y: None,
+        text: Some(sanitized.clone()),
+        key: None,
+        modifiers: Vec::new(),
+        expected_frame_id: None,
+        som_id: None,
+        capture_id: None,
+        coord_space: None,
+        include_post_screenshot: Some(false),
+        rich_action: None,
+    };
+    let cmd_id = format!("answer_insert_{}", Uuid::new_v4().simple());
+    let res = execute_desktop_local_ai_op("local:desktop", &cmd_id, "Fabushi Answer Insert", &op)
+        .await;
+    if res.ok {
+        Ok(sanitized)
+    } else {
+        Err(res.stderr)
     }
 }
 
@@ -1820,8 +2407,27 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
         req: AgentComputerExecInput,
     ) -> BoxFuture<'a, CoreResult<AgentComputerExecOutput>> {
         Box::pin(async move {
-            let remote_op = agent_input_to_remote_op(&req)?;
             let local_dev_id = self.client.device_id();
+            let fusion_node = req
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    if local_dev_id.trim().is_empty() {
+                        "local:desktop".to_string()
+                    } else {
+                        format!("local:{local_dev_id}")
+                    }
+                });
+            if is_local_device_target(&fusion_node, &local_dev_id, None) {
+                if let Some(fusion_out) = self.try_execute_local_fusion_op(&fusion_node, &req).await
+                {
+                    return Ok(fusion_out);
+                }
+            }
+            let remote_op = agent_input_to_remote_op(&req)?;
             let token_opt = self.require_session_token().ok();
 
             let explicit_node = req

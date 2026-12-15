@@ -863,3 +863,59 @@ pub fn probe_linux_window_stream_backend() -> (&'static str, bool, Option<String
         Some("no active X11 DISPLAY or Wayland compositor detected".to_string()),
     )
 }
+
+/// Validates a Wayland `org.freedesktop.portal.ScreenCast` source bitmask under Private mode
+/// (strictly refusing Monitor or Virtual sources when `private_mode` is true).
+pub fn validate_wayland_private_source(private_mode: bool, portal_source_bit: u32) -> EngineResult<()> {
+    let source = crate::platform_guards::WaylandSourceType::from_portal_bit(portal_source_bit);
+    crate::platform_guards::WaylandPrivateSourceCheck::validate(private_mode, source)
+        .map_err(RemoteEngineError::PermissionDenied)
+}
+
+/// Captures an X11 window in Private mode while enforcing:
+/// 1. `ProcessIdentity::is_same_process_alive()` BEFORE and AFTER capture (preventing PID reuse).
+/// 2. `CompositePaintTracker::snapshot_generation` + post-read `keep_painted` check so newly
+///    mapped/resized Composite-redirected pixmaps can never leak foreign screen pixels.
+/// 3. Optional black-masking of `sensitive_rects` (e.g. AT-SPI password fields).
+pub fn capture_window_private_guarded_rgba(
+    window_id: u64,
+    identity: &crate::input_arbiter::ProcessIdentity,
+    paint_tracker: &crate::platform_guards::CompositePaintTracker,
+    sensitive_rects: &[[i32; 4]],
+) -> EngineResult<RgbaImage> {
+    if !identity.is_same_process_alive() {
+        return Err(RemoteEngineError::Preempted(format!(
+            "Linux private-mode target pid={} exited or was reused before capture",
+            identity.pid
+        )));
+    }
+    let xid = u32::try_from(window_id).map_err(|_| {
+        RemoteEngineError::InvalidArgument(format!("window_id {window_id} exceeds X11 u32 XID"))
+    })?;
+    let pre_gen = paint_tracker.snapshot_generation(xid).ok_or_else(|| {
+        RemoteEngineError::background_refusal(
+            "composite_window_unpainted",
+            format!("X11 window 0x{xid:x} is not yet fully painted after map/resize"),
+            None,
+        )
+    })?;
+    let mut img = capture_window_rgba_by_id(window_id)?;
+    if !paint_tracker.keep_painted(xid, pre_gen) {
+        return Err(RemoteEngineError::background_refusal(
+            "composite_window_raced_resize",
+            format!("X11 window 0x{xid:x} resized or unmapped during pixmap read; discarding frame"),
+            None,
+        ));
+    }
+    if !identity.is_same_process_alive() {
+        return Err(RemoteEngineError::Preempted(format!(
+            "Linux private-mode target pid={} exited or was reused during capture",
+            identity.pid
+        )));
+    }
+    if !sensitive_rects.is_empty() {
+        let (w, h) = img.dimensions();
+        crate::platform_guards::mask_rgba_sensitive_rects(img.as_mut(), w, h, sensitive_rects);
+    }
+    Ok(img)
+}

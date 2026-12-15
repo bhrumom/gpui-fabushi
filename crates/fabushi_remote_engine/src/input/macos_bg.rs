@@ -390,6 +390,13 @@ mod imp {
     }
 
     fn post_event_to_pid(pid: u32, event_ptr: *mut c_void, attach_auth_message: bool) {
+        // Tag every Fabushi-synthesized background event so listen-only CGEventTap ignores it.
+        const CG_EVENT_FIELD_SOURCE_USER_DATA: u32 = 42;
+        stamp_int_field(
+            event_ptr,
+            CG_EVENT_FIELD_SOURCE_USER_DATA,
+            crate::input_arbiter::FABUSHI_EVENT_TAG,
+        );
         let sl = skylight();
         if let Some(post_fn) = sl.post_to_pid {
             if attach_auth_message {
@@ -1568,7 +1575,121 @@ mod imp {
         Ok(())
     }
 
+    /// Tries macOS Accessibility `AXSelectedText` insertion on the focused element of `pid`,
+    /// polling `AXValue` every 10ms up to 200ms with CRLF/NBSP normalization before falling back
+    /// to `AXValue` (stripping Electron's lone `"\n"` empty-block sentinel).
+    pub(crate) fn try_ax_type_focused_with_settle(pid: u32, text: &str) -> bool {
+        if text.is_empty() || crate::is_headless_test_env() {
+            return false;
+        }
+        unsafe extern "C" {
+            fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+            fn AXUIElementCopyAttributeValue(
+                element: *const c_void,
+                attribute: core_foundation_sys::string::CFStringRef,
+                value: *mut CFTypeRef,
+            ) -> i32;
+            fn AXUIElementSetAttributeValue(
+                element: *const c_void,
+                attribute: core_foundation_sys::string::CFStringRef,
+                value: CFTypeRef,
+            ) -> i32;
+        }
+        let read_cf_string = |el: *const c_void, attr_name: &str| -> Option<String> {
+            let attr = CFString::new(attr_name);
+            let mut raw: CFTypeRef = std::ptr::null();
+            let rc = unsafe {
+                AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &mut raw)
+            };
+            if rc != 0 || raw.is_null() {
+                return None;
+            }
+            if unsafe { CFGetTypeID(raw) } != CFString::type_id() {
+                unsafe { CFRelease(raw) };
+                return None;
+            }
+            let s = unsafe { CFString::wrap_under_create_rule(raw as _) };
+            Some(s.to_string())
+        };
+
+        let app = unsafe { AXUIElementCreateApplication(pid as i32) };
+        if app.is_null() {
+            return false;
+        }
+        let focus_attr = CFString::new("AXFocusedUIElement");
+        let mut focused_raw: CFTypeRef = std::ptr::null();
+        let rc = unsafe {
+            AXUIElementCopyAttributeValue(app, focus_attr.as_concrete_TypeRef(), &mut focused_raw)
+        };
+        unsafe { CFRelease(app) };
+        if rc != 0 || focused_raw.is_null() {
+            return false;
+        }
+        let focused = focused_raw as *const c_void;
+        let role = read_cf_string(focused, "AXRole").unwrap_or_default();
+        let subrole = read_cf_string(focused, "AXSubrole");
+        if role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
+            unsafe { CFRelease(focused_raw) };
+            return false;
+        }
+
+        let before = read_cf_string(focused, "AXValue").unwrap_or_default();
+        let sel_attr = CFString::new("AXSelectedText");
+        let cf_text = CFString::new(text);
+        let sel_rc = unsafe {
+            AXUIElementSetAttributeValue(
+                focused,
+                sel_attr.as_concrete_TypeRef(),
+                cf_text.as_CFTypeRef(),
+            )
+        };
+        if sel_rc == 0 {
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < deadline {
+                if let Some(after) = read_cf_string(focused, "AXValue") {
+                    if crate::platform_guards::did_ax_insert_settle(&before, &after, text) {
+                        unsafe { CFRelease(focused_raw) };
+                        return true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        // Fallback to AXValue when existing value is empty (or Electron's lone "\n" sentinel).
+        let base = crate::platform_guards::strip_electron_empty_sentinel(&before);
+        let next_val = if base.is_empty() {
+            text.to_string()
+        } else {
+            format!("{base}{text}")
+        };
+        let val_attr = CFString::new("AXValue");
+        let cf_next = CFString::new(&next_val);
+        let val_rc = unsafe {
+            AXUIElementSetAttributeValue(
+                focused,
+                val_attr.as_concrete_TypeRef(),
+                cf_next.as_CFTypeRef(),
+            )
+        };
+        let settled = val_rc == 0
+            && read_cf_string(focused, "AXValue")
+                .is_some_and(|after| crate::platform_guards::did_ax_insert_settle(&before, &after, text));
+        unsafe { CFRelease(focused_raw) };
+        settled
+    }
+
     fn execute_background_type(pid: u32, wid: u32, text: &str) -> Result<String, BackgroundRefusal> {
+        if crate::macos_permissions::is_secure_event_input_enabled() {
+            return Err(BackgroundRefusal::new(
+                "secure_input_active",
+                "macOS Secure Event Input is active (password field or Keychain); refusing background keyboard typing",
+                None::<&str>,
+            ));
+        }
+        if is_chromium_or_electron_pid(pid) && try_ax_type_focused_with_settle(pid, text) {
+            return Ok("ax_selected_text_settled".to_string());
+        }
         if is_foreground_keyboard_required_pid(pid) {
             return Err(BackgroundRefusal::new(
                 "background_unavailable",
@@ -1627,6 +1748,13 @@ mod imp {
         key_str: &str,
         modifiers: &[String],
     ) -> Result<String, BackgroundRefusal> {
+        if crate::macos_permissions::is_secure_event_input_enabled() {
+            return Err(BackgroundRefusal::new(
+                "secure_input_active",
+                "macOS Secure Event Input is active; refusing background key synthesis",
+                None::<&str>,
+            ));
+        }
         let source = private_event_source()?;
         let _key_scope = InAppKeyScope::enter(pid, wid, true);
         std::thread::sleep(Duration::from_millis(30));
@@ -1634,6 +1762,22 @@ mod imp {
         let trimmed = key_str.trim();
         let (keycode, extra_flags) = if trimmed == "+" || trimmed.eq_ignore_ascii_case("plus") {
             (0x18u16, FLAG_SHIFT)
+        } else if !is_modifier_key(trimmed) && trimmed.chars().count() == 1 {
+            let ch = trimmed.chars().next().unwrap_or('\0');
+            if let Some((dyn_vk, dyn_flags)) =
+                crate::macos_permissions::resolve_dynamic_macos_keycode(ch)
+            {
+                (dyn_vk, dyn_flags)
+            } else {
+                let code = macos_virtual_keycode(trimmed).ok_or_else(|| {
+                    BackgroundRefusal::new(
+                        "invalid_argument",
+                        format!("unsupported macOS virtual key '{trimmed}'"),
+                        None::<&str>,
+                    )
+                })?;
+                (code, FLAG_NULL)
+            }
         } else {
             let code = macos_virtual_keycode(trimmed).ok_or_else(|| {
                 BackgroundRefusal::new(

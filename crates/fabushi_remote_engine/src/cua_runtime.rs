@@ -20,12 +20,19 @@ use crate::desktop_capture_scale::{
     CaptureGeometryRecord, CaptureTargetKey, CoordinateSpace, RegisterCaptureRequest,
     SessionCaptureScaleRegistry,
 };
+use crate::draw_overlay_bridge::{
+    NativeDrawOverlayManager, NativeDrawOverlayState, NativeDrawPrimitive,
+};
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::focus_guard::{FocusGuard, PerPidMutationLock};
 use crate::grounding::{GroundedWindowView, GroundingOptions, VisualGrounder};
 use crate::input::{
     BackgroundRefusal, KeyboardActionParams, MouseActionParams, NativeInputEngine,
     WindowBackgroundRequest, WindowHumanFastInputRequest, effective_logical_dimensions,
+};
+use crate::input_arbiter::{
+    ArbiterDecision, ArbiterMode, HeldInputTracker, HumanInputArbiter, HumanInputEvent,
+    PointerTolerance,
 };
 use crate::input_pacing::{DamageSample, InputPacingConfig, wait_for_damage_settle};
 use crate::presence::CursorPresenceHub;
@@ -42,6 +49,7 @@ use gpui_telegram_proto::{
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -208,12 +216,17 @@ pub struct FabushiCuaRuntime {
     accessibility: Arc<AccessibilityEngine>,
     capture: Arc<ScreenCaptureEngine>,
     input: Arc<NativeInputEngine>,
+    input_arbiter: Arc<HumanInputArbiter>,
+    held_inputs: Arc<HeldInputTracker>,
     presence: Arc<CursorPresenceHub>,
     window_streams: Arc<WindowStreamHub>,
     cursor_overlay: Arc<NativeCursorOverlayManager>,
+    draw_overlay: Arc<NativeDrawOverlayManager>,
     grounder: Arc<VisualGrounder>,
     trajectory: Arc<TrajectoryRecorder>,
     trajectory_revision: AtomicU64,
+    desktop_frame_seq: AtomicU64,
+    desktop_frames: RwLock<HashMap<(String, String), u64>>,
     verify_engine: VerifyStateEngine,
     daemon_version: String,
 }
@@ -275,6 +288,7 @@ impl FabushiCuaRuntime {
                 presence.attach_overlay(Arc::clone(&mgr));
                 mgr
             });
+        let draw_overlay = Arc::new(NativeDrawOverlayManager::new());
         let window_streams = Arc::new(WindowStreamHub::new(
             Arc::clone(&capture),
             Arc::clone(&presence),
@@ -289,6 +303,11 @@ impl FabushiCuaRuntime {
         } else {
             ClipboardSyncEngine::new("fabushi-cua")
         });
+        let input_arbiter = Arc::new(HumanInputArbiter::new(
+            ArbiterMode::Background,
+            PointerTolerance::Standard,
+        ));
+        let held_inputs = Arc::new(HeldInputTracker::new());
         Self {
             control_hub,
             snapshot_store,
@@ -300,12 +319,17 @@ impl FabushiCuaRuntime {
             accessibility,
             capture,
             input,
+            input_arbiter,
+            held_inputs,
             presence,
             window_streams,
             cursor_overlay,
+            draw_overlay,
             grounder,
             trajectory,
             trajectory_revision: AtomicU64::new(0),
+            desktop_frame_seq: AtomicU64::new(1),
+            desktop_frames: RwLock::new(HashMap::new()),
             verify_engine,
             daemon_version: daemon_version.into(),
         }
@@ -365,6 +389,14 @@ impl FabushiCuaRuntime {
         &self.input
     }
 
+    pub fn input_arbiter(&self) -> &Arc<HumanInputArbiter> {
+        &self.input_arbiter
+    }
+
+    pub fn held_inputs(&self) -> &Arc<HeldInputTracker> {
+        &self.held_inputs
+    }
+
     pub fn presence(&self) -> &Arc<CursorPresenceHub> {
         &self.presence
     }
@@ -375,6 +407,131 @@ impl FabushiCuaRuntime {
 
     pub fn cursor_overlay(&self) -> &Arc<NativeCursorOverlayManager> {
         &self.cursor_overlay
+    }
+
+    pub fn draw_overlay(&self) -> &Arc<NativeDrawOverlayManager> {
+        &self.draw_overlay
+    }
+
+    /// Synchronizes Guide / Draw overlay annotations with the OS native overlay panel.
+    pub fn apply_draw_primitives(
+        &self,
+        primitives: Vec<NativeDrawPrimitive>,
+    ) -> EngineResult<NativeDrawOverlayState> {
+        self.draw_overlay.sync_primitives(primitives)
+    }
+
+    /// Clears all active Guide / Draw overlay annotations immediately.
+    pub fn clear_draw_overlay(&self) -> EngineResult<()> {
+        self.draw_overlay.clear()
+    }
+
+    /// Records the latest observed desktop frame sequence ID for `(session_id, display_id)`
+    /// so `expected_frame_id` drift checks work seamlessly on `ActionTarget::Desktop`.
+    pub fn record_desktop_frame_id(&self, session_id: &str, display_id: &str) -> u64 {
+        let sid = {
+            let t = session_id.trim();
+            if t.is_empty() { "default" } else { t }.to_string()
+        };
+        let disp = display_id.trim().to_ascii_lowercase();
+        let next = self.desktop_frame_seq.fetch_add(1, Ordering::SeqCst);
+        let mut map = self.desktop_frames.write();
+        if map.len() >= 256 && !map.contains_key(&(sid.clone(), disp.clone())) {
+            if let Some(oldest_k) = map.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone()) {
+                map.remove(&oldest_k);
+            }
+        }
+        map.insert((sid, disp), next);
+        next
+    }
+
+    /// Validates `expected_frame_id` against the latest recorded desktop frame for `(session_id, display_id)`.
+    pub fn validate_desktop_frame_id(
+        &self,
+        session_id: &str,
+        display_id: &str,
+        expected_frame_id: u64,
+    ) -> EngineResult<()> {
+        let sid = {
+            let t = session_id.trim();
+            if t.is_empty() { "default" } else { t }
+        };
+        let disp = display_id.trim().to_ascii_lowercase();
+        let actual = self
+            .desktop_frames
+            .read()
+            .get(&(sid.to_string(), disp.clone()))
+            .copied();
+        if actual == Some(expected_frame_id) {
+            return Ok(());
+        }
+        Err(RemoteEngineError::FrameMismatch {
+            expected: expected_frame_id,
+            actual,
+            message: format!(
+                "desktop display '{disp}' frame drifted since capture (expected={expected_frame_id}, actual={actual:?}); re-capture before acting"
+            ),
+        })
+    }
+
+    /// Processes a passive OS human-input event through [`HumanInputArbiter`] and applies
+    /// immediate overlay clearing, LIFO held-input release, and `RemoteControlHub` preemption.
+    pub fn handle_human_input_event(
+        &self,
+        event: HumanInputEvent,
+        event_tag: Option<i64>,
+    ) -> ArbiterDecision {
+        let decision = self.input_arbiter.evaluate_event(event, event_tag);
+        self.apply_arbiter_decision(&decision);
+        decision
+    }
+
+    /// Deterministic timestamped variant of [`Self::handle_human_input_event`] for testing.
+    pub fn handle_human_input_event_at(
+        &self,
+        event: HumanInputEvent,
+        event_tag: Option<i64>,
+        now_ms: u64,
+    ) -> ArbiterDecision {
+        let decision = self.input_arbiter.evaluate_event_at(event, event_tag, now_ms);
+        self.apply_arbiter_decision(&decision);
+        decision
+    }
+
+    fn apply_arbiter_decision(&self, decision: &ArbiterDecision) {
+        match decision {
+            ArbiterDecision::ClearOverlayAndSpeech => {
+                let _ = self.draw_overlay.clear();
+                self.cursor_overlay.hide();
+            }
+            ArbiterDecision::YieldToHuman { reason, .. } => {
+                self.release_dangling_held_inputs();
+                self.cursor_overlay.hide();
+                let _ = self.control_hub.preempt_by_human_input(reason);
+            }
+            ArbiterDecision::KillAll { .. } => {
+                self.release_dangling_held_inputs();
+                let _ = self.draw_overlay.clear();
+                self.cursor_overlay.hide();
+                let _ = self.control_hub.disconnect_all();
+            }
+            ArbiterDecision::IgnoredSelfEvent | ArbiterDecision::PassThrough => {}
+        }
+    }
+
+    /// Releases any currently held keys/mouse buttons in strict LIFO order.
+    pub fn release_dangling_held_inputs(&self) -> usize {
+        let held = self.held_inputs.drain_release_lifo();
+        let count = held.len();
+        if count > 0 {
+            let _ = self.input.execute_keyboard_action(&KeyboardActionParams {
+                action: "release_all".to_string(),
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+            });
+        }
+        count
     }
 
     pub fn grounder(&self) -> &Arc<VisualGrounder> {
@@ -1298,6 +1455,7 @@ impl FabushiCuaRuntime {
                     window_bounds: None,
                     crop_bounds: None,
                 });
+                let _ = self.record_desktop_frame_id(session_id, display_id);
                 Some((frame.to_data_url(), cap.capture_id))
             }
         }
@@ -1852,10 +2010,8 @@ impl FabushiCuaRuntime {
                     self.snapshot_store
                         .validate_frame(sid, *window_id, expected_frame)?;
                 }
-                ActionTarget::Desktop { .. } => {
-                    return Err(RemoteEngineError::InvalidArgument(
-                        "expected_frame_id requires a Window target or element_token".to_string(),
-                    ));
+                ActionTarget::Desktop { display_id } => {
+                    self.validate_desktop_frame_id(sid, display_id, expected_frame)?;
                 }
             }
         }
@@ -2461,11 +2617,8 @@ impl FabushiCuaRuntime {
                             self.snapshot_store
                                 .validate_frame(sid, *window_id, expected_frame)?;
                         }
-                        ActionTarget::Desktop { .. } => {
-                            return Err(RemoteEngineError::InvalidArgument(
-                                "expected_frame_id requires a Window target or element_token"
-                                    .to_string(),
-                            ));
+                        ActionTarget::Desktop { display_id } => {
+                            self.validate_desktop_frame_id(sid, display_id, expected_frame)?;
                         }
                     }
                 }
@@ -3636,5 +3789,88 @@ mod parity_tests {
             .expect("agent cursor presence recorded");
         assert_eq!(entry.cursor_shape, Some(CursorShape::IBeam));
         assert_eq!(entry.key_combo_chip.as_deref(), Some("↩"));
+    }
+
+    #[tokio::test]
+    async fn cua_runtime_desktop_frame_drift_human_arbiter_and_draw_overlay() {
+        reset_headless_fixture_state();
+        let runtime = FabushiCuaRuntime::headless();
+        acquire_test_lease(&runtime, "hardening-s1");
+
+        // 1. Desktop expected_frame_id succeeds on match and fails with FrameMismatch on drift.
+        let frame_1 = runtime.record_desktop_frame_id("hardening-s1", "primary");
+        let ok_res = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("hardening-s1".to_string()),
+                target: ActionTarget::Desktop {
+                    display_id: "primary".to_string(),
+                },
+                delivery: InputDeliveryMode::Foreground,
+                action: "click".to_string(),
+                x: Some(200),
+                y: Some(150),
+                expected_frame_id: Some(frame_1),
+                ..Default::default()
+            })
+            .await
+            .expect("matching desktop expected_frame_id succeeds");
+        assert_eq!(ok_res.action, "click");
+
+        let _frame_2 = runtime.record_desktop_frame_id("hardening-s1", "primary");
+        let drift_err = runtime
+            .execute_targeted_action(&TargetedActionRequest {
+                session_id: Some("hardening-s1".to_string()),
+                target: ActionTarget::Desktop {
+                    display_id: "primary".to_string(),
+                },
+                delivery: InputDeliveryMode::Foreground,
+                action: "click".to_string(),
+                x: Some(200),
+                y: Some(150),
+                expected_frame_id: Some(frame_1),
+                ..Default::default()
+            })
+            .await
+            .expect_err("drifted desktop expected_frame_id must fail");
+        assert!(matches!(drift_err, RemoteEngineError::FrameMismatch { .. }));
+
+        // 2. Native draw overlay sync & single-Escape clear.
+        let prim = NativeDrawPrimitive::new(
+            "guide-1",
+            crate::draw_overlay_bridge::NativeDrawKind::Box,
+            [50, 60, 140, 44],
+        );
+        let snap = runtime.apply_draw_primitives(vec![prim]).unwrap();
+        assert_eq!(snap.primitives.len(), 1);
+        assert_eq!(
+            runtime.handle_human_input_event_at(HumanInputEvent::Escape, None, 1_000),
+            ArbiterDecision::ClearOverlayAndSpeech
+        );
+        assert!(runtime.draw_overlay().snapshot().primitives.is_empty());
+
+        // 3. Human click in Drive mode yields immediately, releases held inputs, and bumps epoch.
+        runtime.input_arbiter().set_mode(ArbiterMode::Drive);
+        runtime.input_arbiter().set_agent_busy(true);
+        runtime
+            .held_inputs()
+            .push_down(crate::input_arbiter::HeldInputItem::Key {
+                code: "shift".to_string(),
+            });
+        let epoch_before = runtime.control_hub().override_epoch();
+        let yield_dec = runtime.handle_human_input_event_at(HumanInputEvent::Click, None, 2_500);
+        assert!(matches!(yield_dec, ArbiterDecision::YieldToHuman { .. }));
+        assert!(runtime.held_inputs().is_empty());
+        assert!(runtime.control_hub().override_epoch() > epoch_before);
+        assert!(runtime.control_hub().active_count() == 0);
+
+        // 4. Double Escape triggers KillAll across modes.
+        assert_eq!(
+            runtime.handle_human_input_event_at(HumanInputEvent::Escape, None, 5_000),
+            ArbiterDecision::ClearOverlayAndSpeech
+        );
+        assert!(matches!(
+            runtime.handle_human_input_event_at(HumanInputEvent::Escape, None, 5_400),
+            ArbiterDecision::KillAll { .. }
+        ));
     }
 }

@@ -659,10 +659,64 @@ mod imp {
             self.stop();
         }
     }
+
+    /// Captures a macOS window in Private mode with defense-in-depth:
+    /// 1. Verifies `identity.is_same_process_alive()` BEFORE and AFTER capture (preventing PID reuse).
+    /// 2. Masks any regions outside `allowed_rects` (when non-empty) and inside `sensitive_rects`
+    ///    (password fields / Keychain dialogs) to solid opaque black.
+    pub fn capture_window_private_masked_rgba(
+        window_id: u64,
+        identity: &crate::input_arbiter::ProcessIdentity,
+        allowed_rects: &[[i32; 4]],
+        sensitive_rects: &[[i32; 4]],
+    ) -> EngineResult<RgbaImage> {
+        if !identity.is_same_process_alive() {
+            return Err(RemoteEngineError::Preempted(format!(
+                "private-mode target pid={} exited or was reused before capture",
+                identity.pid
+            )));
+        }
+        let mut img = capture_window_rgba_by_id(window_id)?;
+        if !identity.is_same_process_alive() {
+            return Err(RemoteEngineError::Preempted(format!(
+                "private-mode target pid={} exited or was reused during capture",
+                identity.pid
+            )));
+        }
+        let (w, h) = img.dimensions();
+        if !allowed_rects.is_empty() {
+            crate::platform_guards::mask_rgba_outside_allowed_rects(
+                img.as_mut(),
+                w,
+                h,
+                allowed_rects,
+            );
+        }
+        if !sensitive_rects.is_empty() {
+            crate::platform_guards::mask_rgba_sensitive_rects(img.as_mut(), w, h, sensitive_rects);
+        }
+        Ok(img)
+    }
+}
+
+/// Applies private-mode foreign-region and sensitive-field black masking to an RGBA screenshot.
+pub fn mask_private_window_rgba(
+    img: &mut image::RgbaImage,
+    allowed_rects: &[[i32; 4]],
+    sensitive_rects: &[[i32; 4]],
+) {
+    let (w, h) = img.dimensions();
+    if !allowed_rects.is_empty() {
+        crate::platform_guards::mask_rgba_outside_allowed_rects(img.as_mut(), w, h, allowed_rects);
+    }
+    if !sensitive_rects.is_empty() {
+        crate::platform_guards::mask_rgba_sensitive_rects(img.as_mut(), w, h, sensitive_rects);
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{
     MacOsBgraFrame, MacOsStreamFrame, MacOsWindowStreamHandle, capture_window_by_id,
-    capture_window_rgba_by_id, is_window_off_active_space, wait_for_stream_handle_frame,
+    capture_window_private_masked_rgba, capture_window_rgba_by_id, is_window_off_active_space,
+    wait_for_stream_handle_frame,
 };

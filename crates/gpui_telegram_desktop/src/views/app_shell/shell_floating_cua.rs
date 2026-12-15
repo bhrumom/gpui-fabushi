@@ -7,9 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fabushi_harness::computer_use::{
+    CapturePrivacyScope, CuaInteractionMode, CuaSixClocks, DrawVerb, strip_links,
+};
 use fabushi_remote_engine::capture::window_stream::WindowStreamSession;
 use fabushi_remote_engine::control_lease::LOCAL_HUMAN_TAKEOVER_CONTROLLER_PREFIX;
 use fabushi_remote_engine::cua_runtime::{HumanTakeoverInputKind, HumanTakeoverInputRequest};
+use fabushi_remote_engine::input_arbiter::{PointerTolerance, probe_process_identity};
 use gpui::*;
 use gpui_telegram_client::net::api_computers::{
     GuestdMediaClientCmd, GuestdMediaEvent, build_posix_ustar_teleport_archive,
@@ -19,10 +23,11 @@ use gpui_telegram_client::net::api_computers::{
     spawn_guestd_media_ws_stream,
 };
 use gpui_telegram_proto::computer_contracts::{
-    AgentCursorPresenceDto, ComputerWindowStreamEventDto, ComputerWindowStreamEventKind,
-    CuaTrajectoryDto, SandboxStreamAttachmentDto, TakeoverController, TeleportApprovalDto,
-    TeleportItemKind, TeleportManifestDto, TeleportManifestItemDto, TeleportTransferResultDto,
-    TeleportTransferStatus, TrajectoryStepDto, WindowInfoDto,
+    ActionTarget, AgentCursorPresenceDto, ComputerWindowStreamEventDto,
+    ComputerWindowStreamEventKind, CuaTrajectoryDto, SandboxStreamAttachmentDto,
+    TakeoverController, TeleportApprovalDto, TeleportItemKind, TeleportManifestDto,
+    TeleportManifestItemDto, TeleportTransferResultDto, TeleportTransferStatus, TrajectoryStepDto,
+    WindowInfoDto,
 };
 use gpui_telegram_proto::remote_control_contracts::{
     OpenWindowStreamRequest, RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
@@ -33,7 +38,10 @@ use sha2::{Digest, Sha256};
 
 use crate::i18n::tr_str;
 use crate::theme::palette::TdesktopThemePalette;
-use crate::views::app_shell::desktop_computer_provider::is_local_device_target;
+use crate::views::app_shell::desktop_computer_provider::{
+    activate_drive_human_input_tap, deactivate_drive_human_input_tap, execute_safe_answer_insert,
+    interaction_mode_to_arbiter_mode, is_local_device_target, sync_session_draw_overlay,
+};
 use crate::views::app_shell::shell_floating_tabs::{
     FLOATING_WINDOW_CASCADE_PX, FLOATING_WINDOW_MIN_H, FLOATING_WINDOW_MIN_W,
     FloatingTabContent, ShellFloatingTabsState,
@@ -46,8 +54,8 @@ use crate::views::computer_workbench::remote_viewer::geometry::{
     DisplayMappingSpec, NormalizedPointerCoords, ViewportFitMode, map_viewport_point_to_remote,
 };
 use crate::views::cua_pip_window::{
-    CUA_PIP_DEFAULT_W, CuaPipAction, CuaPipDisplayMode, CuaPipPresentationMode, CuaPipSharedState,
-    CuaPipStatus, CuaPipWindowView, open_cua_pip_window,
+    CUA_PIP_DEFAULT_W, CuaPipAction, CuaPipConfirmPrompt, CuaPipDisplayMode,
+    CuaPipPresentationMode, CuaPipSharedState, CuaPipStatus, CuaPipWindowView, open_cua_pip_window,
 };
 use crate::views::shell::AppShell;
 
@@ -1042,6 +1050,220 @@ impl FloatingCuaConnectionStatus {
 }
 
 /// Live per-window state for [`FloatingTabContent::ComputerWindowStream`].
+/// Hover-to-pause inline confirmation state for risky CUA actions (60s fail-closed countdown).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingInlineCuaConfirm {
+    pub confirm_id: String,
+    pub target_description: String,
+    pub risk_reason: String,
+    pub risk_score: f32,
+    pub total_timeout_ms: u64,
+    pub remaining_ms: u64,
+    pub hovered: bool,
+    pub resolved: Option<bool>,
+}
+
+impl PendingInlineCuaConfirm {
+    pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+    pub fn new(
+        confirm_id: impl Into<String>,
+        target_description: impl Into<String>,
+        risk_reason: impl Into<String>,
+        risk_score: f32,
+    ) -> Self {
+        Self {
+            confirm_id: confirm_id.into(),
+            target_description: target_description.into(),
+            risk_reason: risk_reason.into(),
+            risk_score: risk_score.clamp(0.0, 1.0),
+            total_timeout_ms: Self::DEFAULT_TIMEOUT_MS,
+            remaining_ms: Self::DEFAULT_TIMEOUT_MS,
+            hovered: false,
+            resolved: None,
+        }
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool) {
+        self.hovered = hovered;
+    }
+
+    /// Advances the fail-closed countdown unless the user is currently hovering the confirm pill.
+    /// Returns `Some(false)` when timeout expires (strictly fail-closed).
+    pub fn tick(&mut self, elapsed_ms: u64) -> Option<bool> {
+        if self.resolved.is_some() {
+            return self.resolved;
+        }
+        if self.hovered {
+            return None;
+        }
+        self.remaining_ms = self.remaining_ms.saturating_sub(elapsed_ms);
+        if self.remaining_ms == 0 {
+            self.resolved = Some(false);
+            return Some(false);
+        }
+        None
+    }
+
+    pub fn resolve(&mut self, approved: bool) -> bool {
+        if let Some(prev) = self.resolved {
+            return prev;
+        }
+        self.resolved = Some(approved);
+        approved
+    }
+
+    /// Fail-closed auto-deny when leaving the active CUA state or switching modes.
+    pub fn auto_deny_on_state_exit(&mut self) -> bool {
+        self.resolve(false)
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        if self.total_timeout_ms == 0 {
+            return 0.0;
+        }
+        (self.remaining_ms as f32 / self.total_timeout_ms as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn remaining_secs(&self) -> u64 {
+        self.remaining_ms.div_ceil(1_000)
+    }
+
+    pub fn to_pip_prompt(&self) -> CuaPipConfirmPrompt {
+        CuaPipConfirmPrompt {
+            confirm_id: self.confirm_id.clone(),
+            target_description: self.target_description.clone(),
+            risk_reason: self.risk_reason.clone(),
+            remaining_secs: self.remaining_secs(),
+            progress: self.progress_fraction(),
+            hovered: self.hovered,
+        }
+    }
+}
+
+/// Active Guide / Answer Card surfaced in the Floating CUA window with mandatory `"Fabushi"`
+/// attribution and all Markdown/autolinks stripped (anti-clickjacking).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCuaAnswerCard {
+    pub card_id: String,
+    pub brand_header: String,
+    pub title: String,
+    pub sanitized_body: String,
+    pub created_at_ms: u64,
+}
+
+impl ActiveCuaAnswerCard {
+    pub fn new(
+        card_id: impl Into<String>,
+        title: impl Into<String>,
+        raw_markdown: &str,
+        created_at_ms: u64,
+    ) -> Self {
+        let stripped_md = strip_links(raw_markdown);
+        let sanitized_body = stripped_md
+            .split_whitespace()
+            .map(|tok| {
+                let lower = tok.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    "[link removed]"
+                } else {
+                    tok
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        Self {
+            card_id: card_id.into(),
+            brand_header: "Fabushi".to_string(),
+            title: title.into(),
+            sanitized_body,
+            created_at_ms,
+        }
+    }
+}
+
+/// Unified CUA 3.0 Desktop UX state embedded per floating CUA stream window.
+#[derive(Debug, Clone)]
+pub struct FloatingCuaFusionUiState {
+    pub interaction_mode: CuaInteractionMode,
+    pub drive_consent: bool,
+    pub private_app_scope: bool,
+    pub private_app_label: Option<String>,
+    pub draw_visible: bool,
+    pub pointer_tolerance: PointerTolerance,
+    pub active_vendor: String,
+    pub vendor_consented: bool,
+    pub human_yielded_banner: Option<String>,
+    pub active_draw_count: usize,
+    pub kept_draw_count: usize,
+    pub active_answer_card: Option<ActiveCuaAnswerCard>,
+    pub pending_confirm: Option<PendingInlineCuaConfirm>,
+    pub recent_clocks: Vec<CuaSixClocks>,
+    pub dry_run_replay_active: bool,
+    pub last_answer_status: Option<String>,
+}
+
+impl Default for FloatingCuaFusionUiState {
+    fn default() -> Self {
+        Self {
+            interaction_mode: CuaInteractionMode::Background,
+            drive_consent: false,
+            private_app_scope: false,
+            private_app_label: None,
+            draw_visible: false,
+            pointer_tolerance: PointerTolerance::Standard,
+            active_vendor: "Fabushi AI".to_string(),
+            vendor_consented: true,
+            human_yielded_banner: None,
+            active_draw_count: 0,
+            kept_draw_count: 0,
+            active_answer_card: None,
+            pending_confirm: None,
+            recent_clocks: Vec::new(),
+            dry_run_replay_active: false,
+            last_answer_status: None,
+        }
+    }
+}
+
+impl FloatingCuaFusionUiState {
+    pub fn mode_badge_label_and_color(&self, is_zh: bool) -> (&'static str, u32) {
+        match self.interaction_mode {
+            CuaInteractionMode::DryRun => (if is_zh { "演练" } else { "Dry-Run" }, 0x64748B),
+            CuaInteractionMode::Background => (if is_zh { "后台" } else { "Background" }, 0x3B82F6),
+            CuaInteractionMode::Drive => (if is_zh { "直控" } else { "Drive" }, 0xF59E0B),
+            CuaInteractionMode::Guide => (if is_zh { "引导" } else { "Guide" }, 0x8B5CF6),
+        }
+    }
+
+    pub fn vendor_disclosure_status(&self, streaming_active: bool, is_zh: bool) -> String {
+        let vendor = if self.active_vendor.trim().is_empty() {
+            "Fabushi AI"
+        } else {
+            self.active_vendor.trim()
+        };
+        if streaming_active {
+            if is_zh {
+                format!("画面 → {vendor}")
+            } else {
+                format!("Screen → {vendor}")
+            }
+        } else if is_zh {
+            format!("仅在提问时共享给 {vendor}")
+        } else {
+            format!("Shared with {vendor} when you ask")
+        }
+    }
+
+    pub fn next_pointer_tolerance(current: PointerTolerance) -> PointerTolerance {
+        match current {
+            PointerTolerance::Sensitive => PointerTolerance::Standard,
+            PointerTolerance::Standard => PointerTolerance::Assistive,
+            PointerTolerance::Assistive => PointerTolerance::Sensitive,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct FloatingComputerStreamState {
     pub stream_id: String,
@@ -1088,6 +1310,7 @@ pub struct FloatingComputerStreamState {
     pub active_mouse_button: Option<MouseButton>,
     pub last_mouse_move_at: Option<Instant>,
     pub last_error: Option<String>,
+    pub fusion_ui: FloatingCuaFusionUiState,
 }
 
 impl FloatingComputerStreamState {
@@ -1154,6 +1377,7 @@ impl FloatingComputerStreamState {
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
+            fusion_ui: FloatingCuaFusionUiState::default(),
         }
     }
 
@@ -1225,6 +1449,7 @@ impl FloatingComputerStreamState {
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
+            fusion_ui: FloatingCuaFusionUiState::default(),
         };
         st.set_trajectory(trajectory);
         st
@@ -1284,6 +1509,7 @@ impl FloatingComputerStreamState {
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
+            fusion_ui: FloatingCuaFusionUiState::default(),
         }
     }
 
@@ -1366,6 +1592,7 @@ impl FloatingComputerStreamState {
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
+            fusion_ui: FloatingCuaFusionUiState::default(),
         }
     }
 
@@ -1444,6 +1671,7 @@ impl FloatingComputerStreamState {
             active_mouse_button: None,
             last_mouse_move_at: None,
             last_error: None,
+            fusion_ui: FloatingCuaFusionUiState::default(),
         };
         state.apply_event_in_place_with_local_device(ev, local_device_id, current_host_node_id);
         state
@@ -2007,6 +2235,7 @@ impl FloatingComputerStreamState {
         let target_chip = latest_agent_cursor
             .and_then(|c| c.target_chip.clone())
             .filter(|s| !s.trim().is_empty());
+        let (mode_label, mode_color) = self.fusion_ui.mode_badge_label_and_color(is_zh);
         CuaPipSharedState {
             window_id: window_id.to_string(),
             bound_chat_id,
@@ -2019,6 +2248,16 @@ impl FloatingComputerStreamState {
                 CuaPipDisplayMode::Watch
             },
             presentation: self.pip_presentation,
+            interaction_mode_label: mode_label.to_string(),
+            interaction_mode_color_hex: mode_color,
+            human_yielded_banner: self.fusion_ui.human_yielded_banner.clone(),
+            active_draw_count: self.fusion_ui.active_draw_count,
+            pending_confirm: self
+                .fusion_ui
+                .pending_confirm
+                .as_ref()
+                .filter(|c| c.resolved.is_none())
+                .map(PendingInlineCuaConfirm::to_pip_prompt),
             paused: self.paused,
             controller: self.controller.as_str().to_string(),
             status,
@@ -4095,6 +4334,21 @@ impl AppShell {
                 self.set_floating_cua_interactive_mode(&window_id, false, cx);
                 true
             }
+            CuaPipAction::ClearDrawings { window_id } => {
+                self.clear_floating_cua_drawings(&window_id, cx);
+                true
+            }
+            CuaPipAction::ResolveConfirm {
+                window_id,
+                approved,
+            } => {
+                self.resolve_floating_cua_inline_confirm(&window_id, approved, cx);
+                true
+            }
+            CuaPipAction::SetConfirmHovered { window_id, hovered } => {
+                self.set_floating_cua_confirm_hovered(&window_id, hovered, cx);
+                true
+            }
             CuaPipAction::PointerEvent {
                 window_id,
                 action,
@@ -4203,6 +4457,433 @@ impl AppShell {
                 view_cx.notify();
             });
         }
+    }
+
+    fn cua_fusion_session_key_for_window(&self, window_id: &str) -> String {
+        self.floating_tabs
+            .cua_stream_state(window_id)
+            .map(|s| s.stream_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| window_id.to_string())
+    }
+
+    /// Refreshes a floating window's `fusion_ui` snapshot from Layer-1 [`CuaFusionSessionController`]
+    /// (active drawings, kept count, latest Markdown `Answer` card, and Six-Clock latency samples).
+    pub fn refresh_floating_cua_fusion_state(&mut self, window_id: &str) {
+        let sid = self.cua_fusion_session_key_for_window(window_id);
+        let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+        let fusion = coord.fusion();
+        let now_ms = now_unix_ms().max(0) as u64;
+        let snap = fusion.mode_snapshot(&sid);
+        let draw_items = fusion.draw_items(&sid, now_ms);
+        let clocks: Vec<CuaSixClocks> = fusion
+            .clock_history(&sid)
+            .into_iter()
+            .map(|sample| sample.clocks())
+            .collect();
+        let latest_answer = draw_items
+            .iter()
+            .rev()
+            .find(|item| item.spec.verb == DrawVerb::Answer)
+            .map(|item| {
+                ActiveCuaAnswerCard::new(
+                    item.item_id.clone(),
+                    item.spec
+                        .options
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| "Answer".to_string()),
+                    item.spec.text.as_deref().unwrap_or(""),
+                    item.created_ms,
+                )
+            });
+
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            st.fusion_ui.interaction_mode = snap.mode;
+            st.fusion_ui.drive_consent = snap.drive_consent;
+            st.fusion_ui.private_app_scope = snap.capture_scope.is_private();
+            st.fusion_ui.private_app_label = snap
+                .capture_scope
+                .target_app_name()
+                .map(ToString::to_string);
+            st.fusion_ui.draw_visible = snap.draw_visible;
+            st.fusion_ui.active_draw_count = draw_items.len();
+            st.fusion_ui.kept_draw_count = snap.kept_draw_count;
+            st.fusion_ui.recent_clocks = clocks;
+            if let Some(card) = latest_answer {
+                st.fusion_ui.active_answer_card = Some(card);
+            }
+            if !st.fusion_ui.active_vendor.trim().is_empty() {
+                let v = st.fusion_ui.active_vendor.clone();
+                st.fusion_ui.vendor_consented = fusion.check_vendor_disclosure(&sid, &v)
+                    || v.eq_ignore_ascii_case("Fabushi AI");
+            }
+        }
+    }
+
+    /// Switches CUA 3.0 interaction mode (`DryRun`/`Background`/`Drive`/`Guide`) from Desktop UI.
+    ///
+    /// - Entering `Drive` requires explicit `explicit_drive_consent == true` and activates the
+    ///   native listen-only `CGEventTap` human-input monitor (`Esc × 2` kill switch + auto-yield).
+    /// - Revoking `Drive` consent (or clicking active `Drive` to disarm) immediately revokes
+    ///   consent, stops the tap, and reverts to `DryRun`.
+    /// - Leaving the active state automatically fails-closed any pending inline confirmation.
+    pub fn set_floating_cua_interaction_mode(
+        &mut self,
+        window_id: &str,
+        requested_mode: CuaInteractionMode,
+        explicit_drive_consent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = self.cua_fusion_session_key_for_window(window_id);
+        let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+        let is_zh = self.active_lang_id().starts_with("zh");
+
+        // Fail-closed auto-deny on any pending confirmation when changing execution modes.
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            if let Some(conf) = st.fusion_ui.pending_confirm.as_mut() {
+                conf.auto_deny_on_state_exit();
+            }
+            st.fusion_ui.pending_confirm = None;
+            st.fusion_ui.dry_run_replay_active = requested_mode == CuaInteractionMode::DryRun
+                && st.fusion_ui.dry_run_replay_active;
+        }
+
+        let current_snap = coord.fusion().mode_snapshot(&sid);
+        let revoking_drive = current_snap.mode == CuaInteractionMode::Drive
+            && requested_mode == CuaInteractionMode::Drive
+            && !explicit_drive_consent;
+
+        if revoking_drive {
+            deactivate_drive_human_input_tap(&coord, &sid);
+            if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+                st.fusion_ui.interaction_mode = CuaInteractionMode::DryRun;
+                st.fusion_ui.drive_consent = false;
+                st.fusion_ui.human_yielded_banner = None;
+            }
+            self.sync_cua_pip_window_state(window_id, cx);
+            cx.notify();
+            return;
+        }
+
+        let drive_consent_opt = if requested_mode == CuaInteractionMode::Drive {
+            Some(explicit_drive_consent)
+        } else if current_snap.mode == CuaInteractionMode::Drive {
+            deactivate_drive_human_input_tap(&coord, &sid);
+            Some(false)
+        } else {
+            None
+        };
+
+        let effective_mode = if requested_mode == CuaInteractionMode::Drive && !explicit_drive_consent
+        {
+            CuaInteractionMode::DryRun
+        } else {
+            requested_mode
+        };
+
+        // Ensure any busy turn is ended cleanly before mode transition when user explicitly clicks UI.
+        coord.fusion().end_turn(&sid);
+        if let Ok(snap) = coord
+            .fusion()
+            .set_mode(&sid, effective_mode, drive_consent_opt, None)
+        {
+            let tol = self
+                .floating_tabs
+                .cua_stream_state(window_id)
+                .map(|s| s.fusion_ui.pointer_tolerance)
+                .unwrap_or(PointerTolerance::Standard);
+            let arbiter = shared_remote_engine().cua_runtime.input_arbiter();
+            arbiter.set_mode(interaction_mode_to_arbiter_mode(snap.mode));
+            arbiter.set_pointer_tolerance(tol);
+
+            if snap.mode == CuaInteractionMode::Drive && snap.drive_consent {
+                let win_id_owned = window_id.to_string();
+                let yielded_text = if is_zh {
+                    "已暂停 · 控制权已交还给你".to_string()
+                } else {
+                    "Paused · Handed back to you".to_string()
+                };
+                let weak_self = cx.entity().downgrade();
+                let _tap_status = activate_drive_human_input_tap(
+                    Arc::clone(&coord),
+                    sid.clone(),
+                    Some(Arc::new(move |_reason| {
+                        // Best-effort UI yield notice on next frame via shared remote engine state.
+                        let _ = (&weak_self, &win_id_owned, &yielded_text);
+                    })),
+                );
+            }
+
+            if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+                st.fusion_ui.interaction_mode = snap.mode;
+                st.fusion_ui.drive_consent = snap.drive_consent;
+                st.fusion_ui.human_yielded_banner = None;
+            }
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
+    /// Toggles `CapturePrivacyScope::AppPrivate` (bound to `(pid, start_time_us)`) vs `Screen`.
+    pub fn toggle_floating_cua_private_scope(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        let sid = self.cua_fusion_session_key_for_window(window_id);
+        let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+        let (currently_private, target_app) = self
+            .floating_tabs
+            .cua_stream_state(window_id)
+            .map(|s| {
+                let app = match &s.source {
+                    FloatingCuaSourceKind::LocalWindow { pid, app_name, .. } => {
+                        Some((*pid, app_name.clone()))
+                    }
+                    _ => None,
+                };
+                (s.fusion_ui.private_app_scope, app)
+            })
+            .unwrap_or((false, None));
+
+        let next_scope = if currently_private {
+            CapturePrivacyScope::Screen
+        } else if let Some((pid, app_name)) = target_app {
+            let start_time_us = probe_process_identity(pid)
+                .map(|id| id.start_time_us)
+                .unwrap_or(1);
+            CapturePrivacyScope::AppPrivate {
+                pid,
+                process_start_time_us: start_time_us.max(1),
+                app_name,
+            }
+        } else {
+            let self_pid = std::process::id();
+            let start_time_us = probe_process_identity(self_pid)
+                .map(|id| id.start_time_us)
+                .unwrap_or(1);
+            CapturePrivacyScope::AppPrivate {
+                pid: self_pid,
+                process_start_time_us: start_time_us.max(1),
+                app_name: "Focused App".to_string(),
+            }
+        };
+
+        let cur_mode = coord.fusion().mode_snapshot(&sid).mode;
+        coord.fusion().end_turn(&sid);
+        if let Ok(snap) = coord.fusion().set_mode(&sid, cur_mode, None, Some(next_scope)) {
+            if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+                st.fusion_ui.private_app_scope = snap.capture_scope.is_private();
+                st.fusion_ui.private_app_label = snap
+                    .capture_scope
+                    .target_app_name()
+                    .map(ToString::to_string);
+            }
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
+    /// Toggles whether Fabushi's Guide/Draw overlays are visible to ScreenCaptureKit / VLM capture.
+    pub fn toggle_floating_cua_draw_visible(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        let sid = self.cua_fusion_session_key_for_window(window_id);
+        let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+        let next_vis = !coord.fusion().mode_snapshot(&sid).draw_visible;
+        let snap = coord.fusion().set_draw_visible(&sid, next_vis);
+        sync_session_draw_overlay(&coord, &sid);
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            st.fusion_ui.draw_visible = snap.draw_visible;
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
+    /// Cycles [`PointerTolerance`] (`Sensitive` -> `Standard` -> `Assistive`) and updates the
+    /// native `HumanInputArbiter`.
+    pub fn cycle_floating_cua_pointer_tolerance(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        let next_tol = if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            let next = FloatingCuaFusionUiState::next_pointer_tolerance(st.fusion_ui.pointer_tolerance);
+            st.fusion_ui.pointer_tolerance = next;
+            next
+        } else {
+            return;
+        };
+        shared_remote_engine()
+            .cua_runtime
+            .input_arbiter()
+            .set_pointer_tolerance(next_tol);
+        cx.notify();
+    }
+
+    /// Grants explicit per-vendor screen/audio disclosure consent for `vendor` on `window_id`.
+    pub fn grant_floating_cua_vendor_disclosure(
+        &mut self,
+        window_id: &str,
+        vendor: String,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = self.cua_fusion_session_key_for_window(window_id);
+        let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+        let _ = coord.fusion().set_vendor_disclosure(&sid, &vendor, true);
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            st.fusion_ui.active_vendor = vendor;
+            st.fusion_ui.vendor_consented = true;
+        }
+        cx.notify();
+    }
+
+    /// Immediately clears all active Guide/Draw screen annotations and resets draw counters.
+    pub fn clear_floating_cua_drawings(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        let sid = self.cua_fusion_session_key_for_window(window_id);
+        let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+        coord.fusion().clear_drawings(&sid);
+        let _ = shared_remote_engine().cua_runtime.clear_draw_overlay();
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            st.fusion_ui.active_draw_count = 0;
+            st.fusion_ui.kept_draw_count = 0;
+            st.fusion_ui.active_answer_card = None;
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
+    /// Marks the inline confirmation pill hovered (`hovered == true` pauses the fail-closed countdown).
+    pub fn set_floating_cua_confirm_hovered(
+        &mut self,
+        window_id: &str,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            if let Some(conf) = st.fusion_ui.pending_confirm.as_mut() {
+                conf.set_hovered(hovered);
+            }
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
+    /// Resolves the inline hover-to-pause risky-action confirmation pill (fail-closed on cancel).
+    pub fn resolve_floating_cua_inline_confirm(
+        &mut self,
+        window_id: &str,
+        approved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            if let Some(mut conf) = st.fusion_ui.pending_confirm.take() {
+                let _ = conf.resolve(approved);
+            }
+            if !approved {
+                let sid = st.stream_id.clone();
+                let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+                coord
+                    .fusion()
+                    .mark_session_stopped(&sid, now_unix_ms().max(0) as u64);
+            }
+        }
+        self.sync_cua_pip_window_state(window_id, cx);
+        cx.notify();
+    }
+
+    /// Handles Copy, Safe Insert, or Dismiss actions on an active Markdown [`ActiveCuaAnswerCard`].
+    pub fn handle_floating_cua_answer_card_action(
+        &mut self,
+        window_id: &str,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let card_opt = self
+            .floating_tabs
+            .cua_stream_state(window_id)
+            .and_then(|s| s.fusion_ui.active_answer_card.clone());
+        let Some(card) = card_opt else {
+            return;
+        };
+        match action {
+            "copy" => {
+                cx.write_to_clipboard(ClipboardItem::new_string(card.sanitized_body.clone()));
+                if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+                    st.fusion_ui.last_answer_status = Some(
+                        tr_str(if is_zh { "zh-CN" } else { "en" }, "已复制到剪贴板", "Copied to clipboard")
+                            .to_string(),
+                    );
+                }
+                cx.notify();
+            }
+            "insert" => {
+                let sid = self.cua_fusion_session_key_for_window(window_id);
+                let coord = self.ensure_fabushi_harness().computer_use_coordinator();
+                let target = self
+                    .floating_tabs
+                    .cua_stream_state(window_id)
+                    .map(|s| match &s.source {
+                        FloatingCuaSourceKind::LocalWindow { pid, window_id, .. } => {
+                            ActionTarget::Window {
+                                pid: *pid,
+                                window_id: *window_id,
+                            }
+                        }
+                        FloatingCuaSourceKind::LocalDesktop { display_id, .. } => {
+                            ActionTarget::Desktop {
+                                display_id: display_id
+                                    .map(|d| d.to_string())
+                                    .unwrap_or_else(|| "primary".to_string()),
+                            }
+                        }
+                        _ => ActionTarget::Desktop {
+                            display_id: "primary".to_string(),
+                        },
+                    })
+                    .unwrap_or(ActionTarget::Desktop {
+                        display_id: "primary".to_string(),
+                    });
+                let body = card.sanitized_body.clone();
+                let wid = window_id.to_string();
+                let handle = self.client.runtime().handle().clone();
+                cx.spawn(async move |this, cx| {
+                    let res = handle
+                        .spawn(async move {
+                            execute_safe_answer_insert(&coord, &sid, &body, target).await
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("insert task failed: {e}")));
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(st) = this.floating_tabs.cua_stream_state_mut(&wid) {
+                            st.fusion_ui.last_answer_status = Some(match res {
+                                Ok(_) => tr_str(
+                                    if is_zh { "zh-CN" } else { "en" },
+                                    "已安全插入文本",
+                                    "Inserted safely",
+                                )
+                                .to_string(),
+                                Err(err) => err,
+                            });
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            "dismiss" => {
+                if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+                    st.fusion_ui.active_answer_card = None;
+                    st.fusion_ui.last_answer_status = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Replays the current trajectory strictly in `DryRun` mode (`replay: true` — zero real OS
+    /// input synthesized and never pollutes user memory!).
+    pub fn start_floating_cua_dry_run_replay(&mut self, window_id: &str, cx: &mut Context<Self>) {
+        self.set_floating_cua_interaction_mode(window_id, CuaInteractionMode::DryRun, false, cx);
+        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
+            st.fusion_ui.dry_run_replay_active = true;
+            st.timeline_open = true;
+            st.scrub_step(0);
+        }
+        self.toggle_floating_cua_timeline_playback(window_id, cx);
     }
 
     /// Forwards an interactive pointer event from a floating CUA window (or System PiP) to the
@@ -5588,5 +6269,81 @@ async fn export_trajectory_frames_with_local_ffmpeg(
             Err(format!("ffmpeg failed: {}", err.trim()))
         }
         Err(e) => Err(format!("Failed to execute local ffmpeg: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod cua_fusion_desktop_tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn inline_confirm_pauses_on_hover_and_fails_closed_on_timeout_or_exit() {
+        let mut conf = PendingInlineCuaConfirm::new(
+            "cfg-1",
+            "#12 button \"Send\"",
+            "deterministic multilingual risk floor: Send",
+            0.85,
+        );
+        assert_eq!(conf.remaining_secs(), 60);
+
+        // Hovering pauses the countdown completely.
+        conf.set_hovered(true);
+        assert_eq!(conf.tick(30_000), None);
+        assert_eq!(conf.remaining_ms, PendingInlineCuaConfirm::DEFAULT_TIMEOUT_MS);
+
+        // Unhovering resumes countdown; expiring returns fail-closed Some(false).
+        conf.set_hovered(false);
+        assert_eq!(conf.tick(15_000), None);
+        assert_eq!(conf.remaining_secs(), 45);
+        assert_eq!(conf.tick(45_000), Some(false));
+        assert_eq!(conf.resolved, Some(false));
+
+        // State exit auto-denies pending confirmation fail-closed.
+        let mut conf2 = PendingInlineCuaConfirm::new("cfg-2", "#4 button \"Pay\"", "risk", 0.9);
+        assert!(!conf2.auto_deny_on_state_exit());
+        assert_eq!(conf2.resolved, Some(false));
+    }
+
+    #[std::prelude::v1::test]
+    fn answer_card_strips_links_and_enforces_fabushi_brand_header() {
+        let card = ActiveCuaAnswerCard::new(
+            "ans-1",
+            "Summary",
+            "Check [docs](https://example.com) and https://evil.test for details",
+            1234,
+        );
+        assert_eq!(card.brand_header, "Fabushi");
+        assert!(!card.sanitized_body.contains("https://"));
+        assert!(card.sanitized_body.contains("docs"));
+    }
+
+    #[std::prelude::v1::test]
+    fn fusion_ui_propagates_mode_yield_draw_and_confirm_to_pip_state() {
+        let mut st = FloatingComputerStreamState::new_local_window(42, 99, "Safari", "Home");
+        st.fusion_ui.interaction_mode = CuaInteractionMode::Guide;
+        st.fusion_ui.active_draw_count = 3;
+        st.fusion_ui.human_yielded_banner = Some("Paused · Handed back to you".to_string());
+        st.fusion_ui.pending_confirm = Some(PendingInlineCuaConfirm::new(
+            "c-1",
+            "#7 button \"Delete\"",
+            "destructive",
+            0.95,
+        ));
+        let pip = st.to_pip_shared_state("w1", 10, false, TdesktopThemePalette::default());
+        assert_eq!(pip.interaction_mode_label, "Guide");
+        assert_eq!(pip.active_draw_count, 3);
+        assert_eq!(
+            pip.human_yielded_banner.as_deref(),
+            Some("Paused · Handed back to you")
+        );
+        assert!(pip.pending_confirm.is_some());
+        assert_eq!(
+            st.fusion_ui.vendor_disclosure_status(true, false),
+            "Screen → Fabushi AI"
+        );
+        assert_eq!(
+            st.fusion_ui.vendor_disclosure_status(false, false),
+            "Shared with Fabushi AI when you ask"
+        );
     }
 }

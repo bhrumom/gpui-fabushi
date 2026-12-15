@@ -15,14 +15,23 @@
 
 pub mod batch;
 mod budget_guard;
+pub mod draw_geometry;
+pub mod draw_overlay;
+pub mod element_table;
+pub mod frame_gate;
+pub mod instant_commands;
+pub mod interaction_mode;
 pub mod live_coordinator;
 pub mod policy;
 pub mod recovery_hint;
 pub mod router;
+pub mod safety_floor;
 pub mod sandbox_guest;
 mod script_flow;
+pub mod session_fusion;
 pub mod sidecar_driver;
 pub mod stream_events;
+pub mod telemetry_clocks;
 pub mod teleport;
 pub mod vm_sandbox;
 mod vm_sandbox_runtime;
@@ -33,6 +42,12 @@ mod tests;
 mod tests_cua_v2;
 #[cfg(test)]
 mod tests_cua_v2_parity;
+#[cfg(test)]
+mod tests_freefall_core;
+#[cfg(test)]
+mod tests_freefall_perception_draw;
+#[cfg(test)]
+mod tests_fusion_integration;
 #[cfg(test)]
 mod tests_sandbox_router;
 #[cfg(test)]
@@ -48,6 +63,59 @@ pub use batch::{
     MAX_CUA_BATCH_STEPS, MAX_SCRIPT_FLOW_DEPTH, MAX_SCRIPT_FLOW_STEPS, PlannedBatchStep,
     detect_mid_batch_focus_or_dialog_shift, find_unique_stale_token_replacement,
     is_stale_element_token_error,
+};
+pub use draw_geometry::{
+    CatmullRomSegment, DRAW_MIN_OUTLINE_HIT_BAND_PT, DRAW_MOVE_SETTLE_MS, DrawAnchorTracker,
+    DrawHitKind, DrawHitResult, DrawPlacement, DrawTrackingEvent, PacedInkSegment, Point2D,
+    Rect2D, arrow_control_point, arrow_to_element, arrowhead_triangle, expand_relative_ink_path,
+    hit_test_draw_board, hit_test_draw_item, ink_duration_ms, place_draw_spec,
+    plan_paced_ink_segments, polyline_length, polyline_point_at, sample_catmull_rom_polyline,
+    sample_curved_arrow, smooth_stroke_catmull_rom,
+};
+pub use draw_overlay::{
+    BRAND_HEADER, BRAND_MARK, BudgetReservation, DRAW_DEFAULT_LIFE_MS, DRAW_FADE_IN_MS,
+    DRAW_FADE_OUT_MS, DRAW_MAX_ANSWER_CHARS, DRAW_MAX_ANSWERS_PER_TURN, DRAW_MAX_CARD_CHARS,
+    DRAW_MAX_ELEMENT_ID, DRAW_MAX_INK_MOVES, DRAW_MAX_KEPT, DRAW_MAX_LABEL_CHARS,
+    DRAW_MAX_ON_SCREEN, DRAW_MAX_PER_10S, DRAW_MAX_PER_TURN, DRAW_MAX_SPEED,
+    DRAW_MAX_STEP_NUMBER, DRAW_MAX_STROKE_POINTS, DRAW_MAX_TEXT_CHARS, DRAW_MAX_WIDTH_PX,
+    DRAW_MIN_ALPHA, DRAW_MIN_SPEED, DRAW_ROLLING_WINDOW_MS, DRAW_VISIBLE_PROMPT_NOTE, DrawBoard,
+    DrawBoardItem, DrawBudget, DrawColorRgba, DrawError, DrawOptions, DrawSpec, DrawVerb,
+    REFUSED_DRAW_ICONS, asks_for_secret, check_secure_field_overlap, parse_draw_color,
+    parse_draw_line, sanitize_answer_insert_text, strip_links,
+};
+pub use element_table::{
+    CompactElement, CompactElementTable, ELEMENT_FRAME_TOLERANCE_PT, ElementCoordSpace,
+    ElementFreshnessError, ElementSnapshot, ElementTablePublish, ElementTableRing,
+    LIVE_TIER2_CANDIDATE_CAP, LiveTargetResolver, MAX_ELEMENT_TABLE_RING, MAX_ELEMENT_VALUE_CHARS,
+    MAX_PROMPT_ELEMENTS, RAW_TOLERANCE_PX, RawAccessibilityElement, Tier1Match, Tier2CandidateList,
+    VisionCoordCheck, is_actionable_role, is_listable_role, is_secure_role,
+    normalize_element_role, verify_element_fresh,
+};
+pub use frame_gate::{
+    CaptureScopePlan, DEFAULT_HEARTBEAT_MS, DEFAULT_LUMA_THRESHOLD, DEFAULT_PRIVATE_CROP_PAD_PT,
+    DEFAULT_PRIVATE_LIT_LUMA, DEFAULT_PRIVATE_MASK_BLEED_PX, DEFAULT_PRIVATE_MAX_LEAK_RATIO,
+    DEFAULT_REPLAN_MIN_AREA_RATIO, DEFAULT_REPLAN_OWN_DISPATCH_COOLDOWN_MS, DEFAULT_STALE_MS,
+    DEFAULT_STALE_RADIUS_PX, FRAME_GATE_COLS, FRAME_GATE_ROWS, FrameGate, FrameGateDecision,
+    FrameHistory, FrameHistoryEntry, FrameRect, FreshFrameBarrier, PATCH_HALF_RADIUS_PX,
+    PixelChannelOrder, PrivateFrameGuard, PrivateMaskVerdict, RectF64, RepeatBreakerOutcome,
+    ScreenAwareRepeatBreaker, StaleTargetReason, TargetProcessBinding, bt601_luma,
+    is_drag_patch_stale, is_patch_stale, plan_private_capture_crop, should_interrupt_for_replan,
+};
+pub use instant_commands::{
+    DEFAULT_INSTANT_FRAME_HEIGHT, DEFAULT_INSTANT_FRAME_WIDTH, INSTANT_DEFAULT_NOTCHES,
+    INSTANT_MAX_NOTCHES, INSTANT_MAX_OPEN_CHARS, INSTANT_MAX_PAGES, INSTANT_MAX_TYPE_CHARS,
+    INSTANT_NOTCH_PX, INSTANT_PAGE_FRACTION, INSTANT_REPEAT_WINDOW_MS, InstantClickButton,
+    InstantCommandPlan, InstantFrameSize, InstantIntentKind, InstantPlanError, InstantPointer,
+    LastScrollState, clean_voice_transcript, is_stop_phrase, is_tasky_phrase,
+    normalize_instant_key, parse_instant_command, parse_instant_intent, parse_key_combo,
+    plan_instant_command, quote_command_arg,
+};
+pub use interaction_mode::{
+    CapturePrivacyScope, CuaInteractionMode, CuaModeSessionState, DEFAULT_MODE_HISTORY_CAP,
+    DEFAULT_MODE_HISTORY_TTL_MS, DriveConsentChange, GUIDE_EXTRA_SAFE_TOOLS, GUIDE_SAFE_VERBS,
+    ModeActionDecision, ModeHistoryEntry, ModeTransitionError, VendorDisclosureConsent,
+    is_background_global_shortcut, is_background_global_shortcut_str, is_guide_safe_tool,
+    is_guide_safe_verb, normalize_shortcut_key, parse_shortcut_combo,
 };
 pub use live_coordinator::{LiveComputerUseCoordinator, RouteError};
 pub use policy::{
@@ -67,12 +135,23 @@ pub use router::{
     ComputerExecutionBackend, ComputerUseRouter, HostComputerCapabilities, HostOs, RouteDecision,
     RouteRefusal, RouteRefusalCode, RouteRequest, RouteTargetSpec,
 };
+pub use safety_floor::{
+    AlwaysConfirmReason, CuaTaskOrigin, DEFAULT_RISK_CONFIRM_THRESHOLD, HARD_DENY_PATTERNS,
+    HardDenyMatch, REDACTION_MARKER, RiskFloorOutcome, can_persist_to_user_memory,
+    check_hard_deny_text, evaluate_risk_floor, fence_untrusted_section, is_safe_navigation_combo,
+    looks_like_secret, matches_multilingual_risk_keyword, normalize_for_deny,
+    redact_sensitive_text, requires_always_confirm,
+};
 pub use sandbox_guest::{
     DEFAULT_GUESTD_PORT, GUESTD_BINARY_NAME, GUESTD_CAPABILITIES_PATH, GUESTD_HEALTH_PATH,
     GUESTD_LISTEN_ENV, GUESTD_MEDIA_CLOSE_PREFIX, GUESTD_MEDIA_OPEN_PATH, GUESTD_MODE_ENV,
     GUESTD_TELEPORT_IMPORT_PATH, GUESTD_TELEPORT_INSPECT_PATH, GUESTD_TOKEN_ENV,
     GUESTD_WORKSPACE_ENV, SandboxGuestBootstrapConfig, SandboxGuestBootstrapPlan, SandboxGuestInfo,
     SandboxStreamOpenOptions, generate_sandbox_guest_token, normalize_ticket_ws_url_to_loopback,
+};
+pub use session_fusion::{
+    CuaFusionPreflightDecision, CuaFusionSessionController, CuaFusionSessionSnapshot,
+    MAX_FUSION_SESSIONS,
 };
 pub use sidecar_driver::{
     CUA_DRIVER_BINARY_NAME, CUA_DRIVER_MCP_SERVER_ID, CuaDriverEmbeddedProcess,
@@ -85,6 +164,13 @@ pub use stream_events::{
     DEFAULT_STREAM_EVENT_BUS_CAPACITY, MAX_RECENT_STREAM_EVENTS,
     MAX_TRAJECTORY_THUMBNAIL_B64_BYTES, TrajectoryStore, TrajectoryStoreError,
     trajectory_summary_json,
+};
+pub use telemetry_clocks::{
+    CoordSpace, CuaClockHistory, CuaClockSample, CuaClockSummary, CuaClockTracker, CuaSixClocks,
+    DEFAULT_CLOCK_HISTORY_CAP, LineCommandKind, LineParseEvent, MAX_LINE_ELEMENT_ID,
+    MAX_LINE_LABEL_CHARS, MAX_LINE_SHORT_TEXT_CHARS, MAX_LINE_TYPE_CHARS, MAX_LINE_WAIT_MS,
+    MIN_LINE_COPY_PX, NORM1000_GRID_SIZE, ParsedLineCommand, RejectedLine, StreamingLineParser,
+    grid_len_to_px, grid_to_frame, grid_to_px,
 };
 pub use teleport::{
     MAX_PENDING_TELEPORT_MANIFESTS, MAX_TELEPORT_ARCHIVE_BYTES, MAX_TELEPORT_MANIFEST_ITEMS,

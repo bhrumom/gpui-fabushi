@@ -1345,6 +1345,18 @@ mod native_linux {
         .unwrap_or_else(|| "unknown".to_string())
     }
 
+    async fn read_role_id(conn: &zbus::Connection, oref: &AtspiRef) -> u32 {
+        let Ok(proxy) = build_uncached_proxy(conn, &oref.bus, &oref.path, IFACE_ACCESSIBLE).await
+        else {
+            return 0;
+        };
+        tokio::time::timeout(CALL_TIMEOUT, proxy.call::<_, _, u32>("GetRole", &()))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0)
+    }
+
     async fn read_extents(
         conn: &zbus::Connection,
         oref: &AtspiRef,
@@ -1456,6 +1468,7 @@ mod native_linux {
     ) -> PlatformAxNode {
         *visited += 1;
         let role = read_role_name(conn, oref).await;
+        let role_id = read_role_id(conn, oref).await;
         let name = read_name(conn, oref).await;
         let states = read_state_bits(conn, oref).await;
         let ifaces = read_interfaces(conn, oref).await;
@@ -1470,7 +1483,7 @@ mod native_linux {
             None
         };
 
-        let is_password = role.eq_ignore_ascii_case("password text");
+        let is_password = crate::platform_guards::is_atspi_password_role(role_id, &role);
         let value = if is_password {
             None
         } else if has_iface(IFACE_TEXT) {
@@ -1491,14 +1504,12 @@ mod native_linux {
         if has_iface(IFACE_ACTION) {
             let raw_actions = read_actions_list(conn, oref).await;
             for act in raw_actions {
-                let low = act.to_ascii_lowercase();
-                if matches!(
-                    low.as_str(),
-                    "click" | "press" | "activate" | "jump" | "open"
-                ) {
-                    push_unique(&mut actions, "press");
-                } else if low == "toggle" {
-                    push_unique(&mut actions, "toggle");
+                if crate::platform_guards::is_whitelisted_press_action(&act) {
+                    if act.trim().eq_ignore_ascii_case("toggle") {
+                        push_unique(&mut actions, "toggle");
+                    } else {
+                        push_unique(&mut actions, "press");
+                    }
                 } else {
                     push_unique(&mut custom_actions, &act);
                 }
@@ -1527,7 +1538,7 @@ mod native_linux {
         };
 
         let mut children = Vec::new();
-        if depth < max_depth && *visited < MAX_WALK_NODES && Instant::now() < deadline {
+        if !is_password && depth < max_depth && *visited < MAX_WALK_NODES && Instant::now() < deadline {
             if let Ok(kids) = get_children_raw(conn, oref).await {
                 for kid in kids {
                     if *visited >= MAX_WALK_NODES || Instant::now() >= deadline {
@@ -1654,7 +1665,12 @@ mod native_linux {
                     )));
                 }
                 let actions = read_actions_list(conn, oref).await;
-                let idx = pick_atspi_action_index(&actions, &norm);
+                let idx = pick_atspi_action_index(&actions, &norm).ok_or_else(|| {
+                    RemoteEngineError::Unavailable(format!(
+                        "AT-SPI2 object '{}' exposes no whitelisted press action (available: {:?})",
+                        oref.path, actions
+                    ))
+                })?;
                 let proxy =
                     build_uncached_proxy(conn, &oref.bus, &oref.path, IFACE_ACTION).await?;
                 match tokio::time::timeout(
@@ -1823,22 +1839,23 @@ mod native_linux {
                 }
                 if has_iface(IFACE_ACTION) {
                     let actions = read_actions_list(conn, oref).await;
-                    let idx = pick_atspi_action_index(&actions, "select");
-                    let proxy =
-                        build_uncached_proxy(conn, &oref.bus, &oref.path, IFACE_ACTION).await?;
-                    let ok = tokio::time::timeout(
-                        CALL_TIMEOUT,
-                        proxy.call::<_, _, bool>("DoAction", &(idx,)),
-                    )
-                    .await
-                    .map_err(|_| {
-                        RemoteEngineError::Timeout("AT-SPI2 Action.DoAction timed out".to_string())
-                    })?
-                    .map_err(|e| {
-                        RemoteEngineError::Other(format!("AT-SPI2 Action.DoAction failed: {e}"))
-                    })?;
-                    if ok {
-                        return Ok(());
+                    if let Some(idx) = pick_atspi_action_index(&actions, "select") {
+                        let proxy =
+                            build_uncached_proxy(conn, &oref.bus, &oref.path, IFACE_ACTION).await?;
+                        let ok = tokio::time::timeout(
+                            CALL_TIMEOUT,
+                            proxy.call::<_, _, bool>("DoAction", &(idx,)),
+                        )
+                        .await
+                        .map_err(|_| {
+                            RemoteEngineError::Timeout("AT-SPI2 Action.DoAction timed out".to_string())
+                        })?
+                        .map_err(|e| {
+                            RemoteEngineError::Other(format!("AT-SPI2 Action.DoAction failed: {e}"))
+                        })?;
+                        if ok {
+                            return Ok(());
+                        }
                     }
                 }
                 Err(RemoteEngineError::Unavailable(format!(
@@ -1883,22 +1900,8 @@ mod native_linux {
         }
     }
 
-    fn pick_atspi_action_index(actions: &[String], requested: &str) -> i32 {
-        let preferred: &[&str] = match requested {
-            "toggle" => &["toggle", "click", "press", "activate"],
-            "select" => &["select", "click", "press", "activate"],
-            _ => &["click", "press", "activate", "toggle", "jump", "open"],
-        };
-        for wanted in preferred {
-            if let Some((idx, _)) = actions
-                .iter()
-                .enumerate()
-                .find(|(_, a)| a.eq_ignore_ascii_case(wanted))
-            {
-                return idx as i32;
-            }
-        }
-        0
+    fn pick_atspi_action_index(actions: &[String], requested: &str) -> Option<i32> {
+        crate::platform_guards::pick_whitelisted_atspi_action_index(actions, requested)
     }
 
     pub fn perform_ax_path_action_atspi(
@@ -2340,11 +2343,12 @@ mod native_linux {
                 return Ok(None);
             };
             let role = read_role_name(&conn, leaf_ref).await;
+            let role_id = read_role_id(&conn, leaf_ref).await;
             let name = read_name(&conn, leaf_ref).await.unwrap_or_default();
             let description = read_description_bounded(&conn, leaf_ref, deadline)
                 .await
                 .unwrap_or_default();
-            let is_password = role.eq_ignore_ascii_case("password text");
+            let is_password = crate::platform_guards::is_atspi_password_role(role_id, &role);
             let value = if is_password || Instant::now() >= deadline {
                 String::new()
             } else {

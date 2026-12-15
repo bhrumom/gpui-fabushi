@@ -870,6 +870,27 @@ mod macos_input {
             }
         }
 
+        const CG_EVENT_FIELD_SOURCE_USER_DATA: u32 = 42;
+
+        #[inline]
+        fn tag_event(ev: &CGEvent) {
+            ev.set_integer_value_field(
+                Self::CG_EVENT_FIELD_SOURCE_USER_DATA,
+                crate::input_arbiter::FABUSHI_EVENT_TAG,
+            );
+        }
+
+        fn ensure_not_secure_input() -> EngineResult<()> {
+            if crate::macos_permissions::is_secure_event_input_enabled() {
+                return Err(RemoteEngineError::background_refusal(
+                    "secure_input_active",
+                    "macOS Secure Event Input is currently active (e.g. password field or Keychain); refusing keyboard synthesis",
+                    None,
+                ));
+            }
+            Ok(())
+        }
+
         fn post_mouse(
             ev_type: CGEventType,
             pos: CGPoint,
@@ -879,6 +900,7 @@ mod macos_input {
         ) -> EngineResult<()> {
             let ev = CGEvent::new_mouse_event(Self::source()?, ev_type, pos, btn)
                 .map_err(|_| RemoteEngineError::Other("failed to create CGEvent mouse".into()))?;
+            Self::tag_event(&ev);
             if let Some(c) = clicks {
                 ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(c));
             }
@@ -919,6 +941,7 @@ mod macos_input {
         fn post_flags_changed(code: u16, flags: CGEventFlags) -> EngineResult<()> {
             let ev = CGEvent::new_keyboard_event(Self::source()?, code, !flags.is_empty())
                 .map_err(|_| RemoteEngineError::Other("CGEvent flags_changed failed".into()))?;
+            Self::tag_event(&ev);
             ev.set_type(CGEventType::FlagsChanged);
             ev.set_flags(flags);
             ev.post(CGEventTapLocation::HID);
@@ -995,6 +1018,7 @@ mod macos_input {
                         0,
                     )
                     .map_err(|_| RemoteEngineError::Other("failed to create scroll event".into()))?;
+                    Self::tag_event(&ev);
                     ev.post(CGEventTapLocation::HID);
                     Ok(())
                 }
@@ -1006,7 +1030,11 @@ mod macos_input {
 
         fn execute_keyboard(&self, params: &KeyboardActionParams) -> EngineResult<()> {
             Self::ensure_ax()?;
-            match params.action.trim().to_ascii_lowercase().as_str() {
+            let action_lc = params.action.trim().to_ascii_lowercase();
+            if action_lc != "release_all" {
+                Self::ensure_not_secure_input()?;
+            }
+            match action_lc.as_str() {
                 "release_all" => self.release_all_modifiers(),
                 "type" => {
                     let text = params.text.as_deref().unwrap_or("");
@@ -1041,6 +1069,7 @@ mod macos_input {
                                                 "CGEvent Return key down failed".into(),
                                             )
                                         })?;
+                                Self::tag_event(&down);
                                 down.set_flags(CGEventFlags::CGEventFlagNull);
                                 down.post(CGEventTapLocation::HID);
                                 crate::input_pacing::pace_sleep_blocking(char_gap);
@@ -1051,6 +1080,7 @@ mod macos_input {
                                                 "CGEvent Return key up failed".into(),
                                             )
                                         })?;
+                                Self::tag_event(&up);
                                 up.set_flags(CGEventFlags::CGEventFlagNull);
                                 up.post(CGEventTapLocation::HID);
                                 crate::input_pacing::pace_sleep_blocking(char_gap);
@@ -1064,6 +1094,7 @@ mod macos_input {
                                                 "CGEvent Tab key down failed".into(),
                                             )
                                         })?;
+                                Self::tag_event(&down);
                                 down.set_flags(CGEventFlags::CGEventFlagNull);
                                 down.post(CGEventTapLocation::HID);
                                 crate::input_pacing::pace_sleep_blocking(char_gap);
@@ -1074,6 +1105,7 @@ mod macos_input {
                                                 "CGEvent Tab key up failed".into(),
                                             )
                                         })?;
+                                Self::tag_event(&up);
                                 up.set_flags(CGEventFlags::CGEventFlagNull);
                                 up.post(CGEventTapLocation::HID);
                                 crate::input_pacing::pace_sleep_blocking(char_gap);
@@ -1083,15 +1115,30 @@ mod macos_input {
                                 let mut single_buf = [0u8; 4];
                                 for ch in chunk.chars() {
                                     let s = ch.encode_utf8(&mut single_buf);
-                                    let (code, flags) = match macos_ascii_char_keycode(ch) {
-                                        Some((vk, true)) => (vk, CGEventFlags::CGEventFlagShift),
-                                        Some((vk, false)) => (vk, CGEventFlags::CGEventFlagNull),
-                                        None => (0u16, CGEventFlags::CGEventFlagNull),
-                                    };
+                                    let (code, flags) =
+                                        if let Some((dyn_vk, dyn_flags)) =
+                                            crate::macos_permissions::resolve_dynamic_macos_keycode(ch)
+                                        {
+                                            (
+                                                dyn_vk,
+                                                CGEventFlags::from_bits_truncate(dyn_flags),
+                                            )
+                                        } else {
+                                            match macos_ascii_char_keycode(ch) {
+                                                Some((vk, true)) => {
+                                                    (vk, CGEventFlags::CGEventFlagShift)
+                                                }
+                                                Some((vk, false)) => {
+                                                    (vk, CGEventFlags::CGEventFlagNull)
+                                                }
+                                                None => (0u16, CGEventFlags::CGEventFlagNull),
+                                            }
+                                        };
                                     let down = CGEvent::new_keyboard_event(Self::source()?, code, true)
                                         .map_err(|_| {
                                             RemoteEngineError::Other("CGEvent keyboard failed".into())
                                         })?;
+                                    Self::tag_event(&down);
                                     down.set_string(s);
                                     down.set_flags(flags);
                                     down.post(CGEventTapLocation::HID);
@@ -1100,6 +1147,7 @@ mod macos_input {
                                         .map_err(|_| {
                                             RemoteEngineError::Other("CGEvent keyboard failed".into())
                                         })?;
+                                    Self::tag_event(&up);
                                     up.set_string(s);
                                     up.set_flags(flags);
                                     up.post(CGEventTapLocation::HID);
@@ -1114,11 +1162,33 @@ mod macos_input {
                     let key_str = params.key.as_deref().ok_or_else(|| {
                         RemoteEngineError::InvalidArgument("keyboard key is required".into())
                     })?;
-                    let code = macos_virtual_keycode(key_str).ok_or_else(|| {
-                        RemoteEngineError::InvalidArgument(format!("unsupported key '{key_str}'"))
-                    })?;
-                    if is_modifier_key(key_str) {
-                        let bit = Self::flag_for_modifier(key_str);
+                    let trimmed_key = key_str.trim();
+                    let (code, layout_flags) = if !is_modifier_key(trimmed_key)
+                        && trimmed_key.chars().count() == 1
+                    {
+                        let ch = trimmed_key.chars().next().unwrap_or('\0');
+                        if let Some((dyn_vk, dyn_flags)) =
+                            crate::macos_permissions::resolve_dynamic_macos_keycode(ch)
+                        {
+                            (dyn_vk, CGEventFlags::from_bits_truncate(dyn_flags))
+                        } else {
+                            let c = macos_virtual_keycode(trimmed_key).ok_or_else(|| {
+                                RemoteEngineError::InvalidArgument(format!(
+                                    "unsupported key '{key_str}'"
+                                ))
+                            })?;
+                            (c, CGEventFlags::empty())
+                        }
+                    } else {
+                        let c = macos_virtual_keycode(trimmed_key).ok_or_else(|| {
+                            RemoteEngineError::InvalidArgument(format!(
+                                "unsupported key '{key_str}'"
+                            ))
+                        })?;
+                        (c, CGEventFlags::empty())
+                    };
+                    if is_modifier_key(trimmed_key) {
+                        let bit = Self::flag_for_modifier(trimmed_key);
                         let mut held = self.active_flags.lock();
                         if act == "down" {
                             *held |= bit;
@@ -1136,7 +1206,7 @@ mod macos_input {
 
                     let explicit_flags = Self::modifier_flags(&params.modifiers);
                     let base_flags = *self.active_flags.lock();
-                    let combined_flags = base_flags | explicit_flags;
+                    let combined_flags = base_flags | explicit_flags | layout_flags;
 
                     // Emit FlagsChanged transitions around explicit hotkey modifiers so apps
                     // observing modifier state transitions (e.g. Spotlight / Cmd+Tab) respond reliably.
@@ -1151,12 +1221,14 @@ mod macos_input {
                     if act != "up" {
                         let down = CGEvent::new_keyboard_event(Self::source()?, code, true)
                             .map_err(|_| RemoteEngineError::Other("CGEvent key down failed".into()))?;
+                        Self::tag_event(&down);
                         down.set_flags(combined_flags);
                         down.post(CGEventTapLocation::HID);
                     }
                     if act != "down" {
                         let up = CGEvent::new_keyboard_event(Self::source()?, code, false)
                             .map_err(|_| RemoteEngineError::Other("CGEvent key up failed".into()))?;
+                        Self::tag_event(&up);
                         up.set_flags(combined_flags);
                         up.post(CGEventTapLocation::HID);
                     }

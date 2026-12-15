@@ -136,6 +136,14 @@ mod imp {
         fn fabushi_cg_can_read_other_window_names() -> bool;
         fn fabushi_copy_basic_bundle_info() -> FabushiMacSigningInfoC;
         fn fabushi_copy_signing_info() -> FabushiMacSigningInfoC;
+        fn fabushi_is_secure_event_input_enabled() -> bool;
+        fn fabushi_sck_set_draw_visible_to_capture(visible: bool);
+        fn fabushi_sck_get_draw_visible_to_capture() -> bool;
+        fn fabushi_resolve_char_keycode(
+            unicode_scalar: u32,
+            out_keycode: *mut u16,
+            out_flags: *mut u64,
+        ) -> bool;
     }
 
     fn cstr_array_to_string(buf: &[c_char]) -> String {
@@ -179,6 +187,40 @@ mod imp {
             return true;
         }
         unsafe { fabushi_cg_can_read_other_window_names() }
+    }
+
+    pub fn is_secure_event_input_enabled() -> bool {
+        if is_headless_test_env() {
+            return false;
+        }
+        unsafe { fabushi_is_secure_event_input_enabled() }
+    }
+
+    pub fn set_draw_visible_to_capture(visible: bool) {
+        if !is_headless_test_env() {
+            unsafe { fabushi_sck_set_draw_visible_to_capture(visible) };
+        }
+    }
+
+    pub fn is_draw_visible_to_capture() -> bool {
+        if is_headless_test_env() {
+            return false;
+        }
+        unsafe { fabushi_sck_get_draw_visible_to_capture() }
+    }
+
+    pub fn resolve_dynamic_macos_keycode(ch: char) -> Option<(u16, u64)> {
+        if is_headless_test_env() {
+            return None;
+        }
+        let scalar = ch as u32;
+        if scalar == 0 || scalar > 0xFFFF {
+            return None;
+        }
+        let mut kc = 0u16;
+        let mut flags = 0u64;
+        let ok = unsafe { fabushi_resolve_char_keycode(scalar, &mut kc, &mut flags) };
+        ok.then_some((kc, flags))
     }
 
     /// Fast, main-thread-safe bundle/executable lookup without invoking Security.framework.
@@ -338,6 +380,20 @@ mod imp {
         true
     }
 
+    pub fn is_secure_event_input_enabled() -> bool {
+        false
+    }
+
+    pub fn set_draw_visible_to_capture(_visible: bool) {}
+
+    pub fn is_draw_visible_to_capture() -> bool {
+        false
+    }
+
+    pub fn resolve_dynamic_macos_keycode(_ch: char) -> Option<(u16, u64)> {
+        None
+    }
+
     pub fn current_bundle_identity() -> MacSigningIdentity {
         MacSigningIdentity::default()
     }
@@ -385,8 +441,9 @@ mod imp {
 pub use imp::{
     STATUS_NOT_FOUND, STATUS_PERMISSION_DENIED, STATUS_UNAVAILABLE, can_read_other_window_names,
     current_bundle_identity, current_signing_identity, is_accessibility_trusted,
-    preflight_screen_capture_access, probe_sck_screen_access, sck_capture_display,
-    sck_capture_display_ex,
+    is_draw_visible_to_capture, is_secure_event_input_enabled, preflight_screen_capture_access,
+    probe_sck_screen_access, resolve_dynamic_macos_keycode, sck_capture_display,
+    sck_capture_display_ex, set_draw_visible_to_capture,
 };
 
 /// Helper returning `Ok(())` when Accessibility permission is active on the current host.

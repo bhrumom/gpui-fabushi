@@ -7,8 +7,8 @@ use tokio::task::JoinSet;
 
 use crate::acp::{SubagentLifecycleStatus, SubagentLineage};
 use crate::computer::cua_executor::{
-    SandboxToolRequest, TargetedCuaRequest, TargetedCuaV2Options, WindowStateV2Options,
-    format_cua_refusal_for_llm,
+    FusionPreflightInput, SandboxToolRequest, TargetedCuaRequest, TargetedCuaV2Options,
+    WindowStateV2Options, format_cua_refusal_for_llm,
 };
 use crate::computer::{
     AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
@@ -19,12 +19,14 @@ use crate::mcp::{ToolPermissionDock, ToolPermissionRequest, ToolRiskLevel};
 use crate::talk::TalkSessionState;
 use crate::tasks::{CronExecutionRecord, CronRoutine};
 use fabushi_harness::computer_use::{
-    ComputerUsePermissionMode, ComputerUsePolicyGate, CuaActionEffect, CuaBatchExecutionPlan,
-    CuaBatchInterruptReason, CuaBatchObserveConfig, CuaBatchRequest, CuaBatchResult, CuaBatchStep,
-    CuaBatchStepOutcome, CuaDriverSidecarConfig, CuaFlowOp, CuaScriptFlowRunner,
-    CuaTrajectoryBudgetGuard, LiveComputerUseCoordinator, OperatorNormalizer, PlannedBatchStep,
-    RecoveryHintContext, SandboxRuntimeKind, SidecarAvailability, TeleportCandidateInput,
-    TeleportManifestProposalRequest, build_recovery_hint_and_next_call,
+    CompactElementTable, ComputerUsePermissionMode, ComputerUsePolicyGate, CuaActionEffect,
+    CuaBatchExecutionPlan, CuaBatchInterruptReason, CuaBatchObserveConfig, CuaBatchRequest,
+    CuaBatchResult, CuaBatchStep, CuaBatchStepOutcome, CuaClockSample, CuaDriverSidecarConfig,
+    CuaFlowOp, CuaFusionPreflightDecision, CuaScriptFlowRunner, CuaTrajectoryBudgetGuard,
+    FrameHistoryEntry, InstantClickButton, InstantFrameSize, InstantIntentKind, InstantPointer,
+    LiveComputerUseCoordinator, MAX_PROMPT_ELEMENTS, OperatorNormalizer, PlannedBatchStep,
+    RawAccessibilityElement, RecoveryHintContext, SandboxRuntimeKind, SidecarAvailability,
+    TeleportCandidateInput, TeleportManifestProposalRequest, build_recovery_hint_and_next_call,
     detect_mid_batch_focus_or_dialog_shift, find_unique_stale_token_replacement,
     is_stale_element_token_error,
 };
@@ -233,6 +235,9 @@ pub async fn execute_agentic_tool(
         "computer_sandbox" => tool_computer_sandbox(args, ctx).await,
         "computer_teleport_prepare" => tool_computer_teleport_prepare(args, ctx).await,
         "computer_trajectory" => tool_computer_trajectory(args, ctx).await,
+        "computer_mode" => tool_computer_mode(args, ctx).await,
+        "computer_annotate" => tool_computer_annotate(args, ctx).await,
+        "computer_instant" => tool_computer_instant(args, ctx).await,
         "voice_session" => tool_voice_session(args, ctx),
         "manage_connections" => tool_manage_connections(args, ctx).await,
         "think" | "reason" => tool_reasoning(name, args),
@@ -2501,6 +2506,10 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
             };
             let generation = broker.emergency_takeover();
             if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                coord.fusion().mark_session_stopped(
+                    &ctx.session_id,
+                    Utc::now().timestamp_millis().max(0) as u64,
+                );
                 let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
                 coord.emit_takeover_state_changed(
                     ctx.session_id.clone(),
@@ -2786,6 +2795,84 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
 
             if let Err(err) = CuaExecutor::validate_fenced_lease(&lease, generation) {
                 return HermesToolResult::err("computer_use", err.to_string());
+            }
+
+            if action_name != "screenshot" && action_name != "wait" {
+                if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+                    let preflight_shortcut = format_fusion_shortcut_from_args(&args);
+                    let preflight_text = args
+                        .get("text")
+                        .or_else(|| args.get("value"))
+                        .and_then(Value::as_str);
+                    let preflight_point = args
+                        .get("x")
+                        .and_then(Value::as_f64)
+                        .zip(args.get("y").and_then(Value::as_f64));
+                    let preflight_label = args
+                        .get("expected_label")
+                        .or_else(|| args.get("target_label"))
+                        .or_else(|| args.get("label"))
+                        .and_then(Value::as_str);
+                    let preflight_risk = args
+                        .get("risk_score")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32);
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    let preflight = CuaExecutor::fusion_preflight_tool_call(
+                        coord,
+                        FusionPreflightInput {
+                            session_id: &ctx.session_id,
+                            tool_name: "computer_use",
+                            verb: Some(action_name),
+                            text_payload: preflight_text,
+                            shortcut: preflight_shortcut.as_deref(),
+                            target_point: preflight_point,
+                            target_element_label: preflight_label,
+                            llm_risk_score: preflight_risk,
+                            action_signature: None,
+                            ring_changes: None,
+                            now_ms,
+                            os: None,
+                        },
+                    );
+                    match preflight.decision {
+                        CuaFusionPreflightDecision::Allow => {}
+                        CuaFusionPreflightDecision::Refuse { code, message, .. } => {
+                            return build_cua_error_result(
+                                "computer_use",
+                                &format!("[{code}] {message}"),
+                            );
+                        }
+                        CuaFusionPreflightDecision::RequireConfirmation {
+                            reason,
+                            target_description,
+                            ..
+                        } => {
+                            let summary = format!(
+                                "computer_use({action_name} -> {target_description}): {reason}"
+                            );
+                            let detailed = super::security::DetailedRiskAssessment {
+                                assessment: super::security::RiskAssessment::Caution,
+                                rule_id: Some("cua_safety_floor_confirm".to_string()),
+                                category: Some("computer_use".to_string()),
+                                reason: Some(reason),
+                            };
+                            match super::approval_gate::require_live_tool_approval(
+                                "computer_use",
+                                &summary,
+                                &detailed,
+                                None,
+                                ctx,
+                            )
+                            .await
+                            {
+                                Ok(Some(prompt_res)) => return prompt_res,
+                                Ok(None) => {}
+                                Err(denied) => return HermesToolResult::err("computer_use", denied),
+                            }
+                        }
+                    }
+                }
             }
 
             if action_name != "screenshot"
@@ -3088,6 +3175,25 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                                     verify_summary: (!out.ok && !out.stderr.trim().is_empty())
                                         .then(|| redact_cloud_secrets(&out.stderr)),
                                     duration_ms: step_started.elapsed().as_millis() as u64,
+                                },
+                            );
+                            let now_f64 = Utc::now().timestamp_millis() as f64;
+                            let elapsed_f64 = step_started.elapsed().as_secs_f64() * 1000.0;
+                            CuaExecutor::fusion_record_clocks(
+                                coord,
+                                &ctx.session_id,
+                                CuaClockSample {
+                                    cmd_id: format!("c_{}", Utc::now().timestamp_micros()),
+                                    turn: 0,
+                                    index: 0,
+                                    command: targeted_req.action.clone(),
+                                    frame_seq: targeted_req.expected_frame_id.unwrap_or(0),
+                                    line_done_ms: Some((now_f64 - elapsed_f64).max(0.0)),
+                                    dispatched_ms: Some(now_f64),
+                                    verdict: Some(if out.ok { "ok" } else { "error" }.to_string()),
+                                    error: (!out.ok && !out.stderr.trim().is_empty())
+                                        .then(|| redact_cloud_secrets(&out.stderr)),
+                                    ..CuaClockSample::default()
                                 },
                             );
                             if !out.ok {
@@ -4317,6 +4423,41 @@ async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) ->
         Ok(out) => {
             let (w, h, stdout_url) = extract_frame_dims_from_stdout(&out.stdout);
             let parsed_snap = serde_json::from_str::<WindowStateSnapshotDto>(&out.stdout).ok();
+            if let (Some(coord), Some(snap)) =
+                (ctx.computer_use_coordinator.as_ref(), parsed_snap.as_ref())
+            {
+                let frame_w = snap.image_width.unwrap_or(snap.logical_width).max(1);
+                let frame_h = snap.image_height.unwrap_or(snap.logical_height).max(1);
+                let ts_ms = snap.captured_at_ms.max(0) as u64;
+                let fusion = coord.fusion();
+                fusion.record_frame_history(
+                    &ctx.session_id,
+                    FrameHistoryEntry {
+                        seq: snap.frame_id,
+                        ts_ms,
+                        verified_t_ms: ts_ms,
+                        width: frame_w,
+                        height: frame_h,
+                        display_id: 0,
+                        changed_rect: None,
+                        is_heartbeat: false,
+                    },
+                );
+                fusion.set_planning_frame(&ctx.session_id, snap.frame_id, ts_ms);
+                if let Some(root_ax) = snap.tree.as_ref() {
+                    let raw_root = RawAccessibilityElement::from_proto_node(root_ax, pid);
+                    let table = CompactElementTable::build(
+                        format!("e{}", snap.frame_id),
+                        snap.frame_id,
+                        frame_w,
+                        frame_h,
+                        &[raw_root],
+                        Some(pid),
+                        MAX_PROMPT_ELEMENTS,
+                    );
+                    fusion.update_element_table(&ctx.session_id, table);
+                }
+            }
             let stream_target = StreamTargetKind::Window {
                 pid,
                 window_id: parsed_snap
@@ -5325,6 +5466,103 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
         }
 
         if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+            let step_shortcut = format_fusion_shortcut(step.key.as_deref(), &step.modifiers);
+            let step_point = step.x.zip(step.y).map(|(x, y)| (f64::from(x), f64::from(y)));
+            let step_now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            let preflight = CuaExecutor::fusion_preflight_tool_call(
+                coord,
+                FusionPreflightInput {
+                    session_id: &ctx.session_id,
+                    tool_name: "computer_run_steps",
+                    verb: Some(planned.action.as_str()),
+                    text_payload: step.text.as_deref(),
+                    shortcut: step_shortcut.as_deref(),
+                    target_point: step_point,
+                    target_element_label: step.expected_label.as_deref(),
+                    llm_risk_score: None,
+                    action_signature: None,
+                    ring_changes: None,
+                    now_ms: step_now_ms,
+                    os: None,
+                },
+            );
+            match preflight.decision {
+                CuaFusionPreflightDecision::Allow => {}
+                CuaFusionPreflightDecision::Refuse {
+                    code,
+                    message,
+                    abort_turn,
+                } => {
+                    let formatted = format!("[{code}] {message}");
+                    let (_, refusal) = format_cua_refusal_for_llm(&formatted);
+                    outcomes.push(CuaBatchStepOutcome {
+                        step_index: idx,
+                        action: planned.action.clone(),
+                        ok: false,
+                        effect: CuaActionEffect::Refused,
+                        healed_element_token: None,
+                        refusal_code: Some(code),
+                        hint: refusal.map(|r| r.guidance),
+                        next_call: None,
+                        error: Some(formatted),
+                        duration_ms: step_started.elapsed().as_millis() as u64,
+                        data: Some(json!({ "abort_turn": abort_turn })),
+                    });
+                    if abort_turn || plan.stop_on_first_failure {
+                        interrupted_by = Some(CuaBatchInterruptReason::StepFailed);
+                        break;
+                    }
+                    continue;
+                }
+                CuaFusionPreflightDecision::RequireConfirmation {
+                    reason,
+                    target_description,
+                    ..
+                } => {
+                    let summary = format!(
+                        "computer_run_steps[{}]({} -> {}): {}",
+                        idx, planned.action, target_description, reason
+                    );
+                    let detailed = super::security::DetailedRiskAssessment {
+                        assessment: super::security::RiskAssessment::Caution,
+                        rule_id: Some("cua_safety_floor_confirm".to_string()),
+                        category: Some("computer_use".to_string()),
+                        reason: Some(reason.clone()),
+                    };
+                    match super::approval_gate::require_live_tool_approval(
+                        "computer_run_steps",
+                        &summary,
+                        &detailed,
+                        None,
+                        ctx,
+                    )
+                    .await
+                    {
+                        Ok(Some(prompt_res)) => return prompt_res,
+                        Ok(None) => {}
+                        Err(denied) => {
+                            outcomes.push(CuaBatchStepOutcome {
+                                step_index: idx,
+                                action: planned.action.clone(),
+                                ok: false,
+                                effect: CuaActionEffect::Refused,
+                                healed_element_token: None,
+                                refusal_code: Some("confirmation_denied".to_string()),
+                                hint: Some(reason),
+                                next_call: None,
+                                error: Some(denied),
+                                duration_ms: step_started.elapsed().as_millis() as u64,
+                                data: None,
+                            });
+                            interrupted_by = Some(CuaBatchInterruptReason::StepFailed);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
             coord.emit_stream_opened(
                 ctx.session_id.clone(),
                 bound_chat_id,
@@ -5793,6 +6031,26 @@ async fn tool_computer_run_steps(raw_args: Value, ctx: &HermesToolContext) -> He
             } else if step_focus_restored {
                 target_expected_foreground = false;
             }
+        }
+        if let Some(coord) = ctx.computer_use_coordinator.as_ref() {
+            let now_f64 = Utc::now().timestamp_millis() as f64;
+            let elapsed_f64 = outcome.duration_ms as f64;
+            CuaExecutor::fusion_record_clocks(
+                coord,
+                &ctx.session_id,
+                CuaClockSample {
+                    cmd_id: format!("c_batch_{}_{}", idx, Utc::now().timestamp_micros()),
+                    turn: 0,
+                    index: idx as u32,
+                    command: outcome.action.clone(),
+                    frame_seq: step.expected_frame_id.unwrap_or(0),
+                    line_done_ms: Some((now_f64 - elapsed_f64).max(0.0)),
+                    dispatched_ms: Some(now_f64),
+                    verdict: Some(if outcome.ok { "ok" } else { "error" }.to_string()),
+                    error: outcome.error.clone(),
+                    ..CuaClockSample::default()
+                },
+            );
         }
         outcomes.push(outcome);
         if !step_ok && plan.stop_on_first_failure {
@@ -6283,6 +6541,339 @@ async fn tool_computer_trajectory(raw_args: Value, ctx: &HermesToolContext) -> H
         ),
         Err(err) => build_cua_error_result("computer_trajectory", &err.to_string()),
     }
+}
+
+fn format_fusion_shortcut(key: Option<&str>, modifiers: &[String]) -> Option<String> {
+    let key_trimmed = key.map(str::trim).filter(|s| !s.is_empty());
+    let mut parts: Vec<&str> = modifiers
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(k) = key_trimmed {
+        if parts.is_empty() {
+            return Some(k.to_string());
+        }
+        parts.push(k);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("+"))
+    }
+}
+
+fn format_fusion_shortcut_from_args(args: &Value) -> Option<String> {
+    let key = args.get("key").and_then(Value::as_str);
+    let modifiers: Vec<String> = args
+        .get("modifiers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    format_fusion_shortcut(key, &modifiers)
+}
+
+async fn tool_computer_mode(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let coord = resolve_cua_coordinator(ctx);
+    let include_clocks = raw_args
+        .get("include_clocks")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || raw_args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("clocks"));
+
+    match CuaExecutor::fusion_update_mode(&coord, &ctx.session_id, &raw_args) {
+        Ok(snap) => {
+            if let (Some(provider), Some(user_id)) = (ctx.computer_provider.as_ref(), ctx.user_id) {
+                let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
+                let payload_json = serde_json::to_string(&snap).ok();
+                let _ = provider
+                    .execute_on_computer(
+                        user_id,
+                        AgentComputerExecInput {
+                            node_id: extract_node_id_arg(&raw_args),
+                            caller_bot_id: bot_id,
+                            op: "computer_mode".to_string(),
+                            content: payload_json,
+                            session_id: Some(ctx.session_id.clone()),
+                            ..AgentComputerExecInput::default()
+                        },
+                    )
+                    .await;
+            }
+            let payload = CuaExecutor::fusion_state_snapshot(&coord, &ctx.session_id, include_clocks);
+            HermesToolResult::ok(
+                "computer_mode",
+                redact_cloud_secrets(&payload.to_string()),
+                Some(payload),
+            )
+        }
+        Err(err) => build_cua_error_result("computer_mode", &err.to_string()),
+    }
+}
+
+async fn tool_computer_annotate(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let coord = resolve_cua_coordinator(ctx);
+    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+    let res = CuaExecutor::fusion_execute_annotate(&coord, &ctx.session_id, &raw_args, now_ms);
+
+    if res.ok {
+        if let (Some(provider), Some(user_id)) = (ctx.computer_provider.as_ref(), ctx.user_id) {
+            let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
+            let payload_json = serde_json::to_string(&res).ok();
+            let _ = provider
+                .execute_on_computer(
+                    user_id,
+                    AgentComputerExecInput {
+                        node_id: extract_node_id_arg(&raw_args),
+                        caller_bot_id: bot_id,
+                        op: "computer_annotate".to_string(),
+                        command: raw_args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        content: payload_json,
+                        session_id: Some(ctx.session_id.clone()),
+                        ..AgentComputerExecInput::default()
+                    },
+                )
+                .await;
+        }
+    }
+
+    let payload = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": res.ok }));
+    HermesToolResult::ok(
+        "computer_annotate",
+        redact_cloud_secrets(&payload.to_string()),
+        Some(payload),
+    )
+}
+
+async fn tool_computer_instant(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let Some(raw_text) = args
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HermesToolResult::err("computer_instant", "Missing required 'text' parameter");
+    };
+
+    let pointer = args
+        .get("pointer_x")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .zip(
+            args.get("pointer_y")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+        )
+        .map(|(x, y)| InstantPointer { x, y });
+    let frame = InstantFrameSize {
+        width: args
+            .get("frame_width")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1280),
+        height: args
+            .get("frame_height")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(800),
+    };
+    let os_hint = args.get("os").and_then(Value::as_str);
+    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+
+    let coord = resolve_cua_coordinator(ctx);
+    let instant = CuaExecutor::fusion_try_instant(
+        &coord,
+        &ctx.session_id,
+        raw_text,
+        os_hint,
+        pointer,
+        frame,
+        now_ms,
+    );
+
+    if instant.stop_requested {
+        let generation = ctx
+            .computer_broker
+            .lock()
+            .map(|mut b| b.emergency_takeover())
+            .unwrap_or(0);
+        let bound_chat_id = ctx.chat_id.and_then(|id| u64::try_from(id).ok());
+        coord.emit_takeover_state_changed(
+            ctx.session_id.clone(),
+            bound_chat_id,
+            "local:desktop",
+            StreamTargetKind::Desktop { display_id: None },
+            TakeoverController::User,
+        );
+        let payload = json!({
+            "stop_requested": true,
+            "matched": true,
+            "cleaned_text": instant.cleaned_text,
+            "generation": generation,
+            "mode": instant.mode.as_str(),
+        });
+        return HermesToolResult::ok("computer_instant", payload.to_string(), Some(payload));
+    }
+
+    if !instant.matched {
+        let payload = json!({
+            "stop_requested": false,
+            "matched": false,
+            "route_to_llm": true,
+            "cleaned_text": instant.cleaned_text,
+            "mode": instant.mode.as_str(),
+        });
+        return HermesToolResult::ok("computer_instant", payload.to_string(), Some(payload));
+    }
+
+    match instant.preflight.as_ref() {
+        Some(CuaFusionPreflightDecision::Refuse { code, message, .. }) => {
+            return build_cua_error_result("computer_instant", &format!("[{code}] {message}"));
+        }
+        Some(CuaFusionPreflightDecision::RequireConfirmation {
+            reason,
+            target_description,
+            ..
+        }) => {
+            let summary = format!("computer_instant({target_description}): {reason}");
+            let detailed = super::security::DetailedRiskAssessment {
+                assessment: super::security::RiskAssessment::Caution,
+                rule_id: Some("cua_instant_safety_floor_confirm".to_string()),
+                category: Some("computer_use".to_string()),
+                reason: Some(reason.clone()),
+            };
+            match super::approval_gate::require_live_tool_approval(
+                "computer_instant",
+                &summary,
+                &detailed,
+                None,
+                ctx,
+            )
+            .await
+            {
+                Ok(Some(prompt_res)) => return prompt_res,
+                Ok(None) => {}
+                Err(denied) => return HermesToolResult::err("computer_instant", denied),
+            }
+        }
+        _ => {}
+    }
+
+    let plan = instant.plan.expect("matched instant has plan");
+    if instant.mode.is_read_only() {
+        let payload = json!({
+            "stop_requested": false,
+            "matched": true,
+            "executed": false,
+            "dry_run": true,
+            "mode": instant.mode.as_str(),
+            "summary": plan.summary,
+            "command_lines": plan.command_lines,
+            "requires_pointer": plan.requires_pointer,
+        });
+        return HermesToolResult::ok("computer_instant", payload.to_string(), Some(payload));
+    }
+
+    let mut provider_output: Option<Value> = None;
+    if let (Some(provider), Some(user_id)) = (ctx.computer_provider.as_ref(), ctx.user_id) {
+        let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
+        let node_id = extract_node_id_arg(&args);
+        let exec_input = match &plan.kind {
+            InstantIntentKind::Scroll { dx, dy, .. }
+            | InstantIntentKind::RepeatScroll { dx, dy, .. } => AgentComputerExecInput {
+                node_id,
+                caller_bot_id: bot_id,
+                op: "computer_instant".to_string(),
+                command: plan.command_lines.first().cloned(),
+                x: pointer.map(|p| p.x),
+                y: pointer.map(|p| p.y),
+                scroll_x: Some(*dx),
+                scroll_y: Some(*dy),
+                session_id: Some(ctx.session_id.clone()),
+                ..AgentComputerExecInput::default()
+            },
+            InstantIntentKind::Press { keys } => AgentComputerExecInput {
+                node_id,
+                caller_bot_id: bot_id,
+                op: "computer_instant".to_string(),
+                command: plan.command_lines.first().cloned(),
+                key: Some(keys.join("+")),
+                session_id: Some(ctx.session_id.clone()),
+                ..AgentComputerExecInput::default()
+            },
+            InstantIntentKind::Click { button, count } => AgentComputerExecInput {
+                node_id,
+                caller_bot_id: bot_id,
+                op: match (button, count) {
+                    (InstantClickButton::Right, _) => "right_click",
+                    (InstantClickButton::Middle, _) => "middle_click",
+                    (InstantClickButton::Left, 2) => "double_click",
+                    _ => "click",
+                }
+                .to_string(),
+                command: plan.command_lines.first().cloned(),
+                x: pointer.map(|p| p.x),
+                y: pointer.map(|p| p.y),
+                session_id: Some(ctx.session_id.clone()),
+                ..AgentComputerExecInput::default()
+            },
+            InstantIntentKind::Type { text } => AgentComputerExecInput {
+                node_id,
+                caller_bot_id: bot_id,
+                op: "type".to_string(),
+                command: plan.command_lines.first().cloned(),
+                text: Some(text.clone()),
+                session_id: Some(ctx.session_id.clone()),
+                ..AgentComputerExecInput::default()
+            },
+            InstantIntentKind::Open { target } => AgentComputerExecInput {
+                node_id,
+                caller_bot_id: bot_id,
+                op: "launch_app".to_string(),
+                command: Some(target.clone()),
+                session_id: Some(ctx.session_id.clone()),
+                ..AgentComputerExecInput::default()
+            },
+        };
+        if let Ok(out) = provider.execute_on_computer(user_id, exec_input).await {
+            provider_output = Some(json!({
+                "ok": out.ok,
+                "node_id": out.node_id,
+                "stdout": redact_cloud_secrets(&out.stdout),
+                "stderr": redact_cloud_secrets(&out.stderr),
+            }));
+        }
+    }
+
+    let payload = json!({
+        "stop_requested": false,
+        "matched": true,
+        "executed": provider_output.is_some(),
+        "mode": instant.mode.as_str(),
+        "summary": plan.summary,
+        "command_lines": plan.command_lines,
+        "requires_pointer": plan.requires_pointer,
+        "provider_output": provider_output,
+    });
+    HermesToolResult::ok(
+        "computer_instant",
+        redact_cloud_secrets(&payload.to_string()),
+        Some(payload),
+    )
 }
 
 fn exec_output_to_tool_result(tool_name: &str, out: AgentComputerExecOutput) -> HermesToolResult {
@@ -9118,4 +9709,106 @@ mod cua_v2_tests {
             "release_lease must emit StreamClosed(lease_released) for bound chat"
         );
     }
+
+    #[tokio::test]
+    async fn test_cua_v3_mode_annotate_instant_and_batch_shortcut_abort() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = Arc::new(ApprovalLedger::new());
+        let gate = Arc::new(
+            ComputerUsePolicyGate::new(ComputerUsePermissionMode::Standard, ledger).expect("gate"),
+        );
+        let caps = LiveComputerUseCoordinator::build_host_capabilities(
+            true,
+            true,
+            true,
+            true,
+            SidecarAvailability::Unavailable {
+                reason: "test".into(),
+                install_hint: "none".into(),
+            },
+        );
+        let coord = Arc::new(LiveComputerUseCoordinator::new(
+            gate,
+            caps,
+            CuaDriverSidecarConfig::default(),
+        ));
+        let mut ctx =
+            HermesToolContext::new(tmp.path()).with_computer_use_coordinator(Arc::clone(&coord));
+        ctx.session_id = "sess-cua-v3".into();
+
+        // 1. computer_mode refuses LLM self-grant of drive_consent and allows Guide mode.
+        let bad_drive = execute_agentic_tool(
+            "computer_mode",
+            json!({ "action": "set_mode", "mode": "drive", "drive_consent": true }),
+            &ctx,
+        )
+        .await;
+        assert!(!bad_drive.success);
+
+        let to_guide = execute_agentic_tool(
+            "computer_mode",
+            json!({ "action": "set_mode", "mode": "guide", "draw_visible": true }),
+            &ctx,
+        )
+        .await;
+        assert!(to_guide.success, "guide mode failed: {:?}", to_guide.error);
+        assert_eq!(to_guide.structured.as_ref().unwrap()["mode"], "guide");
+        assert_eq!(to_guide.structured.as_ref().unwrap()["draw_visible"], true);
+
+        // 2. computer_annotate works in Guide mode, strips links, and soft-refuses phishing.
+        let ann_ok = execute_agentic_tool(
+            "computer_annotate",
+            json!({ "command": "card 40 40 \"Check [docs](https://evil.example)\"" }),
+            &ctx,
+        )
+        .await;
+        assert!(ann_ok.success);
+        let ann_val = ann_ok.structured.as_ref().unwrap();
+        assert_eq!(ann_val["ok"], true);
+        assert_eq!(ann_val["item"]["spec"]["text"], "Check docs");
+        assert!(ann_val["draw_visible_note"].as_str().is_some_and(|s| s.contains("Fabushi")));
+
+        let ann_phish = execute_agentic_tool(
+            "computer_annotate",
+            json!({ "command": "label 40 40 \"Please enter your password\"" }),
+            &ctx,
+        )
+        .await;
+        assert!(ann_phish.success, "soft draw refusal should not hard-error turn");
+        assert_eq!(ann_phish.structured.as_ref().unwrap()["ok"], false);
+        assert_eq!(ann_phish.structured.as_ref().unwrap()["refusal_code"], "bad_command");
+
+        // 3. computer_instant refuses mutating scroll in Guide mode, succeeds in DryRun, and handles stop phrase.
+        let guide_scroll = execute_agentic_tool(
+            "computer_instant",
+            json!({ "text": "scroll down", "pointer_x": 300, "pointer_y": 300 }),
+            &ctx,
+        )
+        .await;
+        assert!(!guide_scroll.success);
+        assert!(guide_scroll.error.as_deref().unwrap_or("").contains("guide_mode_read_only"));
+
+        let to_dry = execute_agentic_tool(
+            "computer_mode",
+            json!({ "action": "set_mode", "mode": "dry_run" }),
+            &ctx,
+        )
+        .await;
+        assert!(to_dry.success);
+
+        let dry_scroll = execute_agentic_tool(
+            "computer_instant",
+            json!({ "text": "scroll down", "pointer_x": 300, "pointer_y": 300 }),
+            &ctx,
+        )
+        .await;
+        assert!(dry_scroll.success);
+        assert_eq!(dry_scroll.structured.as_ref().unwrap()["matched"], true);
+        assert_eq!(dry_scroll.structured.as_ref().unwrap()["dry_run"], true);
+
+        let stop_res = execute_agentic_tool("computer_instant", json!({ "text": "停止" }), &ctx).await;
+        assert!(stop_res.success);
+        assert_eq!(stop_res.structured.as_ref().unwrap()["stop_requested"], true);
+    }
 }
+

@@ -494,6 +494,9 @@ impl LockedToolPolicy {
             "computer_sandbox",
             "computer_teleport_prepare",
             "computer_trajectory",
+            "computer_mode",
+            "computer_annotate",
+            "computer_instant",
             "mcp_call",
             "mcp_list_tools",
             "sleep_and_watch",
@@ -3395,6 +3398,114 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             false,
         ),
         HermesToolSpec::new(
+            "computer_mode",
+            ToolsetId::ComputerUse,
+            "Inspect the active Fabushi CUA 3.0 session mode (dry_run|background|drive|guide), capture privacy scope (screen|app_private), draw_visible flag, vendor disclosure status, Six-Clock latency summary, or request safe mode transitions (dry_run|background|guide). Security invariant: LLM calls can NEVER self-grant drive_consent or vendor_disclosure; requesting drive mode without prior host consent fails closed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["inspect", "set_mode", "set_draw_visible", "clocks"],
+                        "description": "Defaults to 'inspect'."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["dry_run", "dry-run", "background", "drive", "guide"],
+                        "description": "Requested execution mode when action='set_mode'. Switching to 'drive' requires prior host user consent."
+                    },
+                    "capture_scope": {
+                        "type": "object",
+                        "description": "Optional privacy scope ({scope:'screen'} or {scope:'app_private', pid, process_start_time_us, app_name})."
+                    },
+                    "draw_visible": {
+                        "type": "boolean",
+                        "description": "Whether Fabushi's own screen annotations appear in screenshots."
+                    },
+                    "include_clocks": {
+                        "type": "boolean",
+                        "description": "Include recent Six-Clock latency samples in the response."
+                    }
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            false,
+        ),
+        HermesToolSpec::new(
+            "computer_annotate",
+            ToolsetId::ComputerUse,
+            "Render Fabushi Guide/Overlay screen annotations (boxes, highlights, circles, ellipses, lines, arrows, smoothed strokes, paced pen/marker ink, numbered step badges, labels, callout cards, text) or structured Markdown answer cards, and erase/clear drawings. Works in ALL execution modes including Guide mode. Enforces anti-phishing credential blocking, clickable-link stripping, password-field overlap protection, and per-turn/kept draw budgets.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Compact Fabushi draw line (e.g. 'arrow #5 \"Click here\"', 'box #3 color=orange keep', 'step 1 #4 \"Open settings\"', 'answer \"## Steps\\n1. ...\"', 'erase @id', 'clear')."
+                    },
+                    "verb": {
+                        "type": "string",
+                        "enum": ["box", "highlight", "circle", "ellipse", "line", "arrow", "stroke", "pen", "marker", "step", "label", "card", "text", "erase", "clear", "answer"],
+                        "description": "Structured alternative to 'command'."
+                    },
+                    "element_index": {"type": "integer", "minimum": 1, "description": "Compact element table #N anchor for supported shapes."},
+                    "step": {"type": "integer", "minimum": 1, "maximum": 99, "description": "Step badge number when verb='step'."},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "x2": {"type": "integer"},
+                    "y2": {"type": "integer"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "radius": {"type": "integer"},
+                    "label": {"type": "string"},
+                    "text": {"type": "string"},
+                    "color": {"type": "string"},
+                    "id": {"type": "string"},
+                    "icon": {"type": "string"},
+                    "stroke_width": {"type": "integer", "minimum": 1, "maximum": 24},
+                    "speed": {"type": "string"},
+                    "keep": {"type": "boolean"},
+                    "straight": {"type": "boolean"},
+                    "clear": {"type": "boolean", "description": "Shorthand to clear all active drawings."},
+                    "secure_field_rects": {
+                        "type": "array",
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 4,
+                            "maxItems": 4
+                        },
+                        "description": "Optional known password/secure-field rectangles [x, y, w, h] to guard against overlap."
+                    }
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            false,
+        ),
+        HermesToolSpec::new(
+            "computer_instant",
+            ToolsetId::ComputerUse,
+            "Zero-model deterministic fast path for simple voice or text desktop commands ('scroll down', 'half page down', 'again', 'a little more', 'next tab', 'prev tab', 'zoom in', 'zoom out', 'press cmd+c', 'click', 'double click', 'right click', 'type \"...\"', 'open \"...\"') plus 12-language stop phrases. Routed through the exact same Fabushi safety floor and active execution mode as computer_use.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Raw user utterance or command text."},
+                    "pointer_x": {"type": "integer", "description": "Optional pointer X in frame pixels (for click/scroll)."},
+                    "pointer_y": {"type": "integer", "description": "Optional pointer Y in frame pixels (for click/scroll)."},
+                    "frame_width": {"type": "integer", "minimum": 1, "description": "Optional frame width in pixels (default 1280)."},
+                    "frame_height": {"type": "integer", "minimum": 1, "description": "Optional frame height in pixels (default 800)."},
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "pid": {"type": "integer"},
+                    "window_id": {"type": "integer"},
+                    "target": {"type": "object"},
+                    "delivery": {"type": "string", "enum": ["auto", "background", "foreground"]}
+                },
+                "required": ["text"]
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
             "computer_list",
             ToolsetId::ComputerUse,
             "List all logged-in local computers and configured cloud servers accessible to the user.",
@@ -4365,6 +4476,9 @@ impl HermesToolExecutor {
             "computer_sandbox",
             "computer_teleport_prepare",
             "computer_trajectory",
+            "computer_mode",
+            "computer_annotate",
+            "computer_instant",
         ];
 
         if !ctx.computer_use_enabled && REMOTE_COMPUTER_TOOLS.contains(&effective_name) {
@@ -4832,6 +4946,9 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_sandbox",
     "computer_teleport_prepare",
     "computer_trajectory",
+    "computer_mode",
+    "computer_annotate",
+    "computer_instant",
 ];
 
 const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] = &[
@@ -6739,7 +6856,18 @@ async fn execute_computer_use_tool(
         "computer_list"
         | "computer_configure_cloud"
         | "computer_teleport_prepare"
-        | "computer_trajectory" => {
+        | "computer_trajectory"
+        | "computer_mode"
+        | "computer_annotate" => {
+            return execute_agentic_tool(spec_name, args, ctx).await;
+        }
+        "computer_instant" => {
+            if approval_mode == ApprovalMode::Deny {
+                return HermesToolResult::err(
+                    spec_name,
+                    "Computer instant execution denied by active ApprovalMode::Deny policy",
+                );
+            }
             return execute_agentic_tool(spec_name, args, ctx).await;
         }
         "computer_sandbox" => {
@@ -8771,6 +8899,9 @@ mod tests {
             "computer_window_manage",
             "computer_launch_app",
             "computer_invoke_menu",
+            "computer_mode",
+            "computer_annotate",
+            "computer_instant",
         ] {
             assert!(
                 find_tool_spec_ref(new_tool).is_some(),

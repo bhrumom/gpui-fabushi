@@ -8,6 +8,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Vision/Vision.h>
+#import <Carbon/Carbon.h>
 #import <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -16,11 +17,17 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+
+static const int64_t FABUSHI_EVENT_TAG_VALUE = 0x05C7D1FELL;
+static bool fabushi_sck_draw_visible_flag(void);
+static NSSet<NSNumber *> *fabushi_active_draw_overlay_window_numbers(void);
 
 @interface FabushiSckShotBox : NSObject
 @property (nonatomic, assign) BOOL timedOut;
@@ -385,7 +392,33 @@ FabushiSckCaptureResultC fabushi_sck_capture_display_ex(
                 return out;
             }
 
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
+            pid_t selfPid = getpid();
+            SCRunningApplication *selfApp = nil;
+            for (SCRunningApplication *app in capturedContent.applications) {
+                if (app.processID == selfPid) {
+                    selfApp = app;
+                    break;
+                }
+            }
+            SCContentFilter *filter = nil;
+            if (selfApp) {
+                NSMutableArray<SCWindow *> *exceptingWins = [NSMutableArray array];
+                if (fabushi_sck_draw_visible_flag()) {
+                    NSSet<NSNumber *> *drawWinNums = fabushi_active_draw_overlay_window_numbers();
+                    if (drawWinNums.count > 0) {
+                        for (SCWindow *w in capturedContent.windows) {
+                            if ([drawWinNums containsObject:@(w.windowID)]) {
+                                [exceptingWins addObject:w];
+                            }
+                        }
+                    }
+                }
+                filter = [[SCContentFilter alloc] initWithDisplay:selected
+                                            excludingApplications:@[selfApp]
+                                                 exceptingWindows:exceptingWins];
+            } else {
+                filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
+            }
             SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
 
             CGDisplayModeRef mode = CGDisplayCopyDisplayMode(selected.displayID);
@@ -1442,6 +1475,7 @@ bool fabushi_post_appkit_defined_event(int32_t pid, uint32_t window_id, int16_t 
         if (!cg) {
             return false;
         }
+        CGEventSetIntegerValueField(cg, kCGEventSourceUserData, FABUSHI_EVENT_TAG_VALUE);
         CGEventPostToPid((pid_t)pid, cg);
         return true;
     }
@@ -1493,6 +1527,7 @@ bool fabushi_post_ns_mouse_event(
         if (setWinLoc) {
             setWinLoc(cg, CGPointMake(local_x, local_y));
         }
+        CGEventSetIntegerValueField(cg, kCGEventSourceUserData, FABUSHI_EVENT_TAG_VALUE);
         CGEventSetIntegerValueField(cg, (CGEventField)91, (int64_t)window_id);
         CGEventSetIntegerValueField(cg, (CGEventField)92, (int64_t)window_id);
         CGEventPostToPid((pid_t)pid, cg);
@@ -1501,7 +1536,7 @@ bool fabushi_post_ns_mouse_event(
 }
 
 // ============================================================================
-// Process Introspection (libproc + NSRunningApplication)
+// Process Introspection (sysctl KERN_PROC_PID + libproc + NSRunningApplication)
 // ============================================================================
 
 #ifndef PROC_PIDREGIONPATHINFO2
@@ -1511,6 +1546,15 @@ bool fabushi_post_ns_mouse_event(
 bool fabushi_proc_start_time(int32_t pid, uint64_t *out_sec, uint64_t *out_usec) {
     if (pid <= 0 || !out_sec || !out_usec) {
         return false;
+    }
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    struct kinfo_proc kp;
+    memset(&kp, 0, sizeof(kp));
+    size_t len = sizeof(kp);
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) == 0 && len == sizeof(kp) && kp.kp_proc.p_pid == pid) {
+        *out_sec = (uint64_t)kp.kp_proc.p_starttime.tv_sec;
+        *out_usec = (uint64_t)kp.kp_proc.p_starttime.tv_usec;
+        return true;
     }
     struct proc_bsdinfo info;
     memset(&info, 0, sizeof(info));
@@ -3253,3 +3297,882 @@ int32_t fabushi_vision_ocr_rgba(
         return FABUSHI_SCK_UNAVAILABLE;
     }
 }
+
+// ============================================================================
+// Secure Event Input Probe & Draw-Overlay Capture Visibility Toggle
+// ============================================================================
+
+static _Atomic bool g_fabushi_draw_visible_to_capture = false;
+
+static bool fabushi_sck_draw_visible_flag(void) {
+    return g_fabushi_draw_visible_to_capture;
+}
+
+void fabushi_sck_set_draw_visible_to_capture(bool visible) {
+    g_fabushi_draw_visible_to_capture = visible;
+}
+
+bool fabushi_sck_get_draw_visible_to_capture(void) {
+    return g_fabushi_draw_visible_to_capture;
+}
+
+bool fabushi_is_secure_event_input_enabled(void) {
+    return IsSecureEventInputEnabled() ? true : false;
+}
+
+// ============================================================================
+// Dynamic macOS Keyboard Layout Resolution (TIS + UCKeyTranslate + ASCII Fallback)
+// ============================================================================
+
+static pthread_mutex_t g_fabushi_kb_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSData *g_fabushi_cached_layout_primary = nil;
+static NSData *g_fabushi_cached_layout_ascii = nil;
+static bool g_fabushi_kb_observer_installed = false;
+
+static NSData *fabushi_extract_uchr_data(TISInputSourceRef src) {
+    if (!src) {
+        return nil;
+    }
+    CFDataRef layoutRef = (CFDataRef)TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
+    if (!layoutRef) {
+        return nil;
+    }
+    CFIndex len = CFDataGetLength(layoutRef);
+    const UInt8 *bytes = CFDataGetBytePtr(layoutRef);
+    if (!bytes || len <= 0) {
+        return nil;
+    }
+    return [NSData dataWithBytes:bytes length:(NSUInteger)len];
+}
+
+static void fabushi_refresh_keyboard_layout_cache_on_current_thread(void) {
+    @autoreleasepool {
+        TISInputSourceRef current = TISCopyCurrentKeyboardLayoutInputSource();
+        NSData *primaryData = fabushi_extract_uchr_data(current);
+        if (current) {
+            CFRelease(current);
+        }
+        TISInputSourceRef ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        NSData *asciiData = fabushi_extract_uchr_data(ascii);
+        if (ascii) {
+            CFRelease(ascii);
+        }
+        pthread_mutex_lock(&g_fabushi_kb_lock);
+        g_fabushi_cached_layout_primary = primaryData;
+        g_fabushi_cached_layout_ascii = asciiData;
+        pthread_mutex_unlock(&g_fabushi_kb_lock);
+    }
+}
+
+static void fabushi_on_input_source_changed(
+    CFNotificationCenterRef center,
+    void *observer,
+    CFNotificationName name,
+    const void *object,
+    CFDictionaryRef userInfo
+) {
+    (void)center;
+    (void)observer;
+    (void)name;
+    (void)object;
+    (void)userInfo;
+    fabushi_refresh_keyboard_layout_cache_on_current_thread();
+}
+
+static void fabushi_ensure_keyboard_layout_cache(void) {
+    bool needsInit = false;
+    pthread_mutex_lock(&g_fabushi_kb_lock);
+    needsInit = (!g_fabushi_cached_layout_primary && !g_fabushi_cached_layout_ascii);
+    bool installObs = (!g_fabushi_kb_observer_installed && NSApp != nil);
+    if (installObs) {
+        g_fabushi_kb_observer_installed = true;
+    }
+    pthread_mutex_unlock(&g_fabushi_kb_lock);
+
+    if (installObs) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDistributedCenter(),
+                NULL,
+                fabushi_on_input_source_changed,
+                kTISNotifySelectedKeyboardInputSourceChanged,
+                NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately
+            );
+            fabushi_refresh_keyboard_layout_cache_on_current_thread();
+        });
+    }
+
+    if (needsInit) {
+        if ([NSThread isMainThread] || NSApp == nil) {
+            fabushi_refresh_keyboard_layout_cache_on_current_thread();
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                fabushi_refresh_keyboard_layout_cache_on_current_thread();
+                dispatch_semaphore_signal(sem);
+            });
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)));
+        }
+    }
+}
+
+static bool fabushi_scan_uchr_for_char(
+    NSData *layoutData,
+    uint32_t target_scalar,
+    uint16_t *out_keycode,
+    uint64_t *out_flags
+) {
+    if (!layoutData || layoutData.length == 0 || target_scalar > 0xFFFF) {
+        return false;
+    }
+    const UCKeyboardLayout *layout = (const UCKeyboardLayout *)layoutData.bytes;
+    UInt32 kbdType = LMGetKbdType();
+    static const UInt32 kModLayers[4] = {
+        0,
+        (shiftKey >> 8) & 0xFF,
+        (optionKey >> 8) & 0xFF,
+        ((shiftKey | optionKey) >> 8) & 0xFF,
+    };
+    static const uint64_t kCgFlags[4] = {
+        0,
+        (uint64_t)kCGEventFlagMaskShift,
+        (uint64_t)kCGEventFlagMaskAlternate,
+        (uint64_t)(kCGEventFlagMaskShift | kCGEventFlagMaskAlternate),
+    };
+
+    // Scan main alphanumeric/ISO keys (0..50, 93, 94) before keypad/auxiliary keys (65..127).
+    uint16_t scanOrder[128];
+    size_t scanLen = 0;
+    for (uint16_t kc = 0; kc <= 50; kc++) {
+        scanOrder[scanLen++] = kc;
+    }
+    scanOrder[scanLen++] = 93;
+    scanOrder[scanLen++] = 94;
+    for (uint16_t kc = 65; kc < 128; kc++) {
+        if (kc != 93 && kc != 94) {
+            scanOrder[scanLen++] = kc;
+        }
+    }
+
+    for (size_t layer = 0; layer < 4; layer++) {
+        for (size_t idx = 0; idx < scanLen; idx++) {
+            uint16_t kc = scanOrder[idx];
+            UInt32 deadKeyState = 0;
+            UniChar chars[4] = {0, 0, 0, 0};
+            UniCharCount actualLen = 0;
+            OSStatus st = UCKeyTranslate(
+                layout,
+                kc,
+                kUCKeyActionDown,
+                kModLayers[layer],
+                kbdType,
+                kUCKeyTranslateNoDeadKeysMask,
+                &deadKeyState,
+                4,
+                &actualLen,
+                chars
+            );
+            if (st == noErr && actualLen == 1 && (uint32_t)chars[0] == target_scalar) {
+                if (out_keycode) *out_keycode = kc;
+                if (out_flags) *out_flags = kCgFlags[layer];
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool fabushi_resolve_char_keycode(
+    uint32_t unicode_scalar,
+    uint16_t *out_keycode,
+    uint64_t *out_flags
+) {
+    if (unicode_scalar == 0 || unicode_scalar > 0xFFFF) {
+        return false;
+    }
+    @autoreleasepool {
+        fabushi_ensure_keyboard_layout_cache();
+        NSData *primary = nil;
+        NSData *ascii = nil;
+        pthread_mutex_lock(&g_fabushi_kb_lock);
+        primary = g_fabushi_cached_layout_primary;
+        ascii = g_fabushi_cached_layout_ascii;
+        pthread_mutex_unlock(&g_fabushi_kb_lock);
+
+        if (fabushi_scan_uchr_for_char(primary, unicode_scalar, out_keycode, out_flags)) {
+            return true;
+        }
+        if (ascii && ascii != primary) {
+            return fabushi_scan_uchr_for_char(ascii, unicode_scalar, out_keycode, out_flags);
+        }
+        return false;
+    }
+}
+
+// ============================================================================
+// Listen-Only CGEventTap Human-Input Monitor (Auto-Yield & Double-Esc Kill Switch)
+// ============================================================================
+
+typedef void (*FabushiHumanInputCallback)(int32_t event_kind, double x, double y, int64_t user_data);
+
+static pthread_mutex_t g_fabushi_tap_lock = PTHREAD_MUTEX_INITIALIZER;
+static FabushiHumanInputCallback g_fabushi_tap_cb = NULL;
+static CFMachPortRef g_fabushi_tap_port = NULL;
+static CFRunLoopRef g_fabushi_tap_runloop = NULL;
+static pthread_t g_fabushi_tap_thread;
+static bool g_fabushi_tap_thread_active = false;
+
+static CGEventRef fabushi_human_tap_callback(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *refcon
+) {
+    (void)proxy;
+    (void)refcon;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        pthread_mutex_lock(&g_fabushi_tap_lock);
+        CFMachPortRef port = g_fabushi_tap_port;
+        pthread_mutex_unlock(&g_fabushi_tap_lock);
+        if (port) {
+            CGEventTapEnable(port, true);
+        }
+        return event;
+    }
+
+    if (!event) {
+        return event;
+    }
+
+    int64_t userData = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
+    if (userData == FABUSHI_EVENT_TAG_VALUE) {
+        return event;
+    }
+
+    int32_t kind = 0;
+    double x = 0.0;
+    double y = 0.0;
+    switch (type) {
+        case kCGEventKeyDown: {
+            int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            kind = (keycode == 53) ? 1 : 2; // 1 = Escape, 2 = Key
+            break;
+        }
+        case kCGEventLeftMouseDown:
+        case kCGEventRightMouseDown:
+        case kCGEventOtherMouseDown: {
+            CGPoint pt = CGEventGetLocation(event);
+            x = pt.x;
+            y = pt.y;
+            kind = 3; // Click
+            break;
+        }
+        case kCGEventScrollWheel: {
+            CGPoint pt = CGEventGetLocation(event);
+            x = pt.x;
+            y = pt.y;
+            kind = 4; // Scroll
+            break;
+        }
+        case kCGEventLeftMouseDragged:
+        case kCGEventRightMouseDragged:
+        case kCGEventOtherMouseDragged: {
+            CGPoint pt = CGEventGetLocation(event);
+            x = pt.x;
+            y = pt.y;
+            kind = 5; // Drag
+            break;
+        }
+        case kCGEventMouseMoved: {
+            CGPoint pt = CGEventGetLocation(event);
+            x = pt.x;
+            y = pt.y;
+            kind = 6; // PointerMove
+            break;
+        }
+        default:
+            return event;
+    }
+
+    pthread_mutex_lock(&g_fabushi_tap_lock);
+    FabushiHumanInputCallback cb = g_fabushi_tap_cb;
+    pthread_mutex_unlock(&g_fabushi_tap_lock);
+    if (cb && kind != 0) {
+        cb(kind, x, y, userData);
+    }
+    return event;
+}
+
+@interface FabushiTapStartBox : NSObject
+@property (nonatomic, strong) dispatch_semaphore_t readySem;
+@property (nonatomic, assign) BOOL startedOk;
+@end
+
+@implementation FabushiTapStartBox
+@end
+
+static void *fabushi_human_tap_thread_main(void *arg) {
+    FabushiTapStartBox *box = (__bridge_transfer FabushiTapStartBox *)arg;
+    @autoreleasepool {
+        CGEventMask mask =
+            CGEventMaskBit(kCGEventKeyDown) |
+            CGEventMaskBit(kCGEventLeftMouseDown) |
+            CGEventMaskBit(kCGEventRightMouseDown) |
+            CGEventMaskBit(kCGEventOtherMouseDown) |
+            CGEventMaskBit(kCGEventScrollWheel) |
+            CGEventMaskBit(kCGEventLeftMouseDragged) |
+            CGEventMaskBit(kCGEventRightMouseDragged) |
+            CGEventMaskBit(kCGEventOtherMouseDragged) |
+            CGEventMaskBit(kCGEventMouseMoved);
+
+        CFMachPortRef port = CGEventTapCreate(
+            kCGSessionEventTap,
+            kCGHeadInsertEventTap,
+            kCGEventTapOptionListenOnly,
+            mask,
+            fabushi_human_tap_callback,
+            NULL
+        );
+        if (!port) {
+            box.startedOk = NO;
+            dispatch_semaphore_signal(box.readySem);
+            return NULL;
+        }
+
+        CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0);
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+        CGEventTapEnable(port, true);
+
+        pthread_mutex_lock(&g_fabushi_tap_lock);
+        g_fabushi_tap_port = port;
+        g_fabushi_tap_runloop = (CFRunLoopRef)CFRetain(rl);
+        pthread_mutex_unlock(&g_fabushi_tap_lock);
+
+        box.startedOk = YES;
+        dispatch_semaphore_signal(box.readySem);
+        box = nil;
+
+        CFRunLoopRun();
+
+        pthread_mutex_lock(&g_fabushi_tap_lock);
+        if (g_fabushi_tap_port == port) {
+            g_fabushi_tap_port = NULL;
+        }
+        if (g_fabushi_tap_runloop) {
+            CFRelease(g_fabushi_tap_runloop);
+            g_fabushi_tap_runloop = NULL;
+        }
+        g_fabushi_tap_thread_active = false;
+        pthread_mutex_unlock(&g_fabushi_tap_lock);
+
+        CGEventTapEnable(port, false);
+        CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+        CFRelease(source);
+        CFMachPortInvalidate(port);
+        CFRelease(port);
+    }
+    return NULL;
+}
+
+bool fabushi_start_human_input_tap(FabushiHumanInputCallback cb) {
+    if (!cb) {
+        return false;
+    }
+    pthread_mutex_lock(&g_fabushi_tap_lock);
+    g_fabushi_tap_cb = cb;
+    if (g_fabushi_tap_thread_active) {
+        pthread_mutex_unlock(&g_fabushi_tap_lock);
+        return true;
+    }
+    g_fabushi_tap_thread_active = true;
+    pthread_mutex_unlock(&g_fabushi_tap_lock);
+
+    @autoreleasepool {
+        FabushiTapStartBox *box = [[FabushiTapStartBox alloc] init];
+        box.readySem = dispatch_semaphore_create(0);
+        box.startedOk = NO;
+
+        void *retainedArg = (__bridge_retained void *)box;
+        int rc = pthread_create(&g_fabushi_tap_thread, NULL, fabushi_human_tap_thread_main, retainedArg);
+        if (rc != 0) {
+            FabushiTapStartBox *discard = (__bridge_transfer FabushiTapStartBox *)retainedArg;
+            (void)discard;
+            pthread_mutex_lock(&g_fabushi_tap_lock);
+            g_fabushi_tap_thread_active = false;
+            pthread_mutex_unlock(&g_fabushi_tap_lock);
+            return false;
+        }
+
+        dispatch_semaphore_wait(box.readySem, DISPATCH_TIME_FOREVER);
+        if (!box.startedOk) {
+            pthread_join(g_fabushi_tap_thread, NULL);
+            pthread_mutex_lock(&g_fabushi_tap_lock);
+            g_fabushi_tap_thread_active = false;
+            pthread_mutex_unlock(&g_fabushi_tap_lock);
+            return false;
+        }
+        return true;
+    }
+}
+
+void fabushi_stop_human_input_tap(void) {
+    CFRunLoopRef rl = NULL;
+    bool joinThread = false;
+    pthread_t th = NULL;
+
+    pthread_mutex_lock(&g_fabushi_tap_lock);
+    g_fabushi_tap_cb = NULL;
+    if (g_fabushi_tap_runloop) {
+        rl = (CFRunLoopRef)CFRetain(g_fabushi_tap_runloop);
+    }
+    if (g_fabushi_tap_thread_active) {
+        joinThread = true;
+        th = g_fabushi_tap_thread;
+    }
+    pthread_mutex_unlock(&g_fabushi_tap_lock);
+
+    if (rl) {
+        CFRunLoopStop(rl);
+        CFRelease(rl);
+    }
+    if (joinThread) {
+        pthread_join(th, NULL);
+    }
+}
+
+bool fabushi_is_human_input_tap_running(void) {
+    pthread_mutex_lock(&g_fabushi_tap_lock);
+    bool running = (g_fabushi_tap_thread_active && g_fabushi_tap_port != NULL);
+    pthread_mutex_unlock(&g_fabushi_tap_lock);
+    return running;
+}
+
+// ============================================================================
+// Multi-Display Click-Through Native Guide / Draw Overlay (FabushiDrawOverlayController)
+// ============================================================================
+
+static NSColor *fabushi_draw_color_from_argb(uint32_t argb) {
+    CGFloat a = (CGFloat)((argb >> 24) & 0xFF) / 255.0;
+    if (a < (CGFloat)0x40 / 255.0) {
+        a = (CGFloat)0x40 / 255.0;
+    }
+    CGFloat r = (CGFloat)((argb >> 16) & 0xFF) / 255.0;
+    CGFloat g = (CGFloat)((argb >> 8) & 0xFF) / 255.0;
+    CGFloat b = (CGFloat)(argb & 0xFF) / 255.0;
+    return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+}
+
+@interface FabushiDrawOverlayView : NSView
+@property (nonatomic, assign) CGRect screenCgBounds;
+@property (nonatomic, strong) NSArray<NSDictionary *> *primitives;
+@end
+
+@implementation FabushiDrawOverlayView
+
+- (BOOL)isFlipped {
+    return YES;
+}
+
+- (BOOL)isOpaque {
+    return NO;
+}
+
+- (void)drawBrandMarkAtPoint:(NSPoint)pt color:(NSColor *)accent {
+    NSRect disc = NSMakeRect(pt.x, pt.y, 16.0, 16.0);
+    NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:disc];
+    [accent setFill];
+    [circle fill];
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    [@"F" drawAtPoint:NSMakePoint(pt.x + 4.8, pt.y + 1.5) withAttributes:attrs];
+}
+
+- (void)drawLabelPill:(NSString *)text atPoint:(NSPoint)pt accent:(NSColor *)accent {
+    if (!text || text.length == 0) {
+        return;
+    }
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    NSSize textSz = [text sizeWithAttributes:attrs];
+    CGFloat padX = 8.0;
+    CGFloat w = 16.0 + 5.0 + textSz.width + padX * 2.0;
+    CGFloat h = MAX(24.0, textSz.height + 8.0);
+    NSRect pill = NSMakeRect(pt.x, pt.y, w, h);
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:h * 0.5 yRadius:h * 0.5];
+    [[NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.90] setFill];
+    [bg fill];
+    [accent setStroke];
+    bg.lineWidth = 1.25;
+    [bg stroke];
+    [self drawBrandMarkAtPoint:NSMakePoint(pill.origin.x + 5.0, pill.origin.y + (h - 16.0) * 0.5) color:accent];
+    [text drawAtPoint:NSMakePoint(pill.origin.x + 25.0, pill.origin.y + (h - textSz.height) * 0.5) withAttributes:attrs];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [[NSColor clearColor] setFill];
+    NSRectFill(self.bounds);
+
+    if (!self.primitives || self.primitives.count == 0) {
+        return;
+    }
+    CGFloat ox = self.screenCgBounds.origin.x;
+    CGFloat oy = self.screenCgBounds.origin.y;
+
+    for (NSDictionary *item in self.primitives) {
+        NSString *kind = item[@"kind"] ?: @"box";
+        NSArray *rectArr = item[@"rect"];
+        if (![rectArr isKindOfClass:[NSArray class]] || rectArr.count < 4) {
+            continue;
+        }
+        CGFloat rx = [rectArr[0] doubleValue] - ox;
+        CGFloat ry = [rectArr[1] doubleValue] - oy;
+        CGFloat rw = [rectArr[2] doubleValue];
+        CGFloat rh = [rectArr[3] doubleValue];
+        NSRect localRect = NSMakeRect(rx, ry, rw, rh);
+
+        uint32_t argb = (uint32_t)[item[@"color_argb"] unsignedIntValue];
+        if (argb == 0) argb = 0xFFFF7A1A;
+        NSColor *color = fabushi_draw_color_from_argb(argb);
+        CGFloat lineW = (CGFloat)[item[@"line_width"] doubleValue];
+        if (lineW < 1.0) lineW = 3.0;
+        NSString *label = [item[@"label"] isKindOfClass:[NSString class]] ? item[@"label"] : nil;
+        NSString *body = [item[@"body"] isKindOfClass:[NSString class]] ? item[@"body"] : nil;
+        BOOL straight = [item[@"straight"] boolValue];
+
+        if ([kind isEqualToString:@"box"]) {
+            NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:localRect xRadius:8.0 yRadius:8.0];
+            [[color colorWithAlphaComponent:0.10] setFill];
+            [path fill];
+            [color setStroke];
+            path.lineWidth = lineW;
+            [path stroke];
+            if (label.length > 0) {
+                [self drawLabelPill:label atPoint:NSMakePoint(rx, MAX(4.0, ry - 28.0)) accent:color];
+            }
+        } else if ([kind isEqualToString:@"circle"] || [kind isEqualToString:@"ellipse"]) {
+            NSBezierPath *oval = [NSBezierPath bezierPathWithOvalInRect:localRect];
+            [[color colorWithAlphaComponent:0.10] setFill];
+            [oval fill];
+            [color setStroke];
+            oval.lineWidth = lineW;
+            [oval stroke];
+            if (label.length > 0) {
+                [self drawLabelPill:label atPoint:NSMakePoint(rx, MAX(4.0, ry - 28.0)) accent:color];
+            }
+        } else if ([kind isEqualToString:@"line"] || [kind isEqualToString:@"arrow"]) {
+            NSArray *pts = [item[@"points"] isKindOfClass:[NSArray class]] ? item[@"points"] : nil;
+            NSPoint p0 = NSMakePoint(rx, ry);
+            NSPoint p1 = NSMakePoint(rx + rw, ry + rh);
+            if (pts.count >= 2 && [pts[0] isKindOfClass:[NSArray class]] && [pts[1] isKindOfClass:[NSArray class]]) {
+                p0 = NSMakePoint([pts[0][0] doubleValue] - ox, [pts[0][1] doubleValue] - oy);
+                p1 = NSMakePoint([pts[1][0] doubleValue] - ox, [pts[1][1] doubleValue] - oy);
+            }
+            NSBezierPath *path = [NSBezierPath bezierPath];
+            [path moveToPoint:p0];
+            NSPoint ctrl = NSMakePoint((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+            if (!straight && [kind isEqualToString:@"arrow"]) {
+                CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
+                ctrl.y -= MIN(72.0, dist * 0.22);
+                NSPoint c1 = NSMakePoint(p0.x + (2.0 / 3.0) * (ctrl.x - p0.x), p0.y + (2.0 / 3.0) * (ctrl.y - p0.y));
+                NSPoint c2 = NSMakePoint(p1.x + (2.0 / 3.0) * (ctrl.x - p1.x), p1.y + (2.0 / 3.0) * (ctrl.y - p1.y));
+                [path curveToPoint:p1 controlPoint1:c1 controlPoint2:c2];
+            } else {
+                [path lineToPoint:p1];
+            }
+            [color setStroke];
+            path.lineWidth = lineW;
+            path.lineCapStyle = NSLineCapStyleRound;
+            [path stroke];
+
+            if ([kind isEqualToString:@"arrow"]) {
+                CGFloat angle = atan2(p1.y - ctrl.y, p1.x - ctrl.x);
+                CGFloat headLen = MAX(10.0, lineW * 3.5);
+                NSBezierPath *head = [NSBezierPath bezierPath];
+                [head moveToPoint:p1];
+                [head lineToPoint:NSMakePoint(p1.x - headLen * cos(angle - 0.45), p1.y - headLen * sin(angle - 0.45))];
+                [head lineToPoint:NSMakePoint(p1.x - headLen * cos(angle + 0.45), p1.y - headLen * sin(angle + 0.45))];
+                [head closePath];
+                [color setFill];
+                [head fill];
+            }
+            if (label.length > 0) {
+                [self drawLabelPill:label atPoint:NSMakePoint(ctrl.x, MAX(4.0, ctrl.y - 26.0)) accent:color];
+            }
+        } else if ([kind isEqualToString:@"stroke"]) {
+            NSArray *pts = [item[@"points"] isKindOfClass:[NSArray class]] ? item[@"points"] : nil;
+            if (pts.count >= 2) {
+                NSBezierPath *path = [NSBezierPath bezierPath];
+                for (NSUInteger i = 0; i < pts.count; i++) {
+                    NSArray *pair = pts[i];
+                    if (![pair isKindOfClass:[NSArray class]] || pair.count < 2) continue;
+                    NSPoint p = NSMakePoint([pair[0] doubleValue] - ox, [pair[1] doubleValue] - oy);
+                    if (i == 0) [path moveToPoint:p];
+                    else [path lineToPoint:p];
+                }
+                [color setStroke];
+                path.lineWidth = lineW;
+                path.lineCapStyle = NSLineCapStyleRound;
+                path.lineJoinStyle = NSLineJoinStyleRound;
+                [path stroke];
+            }
+        } else if ([kind isEqualToString:@"step_badge"]) {
+            NSInteger stepNum = [item[@"step_number"] integerValue];
+            NSRect badge = NSMakeRect(rx, ry, 26.0, 26.0);
+            NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:badge];
+            [color setFill];
+            [circle fill];
+            [[NSColor whiteColor] setStroke];
+            circle.lineWidth = 1.5;
+            [circle stroke];
+            NSString *numStr = [NSString stringWithFormat:@"%ld", (long)MAX((NSInteger)1, stepNum)];
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightBold],
+                NSForegroundColorAttributeName: [NSColor whiteColor],
+            };
+            NSSize nsz = [numStr sizeWithAttributes:attrs];
+            [numStr drawAtPoint:NSMakePoint(rx + (26.0 - nsz.width) * 0.5, ry + (26.0 - nsz.height) * 0.5) withAttributes:attrs];
+            if (label.length > 0) {
+                [self drawLabelPill:label atPoint:NSMakePoint(rx + 32.0, ry + 1.0) accent:color];
+            }
+        } else if ([kind isEqualToString:@"label"]) {
+            [self drawLabelPill:(label ?: body ?: @"Fabushi") atPoint:NSMakePoint(rx, ry) accent:color];
+        } else if ([kind isEqualToString:@"card"] || [kind isEqualToString:@"answer_card"]) {
+            CGFloat cardW = MAX(200.0, rw);
+            CGFloat cardH = MAX(68.0, rh);
+            NSRect cardRect = NSMakeRect(rx, ry, cardW, cardH);
+            NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:cardRect xRadius:12.0 yRadius:12.0];
+            [[NSColor colorWithSRGBRed:0.09 green:0.10 blue:0.14 alpha:0.94] setFill];
+            [bg fill];
+            [color setStroke];
+            bg.lineWidth = 1.5;
+            [bg stroke];
+
+            // Mandatory "Fabushi" brand header (anti-spoofing attribution).
+            [self drawBrandMarkAtPoint:NSMakePoint(rx + 10.0, ry + 9.0) color:color];
+            NSDictionary *hdrAttrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightBold],
+                NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.92 green:0.94 blue:0.98 alpha:0.95],
+            };
+            NSString *hdrTitle = label.length > 0
+                ? [NSString stringWithFormat:@"Fabushi · %@", label]
+                : @"Fabushi";
+            [hdrTitle drawInRect:NSMakeRect(rx + 32.0, ry + 9.0, cardW - 42.0, 18.0) withAttributes:hdrAttrs];
+
+            if (body.length > 0) {
+                NSDictionary *bodyAttrs = @{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                };
+                [body drawInRect:NSMakeRect(rx + 12.0, ry + 32.0, cardW - 24.0, cardH - 42.0) withAttributes:bodyAttrs];
+            }
+        }
+    }
+}
+
+@end
+
+@interface FabushiDrawOverlayController : NSObject
+@property (nonatomic, strong) NSMutableArray<NSPanel *> *panels;
+@property (nonatomic, strong) NSArray<NSDictionary *> *currentPrimitives;
+@property (nonatomic, assign) BOOL visibleToCapture;
+@end
+
+static pthread_mutex_t g_fabushi_draw_win_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableSet<NSNumber *> *g_fabushi_draw_win_numbers = nil;
+
+static NSSet<NSNumber *> *fabushi_active_draw_overlay_window_numbers(void) {
+    pthread_mutex_lock(&g_fabushi_draw_win_lock);
+    NSSet<NSNumber *> *snap = g_fabushi_draw_win_numbers
+        ? [NSSet setWithSet:g_fabushi_draw_win_numbers]
+        : [NSSet set];
+    pthread_mutex_unlock(&g_fabushi_draw_win_lock);
+    return snap;
+}
+
+@implementation FabushiDrawOverlayController
+
++ (instancetype)shared {
+    static FabushiDrawOverlayController *instance = nil;
+    static dispatch_once_t onceToken = 0;
+    dispatch_once(&onceToken, ^{
+        instance = [[FabushiDrawOverlayController alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _panels = [NSMutableArray array];
+        _currentPrimitives = @[];
+        _visibleToCapture = NO;
+    }
+    return self;
+}
+
+- (void)recordPanelWindowNumbers {
+    NSMutableSet<NSNumber *> *nums = [NSMutableSet set];
+    for (NSPanel *p in self.panels) {
+        if (p.windowNumber > 0) {
+            [nums addObject:@((uint32_t)p.windowNumber)];
+        }
+    }
+    pthread_mutex_lock(&g_fabushi_draw_win_lock);
+    g_fabushi_draw_win_numbers = nums;
+    pthread_mutex_unlock(&g_fabushi_draw_win_lock);
+}
+
+- (void)rebuildPanelsForActiveScreens {
+    for (NSPanel *old in self.panels) {
+        [old orderOut:nil];
+    }
+    [self.panels removeAllObjects];
+
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0) {
+        [self recordPanelWindowNumbers];
+        return;
+    }
+    CGFloat primaryH = screens.firstObject.frame.size.height;
+    NSWindowSharingType sharing = self.visibleToCapture ? NSWindowSharingReadOnly : NSWindowSharingNone;
+
+    for (NSScreen *scr in screens) {
+        NSRect cocoaFrame = scr.frame;
+        NSPanel *panel = [[NSPanel alloc]
+            initWithContentRect:cocoaFrame
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.opaque = NO;
+        panel.backgroundColor = [NSColor clearColor];
+        panel.hasShadow = NO;
+        panel.ignoresMouseEvents = YES;
+        panel.level = NSScreenSaverWindowLevel - 1;
+        panel.hidesOnDeactivate = NO;
+        panel.releasedWhenClosed = NO;
+        panel.sharingType = sharing;
+        panel.collectionBehavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorStationary |
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorIgnoresCycle;
+
+        FabushiDrawOverlayView *view = [[FabushiDrawOverlayView alloc] initWithFrame:NSMakeRect(0, 0, cocoaFrame.size.width, cocoaFrame.size.height)];
+        CGFloat cgY = primaryH - (cocoaFrame.origin.y + cocoaFrame.size.height);
+        view.screenCgBounds = CGRectMake(cocoaFrame.origin.x, cgY, cocoaFrame.size.width, cocoaFrame.size.height);
+        view.primitives = self.currentPrimitives;
+        panel.contentView = view;
+        [self.panels addObject:panel];
+    }
+    [self recordPanelWindowNumbers];
+}
+
+- (void)applyPrimitives:(NSArray<NSDictionary *> *)items visibleToCapture:(BOOL)visible {
+    self.currentPrimitives = items ?: @[];
+    self.visibleToCapture = visible;
+    fabushi_sck_set_draw_visible_to_capture(visible ? true : false);
+
+    if (self.currentPrimitives.count == 0) {
+        [self clearAll];
+        return;
+    }
+    if (self.panels.count != [NSScreen screens].count) {
+        [self rebuildPanelsForActiveScreens];
+    }
+    NSWindowSharingType sharing = visible ? NSWindowSharingReadOnly : NSWindowSharingNone;
+    for (NSPanel *panel in self.panels) {
+        panel.sharingType = sharing;
+        FabushiDrawOverlayView *view = (FabushiDrawOverlayView *)panel.contentView;
+        if ([view isKindOfClass:[FabushiDrawOverlayView class]]) {
+            view.primitives = self.currentPrimitives;
+            [view setNeedsDisplay:YES];
+        }
+        if (!panel.isVisible) {
+            [panel orderFrontRegardless];
+        }
+    }
+    [self recordPanelWindowNumbers];
+}
+
+- (void)updateVisibleToCapture:(BOOL)visible {
+    self.visibleToCapture = visible;
+    fabushi_sck_set_draw_visible_to_capture(visible ? true : false);
+    NSWindowSharingType sharing = visible ? NSWindowSharingReadOnly : NSWindowSharingNone;
+    for (NSPanel *panel in self.panels) {
+        panel.sharingType = sharing;
+    }
+}
+
+- (void)clearAll {
+    self.currentPrimitives = @[];
+    for (NSPanel *panel in self.panels) {
+        FabushiDrawOverlayView *view = (FabushiDrawOverlayView *)panel.contentView;
+        if ([view isKindOfClass:[FabushiDrawOverlayView class]]) {
+            view.primitives = @[];
+            [view setNeedsDisplay:YES];
+        }
+        if (panel.isVisible) {
+            [panel orderOut:nil];
+        }
+    }
+}
+
+@end
+
+bool fabushi_draw_overlay_is_available(void) {
+    return (NSApp != nil);
+}
+
+bool fabushi_draw_overlay_sync_json(const char *json_utf8, bool visible_to_capture) {
+    if (NSApp == nil || !json_utf8) {
+        return false;
+    }
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:json_utf8 length:strlen(json_utf8)];
+        NSError *err = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+        if (err || ![parsed isKindOfClass:[NSArray class]]) {
+            return false;
+        }
+        NSArray<NSDictionary *> *items = (NSArray<NSDictionary *> *)parsed;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                [[FabushiDrawOverlayController shared] applyPrimitives:items
+                                                      visibleToCapture:(visible_to_capture ? YES : NO)];
+            }
+        });
+        return true;
+    }
+}
+
+void fabushi_draw_overlay_clear(void) {
+    if (NSApp == nil) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            [[FabushiDrawOverlayController shared] clearAll];
+        }
+    });
+}
+
+void fabushi_draw_overlay_set_visible_to_capture(bool visible_to_capture) {
+    fabushi_sck_set_draw_visible_to_capture(visible_to_capture);
+    if (NSApp == nil) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            [[FabushiDrawOverlayController shared] updateVisibleToCapture:(visible_to_capture ? YES : NO)];
+        }
+    });
+}
+

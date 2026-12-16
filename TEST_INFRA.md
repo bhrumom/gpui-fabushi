@@ -6432,3 +6432,31 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants & R3 auth/billing invariants untouched).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `fabushi_harness/src/**/*.rs` files strictly `<= 800` lines, CLI strictly free of `gpui_telegram_desktop`).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+---
+
+### Fabushi v2.68.1 Built-In Browser WeChat MP Quick-Login (`invalid args`) & QR-Code Failure Root-Cause Fix + Cookie Self-Healing (2026-12-16)
+
+- **Root Cause & Architecture Summary**:
+  - Live protocol verification against `mp.weixin.qq.com` confirmed that `/cgi-bin/bizlogin?action=startlogin` issues a host-only `uuid` session cookie (`Set-Cookie: uuid=<UUID>; Path=/; Secure; HttpOnly`, no `Domain=`), and both `POST /cgi-bin/oauthlogin?action=oauthlogin` (quick-login confirmation -> `{"base_resp":{"err_msg":"invalid args","ret":200002}}`) and `GET /cgi-bin/scanloginqrcode?action=getqrcode` (QR image -> `200`, `0` bytes -> `二维码加载失败`) fail identically when `uuid` is missing, stale, or shadowed by an earlier-created `.mp.weixin.qq.com` domain cookie (`Cookie: uuid=<old>; uuid=<fresh>`).
+  - Fixed host-only cookie fidelity end-to-end across `crates/bot-browser/src/{types.rs,cdp.rs,session_import.rs,browser_sync.rs,engine/{backend_bridge.rs,import_sources.rs,host.rs}}` and `crates/gpui_telegram_desktop/src/{components/bots/macos_wkwebview.rs,views/{app_shell/{shell_browser_sync.rs,shell_bot_browser.rs},browser/{workspace.rs,login_import.rs}}}`:
+    - Omitted CDP `domain` (relying on `url`) in `BrowserCookie::to_cdp_cookie_param()` for host-only / `__Host-` cookies; inferred `host_only = !domain.starts_with('.')` in `CdpSession::get_browser_cookies()` and `import_cookies_from_json()`; emitted explicit `"hostOnly"` in `wire_cookie_to_cdp_json()` and honored it in `cdp_json_to_wire_cookie()`.
+    - Fixed macOS `WKHTTPCookieStore` import (`import_cookies_with_shared`) to supply `NSHTTPCookieOriginURL` (omitting `NSHTTPCookieDomain`) for host-only cookies and Apple's `"Lax"` / `"Strict"` `SameSite` constants.
+    - Excluded single-page ephemeral login-handshake cookies (`mp.weixin.qq.com` `uuid`) from cloud sync, profile restore, Chrome import, and engine handoff; switched cloud sync pull hydration (`apply_pulled_browser_sync_item`) to `compute_remote_cookie_delta` so unchanged disk cookies never overwrite live sessions; guarded macOS WKWebView profile cookie preload to run at most once.
+    - Added automatic one-shot startup self-healing for both CEF (`CefEngineHost::heal_poisoned_profile_cookies_once_async` on `EngineMsg::Ready` and sync boundaries via `plan_profile_cookie_healing`) and macOS `WKHTTPCookieStore` (`WkWebViewBackend::heal_poisoned_cookies` via `plan_browser_cookie_healing` + `deleteCookie:completionHandler:`), removing poisoned `.mp.weixin.qq.com` domain cookies and exact-host shadowing duplicates while preserving active host-only logins and parent-domain cookies (`.weixin.qq.com`, `.qq.com`).
+- **Automated Verification (`v2.68.1`, serialized `CARGO_BUILD_JOBS=4`, followed by `python3 scripts/clean_build_garbage.py`) — 95 / 95 PASS (0 failed, 0 errors)**:
+  - `cargo test -p bot-browser --offline --test backend_cdp_tests`: **13 / 13 PASS** (incl. `cdp_host_only_cookie_roundtrip_preserves_host_only_and_omits_cdp_domain`).
+  - `cargo test -p bot-browser --offline --test browser_sync_tests`: **6 / 6 PASS** (incl. `test_wechat_mp_ephemeral_uuid_excluded_and_host_only_cookies_preserved` & `test_profile_cookie_healing_removes_poisoned_domain_cookies_and_preserves_host_and_parent`).
+  - `cargo test -p bot-browser --offline --test session_import_tests`: **9 / 9 PASS**.
+  - `cargo test -p bot-browser --offline --lib engine::`: **33 / 33 PASS**.
+  - `cargo test -p bot-browser --offline --lib orchestrator::`: **2 / 2 PASS**.
+  - `cargo test -p gpui_telegram_desktop --offline --test browser_cloud_sync_e2e`: **3 / 3 PASS** (incl. `test_browser_sync_strips_wechat_uuid_and_avoids_reinjecting_unchanged_disk_cookies`).
+  - `cargo test -p gpui_telegram_desktop --offline --lib wire_cookie_conversion_tests`: **1 / 1 PASS**.
+  - `cargo test -p gpui_telegram_desktop --offline --lib wkwebview_automation`: **18 / 18 PASS**.
+  - `cargo test -p gpui_telegram_desktop --offline --test browser_sync_and_paste_tests`: **10 / 10 PASS**.
+  - `cargo check -p fabushi_app --bin gpui_telegram_desktop`: **PASS**; `rustfmt --edition 2024` AST parse verification on macOS-gated `macos_wkwebview.rs` and `workspace.rs`: **PASS**.
+- **Mandatory Delivery Guardrails (`v2.68.1`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).

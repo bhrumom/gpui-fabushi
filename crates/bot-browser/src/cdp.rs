@@ -4181,10 +4181,46 @@ impl CdpBridge {
                 (norm, dot)
             });
         let mut out = Vec::with_capacity(raw.len());
-        for item in raw {
-            let Ok(cookie) = serde_json::from_value::<BrowserCookie>(item) else {
+        for mut item in raw {
+            let explicit_host_only = item
+                .get("hostOnly")
+                .or_else(|| item.get("host_only"))
+                .and_then(Value::as_bool);
+            let mut derived_from_url = false;
+            if let Some(map) = item.as_object_mut() {
+                let missing_domain = map
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(str::is_empty);
+                if missing_domain {
+                    if let Some(host) = map
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .and_then(|u| url::Url::parse(u).ok())
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                    {
+                        map.insert("domain".to_string(), Value::String(host));
+                        derived_from_url = true;
+                    }
+                }
+            }
+            let Ok(mut cookie) = serde_json::from_value::<BrowserCookie>(item) else {
                 continue;
             };
+            // CDP `Network.Cookie` omits `hostOnly` and encodes host-only vs domain cookies
+            // solely via the absence vs presence of a leading `.` in `domain`.
+            if explicit_host_only.is_none() {
+                cookie.host_only = derived_from_url
+                    || !cookie.domain.trim().starts_with('.')
+                    || cookie.name.starts_with("__Host-");
+            }
+            if cookie.name.starts_with("__Host-") {
+                cookie.host_only = true;
+            }
+            if cookie.host_only {
+                cookie.domain = cookie.domain.trim().trim_start_matches('.').to_string();
+            }
             if let Some((ref norm_filter, ref dot_filter)) = normalized_filter {
                 let norm_domain = cookie
                     .domain

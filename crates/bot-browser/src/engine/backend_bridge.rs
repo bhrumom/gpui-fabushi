@@ -372,10 +372,12 @@ fn wire_cookie_to_cdp_json(wc: &WireCookie) -> Value {
         CookieSameSite::NoRestriction => Some("None"),
         CookieSameSite::Unspecified => None,
     };
+    let host_only = !wc.host.starts_with('.') || wc.name.starts_with("__Host-");
     let mut obj = json!({
         "name": wc.name,
         "value": wc.value,
         "domain": wc.host,
+        "hostOnly": host_only,
         "path": if wc.path.is_empty() { "/" } else { wc.path.as_str() },
         "httpOnly": wc.http_only,
         "secure": wc.secure,
@@ -393,23 +395,38 @@ fn wire_cookie_to_cdp_json(wc: &WireCookie) -> Value {
 fn cdp_json_to_wire_cookie(v: &Value) -> Option<WireCookie> {
     let name = v.get("name").and_then(Value::as_str)?.to_owned();
     let value = v.get("value").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let domain = v
+    let raw_domain = v
         .get("domain")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            v.get("url")
-                .and_then(Value::as_str)
-                .and_then(|u| browser_policy::destination_origin(u).map(|_| u))
-        })
-        .unwrap_or_default();
-    let host = if domain.contains("://") {
-        crate::engine::address::host_of(domain)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_host_only = v
+        .get("hostOnly")
+        .or_else(|| v.get("host_only"))
+        .and_then(Value::as_bool);
+    let (mut host, from_url_only) = if let Some(d) = raw_domain {
+        if d.contains("://") {
+            (crate::engine::address::host_of(d), true)
+        } else {
+            (d.to_owned(), false)
+        }
     } else {
-        domain.to_owned()
+        let u = v
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|u| browser_policy::destination_origin(u).map(|_| u))?;
+        (crate::engine::address::host_of(u), true)
     };
     if host.is_empty() {
         return None;
+    }
+    let force_host_only = from_url_only
+        || explicit_host_only == Some(true)
+        || crate::browser_sync::is_strictly_host_only_known_cookie(&host, &name);
+    if force_host_only {
+        host = host.trim_start_matches('.').to_owned();
+    } else if explicit_host_only == Some(false) && !host.starts_with('.') {
+        host = format!(".{host}");
     }
     let path = v
         .get("path")
@@ -1753,7 +1770,6 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn import_cookies(&self, cookies: &[BrowserCookie]) -> Result<usize, BotBrowserError> {
-        use crate::types::SameSitePolicy;
         let has_disallowed = |s: &str| {
             s.chars()
                 .any(|c| c.is_ascii_control() || matches!(c, '\r' | '\n' | '\0' | ';'))
@@ -1775,25 +1791,9 @@ impl BrowserSessionBackend for CefEngineBackend {
             }
             let mut normalized = cookie.clone();
             crate::session_import::validate_and_normalize_cookie(&mut normalized)?;
-            wire.push(WireCookie {
-                host: normalized.domain.clone(),
-                name: normalized.name.clone(),
-                value: normalized.value.clone(),
-                path: if normalized.path.is_empty() {
-                    "/".to_owned()
-                } else {
-                    normalized.path.clone()
-                },
-                secure: normalized.secure,
-                http_only: normalized.http_only,
-                expires: normalized.expires.map(|e| e as f64),
-                same_site: match normalized.same_site {
-                    Some(SameSitePolicy::Strict) => CookieSameSite::Strict,
-                    Some(SameSitePolicy::Lax) => CookieSameSite::Lax,
-                    Some(SameSitePolicy::None) => CookieSameSite::NoRestriction,
-                    None => CookieSameSite::Unspecified,
-                },
-            });
+            wire.push(crate::browser_sync::browser_cookie_to_wire_cookie(
+                &normalized,
+            ));
             normalized_cookies.push(normalized);
         }
         if wire.is_empty() {

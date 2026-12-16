@@ -221,8 +221,114 @@ pub fn is_loopback_cookie_host(host: &str) -> bool {
     }
 }
 
-/// Returns `true` if `cookie` is valid, non-loopback, non-probe, and unexpired at `now_unix_secs`.
-/// Retains session cookies (`expires == None`) so active logins survive cross-device restore.
+/// Returns `true` if `(host, name)` is a single-page-load ephemeral login-handshake nonce cookie
+/// that is tightly bound to an in-memory JS challenge (e.g., `mp.weixin.qq.com`'s `uuid` issued by
+/// `/cgi-bin/bizlogin?action=startlogin`) and must NEVER be synced, cached across sessions, or
+/// re-injected over live browser tabs.
+pub fn is_ephemeral_login_handshake_host_name(host: &str, name: &str) -> bool {
+    let bare = host.trim().trim_start_matches('.').to_ascii_lowercase();
+    let trimmed_name = name.trim();
+    bare == "mp.weixin.qq.com" && trimmed_name == "uuid"
+}
+
+/// Returns `true` if `cookie` is a single-page-load ephemeral login-handshake nonce cookie.
+pub fn is_ephemeral_login_handshake_cookie(cookie: &BrowserCookie) -> bool {
+    is_ephemeral_login_handshake_host_name(&cookie.domain, &cookie.name)
+}
+
+/// Returns `true` for cookies known to be strictly host-only per RFC 6265bis (`__Host-`) or
+/// authoritative server `Set-Cookie` contracts (e.g., WeChat Official Accounts Platform
+/// `mp.weixin.qq.com` session & login cookies, which never include a `Domain=` attribute).
+///
+/// If an older sync/CDP bug previously converted one of these into a `.host` domain cookie,
+/// normalizing it back to host-only prevents it from shadowing fresh server-issued cookies.
+pub fn is_strictly_host_only_known_cookie(host: &str, name: &str) -> bool {
+    let trimmed_name = name.trim();
+    if trimmed_name.starts_with("__Host-") {
+        return true;
+    }
+    let bare = host.trim().trim_start_matches('.').to_ascii_lowercase();
+    if bare == "mp.weixin.qq.com" {
+        return matches!(
+            trimmed_name,
+            "uuid"
+                | "master_sid"
+                | "master_user"
+                | "slave_sid"
+                | "slave_user"
+                | "master_ticket"
+                | "bizuin"
+                | "data_bizuin"
+                | "data_ticket"
+                | "sp_user"
+                | "sp_sid"
+                | "sp_slave_user"
+                | "safecode"
+                | "ticket"
+                | "ticket_id"
+                | "rand_info"
+                | "slave_bizuin"
+        );
+    }
+    false
+}
+
+/// Normalizes cookie host/domain scope in-place so host-only and strictly-host-only cookies never
+/// carry a leading `.` domain prefix.
+pub fn normalize_cookie_scope(cookie: &mut BrowserCookie) {
+    let trimmed = cookie.domain.trim().to_ascii_lowercase();
+    if cookie.host_only || is_strictly_host_only_known_cookie(&trimmed, &cookie.name) {
+        cookie.host_only = true;
+        cookie.domain = trimmed.trim_start_matches('.').to_string();
+    } else {
+        cookie.domain = trimmed;
+    }
+    if cookie.path.trim().is_empty() {
+        cookie.path = "/".to_string();
+    }
+}
+
+/// Removes exact-same-host shadowing domain cookies (`.example.com`) when a host-only cookie
+/// (`example.com`) with the exact same `(bare_host, path, name)` is also present.
+///
+/// Legitimate parent-domain cookies (e.g., `.weixin.qq.com` alongside `mp.weixin.qq.com`) have
+/// different bare hosts and are never touched.
+pub fn deduplicate_shadowing_cookies(cookies: Vec<BrowserCookie>) -> Vec<BrowserCookie> {
+    let mut host_only_keys: HashSet<(String, String, String)> = HashSet::new();
+    for c in &cookies {
+        if c.host_only {
+            let bare = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            let path = if c.path.is_empty() {
+                "/".to_string()
+            } else {
+                c.path.clone()
+            };
+            host_only_keys.insert((bare, path, c.name.clone()));
+        }
+    }
+    if host_only_keys.is_empty() {
+        return cookies;
+    }
+    cookies
+        .into_iter()
+        .filter(|c| {
+            if c.host_only {
+                return true;
+            }
+            let bare = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            let path = if c.path.is_empty() {
+                "/".to_string()
+            } else {
+                c.path.clone()
+            };
+            !host_only_keys.contains(&(bare, path, c.name.clone()))
+        })
+        .collect()
+}
+
+/// Returns `true` if `cookie` is valid, non-loopback, non-probe, non-ephemeral-handshake, and
+/// unexpired at `now_unix_secs`. Retains persistent and auth session cookies (`expires == None`)
+/// so active logins survive cross-device restore.
 pub fn is_syncable_cookie(cookie: &BrowserCookie, now_unix_secs: i64) -> bool {
     let name = cookie.name.trim();
     let domain = cookie.domain.trim();
@@ -234,6 +340,9 @@ pub fn is_syncable_cookie(cookie: &BrowserCookie, now_unix_secs: i64) -> bool {
         .eq_ignore_ascii_case(PROBE_COOKIE_HOST)
         && name == PROBE_COOKIE_NAME
     {
+        return false;
+    }
+    if is_ephemeral_login_handshake_cookie(cookie) {
         return false;
     }
     if is_loopback_cookie_host(domain) {
@@ -253,15 +362,20 @@ pub fn wire_cookie_to_browser_cookie(wc: &WireCookie) -> BrowserCookie {
         CookieSameSite::NoRestriction => Some(SameSitePolicy::None),
         CookieSameSite::Unspecified => None,
     };
-    let host_only = !wc.host.starts_with('.');
+    let host_only = !wc.host.starts_with('.') || wc.name.starts_with("__Host-");
     let expires = wc
         .expires
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|v| v.round() as i64);
+    let domain = if host_only {
+        wc.host.trim().trim_start_matches('.').to_string()
+    } else {
+        wc.host.trim().to_string()
+    };
     BrowserCookie {
         name: wc.name.clone(),
         value: wc.value.clone(),
-        domain: wc.host.clone(),
+        domain,
         path: if wc.path.is_empty() {
             "/".to_string()
         } else {
@@ -278,12 +392,13 @@ pub fn wire_cookie_to_browser_cookie(wc: &WireCookie) -> BrowserCookie {
 
 /// Converts a portable `BrowserCookie` into a CEF `WireCookie`.
 pub fn browser_cookie_to_wire_cookie(c: &BrowserCookie) -> WireCookie {
-    let host = if c.host_only {
-        c.domain.trim().trim_start_matches('.').to_string()
-    } else if c.domain.trim().starts_with('.') {
-        c.domain.trim().to_string()
+    let trimmed = c.domain.trim();
+    let host = if c.host_only || is_strictly_host_only_known_cookie(trimmed, &c.name) {
+        trimmed.trim_start_matches('.').to_string()
+    } else if trimmed.starts_with('.') {
+        trimmed.to_string()
     } else {
-        format!(".{}", c.domain.trim())
+        format!(".{trimmed}")
     };
     WireCookie {
         host,
@@ -326,6 +441,322 @@ fn cookie_identity_key(c: &BrowserCookie) -> (String, String, String) {
     )
 }
 
+fn same_browser_cookie_attrs(a: &BrowserCookie, b: &BrowserCookie) -> bool {
+    a.value == b.value
+        && a.secure == b.secure
+        && a.http_only == b.http_only
+        && a.same_site == b.same_site
+        && a.expires == b.expires
+        && a.host_only == b.host_only
+}
+
+/// Computes the minimal set of cookies that actually arrived or changed from `remote` during a
+/// cloud-sync pull, preventing unchanged stale disk cookies from being re-injected over live
+/// browser tabs.
+pub fn compute_remote_cookie_delta(
+    local_before: &[BrowserCookie],
+    merged: &[BrowserCookie],
+    remote: &[BrowserCookie],
+) -> Vec<BrowserCookie> {
+    let mut local_map: HashMap<(String, String, String), BrowserCookie> = HashMap::new();
+    for c in local_before {
+        let mut norm = c.clone();
+        normalize_cookie_scope(&mut norm);
+        local_map.insert(cookie_identity_key(&norm), norm);
+    }
+
+    let mut remote_keys: HashSet<(String, String, String)> = HashSet::new();
+    for c in remote {
+        if is_ephemeral_login_handshake_cookie(c) {
+            continue;
+        }
+        let mut norm = c.clone();
+        normalize_cookie_scope(&mut norm);
+        remote_keys.insert(cookie_identity_key(&norm));
+    }
+
+    let mut delta = Vec::new();
+    for c in merged {
+        if is_ephemeral_login_handshake_cookie(c) {
+            continue;
+        }
+        let key = cookie_identity_key(c);
+        if !remote_keys.contains(&key) {
+            continue;
+        }
+        let unchanged = local_map
+            .get(&key)
+            .is_some_and(|prev| same_browser_cookie_attrs(prev, c));
+        if !unchanged {
+            delta.push(c.clone());
+        }
+    }
+    delta
+}
+
+/// One surgical CEF profile cookie repair action: delete matching cookies at `delete_urls` for
+/// `name`, then immediately re-import `restore_cookies` so live host-only cookies and any
+/// parent-domain cookies sharing `name` remain completely intact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileCookieHealAction {
+    pub bare_host: String,
+    pub name: String,
+    pub delete_urls: Vec<String>,
+    pub restore_cookies: Vec<WireCookie>,
+    pub removed_count: usize,
+    pub migrated_count: usize,
+}
+
+/// Self-healing plan computed over a live CEF `WireCookie` snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProfileCookieHealPlan {
+    pub actions: Vec<ProfileCookieHealAction>,
+    pub healed_count: usize,
+}
+
+impl ProfileCookieHealPlan {
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty()
+    }
+}
+
+/// Self-healing plan computed over a live `WKHTTPCookieStore` (`BrowserCookie`) snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserCookieHealPlan {
+    /// Exact indices in the input slice that should be deleted from `WKHTTPCookieStore`.
+    pub delete_indices: Vec<usize>,
+    /// Cookies that should be re-inserted as host-only cookies after deletion (e.g., migrating a
+    /// lone poisoned `.mp.weixin.qq.com` `slave_sid` to host-only `mp.weixin.qq.com`).
+    pub migrate_cookies: Vec<BrowserCookie>,
+}
+
+impl BrowserCookieHealPlan {
+    pub fn is_empty(&self) -> bool {
+        self.delete_indices.is_empty() && self.migrate_cookies.is_empty()
+    }
+}
+
+fn normalize_cookie_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn cookie_path_matches_url_path(cookie_path: &str, url_path: &str) -> bool {
+    let cp = normalize_cookie_path(cookie_path);
+    let up = normalize_cookie_path(url_path);
+    up == cp || (up.starts_with(&cp) && (cp.ends_with('/') || up.as_bytes().get(cp.len()) == Some(&b'/')))
+}
+
+fn wire_cookie_matches_delete_url(cookie: &WireCookie, delete_host: &str, delete_path: &str) -> bool {
+    let raw_host = cookie.host.trim();
+    let c_bare = raw_host.trim_start_matches('.').to_ascii_lowercase();
+    let d_bare = delete_host.trim().trim_start_matches('.').to_ascii_lowercase();
+    if c_bare.is_empty() || d_bare.is_empty() {
+        return false;
+    }
+    let domain_match = if raw_host.starts_with('.') {
+        d_bare == c_bare || d_bare.ends_with(&format!(".{c_bare}"))
+    } else {
+        d_bare == c_bare
+    };
+    domain_match && cookie_path_matches_url_path(&cookie.path, delete_path)
+}
+
+fn cookie_delete_url(bare_host: &str, path: &str) -> String {
+    let bracketed = if bare_host.contains(':') && !bare_host.starts_with('[') {
+        format!("[{bare_host}]")
+    } else {
+        bare_host.to_string()
+    };
+    let norm_path = normalize_cookie_path(path);
+    format!("https://{bracketed}{norm_path}")
+}
+
+/// Inspects a live CEF `WireCookie` jar and plans surgical repairs for:
+/// 1. Poisoned `.mp.weixin.qq.com` `uuid` (ephemeral login-handshake cookie that never legitimately
+///    carries a leading dot, permanently breaking WeChat quick login and QR login).
+/// 2. Known strictly host-only cookies corrupted into `.host` domain cookies (dropped if a live
+///    host-only twin already exists; migrated to host-only otherwise).
+/// 3. Any exact-same-host shadowing duplicate where BOTH `(.host, path, name)` and
+///    `(host, path, name)` coexist (drops only the shadowing `.host` copy while preserving the
+///    host-only cookie and any parent-domain cookies sharing `name`).
+pub fn plan_profile_cookie_healing(cookies: &[WireCookie]) -> ProfileCookieHealPlan {
+    let mut host_only_present: HashSet<(String, String, String)> = HashSet::new();
+    for c in cookies {
+        let raw_host = c.host.trim();
+        if !raw_host.is_empty() && !raw_host.starts_with('.') {
+            host_only_present.insert((
+                raw_host.to_ascii_lowercase(),
+                normalize_cookie_path(&c.path),
+                c.name.clone(),
+            ));
+        }
+    }
+
+    // Track poisoned cookie indices and optional host-only migrations.
+    let mut poisoned_indices: HashSet<usize> = HashSet::new();
+    let mut migrated_by_target: HashMap<(String, String), Vec<WireCookie>> = HashMap::new();
+    let mut target_paths: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut removed_counts: HashMap<(String, String), usize> = HashMap::new();
+
+    for (idx, c) in cookies.iter().enumerate() {
+        let raw_host = c.host.trim();
+        if !raw_host.starts_with('.') {
+            continue;
+        }
+        let bare = raw_host.trim_start_matches('.').to_ascii_lowercase();
+        if bare.is_empty() {
+            continue;
+        }
+        let path = normalize_cookie_path(&c.path);
+        let key3 = (bare.clone(), path.clone(), c.name.clone());
+        let has_host_only_twin = host_only_present.contains(&key3);
+        let is_ephemeral_domain = is_ephemeral_login_handshake_host_name(raw_host, &c.name);
+        let is_strict_host_only = is_strictly_host_only_known_cookie(raw_host, &c.name);
+
+        if is_ephemeral_domain || has_host_only_twin || is_strict_host_only {
+            poisoned_indices.insert(idx);
+            let target_key = (bare.clone(), c.name.clone());
+            *removed_counts.entry(target_key.clone()).or_insert(0) += 1;
+            let paths = target_paths.entry(target_key.clone()).or_default();
+            if !paths.contains(&path) {
+                paths.push(path.clone());
+            }
+            if is_strict_host_only && !is_ephemeral_domain && !has_host_only_twin {
+                let mut migrated = c.clone();
+                migrated.host = bare;
+                migrated.path = path;
+                migrated_by_target.entry(target_key).or_default().push(migrated);
+            }
+        }
+    }
+
+    if poisoned_indices.is_empty() {
+        return ProfileCookieHealPlan::default();
+    }
+
+    let mut targets: Vec<(String, String)> = target_paths.keys().cloned().collect();
+    targets.sort();
+
+    let mut actions = Vec::with_capacity(targets.len());
+    let mut healed_count = 0usize;
+
+    for (bare_host, name) in targets {
+        let key = (bare_host.clone(), name.clone());
+        let mut paths = target_paths.remove(&key).unwrap_or_default();
+        // Sort longest path first so nested paths and `/` are both covered deterministically.
+        paths.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let delete_urls: Vec<String> = paths
+            .iter()
+            .map(|p| cookie_delete_url(&bare_host, p))
+            .collect();
+
+        let mut restore_map: BTreeMap<(String, String, String), WireCookie> = BTreeMap::new();
+        for (idx, c) in cookies.iter().enumerate() {
+            if poisoned_indices.contains(&idx) || c.name != name {
+                continue;
+            }
+            if paths
+                .iter()
+                .any(|p| wire_cookie_matches_delete_url(c, &bare_host, p))
+            {
+                let rk = (
+                    c.host.trim().to_ascii_lowercase(),
+                    normalize_cookie_path(&c.path),
+                    c.name.clone(),
+                );
+                restore_map.insert(rk, c.clone());
+            }
+        }
+        let migrated = migrated_by_target.remove(&key).unwrap_or_default();
+        let migrated_count = migrated.len();
+        for mc in migrated {
+            let rk = (
+                mc.host.trim().to_ascii_lowercase(),
+                normalize_cookie_path(&mc.path),
+                mc.name.clone(),
+            );
+            restore_map.entry(rk).or_insert(mc);
+        }
+
+        let removed_count = removed_counts.get(&key).copied().unwrap_or(0);
+        healed_count = healed_count.saturating_add(removed_count);
+        actions.push(ProfileCookieHealAction {
+            bare_host,
+            name,
+            delete_urls,
+            restore_cookies: restore_map.into_values().collect(),
+            removed_count,
+            migrated_count,
+        });
+    }
+
+    ProfileCookieHealPlan {
+        actions,
+        healed_count,
+    }
+}
+
+/// Inspects a live `BrowserCookie` jar (such as macOS `WKHTTPCookieStore`) and returns exact
+/// poisoned indices to delete plus any host-only migrations to re-insert.
+pub fn plan_browser_cookie_healing(cookies: &[BrowserCookie]) -> BrowserCookieHealPlan {
+    let mut host_only_present: HashSet<(String, String, String)> = HashSet::new();
+    for c in cookies {
+        let raw_host = c.domain.trim();
+        if c.host_only && !raw_host.is_empty() && !raw_host.starts_with('.') {
+            host_only_present.insert((
+                raw_host.to_ascii_lowercase(),
+                normalize_cookie_path(&c.path),
+                c.name.clone(),
+            ));
+        }
+    }
+
+    let mut plan = BrowserCookieHealPlan::default();
+    let mut migrated_keys: HashSet<(String, String, String)> = HashSet::new();
+
+    for (idx, c) in cookies.iter().enumerate() {
+        let raw_host = c.domain.trim();
+        let is_domain_scoped = !c.host_only || raw_host.starts_with('.');
+        if !is_domain_scoped {
+            continue;
+        }
+        let bare = raw_host.trim_start_matches('.').to_ascii_lowercase();
+        if bare.is_empty() {
+            continue;
+        }
+        let path = normalize_cookie_path(&c.path);
+        let key3 = (bare.clone(), path.clone(), c.name.clone());
+        let has_host_only_twin = host_only_present.contains(&key3);
+        let is_ephemeral_domain = is_ephemeral_login_handshake_host_name(raw_host, &c.name);
+        let is_strict_host_only = is_strictly_host_only_known_cookie(raw_host, &c.name);
+
+        if is_ephemeral_domain || has_host_only_twin || is_strict_host_only {
+            plan.delete_indices.push(idx);
+            if is_strict_host_only
+                && !is_ephemeral_domain
+                && !has_host_only_twin
+                && migrated_keys.insert(key3)
+            {
+                let mut migrated = c.clone();
+                migrated.domain = bare;
+                migrated.path = path;
+                migrated.host_only = true;
+                plan.migrate_cookies.push(migrated);
+            }
+        }
+    }
+
+    plan
+}
+
 /// Sanitizes a `LocalStorageMap` by dropping loopback/non-http(s) origins and bounding size.
 pub fn sanitize_sync_local_storage(raw: &LocalStorageMap) -> LocalStorageMap {
     let mut out = LocalStorageMap::new();
@@ -360,17 +791,20 @@ pub fn sanitize_sync_local_storage(raw: &LocalStorageMap) -> LocalStorageMap {
     out
 }
 
-/// Filters and deduplicates cookies for cloud sync (retaining non-expired, non-loopback cookies).
+/// Filters and deduplicates cookies for cloud sync (retaining non-expired, non-loopback cookies,
+/// excluding ephemeral login-handshake nonces and exact-host shadowing `.domain` duplicates).
 pub fn sanitize_sync_cookies(cookies: &[BrowserCookie], now_unix_secs: i64) -> Vec<BrowserCookie> {
     let mut by_key: HashMap<(String, String, String), BrowserCookie> = HashMap::new();
     for cookie in cookies {
         if !is_syncable_cookie(cookie, now_unix_secs) {
             continue;
         }
-        let key = cookie_identity_key(cookie);
-        by_key.insert(key, cookie.clone());
+        let mut normalized = cookie.clone();
+        normalize_cookie_scope(&mut normalized);
+        let key = cookie_identity_key(&normalized);
+        by_key.insert(key, normalized);
     }
-    let mut out: Vec<BrowserCookie> = by_key.into_values().collect();
+    let mut out = deduplicate_shadowing_cookies(by_key.into_values().collect());
     out.sort_by(|a, b| {
         a.domain
             .cmp(&b.domain)
@@ -408,7 +842,9 @@ pub fn merge_session_payloads(
         }
         for c in &src.cookies {
             if is_syncable_cookie(c, now_unix_secs) {
-                cookie_map.insert(cookie_identity_key(c), c.clone());
+                let mut normalized = c.clone();
+                normalize_cookie_scope(&mut normalized);
+                cookie_map.insert(cookie_identity_key(&normalized), normalized);
             }
         }
         for (origin, kv) in &src.local_storage {
@@ -422,7 +858,7 @@ pub fn merge_session_payloads(
         }
     }
 
-    let mut cookies: Vec<BrowserCookie> = cookie_map.into_values().collect();
+    let mut cookies = deduplicate_shadowing_cookies(cookie_map.into_values().collect());
     cookies.sort_by(|a, b| {
         a.domain
             .cmp(&b.domain)

@@ -15,7 +15,7 @@ use std::time::UNIX_EPOCH;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::engine::history::HistoryStore;
-use crate::engine::protocol::{CookieSameSite, WireCookie};
+use crate::engine::protocol::WireCookie;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalBrowserEngine {
@@ -452,25 +452,8 @@ pub fn parse_cookie_file_to_wire(path: &Path) -> Result<Vec<WireCookie>, String>
         .map_err(|e| format!("invalid cookie file format: {e}"))?;
     Ok(parsed
         .iter()
-        .map(|c| WireCookie {
-            host: c.domain.clone(),
-            name: c.name.clone(),
-            value: c.value.clone(),
-            path: if c.path.is_empty() {
-                "/".to_owned()
-            } else {
-                c.path.clone()
-            },
-            secure: c.secure,
-            http_only: c.http_only,
-            expires: c.expires.map(|s| s as f64),
-            same_site: match c.same_site {
-                Some(crate::SameSitePolicy::Strict) => CookieSameSite::Strict,
-                Some(crate::SameSitePolicy::Lax) => CookieSameSite::Lax,
-                Some(crate::SameSitePolicy::None) => CookieSameSite::NoRestriction,
-                None => CookieSameSite::Unspecified,
-            },
-        })
+        .filter(|c| !crate::browser_sync::is_ephemeral_login_handshake_cookie(c))
+        .map(crate::browser_sync::browser_cookie_to_wire_cookie)
         .collect())
 }
 

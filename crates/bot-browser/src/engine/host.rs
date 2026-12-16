@@ -1553,6 +1553,7 @@ pub struct CefEngineHost {
     next_req_id: AtomicU64,
     next_notice_token: AtomicU64,
     shutting_down: Arc<AtomicBool>,
+    poisoned_cookies_healed_gen: AtomicU64,
     tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
     idle_shutdown_generation: Arc<AtomicU64>,
     idle_shutdown_armed: Arc<AtomicBool>,
@@ -1737,6 +1738,7 @@ impl CefEngineHost {
             next_req_id: AtomicU64::new(1),
             next_notice_token: AtomicU64::new(1),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            poisoned_cookies_healed_gen: AtomicU64::new(0),
             tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             idle_shutdown_generation: Arc::new(AtomicU64::new(0)),
             idle_shutdown_armed: Arc::new(AtomicBool::new(false)),
@@ -3411,6 +3413,7 @@ impl CefEngineHost {
         let mut should_wake = true;
         let mut schedule_idle_shutdown = false;
         let mut cancel_idle_shutdown = false;
+        let mut should_heal_cookies = false;
         {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
@@ -3443,6 +3446,7 @@ impl CefEngineHost {
                     host_file_dialogs,
                     ..
                 } => {
+                    should_heal_cookies = cookies;
                     guard.status = EngineStatus::Ready;
                     guard.consecutive_cdp_timeouts = 0;
                     guard.caps = EngineCapabilities {
@@ -4717,6 +4721,21 @@ impl CefEngineHost {
             self.send(msg);
         }
         self.flush_pending_opens();
+        if should_heal_cookies {
+            if let Some(host_arc) = self.self_weak.upgrade() {
+                let rt_handle = self
+                    .tokio_handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| tokio::runtime::Handle::try_current().ok());
+                if let Some(handle) = rt_handle {
+                    handle.spawn(async move {
+                        let _ = host_arc.heal_poisoned_profile_cookies_once_async().await;
+                    });
+                }
+            }
+        }
         if cancel_idle_shutdown {
             self.cancel_idle_shutdown();
         } else if schedule_idle_shutdown {
@@ -8246,6 +8265,12 @@ impl CefEngineHost {
         self.list_profile_cookies_async().await.map(|c| c.len())
     }
 
+    pub fn set_tokio_handle(&self, handle: tokio::runtime::Handle) {
+        if let Ok(mut slot) = self.tokio_handle.lock() {
+            *slot = Some(handle);
+        }
+    }
+
     pub async fn import_profile_cookies_async(
         &self,
         cookies: Vec<WireCookie>,
@@ -8262,6 +8287,87 @@ impl CefEngineHost {
             },
         )
         .await
+    }
+
+    pub async fn delete_profile_cookie_async(
+        &self,
+        url: &str,
+        name: &str,
+    ) -> Result<bool, String> {
+        let url_owned = url.to_string();
+        let name_owned = name.to_string();
+        self.send_rpc_request(
+            "ProfileCookieDelete",
+            Duration::from_secs(10),
+            false,
+            PendingRequest::ProfileAction,
+            |request_id| HostMsg::ProfileCookieDelete {
+                request_id,
+                partition: None,
+                url: url_owned.clone(),
+                name: name_owned.clone(),
+            },
+        )
+        .await
+    }
+
+    /// Inspects the live CEF profile cookie store and surgically removes poisoned `.host`
+    /// domain cookies (e.g. `.mp.weixin.qq.com` `uuid` or exact-host shadowing duplicates) while
+    /// preserving live host-only cookies and unrelated parent-domain cookies.
+    pub async fn heal_poisoned_profile_cookies_async(&self) -> Result<usize, String> {
+        let cookies = self.list_profile_cookies_async().await?;
+        let plan = crate::browser_sync::plan_profile_cookie_healing(&cookies);
+        if plan.is_empty() {
+            return Ok(0);
+        }
+        let mut healed = 0usize;
+        for action in plan.actions {
+            let mut any_deleted = false;
+            for url in &action.delete_urls {
+                if self
+                    .delete_profile_cookie_async(url, &action.name)
+                    .await
+                    .unwrap_or(false)
+                {
+                    any_deleted = true;
+                }
+            }
+            if !action.restore_cookies.is_empty() {
+                let _ = self.import_profile_cookies_async(action.restore_cookies).await;
+            }
+            if any_deleted {
+                healed = healed.saturating_add(action.removed_count);
+            }
+        }
+        if healed > 0 {
+            tracing::info!(
+                healed_count = healed,
+                "Healed poisoned CEF profile cookies (shadowing domain cookies)"
+            );
+        }
+        Ok(healed)
+    }
+
+    /// Executes [`Self::heal_poisoned_profile_cookies_async`] at most once per CEF engine
+    /// connection generation.
+    pub async fn heal_poisoned_profile_cookies_once_async(&self) -> Result<usize, String> {
+        let current_gen = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            if guard.conn.is_none() || !guard.caps.cookies {
+                return Ok(0);
+            }
+            guard.connect_generation.max(1)
+        };
+        if self.poisoned_cookies_healed_gen.load(Ordering::Acquire) == current_gen {
+            return Ok(0);
+        }
+        let healed = self.heal_poisoned_profile_cookies_async().await?;
+        self.poisoned_cookies_healed_gen
+            .store(current_gen, Ordering::Release);
+        Ok(healed)
     }
 
     /// Clears all cookies, caches, site storage, and browsing history (matching OpenCode's

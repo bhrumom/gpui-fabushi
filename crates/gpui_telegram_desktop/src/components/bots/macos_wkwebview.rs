@@ -997,16 +997,60 @@ pub fn parse_recorded_dom_event(val: &Value) -> Option<RecordedDomEvent> {
 ///
 /// When `host_only` is `false`, `WKHTTPCookieStore` / `NSHTTPCookie` requires a leading `.`
 /// so exported cookies preserve `host_only == false` and subdomain matching. When `host_only`
-/// is `true`, any leading `.` is stripped.
+/// is `true` (or the cookie is strictly host-only such as `__Host-` / `mp.weixin.qq.com` auth
+/// cookies), any leading `.` is stripped.
 pub fn wk_ns_cookie_domain(cookie: &BrowserCookie) -> String {
     let trimmed = cookie.domain.trim().to_ascii_lowercase();
     let bare = trimmed.trim_start_matches('.');
-    if cookie.host_only {
+    if cookie.host_only
+        || bot_browser::browser_sync::is_strictly_host_only_known_cookie(&trimmed, &cookie.name)
+    {
         bare.to_string()
     } else if bare.is_empty() {
         String::new()
     } else {
         format!(".{bare}")
+    }
+}
+
+/// Computes `NSHTTPCookieOriginURL` for host-only cookies so Apple's `NSHTTPCookie` /
+/// `WKHTTPCookieStore` creates a true host-only cookie (omitting `NSHTTPCookieDomain`).
+/// Returns `None` for domain cookies that should be created with `NSHTTPCookieDomain = ".domain"`.
+pub fn wk_ns_cookie_origin_url(cookie: &BrowserCookie) -> Option<String> {
+    let trimmed = cookie.domain.trim().to_ascii_lowercase();
+    let is_host_only = cookie.host_only
+        || bot_browser::browser_sync::is_strictly_host_only_known_cookie(&trimmed, &cookie.name);
+    if !is_host_only {
+        return None;
+    }
+    let bare = trimmed.trim_start_matches('.');
+    if bare.is_empty() {
+        return None;
+    }
+    let host_for_url = if bare.contains(':') && !bare.starts_with('[') {
+        format!("[{bare}]")
+    } else {
+        bare.to_string()
+    };
+    let scheme = if cookie.secure { "https" } else { "http" };
+    let path = if cookie.path.trim().is_empty() {
+        "/"
+    } else if cookie.path.starts_with('/') {
+        cookie.path.as_str()
+    } else {
+        "/"
+    };
+    Some(format!("{scheme}://{host_for_url}{path}"))
+}
+
+/// Maps `SameSitePolicy` to Apple's `NSHTTPCookieSameSitePolicy` string constants (`"Lax"` /
+/// `"Strict"`). Returns `None` for `SameSitePolicy::None` because Foundation omits the key for
+/// unrestricted cookies.
+pub fn wk_ns_cookie_same_site_value(same_site: SameSitePolicy) -> Option<&'static str> {
+    match same_site {
+        SameSitePolicy::Strict => Some("Strict"),
+        SameSitePolicy::Lax => Some("Lax"),
+        SameSitePolicy::None => None,
     }
 }
 
@@ -1052,7 +1096,25 @@ pub fn validate_and_normalize_wk_cookie(
             cookie.name
         )));
     }
-    cookie.domain = trimmed_domain;
+    if cookie.name.starts_with("__Host-")
+        || bot_browser::browser_sync::is_strictly_host_only_known_cookie(
+            &trimmed_domain,
+            &cookie.name,
+        )
+    {
+        cookie.host_only = true;
+    }
+    cookie.domain = if cookie.host_only {
+        trimmed_domain.trim_start_matches('.').to_string()
+    } else {
+        trimmed_domain
+    };
+    if cookie.domain.is_empty() {
+        return Err(BotBrowserError::CookieImport(format!(
+            "cookie '{}' has invalid domain",
+            cookie.name
+        )));
+    }
 
     if cookie
         .path
@@ -5393,6 +5455,70 @@ unsafe extern "C" fn bgra_snapshot_completion_invoke(
     });
 }
 
+unsafe fn ns_cookie_array_to_browser_cookies(ns_cookies: *mut Object) -> Vec<BrowserCookie> {
+    let mut out = Vec::new();
+    if ns_cookies.is_null() {
+        return out;
+    }
+    unsafe {
+        let count: usize = msg_send![ns_cookies, count];
+        out.reserve(count);
+        for idx in 0..count {
+            let c: *mut Object = msg_send![ns_cookies, objectAtIndex: idx];
+            if c.is_null() {
+                continue;
+            }
+            let name = nsstring_to_rust(msg_send![c, name]);
+            let value = nsstring_to_rust(msg_send![c, value]);
+            let domain = nsstring_to_rust(msg_send![c, domain]);
+            let path = nsstring_to_rust(msg_send![c, path]);
+            let is_secure: BOOL = msg_send![c, isSecure];
+            let is_http_only: BOOL = msg_send![c, isHTTPOnly];
+            let is_session: BOOL = msg_send![c, isSessionOnly];
+            let exp_date: *mut Object = msg_send![c, expiresDate];
+            let expires = if is_session == YES || exp_date.is_null() {
+                None
+            } else {
+                let ts: f64 = msg_send![exp_date, timeIntervalSince1970];
+                if ts.is_finite() && ts > 0.0 {
+                    Some(ts.round() as i64)
+                } else {
+                    None
+                }
+            };
+            let ss_obj: *mut Object = msg_send![c, sameSitePolicy];
+            let same_site = if ss_obj.is_null() {
+                None
+            } else {
+                match nsstring_to_rust(ss_obj).trim().to_ascii_lowercase().as_str() {
+                    "strict" => Some(SameSitePolicy::Strict),
+                    "lax" => Some(SameSitePolicy::Lax),
+                    "none" => Some(SameSitePolicy::None),
+                    _ => None,
+                }
+            };
+            let host_only = !domain.starts_with('.');
+            out.push(BrowserCookie {
+                name,
+                value,
+                domain,
+                path: if path.is_empty() {
+                    "/".to_string()
+                } else {
+                    path
+                },
+                secure: is_secure != NO,
+                http_only: is_http_only != NO,
+                same_site,
+                expires,
+                host_only,
+                session: is_session != NO || expires.is_none(),
+            });
+        }
+    }
+    out
+}
+
 unsafe extern "C" fn get_cookies_completion_invoke(
     blk_ptr: *mut c_void,
     ns_cookies: *mut Object,
@@ -5404,66 +5530,69 @@ unsafe extern "C" fn get_cookies_completion_invoke(
         return;
     }
     let state = unsafe { &*blk.state };
-    let mut out = Vec::new();
-    if !ns_cookies.is_null() {
-        unsafe {
-            let count: usize = msg_send![ns_cookies, count];
-            out.reserve(count);
-            for idx in 0..count {
-                let c: *mut Object = msg_send![ns_cookies, objectAtIndex: idx];
-                if c.is_null() {
+    let out = unsafe { ns_cookie_array_to_browser_cookies(ns_cookies) };
+    state.send(out);
+}
+
+struct HealCookiesBlockState {
+    webview_id: u64,
+    tx: Mutex<Option<oneshot::Sender<(Vec<oneshot::Receiver<()>>, Vec<BrowserCookie>)>>>,
+}
+
+impl CompletionBlockState for HealCookiesBlockState {}
+
+unsafe extern "C" fn heal_cookies_completion_invoke(
+    blk_ptr: *mut c_void,
+    ns_cookies: *mut Object,
+) {
+    let blk = unsafe { &*(blk_ptr as *const RustCompletionBlock<HealCookiesBlockState>) };
+    if blk.state.is_null() {
+        return;
+    }
+    let state = unsafe { &*blk.state };
+    let parsed = unsafe { ns_cookie_array_to_browser_cookies(ns_cookies) };
+    let plan = bot_browser::browser_sync::plan_browser_cookie_healing(&parsed);
+    let mut delete_rxs = Vec::with_capacity(plan.delete_indices.len());
+    if !plan.delete_indices.is_empty() && !ns_cookies.is_null() {
+        let count: usize = unsafe { msg_send![ns_cookies, count] };
+        WEBVIEW_REGISTRY.with(|reg| {
+            let map = reg.borrow();
+            let Some(handles) = map.get(&state.webview_id) else {
+                return;
+            };
+            if handles.cookie_store.is_null() {
+                return;
+            }
+            for idx in &plan.delete_indices {
+                if *idx >= count {
                     continue;
                 }
-                let name = nsstring_to_rust(msg_send![c, name]);
-                let value = nsstring_to_rust(msg_send![c, value]);
-                let domain = nsstring_to_rust(msg_send![c, domain]);
-                let path = nsstring_to_rust(msg_send![c, path]);
-                let is_secure: BOOL = msg_send![c, isSecure];
-                let is_http_only: BOOL = msg_send![c, isHTTPOnly];
-                let is_session: BOOL = msg_send![c, isSessionOnly];
-                let exp_date: *mut Object = msg_send![c, expiresDate];
-                let expires = if is_session == YES || exp_date.is_null() {
-                    None
-                } else {
-                    let ts: f64 = msg_send![exp_date, timeIntervalSince1970];
-                    if ts.is_finite() && ts > 0.0 {
-                        Some(ts.round() as i64)
-                    } else {
-                        None
+                unsafe {
+                    let ns_cookie: *mut Object = msg_send![ns_cookies, objectAtIndex: *idx];
+                    if !ns_cookie.is_null() {
+                        let (tx, rx) = oneshot::channel::<()>();
+                        with_heap_completion_block(
+                            OneshotBlockState::new(tx),
+                            set_cookie_completion_invoke as *const c_void,
+                            |blk| {
+                                let _: () = msg_send![
+                                    handles.cookie_store,
+                                    deleteCookie: ns_cookie
+                                    completionHandler: blk
+                                ];
+                            },
+                        );
+                        delete_rxs.push(rx);
                     }
-                };
-                let ss_obj: *mut Object = msg_send![c, sameSitePolicy];
-                let same_site = if ss_obj.is_null() {
-                    None
-                } else {
-                    match nsstring_to_rust(ss_obj).trim().to_ascii_lowercase().as_str() {
-                        "strict" => Some(SameSitePolicy::Strict),
-                        "lax" => Some(SameSitePolicy::Lax),
-                        "none" => Some(SameSitePolicy::None),
-                        _ => None,
-                    }
-                };
-                let host_only = !domain.starts_with('.');
-                out.push(BrowserCookie {
-                    name,
-                    value,
-                    domain,
-                    path: if path.is_empty() {
-                        "/".to_string()
-                    } else {
-                        path
-                    },
-                    secure: is_secure != NO,
-                    http_only: is_http_only != NO,
-                    same_site,
-                    expires,
-                    host_only,
-                    session: is_session != NO || expires.is_none(),
-                });
+                }
             }
+        });
+    }
+    if let Ok(mut guard) = state.tx.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send((delete_rxs, plan.migrate_cookies));
         }
     }
-    state.send(out);
 }
 
 unsafe extern "C" fn set_cookie_completion_invoke(blk_ptr: *mut c_void) {
@@ -6157,6 +6286,7 @@ async fn import_cookies_with_shared(
                 let k_name = alloc_nsstring("Name");
                 let k_value = alloc_nsstring("Value");
                 let k_domain = alloc_nsstring("Domain");
+                let k_origin_url = alloc_nsstring("OriginURL");
                 let k_path = alloc_nsstring("Path");
                 let k_secure = alloc_nsstring("Secure");
                 let k_http_only = alloc_nsstring("HttpOnly");
@@ -6170,17 +6300,33 @@ async fn import_cookies_with_shared(
                     }
                     let v_name = alloc_nsstring(&c.name);
                     let v_val = alloc_nsstring(&c.value);
-                    let domain_val = wk_ns_cookie_domain(c);
-                    let v_dom = alloc_nsstring(&domain_val);
                     let v_path = alloc_nsstring(&c.path);
                     let _: () = msg_send![dict, setObject: v_name forKey: k_name];
                     let _: () = msg_send![dict, setObject: v_val forKey: k_value];
-                    let _: () = msg_send![dict, setObject: v_dom forKey: k_domain];
                     let _: () = msg_send![dict, setObject: v_path forKey: k_path];
                     let _: () = msg_send![v_name, release];
                     let _: () = msg_send![v_val, release];
-                    let _: () = msg_send![v_dom, release];
                     let _: () = msg_send![v_path, release];
+
+                    // For host-only cookies, supply `NSHTTPCookieOriginURL` and omit
+                    // `NSHTTPCookieDomain` so CFNetwork/WebKit creates a true host-only cookie
+                    // rather than a `.domain` cookie that shadows fresh server-issued cookies.
+                    if let Some(origin_url) = wk_ns_cookie_origin_url(c) {
+                        let v_origin = alloc_nsstring(&origin_url);
+                        let ns_origin_url: *mut Object =
+                            msg_send![class!(NSURL), URLWithString: v_origin];
+                        if !ns_origin_url.is_null() {
+                            let _: () = msg_send![dict, setObject: ns_origin_url forKey: k_origin_url];
+                        } else {
+                            let _: () = msg_send![dict, setObject: v_origin forKey: k_origin_url];
+                        }
+                        let _: () = msg_send![v_origin, release];
+                    } else {
+                        let domain_val = wk_ns_cookie_domain(c);
+                        let v_dom = alloc_nsstring(&domain_val);
+                        let _: () = msg_send![dict, setObject: v_dom forKey: k_domain];
+                        let _: () = msg_send![v_dom, release];
+                    }
 
                     if c.secure {
                         let v_true = alloc_nsstring("TRUE");
@@ -6201,12 +6347,7 @@ async fn import_cookies_with_shared(
                             }
                         }
                     }
-                    if let Some(ss) = c.same_site {
-                        let ss_str = match ss {
-                            SameSitePolicy::Strict => "strict",
-                            SameSitePolicy::Lax => "lax",
-                            SameSitePolicy::None => "none",
-                        };
+                    if let Some(ss_str) = c.same_site.and_then(wk_ns_cookie_same_site_value) {
                         let v_ss = alloc_nsstring(ss_str);
                         let _: () = msg_send![dict, setObject: v_ss forKey: k_same_site];
                         let _: () = msg_send![v_ss, release];
@@ -6235,6 +6376,7 @@ async fn import_cookies_with_shared(
                 let _: () = msg_send![k_name, release];
                 let _: () = msg_send![k_value, release];
                 let _: () = msg_send![k_domain, release];
+                let _: () = msg_send![k_origin_url, release];
                 let _: () = msg_send![k_path, release];
                 let _: () = msg_send![k_secure, release];
                 let _: () = msg_send![k_http_only, release];
@@ -6263,6 +6405,62 @@ async fn import_cookies_with_shared(
     let count = receivers.len();
     let _ = tokio::time::timeout(DEFAULT_OP_TIMEOUT, futures::future::join_all(receivers)).await;
     Ok(count)
+}
+
+async fn heal_poisoned_cookies_with_shared(
+    shared: &Arc<SharedWebViewState>,
+) -> Result<usize, BotBrowserError> {
+    if !shared.alive.load(Ordering::Acquire) {
+        return Err(BotBrowserError::Cdp("WKWebView is closed".to_string()));
+    }
+    let id = shared.id;
+    let shared_clone = Arc::clone(shared);
+    let (tx, rx) = oneshot::channel::<(Vec<oneshot::Receiver<()>>, Vec<BrowserCookie>)>();
+
+    run_on_main_thread(move || {
+        if !shared_clone.alive.load(Ordering::Acquire) {
+            let _ = tx.send((Vec::new(), Vec::new()));
+            return;
+        }
+        WEBVIEW_REGISTRY.with(|reg| {
+            let map = reg.borrow();
+            let Some(handles) = map.get(&id) else {
+                let _ = tx.send((Vec::new(), Vec::new()));
+                return;
+            };
+            if handles.cookie_store.is_null() {
+                let _ = tx.send((Vec::new(), Vec::new()));
+                return;
+            }
+            unsafe {
+                with_heap_completion_block(
+                    HealCookiesBlockState {
+                        webview_id: id,
+                        tx: Mutex::new(Some(tx)),
+                    },
+                    heal_cookies_completion_invoke as *const c_void,
+                    |blk| {
+                        let _: () = msg_send![handles.cookie_store, getAllCookies: blk];
+                    },
+                );
+            }
+        });
+    });
+
+    let (delete_rxs, migrate_cookies) = match tokio::time::timeout(DEFAULT_OP_TIMEOUT, rx).await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(_)) => return Ok(0),
+        Err(_) => return Ok(0),
+    };
+    let deleted_count = delete_rxs.len();
+    if !delete_rxs.is_empty() {
+        let _ =
+            tokio::time::timeout(DEFAULT_OP_TIMEOUT, futures::future::join_all(delete_rxs)).await;
+    }
+    if !migrate_cookies.is_empty() {
+        let _ = import_cookies_with_shared(shared, &migrate_cookies).await;
+    }
+    Ok(deleted_count)
 }
 
 /// Executes `f` inside a Core Animation transaction with implicit actions disabled
@@ -9511,6 +9709,10 @@ impl WkWebViewBackend {
 
     pub fn is_alive(&self) -> bool {
         self.shared.alive.load(Ordering::Acquire)
+    }
+
+    pub async fn heal_poisoned_cookies(&self) -> Result<usize, BotBrowserError> {
+        heal_poisoned_cookies_with_shared(&self.shared).await
     }
 
     fn enforce_origin_policy(&self, url: &str) -> Result<(), BotBrowserError> {
@@ -13538,5 +13740,36 @@ mod tests {
             WkWebViewEvent::SceneBridgeJson { payload_json }
                 if payload_json.contains("first_frame_ready")
         ));
+    }
+
+    #[test]
+    fn wk_cookie_host_only_origin_url_and_samesite_contract() {
+        let mut wx_sid = BrowserCookie::new("slave_sid", "sid_live", ".mp.weixin.qq.com");
+        wx_sid.secure = true;
+        wx_sid.http_only = true;
+        wx_sid.same_site = Some(SameSitePolicy::Lax);
+        validate_and_normalize_wk_cookie(&mut wx_sid).expect("normalize WeChat slave_sid");
+        assert!(wx_sid.host_only, "WeChat MP slave_sid must normalize to host_only");
+        assert_eq!(wx_sid.domain, "mp.weixin.qq.com");
+        assert_eq!(wk_ns_cookie_domain(&wx_sid), "mp.weixin.qq.com");
+        assert_eq!(
+            wk_ns_cookie_origin_url(&wx_sid).as_deref(),
+            Some("https://mp.weixin.qq.com/")
+        );
+
+        let mut domain_cookie = BrowserCookie::new("auth_token", "tok_x", ".x.com");
+        domain_cookie.secure = true;
+        domain_cookie.host_only = false;
+        validate_and_normalize_wk_cookie(&mut domain_cookie).expect("normalize domain cookie");
+        assert!(!domain_cookie.host_only);
+        assert_eq!(wk_ns_cookie_domain(&domain_cookie), ".x.com");
+        assert!(wk_ns_cookie_origin_url(&domain_cookie).is_none());
+
+        assert_eq!(wk_ns_cookie_same_site_value(SameSitePolicy::Lax), Some("Lax"));
+        assert_eq!(
+            wk_ns_cookie_same_site_value(SameSitePolicy::Strict),
+            Some("Strict")
+        );
+        assert_eq!(wk_ns_cookie_same_site_value(SameSitePolicy::None), None);
     }
 }

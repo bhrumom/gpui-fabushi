@@ -1164,6 +1164,10 @@ pub struct BrowserWorkspace {
     #[cfg(target_os = "macos")]
     pending_profile_cookie_restore: bool,
     #[cfg(target_os = "macos")]
+    wkwebview_profile_cookies_preloaded: bool,
+    #[cfg(target_os = "macos")]
+    wkwebview_poisoned_cookies_healed: bool,
+    #[cfg(target_os = "macos")]
     pending_wkwebview_cookies: Option<(Vec<bot_browser::BrowserCookie>, Option<String>)>,
     #[cfg(target_os = "macos")]
     pending_dom_fill: Option<RecordedDomEvent>,
@@ -1541,6 +1545,10 @@ impl BrowserWorkspace {
             dismissed_wk_download_banner: None,
             #[cfg(target_os = "macos")]
             pending_profile_cookie_restore: false,
+            #[cfg(target_os = "macos")]
+            wkwebview_profile_cookies_preloaded: false,
+            #[cfg(target_os = "macos")]
+            wkwebview_poisoned_cookies_healed: false,
             #[cfg(target_os = "macos")]
             pending_wkwebview_cookies: None,
             #[cfg(target_os = "macos")]
@@ -5888,10 +5896,20 @@ impl BrowserWorkspace {
                     close_host.set_tab_ui_attached(tid, false);
                     close_host.close_tab(tid);
                 }
-                let converted: Vec<bot_browser::BrowserCookie> = cookies
-                    .iter()
-                    .map(Self::wire_cookie_to_browser_cookie)
-                    .collect();
+                let converted: Vec<bot_browser::BrowserCookie> =
+                    bot_browser::browser_sync::deduplicate_shadowing_cookies(
+                        cookies
+                            .iter()
+                            .map(Self::wire_cookie_to_browser_cookie)
+                            .filter(|c| {
+                                !bot_browser::browser_sync::is_ephemeral_login_handshake_cookie(c)
+                            })
+                            .map(|mut c| {
+                                bot_browser::browser_sync::normalize_cookie_scope(&mut c);
+                                c
+                            })
+                            .collect(),
+                    );
                 let _ = weak.update(app, |this, cx| {
                     if this.is_tab_isolated_fingerprint(&tab_key_owned) {
                         this.tab_wkwebview_override.remove(&tab_key_owned);
@@ -8965,6 +8983,21 @@ impl BrowserWorkspace {
                 })
                 .await
                 .map_err(|e| e.to_string())??;
+                let cleaned_cookies: Vec<bot_browser::BrowserCookie> =
+                    bot_browser::browser_sync::deduplicate_shadowing_cookies(
+                        report
+                            .cookies
+                            .iter()
+                            .filter(|c| {
+                                !bot_browser::browser_sync::is_ephemeral_login_handshake_cookie(c)
+                            })
+                            .cloned()
+                            .map(|mut c| {
+                                bot_browser::browser_sync::normalize_cookie_scope(&mut c);
+                                c
+                            })
+                            .collect(),
+                    );
                 if is_wkwebview {
                     let Some(wk_backend) = active_wk_backend else {
                         return Err(
@@ -8972,40 +9005,13 @@ impl BrowserWorkspace {
                         );
                     };
                     let imported = wk_backend
-                        .import_cookies(&report.cookies)
+                        .import_cookies(&cleaned_cookies)
                         .await
                         .map_err(|e| e.to_string())?;
                     return Ok::<u32, String>(imported.min(u32::MAX as usize) as u32);
                 }
-                let wire_cookies: Vec<bot_browser::engine::WireCookie> = report
-                    .cookies
-                    .iter()
-                    .map(|c| bot_browser::engine::WireCookie {
-                        host: c.domain.clone(),
-                        name: c.name.clone(),
-                        value: c.value.clone(),
-                        path: if c.path.is_empty() {
-                            "/".to_string()
-                        } else {
-                            c.path.clone()
-                        },
-                        secure: c.secure,
-                        http_only: c.http_only,
-                        expires: c.expires.map(|s| s as f64),
-                        same_site: match c.same_site {
-                            Some(bot_browser::SameSitePolicy::Strict) => {
-                                bot_browser::engine::CookieSameSite::Strict
-                            }
-                            Some(bot_browser::SameSitePolicy::Lax) => {
-                                bot_browser::engine::CookieSameSite::Lax
-                            }
-                            Some(bot_browser::SameSitePolicy::None) => {
-                                bot_browser::engine::CookieSameSite::NoRestriction
-                            }
-                            None => bot_browser::engine::CookieSameSite::Unspecified,
-                        },
-                    })
-                    .collect();
+                let wire_cookies =
+                    bot_browser::browser_sync::browser_cookies_to_wire_cookies(&cleaned_cookies);
                 let imported = cef_host
                     .import_profile_cookies_async(wire_cookies)
                     .await?;
@@ -9679,11 +9685,25 @@ impl BrowserWorkspace {
                 if cookies.is_empty() {
                     return 0usize;
                 }
-                let converted: Vec<bot_browser::BrowserCookie> = cookies
-                    .iter()
-                    .map(BrowserWorkspace::wire_cookie_to_browser_cookie)
-                    .collect();
-                let count = backend.import_cookies(&converted).await.unwrap_or(0);
+                let converted: Vec<bot_browser::BrowserCookie> =
+                    bot_browser::browser_sync::deduplicate_shadowing_cookies(
+                        cookies
+                            .iter()
+                            .map(BrowserWorkspace::wire_cookie_to_browser_cookie)
+                            .filter(|c| {
+                                !bot_browser::browser_sync::is_ephemeral_login_handshake_cookie(c)
+                            })
+                            .map(|mut c| {
+                                bot_browser::browser_sync::normalize_cookie_scope(&mut c);
+                                c
+                            })
+                            .collect(),
+                    );
+                let count = if converted.is_empty() {
+                    0
+                } else {
+                    backend.import_cookies(&converted).await.unwrap_or(0)
+                };
                 if let Some(parent) = marker.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -10222,7 +10242,9 @@ impl BrowserWorkspace {
         if !self.wkwebviews.contains_key(&active_key) {
             let cfg = self.build_wkwebview_config_for_tab(&active_key);
             if let Some((mut wv, wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg) {
-                let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
+                let wk_backend = wv.backend();
+                let backend: Arc<dyn BrowserSessionBackend> =
+                    Arc::clone(&wk_backend) as Arc<dyn BrowserSessionBackend>;
                 let backend_for_handoff = Arc::clone(&backend);
                 let backend_for_migration = Arc::clone(&backend);
                 wv.set_dom_recording(self.recorder.is_dom_recording);
@@ -10239,24 +10261,33 @@ impl BrowserWorkspace {
                 self.wkwebviews.insert(active_key.clone(), wv);
                 self.active_session_id = active_key.clone();
                 self.register_current_backend_with_registry(backend, cx);
-                // Preload synced/profile cookies into `pending_wkwebview_cookies` so they are
-                // imported into WKHTTPCookieStore strictly BEFORE the first `wv.load_url(...)` call.
+                // Heal any pre-existing poisoned `.host` cookies (e.g., `.mp.weixin.qq.com` `uuid`)
+                // in `WKHTTPCookieStore` once per session before loading the first page.
+                let should_heal_wk = !active_is_isolated_fp && !self.wkwebview_poisoned_cookies_healed;
+                if should_heal_wk {
+                    self.wkwebview_poisoned_cookies_healed = true;
+                }
+                // Preload synced/profile cookies at most once (or on explicit sync restore) so
+                // opening additional WKWebView tabs never overwrites live cookies with stale disk state.
                 let should_preload_profile_cookies = !active_is_isolated_fp
                     && (self.pending_profile_cookie_restore
-                        || self.pending_wkwebview_cookies.is_none());
+                        || (!self.wkwebview_profile_cookies_preloaded
+                            && self.pending_wkwebview_cookies.is_none()));
                 self.pending_profile_cookie_restore = false;
                 if should_preload_profile_cookies {
+                    self.wkwebview_profile_cookies_preloaded = true;
                     let store = BrowserProfileStore::new(&self.data_dir);
-                    if let Ok(profile_cookies) = store.load_active_cookies(
-                        &self.tab_profile_id(&active_key),
-                        None,
-                        Utc::now().timestamp(),
-                    ) {
-                        if !profile_cookies.is_empty() {
+                    let now_secs = Utc::now().timestamp();
+                    if let Ok(profile_cookies) =
+                        store.load_active_cookies(&self.tab_profile_id(&active_key), None, now_secs)
+                    {
+                        let cleaned =
+                            bot_browser::browser_sync::sanitize_sync_cookies(&profile_cookies, now_secs);
+                        if !cleaned.is_empty() {
                             match self.pending_wkwebview_cookies.as_mut() {
-                                Some((existing, _)) => existing.extend(profile_cookies),
+                                Some((existing, _)) => existing.extend(cleaned),
                                 None => {
-                                    self.pending_wkwebview_cookies = Some((profile_cookies, None));
+                                    self.pending_wkwebview_cookies = Some((cleaned, None));
                                 }
                             }
                         }
@@ -10290,9 +10321,14 @@ impl BrowserWorkspace {
                     let handle_imp = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
                     let key_after = active_key.clone();
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !cookies.is_empty() {
+                        if should_heal_wk || !cookies.is_empty() {
                             let _ = run_on_tokio(&handle_imp, async move {
-                                let _ = backend_for_handoff.import_cookies(&cookies).await;
+                                if should_heal_wk {
+                                    let _ = wk_backend.heal_poisoned_cookies().await;
+                                }
+                                if !cookies.is_empty() {
+                                    let _ = backend_for_handoff.import_cookies(&cookies).await;
+                                }
                             })
                             .await;
                         }
@@ -10331,16 +10367,45 @@ impl BrowserWorkspace {
                                 !t.is_empty() && !t.eq_ignore_ascii_case("about:blank")
                             })
                     };
-                    if let (Some(wv), Some(url)) =
-                        (self.wkwebviews.get_mut(&active_key), pending.as_deref())
-                    {
-                        wv.load_url(url);
+                    if should_heal_wk {
+                        let handle_heal = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+                        let key_after = active_key.clone();
+                        let nav_url = pending;
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            let _ = run_on_tokio(&handle_heal, async move {
+                                let _ = wk_backend.heal_poisoned_cookies().await;
+                            })
+                            .await;
+                            let _ = weak.update(app, |this, cx| {
+                                if !this.has_pending_domain_approval_for_session(&key_after) {
+                                    if let (Some(wv), Some(u)) = (
+                                        this.wkwebviews.get_mut(&key_after),
+                                        nav_url.as_deref(),
+                                    ) {
+                                        wv.load_url(u);
+                                    }
+                                }
+                                this.maybe_migrate_cef_cookies_to_wkwebview_once(
+                                    &key_after,
+                                    backend_for_migration,
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    } else {
+                        if let (Some(wv), Some(url)) =
+                            (self.wkwebviews.get_mut(&active_key), pending.as_deref())
+                        {
+                            wv.load_url(url);
+                        }
+                        self.maybe_migrate_cef_cookies_to_wkwebview_once(
+                            &active_key,
+                            backend_for_migration,
+                            cx,
+                        );
                     }
-                    self.maybe_migrate_cef_cookies_to_wkwebview_once(
-                        &active_key,
-                        backend_for_migration,
-                        cx,
-                    );
                 }
             }
         } else if let Some(pending_url) = self.wkwebview_pending_urls.remove(&active_key) {
@@ -11121,6 +11186,7 @@ impl BrowserWorkspace {
             }
         }
 
+        let cookies = bot_browser::browser_sync::sanitize_sync_cookies(&cookies, Utc::now().timestamp());
         if !cookies.is_empty() {
             let cef_host = Arc::clone(&self.cef_host);
             let wire_cookies = browser_cookies_to_wire_cookies(&cookies);
@@ -11142,6 +11208,7 @@ impl BrowserWorkspace {
             cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
                 let _ = run_on_tokio(&handle, async move {
                     if !wire_cookies.is_empty() && cef_host.is_connected() {
+                        let _ = cef_host.heal_poisoned_profile_cookies_once_async().await;
                         let _ = cef_host.import_profile_cookies_async(wire_cookies).await;
                     }
                     for backend in live_backends {

@@ -1738,16 +1738,19 @@ impl BrowserCookie {
         value: impl Into<String>,
         domain: impl Into<String>,
     ) -> Self {
+        let name = name.into();
+        let domain = domain.into();
+        let host_only = name.starts_with("__Host-") || !domain.trim().starts_with('.');
         Self {
-            name: name.into(),
+            name,
             value: value.into(),
-            domain: domain.into(),
+            domain,
             path: "/".to_string(),
             secure: false,
             http_only: false,
             same_site: None,
             expires: None,
-            host_only: false,
+            host_only,
             session: true,
         }
     }
@@ -1780,7 +1783,19 @@ impl BrowserCookie {
         let mut obj = serde_json::Map::new();
         obj.insert("name".to_string(), serde_json::Value::String(self.name.clone()));
         obj.insert("value".to_string(), serde_json::Value::String(self.value.clone()));
-        obj.insert("domain".to_string(), serde_json::Value::String(self.domain.clone()));
+        let clean_domain = self.domain.trim().trim_start_matches('.');
+        let is_host_only = self.host_only || self.name.starts_with("__Host-");
+        // In Chromium CDP `Network.setCookie` / `Network.setCookies`, supplying `domain` (even
+        // without a leading dot) creates a domain cookie (`.example.com`), which shadows real
+        // host-only cookies from the server. Omit `domain` and rely on `url` for host-only cookies.
+        if !is_host_only && !clean_domain.is_empty() {
+            let domain_value = if self.domain.trim().starts_with('.') {
+                self.domain.trim().to_string()
+            } else {
+                format!(".{clean_domain}")
+            };
+            obj.insert("domain".to_string(), serde_json::Value::String(domain_value));
+        }
         obj.insert("path".to_string(), serde_json::Value::String(path.to_string()));
         obj.insert("secure".to_string(), serde_json::Value::Bool(self.secure));
         obj.insert("httpOnly".to_string(), serde_json::Value::Bool(self.http_only));
@@ -1797,12 +1812,16 @@ impl BrowserCookie {
                 obj.insert("expires".to_string(), serde_json::json!(exp));
             }
         }
-        let clean_domain = self.domain.trim().trim_start_matches('.');
         if !clean_domain.is_empty() {
             let scheme = if self.secure { "https" } else { "http" };
+            let host_for_url = if clean_domain.contains(':') && !clean_domain.starts_with('[') {
+                format!("[{clean_domain}]")
+            } else {
+                clean_domain.to_string()
+            };
             obj.insert(
                 "url".to_string(),
-                serde_json::Value::String(format!("{scheme}://{clean_domain}{path}")),
+                serde_json::Value::String(format!("{scheme}://{host_for_url}{path}")),
             );
         }
         serde_json::Value::Object(obj)

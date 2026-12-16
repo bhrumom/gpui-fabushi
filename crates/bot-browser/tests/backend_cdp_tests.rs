@@ -1504,3 +1504,93 @@ async fn wait_for_locator_respects_tight_timeout_during_transient_cdp_errors() {
         "tight 50ms timeout must not be exceeded during transient -32000 retries, took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn cdp_host_only_cookie_roundtrip_preserves_host_only_and_omits_cdp_domain() {
+    let state = Arc::new(Mutex::new(MockPageState::default()));
+    // Seed a raw Chromium CDP `Network.getCookies` response (no `hostOnly` field):
+    // host-only `mp.weixin.qq.com` vs domain cookie `.weixin.qq.com`.
+    {
+        let mut st = state.lock().await;
+        st.cookies.push(json!({
+            "name": "data_ticket",
+            "value": "host_ticket_1",
+            "domain": "mp.weixin.qq.com",
+            "path": "/",
+            "secure": true,
+            "httpOnly": true,
+            "session": true
+        }));
+        st.cookies.push(json!({
+            "name": "wxuin",
+            "value": "parent_uin_2",
+            "domain": ".weixin.qq.com",
+            "path": "/",
+            "secure": true,
+            "httpOnly": false,
+            "session": false,
+            "expires": 1999999999
+        }));
+    }
+    let transport = Arc::new(StatefulMockTransport::new(Arc::clone(&state)));
+    let backend = CdpBrowserBackend::new_mock(transport);
+
+    let exported = backend
+        .export_cookies(Some("weixin.qq.com"))
+        .await
+        .expect("export weixin.qq.com cookies");
+    assert_eq!(exported.len(), 2);
+    let dt = exported
+        .iter()
+        .find(|c| c.name == "data_ticket")
+        .expect("data_ticket");
+    assert!(dt.host_only, "CDP cookie without leading dot must infer host_only=true");
+    assert_eq!(dt.domain, "mp.weixin.qq.com");
+
+    let wxuin = exported
+        .iter()
+        .find(|c| c.name == "wxuin")
+        .expect("wxuin");
+    assert!(!wxuin.host_only, "CDP cookie with leading dot must infer host_only=false");
+    assert_eq!(wxuin.domain, ".weixin.qq.com");
+
+    // Importing a host-only cookie MUST omit `domain` and send `url` so Chromium keeps it host-only.
+    let mut fresh_host_cookie = BrowserCookie::new("slave_sid", "sid_xyz", "mp.weixin.qq.com");
+    fresh_host_cookie.secure = true;
+    fresh_host_cookie.http_only = true;
+    assert!(fresh_host_cookie.host_only);
+    backend
+        .import_cookies(&[fresh_host_cookie])
+        .await
+        .expect("import host-only cookie");
+
+    {
+        let st = state.lock().await;
+        let sent = st
+            .cookies
+            .iter()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some("slave_sid"))
+            .expect("slave_sid sent to Network.setCookies");
+        assert!(
+            sent.get("domain").is_none(),
+            "host-only CDP Network.setCookie must omit `domain`: got {sent}"
+        );
+        assert_eq!(
+            sent.get("url").and_then(Value::as_str),
+            Some("https://mp.weixin.qq.com/")
+        );
+    }
+
+    // Re-exporting from mock (which echoed url-only param) still recovers domain & host_only=true!
+    let after = backend
+        .export_cookies(Some("mp.weixin.qq.com"))
+        .await
+        .expect("export after import");
+    let imported_sid = after
+        .iter()
+        .find(|c| c.name == "slave_sid")
+        .expect("slave_sid exported");
+    assert_eq!(imported_sid.domain, "mp.weixin.qq.com");
+    assert!(imported_sid.host_only);
+}
+

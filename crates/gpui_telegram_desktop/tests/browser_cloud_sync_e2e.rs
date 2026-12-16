@@ -689,3 +689,126 @@ fn test_desktop_device_a_to_fresh_device_b_full_browser_sync_and_wipe_e2e() {
         "Device B disk cookie store must be wiped"
     );
 }
+
+#[test]
+fn test_browser_sync_strips_wechat_uuid_and_avoids_reinjecting_unchanged_disk_cookies() {
+    use bot_browser::UserVaultCategory;
+    use bot_browser::browser_sync::{
+        BROWSER_SESSION_SYNC_ITEM_KEY, BrowserSessionSyncPayload, MAX_SYNC_COMPRESSED_BYTES,
+        encode_sync_payload_gzip,
+    };
+    use gpui_telegram_desktop::views::app_shell::shell_browser_sync::{
+        BrowserSyncPullApplyData, apply_pulled_browser_sync_item,
+    };
+
+    let dir = TempDir::new().expect("tempdir");
+    let host = CefEngineHost::new(dir.path());
+    let ctx = BrowserSyncLocalContext {
+        user_browser_dir: dir.path().to_path_buf(),
+        cef_host: Arc::clone(&host),
+        sync_prefs: BrowserSyncPreferences::default(),
+        browser_prefs: BrowserPreferences::default(),
+        tabs_payload: None,
+        live_backends: Vec::new(),
+        cef_http_tabs: Vec::new(),
+        session_cleared_before_ms: 0,
+        device_name: "MacBook-Test".to_string(),
+    };
+
+    let now_secs = chrono::Utc::now().timestamp();
+    // Simulate a legacy cloud vault item created before v2.68.1 containing:
+    // - poisoned `.mp.weixin.qq.com` `uuid` (ephemeral login nonce)
+    // - poisoned `.mp.weixin.qq.com` `slave_sid` (should normalize to host-only)
+    // - normal `.github.com` `user_session`
+    let legacy_remote = BrowserSessionSyncPayload {
+        schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+        cookies: vec![
+            BrowserCookie {
+                name: "uuid".to_string(),
+                value: "stale_poison_uuid_999".to_string(),
+                domain: ".mp.weixin.qq.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                same_site: Some(SameSitePolicy::Lax),
+                expires: None,
+                host_only: false,
+                session: true,
+            },
+            BrowserCookie {
+                name: "slave_sid".to_string(),
+                value: "wechat_live_sid_123".to_string(),
+                domain: ".mp.weixin.qq.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                same_site: Some(SameSitePolicy::Lax),
+                expires: Some(now_secs + 86_400),
+                host_only: false,
+                session: false,
+            },
+            BrowserCookie {
+                name: "user_session".to_string(),
+                value: "gh_tok_abc".to_string(),
+                domain: ".github.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                same_site: Some(SameSitePolicy::Lax),
+                expires: Some(now_secs + 86_400),
+                host_only: false,
+                session: false,
+            },
+        ],
+        local_storage: BTreeMap::new(),
+        cleared_before_ms: 0,
+        updated_at_ms: chrono::Utc::now().timestamp_millis() + 5_000,
+    };
+    let encoded = encode_sync_payload_gzip(&legacy_remote, MAX_SYNC_COMPRESSED_BYTES)
+        .expect("encode legacy payload");
+
+    // First pull on clean device: applies `slave_sid` (normalized host-only!) and `user_session`,
+    // and completely drops `uuid`.
+    let mut out1 = BrowserSyncPullApplyData::default();
+    let applied1 = apply_pulled_browser_sync_item(
+        UserVaultCategory::BrowserCookie,
+        BROWSER_SESSION_SYNC_ITEM_KEY,
+        &encoded,
+        &ctx,
+        &mut out1,
+    )
+    .expect("first pull");
+    assert!(applied1);
+    assert_eq!(out1.session_cookies_applied, 2);
+    assert_eq!(out1.synced_cookies.len(), 2);
+    assert!(
+        !out1.synced_cookies.iter().any(|c| c.name == "uuid"),
+        "ephemeral WeChat uuid must never be hydrated into live browsers"
+    );
+    let sid = out1
+        .synced_cookies
+        .iter()
+        .find(|c| c.name == "slave_sid")
+        .expect("slave_sid hydrated");
+    assert_eq!(sid.domain, "mp.weixin.qq.com");
+    assert!(sid.host_only, "slave_sid must be normalized to host_only=true");
+
+    // Second pull with identical remote state: `out2.synced_cookies` MUST be empty so unchanged
+    // disk cookies are never re-injected over live browser sessions.
+    let mut out2 = BrowserSyncPullApplyData::default();
+    let applied2 = apply_pulled_browser_sync_item(
+        UserVaultCategory::BrowserCookie,
+        BROWSER_SESSION_SYNC_ITEM_KEY,
+        &encoded,
+        &ctx,
+        &mut out2,
+    )
+    .expect("second pull");
+    assert!(applied2);
+    assert_eq!(out2.session_cookies_applied, 2);
+    assert!(
+        out2.synced_cookies.is_empty(),
+        "unchanged cookies must not be re-injected over live tabs"
+    );
+}
+

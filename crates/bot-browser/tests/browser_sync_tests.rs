@@ -406,3 +406,217 @@ fn test_history_bookmarks_zoom_and_permissions_cross_device_merge() {
         Some(SiteSetting::Allow)
     );
 }
+
+#[test]
+fn test_wechat_mp_ephemeral_uuid_excluded_and_host_only_cookies_preserved() {
+    use bot_browser::browser_sync::{
+        compute_remote_cookie_delta, is_ephemeral_login_handshake_cookie,
+        is_strictly_host_only_known_cookie,
+    };
+    use bot_browser::import_cookies_from_json;
+
+    let now_secs = 1_750_000_000i64;
+
+    // 1. Ephemeral mp.weixin.qq.com `uuid` (both host-only and poisoned `.mp.weixin.qq.com`)
+    //    MUST be excluded from cloud sync, while real WeChat MP auth cookies are preserved as host-only.
+    let mut poisoned_uuid = sample_cookie(".mp.weixin.qq.com", "uuid", "stale_uuid_1", None);
+    poisoned_uuid.host_only = false;
+    let host_uuid = sample_cookie("mp.weixin.qq.com", "uuid", "fresh_uuid_2", None);
+    let mut poisoned_slave_sid =
+        sample_cookie(".mp.weixin.qq.com", "slave_sid", "valid_sid_xyz", Some(now_secs + 86_400));
+    poisoned_slave_sid.host_only = false;
+    let data_ticket =
+        sample_cookie("mp.weixin.qq.com", "data_ticket", "ticket_abc", Some(now_secs + 86_400));
+
+    assert!(is_ephemeral_login_handshake_cookie(&poisoned_uuid));
+    assert!(is_ephemeral_login_handshake_cookie(&host_uuid));
+    assert!(!is_ephemeral_login_handshake_cookie(&poisoned_slave_sid));
+    assert!(is_strictly_host_only_known_cookie(".mp.weixin.qq.com", "slave_sid"));
+    assert!(is_strictly_host_only_known_cookie(".example.com", "__Host-sid"));
+
+    assert!(!is_syncable_cookie(&poisoned_uuid, now_secs));
+    assert!(!is_syncable_cookie(&host_uuid, now_secs));
+    assert!(is_syncable_cookie(&poisoned_slave_sid, now_secs));
+    assert!(is_syncable_cookie(&data_ticket, now_secs));
+
+    let clean = sanitize_sync_cookies(
+        &[poisoned_uuid, host_uuid, poisoned_slave_sid, data_ticket],
+        now_secs,
+    );
+    assert_eq!(clean.len(), 2, "only slave_sid and data_ticket should survive sync sanitization");
+    for c in &clean {
+        assert_eq!(c.domain, "mp.weixin.qq.com", "cookie {} must normalize to bare host", c.name);
+        assert!(c.host_only, "cookie {} must preserve host_only=true", c.name);
+        let wire = browser_cookie_to_wire_cookie(c);
+        assert_eq!(
+            wire.host, "mp.weixin.qq.com",
+            "WireCookie host must never prepend '.' for host-only cookie {}",
+            c.name
+        );
+        let cdp_param = c.to_cdp_cookie_param();
+        assert!(
+            cdp_param.get("domain").is_none(),
+            "CDP Network.setCookie must omit `domain` for host-only cookie {}",
+            c.name
+        );
+        assert_eq!(
+            cdp_param.get("url").and_then(|v| v.as_str()),
+            Some("https://mp.weixin.qq.com/")
+        );
+    }
+
+    // 2. Domain cookie STILL emits leading-dot `domain` in CDP param and WireCookie
+    let domain_cookie = sample_cookie(".x.com", "auth_token", "tok_x", Some(now_secs + 3600));
+    let cdp_domain = domain_cookie.to_cdp_cookie_param();
+    assert_eq!(cdp_domain.get("domain").and_then(|v| v.as_str()), Some(".x.com"));
+    assert_eq!(browser_cookie_to_wire_cookie(&domain_cookie).host, ".x.com");
+
+    // 3. CDP `Network.getCookies` JSON omits `hostOnly`: import_cookies_from_json must infer
+    //    `host_only = true` when `domain` has no leading `.`, and `false` when it starts with `.`.
+    let cdp_json = r#"{"cookies":[
+        {"name":"data_ticket","value":"t1","domain":"mp.weixin.qq.com","path":"/","secure":true,"httpOnly":true},
+        {"name":"auth_token","value":"t2","domain":".x.com","path":"/","secure":true,"httpOnly":true}
+    ]}"#;
+    let parsed = import_cookies_from_json(cdp_json).expect("parse CDP cookies");
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed[0].host_only, "host-only CDP cookie must infer host_only=true");
+    assert_eq!(parsed[0].domain, "mp.weixin.qq.com");
+    assert!(!parsed[1].host_only, "leading-dot CDP cookie must infer host_only=false");
+    assert_eq!(parsed[1].domain, ".x.com");
+
+    // 4. Remote cookie delta excludes unchanged local disk cookies while including remote updates.
+    let local_before = vec![
+        sample_cookie(".github.com", "user_session", "gh_v1", Some(now_secs + 3600)),
+        sample_cookie("linear.app", "local_only", "lin_local", Some(now_secs + 3600)),
+    ];
+    let remote = vec![
+        sample_cookie(".github.com", "user_session", "gh_v1", Some(now_secs + 3600)), // unchanged
+        sample_cookie("mp.weixin.qq.com", "slave_sid", "wx_remote", Some(now_secs + 3600)), // new
+        sample_cookie(".mp.weixin.qq.com", "uuid", "poison_uuid", None), // ephemeral -> ignored
+    ];
+    let local_payload = BrowserSessionSyncPayload {
+        schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+        cookies: local_before.clone(),
+        local_storage: BTreeMap::new(),
+        cleared_before_ms: 0,
+        updated_at_ms: 10_000,
+    };
+    let remote_payload = BrowserSessionSyncPayload {
+        schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+        cookies: remote.clone(),
+        local_storage: BTreeMap::new(),
+        cleared_before_ms: 0,
+        updated_at_ms: 20_000,
+    };
+    let merged = merge_session_payloads(&local_payload, &remote_payload, now_secs);
+    let delta = compute_remote_cookie_delta(&local_before, &merged.cookies, &remote);
+    assert_eq!(delta.len(), 1, "only newly added/updated remote cookies should enter live delta");
+    assert_eq!(delta[0].name, "slave_sid");
+    assert_eq!(delta[0].domain, "mp.weixin.qq.com");
+    assert!(delta[0].host_only);
+}
+
+#[test]
+fn test_profile_cookie_healing_removes_poisoned_domain_cookies_and_preserves_host_and_parent() {
+    use bot_browser::browser_sync::{
+        plan_browser_cookie_healing, plan_profile_cookie_healing,
+    };
+    use bot_browser::engine::{CookieSameSite, WireCookie};
+
+    let mk_wire = |host: &str, path: &str, name: &str, value: &str| WireCookie {
+        host: host.to_string(),
+        name: name.to_string(),
+        value: value.to_string(),
+        path: path.to_string(),
+        secure: true,
+        http_only: true,
+        expires: None,
+        same_site: CookieSameSite::Lax,
+    };
+
+    // 1. Clean jar with parent-domain `.weixin.qq.com` + host-only `mp.weixin.qq.com`: 0 actions!
+    let clean_jar = vec![
+        mk_wire("mp.weixin.qq.com", "/", "uuid", "fresh_uuid"),
+        mk_wire(".weixin.qq.com", "/", "wxuin", "parent_uin"),
+        mk_wire("mp.weixin.qq.com", "/", "wxuin", "host_uin"),
+    ];
+    let clean_plan = plan_profile_cookie_healing(&clean_jar);
+    assert!(clean_plan.is_empty(), "healthy cookies + parent-domain cookies must not be touched");
+
+    // 2. Poisoned jar:
+    //    - `.mp.weixin.qq.com` `uuid` + live host-only `mp.weixin.qq.com` `uuid` + parent `.qq.com` `uuid`
+    //    - lone poisoned `.mp.weixin.qq.com` `slave_sid` (migrates in-place to host-only!)
+    //    - exact-host duplicate `.github.com` `user_session` + `github.com` `user_session`
+    //    - untouched parent `.weixin.qq.com` `wxuin` + `mp.weixin.qq.com` `wxuin`
+    let poisoned_jar = vec![
+        mk_wire(".mp.weixin.qq.com", "/", "uuid", "stale_poison_uuid"),
+        mk_wire("mp.weixin.qq.com", "/", "uuid", "fresh_live_uuid"),
+        mk_wire(".qq.com", "/", "uuid", "innocent_parent_uuid"),
+        mk_wire(".mp.weixin.qq.com", "/", "slave_sid", "active_sid"),
+        mk_wire(".github.com", "/", "user_session", "old_shadow"),
+        mk_wire("github.com", "/", "user_session", "live_host_session"),
+        mk_wire(".weixin.qq.com", "/", "wxuin", "parent_uin"),
+        mk_wire("mp.weixin.qq.com", "/", "wxuin", "host_uin"),
+    ];
+    let plan = plan_profile_cookie_healing(&poisoned_jar);
+    assert_eq!(plan.healed_count, 3);
+    assert_eq!(plan.actions.len(), 3);
+
+    // Check `mp.weixin.qq.com` `uuid`: deletes poisoned `.mp.weixin.qq.com` and restores BOTH
+    // live host-only `mp.weixin.qq.com` AND innocent parent `.qq.com`!
+    let uuid_action = plan
+        .actions
+        .iter()
+        .find(|a| a.bare_host == "mp.weixin.qq.com" && a.name == "uuid")
+        .expect("uuid heal action");
+    assert_eq!(uuid_action.delete_urls, vec!["https://mp.weixin.qq.com/"]);
+    assert_eq!(uuid_action.restore_cookies.len(), 2);
+    assert!(uuid_action
+        .restore_cookies
+        .iter()
+        .any(|c| c.host == "mp.weixin.qq.com" && c.value == "fresh_live_uuid"));
+    assert!(uuid_action
+        .restore_cookies
+        .iter()
+        .any(|c| c.host == ".qq.com" && c.value == "innocent_parent_uuid"));
+    assert!(!uuid_action
+        .restore_cookies
+        .iter()
+        .any(|c| c.host == ".mp.weixin.qq.com"));
+
+    // Check `mp.weixin.qq.com` `slave_sid`: migrated from `.mp.weixin.qq.com` -> host-only `mp.weixin.qq.com`
+    let sid_action = plan
+        .actions
+        .iter()
+        .find(|a| a.bare_host == "mp.weixin.qq.com" && a.name == "slave_sid")
+        .expect("slave_sid heal action");
+    assert_eq!(sid_action.migrated_count, 1);
+    assert_eq!(sid_action.restore_cookies.len(), 1);
+    assert_eq!(sid_action.restore_cookies[0].host, "mp.weixin.qq.com");
+    assert_eq!(sid_action.restore_cookies[0].value, "active_sid");
+
+    // Check `github.com` `user_session`: drops shadowing `.github.com`, keeps host-only `github.com`
+    let gh_action = plan
+        .actions
+        .iter()
+        .find(|a| a.bare_host == "github.com" && a.name == "user_session")
+        .expect("github heal action");
+    assert_eq!(gh_action.restore_cookies.len(), 1);
+    assert_eq!(gh_action.restore_cookies[0].host, "github.com");
+    assert_eq!(gh_action.restore_cookies[0].value, "live_host_session");
+
+    // 3. WKWebView (`BrowserCookie`) healing plan deletes exact poisoned indices and migrates lone slave_sid.
+    let browser_cookies = vec![
+        sample_cookie(".mp.weixin.qq.com", "uuid", "stale_uuid", None),
+        sample_cookie("mp.weixin.qq.com", "uuid", "fresh_uuid", None),
+        sample_cookie(".mp.weixin.qq.com", "slave_sid", "active_sid", None),
+        sample_cookie(".weixin.qq.com", "wxuin", "parent_uin", None),
+    ];
+    let wk_plan = plan_browser_cookie_healing(&browser_cookies);
+    assert_eq!(wk_plan.delete_indices, vec![0, 2]);
+    assert_eq!(wk_plan.migrate_cookies.len(), 1);
+    assert_eq!(wk_plan.migrate_cookies[0].name, "slave_sid");
+    assert_eq!(wk_plan.migrate_cookies[0].domain, "mp.weixin.qq.com");
+    assert!(wk_plan.migrate_cookies[0].host_only);
+}
+

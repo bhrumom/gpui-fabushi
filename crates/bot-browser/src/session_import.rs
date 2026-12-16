@@ -493,11 +493,19 @@ pub fn import_cookies_from_json(json_str: &str) -> Result<Vec<BrowserCookie>, Bo
 
     let mut cookies = Vec::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
+        let explicit_host_only = item
+            .get("hostOnly")
+            .or_else(|| item.get("host_only"))
+            .and_then(serde_json::Value::as_bool);
         let mut cookie: BrowserCookie = serde_json::from_value(item).map_err(|_| {
             BotBrowserError::CookieImport(format!(
                 "invalid cookie object at index {idx}"
             ))
         })?;
+        if explicit_host_only.is_none() {
+            cookie.host_only =
+                !cookie.domain.trim().starts_with('.') || cookie.name.starts_with("__Host-");
+        }
         validate_and_normalize_cookie(&mut cookie)?;
         cookies.push(cookie);
     }
@@ -637,7 +645,22 @@ pub(crate) fn validate_and_normalize_cookie(
             cookie.name
         )));
     }
-    cookie.domain = trimmed_domain;
+    if cookie.name.starts_with("__Host-")
+        || crate::browser_sync::is_strictly_host_only_known_cookie(&trimmed_domain, &cookie.name)
+    {
+        cookie.host_only = true;
+    }
+    cookie.domain = if cookie.host_only {
+        trimmed_domain.trim_start_matches('.').to_string()
+    } else {
+        trimmed_domain
+    };
+    if cookie.domain.is_empty() {
+        return Err(BotBrowserError::CookieImport(format!(
+            "cookie '{}' has invalid domain",
+            cookie.name
+        )));
+    }
 
     if cookie
         .path

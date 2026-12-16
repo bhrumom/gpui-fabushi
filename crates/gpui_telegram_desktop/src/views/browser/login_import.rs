@@ -9,13 +9,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bot_browser::engine::{
-    discover_external_browsers, CookieSameSite, DetectedBrowserSource, ExternalBrowserEngine,
-    WireCookie,
+    discover_external_browsers, DetectedBrowserSource, ExternalBrowserEngine, WireCookie,
 };
 use bot_browser::{
     import_browser_profile_full, probe_local_chrome_cookies, BotBrowserError, BrowserCookie,
-    BrowserProfileStore, ChromeImportOptions, ChromeImportProbe, SameSitePolicy,
-    SystemChromeKeyProvider,
+    BrowserProfileStore, ChromeImportOptions, ChromeImportProbe, SystemChromeKeyProvider,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -330,25 +328,8 @@ pub fn format_login_import_feedback(
 fn browser_cookies_to_wire(cookies: &[BrowserCookie]) -> Vec<WireCookie> {
     cookies
         .iter()
-        .map(|c| WireCookie {
-            host: c.domain.clone(),
-            name: c.name.clone(),
-            value: c.value.clone(),
-            path: if c.path.is_empty() {
-                "/".to_string()
-            } else {
-                c.path.clone()
-            },
-            secure: c.secure,
-            http_only: c.http_only,
-            expires: c.expires.map(|s| s as f64),
-            same_site: match c.same_site {
-                Some(SameSitePolicy::Strict) => CookieSameSite::Strict,
-                Some(SameSitePolicy::Lax) => CookieSameSite::Lax,
-                Some(SameSitePolicy::None) => CookieSameSite::NoRestriction,
-                None => CookieSameSite::Unspecified,
-            },
-        })
+        .filter(|c| !bot_browser::browser_sync::is_ephemeral_login_handshake_cookie(c))
+        .map(bot_browser::browser_sync::browser_cookie_to_wire_cookie)
         .collect()
 }
 
@@ -551,16 +532,30 @@ impl BrowserWorkspace {
                     Err(err) => return Ok(LocalImportOutcome::Error(err)),
                 };
                 let report = &full.cookies_report;
+                let cleaned_cookies: Vec<BrowserCookie> = {
+                    let mut list: Vec<BrowserCookie> = report
+                        .cookies
+                        .iter()
+                        .filter(|c| !bot_browser::browser_sync::is_ephemeral_login_handshake_cookie(c))
+                        .cloned()
+                        .map(|mut c| {
+                            bot_browser::browser_sync::normalize_cookie_scope(&mut c);
+                            c
+                        })
+                        .collect();
+                    list = bot_browser::browser_sync::deduplicate_shadowing_cookies(list);
+                    list
+                };
 
-                let mut imported_count = report.imported_count;
-                if active_is_cef && !report.cookies.is_empty() {
-                    let wire = browser_cookies_to_wire(&report.cookies);
+                let mut imported_count = cleaned_cookies.len();
+                if active_is_cef && !cleaned_cookies.is_empty() {
+                    let wire = browser_cookies_to_wire(&cleaned_cookies);
                     if let Ok(cef_imported) = cef_host.import_profile_cookies_async(wire).await {
                         imported_count = cef_imported as usize;
                     }
                 } else if let Some(ref backend) = active_backend {
-                    if !report.cookies.is_empty() {
-                        if let Ok(n) = backend.import_cookies(&report.cookies).await {
+                    if !cleaned_cookies.is_empty() {
+                        if let Ok(n) = backend.import_cookies(&cleaned_cookies).await {
                             imported_count = n;
                         }
                     }
@@ -573,9 +568,9 @@ impl BrowserWorkspace {
                 }
 
                 let store = BrowserProfileStore::new(&data_dir);
-                let persisted_count = if !report.cookies.is_empty() {
+                let persisted_count = if !cleaned_cookies.is_empty() {
                     store
-                        .merge_cookies(&profile_id, None, &report.cookies)
+                        .merge_cookies(&profile_id, None, &cleaned_cookies)
                         .unwrap_or(imported_count)
                 } else {
                     0

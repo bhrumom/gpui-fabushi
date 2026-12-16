@@ -20030,6 +20030,7 @@ impl AppShell {
                 h
             })
             .clone();
+        host.set_tokio_handle(self.client.runtime().handle().clone());
         host.set_locale(self.active_lang_id());
         host.set_search_engine(bot_browser::engine::SearchEngine::from_id(
             &self.preferences.browser.default_search_engine,

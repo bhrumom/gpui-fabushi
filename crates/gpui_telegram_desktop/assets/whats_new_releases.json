@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.68.1",
+    "date": "2026-12-16",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复内置浏览器登录微信公众平台（`mp.weixin.qq.com`）时，点击「微信快捷登录」确认后弹出黄色 `invalid args` 提示以及切换「扫码登录」时出现「二维码加载失败」的问题：彻底修复 CDP / CEF / WKWebView / 浏览器云同步链路将 host-only Cookie（如 `mp.weixin.qq.com` 的 `uuid`、`slave_sid` 等）误转为 `.mp.weixin.qq.com` 域 Cookie 导致永久遮蔽服务端新签发 Cookie 的缺陷。",
+            "增强内置浏览器云同步与 Cookie 持久化隔离：从云同步、本地 Profile 恢复与引擎间迁移中排除单次登录握手临时 Cookie（`mp.weixin.qq.com` `uuid`），云端拉取仅向实时浏览器增量注入远端实际新增或变更的 Cookie，并修复 macOS WKWebView 每次新建标签页重复预载磁盘旧 Cookie 覆盖实时会话的问题。",
+            "新增 CEF 与 macOS WKWebView 启动自动自愈机制：升级后首次启动自动检测并清除历史遗留的 `.mp.weixin.qq.com` 中毒域 Cookie 与同主机遮蔽重复 Cookie，同时无损保留真实登录态与上级域（如 `.weixin.qq.com`）Cookie，无需手动清空浏览器数据即可恢复正常登录。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed WeChat Official Accounts Platform (`mp.weixin.qq.com`) login failures in the built-in browser—including the yellow `invalid args` toast after confirming WeChat Quick Login and QR Code load failures (`二维码加载失败`): preserved host-only cookie fidelity across CDP (`Network.getCookies`/`Network.setCookie`), CEF `WireCookie`, macOS `WKHTTPCookieStore` (`NSHTTPCookieOriginURL` + Apple `SameSite` casing), and JSON/profile imports so host-only cookies are never corrupted into shadowing `.domain` cookies.",
+            "Hardened Browser Cloud Sync and profile cookie hydration: excluded single-page ephemeral login-handshake cookies (`mp.weixin.qq.com` `uuid`) from cloud sync, profile restore, and engine migration; switched cloud sync pull hydration to apply only remote cookie deltas so unchanged disk cookies never overwrite live sessions; and guarded macOS WKWebView profile cookie preloading to run at most once.",
+            "Added automatic startup self-healing for both CEF (`CefEngineHost`) and macOS `WKHTTPCookieStore`: existing profiles poisoned with legacy `.mp.weixin.qq.com` domain cookies or exact-host shadowing duplicates are automatically cleaned and migrated back to host-only on first connect while preserving active logins and legitimate parent-domain cookies."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.68.0",
     "date": "2026-12-15",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.0",

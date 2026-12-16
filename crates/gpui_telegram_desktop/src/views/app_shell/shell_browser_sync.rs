@@ -161,6 +161,7 @@ pub fn apply_pulled_browser_sync_item(
             let local_cookies = store
                 .load_active_cookies("default", None, now_secs)
                 .unwrap_or_default();
+            let local_before = local_cookies.clone();
             let local_storage = store.load_local_storage("default", None).unwrap_or_default();
             let local = BrowserSessionSyncPayload {
                 schema_version: BROWSER_SYNC_SCHEMA_VERSION,
@@ -175,7 +176,13 @@ pub fn apply_pulled_browser_sync_item(
 
             out.session_cookies_applied = merged.cookies.len();
             out.local_storage_origins_applied = merged.local_storage.len();
-            out.synced_cookies = merged.cookies.clone();
+            // Only hydrate genuinely new/updated remote cookies into live browser engines so
+            // unchanged stale disk cookies never overwrite active login/handshake cookies.
+            out.synced_cookies = bot_browser::browser_sync::compute_remote_cookie_delta(
+                &local_before,
+                &merged.cookies,
+                &remote.cookies,
+            );
             out.synced_local_storage = merged.local_storage.clone();
             Ok(true)
         }
@@ -311,6 +318,7 @@ pub async fn push_browser_sync_categories_with_session(
     if ctx.sync_prefs.sync_sessions_and_cookies {
         let mut live_cookies: Vec<BrowserCookie> = Vec::new();
         if ctx.cef_host.is_connected() {
+            let _ = ctx.cef_host.heal_poisoned_profile_cookies_once_async().await;
             if let Ok(wire_cookies) = ctx.cef_host.list_profile_cookies_async().await {
                 live_cookies.extend(wire_cookies_to_browser_cookies(&wire_cookies));
             }
@@ -688,6 +696,7 @@ impl AppShell {
                 );
                 let rt = self.client.runtime().clone();
                 rt.spawn(async move {
+                    let _ = host.heal_poisoned_profile_cookies_once_async().await;
                     let _ = host.import_profile_cookies_async(wire).await;
                 });
             }

@@ -221,6 +221,7 @@ struct PendingOriginEntry {
     meta: PendingOriginApproval,
     notify: Arc<Notify>,
     decision: SyncMutex<Option<OriginApprovalDecision>>,
+    cancelled: AtomicBool,
 }
 
 struct OriginApprovalPinGuard {
@@ -381,8 +382,10 @@ impl OriginApprovalGate {
             .any(|e| e.meta.subagent_session_id.as_deref() == Some(subagent_session_id))
     }
 
-    /// Suspends the caller on `tokio::sync::Notify` until `resolve()` or cancellation fires,
-    /// pinning the underlying browser session to protect it from idle reaping while waiting.
+    /// Suspends the caller on `tokio::sync::Notify` until the user responds via `resolve()`,
+    /// the turn is cancelled, or the browser session closes — never expiring on an arbitrary
+    /// wall-clock deadline while awaiting human review. Pins the underlying browser session to
+    /// protect it from idle reaping while waiting.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_and_wait(
         &self,
@@ -419,6 +422,7 @@ impl OriginApprovalGate {
             meta: meta.clone(),
             notify: Arc::new(Notify::new()),
             decision: SyncMutex::new(None),
+            cancelled: AtomicBool::new(false),
         });
 
         self.pending
@@ -463,10 +467,10 @@ impl OriginApprovalGate {
                 .await;
         }
 
-        let approval_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             // Register both Notify waiters BEFORE inspecting decision/cancellation so concurrent
-            // `resolve()` or turn cancellation can never be lost between check and await.
+            // `resolve()`, `cancel_for_session()`, or turn cancellation can never be lost between
+            // check and await.
             let notified = entry.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -478,6 +482,18 @@ impl OriginApprovalGate {
             if let Some(dec) = entry.decision.lock().clone() {
                 cleanup.mark_resolved_and_emit(dec.clone(), false, false);
                 return Ok((approval_id, dec));
+            }
+            if entry.cancelled.load(Ordering::SeqCst) {
+                cleanup.mark_resolved_and_emit(
+                    OriginApprovalDecision::Deny {
+                        note: Some("Session closed before origin approval completed".into()),
+                    },
+                    false,
+                    true,
+                );
+                return Err(BotBrowserError::ControlCancelled(format!(
+                    "Origin approval '{approval_id}' cancelled because browser session closed"
+                )));
             }
             if cancellation.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 cleanup.mark_resolved_and_emit(
@@ -491,54 +507,15 @@ impl OriginApprovalGate {
                     "Origin approval '{approval_id}' cancelled"
                 )));
             }
-            if tokio::time::Instant::now() >= approval_deadline {
-                cleanup.mark_resolved_and_emit(
-                    OriginApprovalDecision::Deny {
-                        note: Some("Origin approval timed out after 180s".into()),
-                    },
-                    true,
-                    false,
-                );
-                return Err(BotBrowserError::ControlCancelled(format!(
-                    "Origin approval '{approval_id}' timed out after 180s without user response"
-                )));
-            }
             if cancellation.is_some() {
                 tokio::select! {
                     biased;
                     _ = notified => {}
                     _ = cancel_notified => {}
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                    _ = tokio::time::sleep_until(approval_deadline) => {
-                        cleanup.mark_resolved_and_emit(
-                            OriginApprovalDecision::Deny {
-                                note: Some("Origin approval timed out after 180s".into()),
-                            },
-                            true,
-                            false,
-                        );
-                        return Err(BotBrowserError::ControlCancelled(format!(
-                            "Origin approval '{approval_id}' timed out after 180s without user response"
-                        )));
-                    }
                 }
             } else {
-                tokio::select! {
-                    biased;
-                    _ = notified => {}
-                    _ = tokio::time::sleep_until(approval_deadline) => {
-                        cleanup.mark_resolved_and_emit(
-                            OriginApprovalDecision::Deny {
-                                note: Some("Origin approval timed out after 180s".into()),
-                            },
-                            true,
-                            false,
-                        );
-                        return Err(BotBrowserError::ControlCancelled(format!(
-                            "Origin approval '{approval_id}' timed out after 180s without user response"
-                        )));
-                    }
-                }
+                notified.await;
             }
         }
     }
@@ -555,7 +532,8 @@ impl OriginApprovalGate {
     /// Atomically resolves a pending origin approval; if and only if this call wins the decision
     /// slot with [`OriginApprovalDecision::AllowAlways`], runs `on_allow_always` and registered
     /// callbacks BEFORE waking waiters so permanent allowlist updates are both atomic and visible
-    /// immediately upon wakeup.
+    /// immediately upon wakeup, and also auto-resolves any other concurrently pending approvals
+    /// targeting the exact same canonical allowlist rule.
     pub fn resolve_with_allow_always_hook<F>(
         &self,
         approval_id: &str,
@@ -575,11 +553,15 @@ impl OriginApprovalGate {
         let is_allow_always = matches!(decision, OriginApprovalDecision::AllowAlways);
         {
             let mut dec_guard = entry.decision.lock();
+            if entry.cancelled.load(Ordering::SeqCst) {
+                return Err(format!("Origin approval '{approval_id}' was cancelled"));
+            }
             if dec_guard.is_some() {
                 return Err(format!("Origin approval '{approval_id}' already resolved"));
             }
             *dec_guard = Some(decision);
         }
+        let mut sibling_entries_to_wake: Vec<Arc<PendingOriginEntry>> = Vec::new();
         if is_allow_always {
             let rule = canonical_allow_always_rule(&meta);
             on_allow_always(&rule);
@@ -588,8 +570,28 @@ impl OriginApprovalGate {
             for cb in callbacks {
                 cb(&rule);
             }
+            let candidates: Vec<Arc<PendingOriginEntry>> = self
+                .pending
+                .lock()
+                .values()
+                .filter(|other| {
+                    other.meta.approval_id != approval_id
+                        && canonical_allow_always_rule(&other.meta) == rule
+                })
+                .cloned()
+                .collect();
+            for sibling in candidates {
+                let mut sib_dec = sibling.decision.lock();
+                if sib_dec.is_none() && !sibling.cancelled.load(Ordering::SeqCst) {
+                    *sib_dec = Some(OriginApprovalDecision::AllowAlways);
+                    sibling_entries_to_wake.push(Arc::clone(&sibling));
+                }
+            }
         }
         entry.notify.notify_waiters();
+        for sibling in sibling_entries_to_wake {
+            sibling.notify.notify_waiters();
+        }
         Ok(meta)
     }
 
@@ -603,11 +605,9 @@ impl OriginApprovalGate {
             .collect();
         for entry in entries {
             {
-                let mut dec = entry.decision.lock();
+                let dec = entry.decision.lock();
                 if dec.is_none() {
-                    *dec = Some(OriginApprovalDecision::Deny {
-                        note: Some("Session closed before origin approval completed".into()),
-                    });
+                    entry.cancelled.store(true, Ordering::SeqCst);
                 }
             }
             entry.notify.notify_waiters();
@@ -5146,6 +5146,194 @@ mod native_backend_factory_tests {
         );
         reg.unregister_backend("btab_wechat_1");
         assert_eq!(reg.tab_owner_thread_id("btab_wechat_1"), None);
+    }
+
+    #[tokio::test]
+    async fn origin_approval_gate_never_expires_across_wait_cycles_and_auto_resolves_siblings() {
+        let reg = Arc::new(BrowserSessionRegistry::new());
+        let b1: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let b2: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let b3: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let s1 = reg.register_backend("tab_google_1", b1);
+        let s2 = reg.register_backend("tab_google_2", b2);
+        let s3 = reg.register_backend("tab_other_3", b3);
+        let mut ev_rx = reg.subscribe();
+
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel3 = Arc::new(AtomicBool::new(false));
+
+        let g1 = reg.origin_approval_gate();
+        let s1_c = Arc::clone(&s1);
+        let c1_c = Arc::clone(&cancel1);
+        let h1 = tokio::spawn(async move {
+            g1.request_and_wait(
+                &s1_c,
+                None,
+                "https://accounts.google.com".into(),
+                "accounts.google.com".into(),
+                false,
+                None,
+                None,
+                None,
+                Some(&c1_c),
+            )
+            .await
+        });
+
+        let g2 = reg.origin_approval_gate();
+        let s2_c = Arc::clone(&s2);
+        let c2_c = Arc::clone(&cancel2);
+        let h2 = tokio::spawn(async move {
+            g2.request_and_wait(
+                &s2_c,
+                None,
+                "https://accounts.google.com".into(),
+                "accounts.google.com".into(),
+                false,
+                None,
+                None,
+                None,
+                Some(&c2_c),
+            )
+            .await
+        });
+
+        let g3 = reg.origin_approval_gate();
+        let s3_c = Arc::clone(&s3);
+        let c3_c = Arc::clone(&cancel3);
+        let h3 = tokio::spawn(async move {
+            g3.request_and_wait(
+                &s3_c,
+                None,
+                "https://other.example.com".into(),
+                "other.example.com".into(),
+                false,
+                None,
+                None,
+                None,
+                Some(&c3_c),
+            )
+            .await
+        });
+
+        // Wait until all 3 approvals are registered, then wait across multiple 250ms poll cycles
+        // to prove none ever expire or emit timed_out=true.
+        for _ in 0..50 {
+            if reg.list_pending_origin_approvals().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(reg.list_pending_origin_approvals().len(), 3);
+        assert_eq!(reg.active_human_waits(), 3);
+
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        assert_eq!(
+            reg.list_pending_origin_approvals().len(),
+            3,
+            "pending domain approvals must remain alive indefinitely while waiting on user"
+        );
+        assert_eq!(reg.active_human_waits(), 3);
+
+        // Resolving ONE accounts.google.com approval with AllowAlways must wake BOTH matching
+        // accounts.google.com waiters while leaving other.example.com pending.
+        let google_approval = reg
+            .list_pending_origin_approvals()
+            .into_iter()
+            .find(|p| p.host == "accounts.google.com")
+            .expect("google approval present");
+        reg.resolve_origin_approval(
+            &google_approval.approval_id,
+            OriginApprovalDecision::AllowAlways,
+        )
+        .expect("resolve google AllowAlways");
+
+        let r1 = h1.await.expect("h1 join").expect("h1 ok");
+        let r2 = h2.await.expect("h2 join").expect("h2 ok");
+        assert_eq!(r1.1, OriginApprovalDecision::AllowAlways);
+        assert_eq!(r2.1, OriginApprovalDecision::AllowAlways);
+
+        // Only other.example.com should remain pending.
+        let remaining = reg.list_pending_origin_approvals();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].host, "other.example.com");
+        assert_eq!(reg.active_human_waits(), 1);
+
+        reg.resolve_origin_approval(&remaining[0].approval_id, OriginApprovalDecision::AllowOnce)
+            .expect("resolve other AllowOnce");
+        let r3 = h3.await.expect("h3 join").expect("h3 ok");
+        assert_eq!(r3.1, OriginApprovalDecision::AllowOnce);
+        assert_eq!(reg.active_human_waits(), 0);
+
+        // Confirm zero DomainApprovalResolved events reported timed_out=true.
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let BrowserAutomationEvent::DomainApprovalResolved { timed_out, .. } = ev {
+                assert!(!timed_out, "OriginApprovalGate must never emit timed_out=true");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_approval_gate_cancel_for_session_emits_cancelled_not_user_deny() {
+        let reg = Arc::new(BrowserSessionRegistry::new());
+        let backend: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+        let sess = reg.register_backend("tab_close_cancel", backend);
+        let mut ev_rx = reg.subscribe();
+
+        let gate = reg.origin_approval_gate();
+        let sess_c = Arc::clone(&sess);
+        let waiter = tokio::spawn(async move {
+            gate.request_and_wait(
+                &sess_c,
+                None,
+                "https://accounts.google.com".into(),
+                "accounts.google.com".into(),
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        });
+
+        let mut approval_id = None;
+        for _ in 0..40 {
+            if let Some(p) = reg.list_pending_origin_approvals().into_iter().next() {
+                approval_id = Some(p.approval_id);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let aid = approval_id.expect("pending approval registered");
+        reg.origin_approval_gate()
+            .cancel_for_session("tab_close_cancel");
+
+        let outcome = waiter.await.expect("waiter join");
+        assert!(
+            matches!(outcome, Err(BotBrowserError::ControlCancelled(_))),
+            "cancel_for_session must return ControlCancelled, got {outcome:?}"
+        );
+        assert_eq!(reg.active_human_waits(), 0);
+
+        let mut saw_cancelled = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let BrowserAutomationEvent::DomainApprovalResolved {
+                approval_id,
+                timed_out,
+                cancelled,
+                ..
+            } = ev
+            {
+                if approval_id == aid {
+                    assert!(!timed_out);
+                    assert!(cancelled, "cancel_for_session must emit cancelled=true");
+                    saw_cancelled = true;
+                }
+            }
+        }
+        assert!(saw_cancelled, "expected DomainApprovalResolved {{ cancelled: true }}");
     }
 }
 

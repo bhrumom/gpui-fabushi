@@ -17821,7 +17821,92 @@ impl AppShell {
                         );
                     }
                     Err(err) => {
-                        self.show_non_chat_toast(err, 2800, cx);
+                        let lower = err.to_ascii_lowercase();
+                        let stale_or_missing = lower.contains("not found")
+                            || lower.contains("already resolved")
+                            || lower.contains("was cancelled");
+                        let fallback_card = if stale_or_missing {
+                            self.bot_browser
+                                .pending_domain_approvals
+                                .remove(&approval_id)
+                                .or_else(|| {
+                                    self.stage
+                                        .read(cx)
+                                        .find_bot_assist_card(&card_id)
+                                        .and_then(|m| match m.subagent_card.as_ref() {
+                                            Some(
+                                                crate::views::stage::cards::BotAssistCard::BrowserDomainApproval(
+                                                    c,
+                                                ),
+                                            ) => Some(c.clone()),
+                                            _ => None,
+                                        })
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(card) = fallback_card {
+                            if matches!(
+                                effective_decision,
+                                gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowOnce
+                            ) {
+                                if let Some(sess) = self
+                                    .bot_browser
+                                    .browser_registry
+                                    .get_session(&card.browser_session_id)
+                                {
+                                    sess.allow_session_origin(&card.origin);
+                                }
+                                if let Some(ref orch) = self.bot_browser.orchestrator {
+                                    orch.allow_session_origin(
+                                        &card.browser_session_id,
+                                        &card.origin,
+                                    );
+                                }
+                            }
+                            let host_label = card.host.clone();
+                            self.finalize_resolved_domain_approval_ui(
+                                card,
+                                &effective_decision,
+                                true,
+                                cx,
+                            );
+                            let is_zh = self.active_lang_id().starts_with("zh");
+                            let msg = match &effective_decision {
+                                gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowAlways => {
+                                    if is_zh {
+                                        format!(
+                                            "已将 {host_label} 永久加入域名白名单（原任务已结束，发送「继续」即可重新加载）"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Added {host_label} to permanent domain allowlist (previous task ended; send 'continue' to reload)."
+                                        )
+                                    }
+                                }
+                                gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowOnce => {
+                                    if is_zh {
+                                        format!(
+                                            "已允许访问 {host_label}（原任务已结束，发送「继续」即可重试）"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Allowed {host_label} for this session (previous task ended; send 'continue' to retry)."
+                                        )
+                                    }
+                                }
+                                gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::Deny { .. } => {
+                                    if is_zh {
+                                        "已拒绝访问此域名".to_string()
+                                    } else {
+                                        "Domain access denied".to_string()
+                                    }
+                                }
+                            };
+                            self.show_non_chat_toast(msg, 3000, cx);
+                        } else {
+                            self.show_non_chat_toast(err, 2800, cx);
+                        }
                     }
                 }
             }
@@ -18074,11 +18159,29 @@ impl AppShell {
         cancelled: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mut card) = self
+        let card_opt = self
             .bot_browser
             .pending_domain_approvals
             .remove(&approval_id)
-        {
+            .or_else(|| {
+                let cid_key = format!("browser_domain_approval_{approval_id}");
+                self.stage
+                    .read(cx)
+                    .find_bot_assist_card(&cid_key)
+                    .and_then(|m| match m.subagent_card.as_ref() {
+                        Some(
+                            crate::views::stage::cards::BotAssistCard::BrowserDomainApproval(c),
+                        ) if matches!(
+                            c.status,
+                            AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable
+                        ) =>
+                        {
+                            Some(c.clone())
+                        }
+                        _ => None,
+                    })
+            });
+        if let Some(mut card) = card_opt {
             if !timed_out && !cancelled {
                 self.finalize_resolved_domain_approval_ui(card, &decision, true, cx);
                 return;

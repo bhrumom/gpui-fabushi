@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.68.4",
+    "date": "2026-12-16",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底移除浏览器域名白名单首次访问审批的人为超时过期机制（原 `OriginApprovalGate` 180 秒硬编码超时、`run_with_pausable_timeout` 600 秒墙钟上限以及 `delegate_task` 未在人工等待期间暂停的 180 秒子代理超时）：审批卡片现在会零开销事件驱动持续等待，不再出现「域名白名单审批已超时，页面未加载」误过期，且跨系统休眠唤醒仍保留完整工具执行预算；仅当用户主动点击允许/拒绝、停止/取消当前轮次或关闭标签页时才会结束。",
+            "增强多标签同域名审批协同与桌面端恢复兜底：点击「永久加入白名单」时自动同步放行同一规范域名下的并发待审批请求；修复关闭标签页触发 `cancel_for_session` 时误记为用户拒绝的问题（统一标记为已取消）；并加固聊天卡片与右侧浏览器顶部审批栏在应用重启后的兜底处理，即使原任务已结束仍可正确持久化白名单规则并收口卡片状态。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated artificial expiration timeouts on browser domain allowlist approvals—removing the hardcoded 180 s deadline in `OriginApprovalGate::request_and_wait`, the 600 s wall-clock hard ceiling during human waits in `run_with_pausable_timeout` (with OS sleep/wake delta clamping), and non-pausing 180 s `delegate_task` timeouts. Domain allowlist prompts now stay alive event-driven with zero CPU/token overhead until the user responds, stops/cancels the turn, or closes the browser session.",
+            "Hardened multi-tab approval coordination and Desktop UI resolution: approving a domain with `AllowAlways` automatically resolves concurrently pending sibling approvals targeting the exact same canonical rule; `cancel_for_session` now emits `cancelled: true` (`ControlCancelled`) instead of recording a false user denial; and clicking a persisted domain approval card or top bar after an app restart cleanly persists `AllowAlways`/`AllowOnce` grants and finalizes the card state instead of failing with a raw not-found toast."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.68.3",
     "date": "2026-12-16",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.3",

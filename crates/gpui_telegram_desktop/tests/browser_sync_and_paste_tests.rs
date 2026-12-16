@@ -1036,6 +1036,55 @@ fn run_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel
             "AllowAlways must NOT persist duplicate scheme-prefixed origin rule: {:?}",
             s.preferences.browser.agent_allowed_origins
         );
+
+        // 8. Stage fallback in handle_browser_domain_approval_resolved: even if an approval card
+        //    is no longer in `pending_domain_approvals` (e.g. sibling auto-resolved or out-of-order),
+        //    receiving `DomainApprovalResolved` cleanly transitions the stage card to Completed
+        //    and persists the canonical allowlist rule.
+        s.handle_browser_domain_approval_requested(
+            Some(777),
+            "appr_3_sibling".to_string(),
+            Some("bsub_login_3".to_string()),
+            "btab_login_3".to_string(),
+            "https://accounts.google.com".to_string(),
+            "accounts.google.com".to_string(),
+            false,
+            None,
+            scx,
+        );
+        s.bot_browser.pending_domain_approvals.remove("appr_3_sibling");
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::DomainApprovalResolved {
+                approval_id: "appr_3_sibling".to_string(),
+                subagent_session_id: Some("bsub_login_3".to_string()),
+                session_id: "btab_login_3".to_string(),
+                origin: "https://accounts.google.com".to_string(),
+                host: "accounts.google.com".to_string(),
+                decision: OriginApprovalDecision::AllowAlways,
+                timed_out: false,
+                cancelled: false,
+            },
+            scx,
+        );
+        let stage_card_status = s
+            .stage
+            .read(scx)
+            .find_bot_assist_card("browser_domain_approval_appr_3_sibling")
+            .map(|c| c.status());
+        assert_eq!(
+            stage_card_status,
+            Some(bot_browser::AssistCardStatus::Completed),
+            "sibling/out-of-order DomainApprovalResolved must still finalize stage card to Completed"
+        );
+        assert!(
+            s.preferences
+                .browser
+                .agent_allowed_origins
+                .iter()
+                .any(|r| r == "accounts.google.com"),
+            "fallback DomainApprovalResolved(AllowAlways) must persist accounts.google.com: {:?}",
+            s.preferences.browser.agent_allowed_origins
+        );
     });
 
     std::process::exit(0);

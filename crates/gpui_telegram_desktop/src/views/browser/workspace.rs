@@ -1944,7 +1944,34 @@ impl BrowserWorkspace {
         let Some(host) = self.effective_local_fabushi() else {
             return Err("本地 Fabushi 代理未就绪".to_string());
         };
-        host.resolve_browser_origin_approval(&card.approval_id, resolved_decision.clone())?;
+        match host.resolve_browser_origin_approval(&card.approval_id, resolved_decision.clone()) {
+            Ok(_) => {}
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("not found")
+                    || lower.contains("already resolved")
+                    || lower.contains("was cancelled")
+                {
+                    if matches!(resolved_decision, OriginApprovalDecision::AllowOnce) {
+                        if let Some(sess) =
+                            self.session_registry.get_session(&card.browser_session_id)
+                        {
+                            sess.allow_session_origin(&card.origin);
+                        }
+                    } else if matches!(resolved_decision, OriginApprovalDecision::AllowAlways) {
+                        let canonical_rule = gpui_telegram_agent::hermes::browser_session::canonical_allow_always_rule_for(
+                            &card.origin,
+                            &card.host,
+                            card.is_loopback,
+                        );
+                        self.session_registry
+                            .allow_origin_permanently(&canonical_rule);
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        }
         self.pending_domain_approval = None;
         self.pending_domain_approval_guard = None;
         self.resolved_domain_approvals_queue

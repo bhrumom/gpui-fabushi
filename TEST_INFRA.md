@@ -6501,3 +6501,22 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+---
+
+## Fabushi v2.68.4 Browser Domain Allowlist Approval Never-Expires & UI Resolution Hardening Verification (Append-Only)
+
+- **Root Causes Eliminated & Architecture Verified**:
+  - **Eliminated Hardcoded 180 s Domain Approval Timeout (`crates/gpui_telegram_agent/src/hermes/browser_session.rs`)**: Removed the arbitrary 180 s `approval_deadline` in `OriginApprovalGate::request_and_wait` so first-visit domain allowlist prompts stay suspended purely event-driven (`tokio::sync::Notify`) with zero CPU/token overhead and pinned session protection until the user explicitly responds (`AllowOnce` / `AllowAlways` / `Deny`), cancels/stops the turn, or closes the browser session. Added `PendingOriginEntry::cancelled` so `cancel_for_session` emits `DomainApprovalResolved { timed_out: false, cancelled: true }` (`BotBrowserError::ControlCancelled`) instead of recording a false user denial. Enhanced `resolve_with_allow_always_hook` to auto-resolve concurrently pending sibling approvals targeting the exact same canonical allowlist rule when `AllowAlways` is chosen.
+  - **Eliminated Wall-Clock Ceiling Expiry During Human Waits & Sleep/Wake Jumps (`crates/gpui_telegram_agent/src/hermes/mod.rs`)**: Made `hard_ceiling` optional in `run_with_pausable_timeout` (`None` for interactive tool calls and `delegate_task`), prevented any wall-clock ceiling from firing while `human_wait_counter > 0`, clamped single-tick `active_elapsed` deltas across OS sleep/wake and human-wait exit transitions, and routed `delegate_task` through `run_with_pausable_timeout` with `engine.browser_registry().human_wait_counter()`.
+  - **Desktop Resolution Fallback & Sibling Card Finalization (`crates/gpui_telegram_desktop/src/views/{app_shell/shell_bot_browser.rs,browser/workspace.rs}`)**: Hardened `BotAssistCardAction::ResolveDomainApproval` and `BrowserWorkspace::resolve_pending_domain_approval_from_bar` so persisted/post-restart domain approval cards still persist `AllowAlways` rules / `AllowOnce` session grants and cleanly finalize card & banner state instead of failing with a raw not-found toast; added stage-card fallback lookup in `handle_browser_domain_approval_resolved` so sibling auto-resolved or out-of-order approvals never leave stale `AwaitingUser` cards.
+- **Release Gating Verification Suites (`v2.68.4`, rebased cleanly atop `v2.68.3` `9ce9c9af`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `cargo test --offline -p gpui_telegram_agent --lib -- origin_approval_gate paused_session_prepare_step test_run_with_pausable_timeout test_resolve_tool_execution_timeout --test-threads=2`: **6 / 6 PASS**.
+  - `cargo test --offline -p gpui_telegram_agent --test browser_v2_tools_tests -- --test-threads=2`: **19 / 19 PASS**.
+  - `cargo test --offline -p gpui_telegram_desktop --test browser_sync_and_paste_tests -- --test-threads=1`: **10 / 10 PASS** (including extended `test_domain_approval_never_preloads_site_queues_approvals_and_syncs_side_panel`).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop` (**PASS**) and `cargo check --offline -p gpui_telegram_server --bins` (**PASS**).
+- **Mandatory Delivery Guardrails (`v2.68.4`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).

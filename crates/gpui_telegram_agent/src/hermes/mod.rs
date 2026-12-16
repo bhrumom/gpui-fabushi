@@ -2061,6 +2061,7 @@ impl HermesStateBridge for ToolContextBridge {
                 }
             };
 
+            let human_wait_counter = engine.browser_registry().human_wait_counter();
             let outcome = tokio::select! {
                 biased;
                 _ = wait_parent_cancel => {
@@ -2069,7 +2070,12 @@ impl HermesStateBridge for ToolContextBridge {
                     handle.abort();
                     Err("Subagent task cancelled because parent turn was cancelled".to_string())
                 }
-                timed = tokio::time::timeout(Duration::from_secs(timeout_secs), &mut handle) => {
+                timed = run_with_pausable_timeout(
+                    Duration::from_secs(timeout_secs),
+                    None,
+                    Some(human_wait_counter),
+                    &mut handle,
+                ) => {
                     if ancestor_cancels.iter().any(|f| f.load(Ordering::SeqCst)) {
                         child_cancel_flag.store(true, Ordering::SeqCst);
                         engine.inner.queues.notify_cancel();
@@ -12420,10 +12426,15 @@ pub(crate) fn resolve_tool_execution_timeout(tool_name: &str) -> Option<Duration
 
 /// Runs `fut` with an active execution timeout `limit` that **pauses** while `human_wait_counter`
 /// is non-zero (e.g. while `OriginApprovalGate` or `request_structured_takeover_and_wait` is
-/// waiting on user interaction), bounded overall by `hard_ceiling` for leak safety.
+/// waiting on user interaction).
+///
+/// An optional `hard_ceiling` bounds total elapsed wait ONLY when explicitly supplied and only
+/// once `human_wait_counter == 0`; interactive browser tool calls pass `None` so domain whitelist
+/// approvals never expire while waiting on the user (explicit turn cancellation, session close,
+/// or user denial still abort immediately).
 async fn run_with_pausable_timeout<T, F>(
     limit: Duration,
-    hard_ceiling: Duration,
+    hard_ceiling: Option<Duration>,
     human_wait_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
     fut: F,
 ) -> std::result::Result<T, ()>
@@ -12433,9 +12444,12 @@ where
     let tick_ms = limit.as_millis().clamp(10, 250) as u64;
     let tick = Duration::from_millis(tick_ms);
     let started = tokio::time::Instant::now();
-    let hard_deadline = started + hard_ceiling.max(limit);
+    let hard_deadline = hard_ceiling.map(|hc| started + hc.max(limit));
     let mut active_elapsed = Duration::ZERO;
     let mut last_tick = started;
+    let mut was_waiting_on_human = human_wait_counter
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst) > 0);
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick so the loop ticks at `tick` intervals.
@@ -12452,10 +12466,16 @@ where
                 let waiting_on_human = human_wait_counter
                     .as_ref()
                     .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst) > 0);
-                if !waiting_on_human {
-                    active_elapsed = active_elapsed.saturating_add(delta);
+                if !waiting_on_human && !was_waiting_on_human {
+                    // Clamp per-tick increment so OS sleep/wake jumps cannot spuriously exhaust
+                    // the active execution budget in a single tick.
+                    active_elapsed =
+                        active_elapsed.saturating_add(delta.min(tick.saturating_mul(4)));
                 }
-                if active_elapsed >= limit || now >= hard_deadline {
+                was_waiting_on_human = waiting_on_human;
+                let hit_hard_ceiling =
+                    !waiting_on_human && hard_deadline.is_some_and(|dl| now >= dl);
+                if active_elapsed >= limit || hit_hard_ceiling {
                     return Err(());
                 }
             }
@@ -12486,11 +12506,10 @@ async fn execute_tool_call_with_timeout_guard(
         .browser_sessions
         .as_ref()
         .map(|reg| reg.human_wait_counter());
-    let hard_ceiling = limit.saturating_add(Duration::from_secs(600));
     let started = std::time::Instant::now();
     match run_with_pausable_timeout(
         limit,
-        hard_ceiling,
+        None,
         human_wait_counter,
         HermesToolExecutor::execute_call(call, ctx),
     )
@@ -13110,15 +13129,15 @@ mod tests {
         let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter_for_task = Arc::clone(&counter);
 
-        // Active execution limit is 80ms, but task spends 180ms inside a human wait (counter = 1)
-        // plus only 25ms outside -> must NOT be aborted by the 80ms execution limit!
+        // Active execution limit is 80ms with no hard wall-clock ceiling; task spends 220ms
+        // inside a human wait (counter = 1) plus 25ms outside -> must NOT be aborted!
         let res = run_with_pausable_timeout(
             Duration::from_millis(80),
-            Duration::from_secs(5),
+            None,
             Some(Arc::clone(&counter)),
             async move {
                 counter_for_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(220)).await;
                 counter_for_task.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 "completed_after_human_approval"
@@ -13127,10 +13146,29 @@ mod tests {
         .await;
         assert_eq!(res, Ok("completed_after_human_approval"));
 
+        // Even if an explicit hard_ceiling is supplied, it must NOT abort while waiting_on_human > 0.
+        let counter_for_ceiling = Arc::clone(&counter);
+        let res_ceiling = run_with_pausable_timeout(
+            Duration::from_millis(80),
+            Some(Duration::from_millis(120)),
+            Some(Arc::clone(&counter)),
+            async move {
+                counter_for_ceiling.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                counter_for_ceiling.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                "completed_past_ceiling_while_waiting_on_human"
+            },
+        )
+        .await;
+        assert_eq!(
+            res_ceiling,
+            Ok("completed_past_ceiling_while_waiting_on_human")
+        );
+
         // With human_wait_counter == 0, a hung task exceeding 60ms must still time out promptly.
         let timed_out = run_with_pausable_timeout(
             Duration::from_millis(60),
-            Duration::from_secs(5),
+            None,
             Some(counter),
             async {
                 tokio::time::sleep(Duration::from_secs(2)).await;

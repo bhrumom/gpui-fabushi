@@ -16,7 +16,7 @@ use super::wasm_runtime::{WasmSandboxLimits, validate_wasm_module};
 use crate::skills::scan_skill_content;
 use crate::workflows::DurableWorkflow;
 
-pub(super) fn verify_integrity_manifest(
+pub(super) fn parse_integrity_manifest(
     integrity_raw: &str,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BTreeMap<String, String>, PackageError> {
@@ -66,17 +66,10 @@ pub(super) fn verify_integrity_manifest(
         .filter(|p| p.as_str() != INTEGRITY_PATH && p.as_str() != SIGNATURE_PATH)
         .collect();
     for path in &expected_paths {
-        let Some(expected_hash) = declared.get(*path) else {
+        if !declared.contains_key(*path) {
             return Err(PackageError::IntegrityMismatch {
                 path: (*path).clone(),
                 reason: "archive file missing from integrity.sha256".to_string(),
-            });
-        };
-        let bytes = &files[*path];
-        if !verify_bytes_sha256_ct(bytes, expected_hash) {
-            return Err(PackageError::IntegrityMismatch {
-                path: (*path).clone(),
-                reason: "SHA-256 digest mismatch (tampered payload)".to_string(),
             });
         }
     }
@@ -85,6 +78,23 @@ pub(super) fn verify_integrity_manifest(
             return Err(PackageError::IntegrityMismatch {
                 path: path.clone(),
                 reason: "file listed in integrity.sha256 is absent from archive".to_string(),
+            });
+        }
+    }
+    Ok(declared)
+}
+
+pub(super) fn verify_integrity_manifest(
+    integrity_raw: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, String>, PackageError> {
+    let declared = parse_integrity_manifest(integrity_raw, files)?;
+    for (path, expected_hash) in &declared {
+        let bytes = &files[path];
+        if !verify_bytes_sha256_ct(bytes, expected_hash) {
+            return Err(PackageError::IntegrityMismatch {
+                path: path.clone(),
+                reason: "SHA-256 digest mismatch (tampered payload)".to_string(),
             });
         }
     }
@@ -354,15 +364,34 @@ pub(super) fn scan_verified_package_files(
     })
 }
 
+#[inline]
+fn find_ascii_ci(haystack: &[u8], start: usize, needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len().saturating_sub(start) < needle_lower.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = start;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn scan_web_html_security(
     path: &str,
     html: &str,
     manifest: &FabushiAppManifestV1,
     findings: &mut Vec<PackageSecurityFinding>,
 ) {
-    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
     for forbidden in ["file://", "chrome://", "tauri://", "electron://", "smb://"] {
-        if lower.contains(forbidden) {
+        if find_ascii_ci(bytes, 0, forbidden.as_bytes()).is_some() {
             findings.push(PackageSecurityFinding {
                 file: path.to_string(),
                 rule_id: "web.forbidden_scheme".to_string(),
@@ -371,45 +400,51 @@ fn scan_web_html_security(
             });
         }
     }
-    // Check external `<script src="...">` URLs against SSRF & manifest allow_hosts.
-    for chunk in lower.split("<script").skip(1) {
-        let Some(tag_end) = chunk.find('>') else {
-            continue;
+    // Check external `<script src="...">` URLs against SSRF & manifest allow_hosts with 0 full-HTML copy.
+    let mut cursor = 0usize;
+    while let Some(tag_pos) = find_ascii_ci(bytes, cursor, b"<script") {
+        let after_tag = tag_pos + b"<script".len();
+        let Some(rel_end) = bytes[after_tag..].iter().position(|&b| b == b'>') else {
+            break;
         };
-        let attrs = &chunk[..tag_end];
-        for marker in ["src=\"", "src='"] {
-            if let Some(idx) = attrs.find(marker) {
-                let rest = &attrs[idx + marker.len()..];
-                let quote = marker.as_bytes()[marker.len() - 1] as char;
-                if let Some(end_q) = rest.find(quote) {
-                    let src = rest[..end_q].trim();
-                    if src.starts_with("http://") || src.starts_with("https://") {
-                        if !browser_policy::is_public_http_url(src) {
+        let tag_end = after_tag + rel_end;
+        let attrs = &bytes[after_tag..tag_end];
+        for (marker, quote) in [(b"src=\"" as &[u8], b'"'), (b"src='" as &[u8], b'\'')] {
+            if let Some(idx) = find_ascii_ci(attrs, 0, marker) {
+                let val_start = after_tag + idx + marker.len();
+                if let Some(rel_q) = bytes[val_start..tag_end].iter().position(|&b| b == quote) {
+                    let src_raw = html[val_start..val_start + rel_q].trim();
+                    if src_raw.len() >= 7
+                        && (src_raw.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+                            || (src_raw.len() >= 8
+                                && src_raw.as_bytes()[..8].eq_ignore_ascii_case(b"https://")))
+                    {
+                        let src = src_raw.to_ascii_lowercase();
+                        if !browser_policy::is_public_http_url(&src) {
                             findings.push(PackageSecurityFinding {
                                 file: path.to_string(),
                                 rule_id: "web.ssrf_script_src".to_string(),
                                 blocked: true,
                                 message: format!("script src `{src}` blocked by browser_policy"),
                             });
-                        } else if let Ok(parsed) = url::Url::parse(src) {
-                            if let Some(host) = parsed.host_str() {
-                                let allowed = is_host_allowed_by_policy(host, &manifest.network);
-                                if !allowed {
-                                    findings.push(PackageSecurityFinding {
-                                        file: path.to_string(),
-                                        rule_id: "web.unlisted_script_host".to_string(),
-                                        blocked: true,
-                                        message: format!(
-                                            "external script host `{host}` not in manifest.network.allowHosts"
-                                        ),
-                                    });
-                                }
-                            }
+                        } else if let Ok(parsed) = url::Url::parse(&src)
+                            && let Some(host) = parsed.host_str()
+                            && !is_host_allowed_by_policy(host, &manifest.network)
+                        {
+                            findings.push(PackageSecurityFinding {
+                                file: path.to_string(),
+                                rule_id: "web.unlisted_script_host".to_string(),
+                                blocked: true,
+                                message: format!(
+                                    "external script host `{host}` not in manifest.network.allowHosts"
+                                ),
+                            });
                         }
                     }
                 }
             }
         }
+        cursor = tag_end + 1;
     }
 }
 

@@ -10,13 +10,14 @@ use std::time::Instant;
 pub const MAX_LIVE_POOL_SLOTS: usize = 4;
 
 /// Base stabilization window (ms) after a cold-booted active slide `N` reaches True Visual Ready
-/// before starting directional neighbor (`N + dir`) single-frame GPU prewarm. Once the neighbor
-/// renders Frame 1 it immediately self-pauses `rAF` at 0% GPU while retaining compiled VRAM state.
-pub const PREWARM_STABILIZE_DELAY_MS: u64 = 250;
+/// before starting directional neighbor (`N + dir`) single-frame GPU prewarm (`550 ms` lets heavy
+/// Three.js scenes finish lazy second-frame shader/texture warmups before sharing the GPU process).
+pub const PREWARM_STABILIZE_DELAY_MS: u64 = 550;
 
-/// Fast stabilization window (ms) when active slide `N` entered via **warm promotion** (its slot
-/// already had `warm_ready == true` at swipe time, requiring 0ms of shader compilation).
-pub const PREWARM_WARM_PROMOTION_DELAY_MS: u64 = 40;
+/// Fast stabilization window (ms) when active slide `N` entered via **warm promotion** (`220 ms`,
+/// strictly after the `195 ms` macOS `CASpringAnimation` swipe completes so background shader
+/// compilation never drops frames mid-swipe).
+pub const PREWARM_WARM_PROMOTION_DELAY_MS: u64 = 220;
 
 /// Legacy compatibility constant (retained for API stability; prewarm no longer stalls behind a
 /// 42 FPS / 2500ms gate because prewarmed neighbors self-pause after Frame 1).
@@ -60,8 +61,8 @@ pub enum NextSlotPrewarmStatus {
 }
 
 /// Returns the stabilization delay (ms) before starting directional neighbor (`N + dir`) prewarm:
-/// - [`PREWARM_WARM_PROMOTION_DELAY_MS`] (`40 ms`) when `N` entered via warm promotion (`0 ms` shader compile).
-/// - [`PREWARM_STABILIZE_DELAY_MS`] (`250 ms`) when `N` cold-booted.
+/// - [`PREWARM_WARM_PROMOTION_DELAY_MS`] (`220 ms`) when `N` entered via warm promotion (post-spring).
+/// - [`PREWARM_STABILIZE_DELAY_MS`] (`550 ms`) when `N` cold-booted.
 #[inline]
 pub const fn effective_prewarm_delay_ms(was_warm_promoted: bool) -> u64 {
     if was_warm_promoted {
@@ -72,7 +73,7 @@ pub const fn effective_prewarm_delay_ms(was_warm_promoted: bool) -> u64 {
 }
 
 /// Evaluates whether directional neighbor (`N + dir` -> `N + 2*dir`) prewarming is permitted,
-/// using the fast `40 ms` window when active slide `N` was warm-promoted vs `250 ms` on cold boot.
+/// using the `220 ms` post-spring window when `N` was warm-promoted vs `550 ms` on cold boot.
 #[inline]
 pub const fn is_fast_prewarm_eligible(
     active_warm_ready: bool,
@@ -87,8 +88,8 @@ pub const fn is_fast_prewarm_eligible(
 
 /// Evaluates whether directional neighbor (`N + dir`) prewarming is permitted on a cold-booted slide:
 /// - Never prewarms while `N` is cold or occluded.
-/// - Holds off for [`PREWARM_STABILIZE_DELAY_MS`] (250ms) so active slide `N`'s first few frames
-///   settle cleanly, then immediately prewarms `N + dir` (which halts `rAF` at 0% GPU on Frame 1).
+/// - Holds off for [`PREWARM_STABILIZE_DELAY_MS`] (`550 ms`) so active slide `N`'s initial frames
+///   settle cleanly, then prewarms `N + dir` (which halts `rAF` at 0% GPU on Frame 1).
 #[inline]
 pub const fn is_fps_gated_prewarm_eligible(
     active_warm_ready: bool,

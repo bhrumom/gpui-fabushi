@@ -118,14 +118,10 @@ async fn lookup_cached_archive(
     app_id: &str,
     version: &str,
     package_sha256: &str,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<String>)> {
     let hit = if !package_sha256.trim().is_empty() {
         cache
-            .get(SceneDiskCacheKey::new(
-                app_id,
-                version,
-                package_sha256.trim(),
-            ))
+            .get(SceneDiskCacheKey::new(app_id, version, package_sha256.trim()))
             .await
             .ok()
             .flatten()
@@ -137,7 +133,7 @@ async fn lookup_cached_archive(
             .flatten()
     };
     hit.filter(|e| !e.bytes.is_empty() && e.bytes.starts_with(b"PK\x03\x04"))
-        .map(|e| e.bytes)
+        .map(|e| (e.bytes, e.meta.verified_policy_tag))
 }
 
 fn persist_archive_to_disk_background(
@@ -147,14 +143,16 @@ fn persist_archive_to_disk_background(
     package_sha256: &str,
     bytes: Vec<u8>,
     etag: Option<String>,
+    verified_policy_tag: Option<String>,
 ) {
     let key = SceneDiskCacheKey::new(app_id, version, package_sha256);
-    cache.put_writeback(
+    cache.put_writeback_verified(
         key,
         bytes,
         etag,
         Some(FABUSHI_FAPP_MIME_TYPE.to_string()),
         None,
+        verified_policy_tag,
     );
 }
 
@@ -216,11 +214,10 @@ impl RamMountedApp {
         let mut from_disk = false;
         let mut fetched_etag: Option<String> = None;
         let raw_from_disk = match &disk_cache {
-            Some(cache) => {
-                lookup_cached_archive(cache, &self.app_id, &self.version, &self.package_sha256)
-                    .await
-                    .filter(|b| b.len() <= MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES)
-            }
+            Some(cache) => lookup_cached_archive(cache, &self.app_id, &self.version, &self.package_sha256)
+                .await
+                .filter(|(b, _)| b.len() <= MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES)
+                .map(|(b, _)| b),
             None => None,
         };
         let raw_bytes = match raw_from_disk {
@@ -252,6 +249,7 @@ impl RamMountedApp {
 
         let expected_app_id = self.app_id.clone();
         let policy = store.verification_policy();
+        let policy_tag = policy.policy_fingerprint();
         let bytes_for_cache = (!from_disk && disk_cache.is_some()).then(|| raw_bytes.clone());
         let unpacked = tokio::task::spawn_blocking(move || {
             let verified = inspect_and_verify_fapp(&raw_bytes, &policy)
@@ -317,6 +315,7 @@ impl RamMountedApp {
                 &pkg_sha,
                 archive_bytes,
                 fetched_etag,
+                Some(policy_tag),
             );
         }
         true
@@ -391,6 +390,7 @@ impl RamFappMountStore {
             return Ok(None);
         }
         let bytes_for_cache = disk_cache.is_some().then(|| archive.bytes.clone());
+        let policy_tag = policy.policy_fingerprint();
         let summary = self
             .mount_ram_fapp_bytes_async(Some(app_id.to_string()), archive.bytes, policy)
             .await?;
@@ -402,6 +402,7 @@ impl RamFappMountStore {
                 &summary.package_sha256,
                 archive_bytes,
                 archive.etag,
+                Some(policy_tag),
             );
         }
         Ok(Some(summary))
@@ -421,7 +422,7 @@ impl RamFappMountStore {
         let policy = self.verification_policy();
         let disk_cache = self.disk_cache();
         if let Some(ref cache) = disk_cache
-            && let Some(cached_bytes) = lookup_cached_archive(cache, clean_id, "", "").await
+            && let Some((cached_bytes, _)) = lookup_cached_archive(cache, clean_id, "", "").await
             && self
                 .mount_ram_fapp_bytes_async(Some(clean_id.to_string()), cached_bytes, policy.clone())
                 .await
@@ -480,17 +481,20 @@ impl RamFappMountStore {
         let archive_fetcher = req.archive_fetcher.or_else(|| self.archive_fetcher());
 
         if let Some(ref cache) = disk_cache
-            && let Some(cached_bytes) =
+            && let Some((cached_bytes, verified_tag)) =
                 lookup_cached_archive(cache, &clean_id, &clean_ver, &req.package_sha256).await
-            && let Ok(summary) = self
-                .mount_ram_fapp_bytes_async(
-                    Some(clean_id.clone()),
-                    cached_bytes,
-                    req.verification_policy.clone(),
-                )
-                .await
         {
-            return Ok(summary);
+            let expected_sha = req.package_sha256.trim();
+            let trusted_fast = expected_sha.len() == 64
+                && verified_tag.as_deref() == Some(req.verification_policy.policy_fingerprint().as_str());
+            let mounted = if trusted_fast {
+                self.mount_trusted_cached_fapp_bytes_async(Some(clean_id.clone()), cached_bytes, expected_sha.to_string(), req.verification_policy.clone()).await
+            } else {
+                self.mount_ram_fapp_bytes_async(Some(clean_id.clone()), cached_bytes, req.verification_policy.clone()).await
+            };
+            if let Ok(summary) = mounted {
+                return Ok(summary);
+            }
         }
 
         let prefer_archive =

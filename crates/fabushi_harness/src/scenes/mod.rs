@@ -14,6 +14,7 @@ pub mod disk_cache;
 mod fapp_cache;
 pub mod fapp_serve;
 mod fapp_serve_helpers;
+pub mod origin_store;
 pub mod poster_cache;
 pub mod ram_stream;
 mod ram_stream_hydrate;

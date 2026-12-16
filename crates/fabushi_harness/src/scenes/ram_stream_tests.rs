@@ -462,3 +462,123 @@ async fn hydrate_bidirectional_window_mounts_four_neighbors_and_preseeds_poster_
         b"PNG_COVER_3"
     );
 }
+
+#[tokio::test]
+async fn trusted_cached_fapp_persists_policy_tag_rejects_tamper_and_zero_alloc_sast_blocks_mixed_case() {
+    use crate::apps::package::{inspect_and_verify_fapp, unpack_trusted_cached_fapp};
+
+    let (raw_zip, policy, pkg_sha) =
+        build_signed_multi_file_fapp("io.fabushi.scene.trusted-cache", "trusted-cache", 6);
+    let other_policy = policy.clone().allow_local_dev(true);
+    assert_ne!(
+        policy.policy_fingerprint(),
+        other_policy.policy_fingerprint(),
+        "policy fingerprint must change whenever verification settings change"
+    );
+
+    // 1. Direct fast unpack verifies SHA-256 constant-time and rejects mismatch / tampering.
+    let unpacked = unpack_trusted_cached_fapp(&raw_zip, &pkg_sha).expect("trusted fast unpack");
+    assert_eq!(unpacked.manifest.id, "io.fabushi.scene.trusted-cache");
+    assert_eq!(unpacked.package_sha256, pkg_sha);
+    assert!(unpack_trusted_cached_fapp(&raw_zip, "0".repeat(64).as_str()).is_err());
+    let mut tampered = raw_zip.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    assert!(unpack_trusted_cached_fapp(&tampered, &pkg_sha).is_err());
+
+    // 2. End-to-end hydrate persists `verified_policy_tag` and fast-mounts on fresh store hit.
+    let tmp = TempDir::new().expect("tempdir");
+    let disk_cache = SceneDiskCache::new(tmp.path().join("cache"), 8 * 1024 * 1024, 32);
+    let raw_cl = raw_zip.clone();
+    let sha_cl = pkg_sha.clone();
+    let fetcher: RemoteFappArchiveFetcher = Arc::new(move |_aid, _ver| {
+        let b = raw_cl.clone();
+        let s = sha_cl.clone();
+        Box::pin(async move {
+            Ok(Some(RamFetchedFappArchive { bytes: b, sha256: Some(s), etag: None }))
+        })
+    });
+    let store1 = Arc::new(RamFappMountStore::default());
+    store1
+        .hydrate_remote_fapp(RemoteFappMountRequest {
+            app_id: "io.fabushi.scene.trusted-cache".into(),
+            version: "1.0.0".into(),
+            slug: "trusted-cache".into(),
+            package_sha256: pkg_sha.clone(),
+            file_count: Some(7),
+            archive_size_bytes: Some(raw_zip.len() as u64),
+            manifest: None,
+            interactive: None,
+            category: Some("entertainment".into()),
+            verification_policy: policy.clone(),
+            archive_fetcher: Some(fetcher),
+            stream_fetcher: None,
+            disk_cache: Some(disk_cache.clone()),
+        })
+        .await
+        .expect("initial hydrate");
+
+    let cached = disk_cache
+        .get(SceneDiskCacheKey::new("io.fabushi.scene.trusted-cache", "1.0.0", &pkg_sha))
+        .await
+        .unwrap()
+        .expect("cached entry");
+    assert_eq!(
+        cached.meta.verified_policy_tag.as_deref(),
+        Some(policy.policy_fingerprint().as_str())
+    );
+
+    let store2 = Arc::new(RamFappMountStore::default());
+    let fast_summary = store2
+        .hydrate_remote_fapp(RemoteFappMountRequest {
+            app_id: "io.fabushi.scene.trusted-cache".into(),
+            version: "1.0.0".into(),
+            slug: "trusted-cache".into(),
+            package_sha256: pkg_sha,
+            file_count: Some(7),
+            archive_size_bytes: Some(raw_zip.len() as u64),
+            manifest: None,
+            interactive: None,
+            category: Some("entertainment".into()),
+            verification_policy: policy,
+            archive_fetcher: None,
+            stream_fetcher: None,
+            disk_cache: Some(disk_cache),
+        })
+        .await
+        .expect("trusted fast disk hydrate");
+    assert_eq!(fast_summary.app_id, "io.fabushi.scene.trusted-cache");
+    assert!(store2.asset_count("io.fabushi.scene.trusted-cache") >= 7);
+
+    // 3. Zero-allocation HTML SAST scan still catches mixed-case forbidden schemes & SSRF scripts.
+    let (sk, vk) = generate_ed25519_keypair().expect("keypair");
+    let bad_policy = FappVerificationPolicy::default().with_trusted_key("sast-k1", vk);
+    let mut m = FabushiAppManifestV1::default();
+    m.id = "io.fabushi.scene.bad-html".into();
+    m.slug = "bad-html".into();
+    m.name = "Bad HTML".into();
+    m.version = "1.0.0".into();
+    m.category = "entertainment".into();
+    m.author = AppAuthorSpec { name: "Fabushi".into(), ..Default::default() };
+    m.trust_tier = AppTrustTier::Verified;
+    m.platforms = vec![AppPlatform::Desktop];
+    m.entry = AppEntrypointsSpec {
+        web_dir: Some("ui/web".into()),
+        web_index: Some("ui/web/index.html".into()),
+        ..Default::default()
+    };
+    let mut bad_builder = FappPackageBuilder::new(m).unwrap();
+    bad_builder
+        .add_file(
+            "ui/web/index.html",
+            b"<html><SCRIPT SRC=\"HTTP://127.0.0.1/evil.js\"></SCRIPT><a href=\"FiLe:///etc/passwd\">x</a></html>"
+                .to_vec(),
+        )
+        .unwrap();
+    let bad_raw = bad_builder.build_signed(&sk, "sast-k1").unwrap();
+    let err = inspect_and_verify_fapp(&bad_raw, &bad_policy).expect_err("must block mixed-case SSRF + file://");
+    let msg = err.to_string();
+    assert!(msg.contains("web.forbidden_scheme"), "missing forbidden_scheme: {msg}");
+    assert!(msg.contains("web.ssrf_script_src"), "missing ssrf_script_src: {msg}");
+}
+

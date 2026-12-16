@@ -1247,6 +1247,13 @@ impl AppShell {
     /// and merges it into `ScenesWorkspace`'s `FWorldStore` so remote compiled worlds route directly
     /// to `FWorldStageEngine` without downloading `.fapp` HTML.
     pub fn refresh_remote_fworld_manifest(&mut self, cx: &mut Context<Self>) {
+        if !self
+            .scenes_workspace
+            .as_ref()
+            .is_some_and(|sw| sw.read(cx).is_fworld_engine_enabled())
+        {
+            return;
+        }
         let base_url = self
             .client
             .http_client

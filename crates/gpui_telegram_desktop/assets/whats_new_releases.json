@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.68.2",
+    "date": "2026-12-16",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "关闭实验性原生 `.fworld` 引擎默认接管（改为显式可选开关 `FABUSHI_ENABLE_FWORLD_ENGINE=1` / `set_fworld_engine_enabled`），使 Fabushi 全部 14 座旗舰 3D 世界默认直接以 100% 原汁原味的 Three.js / WebGL2 `.fapp` 着色器、光影与后处理渲染呈现。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "新增确定性本地回环端口段（滑卡世界使用 `47301..=47316`，侧边栏与浮窗交互式 `.fapp` 使用 `47317..=47332`）与仅限本机用户可读（`0600`）的持久化 128 位 Origin 令牌（`~/.fabushi/cache/scene_runtime_origin.token`），让 `WKWebView` 跨重启持续命中 HTTP 磁盘缓存、JavaScriptCore 字节码缓存与 ANGLE/Metal 着色器缓存，大幅缩短二次启动与切卡首帧耗时。",
+            "优化 `.fapp` 安全校验与本地缓存解包管线：将 `scan_web_html_security` 升级为零堆分配 ASCII 大小写无关扫描（彻底消除整页 HTML 的 `to_ascii_lowercase` 堆拷贝），并引入绑定策略指纹的 SHA-256 快速解包通道（`unpack_trusted_cached_fapp` 与 `SceneDiskCacheMeta.verified_policy_tag`），在已验签缓存命中时跳过重复 SAST 与签名复扫。",
+            "全面提速 `.fapp` WebGL2 启动与邻域滑卡体验：在 `tour_bridge_js` 中通过 `SHIM.onFramesPainted(1)` 消除 `250–1500 ms` 人为加载完成后等待并将预处理缓存代际升级至 `fprep-v3`；在 `webgl_governor_js` 热路径中新增 `gl.__fabushiGlState` 直连挂件与 `hasScaledFbo` / `hasCoalescedCanvas` 快路径；并将邻域预热延迟错峰调整至热晋升 `220 ms` / 冷启动 `550 ms`（严格避开 `195 ms` macOS 滑卡弹簧动画窗口）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Disabled default experimental native `.fworld` engine takeover (now strictly opt-in via `FABUSHI_ENABLE_FWORLD_ENGINE=1` or `set_fworld_engine_enabled`), so all 14 flagship 3D worlds in Fabushi render by default with 100% authentic Three.js / WebGL2 `.fapp` shaders, lighting, textures, and post-processing."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Added persistent deterministic loopback origin ports (`47301..=47316` for Swipe Feed worlds and `47317..=47332` for Side-Panel / floating interactive `.fapp`s) paired with an owner-only (`0600`) persistent 128-bit origin token (`~/.fabushi/cache/scene_runtime_origin.token`), enabling `WKWebView` to retain HTTP, JavaScriptCore bytecode, and ANGLE/Metal compiled shader caches across restarts.",
+            "Eliminated full-HTML `to_ascii_lowercase` heap copies in `scan_web_html_security` with a zero-allocation ASCII case-insensitive scanner, and added policy-fingerprinted SHA-256 fast-unpack (`unpack_trusted_cached_fapp` + `verified_policy_tag` in `SceneDiskCacheMeta`) to skip redundant SAST and Ed25519 signature re-scans on verified disk cache hits.",
+            "Accelerated `.fapp` WebGL2 boot and swipe smoothness: eliminated the `250–1500 ms` artificial post-complete wait in `tour_bridge_js` via `SHIM.onFramesPainted(1)` and bumped the prepared cache epoch to `fprep-v3`; added direct `gl.__fabushiGlState` expando and `hasScaledFbo` / `hasCoalescedCanvas` fast-paths in `webgl_governor_js`; and staggered neighbor prewarming to `220 ms` (warm-promoted) / `550 ms` (cold-boot), strictly after the `195 ms` macOS swipe spring animation completes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.68.1",
     "date": "2026-12-16",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.1",

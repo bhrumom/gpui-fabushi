@@ -724,6 +724,9 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
       if (typeof rawRaf === 'function') rawRaf(function() { signalFirstFrameReady(reason); });
       else signalFirstFrameReady(reason);
     }
+    function hasPaintedCanvas() {
+      return !!(SHIM && typeof SHIM.getPaintedFrames === 'function' && SHIM.getPaintedFrames() >= 1 && document.querySelector('canvas'));
+    }
     function waitLoaderDismissThenPaint(reason) {
       if (settled || firstFrameEmitted) return;
       if (!hasVisibleLoadingOverlay()) { commitPostReadyFrame(reason); return; }
@@ -733,7 +736,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
           rawClearInterval(poll);
           commitPostReadyFrame(hasVisibleLoadingOverlay() ? 'loader_timeout' : reason);
         }
-      }, 60);
+      }, 30);
     }
     function awaitReadyThenLoader() {
       if (settled || firstFrameEmitted) return;
@@ -747,24 +750,32 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
       }
       if (sig && sig.kind === 'done') { waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live'); return; }
       if (!document.querySelector('script[type="module"]')) { waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live'); return; }
+      if (document.readyState === 'complete' && !hasVisibleLoadingOverlay() && hasPaintedCanvas()) {
+        waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live'); return;
+      }
       const modLoadingDeadline = Math.min(hardDeadline, rawNow() + 6000);
-      let completeSince = 0;
-      const modPoll = rawSetInterval(function() {
+      let completeSince = document.readyState === 'complete' ? rawNow() : 0;
+      let modPoll = 0;
+      const finishMod = function() {
+        if (settled || firstFrameEmitted) return;
+        if (modPoll) rawClearInterval(modPoll);
+        waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live');
+      };
+      if (SHIM && typeof SHIM.onFramesPainted === 'function') {
+        SHIM.onFramesPainted(1, function() {
+          if (!settled && !firstFrameEmitted && !getReadySignal() && document.readyState === 'complete' && !hasVisibleLoadingOverlay() && document.querySelector('canvas')) finishMod();
+        }, false);
+      }
+      if (settled || firstFrameEmitted) return;
+      modPoll = rawSetInterval(function() {
         if (settled || firstFrameEmitted) { rawClearInterval(modPoll); return; }
         if (getReadySignal()) { rawClearInterval(modPoll); awaitReadyThenLoader(); return; }
         const now = rawNow();
         if (document.readyState === 'complete') {
           if (completeSince === 0) completeSince = now;
-          if ((!hasVisibleLoadingOverlay() && now - completeSince >= 250) || now - completeSince >= 1500) {
-            rawClearInterval(modPoll);
-            waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live');
-            return;
-          }
-        } else if (now >= modLoadingDeadline) {
-          rawClearInterval(modPoll);
-          waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live');
-        }
-      }, 50);
+          if ((!hasVisibleLoadingOverlay() && (hasPaintedCanvas() || now - completeSince >= 150)) || now - completeSince >= 900) finishMod();
+        } else if (now >= modLoadingDeadline) finishMod();
+      }, 25);
     }
     if (typeof queueMicrotask === 'function') queueMicrotask(awaitReadyThenLoader);
     else rawSetTimeout(awaitReadyThenLoader, 0);

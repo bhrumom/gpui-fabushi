@@ -183,16 +183,20 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
   const canvasProto = typeof HTMLCanvasElement === 'function' ? HTMLCanvasElement.prototype : null;
 
   function getCtxState(gl) {
-    let st = ctxStateMap.get(gl);
+    let st = gl && gl.__fabushiGlState;
+    if (st) return st;
+    st = ctxStateMap.get(gl);
     if (!st) {
       st = {
         activeUnit: 0, boundTex2D: Object.create(null), boundRb: null,
         boundDrawFbo: null, boundReadFbo: null,
+        hasScaledFbo: false, hasCoalescedCanvas: false,
         texMeta: new WeakMap(), rbMeta: new WeakMap(), fboMeta: new WeakMap(),
         canvasTexState: new WeakMap(),
         shaders: new WeakMap(), programShaders: new WeakMap()
       };
       ctxStateMap.set(gl, st);
+      try { Object.defineProperty(gl, '__fabushiGlState', { value: st, configurable: true }); } catch (_) {}
     }
     return st;
   }
@@ -241,8 +245,10 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
   function evaluateCanvasUploadCoalesce(st, tex, src) {
     if (!tex) return false;
     if (!policy.active || !isLargeCanvasSource(src)) {
-      const prev = st.canvasTexState.get(tex);
-      if (prev) prev.skipMipmap = false;
+      if (st.hasCoalescedCanvas) {
+        const prev = st.canvasTexState.get(tex);
+        if (prev) prev.skipMipmap = false;
+      }
       return false;
     }
     let cs = st.canvasTexState.get(tex);
@@ -258,6 +264,7 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
       return false;
     }
     cs.skipMipmap = true;
+    st.hasCoalescedCanvas = true;
     stats.canvasUploadsCoalesced += 1;
     return true;
   }
@@ -270,18 +277,19 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
     }
     return fm;
   }
-  function recomputeFboMeta(fm) {
+  function recomputeFboMeta(st, fm) {
     const ref = fm.depthAttachment || (fm.colorAttachments.size > 0 ? fm.colorAttachments.values().next().value : null);
     if (!ref) { fm.origW = fm.origH = fm.actualW = fm.actualH = 0; return; }
     fm.origW = ref.meta.origW; fm.origH = ref.meta.origH;
     fm.actualW = ref.meta.actualW; fm.actualH = ref.meta.actualH;
+    if (fm.origW > 0 && fm.origH > 0 && (fm.actualW !== fm.origW || fm.actualH !== fm.origH)) {
+      st.hasScaledFbo = true;
+    }
   }
   function getFboDims(st, fbo) {
-    if (!fbo) return null;
+    if (!fbo || !st.hasScaledFbo) return null;
     const fm = st.fboMeta.get(fbo);
-    return (fm && fm.origW > 0 && fm.origH > 0 && (fm.actualW !== fm.origW || fm.actualH !== fm.origH))
-      ? { origW: fm.origW, origH: fm.origH, actualW: fm.actualW, actualH: fm.actualH }
-      : null;
+    return (fm && fm.origW > 0 && fm.origH > 0 && (fm.actualW !== fm.origW || fm.actualH !== fm.origH)) ? fm : null;
   }
   function remapRect(x, y, w, h, dims) {
     if (!dims) return null;
@@ -437,26 +445,26 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
       return true;
     }
 
-    if (nActiveTex) proto.activeTexture = function(u) { getCtxState(this).activeUnit = Math.max(0, (u - GL_TEXTURE0) | 0); return nActiveTex.call(this, u); };
-    if (nBindTex) proto.bindTexture = function(t, tex) { if (t === GL_TEXTURE_2D) { const st = getCtxState(this); st.boundTex2D[st.activeUnit] = tex || null; } return nBindTex.call(this, t, tex); };
+    if (nActiveTex) proto.activeTexture = function(u) { (this.__fabushiGlState || getCtxState(this)).activeUnit = Math.max(0, (u - GL_TEXTURE0) | 0); return nActiveTex.call(this, u); };
+    if (nBindTex) proto.bindTexture = function(t, tex) { if (t === GL_TEXTURE_2D) { const st = this.__fabushiGlState || getCtxState(this); st.boundTex2D[st.activeUnit] = tex || null; } return nBindTex.call(this, t, tex); };
     if (nDelTex) proto.deleteTexture = function(tex) {
       if (tex) {
-        const st = getCtxState(this);
+        const st = this.__fabushiGlState || getCtxState(this);
         st.texMeta.delete(tex);
-        st.canvasTexState.delete(tex);
+        if (st.hasCoalescedCanvas) st.canvasTexState.delete(tex);
       }
       return nDelTex.call(this, tex);
     };
-    if (nBindRb) proto.bindRenderbuffer = function(t, rb) { if (t === GL_RENDERBUFFER) getCtxState(this).boundRb = rb || null; return nBindRb.call(this, t, rb); };
-    if (nDelRb) proto.deleteRenderbuffer = function(rb) { if (rb) getCtxState(this).rbMeta.delete(rb); return nDelRb.call(this, rb); };
+    if (nBindRb) proto.bindRenderbuffer = function(t, rb) { if (t === GL_RENDERBUFFER) (this.__fabushiGlState || getCtxState(this)).boundRb = rb || null; return nBindRb.call(this, t, rb); };
+    if (nDelRb) proto.deleteRenderbuffer = function(rb) { if (rb) (this.__fabushiGlState || getCtxState(this)).rbMeta.delete(rb); return nDelRb.call(this, rb); };
     if (nBindFbo) proto.bindFramebuffer = function(t, fbo) {
-      const st = getCtxState(this), val = fbo || null;
+      const st = this.__fabushiGlState || getCtxState(this), val = fbo || null;
       if (t === GL_FRAMEBUFFER) { st.boundDrawFbo = val; st.boundReadFbo = val; }
       else if (t === GL_DRAW_FRAMEBUFFER) st.boundDrawFbo = val;
       else if (t === GL_READ_FRAMEBUFFER) st.boundReadFbo = val;
       return nBindFbo.call(this, t, fbo);
     };
-    if (nDelFbo) proto.deleteFramebuffer = function(fbo) { if (fbo) getCtxState(this).fboMeta.delete(fbo); return nDelFbo.call(this, fbo); };
+    if (nDelFbo) proto.deleteFramebuffer = function(fbo) { if (fbo) (this.__fabushiGlState || getCtxState(this)).fboMeta.delete(fbo); return nDelFbo.call(this, fbo); };
 
     if (nFinish && nFlush) {
       proto.finish = function() {
@@ -472,7 +480,7 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
       proto.texImage2D = function() {
         const argc = arguments.length;
         if (argc >= 6 && arguments[0] === GL_TEXTURE_2D) {
-          const st = getCtxState(this);
+          const st = this.__fabushiGlState || getCtxState(this);
           const lvl = arguments[1] | 0;
           const tex = st.boundTex2D[st.activeUnit];
           if (lvl === 0 && (argc === 6 || (argc === 9 && arguments[8] != null))) {
@@ -480,7 +488,7 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
             if (evaluateCanvasUploadCoalesce(st, tex, src)) return;
           }
           if (argc === 9 && arguments[8] == null) {
-            if (tex) { const cs = st.canvasTexState.get(tex); if (cs) cs.skipMipmap = false; }
+            if (tex && st.hasCoalescedCanvas) { const cs = st.canvasTexState.get(tex); if (cs) cs.skipMipmap = false; }
             let internalFmt = arguments[2], type = arguments[7];
             const origW = arguments[3] | 0, origH = arguments[4] | 0, border = arguments[5] | 0, fmt = arguments[6];
             const isDepth = isDepthFormat(internalFmt) || isDepthFormat(fmt);
@@ -517,7 +525,7 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
       proto.texSubImage2D = function() {
         const argc = arguments.length;
         if ((argc === 7 || argc === 9) && arguments[0] === GL_TEXTURE_2D && (arguments[1] | 0) === 0) {
-          const st = getCtxState(this);
+          const st = this.__fabushiGlState || getCtxState(this);
           const tex = st.boundTex2D[st.activeUnit];
           const src = argc === 7 ? arguments[6] : arguments[8];
           if (evaluateCanvasUploadCoalesce(st, tex, src)) return;
@@ -528,10 +536,12 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
     if (nGenMipmap) {
       proto.generateMipmap = function(target) {
         if (policy.active && target === GL_TEXTURE_2D) {
-          const st = getCtxState(this);
-          const tex = st.boundTex2D[st.activeUnit];
-          const cs = tex ? st.canvasTexState.get(tex) : null;
-          if (cs && cs.skipMipmap) return;
+          const st = this.__fabushiGlState || getCtxState(this);
+          if (st.hasCoalescedCanvas) {
+            const tex = st.boundTex2D[st.activeUnit];
+            const cs = tex ? st.canvasTexState.get(tex) : null;
+            if (cs && cs.skipMipmap) return;
+          }
         }
         return nGenMipmap.call(this, target);
       };
@@ -539,7 +549,7 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
     if (nTexStor2D) {
       proto.texStorage2D = function(target, levels, internalFmt, width, height) {
         if (target === GL_TEXTURE_2D) {
-          const st = getCtxState(this), origW = width | 0, origH = height | 0, isDepth = isDepthFormat(internalFmt);
+          const st = this.__fabushiGlState || getCtxState(this), origW = width | 0, origH = height | 0, isDepth = isDepthFormat(internalFmt);
           let effFmt = internalFmt;
           if (policy.downgradeFloatRt && !isDepth && (effFmt === GL_RGBA32F || effFmt === GL_RGB32F) && isDowngradableFloatColorRt(origW, origH)) {
             effFmt = (effFmt === GL_RGBA32F) ? GL_RGBA16F : GL_RGB16F;
@@ -560,7 +570,7 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
       };
     }
     function allocRb(gl, target, samples, internalFmt, width, height, multisample) {
-      const st = getCtxState(gl), origW = width | 0, origH = height | 0, isDepth = isDepthFormat(internalFmt);
+      const st = gl.__fabushiGlState || getCtxState(gl), origW = width | 0, origH = height | 0, isDepth = isDepthFormat(internalFmt);
       let effFmt = internalFmt;
       if (policy.downgradeFloatRt && !isDepth && (effFmt === GL_RGBA32F || effFmt === GL_RGB32F) && isDowngradableFloatColorRt(origW, origH)) {
         effFmt = (effFmt === GL_RGBA32F) ? GL_RGBA16F : GL_RGB16F;
@@ -582,7 +592,7 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
     if (nRbStorMs) proto.renderbufferStorageMultisample = function(t, s, fmt, w, h) { return allocRb(this, t, s, fmt, w, h, true); };
 
     function attachToFbo(gl, target, attachment, kind, obj) {
-      const st = getCtxState(gl), fbo = (target === GL_READ_FRAMEBUFFER) ? st.boundReadFbo : st.boundDrawFbo;
+      const st = gl.__fabushiGlState || getCtxState(gl), fbo = (target === GL_READ_FRAMEBUFFER) ? st.boundReadFbo : st.boundDrawFbo;
       if (!fbo) return;
       const fm = getOrCreateFboMeta(st, fbo);
       const meta = obj ? (kind === 'tex' ? st.texMeta.get(obj) : st.rbMeta.get(obj)) : null;
@@ -593,18 +603,20 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
         fm.depthAttachment = meta ? { kind: kind, obj: obj, meta: meta } : null;
       }
       syncClampedShadowFbo(gl, st, fm);
-      recomputeFboMeta(fm);
+      recomputeFboMeta(st, fm);
     }
     if (nFboTex2D) proto.framebufferTexture2D = function(t, a, tt, tex, lvl) { const r = nFboTex2D.call(this, t, a, tt, tex, lvl); attachToFbo(this, t, a, 'tex', tex); return r; };
     if (nFboRb) proto.framebufferRenderbuffer = function(t, a, rbt, rb) { const r = nFboRb.call(this, t, a, rbt, rb); attachToFbo(this, t, a, 'rb', rb); return r; };
 
     if (nViewport) proto.viewport = function(x, y, w, h) {
-      const st = getCtxState(this);
+      const st = this.__fabushiGlState || getCtxState(this);
+      if (!st.hasScaledFbo || !st.boundDrawFbo) return nViewport.call(this, x, y, w, h);
       const m = remapRect(x, y, w, h, getFboDims(st, st.boundDrawFbo));
       return m ? nViewport.call(this, m[0], m[1], m[2], m[3]) : nViewport.call(this, x, y, w, h);
     };
     if (nScissor) proto.scissor = function(x, y, w, h) {
-      const st = getCtxState(this);
+      const st = this.__fabushiGlState || getCtxState(this);
+      if (!st.hasScaledFbo || !st.boundDrawFbo) return nScissor.call(this, x, y, w, h);
       const m = remapRect(x, y, w, h, getFboDims(st, st.boundDrawFbo));
       return m ? nScissor.call(this, m[0], m[1], m[2], m[3]) : nScissor.call(this, x, y, w, h);
     };

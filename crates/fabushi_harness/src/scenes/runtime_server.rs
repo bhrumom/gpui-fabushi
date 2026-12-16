@@ -251,14 +251,41 @@ pub struct LocalSceneRuntimeServer {
 }
 
 impl LocalSceneRuntimeServer {
-    /// Starts a new loopback runtime server on `127.0.0.1:0` with a fresh 128-bit CSPRNG path token,
-    /// persistent L2 prepared-HTML disk cache, proactive background AOT pre-prepare hook, and
-    /// background Three.js r180 vendor decompression.
+    /// Starts an isolated ephemeral loopback server (`127.0.0.1:0` + fresh 128-bit CSPRNG token).
     pub async fn start() -> Result<Self, String> {
-        let mut token_bytes = [0u8; 16];
-        getrandom::getrandom(&mut token_bytes)
-            .map_err(|e| format!("failed to generate CSPRNG runtime token: {e}"))?;
-        let token = hex::encode(token_bytes);
+        let token = super::origin_store::generate_csprng_runtime_token()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("failed to bind loopback scene runtime server: {e}"))?;
+        Self::start_bound(listener, token).await
+    }
+
+    /// Starts with a deterministic preferred loopback port (`47301..=47316`, falling back to `:0`)
+    /// and a persistent owner-only (`0600`) 128-bit origin token so `WKWebView` retains HTTP,
+    /// JSC bytecode, and ANGLE/Metal shader caches across Desktop restarts.
+    pub async fn start_persistent() -> Result<Self, String> {
+        Self::start_persistent_with_port_base(super::origin_store::DEFAULT_SCENE_RUNTIME_PORT_START)
+            .await
+    }
+
+    /// Starts with a persistent origin token and custom preferred loopback start port.
+    pub async fn start_persistent_with_port_base(start_port: u16) -> Result<Self, String> {
+        let token = match super::origin_store::default_scene_origin_token_path() {
+            Some(path) => super::origin_store::load_or_create_persistent_origin_token(&path)?,
+            None => super::origin_store::generate_csprng_runtime_token()?,
+        };
+        let listener = super::origin_store::bind_preferred_loopback_listener(
+            start_port,
+            super::origin_store::DEFAULT_SCENE_RUNTIME_PORT_SPAN,
+        )
+        .await?;
+        Self::start_bound(listener, token).await
+    }
+
+    async fn start_bound(
+        listener: tokio::net::TcpListener,
+        token: String,
+    ) -> Result<Self, String> {
         let (events_tx, _) = broadcast::channel(256);
 
         #[cfg(not(test))]
@@ -307,9 +334,6 @@ impl LocalSceneRuntimeServer {
             .route("/s/{token}/events", post(ingest_bridge_event))
             .with_state(Arc::clone(&state));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("failed to bind loopback scene runtime server: {e}"))?;
         let addr = listener
             .local_addr()
             .map_err(|e| format!("failed to read bound loopback address: {e}"))?;

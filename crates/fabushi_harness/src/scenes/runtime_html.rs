@@ -16,7 +16,7 @@ use super::tour_bridge::{
 /// Exact 32-byte ASCII sentinel substituted for the 128-bit hex loopback token when persisting
 /// prepared HTML / rewritten JS to L2 disk cache, patched back in-place in O(K) nanoseconds.
 pub(super) const PREPARED_TOKEN_PLACEHOLDER: &str = "FABUSHITOKEN00000000000000000000";
-const PREPARED_PIPELINE_EPOCH: &str = "fprep-v2";
+const PREPARED_PIPELINE_EPOCH: &str = "fprep-v3";
 
 /// Returns the default version-salted runtime cache epoch tied to the WebGL2 Governor & shim.
 pub(super) fn default_runtime_cache_epoch() -> String {

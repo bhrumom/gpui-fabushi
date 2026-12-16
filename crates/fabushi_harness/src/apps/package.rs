@@ -22,8 +22,8 @@ use super::manifest::{
 use super::wasm_runtime::{WasmError, WasmSandboxLimits};
 use crate::skills::SkillScanReport;
 use super::package_verify::{
-    scan_verified_package_files, verify_integrity_manifest, verify_package_signature,
-    verify_raw_zip_central_directory,
+    parse_integrity_manifest, scan_verified_package_files, verify_integrity_manifest,
+    verify_package_signature, verify_raw_zip_central_directory,
 };
 pub use super::package_verify::is_host_allowed_by_policy;
 
@@ -131,6 +131,9 @@ impl Default for FappVerificationPolicy {
     }
 }
 
+/// Epoch tag bumped whenever `.fapp` static security scan rules change.
+pub const FAPP_VERIFICATION_POLICY_EPOCH: &str = "fapp-verify-v1";
+
 impl FappVerificationPolicy {
     pub fn with_trusted_key(mut self, key_id: impl Into<String>, key: VerifyingKey) -> Self {
         self.trusted_public_keys.insert(key_id.into(), key);
@@ -145,6 +148,35 @@ impl FappVerificationPolicy {
     pub fn allow_self_signed_community(mut self, allow: bool) -> Self {
         self.allow_self_signed_community = allow;
         self
+    }
+
+    /// Computes a deterministic SHA-256 fingerprint covering the active verification rules,
+    /// trusted Ed25519 keys, host API version, WASM sandbox caps, and SAST rule epoch.
+    pub fn policy_fingerprint(&self) -> String {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(FAPP_VERIFICATION_POLICY_EPOCH.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(self.host_api_version.as_bytes());
+        buf.push(0);
+        buf.push(u8::from(self.allow_unsigned_local_dev));
+        buf.push(u8::from(self.allow_self_signed_community));
+        buf.extend_from_slice(&(self.wasm_limits.max_module_bytes as u64).to_le_bytes());
+        buf.extend_from_slice(&self.wasm_limits.max_memory_pages.to_le_bytes());
+        buf.extend_from_slice(&(self.wasm_limits.max_functions as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.wasm_limits.max_exports as u64).to_le_bytes());
+        buf.extend_from_slice(&self.wasm_limits.fuel_budget.to_le_bytes());
+        buf.extend_from_slice(&(self.wasm_limits.max_call_depth as u64).to_le_bytes());
+        for mod_name in &self.wasm_limits.allowed_import_modules {
+            buf.extend_from_slice(mod_name.as_bytes());
+            buf.push(0);
+        }
+        buf.push(0xFF);
+        for (kid, key) in &self.trusted_public_keys {
+            buf.extend_from_slice(kid.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(key.as_bytes());
+        }
+        sha256_hex(&buf)
     }
 }
 
@@ -658,4 +690,61 @@ pub fn inspect_and_verify_fapp(
         security_scan,
     })
 }
+
+/// Fast-unpacks a locally cached `.fapp` archive whose exact archive SHA-256 matches
+/// `expected_package_sha256` and previously passed full [`inspect_and_verify_fapp`] under the
+/// current [`FappVerificationPolicy::policy_fingerprint`].
+///
+/// Still enforces full Trojan-ZIP Central Directory checks, zip-slip/zip-bomb extraction limits,
+/// `manifest.json` schema validation, and `integrity.sha256` completeness while skipping redundant
+/// per-file hashing, Ed25519 signature verification, and full-HTML SAST re-scanning.
+pub fn unpack_trusted_cached_fapp(
+    bytes: &[u8],
+    expected_package_sha256: &str,
+) -> Result<VerifiedFappPackage, PackageError> {
+    let expected = expected_package_sha256.trim();
+    if expected.len() != 64 || !verify_bytes_sha256_ct(bytes, expected) {
+        return Err(PackageError::IntegrityMismatch {
+            path: "archive".to_string(),
+            reason: "cached archive SHA-256 does not match expected package digest".to_string(),
+        });
+    }
+    let files = extract_safe_zip_entries(bytes)?;
+    let manifest_bytes = files
+        .get(MANIFEST_PATH)
+        .ok_or_else(|| PackageError::MissingRequiredFile {
+            path: MANIFEST_PATH.to_string(),
+        })?;
+    let manifest: FabushiAppManifestV1 = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| PackageError::InvalidManifestJson(e.to_string()))?;
+    validate_manifest(&manifest)?;
+
+    let integrity_bytes = files
+        .get(INTEGRITY_PATH)
+        .ok_or_else(|| PackageError::MissingRequiredFile {
+            path: INTEGRITY_PATH.to_string(),
+        })?;
+    let integrity_raw =
+        String::from_utf8(integrity_bytes.clone()).map_err(|_| PackageError::IntegrityMismatch {
+            path: INTEGRITY_PATH.to_string(),
+            reason: "integrity.sha256 is not valid UTF-8".to_string(),
+        })?;
+    let file_hashes = parse_integrity_manifest(&integrity_raw, &files)?;
+
+    Ok(VerifiedFappPackage {
+        manifest,
+        package_sha256: expected.to_ascii_lowercase(),
+        integrity_sha256_raw: integrity_raw,
+        file_hashes,
+        files,
+        signature: None,
+        verified_key_id: None,
+        security_scan: PackageSecurityReport {
+            passed: true,
+            findings: Vec::new(),
+            scanned_skills: BTreeMap::new(),
+        },
+    })
+}
+
 

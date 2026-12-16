@@ -374,16 +374,29 @@ impl DesktopFappHost {
         if let Some(existing) = self.interactive_runtime_server.lock().clone() {
             return Ok(existing);
         }
+        let start_server = || async {
+            #[cfg(test)]
+            {
+                LocalSceneRuntimeServer::start().await
+            }
+            #[cfg(not(test))]
+            {
+                LocalSceneRuntimeServer::start_persistent_with_port_base(
+                    fabushi_harness::scenes::origin_store::DEFAULT_INTERACTIVE_FAPP_PORT_START,
+                )
+                .await
+            }
+        };
         let started = if tokio::runtime::Handle::try_current().is_ok() {
             std::thread::scope(|s| {
-                s.spawn(|| fapp_tokio_runtime().block_on(LocalSceneRuntimeServer::start()))
+                s.spawn(|| fapp_tokio_runtime().block_on(start_server()))
                     .join()
                     .map_err(|_| {
                         "failed joining interactive loopback server startup thread".to_string()
                     })?
             })?
         } else {
-            fapp_tokio_runtime().block_on(LocalSceneRuntimeServer::start())?
+            fapp_tokio_runtime().block_on(start_server())?
         };
         started.set_fapp_host(self.installer_arc(), Some(self.rpc_handler()));
         let server_arc = Arc::new(started);

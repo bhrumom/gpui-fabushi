@@ -82,6 +82,8 @@ pub struct SceneDiskCacheMeta {
     pub content_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_policy_tag: Option<String>,
     pub size_bytes: u64,
     pub last_accessed_ms: u64,
 }
@@ -198,6 +200,16 @@ impl SceneDiskCache {
         &self, key: SceneDiskCacheKey, bytes: Vec<u8>, etag: Option<String>,
         content_type: Option<String>, rel_path: Option<String>,
     ) {
+        self.put_writeback_verified(key, bytes, etag, content_type, rel_path, None);
+    }
+
+    /// Like [`Self::put_writeback`], additionally persisting a deterministic `verified_policy_tag`
+    /// so subsequent restarts can fast-unpack SHA-256-matched archives without redundant SAST scans.
+    pub fn put_writeback_verified(
+        &self, key: SceneDiskCacheKey, bytes: Vec<u8>, etag: Option<String>,
+        content_type: Option<String>, rel_path: Option<String>,
+        verified_policy_tag: Option<String>,
+    ) {
         if key.app_id.trim().is_empty() || key.version.trim().is_empty()
             || bytes.is_empty() || bytes.len() > MAX_SCENE_DISK_CACHE_ENTRY_BYTES
             || bytes.len() as u64 > self.inner.max_bytes
@@ -206,12 +218,14 @@ impl SceneDiskCache {
         }
         let storage_hash = key.storage_hash();
         let access_ms = self.next_access_ms();
+        let clean_tag = verified_policy_tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let meta = SceneDiskCacheMeta {
             app_id: key.app_id.clone(), version: key.version.clone(), validator: key.validator.clone(),
             sha256: ring_sha256_hex(&bytes),
             etag: etag.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             content_type: content_type.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             rel_path: rel_path.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            verified_policy_tag: clean_tag.clone(),
             size_bytes: bytes.len() as u64, last_accessed_ms: access_ms,
         };
         let shared = Arc::new(bytes);
@@ -222,11 +236,11 @@ impl SceneDiskCache {
         let this = self.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = this.put_sync(&key, &shared, etag, content_type, rel_path);
+                let _ = this.put_sync_inner(&key, &shared, etag, content_type, rel_path, clean_tag);
                 this.clear_pending_if_matching(&storage_hash, access_ms);
             });
         } else {
-            let _ = this.put_sync(&key, &shared, etag, content_type, rel_path);
+            let _ = this.put_sync_inner(&key, &shared, etag, content_type, rel_path, clean_tag);
             this.clear_pending_if_matching(&storage_hash, access_ms);
         }
     }
@@ -409,6 +423,14 @@ impl SceneDiskCache {
         &self, key: &SceneDiskCacheKey, bytes: &[u8], etag: Option<String>,
         content_type: Option<String>, rel_path: Option<String>,
     ) -> Result<SceneDiskCacheMeta, String> {
+        self.put_sync_inner(key, bytes, etag, content_type, rel_path, None)
+    }
+
+    fn put_sync_inner(
+        &self, key: &SceneDiskCacheKey, bytes: &[u8], etag: Option<String>,
+        content_type: Option<String>, rel_path: Option<String>,
+        verified_policy_tag: Option<String>,
+    ) -> Result<SceneDiskCacheMeta, String> {
         if key.app_id.trim().is_empty() || key.version.trim().is_empty() {
             return Err("scene disk cache key requires non-empty app_id and version".to_string());
         }
@@ -432,6 +454,7 @@ impl SceneDiskCache {
             etag: etag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             content_type: content_type.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             rel_path: rel_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            verified_policy_tag: verified_policy_tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             size_bytes, last_accessed_ms: self.next_access_ms(),
         };
         let (snapshot, evicted) = {

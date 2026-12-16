@@ -487,6 +487,7 @@ pub struct ScenesWorkspace {
     cef_surface: Option<Entity<CefEngineSurface>>,
     #[cfg(not(target_os = "macos"))]
     cef_pool: LiveStagePool<u64>,
+    fworld_engine_enabled: bool,
     fworld_engine: FWorldStageEngine,
     fworld_loading_slugs: HashSet<String>,
     fworld_fetching_slugs: HashSet<String>,
@@ -497,6 +498,17 @@ pub struct ScenesWorkspace {
     fworld_stage_size_px: (u32, u32),
     fworld_dragging: bool,
     fworld_last_mouse_pos: Option<Point<Pixels>>,
+}
+
+fn default_fworld_engine_enabled() -> bool {
+    std::env::var("FABUSHI_ENABLE_FWORLD_ENGINE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 impl Drop for ScenesWorkspace {
@@ -615,6 +627,7 @@ impl ScenesWorkspace {
             cef_surface: None,
             #[cfg(not(target_os = "macos"))]
             cef_pool: LiveStagePool::new(MAX_LIVE_POOL_SLOTS),
+            fworld_engine_enabled: default_fworld_engine_enabled(),
             fworld_engine: FWorldStageEngine::new(fworld_store),
             fworld_loading_slugs: HashSet::new(),
             fworld_fetching_slugs: HashSet::new(),
@@ -728,6 +741,10 @@ impl ScenesWorkspace {
     #[inline]
     fn can_start_neighbor_prewarm(&self) -> bool {
         if self.prewarm_ready_for_gen != Some(self.prewarm_generation) {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if self.swipe_anim_until.is_some_and(|until| Instant::now() < until) {
             return false;
         }
         let elapsed_ms = self
@@ -887,8 +904,34 @@ impl ScenesWorkspace {
         self.fworld_engine.store().clone()
     }
 
-    /// Resolves a verified `.fworld` slug for `item` unless a prior remote download failed for it.
+    /// Returns whether experimental native `.fworld` engine takeover is enabled.
+    /// Defaults to `false` so all 3D worlds render with 100% authentic Three.js/WebGL2 `.fapp`
+    /// shaders, lighting, textures, and post-processing.
+    pub fn is_fworld_engine_enabled(&self) -> bool {
+        self.fworld_engine_enabled
+    }
+
+    /// Explicitly enables or disables native `.fworld` takeover at runtime.
+    pub fn set_fworld_engine_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.fworld_engine_enabled == enabled {
+            return;
+        }
+        self.fworld_engine_enabled = enabled;
+        if !enabled {
+            self.deactivate_fworld_stage();
+            self.fworld_loading_slugs.clear();
+            self.fworld_fetching_slugs.clear();
+        }
+        self.sync_active_stage(cx);
+        cx.notify();
+    }
+
+    /// Resolves a verified `.fworld` slug for `item` when native `.fworld` takeover is explicitly
+    /// enabled and no prior remote download failed for it.
     pub fn resolve_fworld_slug_for_item(&self, item: &ImmersiveFeedItem) -> Option<String> {
+        if !self.fworld_engine_enabled {
+            return None;
+        }
         if let Some(scene) = item.code_scene()
             && self.state.playback_mode == CodeScenePlaybackMode::Video
             && scene.video_url.is_some()
@@ -942,8 +985,10 @@ impl ScenesWorkspace {
             .store()
             .register_remote_manifest(manifest);
         self.fworld_failed_slugs.clear();
-        self.sync_active_stage(cx);
-        cx.notify();
+        if self.fworld_engine_enabled {
+            self.sync_active_stage(cx);
+            cx.notify();
+        }
     }
 
     /// Receives a decoded `Arc<OwnedFWorld>` (from off-thread local read or cloud `/worlds/{slug}`),
@@ -959,6 +1004,9 @@ impl ScenesWorkspace {
         self.fworld_loading_slugs.remove(&clean);
         self.fworld_fetching_slugs.remove(&clean);
         self.fworld_failed_slugs.remove(&clean);
+        if !self.fworld_engine_enabled {
+            return;
+        }
         if self.active_fworld_slug().as_deref() == Some(clean.as_str()) {
             self.activate_loaded_fworld(&clean, world, cx);
         } else if !prefetch_only {
@@ -1121,6 +1169,9 @@ impl ScenesWorkspace {
     /// RAM LRU (`0` GPU FBO bytes) for `< 8 ms` slide switches — streaming missing remote worlds
     /// into `~/.fabushi/cache/fworlds/` in the background.
     fn schedule_fworld_neighbor_preloads(&mut self, cx: &mut Context<Self>) {
+        if !self.fworld_engine_enabled {
+            return;
+        }
         let store = self.fworld_engine.store().clone();
         let window_slugs =
             self.state
@@ -2219,7 +2270,11 @@ impl ScenesWorkspace {
         self.runtime_server_starting = true;
         let handle = resolve_browser_tokio_handle(None);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let started = handle.spawn(LocalSceneRuntimeServer::start()).await;
+            let started = if is_headless_test_env() {
+                handle.spawn(LocalSceneRuntimeServer::start()).await
+            } else {
+                handle.spawn(LocalSceneRuntimeServer::start_persistent()).await
+            };
             let Ok(Ok(server)) = started else {
                 let err_msg = match started {
                     Ok(Err(e)) => e,
@@ -3260,11 +3315,14 @@ impl ScenesWorkspace {
         if budget == 0 {
             return;
         }
-        let store = self.fworld_engine.store().clone();
-        for (next_app_id, next_ver, next_dl, _) in
+        let prefetch_candidates = if self.fworld_engine_enabled {
+            let store = self.fworld_engine.store().clone();
             self.state
                 .next_prefetch_plugins_skipping_fworld(budget, &store, &self.fworld_failed_slugs)
-        {
+        } else {
+            self.state.next_prefetch_plugins(budget)
+        };
+        for (next_app_id, next_ver, next_dl, _) in prefetch_candidates {
             if self
                 .state
                 .downloading_plugin_ids
@@ -3839,10 +3897,11 @@ impl ScenesWorkspace {
         self.loaded_stage_url.clear();
         self.pending_focus_claim = true;
 
-        if let Some(raw_slug) = self
-            .state
-            .active_item()
-            .and_then(|it| it.resolve_fworld_slug(self.fworld_engine.store()))
+        if self.fworld_engine_enabled
+            && let Some(raw_slug) = self
+                .state
+                .active_item()
+                .and_then(|it| it.resolve_fworld_slug(self.fworld_engine.store()))
         {
             self.fworld_failed_slugs.remove(&raw_slug);
             self.fworld_loading_slugs.remove(&raw_slug);

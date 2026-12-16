@@ -16,7 +16,10 @@ use parking_lot::{Mutex, RwLock};
 use crate::apps::infer_mime_type;
 use crate::apps::interactive_spec::InteractivePluginSpec;
 use crate::apps::manifest::{FabushiAppManifestV1, is_valid_app_id, validate_safe_archive_rel_path};
-use crate::apps::package::{FappVerificationPolicy, inspect_and_verify_fapp, sha256_hex};
+use crate::apps::package::{
+    FappVerificationPolicy, VerifiedFappPackage, inspect_and_verify_fapp, sha256_hex,
+    unpack_trusted_cached_fapp,
+};
 
 use super::disk_cache::{SceneDiskCache, SceneDiskCacheKey};
 use super::fapp_serve_helpers::{
@@ -461,16 +464,11 @@ impl RamFappMountStore {
         Ok(summary)
     }
 
-    /// Verifies a `.fapp` archive (Ed25519 signature + SHA-256 + manifest + zip-slip/zip-bomb)
-    /// and unpacks all files directly into RAM.
-    pub fn mount_ram_fapp_bytes_with_policy(
+    fn mount_verified_fapp_package(
         &self,
         expected_app_id: Option<&str>,
-        raw_fapp_bytes: &[u8],
-        policy: &FappVerificationPolicy,
+        verified: VerifiedFappPackage,
     ) -> Result<RamMountedAppSummary, String> {
-        let verified = inspect_and_verify_fapp(raw_fapp_bytes, policy)
-            .map_err(|e| format!("ram fapp verification failed: {e}"))?;
         if let Some(expected) = expected_app_id.map(str::trim).filter(|s| !s.is_empty())
             && !verified.manifest.id.eq_ignore_ascii_case(expected)
         {
@@ -520,6 +518,19 @@ impl RamFappMountStore {
         Ok(summary)
     }
 
+    /// Verifies a `.fapp` archive (Ed25519 signature + SHA-256 + manifest + zip-slip/zip-bomb)
+    /// and unpacks all files directly into RAM.
+    pub fn mount_ram_fapp_bytes_with_policy(
+        &self,
+        expected_app_id: Option<&str>,
+        raw_fapp_bytes: &[u8],
+        policy: &FappVerificationPolicy,
+    ) -> Result<RamMountedAppSummary, String> {
+        let verified = inspect_and_verify_fapp(raw_fapp_bytes, policy)
+            .map_err(|e| format!("ram fapp verification failed: {e}"))?;
+        self.mount_verified_fapp_package(expected_app_id, verified)
+    }
+
     /// Non-blocking async variant offloading `.fapp` ZIP verification & unpacking to `spawn_blocking`.
     pub async fn mount_ram_fapp_bytes_async(
         self: &Arc<Self>,
@@ -533,6 +544,29 @@ impl RamFappMountStore {
         })
         .await
         .map_err(|e| format!("ram fapp mount join error: {e}"))?
+    }
+
+    /// Fast-path async mount for SHA-256-matched persistent disk cache hits that already passed
+    /// full verification under the exact same [`FappVerificationPolicy::policy_fingerprint`].
+    /// Falls back transparently to full [`inspect_and_verify_fapp`] on any mismatch or error.
+    pub async fn mount_trusted_cached_fapp_bytes_async(
+        self: &Arc<Self>,
+        expected_app_id: Option<String>,
+        raw_fapp_bytes: Vec<u8>,
+        expected_package_sha256: String,
+        fallback_policy: FappVerificationPolicy,
+    ) -> Result<RamMountedAppSummary, String> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let verified = match unpack_trusted_cached_fapp(&raw_fapp_bytes, &expected_package_sha256) {
+                Ok(pkg) => pkg,
+                Err(_) => inspect_and_verify_fapp(&raw_fapp_bytes, &fallback_policy)
+                    .map_err(|e| format!("ram fapp verification failed: {e}"))?,
+            };
+            store.mount_verified_fapp_package(expected_app_id.as_deref(), verified)
+        })
+        .await
+        .map_err(|e| format!("ram fapp trusted mount join error: {e}"))?
     }
 
     /// Convenience wrapper using default community-compatible verification policy.

@@ -636,6 +636,21 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
       }}
     }}
 
+    const isHiddenBlobUploadProbe = (video, meta) => {{
+      if (!meta || !/^blob:/i.test(meta.src || "")) return false
+      try {{
+        const rect = video.getBoundingClientRect ? video.getBoundingClientRect() : null
+        if (!rect || rect.width < 90 || rect.height < 54) return true
+        if (typeof globalThis.getComputedStyle === "function") {{
+          const cs = globalThis.getComputedStyle(video)
+          if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) {{
+            return true
+          }}
+        }}
+      }} catch (_) {{}}
+      return false
+    }}
+
     const markUnsupportedVideo = (video, forced) => {{
       if (!video || video.tagName !== "VIDEO" || !video.isConnected) return
       if (video.videoWidth > 0 && video.readyState >= 2) {{
@@ -643,6 +658,7 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
         return
       }}
       const meta = extractVideoMeta(video)
+      if (!forced && isHiddenBlobUploadProbe(video, meta)) return
       const errCode = video.error ? video.error.code : 0
       const unsupported =
         forced ||
@@ -1344,6 +1360,7 @@ mod tests {
         assert!(script.contains("contribution\\.usercontent\\.google\\.com"));
         assert!(script.contains("has_dirty_editable: detectDirtyEditable()"));
         assert!(script.contains("depth > 10"));
+        assert!(script.contains("isHiddenBlobUploadProbe"));
     }
 
     #[test]

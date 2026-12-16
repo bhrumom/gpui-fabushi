@@ -1259,11 +1259,26 @@ async fn cef_engine_sandbox_isolates_downloads_blocks_executables_and_routes_upl
     assert_eq!(captured[0].0, isolated_tab_id);
     assert_eq!(captured[0].1, 314);
     assert!(captured[0].3, "CEF staging marker and staged file must exist during UploadFiles");
-    // Staged file must be cleaned up immediately after UploadFiles finishes!
+    // Committed staged file must remain readable after DOM.setFileInputFiles returns so Chromium
+    // and page JS can stream the file asynchronously, and preserve the exact original filename.
+    for staged_path in &captured[0].2 {
+        let p = Path::new(staged_path);
+        assert_eq!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("contract.pdf"),
+            "staged CEF upload path {staged_path} must preserve original filename"
+        );
+        assert!(
+            p.is_file(),
+            "committed CEF upload file {staged_path} must stay readable while page uploads asynchronously"
+        );
+    }
+
+    host.close_tab(isolated_tab_id);
     for staged_path in &captured[0].2 {
         assert!(
             !Path::new(staged_path).exists(),
-            "staged CEF upload file {staged_path} must be cleaned up after completion"
+            "staged CEF upload file {staged_path} must be cleaned up when tab closes"
         );
     }
 
@@ -3846,3 +3861,264 @@ async fn sec05_click_assist_blocks_toctou_origin_drift_rechecks_post_click_and_p
         "expired terminal cards must be pruned"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cef_upload_retains_staged_file_preserves_filename_allows_large_disk_video_and_wipes_on_origin_change() {
+    use bot_browser::engine::host::CefEngineHost;
+    use bot_browser::engine::protocol::{ContextKind, CursorKind, EngineMsg, HostMsg, TabSnapshot};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    // 0. TakeoverReason::UserAssist roundtrip & machine code
+    let assist = TakeoverReason::UserAssist {
+        origin: "https://mp.weixin.qq.com".to_string(),
+        description: "Please verify upload settings".to_string(),
+    };
+    assert_eq!(assist.code(), "USER_ASSIST_REQUIRED");
+    assert_eq!(assist.origin(), "https://mp.weixin.qq.com");
+    let assist_json = serde_json::to_string(&assist).unwrap();
+    assert_eq!(
+        serde_json::from_str::<TakeoverReason>(&assist_json).unwrap(),
+        assist
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("mock_cef_upload_lifecycle.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let captured_files: Arc<parking_lot::Mutex<Vec<String>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_files);
+
+    let server_thread = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().expect("clone socket");
+        let mut reader = BufReader::new(stream);
+        let mut send_engine = |msg: EngineMsg| {
+            let line = serde_json::to_string(&msg).unwrap();
+            let _ = writeln!(writer, "{line}");
+            let _ = writer.flush();
+        };
+        let mut doc_seq = 1u64;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Ok(host_msg) = serde_json::from_str::<HostMsg>(line.trim()) {
+                match host_msg {
+                    HostMsg::Hello { .. } => {
+                        send_engine(EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: 88888,
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: false,
+                            permission_sync: false,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: true,
+                            passkeys: false,
+                            trace_isolation: false,
+                            menu_extras: false,
+                            tab_lifecycle: true,
+                            tab_hibernation: false,
+                            host_clipboard: false,
+                            x11_clipboard: false,
+                            fingerprint_profiles: true,
+                            host_file_dialogs: true,
+                        });
+                    }
+                    HostMsg::OpenTab { tab_id, url, .. } => {
+                        send_engine(EngineMsg::TabUpdate {
+                            tab: TabSnapshot {
+                                tab_id,
+                                url,
+                                title: "WeChat MP".to_string(),
+                                loading: false,
+                                audible: false,
+                                can_go_back: false,
+                                can_go_forward: false,
+                                zoom: 1.0,
+                                cursor: CursorKind::Default,
+                                load_error: None,
+                                favicon: None,
+                                context: ContextKind::Default,
+                                preview: None,
+                                agent_driven: true,
+                                document: doc_seq,
+                            },
+                        });
+                    }
+                    HostMsg::Navigate { tab_id, url } => {
+                        doc_seq += 1;
+                        send_engine(EngineMsg::TabUpdate {
+                            tab: TabSnapshot {
+                                tab_id,
+                                url,
+                                title: "Navigated".to_string(),
+                                loading: false,
+                                audible: false,
+                                can_go_back: true,
+                                can_go_forward: false,
+                                zoom: 1.0,
+                                cursor: CursorKind::Default,
+                                load_error: None,
+                                favicon: None,
+                                context: ContextKind::Default,
+                                preview: None,
+                                agent_driven: true,
+                                document: doc_seq,
+                            },
+                        });
+                    }
+                    HostMsg::UploadFiles {
+                        tab_id,
+                        request_id,
+                        backend_node_id,
+                        files,
+                        ..
+                    } => {
+                        captured_srv.lock().extend(files.clone());
+                        let fail_rpc = backend_node_id == 999;
+                        send_engine(EngineMsg::CdpResponse {
+                            tab_id,
+                            request_id,
+                            ok: !fail_rpc,
+                            result: if fail_rpc {
+                                serde_json::json!({ "message": "DOM node missing" })
+                            } else {
+                                serde_json::json!({ "ok": true })
+                            },
+                        });
+                    }
+                    HostMsg::Shutdown => break,
+                    _ => {}
+                }
+            }
+            line.clear();
+        }
+    });
+
+    let host = Arc::new(CefEngineHost::new(tmp.path()));
+    host.connect_to_existing_socket(&sock_path)
+        .expect("connect mock CEF socket");
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !host.status().is_ready() && std::time::Instant::now() < ready_deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(host.status().is_ready());
+
+    let tab_id = host.open_tab("https://mp.weixin.qq.com/cgi-bin/appmsg", false, true);
+    let init_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while host.tab(tab_id).map(|t| t.document).unwrap_or(0) < 1
+        && std::time::Instant::now() < init_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let sandbox = Arc::new(SessionSandbox::new(tmp.path(), "sess-cef-video-upload").unwrap());
+    sandbox
+        .on_origin_changed("https://mp.weixin.qq.com")
+        .unwrap();
+    host.bind_tab_sandbox(tab_id, Arc::clone(&sandbox));
+
+    // 1. Stage a >25 MiB (32 MiB) video file from disk via `stage_upload_from_path`: must succeed!
+    let src_video = tmp.path().join("what_is_karma.mp4");
+    {
+        let f = std::fs::File::create(&src_video).expect("create 32 MiB sparse mp4");
+        f.set_len(32 * 1024 * 1024).expect("set 32 MiB len");
+    }
+    let staged_in_sandbox = sandbox
+        .stage_upload_from_path(&src_video, None)
+        .expect("32 MiB disk-streamed video must pass 2 GiB browser upload policy");
+    assert_eq!(
+        std::fs::metadata(&staged_in_sandbox).unwrap().len(),
+        32 * 1024 * 1024
+    );
+
+    // 2. Call upload_files_async -> RPC succeeds, original filename is preserved (NO `req*_0_` prefix),
+    //    AND the staged file REMAINS READABLE on disk after upload_files_async returns so async JS upload succeeds!
+    host.upload_files_async(
+        tab_id,
+        42,
+        std::slice::from_ref(&staged_in_sandbox),
+        None,
+        None,
+    )
+    .await
+    .expect("upload_files_async must succeed");
+
+    let sent = captured_files.lock().clone();
+    assert_eq!(sent.len(), 1);
+    let sent_path = PathBuf::from(&sent[0]);
+    assert_eq!(
+        sent_path.file_name().and_then(|n| n.to_str()),
+        Some("what_is_karma.mp4"),
+        "CEF staged upload must preserve original filename without req prefix, got: {}",
+        sent_path.display()
+    );
+    assert!(
+        sent_path.is_file(),
+        "committed CEF staged file must stay readable on disk after DOM.setFileInputFiles returns"
+    );
+    assert_eq!(
+        std::fs::metadata(&sent_path).unwrap().len(),
+        32 * 1024 * 1024
+    );
+
+    // 3. Failed RPC (backend_node_id == 999) rolls back ONLY the failed req dir immediately,
+    //    while keeping the previously committed upload intact on the same origin.
+    captured_files.lock().clear();
+    assert!(
+        host.upload_files_async(
+            tab_id,
+            999,
+            std::slice::from_ref(&staged_in_sandbox),
+            None,
+            None,
+        )
+        .await
+        .is_err()
+    );
+    let failed_sent = captured_files.lock().clone();
+    assert_eq!(failed_sent.len(), 1);
+    assert!(
+        !Path::new(&failed_sent[0]).exists(),
+        "failed UploadFiles RPC must immediately roll back its staged file"
+    );
+    assert!(
+        sent_path.is_file(),
+        "earlier committed upload on same origin must remain intact"
+    );
+
+    // 4. Cross-origin navigation MUST immediately wipe both sandbox uploads/ and CEF staged files!
+    host.navigate(tab_id, "https://other.example.com/landing", false)
+        .expect("navigate cross-origin");
+    let nav_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while host.tab(tab_id).map(|t| t.document).unwrap_or(0) < 2
+        && std::time::Instant::now() < nav_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !sent_path.exists(),
+        "cross-origin navigation must wipe committed CEF staged upload file"
+    );
+    assert!(
+        sandbox.list_uploads().unwrap().is_empty(),
+        "cross-origin navigation must wipe SessionSandbox uploads/"
+    );
+
+    host.shutdown();
+    let _ = server_thread.join();
+}
+

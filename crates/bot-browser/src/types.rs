@@ -182,8 +182,14 @@ pub enum TakeoverReason {
         origin: String,
         signal: String,
     },
-    /// Other high-sensitivity or irreversible action requiring explicit user action.
+    /// Other high-sensitivity or irreversible action requiring explicit user confirmation.
     SensitiveAction {
+        origin: String,
+        description: String,
+    },
+    /// Routine agent-initiated handoff requesting the user's assistance on the page (distinct from
+    /// high-risk sensitive action gates or permission denials).
+    UserAssist {
         origin: String,
         description: String,
     },
@@ -219,6 +225,7 @@ impl TakeoverReason {
             Self::Payment { .. } => "PAYMENT_REQUIRED",
             Self::Captcha { .. } => "CAPTCHA_CHALLENGE",
             Self::SensitiveAction { .. } => "SENSITIVE_ACTION_REQUIRED",
+            Self::UserAssist { .. } => "USER_ASSIST_REQUIRED",
         }
     }
 
@@ -229,7 +236,8 @@ impl TakeoverReason {
             | Self::Login { origin, .. }
             | Self::Payment { origin, .. }
             | Self::Captcha { origin, .. }
-            | Self::SensitiveAction { origin, .. } => origin.as_str(),
+            | Self::SensitiveAction { origin, .. }
+            | Self::UserAssist { origin, .. } => origin.as_str(),
         }
     }
 }

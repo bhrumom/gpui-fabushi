@@ -232,7 +232,8 @@ impl BrowserHostFacts {
                     | TakeoverReason::Captcha { signal, .. } => {
                         format!("signal={}", sanitize_fact_line(signal))
                     }
-                    TakeoverReason::SensitiveAction { description, .. } => {
+                    TakeoverReason::SensitiveAction { description, .. }
+                    | TakeoverReason::UserAssist { description, .. } => {
                         format!("description={}", sanitize_fact_line(description))
                     }
                 };

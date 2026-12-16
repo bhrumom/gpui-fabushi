@@ -149,6 +149,8 @@ impl CefRuntime {
         if let Some(global) = cef::request_context_get_global_context() {
             crate::preview::handler::ban_file_scheme(&global);
         }
+        // Reap any staged upload leftovers from a prior crashed engine process before tabs open.
+        crate::agent::remove_owned_uploads(&profile.root);
 
         Self {
             profile,

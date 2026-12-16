@@ -405,7 +405,23 @@ fn test_takeover_js_dialog_and_permission_banner_formatting() {
     };
     let sens_zh = format_takeover_overlay_banner(&sensitive, true);
     assert_eq!(sens_zh.code, "SENSITIVE_ACTION_REQUIRED");
+    assert_eq!(sens_zh.badge, "敏感操作确认");
     assert!(sens_zh.explanation.contains("Delete production IAM key"));
+
+    let assist = TakeoverReason::UserAssist {
+        origin: "https://mp.weixin.qq.com".to_string(),
+        description: "请核对封面后点击继续".to_string(),
+    };
+    let assist_zh = format_takeover_overlay_banner(&assist, true);
+    assert_eq!(assist_zh.code, "USER_ASSIST_REQUIRED");
+    assert_eq!(assist_zh.badge, "助手请求协助");
+    assert_eq!(assist_zh.accent_rgb, 0x3B82F6);
+    assert!(assist_zh.title.contains("mp.weixin.qq.com"));
+    assert!(!assist_zh.title.contains("敏感操作"));
+    assert!(assist_zh.explanation.contains("请核对封面后点击继续"));
+    let assist_en = format_takeover_overlay_banner(&assist, false);
+    assert_eq!(assist_en.badge, "Assistant Handoff");
+    assert!(assist_en.title.contains("mp.weixin.qq.com"));
 
     let manual = format_manual_takeover_banner("竞品调研", true);
     assert_eq!(manual.code, "USER_TAKEOVER");

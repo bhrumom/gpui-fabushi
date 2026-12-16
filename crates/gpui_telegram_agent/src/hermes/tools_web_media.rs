@@ -2500,6 +2500,12 @@ fn format_protected_page_advisory_notice(reason: &TakeoverReason) -> String {
         } => format!(
             "[Host notice: SENSITIVE_ACTION detected on {origin} ({description}). Read-only inspection succeeded; call browser_request_takeover before performing sensitive actions.]"
         ),
+        TakeoverReason::UserAssist {
+            origin,
+            description,
+        } => format!(
+            "[Host notice: USER_ASSIST requested on {origin} ({description}).]"
+        ),
         TakeoverReason::DomainApproval { origin, host, .. } => {
             format!("[Host notice: DOMAIN_APPROVAL noted for {host} ({origin}).]")
         }
@@ -2550,6 +2556,10 @@ async fn execute_protected_page_takeover(
             origin,
             description,
         } => format!("SENSITIVE_ACTION: Mandatory human takeover on {origin}: {description}"),
+        TakeoverReason::UserAssist {
+            origin,
+            description,
+        } => format!("USER_ASSIST: Assistant requested user help on {origin}: {description}"),
         TakeoverReason::DomainApproval { origin, host, .. } => {
             format!("DOMAIN_APPROVAL: Approval required for {host} ({origin})")
         }
@@ -12294,6 +12304,10 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
         .get("record_checkpoint")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let explicit_sensitive = args
+        .get("sensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let acquired =
         match resolve_and_lock_session("browser_request_takeover", &args, ctx, None).await {
@@ -12373,9 +12387,18 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
         } else {
             None
         };
-        let tr = detected_reason.unwrap_or_else(|| TakeoverReason::SensitiveAction {
-            origin: cur_origin,
-            description: reason.to_string(),
+        let tr = detected_reason.unwrap_or_else(|| {
+            if explicit_sensitive {
+                TakeoverReason::SensitiveAction {
+                    origin: cur_origin,
+                    description: reason.to_string(),
+                }
+            } else {
+                TakeoverReason::UserAssist {
+                    origin: cur_origin,
+                    description: reason.to_string(),
+                }
+            }
         });
         if let Some(ref facts) = ctx.browser_host_facts {
             facts.record_takeover(tr.clone());
@@ -17730,14 +17753,14 @@ mod protected_page_takeover_tests {
                 } => {
                     assert_eq!(browser_session_id, "btab_mp_1");
                     match reason {
-                        TakeoverReason::SensitiveAction {
+                        TakeoverReason::UserAssist {
                             origin,
                             description,
                         } => {
                             assert!(origin.contains("mp.weixin.qq.com"));
                             assert!(description.contains("扫码登录微信公众号"));
                         }
-                        other => panic!("expected SensitiveAction fallback, got {other:?}"),
+                        other => panic!("expected UserAssist fallback, got {other:?}"),
                     }
                 }
                 other => panic!("expected BrowserTakeoverRequired, got {other:?}"),
@@ -17766,6 +17789,41 @@ mod protected_page_takeover_tests {
             Some("side_gemini"),
             "Side Chat thread_id must be tagged onto the browser tab session"
         );
+
+        // Explicit `sensitive: true` must still emit `TakeoverReason::SensitiveAction`.
+        let sess2 = reg.get_session("btab_mp_1").unwrap();
+        let (tx2, mut rx2) = mpsc::channel(8);
+        ctx.browser_parent_event_tx = Some(tx2);
+        let resumer2 = tokio::spawn(async move {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx2.recv())
+                .await
+                .expect("expected BrowserTakeoverRequired for sensitive=true")
+                .expect("channel open");
+            match ev {
+                HermesEvent::BrowserTakeoverRequired {
+                    reason: TakeoverReason::SensitiveAction { description, .. },
+                    ..
+                } => assert!(description.contains("最终发表")),
+                other => panic!("expected SensitiveAction when sensitive=true, got {other:?}"),
+            }
+            sess2.user_resume_ai();
+        });
+        let res2 = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool(
+                "browser_request_takeover",
+                json!({
+                    "session_id": "btab_mp_1",
+                    "reason": "请确认最终发表视频",
+                    "sensitive": true
+                }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("sensitive takeover should resume");
+        resumer2.await.unwrap();
+        assert!(res2.success, "expected ok resume, got: {}", res2.output);
     }
 
     #[test]

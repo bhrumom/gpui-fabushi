@@ -4,8 +4,9 @@
 //! - Both refuse extension surfaces (`engine::tab_is_extension_surface`), as `TypedCdpCall` does.
 //! - `UploadFiles` and `DropFiles` verify every path is a regular file strictly inside the
 //!   marker-guarded `<profile>/opencode-page-uploads/<tab_id>/` staging directory (`<= 8` files,
-//!   `<= 25 MiB` total via `browser_policy::MAX_UPLOAD_TOTAL_BYTES`, canonical symlink-free check)
-//!   before invoking Chromium's `DOM.setFileInputFiles` or `Input.dispatchDragEvent`.
+//!   `<= 2 GiB` per file / `<= 4 GiB` total via `browser_policy::MAX_BROWSER_DISK_UPLOAD_*`,
+//!   canonical symlink-free check across all nested components) before invoking Chromium's
+//!   `DOM.setFileInputFiles` or `Input.dispatchDragEvent`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -22,7 +23,8 @@ use crate::wire::EngineMsg;
 pub const UPLOADS_DIR: &str = "opencode-page-uploads";
 pub const UPLOADS_MARKER: &str = ".opencode-page-uploads";
 const MAX_UPLOAD_FILES: usize = browser_policy::MAX_UPLOAD_FILES_PER_CALL;
-const MAX_UPLOAD_BYTES: u64 = browser_policy::MAX_UPLOAD_TOTAL_BYTES;
+const MAX_UPLOAD_FILE_BYTES: u64 = browser_policy::MAX_BROWSER_DISK_UPLOAD_FILE_BYTES;
+const MAX_UPLOAD_BYTES: u64 = browser_policy::MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES;
 
 pub fn remove_owned_uploads(profile_dir: &Path) {
     let root = profile_dir.join(UPLOADS_DIR);
@@ -188,6 +190,26 @@ pub fn handle_drop_files(
     );
 }
 
+fn verify_no_symlink_ancestors(root: &Path, leaf: &Path) -> Result<(), String> {
+    let mut cur = leaf.parent();
+    while let Some(dir) = cur {
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|_| "Staged upload parent directory does not exist.".to_owned())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(
+                "Upload file path traverses a symlink or non-directory inside staging.".into(),
+            );
+        }
+        if let Ok(canon) = std::fs::canonicalize(dir)
+            && canon == root
+        {
+            return Ok(());
+        }
+        cur = dir.parent();
+    }
+    Err("Upload file path escapes the tab's confined staging directory.".into())
+}
+
 fn verify_upload_paths(profile_dir: &Path, tab_id: u64, files: &[String]) -> Result<Vec<String>, String> {
     if files.is_empty() || files.len() > MAX_UPLOAD_FILES {
         return Err(format!("Expected 1..={MAX_UPLOAD_FILES} staged upload files."));
@@ -213,7 +235,15 @@ fn verify_upload_paths(profile_dir: &Path, tab_id: u64, files: &[String]) -> Res
         if !canon.starts_with(&canonical_tab) {
             return Err("Upload file path escapes the tab's confined staging directory.".into());
         }
-        total_bytes = total_bytes.saturating_add(meta.len());
+        verify_no_symlink_ancestors(&canonical_tab, &p)?;
+        let file_bytes = meta.len();
+        if file_bytes > MAX_UPLOAD_FILE_BYTES {
+            return Err(format!(
+                "Staged upload file exceeds the {} MiB single-file limit.",
+                MAX_UPLOAD_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(file_bytes);
         if total_bytes > MAX_UPLOAD_BYTES {
             return Err(format!(
                 "Staged upload files exceed the {} MiB total transfer limit.",
@@ -301,37 +331,52 @@ mod tests {
     }
 
     #[test]
-    fn upload_limits_align_with_browser_policy_constants() {
+    fn upload_limits_align_with_browser_policy_disk_constants() {
         assert_eq!(MAX_UPLOAD_FILES, browser_policy::MAX_UPLOAD_FILES_PER_CALL);
-        assert_eq!(MAX_UPLOAD_BYTES, browser_policy::MAX_UPLOAD_TOTAL_BYTES);
-        assert_eq!(MAX_UPLOAD_BYTES, 25 * 1024 * 1024);
+        assert_eq!(
+            MAX_UPLOAD_FILE_BYTES,
+            browser_policy::MAX_BROWSER_DISK_UPLOAD_FILE_BYTES
+        );
+        assert_eq!(
+            MAX_UPLOAD_BYTES,
+            browser_policy::MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES
+        );
+        assert_eq!(MAX_UPLOAD_FILE_BYTES, 2 * 1024 * 1024 * 1024);
+        assert_eq!(MAX_UPLOAD_BYTES, 4 * 1024 * 1024 * 1024);
     }
 
     #[test]
-    fn verify_upload_paths_allows_files_up_to_25_mib_and_rejects_above_limit() {
+    fn verify_upload_paths_allows_large_nested_video_files_and_rejects_above_disk_limit() {
         let profile = TempProfileDir::new("size_limit");
-        let six_mib = profile.tab_dir().join("six_mib.bin");
-        let file = std::fs::File::create(&six_mib).expect("create 6 MiB file");
-        file.set_len(6 * 1024 * 1024).expect("set 6 MiB len");
+        let slot_dir = profile.tab_dir().join("req552").join("0");
+        std::fs::create_dir_all(&slot_dir).expect("create nested req/slot dir");
+        let large_mp4 = slot_dir.join("what_is_karma.mp4");
+        let file = std::fs::File::create(&large_mp4).expect("create 120 MiB sparse file");
+        file.set_len(120 * 1024 * 1024).expect("set 120 MiB len");
         drop(file);
 
-        let ok = verify_upload_paths(&profile.0, 42, &[six_mib.to_string_lossy().into_owned()])
-            .expect("6 MiB upload must succeed under 25 MiB aligned policy");
+        let ok = verify_upload_paths(&profile.0, 42, &[large_mp4.to_string_lossy().into_owned()])
+            .expect("120 MiB disk-streamed upload must succeed under 2 GiB policy");
         assert_eq!(ok.len(), 1);
+        assert_eq!(
+            Path::new(&ok[0]).file_name().and_then(|n| n.to_str()),
+            Some("what_is_karma.mp4"),
+            "original filename must be preserved without synthetic req prefix"
+        );
 
-        let too_big = profile.tab_dir().join("over_limit.bin");
-        let big = std::fs::File::create(&too_big).expect("create >25 MiB file");
-        big.set_len(browser_policy::MAX_UPLOAD_TOTAL_BYTES + 1)
-            .expect("set >25 MiB len");
+        let too_big = slot_dir.join("over_limit.bin");
+        let big = std::fs::File::create(&too_big).expect("create >2 GiB sparse file");
+        big.set_len(browser_policy::MAX_BROWSER_DISK_UPLOAD_FILE_BYTES + 1)
+            .expect("set >2 GiB len");
         drop(big);
 
         let err = verify_upload_paths(&profile.0, 42, &[too_big.to_string_lossy().into_owned()])
-            .expect_err("upload above MAX_UPLOAD_TOTAL_BYTES must fail");
-        assert!(err.contains("25 MiB"), "unexpected error: {err}");
+            .expect_err("upload above MAX_BROWSER_DISK_UPLOAD_FILE_BYTES must fail");
+        assert!(err.contains("2048 MiB"), "unexpected error: {err}");
     }
 
     #[test]
-    fn verify_upload_paths_rejects_cross_tab_escape_and_excess_count() {
+    fn verify_upload_paths_rejects_cross_tab_escape_symlink_ancestor_and_excess_count() {
         let profile = TempProfileDir::new("escape_and_count");
         let other_tab_dir = profile.0.join(UPLOADS_DIR).join("99");
         std::fs::create_dir_all(&other_tab_dir).expect("create other tab dir");
@@ -341,6 +386,21 @@ mod tests {
         let err = verify_upload_paths(&profile.0, 42, &[other_file.to_string_lossy().into_owned()])
             .expect_err("other tab upload file must be rejected");
         assert!(err.contains("escapes"));
+
+        #[cfg(unix)]
+        {
+            let real_dir = profile.tab_dir().join("real_slot");
+            std::fs::create_dir_all(&real_dir).expect("create real_slot");
+            let real_file = real_dir.join("inner.mp4");
+            std::fs::write(&real_file, b"mp4").expect("write inner.mp4");
+            let link_dir = profile.tab_dir().join("link_slot");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create dir symlink");
+            let via_link = link_dir.join("inner.mp4");
+            let sym_err =
+                verify_upload_paths(&profile.0, 42, &[via_link.to_string_lossy().into_owned()])
+                    .expect_err("symlink ancestor inside tab dir must be rejected");
+            assert!(sym_err.contains("symlink"), "got: {sym_err}");
+        }
 
         let mut many = Vec::new();
         for i in 0..=MAX_UPLOAD_FILES {

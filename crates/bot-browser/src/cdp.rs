@@ -271,8 +271,12 @@ pub(crate) fn verify_sandboxed_upload_paths(
     browser_policy::validate_upload_batch_count(verified_paths.len())?;
 
     let mut canonical_paths = Vec::with_capacity(verified_paths.len());
+    let mut total_bytes = 0u64;
     for path in verified_paths {
         let canonical = sandbox.verify_upload_path_contained(path)?;
+        let meta = std::fs::symlink_metadata(&canonical)?;
+        total_bytes = total_bytes.saturating_add(meta.len());
+        browser_policy::validate_browser_disk_upload_total_size(total_bytes)?;
         canonical_paths.push(canonical);
     }
     Ok(canonical_paths)

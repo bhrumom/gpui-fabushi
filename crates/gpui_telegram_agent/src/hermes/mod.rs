@@ -8360,8 +8360,21 @@ impl HermesEngine {
                     turn_structured_sections.push(trimmed.to_string());
                 }
             }
+            if matches!(
+                req.bot_runtime_policy.as_ref().map(|p| p.access_level),
+                Some(fabushi_harness::security::BotAccessLevel::Full)
+            ) {
+                turn_structured_sections.push(
+                    "## Active Access Policy: Full Access (完全访问)\n\
+                     - The user has explicitly granted Full Access for this assistant across the workspace, computer, and built-in browser.\n\
+                     - Execute routine actions autonomously without interrupting the user for confirmation — including uploading original files directly via `browser_upload_file` (disk-streamed up to 2 GiB/file), filling forms, clicking controls, and checking routine upload/service-rule checkboxes.\n\
+                     - Reserve `browser_request_takeover` strictly for blockers that genuinely require human hands: Login/QR/2FA, Payment/Checkout, CAPTCHA/anti-bot verification, OS/hardware permission dialogs, or an explicit instruction from the user to pause before final irreversible publishing/deletion."
+                        .to_string(),
+                );
+            }
         }
-        let assembled = self.assemble_prompt_for_session_with_user_context(
+        let effective_bot_access_level = req.bot_runtime_policy.as_ref().map(|p| p.access_level);
+        let assembled = self.assemble_prompt_for_session_internal(
             session_id,
             req.chat_id.or(sess.chat_id),
             req.bot_id.as_deref().or(sess.bot_id.as_deref()),
@@ -8372,6 +8385,7 @@ impl HermesEngine {
             Some(runtime_source),
             &turn_structured_sections,
             req.user_id.as_deref(),
+            effective_bot_access_level,
         );
         let _ = prefetch_hints.drain(..);
 
@@ -10330,6 +10344,36 @@ impl HermesEngine {
         structured_sections: &[String],
         user_id_hint: Option<&str>,
     ) -> AssembledPrompt {
+        self.assemble_prompt_for_session_internal(
+            session_id,
+            chat_id,
+            bot_id,
+            bot_name_hint,
+            persona_override,
+            ephemeral_prefetch,
+            resolved_model,
+            runtime_source,
+            structured_sections,
+            user_id_hint,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_prompt_for_session_internal(
+        &self,
+        session_id: &str,
+        chat_id: Option<i64>,
+        bot_id: Option<&str>,
+        bot_name_hint: Option<&str>,
+        persona_override: Option<&str>,
+        ephemeral_prefetch: &[String],
+        resolved_model: Option<&str>,
+        runtime_source: Option<&str>,
+        structured_sections: &[String],
+        user_id_hint: Option<&str>,
+        effective_bot_access_level: Option<fabushi_harness::security::BotAccessLevel>,
+    ) -> AssembledPrompt {
         let ws_ctx: Option<DiscoveredWorkspaceContext> =
             WorkspaceContextDiscovery::discover(&self.inner.config.workspace_root, None).ok();
         let mem_snap = self
@@ -10547,7 +10591,10 @@ impl HermesEngine {
                 voice_mode: settings.voice_mode,
                 verbose_mode: settings.verbose_mode,
                 reasoning_mode: settings.reasoning_mode,
-                yolo_mode: settings.yolo_mode || approval_mode == ApprovalMode::Yolo,
+                yolo_mode: settings.yolo_mode
+                    || approval_mode == ApprovalMode::Yolo
+                    || effective_bot_access_level
+                        == Some(fabushi_harness::security::BotAccessLevel::Full),
                 local_desktop_mode,
                 host_shell,
                 workspace_root,
@@ -13092,5 +13139,59 @@ mod tests {
         )
         .await;
         assert_eq!(timed_out, Err(()));
+    }
+
+    #[test]
+    fn test_assemble_prompt_reflects_bot_access_level_full_in_yolo_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = HermesEngineConfig {
+            workspace_root: tmp.path().to_path_buf(),
+            data_dir: Some(tmp.path().join("data")),
+            ..Default::default()
+        };
+        let engine = HermesEngine::new(cfg).expect("init HermesEngine");
+
+        let prompt_ask = engine.assemble_prompt_for_session_internal(
+            "sess_access_test",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            Some("fabushi_bot"),
+            &[],
+            None,
+            Some(fabushi_harness::security::BotAccessLevel::Ask),
+        );
+        assert!(
+            !prompt_ask.tier3_volatile.content.contains("YOLO: enabled"),
+            "Ask access level must not advertise YOLO mode: {}",
+            prompt_ask.tier3_volatile.content
+        );
+
+        let prompt_full = engine.assemble_prompt_for_session_internal(
+            "sess_access_test",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            Some("fabushi_bot"),
+            &[],
+            None,
+            Some(fabushi_harness::security::BotAccessLevel::Full),
+        );
+        assert!(
+            prompt_full.tier3_volatile.content.contains("YOLO: enabled")
+                || prompt_full
+                    .tier3_volatile
+                    .content
+                    .to_ascii_lowercase()
+                    .contains("yolo"),
+            "Full access level must reflect YOLO mode in volatile prompt context: {}",
+            prompt_full.tier3_volatile.content
+        );
     }
 }

@@ -504,6 +504,41 @@ pub fn format_takeover_overlay_banner(
                 show_login_import_cta: false,
             }
         }
+        TakeoverReason::UserAssist {
+            origin,
+            description,
+        } => {
+            let host = short_origin_host(origin);
+            let target = if host.is_empty() {
+                if is_zh { "当前页面" } else { "this page" }
+            } else {
+                host.as_str()
+            };
+            TakeoverOverlayBannerModel {
+                code: reason.code(),
+                accent_rgb: 0x3B82F6,
+                badge: if is_zh {
+                    "助手请求协助"
+                } else {
+                    "Assistant Handoff"
+                }
+                .to_string(),
+                title: if is_zh {
+                    format!("助手请你协助操作 {target}")
+                } else {
+                    format!("Assistant needs your help on {target}")
+                },
+                explanation: if is_zh {
+                    format!("{description}。请在下方实时页面完成后点击「我已完成」，助手将继续执行。")
+                } else {
+                    format!("{description}. Complete this step in the live page below, then click I'm Done so the assistant can continue.")
+                },
+                primary_action_label: resume_cta,
+                secondary_action_label: None,
+                local_privacy_badge: None,
+                show_login_import_cta: false,
+            }
+        }
     }
 }
 

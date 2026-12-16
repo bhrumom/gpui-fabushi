@@ -88,8 +88,10 @@ pub use origin_policy::{
 pub use osc8_display::{Osc8Display, format_osc8_target, osc8_needs_confirm};
 pub use permission_reasons::BrowserPermissionPromptReason;
 pub use sandbox::{
-    MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES_PER_CALL, MAX_UPLOAD_TOTAL_BYTES, SandboxPathError,
-    SandboxRole, resolve_sandbox_file, validate_single_segment_filename,
+    MAX_BROWSER_DISK_UPLOAD_FILE_BYTES, MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES, MAX_UPLOAD_FILE_BYTES,
+    MAX_UPLOAD_FILES_PER_CALL, MAX_UPLOAD_TOTAL_BYTES, SandboxPathError, SandboxRole,
+    resolve_sandbox_file, validate_browser_disk_upload_file_size,
+    validate_browser_disk_upload_total_size, validate_single_segment_filename,
     validate_upload_batch_count, validate_upload_file_size, validate_upload_total_size,
 };
 pub use workspace_root::{

@@ -1713,6 +1713,7 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
                     | TakeoverReason::Payment { .. }
                     | TakeoverReason::Captcha { .. }
                     | TakeoverReason::SensitiveAction { .. }
+                    | TakeoverReason::UserAssist { .. }
             )
         });
         let status = if err_opt.is_some() {

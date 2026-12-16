@@ -1152,6 +1152,7 @@ impl CefEngineBackend {
                 };
             if let Err(err) = check_res {
                 let _ = self.host.navigate(self.tab_id, "about:blank", false);
+                self.host.clear_tab_staged_uploads(self.tab_id);
                 self.cdp_delegate.clear_sandbox_uploads_and_record();
                 if let Some(sandbox) = self.sandbox() {
                     let _ = sandbox.on_origin_changed("about:blank");
@@ -1176,6 +1177,9 @@ impl CefEngineBackend {
         if let Some(sandbox) = self.sandbox() {
             if let Ok(report) = sandbox.on_origin_changed(&origin) {
                 origin_changed = report.origin_changed;
+                if origin_changed {
+                    self.host.clear_tab_staged_uploads(self.tab_id);
+                }
                 if report.removed_files > 0 {
                     if let Some(facts) = self.host_facts() {
                         facts.record_uploads_cleaned(report.removed_files);
@@ -1499,6 +1503,9 @@ impl BrowserSessionBackend for CefEngineBackend {
 
         if let Some(sandbox) = self.sandbox() {
             if let Ok(report) = sandbox.on_origin_changed(&origin) {
+                if report.origin_changed {
+                    self.host.clear_tab_staged_uploads(self.tab_id);
+                }
                 if report.removed_files > 0 {
                     if let Some(facts) = self.host_facts() {
                         facts.record_uploads_cleaned(report.removed_files);

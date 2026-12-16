@@ -3639,6 +3639,7 @@ impl CefEngineHost {
                         fg.0.drop_tab(tab_id);
                         fg.0.set_priority_tab(guard.focused_tab.or(guard.user_visible_tab));
                     }
+                    remove_cef_tab_uploads(&guard.profile_dir, tab_id);
                     if guard.tabs.is_empty()
                         && guard.pending_opens.is_empty()
                         && guard.conn.is_some()
@@ -4821,15 +4822,16 @@ impl CefEngineHost {
             }
             tab.document = snap.document;
             tab.prompts.on_snapshot_document(snap.document);
-            let sandbox_origin_sync = if url_changed && !snap.url.trim().is_empty() {
-                if let Some(sandbox) = guard.tab_sandboxes.get(&snap.tab_id).cloned() {
-                    Some((sandbox, snap.url.clone()))
-                } else {
-                    None
-                }
+            let sandbox_origin_sync = if !snap.url.trim().is_empty() {
+                guard
+                    .tab_sandboxes
+                    .get(&snap.tab_id)
+                    .cloned()
+                    .map(|sandbox| (sandbox, snap.url.clone()))
             } else {
                 None
             };
+            let mut clear_cef_tab_uploads = origin_changed;
             if url_changed {
                 tab.find.step(FindEvent::DocumentChanged);
                 tab.zoom = saved_zoom;
@@ -4841,9 +4843,16 @@ impl CefEngineHost {
             if let Some((sandbox, next_url)) = sandbox_origin_sync {
                 if !next_url.trim().eq_ignore_ascii_case("about:blank") {
                     if let Some(origin) = browser_policy::destination_origin(&next_url) {
-                        let _ = sandbox.on_origin_changed(&origin);
+                        if let Ok(cleanup) = sandbox.on_origin_changed(&origin) {
+                            if cleanup.origin_changed {
+                                clear_cef_tab_uploads = true;
+                            }
+                        }
                     }
                 }
+            }
+            if clear_cef_tab_uploads {
+                remove_cef_tab_uploads(&guard.profile_dir, snap.tab_id);
             }
             let desired_zoom = tab.effective_zoom();
             if (desired_zoom - snap.zoom).abs() > 0.005 {
@@ -5119,7 +5128,7 @@ impl CefEngineHost {
     }
 
     pub fn close_tab(&self, tab_id: u64) {
-        let (was_unthrottled, next_focused, visible_ids, should_schedule_idle_shutdown) = {
+        let (profile_dir, was_unthrottled, next_focused, visible_ids, should_schedule_idle_shutdown) = {
             if let Ok(mut guard) = self.inner.lock() {
                 if let Some(prev) = guard.tabs.iter().find(|t| t.id == tab_id) {
                     let url = prev.url.clone();
@@ -5146,11 +5155,20 @@ impl CefEngineHost {
                 let should_idle = guard.tabs.is_empty()
                     && guard.pending_opens.is_empty()
                     && guard.conn.is_some();
-                (was_unthrottled, guard.focused_tab, visible_ids, should_idle)
+                (
+                    Some(guard.profile_dir.clone()),
+                    was_unthrottled,
+                    guard.focused_tab,
+                    visible_ids,
+                    should_idle,
+                )
             } else {
-                (false, None, Vec::new(), false)
+                (None, false, None, Vec::new(), false)
             }
         };
+        if let Some(profile_dir) = profile_dir {
+            remove_cef_tab_uploads(&profile_dir, tab_id);
+        }
         if let Ok(mut map) = self.surfaces.lock() {
             map.remove(&tab_id);
         }
@@ -8015,10 +8033,28 @@ impl CefEngineHost {
         }
     }
 
-    /// Removes any [`crate::sandbox::SessionSandbox`] binding for `tab_id`.
+    /// Removes any [`crate::sandbox::SessionSandbox`] binding for `tab_id` and cleans up its
+    /// staged CEF upload artifacts.
     pub fn unbind_tab_sandbox(&self, tab_id: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let profile_dir = self.inner.lock().ok().map(|mut guard| {
             guard.tab_sandboxes.remove(&tab_id);
+            guard.profile_dir.clone()
+        });
+        if let Some(profile_dir) = profile_dir {
+            remove_cef_tab_uploads(&profile_dir, tab_id);
+        }
+    }
+
+    /// Removes all staged CEF upload files under `<profile>/opencode-page-uploads/<tab_id>/`.
+    /// Called on cross-origin transitions or explicit session cleanup.
+    pub fn clear_tab_staged_uploads(&self, tab_id: u64) {
+        let profile_dir = self
+            .inner
+            .lock()
+            .ok()
+            .map(|guard| guard.profile_dir.clone());
+        if let Some(profile_dir) = profile_dir {
+            remove_cef_tab_uploads(&profile_dir, tab_id);
         }
     }
 
@@ -8056,14 +8092,19 @@ impl CefEngineHost {
             (guard.profile_dir.clone(), sandbox, tab_url)
         };
 
-        let contained_paths = verify_cef_tab_sandbox_upload(&sandbox, &tab_url, verified_paths)?;
+        let contained_paths =
+            verify_cef_tab_sandbox_upload(&profile_dir, tab_id, &sandbox, &tab_url, verified_paths)?;
         let stage_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         stage_files_for_cef_tab(&profile_dir, tab_id, stage_id, &contained_paths)
     }
 
-    /// Stages physically verified sandbox files into `<profile>/opencode-page-uploads/<tab_id>/`
-    /// and invokes `HostMsg::UploadFiles` over the CEF sidecar wire protocol, cleaning up staging
-    /// artifacts immediately afterward.
+    /// Stages physically verified sandbox files into
+    /// `<profile>/opencode-page-uploads/<tab_id>/req<id>/<idx>/<filename>` and invokes
+    /// `HostMsg::UploadFiles` over the CEF sidecar wire protocol.
+    ///
+    /// Committed staged files remain readable on disk while Chromium and page JS stream the upload
+    /// asynchronously, and are cleaned up fail-closed on cross-origin navigation, tab close,
+    /// sandbox unbind, or engine shutdown (while any staging or RPC error rolls back immediately).
     ///
     /// Fail-Closed: strictly requires a bound [`crate::sandbox::SessionSandbox`] on `tab_id`,
     /// verifies the tab has not crossed origins since files were staged, and validates that every
@@ -8076,7 +8117,8 @@ impl CefEngineHost {
         session_id: Option<String>,
         frame_id: Option<String>,
     ) -> Result<Value, String> {
-        let staged = self.prepare_sandboxed_file_transfer("UploadFiles", tab_id, verified_paths)?;
+        let mut staged =
+            self.prepare_sandboxed_file_transfer("UploadFiles", tab_id, verified_paths)?;
         let files = staged.file_strings();
         let res = self
             .send_rpc_request(
@@ -8094,12 +8136,15 @@ impl CefEngineHost {
                 },
             )
             .await;
-        drop(staged);
+        if res.is_ok() {
+            staged.commit();
+        }
         res
     }
 
-    /// Stages physically verified sandbox files into `<profile>/opencode-page-uploads/<tab_id>/`
-    /// and invokes `HostMsg::DropFiles` at `(x, y)` over the CEF sidecar wire protocol.
+    /// Stages physically verified sandbox files into
+    /// `<profile>/opencode-page-uploads/<tab_id>/req<id>/<idx>/<filename>` and invokes
+    /// `HostMsg::DropFiles` at `(x, y)` over the CEF sidecar wire protocol.
     ///
     /// Fail-Closed: strictly requires a bound [`crate::sandbox::SessionSandbox`] on `tab_id`,
     /// verifies the tab has not crossed origins since files were staged, and validates that every
@@ -8116,7 +8161,8 @@ impl CefEngineHost {
                 "CEF DropFiles requires finite coordinates, got x={x}, y={y}"
             ));
         }
-        let staged = self.prepare_sandboxed_file_transfer("DropFiles", tab_id, verified_paths)?;
+        let mut staged =
+            self.prepare_sandboxed_file_transfer("DropFiles", tab_id, verified_paths)?;
         let files = staged.file_strings();
         let res = self
             .send_rpc_request(
@@ -8133,7 +8179,9 @@ impl CefEngineHost {
                 },
             )
             .await;
-        drop(staged);
+        if res.is_ok() {
+            staged.commit();
+        }
         res
     }
 
@@ -8583,13 +8631,19 @@ impl CefEngineHost {
     pub fn shutdown(&self) {
         self.cancel_idle_shutdown();
         self.shutting_down.store(true, Ordering::Relaxed);
-        let conn = self.inner.lock().ok().and_then(|mut g| g.conn.take());
+        let (conn, profile_dir) = match self.inner.lock() {
+            Ok(mut g) => (g.conn.take(), Some(g.profile_dir.clone())),
+            Err(_) => (None, None),
+        };
         if let Some(handle) = conn {
             let _ = handle.outbox.send(HostMsg::Shutdown);
             if let Some(pid) = handle.child_pid {
                 wait_child_exit_or_kill(pid, handle.child_exited.as_ref(), Duration::from_secs(2));
             }
             let _ = std::fs::remove_file(&handle.sock_path);
+        }
+        if let Some(profile_dir) = profile_dir {
+            remove_all_cef_uploads(&profile_dir);
         }
     }
 }
@@ -9134,10 +9188,14 @@ pub(crate) fn allocate_unique_download_path(
 
 const CEF_UPLOADS_DIR: &str = "opencode-page-uploads";
 const CEF_UPLOADS_MARKER: &str = ".opencode-page-uploads";
-const CEF_MAX_UPLOAD_TOTAL_BYTES: u64 = browser_policy::MAX_UPLOAD_TOTAL_BYTES;
+const CEF_MAX_UPLOAD_FILE_BYTES: u64 = browser_policy::MAX_BROWSER_DISK_UPLOAD_FILE_BYTES;
+const CEF_MAX_UPLOAD_TOTAL_BYTES: u64 = browser_policy::MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES;
+const CEF_MAX_RETAINED_UPLOAD_BATCHES_PER_TAB: usize = 16;
 
 struct StagedCefUploads {
+    req_dir: PathBuf,
     staged_files: Vec<PathBuf>,
+    committed: bool,
 }
 
 impl StagedCefUploads {
@@ -9147,17 +9205,70 @@ impl StagedCefUploads {
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
     }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
 }
 
 impl Drop for StagedCefUploads {
     fn drop(&mut self) {
-        for path in &self.staged_files {
-            let _ = std::fs::remove_file(path);
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.req_dir);
         }
     }
 }
 
+fn remove_cef_tab_uploads(profile_dir: &Path, tab_id: u64) {
+    let root = profile_dir.join(CEF_UPLOADS_DIR);
+    if std::fs::symlink_metadata(root.join(CEF_UPLOADS_MARKER))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        let _ = std::fs::remove_dir_all(root.join(tab_id.to_string()));
+    }
+}
+
+fn remove_all_cef_uploads(profile_dir: &Path) {
+    let root = profile_dir.join(CEF_UPLOADS_DIR);
+    if std::fs::symlink_metadata(root.join(CEF_UPLOADS_MARKER))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+fn prune_old_cef_tab_upload_batches(tab_dir: &Path, keep_existing: usize) {
+    let Ok(entries) = std::fs::read_dir(tab_dir) else {
+        return;
+    };
+    let mut batches: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(req_num) = name_str
+            .strip_prefix("req")
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        batches.push((req_num, path));
+    }
+    if batches.len() <= keep_existing {
+        return;
+    }
+    batches.sort_by_key(|(num, _)| *num);
+    let drop_count = batches.len().saturating_sub(keep_existing);
+    for (_, stale_dir) in batches.into_iter().take(drop_count) {
+        let _ = std::fs::remove_dir_all(stale_dir);
+    }
+}
+
 fn verify_cef_tab_sandbox_upload(
+    profile_dir: &Path,
+    tab_id: u64,
     sandbox: &crate::sandbox::SessionSandbox,
     tab_url: &str,
     verified_paths: &[PathBuf],
@@ -9176,6 +9287,7 @@ fn verify_cef_tab_sandbox_upload(
                 .on_origin_changed(&origin)
                 .map_err(|e| e.to_string())?;
             if cleanup.origin_changed {
+                remove_cef_tab_uploads(profile_dir, tab_id);
                 return Err(format!(
                     "Uploads cleared automatically due to cross-origin transition to '{origin}'; re-stage explicitly if intended."
                 ));
@@ -9255,10 +9367,20 @@ fn stage_files_for_cef_tab(
     }
     let tab_dir = uploads_root.join(tab_id.to_string());
     ensure_cef_private_dir(&tab_dir, "CEF tab uploads dir")?;
+    prune_old_cef_tab_upload_batches(
+        &tab_dir,
+        CEF_MAX_RETAINED_UPLOAD_BATCHES_PER_TAB.saturating_sub(1),
+    );
 
-    // Construct RAII guard upfront so any mid-batch failure automatically cleans up prior staged files.
+    let req_dir = tab_dir.join(format!("req{request_id}"));
+    ensure_cef_private_dir(&req_dir, "CEF request uploads dir")?;
+
+    // Construct RAII guard upfront so any mid-batch failure or failed RPC automatically removes
+    // the entire request staging directory (zero leftover files).
     let mut staged = StagedCefUploads {
+        req_dir: req_dir.clone(),
         staged_files: Vec::with_capacity(verified_paths.len()),
+        committed: false,
     };
     let mut total_bytes = 0u64;
     for (idx, src) in verified_paths.iter().enumerate() {
@@ -9267,7 +9389,14 @@ fn stage_files_for_cef_tab(
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Upload source must be a regular non-symlink file.".to_owned());
         }
-        total_bytes = total_bytes.saturating_add(meta.len());
+        let file_bytes = meta.len();
+        if file_bytes > CEF_MAX_UPLOAD_FILE_BYTES {
+            let max_mib = CEF_MAX_UPLOAD_FILE_BYTES / (1024 * 1024);
+            return Err(format!(
+                "Staged upload file exceeds the {max_mib} MiB single-file CEF transfer limit."
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(file_bytes);
         if total_bytes > CEF_MAX_UPLOAD_TOTAL_BYTES {
             let max_mib = CEF_MAX_UPLOAD_TOTAL_BYTES / (1024 * 1024);
             return Err(format!(
@@ -9280,7 +9409,11 @@ fn stage_files_for_cef_tab(
             .unwrap_or("upload.bin");
         let safe_name = browser_policy::validate_single_segment_filename(raw_name)
             .unwrap_or_else(|_| browser_policy::sanitize_download_name(raw_name));
-        let dest = tab_dir.join(format!("req{request_id}_{idx}_{safe_name}"));
+        // Isolate each file in `req<id>/<idx>/<safe_name>` so Chromium exposes the exact original
+        // filename (`File.name == safe_name`) without any synthetic `req<id>_0_` prefix pollution.
+        let slot_dir = req_dir.join(idx.to_string());
+        ensure_cef_private_dir(&slot_dir, "CEF upload file slot dir")?;
+        let dest = slot_dir.join(&safe_name);
         if std::fs::hard_link(src, &dest).is_err() {
             #[cfg(unix)]
             {

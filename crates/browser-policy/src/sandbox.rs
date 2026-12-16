@@ -16,11 +16,20 @@ use crate::{
 /// Maximum number of files permitted in a single sandboxed upload tool call.
 pub const MAX_UPLOAD_FILES_PER_CALL: usize = 8;
 
-/// Maximum single-file size (25 MiB) permitted for sandboxed uploads.
+/// Maximum single-file size (25 MiB) permitted for in-memory / inline-buffer uploads
+/// (e.g. `stage_upload_bytes`, MiniApp/WebMCP/WS JSON/Base64 payload channels).
 pub const MAX_UPLOAD_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
-/// Maximum combined transfer size (25 MiB) across all files in a single upload call.
+/// Maximum combined transfer size (25 MiB) across all files in an in-memory upload call.
 pub const MAX_UPLOAD_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Maximum single-file size (2 GiB) permitted for disk-streamed native browser uploads
+/// (`DOM.setFileInputFiles` / `Input.dispatchDragEvent` / `SessionSandbox::stage_upload_from_path`),
+/// where Chromium streams bytes directly from disk without buffering into IPC/JSON RAM.
+pub const MAX_BROWSER_DISK_UPLOAD_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximum combined size (4 GiB) across all files in a single disk-streamed browser upload call.
+pub const MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length for a single-segment sandbox filename.
 const MAX_SANDBOX_FILENAME_BYTES: usize = 255;
@@ -111,12 +120,38 @@ pub const fn validate_upload_file_size(size_bytes: u64) -> Result<(), SandboxPat
     Ok(())
 }
 
-/// Validates that `total_bytes` across a single upload call does not exceed
+/// Validates that `total_bytes` across an in-memory upload call does not exceed
 /// [`MAX_UPLOAD_TOTAL_BYTES`].
 pub const fn validate_upload_total_size(total_bytes: u64) -> Result<(), SandboxPathError> {
     if total_bytes > MAX_UPLOAD_TOTAL_BYTES {
         return Err(SandboxPathError::FileTooLarge {
             max_bytes: MAX_UPLOAD_TOTAL_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Validates that `size_bytes` for a disk-streamed browser upload file does not exceed
+/// [`MAX_BROWSER_DISK_UPLOAD_FILE_BYTES`] (2 GiB).
+pub const fn validate_browser_disk_upload_file_size(
+    size_bytes: u64,
+) -> Result<(), SandboxPathError> {
+    if size_bytes > MAX_BROWSER_DISK_UPLOAD_FILE_BYTES {
+        return Err(SandboxPathError::FileTooLarge {
+            max_bytes: MAX_BROWSER_DISK_UPLOAD_FILE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Validates that `total_bytes` across a disk-streamed browser upload call does not exceed
+/// [`MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES`] (4 GiB).
+pub const fn validate_browser_disk_upload_total_size(
+    total_bytes: u64,
+) -> Result<(), SandboxPathError> {
+    if total_bytes > MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES {
+        return Err(SandboxPathError::FileTooLarge {
+            max_bytes: MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES,
         });
     }
     Ok(())

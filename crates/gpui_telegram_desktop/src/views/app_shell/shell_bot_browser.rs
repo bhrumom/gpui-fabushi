@@ -13449,6 +13449,20 @@ impl AppShell {
                                     description.clone()
                                 }
                             }
+                            bot_browser::TakeoverReason::UserAssist {
+                                origin,
+                                description,
+                            } => {
+                                if description.trim().is_empty() {
+                                    if is_zh {
+                                        format!("助手请求协助操作 ({origin})")
+                                    } else {
+                                        format!("Assistant requested help ({origin})")
+                                    }
+                                } else {
+                                    description.clone()
+                                }
+                            }
                         };
                         let reason_summary = summarize_activity_text(&raw_reason, 160);
                         let ts_ms = chrono::Utc::now().timestamp_millis();

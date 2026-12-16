@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.68.3",
+    "date": "2026-12-16",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复内置浏览器自动上传文件（`browser_upload_file` / `UploadFiles` / `DropFiles`）选完文件后进度一直卡在 0%、文件名被污染为 `req*_0_*` 以及误报视频格式错误的根因：`CefEngineHost` 不再在 `DOM.setFileInputFiles` 返回瞬间过早删除暂存文件，而是通过子目录隔离保留原始文件名并保持文件在页面异步分片上传期间持续可读，同时在跨域导航、标签页关闭、沙盒解绑或引擎退出时自动安全清理（RPC 或暂存失败时即时原子回滚）。",
+            "解除内置浏览器原生磁盘流式上传的人为 25 MiB 上限：在 `browser-policy` 中将磁盘流式上传策略（`MAX_BROWSER_DISK_UPLOAD_FILE_BYTES = 2 GiB`、`MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES = 4 GiB`）与内存/WebMCP/MiniApp 载荷通道（维持 25 MiB 防 OOM 上限）解耦，视频与大型素材可直接原片上传，不再被迫使用 `ffmpeg` 压片。",
+            "修复隐藏 `blob:` 视频探测元素误触发「当前引擎不支持 MP4 在线播放」提示与快照告警的问题，并在 CEF 引擎启动时自动清理上次异常退出遗留的暂存上传目录。",
+            "修复开启「完全访问」后系统提示词仍错误回退为 `prompt` 模式以及常规人工协助横幅一律显示为「敏感操作确认」的问题：将每助手的 `BotAccessLevel::Full` 真实透传至运行时提示词与 `yolo_mode`，并新增 `TakeoverReason::UserAssist`（「助手请求协助」蓝色横幅），将其与真正的高危「敏感操作确认」清晰区分。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause of built-in browser uploads (`browser_upload_file` / `UploadFiles` / `DropFiles`) stalling at 0%, polluting `File.name` with `req*_0_` prefixes, and failing async video/file reads: `CefEngineHost` now isolates each upload under `req<id>/<idx>/<original_name>` and commits staged files on RPC success so Chromium and page JS can stream uploads asynchronously, while still wiping files fail-closed on cross-origin navigation, tab close, sandbox unbind, or shutdown (with atomic rollback on staging/RPC failure).",
+            "Decoupled disk-streamed native browser upload ceilings in `browser-policy` (`MAX_BROWSER_DISK_UPLOAD_FILE_BYTES = 2 GiB`, `MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES = 4 GiB`) from the 25 MiB in-memory/WebMCP/MiniApp payload limit so large videos and media upload directly from disk without forced re-encoding.",
+            "Suppressed false-positive `UnsupportedVideo` banners/snapshot alerts from hidden offscreen `blob:` `<video>` upload probes in `apps/browser-engine` (`CEF 156.0.26.19`) and reaped stale upload leftovers on engine startup.",
+            "Propagated per-bot `BotAccessLevel::Full` (`Full Access`) faithfully into prompt assembly (`yolo_mode` + active access policy guidance) and introduced `TakeoverReason::UserAssist` (calm blue 'Assistant Handoff' banner/card) so routine handoffs are no longer mislabeled as high-risk 'Sensitive Action' prompts."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.68.2",
     "date": "2026-12-16",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.2",

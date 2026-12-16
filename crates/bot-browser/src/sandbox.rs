@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 use browser_policy::{
     MAX_UPLOAD_FILES_PER_CALL, SandboxPathError, SandboxRole, is_dangerous_download,
-    resolve_sandbox_file, sanitize_download_name, validate_single_segment_filename,
+    resolve_sandbox_file, sanitize_download_name, validate_browser_disk_upload_file_size,
+    validate_browser_disk_upload_total_size, validate_single_segment_filename,
     validate_upload_batch_count, validate_upload_file_size, verify_local_path, verify_within_root,
 };
 use chrono::Utc;
@@ -175,7 +176,7 @@ impl SessionSandbox {
     ) -> Result<PathBuf, BotBrowserError> {
         let verified_src = verify_source_regular_file(source_path)?;
         let meta = fs::symlink_metadata(&verified_src)?;
-        validate_upload_file_size(meta.len())?;
+        validate_browser_disk_upload_file_size(meta.len())?;
 
         let target_name = match filename_override {
             Some(override_name) => validate_single_segment_filename(override_name)?,
@@ -226,7 +227,7 @@ impl SessionSandbox {
     }
 
     /// Resolves and physically validates a single-segment filename in `uploads/` without following
-    /// symlinks, also verifying the file size stays within policy bounds.
+    /// symlinks, also verifying the file size stays within disk-streamed upload policy bounds.
     pub fn resolve_upload_file(&self, single_filename: &str) -> Result<PathBuf, BotBrowserError> {
         let verified = resolve_sandbox_file(&self.root, SandboxRole::Uploads, single_filename)?;
         let path = PathBuf::from(&verified.path);
@@ -234,7 +235,7 @@ impl SessionSandbox {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(SandboxPathError::OutsideSandboxRoot.into());
         }
-        validate_upload_file_size(meta.len())?;
+        validate_browser_disk_upload_file_size(meta.len())?;
         Ok(path)
     }
 
@@ -250,8 +251,13 @@ impl SessionSandbox {
         }
         validate_upload_batch_count(single_filenames.len())?;
         let mut out = Vec::with_capacity(single_filenames.len());
+        let mut total_bytes = 0u64;
         for name in single_filenames {
-            out.push(self.resolve_upload_file(name)?);
+            let path = self.resolve_upload_file(name)?;
+            let meta = fs::symlink_metadata(&path)?;
+            total_bytes = total_bytes.saturating_add(meta.len());
+            validate_browser_disk_upload_total_size(total_bytes)?;
+            out.push(path);
         }
         Ok(out)
     }
@@ -266,7 +272,7 @@ impl SessionSandbox {
     }
 
     /// Strictly verifies that `candidate` is an existing regular non-symlink file physically
-    /// contained inside this sandbox's `uploads/` directory and within policy size limits.
+    /// contained inside this sandbox's `uploads/` directory and within disk-streamed size limits.
     pub fn verify_upload_path_contained(
         &self,
         candidate: &Path,
@@ -294,7 +300,7 @@ impl SessionSandbox {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(SandboxPathError::OutsideSandboxRoot.into());
         }
-        validate_upload_file_size(meta.len())?;
+        validate_browser_disk_upload_file_size(meta.len())?;
         Ok(canon_path)
     }
 
@@ -746,7 +752,7 @@ fn copy_regular_file_private(src: &Path, dst: &Path) -> Result<(), BotBrowserErr
     let mut reader = open_regular_file_nofollow(src)?;
     let mut writer = open_write_file_nofollow(dst, false).map_err(map_nofollow_open_err)?;
     std::io::copy(&mut reader, &mut writer)?;
-    writer.sync_all()?;
+    writer.flush()?;
     Ok(())
 }
 

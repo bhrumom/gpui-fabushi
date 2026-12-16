@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use browser_policy::{
-    ALLOWED_CDP_METHODS, MAX_DOWNLOAD_NAME_CHARS, MAX_UPLOAD_FILE_BYTES,
-    MAX_UPLOAD_FILES_PER_CALL, MAX_UPLOAD_TOTAL_BYTES, OriginDecision, OriginDenyCode,
-    OriginPolicyConfig, PageSignalInput, ProtectedPageKind, ProtectedPageMatch, Refusal,
-    SandboxPathError, SandboxRole, allowed_destination, canonical_allow_site_rule_for, check_cdp,
-    check_typed_cdp, classify_protected_page, destination_origin, download_url_allowed,
+    ALLOWED_CDP_METHODS, MAX_BROWSER_DISK_UPLOAD_FILE_BYTES, MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES,
+    MAX_DOWNLOAD_NAME_CHARS, MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES_PER_CALL,
+    MAX_UPLOAD_TOTAL_BYTES, OriginDecision, OriginDenyCode, OriginPolicyConfig, PageSignalInput,
+    ProtectedPageKind, ProtectedPageMatch, Refusal, SandboxPathError, SandboxRole,
+    allowed_destination, canonical_allow_site_rule_for, check_cdp, check_typed_cdp,
+    classify_protected_page, destination_origin, download_url_allowed,
     evaluate_download_origin_policy, evaluate_origin_policy, extension_origin,
     extension_page_refusal, format_osc8_target, frame_guard, is_bidi_control,
     is_companion_download_host_for_origin, is_dangerous_download, is_dangerous_download_extension,
@@ -17,9 +18,10 @@ use browser_policy::{
     is_valid_origin_rule, is_windows_device_name, loopback_host, matches_url,
     normalize_origin_rule, normalize_url, osc8_needs_confirm, refusal, registrable_site,
     resolve_address, resolve_sandbox_file, sanitize_download_mime, sanitize_download_name,
-    searches, subresource_allowed, validate_proxy_endpoint, validate_single_segment_filename,
-    validate_upload_batch_count, validate_upload_file_size, validate_upload_total_size,
-    with_scheme,
+    searches, subresource_allowed, validate_browser_disk_upload_file_size,
+    validate_browser_disk_upload_total_size, validate_proxy_endpoint,
+    validate_single_segment_filename, validate_upload_batch_count, validate_upload_file_size,
+    validate_upload_total_size, with_scheme,
 };
 use serde_json::json;
 
@@ -1446,6 +1448,24 @@ fn sandbox_upload_limits_and_role_dir_names() {
         validate_upload_total_size(MAX_UPLOAD_TOTAL_BYTES + 1),
         Err(SandboxPathError::FileTooLarge {
             max_bytes: MAX_UPLOAD_TOTAL_BYTES
+        })
+    );
+
+    assert_eq!(MAX_BROWSER_DISK_UPLOAD_FILE_BYTES, 2 * 1024 * 1024 * 1024);
+    assert_eq!(MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES, 4 * 1024 * 1024 * 1024);
+    assert!(validate_browser_disk_upload_file_size(200 * 1024 * 1024).is_ok());
+    assert!(validate_browser_disk_upload_file_size(MAX_BROWSER_DISK_UPLOAD_FILE_BYTES).is_ok());
+    assert_eq!(
+        validate_browser_disk_upload_file_size(MAX_BROWSER_DISK_UPLOAD_FILE_BYTES + 1),
+        Err(SandboxPathError::FileTooLarge {
+            max_bytes: MAX_BROWSER_DISK_UPLOAD_FILE_BYTES
+        })
+    );
+    assert!(validate_browser_disk_upload_total_size(MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES).is_ok());
+    assert_eq!(
+        validate_browser_disk_upload_total_size(MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES + 1),
+        Err(SandboxPathError::FileTooLarge {
+            max_bytes: MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES
         })
     );
 }

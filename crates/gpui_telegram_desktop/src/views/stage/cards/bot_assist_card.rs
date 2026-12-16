@@ -1005,6 +1005,34 @@ pub fn takeover_banner_spec(reason: &TakeoverReason, is_zh: bool) -> TakeoverBan
                 is_high_risk: true,
             }
         }
+        TakeoverReason::UserAssist {
+            origin,
+            description,
+        } => {
+            let host = extract_short_host(origin);
+            TakeoverBannerSpec {
+                code: reason.code(),
+                accent_rgb: CARD_ACCENT,
+                badge_label: if is_zh {
+                    "助手请求协助"
+                } else {
+                    "Assistant Handoff"
+                }
+                .to_string(),
+                title: if is_zh {
+                    format!("助手请你协助操作 {host}")
+                } else {
+                    format!("Assistant needs your help on {host}")
+                },
+                guidance: if is_zh {
+                    format!("{description}。请在右侧实时浏览器完成后点击「我已完成 / 继续执行」。")
+                } else {
+                    format!("{description}. Complete this step in the live browser, then click Resume.")
+                },
+                show_vault_fill_button: false,
+                is_high_risk: false,
+            }
+        }
     }
 }
 

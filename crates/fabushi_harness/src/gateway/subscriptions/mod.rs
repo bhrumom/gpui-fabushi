@@ -381,7 +381,7 @@ pub fn scan_vertex_adc(home: &Path, env_path: Option<&Path>) -> Option<Subscript
         active: !creds.refresh_token.is_empty(),
         base_url: Some("https://aiplatform.googleapis.com/v1".to_string()),
         protocol: ProtocolKind::GeminiGenerateContent,
-        default_model: Some("gemini-2.5-flash".to_string()),
+        default_model: Some("gemini-3.8-flash".to_string()),
         source_path: cred_path.display().to_string(),
         expires_at_ms: None,
         access_token: None,

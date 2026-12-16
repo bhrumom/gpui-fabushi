@@ -362,7 +362,7 @@ pub fn parse_magpie_providers(raw: &str) -> Vec<SubscriptionAccount> {
                 active,
                 base_url: Some("https://aiplatform.googleapis.com/v1".to_string()),
                 protocol: ProtocolKind::GeminiGenerateContent,
-                default_model: Some("gemini-2.5-flash".to_string()),
+                default_model: Some("gemini-3.8-flash".to_string()),
                 source_path: cred_path_str.unwrap_or_default(),
                 expires_at_ms: None,
                 access_token,

@@ -85,11 +85,11 @@ pub use protocol::{
     unified_to_responses_request_json,
 };
 pub use routing::{
-    BASE_RATE_REST_MS, CREDIT_REST_LADDER_MS, CircuitBreaker, IntentTier, MAX_RATE_REST_MS,
-    OVERLOAD_REST_MS, ResolvedRouteTarget, RestKind, RestState, RouteDecisionTrace,
-    RouteRuntimeMetrics, RouteSeatMetrics, RoutingError, RoutingGroup, RoutingGroupMember,
-    RoutingStrategy, SessionAffinityEntry, classify_intent, parse_retry_after_header,
-    resolve_group_targets, split_target_spec,
+    ActiveSeatCooldownDetail, BASE_RATE_REST_MS, CREDIT_REST_LADDER_MS, CircuitBreaker,
+    IntentTier, MAX_RATE_REST_MS, OVERLOAD_REST_MS, ResolvedRouteTarget, RestKind, RestState,
+    RouteDecisionTrace, RouteRuntimeMetrics, RouteSeatMetrics, RoutingError, RoutingGroup,
+    RoutingGroupMember, RoutingStrategy, SessionAffinityEntry, classify_intent,
+    parse_retry_after_header, resolve_group_targets, split_target_spec,
 };
 pub use subscriptions::{
     CachedVertexToken, ClientSubscriptionSyncItem, CodexOAuthCredentials, CodexTokenManager,

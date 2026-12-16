@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.68.5",
+    "date": "2026-12-16",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复主模型因配额/限流进入冷却期后被静默跳过、且错误被二级兜底链路掩盖的问题：`RouteRuntimeMetrics::active_cooldown_detail` 与 `ProviderRouter::complete` 现在会完整保留被冷却或不可用主模型（如 `gpt-6.2-sol` 触发 `quota_rest` / `usage_limit`）的原始失败诊断并置顶展示，不再只露出尾部备胎报错；同步将 `usage_limit` 归类为 `QuotaRest`，并在桌面端未配置服务端托管上游（`hosted_gateway_ready == false`）时自动将内置 `fabushi` 通道标为不可用，避免误入本地回退链。",
+            "彻底修复 `fabushi-free-coder` 虚拟模型名透传至 Google Vertex AI 与 Vertex 保底硬编码已退役模型导致的双重 HTTP 404：服务端网关回退（`handle_gateway_completion_with_scope`）与本地路由器（`foreign_vendor_mismatch`、`sanitize_vertex_wire_model`）严禁将 `fabushi-*` / 跨厂商模型直发给 Vertex AI，并全面将 Vertex AI 默认及 GA 保底模型从已于 2026 年 10 月退役的 `gemini-2.5-flash` 升级至现役 GA `gemini-3.8-flash` / `gemini-3.5-flash` / `gemini-3.5-flash-lite`。",
+            "消除服务端 SSE 错误经桌面端二次套娃包装为 `Provider protocol error: All providers exhausted: ...` 的混乱日志，并重构聊天报错卡片摘要提取：优先按首个主通道分类配额冷却（`quota_exhausted`）、限流（`rate_limited`）与模型未找到（`model_not_found`），避免次级备胎 JSON 劫持摘要文案，同时将详情截断上限提升至 2000 字符。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated silent omission of cooled-down or unavailable primary models from provider exhaustion errors: `RouteRuntimeMetrics::active_cooldown_detail` and `ProviderRouter::complete` now prepend the skipped primary seat's original cooldown/quota/availability cause (including classifying `usage_limit` into `QuotaRest`) ahead of secondary fallback failures, and `sync_first_party_fabushi_router_readiness` marks unconfigured `fabushi` gateways (`hosted_gateway_ready == false`) unavailable in the local router.",
+            "Prevented virtual Fabushi model IDs (`fabushi-free-coder`, `fabushi/free-fast`, etc.) and retired Vertex AI text models (`gemini-2.5-flash` / `gemini-2.5-pro` / `gemini-2.5-flash-lite`, retired Oct 2026) from causing cascading HTTP 404 errors: remapped virtual/cross-vendor models in both the server gateway and `ProviderRouter` (`foreign_vendor_mismatch`, `sanitize_vertex_wire_model`) and migrated Google Vertex AI defaults and GA execution fallbacks to active GA `gemini-3.8-flash` / `gemini-3.5-flash` / `gemini-3.5-flash-lite`.",
+            "Removed nested `Provider protocol error: All providers exhausted:` SSE double-wrapping across server gateway and client SSE parsers, upgraded chat error cards to classify and extract JSON from the primary failed/cooled-down provider first (adding dedicated `quota_exhausted` and `model_not_found` guidance), and raised raw error detail truncation from 1000 to 2000 characters."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.68.4",
     "date": "2026-12-16",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.4",

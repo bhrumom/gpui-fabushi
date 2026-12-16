@@ -428,7 +428,10 @@ impl CircuitBreaker {
         {
             (RestKind::OverloadRest, OVERLOAD_REST_MS)
         } else if !is_transient_per_minute_or_dsq_429
-            && (reset_at_ms.is_some() || err_lower.contains("quota"))
+            && (reset_at_ms.is_some()
+                || err_lower.contains("quota")
+                || err_lower.contains("usage_limit")
+                || err_lower.contains("usage limit"))
         {
             let dur = reset_at_ms
                 .map(|r| (r - now_ms).max(1000))
@@ -513,6 +516,16 @@ pub struct RouteDecisionTrace {
     pub candidates_considered: usize,
     #[serde(default)]
     pub masking_hits: usize,
+}
+
+/// Active seat cooldown diagnostic surfaced when primary seats are skipped during routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSeatCooldownDetail {
+    pub until_ms: i64,
+    pub is_transient: bool,
+    pub kind: Option<RestKind>,
+    pub status: Option<u16>,
+    pub last_error: Option<String>,
 }
 
 /// Mutable routing state holding seat decay counters, rotation cursors, affinity, and trace ring buffer.
@@ -625,21 +638,49 @@ impl RouteRuntimeMetrics {
         }
     }
 
-    pub fn active_cooldown_info(&self, seat_key: &str, now_ms: i64) -> Option<(i64, bool)> {
+    pub fn active_cooldown_detail(
+        &self,
+        seat_key: &str,
+        now_ms: i64,
+    ) -> Option<ActiveSeatCooldownDetail> {
         let mut until_ms: Option<i64> = None;
-        let mut transient = true;
+        let mut is_transient = true;
+        let mut kind: Option<RestKind> = None;
+        let mut status: Option<u16> = None;
+        let mut last_error: Option<String> = None;
         if let Some(seat) = self.seats.get(seat_key)
             && seat.is_in_cooldown(now_ms)
         {
             until_ms = Some(seat.cooldown_until_ms);
+            status = seat.last_status;
         }
         if let Some(rest) = self.circuit_breaker.rests.get(seat_key)
             && rest.is_active(now_ms)
         {
             until_ms = Some(until_ms.map_or(rest.until_ms, |u| u.max(rest.until_ms)));
-            transient = matches!(rest.kind, RestKind::RateRest | RestKind::OverloadRest);
+            is_transient = matches!(rest.kind, RestKind::RateRest | RestKind::OverloadRest);
+            kind = Some(rest.kind);
+            if rest.status.is_some() {
+                status = rest.status;
+            }
+            if let Some(ref err) = rest.error
+                && !err.trim().is_empty()
+            {
+                last_error = Some(err.clone());
+            }
         }
-        until_ms.map(|u| (u, transient))
+        until_ms.map(|u| ActiveSeatCooldownDetail {
+            until_ms: u,
+            is_transient,
+            kind,
+            status,
+            last_error,
+        })
+    }
+
+    pub fn active_cooldown_info(&self, seat_key: &str, now_ms: i64) -> Option<(i64, bool)> {
+        self.active_cooldown_detail(seat_key, now_ms)
+            .map(|d| (d.until_ms, d.is_transient))
     }
 
     pub fn cap_transient_seat_cooldown(&mut self, seat_key: &str, max_until_ms: i64) {

@@ -223,6 +223,28 @@ pub fn inject_first_party_fabushi_provider_into_host(
     true
 }
 
+/// Synchronizes the server's `hosted_gateway_ready` signal into the local `ProviderRouter` so an
+/// unconfigured Fabushi Cloud gateway is marked unavailable and excluded from `fallback_chain`.
+pub fn sync_first_party_fabushi_router_readiness(
+    router: &gpui_telegram_agent::hermes::providers::ProviderRouter,
+    hosted_gateway_ready: Option<bool>,
+) {
+    match hosted_gateway_ready {
+        Some(false) => {
+            router.mark_provider_unavailable(
+                "fabushi",
+                "provider_not_configured",
+                "服务端尚未配置托管推理上游 API Key，请联系管理员配置或使用自有服务商",
+            );
+            router.reconcile_active_provider();
+        }
+        Some(true) => {
+            router.mark_provider_usable("fabushi");
+        }
+        None => {}
+    }
+}
+
 /// Builds a canonical `"fabushi"` [`MagpieProviderDto`] reflecting live hosted model availability
 /// and honest `hosted_gateway_ready` status.
 pub fn build_first_party_fabushi_magpie_provider(
@@ -1058,8 +1080,8 @@ impl AppShell {
 
         if let Some(ref host) = self.bot_browser.local_fabushi {
             let uid_str = self.session_sync.user_id.map(|u| u.to_string());
-            let should_activate = force_activate
-                && snap.as_ref().and_then(|s| s.hosted_gateway_ready) != Some(false);
+            let gw_ready = snap.as_ref().and_then(|s| s.hosted_gateway_ready);
+            let should_activate = force_activate && gw_ready != Some(false);
             let _ = inject_first_party_fabushi_provider_into_host(
                 host,
                 uid_str.as_deref(),
@@ -1069,6 +1091,12 @@ impl AppShell {
                 &models,
                 should_activate,
             );
+            let core = host.core_engine();
+            let router = match uid_str.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(uid) => core.providers_for_user(uid),
+                None => core.providers().clone(),
+            };
+            sync_first_party_fabushi_router_readiness(&router, gw_ready);
         }
         Some(("fabushi".to_string(), chosen_model))
     }
@@ -4794,5 +4822,52 @@ mod sanitize_remote_magpie_state_tests {
         let fab = st.providers.iter().find(|p| p.provider_id == "fabushi").unwrap();
         assert!(!fab.usable);
         assert_eq!(fab.unavailable_code.as_deref(), Some("provider_not_configured"));
+
+        // Local ProviderRouter must honestly mark unconfigured `fabushi` unavailable so
+        // `ProviderRouter::complete` never falls back onto an unconfigured hosted gateway.
+        let router = gpui_telegram_agent::hermes::providers::ProviderRouter::new();
+        let primary = gpui_telegram_agent::hermes::providers::ProviderConfig::openai_compatible(
+            "codex:alice@example.com",
+            "Codex",
+            "https://chatgpt.com/backend-api/codex",
+            "gpt-6.2-sol",
+            "sk-codex",
+        );
+        router.register_provider(primary);
+        router.register_provider(cfg);
+        router
+            .set_active("codex:alice@example.com", Some("gpt-6.2-sol"))
+            .unwrap();
+        assert!(
+            gpui_telegram_agent::hermes::providers::ProviderRouter::provider_availability_in_state(
+                &router.snapshot(),
+                "fabushi",
+            )
+            .usable,
+            "fabushi is initially usable before readiness sync"
+        );
+        sync_first_party_fabushi_router_readiness(&router, Some(false));
+        let unready_avail =
+            gpui_telegram_agent::hermes::providers::ProviderRouter::provider_availability_in_state(
+                &router.snapshot(),
+                "fabushi",
+            );
+        assert!(
+            !unready_avail.usable,
+            "unconfigured fabushi gateway must be marked unavailable in local router"
+        );
+        assert_eq!(
+            unready_avail.error_code.as_deref(),
+            Some("provider_not_configured")
+        );
+        sync_first_party_fabushi_router_readiness(&router, Some(true));
+        assert!(
+            gpui_telegram_agent::hermes::providers::ProviderRouter::provider_availability_in_state(
+                &router.snapshot(),
+                "fabushi",
+            )
+            .usable,
+            "ready fabushi gateway should become usable again"
+        );
     }
 }

@@ -4329,6 +4329,15 @@ fn render_bottom_meta_strip(
         .into_any_element()
 }
 
+fn first_provider_entry_from_error(raw: &str) -> &str {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(pos) = lower.find("all providers exhausted:") {
+        let rest = raw[pos + "all providers exhausted:".len()..].trim();
+        return rest.split(" | ").next().unwrap_or(rest).trim();
+    }
+    raw.split(" | ").next().unwrap_or(raw).trim()
+}
+
 fn extract_failed_provider_from_error(raw: &str) -> (Option<String>, Option<String>) {
     // 1. Parse `All providers exhausted: <provider_id>/<model>: ...`
     let lower = raw.to_ascii_lowercase();
@@ -4478,8 +4487,14 @@ fn build_actionable_provider_reason(
                 )
             }
         }
+        "quota_exhausted" => {
+            format!("{provider_lbl} 额度已用尽或处于配额冷却中，可稍后重试、点击「刷新激活」重置冷却或在顶部切换其他服务商")
+        }
         "rate_limited" => {
             format!("{provider_lbl} 触发频率或配额限制 (429)，可稍后重试或在顶部切换其他可用服务商")
+        }
+        "model_not_found" => {
+            format!("{provider_lbl} 未找到对应模型或项目无权访问 (404)，请在顶部切换其他可用模型或检查「服务商设置」")
         }
         "protocol_error" => {
             if let Some(detail) = extract_protocol_error_snippet(raw) {
@@ -4655,46 +4670,80 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
     // Case 2: Prefixed provider/tool failure card containing JSON / HTTP error traces / provider auth or request failures
     if let Some((leading_context, err_text, prefix)) = matched_prefix_with_leading {
         let lower = err_text.to_ascii_lowercase();
+        let primary_entry = first_provider_entry_from_error(err_text);
+        let primary_lower = primary_entry.to_ascii_lowercase();
         let has_embedded_json = err_text.contains('{') && err_text.contains('}');
         let has_http_trace = err_text.contains("HTTP 4")
             || err_text.contains("HTTP 5")
             || err_text.contains("status=")
             || err_text.contains("fieldViolations")
             || err_text.contains("function_declarations");
-        let has_explicit_auth_signal = lower.contains("provider authentication error")
-            || lower.contains("invalid_grant")
-            || lower.contains("oauth token refresh failed")
-            || lower.contains("token refresh failed")
-            || lower.contains("refresh_token_reused")
-            || lower.contains("token expired")
-            || lower.contains("401 unauthorized")
-            || lower.contains("http 401")
-            || lower.contains("http 403")
-            || lower.contains("authentication_error")
-            || lower.contains("invalid api key")
-            || lower.contains("missing api key");
-        let is_rate_limited = lower.contains("http 429")
-            || lower.contains("rate limited")
-            || lower.contains("resource_exhausted");
+        let has_explicit_auth_signal = primary_lower.contains("provider authentication error")
+            || primary_lower.contains("invalid_grant")
+            || primary_lower.contains("oauth token refresh failed")
+            || primary_lower.contains("token refresh failed")
+            || primary_lower.contains("refresh_token_reused")
+            || primary_lower.contains("token expired")
+            || primary_lower.contains("401 unauthorized")
+            || primary_lower.contains("http 401")
+            || primary_lower.contains("http 403")
+            || primary_lower.contains("authentication_error")
+            || primary_lower.contains("invalid api key")
+            || primary_lower.contains("missing api key");
+        let is_quota_exhausted = !has_explicit_auth_signal
+            && (primary_lower.contains("quota_rest")
+                || primary_lower.contains("credit_rest")
+                || primary_lower.contains("usage_limit")
+                || primary_lower.contains("usage limit")
+                || primary_lower.contains("insufficient_quota")
+                || primary_lower.contains("quota exceeded")
+                || primary_lower.contains("credit balance"));
+        let is_rate_limited = !has_explicit_auth_signal
+            && !is_quota_exhausted
+            && (primary_lower.contains("http 429")
+                || primary_lower.contains("rate limited")
+                || primary_lower.contains("rate_limit_error")
+                || primary_lower.contains("rate_limit_exceeded")
+                || primary_lower.contains("resource_exhausted")
+                || primary_lower.contains("rate_rest")
+                || primary_lower.contains("overload_rest")
+                || primary_lower.contains("skipped in cooldown")
+                || primary_lower.contains("too many requests"));
+        let is_model_not_found = !has_explicit_auth_signal
+            && !is_quota_exhausted
+            && !is_rate_limited
+            && (primary_lower.contains("http 404")
+                || primary_lower.contains("was not found")
+                || primary_lower.contains("model not found")
+                || primary_lower.contains("\"not_found\""));
         let is_protocol_or_bad_request = !has_explicit_auth_signal
-            && (lower.contains("provider protocol error")
-                || lower.contains("no tool output found")
-                || lower.contains("no tool call found")
-                || lower.contains("provider upstream http 400")
-                || lower.contains("invalid_request_error")
-                || lower.contains("context_length_exceeded")
-                || lower.contains("maximum context length"));
+            && !is_quota_exhausted
+            && !is_rate_limited
+            && !is_model_not_found
+            && (primary_lower.contains("provider protocol error")
+                || primary_lower.contains("no tool output found")
+                || primary_lower.contains("no tool call found")
+                || primary_lower.contains("provider upstream http 400")
+                || primary_lower.contains("invalid_request_error")
+                || primary_lower.contains("context_length_exceeded")
+                || primary_lower.contains("maximum context length"));
         let is_upstream_5xx = !has_explicit_auth_signal
-            && (lower.contains("provider upstream http 5")
-                || lower.contains("http 500")
-                || lower.contains("http 502")
-                || lower.contains("http 503")
-                || lower.contains("http 504")
-                || lower.contains("service unavailable")
-                || lower.contains("overloaded"));
+            && !is_quota_exhausted
+            && !is_rate_limited
+            && !is_model_not_found
+            && !is_protocol_or_bad_request
+            && (primary_lower.contains("provider upstream http 5")
+                || primary_lower.contains("http 500")
+                || primary_lower.contains("http 502")
+                || primary_lower.contains("http 503")
+                || primary_lower.contains("http 504")
+                || primary_lower.contains("service unavailable")
+                || primary_lower.contains("overloaded"));
         let is_provider_auth_error = has_explicit_auth_signal
             || (lower.contains("provider_error")
+                && !is_quota_exhausted
                 && !is_rate_limited
+                && !is_model_not_found
                 && !is_protocol_or_bad_request
                 && !is_upstream_5xx);
         let is_provider_prefix = matches!(
@@ -4741,8 +4790,12 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             };
 
             let unavailable_code = if is_provider_error {
-                if is_rate_limited {
+                if is_quota_exhausted {
+                    Some("quota_exhausted".to_string())
+                } else if is_rate_limited {
                     Some("rate_limited".to_string())
+                } else if is_model_not_found {
+                    Some("model_not_found".to_string())
                 } else if is_protocol_or_bad_request {
                     Some("protocol_error".to_string())
                 } else if is_upstream_5xx {
@@ -4750,7 +4803,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                 } else {
                     Some(
                         gpui_telegram_agent::hermes::providers::classify_provider_auth_error_code(
-                            err_text,
+                            primary_entry,
                         )
                         .to_string(),
                     )
@@ -4764,7 +4817,9 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                 && matches!(
                     unavailable_code.as_deref(),
                     Some(
-                        "rate_limited"
+                        "quota_exhausted"
+                            | "rate_limited"
+                            | "model_not_found"
                             | "upstream_error"
                             | "oauth_invalid_grant"
                             | "token_expired"
@@ -4775,7 +4830,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             if prefer_actionable_provider_reason {
                 if let Some(ref code) = unavailable_code {
                     concise = build_actionable_provider_reason(
-                        err_text,
+                        primary_entry,
                         failed_provider_id.as_deref(),
                         failed_provider_kind.as_deref(),
                         code,
@@ -4783,13 +4838,16 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                 }
             }
             if concise.is_empty() {
-                if let (Some(j_start), Some(j_end)) = (err_text.find('{'), err_text.rfind('}')) {
-                    if j_start < j_end {
-                        if let Ok(val) =
-                            serde_json::from_str::<serde_json::Value>(&err_text[j_start..=j_end])
-                        {
-                            if let Some(r) = extract_json_reason(&val) {
-                                concise = r;
+                for slice in [primary_entry, err_text] {
+                    if let (Some(j_start), Some(j_end)) = (slice.find('{'), slice.rfind('}')) {
+                        if j_start < j_end {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                                &slice[j_start..=j_end],
+                            ) {
+                                if let Some(r) = extract_json_reason(&val) {
+                                    concise = r;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -4798,7 +4856,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             if concise.is_empty() && is_provider_error {
                 if let Some(ref code) = unavailable_code {
                     concise = build_actionable_provider_reason(
-                        err_text,
+                        primary_entry,
                         failed_provider_id.as_deref(),
                         failed_provider_kind.as_deref(),
                         code,
@@ -4864,7 +4922,13 @@ fn render_structured_error_step_card<V: 'static>(
 
     let is_non_auth_request_err = matches!(
         err.unavailable_code.as_deref(),
-        Some("protocol_error" | "upstream_error" | "rate_limited")
+        Some(
+            "quota_exhausted"
+                | "model_not_found"
+                | "protocol_error"
+                | "upstream_error"
+                | "rate_limited"
+        )
     );
     let recovery_opt = err.is_provider_error.then(|| {
         let pid = err.failed_provider_id.as_deref().unwrap_or("");
@@ -5510,6 +5574,41 @@ mod tests {
             card4.concise_reason.contains("No tool output found"),
             "Protocol error copy should surface the actual protocol reason: {}",
             card4.concise_reason
+        );
+
+        let quota_cooldown_with_fallback_404 = "⚠️ **AI 服务请求失败**\n\nAll providers exhausted: codex:alice@example.com/gpt-6.2-sol: skipped in cooldown (quota_rest, 3540s remaining; HTTP 429: You've reached your usage limit) | fabushi/fabushi-free-coder: Provider upstream HTTP 404: {\"error\":{\"code\":404,\"message\":\"Publisher model was not found\"}}";
+        let card5 = extract_structured_error_payload(quota_cooldown_with_fallback_404)
+            .expect("quota cooldown primary with secondary 404 must render cleanly");
+        assert!(card5.is_provider_error);
+        assert!(!card5.is_provider_auth_error);
+        assert_eq!(
+            card5.failed_provider_id.as_deref(),
+            Some("codex:alice@example.com")
+        );
+        assert_eq!(card5.failed_provider_kind.as_deref(), Some("codex_chatgpt"));
+        assert_eq!(card5.unavailable_code.as_deref(), Some("quota_exhausted"));
+        assert!(
+            card5.concise_reason.contains("Codex / ChatGPT")
+                && card5.concise_reason.contains("额度已用尽"),
+            "primary quota cooldown must drive summary instead of secondary 404 JSON: {}",
+            card5.concise_reason
+        );
+        assert!(
+            !card5.concise_reason.contains("Publisher model"),
+            "secondary fallback 404 JSON must not hijack primary error summary: {}",
+            card5.concise_reason
+        );
+
+        let vertex_404 = "⚠️ **AI 服务请求失败**\n\nAll providers exhausted: google_vertex:bhrum21@gmail.com/gemini-2.5-flash: Provider upstream HTTP 404: {\"error\":{\"code\":404,\"message\":\"Publisher model `projects/p/locations/global/publishers/google/models/gemini-2.5-flash` was not found\",\"status\":\"NOT_FOUND\"}}";
+        let card6 = extract_structured_error_payload(vertex_404)
+            .expect("Vertex 404 must classify as model_not_found");
+        assert!(card6.is_provider_error);
+        assert!(!card6.is_provider_auth_error);
+        assert_eq!(card6.unavailable_code.as_deref(), Some("model_not_found"));
+        assert!(
+            card6.concise_reason.contains("Google Vertex AI") && card6.concise_reason.contains("404"),
+            "404 card must show localized model-not-found hint: {}",
+            card6.concise_reason
         );
     }
 

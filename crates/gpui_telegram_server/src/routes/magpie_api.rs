@@ -4607,13 +4607,35 @@ fn stream_gateway_sse(
                     }
                     Ok(Err(err)) => {
                         settler.release_on_upstream_error();
-                        let err_type = match &err {
-                            ProviderError::Authentication(_) => "authentication_error",
-                            ProviderError::RateLimited { .. } => "rate_limit_error",
-                            ProviderError::Configuration(_) => "invalid_request_error",
-                            _ => "upstream_error",
+                        let (err_type, err_msg) = match &err {
+                            ProviderError::Authentication(m) => {
+                                ("authentication_error", m.clone())
+                            }
+                            ProviderError::RateLimited { .. } => {
+                                ("rate_limit_error", err.to_string())
+                            }
+                            ProviderError::Configuration(m) => ("configuration_error", m.clone()),
+                            ProviderError::Exhausted(inner) => {
+                                let lo = inner.to_ascii_lowercase();
+                                let ty = if lo.contains("provider authentication error")
+                                    || lo.contains("http 401")
+                                    || lo.contains("http 403")
+                                {
+                                    "authentication_error"
+                                } else if lo.contains("http 429")
+                                    || lo.contains("rate limited")
+                                    || lo.contains("quota_rest")
+                                    || lo.contains("resource_exhausted")
+                                {
+                                    "rate_limit_error"
+                                } else {
+                                    "upstream_error"
+                                };
+                                (ty, inner.clone())
+                            }
+                            _ => ("upstream_error", err.to_string()),
                         };
-                        format_sse_error(format, err_type, &err.to_string())
+                        format_sse_error(format, err_type, &err_msg)
                     }
                     Err(join_err) => {
                         settler.release_on_upstream_error();
@@ -6095,6 +6117,41 @@ fn reserve_for_gateway(
     })
 }
 
+fn resolve_router_model_for_virtual_fallback(
+    router: &ProviderRouter,
+    requested_model: &str,
+) -> String {
+    let trimmed = requested_model.trim();
+    if !gpui_telegram_agent::hermes::providers::is_fabushi_virtual_model(trimmed) {
+        return trimmed.to_string();
+    }
+    let snap = router.snapshot();
+    if let Some(cfg) = snap.providers.get(&snap.active_provider_id) {
+        let explicitly_owned = cfg.default_model.eq_ignore_ascii_case(trimmed)
+            || cfg
+                .fallback_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(trimmed))
+            || snap.model_profiles.values().any(|mp| {
+                mp.provider_id == cfg.id
+                    && (mp.model.eq_ignore_ascii_case(trimmed)
+                        || mp.id.eq_ignore_ascii_case(trimmed))
+            });
+        if explicitly_owned {
+            return trimmed.to_string();
+        }
+        if cfg.api_mode == ApiMode::GoogleVertex {
+            return gpui_telegram_agent::hermes::providers::pick_active_vertex_model(cfg);
+        }
+        if !cfg.default_model.trim().is_empty()
+            && !gpui_telegram_agent::hermes::providers::is_fabushi_virtual_model(&cfg.default_model)
+        {
+            return cfg.default_model.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 async fn handle_gateway_completion_with_scope(
     headers: HeaderMap,
     state: Arc<AppState>,
@@ -6343,16 +6400,21 @@ async fn handle_gateway_completion_with_scope(
     // - Always reserve & capture personal `user_router` calls as `BillingSource::Byok` with
     //   `zero_cost_override()` so the caller's paid Credits / Go allowance are never deducted
     //   for their own API key.
+    // - Never forward virtual Fabushi Cloud model IDs (`fabushi-free-coder`, `fabushi/free-fast`,
+    //   etc.) verbatim to a personal/global BYOK provider (e.g. Google Vertex AI).
     if scope != GatewayRouteScope::InferenceGo {
         if let Some(auth_caller) = caller.authenticated() {
             let router = user_router(&state, auth_caller.user_id);
             let active_pid = router.active_info().0;
             if !router.needs_provider_selection() && !active_pid.eq_ignore_ascii_case("fabushi") {
+                let mut forwarded = unified;
+                forwarded.model =
+                    resolve_router_model_for_virtual_fallback(&router, &forwarded.model);
                 let metering = match reserve_for_gateway(
                     &state,
                     &caller,
                     &headers,
-                    &unified.model,
+                    &forwarded.model,
                     &active_pid,
                     Some(BillingSource::Byok),
                     est_tokens,
@@ -6365,7 +6427,7 @@ async fn handle_gateway_completion_with_scope(
                     state,
                     Some(auth_caller.user_id),
                     router,
-                    unified,
+                    forwarded,
                     format,
                     Some(metering),
                 )
@@ -6377,11 +6439,14 @@ async fn handle_gateway_completion_with_scope(
     let global_router = state.fabushi_core().providers().clone();
     let global_pid = global_router.active_info().0;
     if !global_router.needs_provider_selection() && !global_pid.eq_ignore_ascii_case("fabushi") {
+        let mut forwarded = unified;
+        forwarded.model =
+            resolve_router_model_for_virtual_fallback(&global_router, &forwarded.model);
         let metering = match reserve_for_gateway(
             &state,
             &caller,
             &headers,
-            &unified.model,
+            &forwarded.model,
             &provider_label,
             preferred_source,
             est_tokens,
@@ -6394,7 +6459,7 @@ async fn handle_gateway_completion_with_scope(
             state,
             caller.authenticated().map(|c| c.user_id),
             global_router,
-            unified,
+            forwarded,
             format,
             Some(metering),
         )
@@ -7043,6 +7108,37 @@ mod cloud_oauth_boundary_tests {
         let req_low = inbound_gemini_to_unified("gemini-3.8-flash", true, &body_low)
             .expect("valid snake_case thinking_level request");
         assert_eq!(req_low.thinking_budget_tokens, Some(1024));
+    }
+
+    #[test]
+    fn resolve_router_model_for_virtual_fallback_remaps_fabushi_free_on_vertex() {
+        let router = ProviderRouter::new();
+        let cfg = ProviderConfig::google_vertex(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            "https://aiplatform.googleapis.com/v1",
+            "gemini-2.5-flash",
+            Some("proj-1".into()),
+        );
+        router.register_provider(cfg);
+        router
+            .set_active("google_vertex:bhrum21@gmail.com", Some("gemini-2.5-flash"))
+            .unwrap();
+
+        assert_eq!(
+            resolve_router_model_for_virtual_fallback(&router, "fabushi-free-coder"),
+            "gemini-3.8-flash",
+            "virtual fabushi-free-coder must map to active GA Vertex model instead of leaking verbatim or hitting retired gemini-2.5-flash"
+        );
+        assert_eq!(
+            resolve_router_model_for_virtual_fallback(&router, "fabushi/free-fast"),
+            "gemini-3.8-flash"
+        );
+        assert_eq!(
+            resolve_router_model_for_virtual_fallback(&router, "gemini-4-neon"),
+            "gemini-4-neon",
+            "non-virtual models must pass through untouched"
+        );
     }
 }
 

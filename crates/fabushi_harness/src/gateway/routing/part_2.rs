@@ -535,5 +535,35 @@ mod tests {
         assert!(transient_after);
         assert_eq!(until_after - now_ms, 15_000);
     }
+
+    #[test]
+    fn active_cooldown_detail_preserves_usage_limit_quota_rest_diagnostics() {
+        let mut metrics = RouteRuntimeMetrics::default();
+        let now_ms = 1_700_000_000_000i64;
+        let seat = "codex:alice@example.com/gpt-6.2-sol";
+        metrics.record_failure_disambiguated(
+            seat,
+            "codex:alice@example.com",
+            429,
+            "You've reached your usage limit for gpt-6.2-sol",
+            None,
+            None,
+            now_ms,
+        );
+        let detail = metrics
+            .active_cooldown_detail(seat, now_ms)
+            .expect("cooldown detail must be present");
+        assert!(!detail.is_transient, "usage limit must enter non-transient QuotaRest");
+        assert_eq!(detail.kind, Some(RestKind::QuotaRest));
+        assert_eq!(detail.status, Some(429));
+        assert!(
+            detail
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("usage limit")),
+            "detail must retain original upstream error: {:?}",
+            detail.last_error
+        );
+    }
 }
 

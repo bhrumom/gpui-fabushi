@@ -1032,7 +1032,73 @@ impl ProviderConfig {
         cfg.api_mode = ApiMode::GeminiGenerateContent;
         cfg
     }
+}
 
+/// Active Vertex AI GA Flash fallback model (replaces retired `gemini-2.5-flash` / `gemini-2.5-pro`).
+pub const DEFAULT_VERTEX_GA_MODEL: &str = "gemini-3.8-flash";
+
+/// Returns `true` for curated Fabushi Cloud virtual/aliased model IDs that must be mapped by
+/// `HostedRoutingPool` and must NEVER be forwarded verbatim to third-party vendor endpoints
+/// (such as Google Vertex AI `/publishers/google/models/...`, OpenAI Codex, or Anthropic).
+pub fn is_fabushi_virtual_model(model: &str) -> bool {
+    let lo = model.trim().to_ascii_lowercase();
+    lo.starts_with("fabushi-")
+        || lo.starts_with("fabushi/")
+        || matches!(
+            lo.as_str(),
+            "big-pickle"
+                | "system-one-decision"
+                | "deepseek-v4.1-flash-free"
+                | "mimo-v2.6-flash-free"
+        )
+}
+
+/// Returns `true` when `model` is a text-generation model ID retired on Google Cloud Vertex AI
+/// (`gemini-1.0-*`, `gemini-1.5-*`, `gemini-2.0-*`, `gemini-2.5-flash`/`pro`/`flash-lite`,
+/// `gemini-3-pro-preview`, `gemini-3.6-flash`), while keeping live specialty endpoints
+/// (`gemini-2.5-flash-image`, `gemini-live-2.5-flash-native-audio`) intact.
+pub fn is_retired_vertex_model(model: &str) -> bool {
+    let lo = model.trim().to_ascii_lowercase();
+    let clean = lo.strip_prefix("models/").unwrap_or(&lo);
+    if clean.contains("-image") || clean.starts_with("gemini-live-") || clean.contains("native-audio")
+    {
+        return false;
+    }
+    clean.starts_with("gemini-1.0-")
+        || clean.starts_with("gemini-1.5-")
+        || clean.starts_with("gemini-2.0-")
+        || clean == "gemini-2.5-flash"
+        || clean.starts_with("gemini-2.5-flash-00")
+        || clean.starts_with("gemini-2.5-flash-preview")
+        || clean == "gemini-2.5-flash-lite"
+        || clean.starts_with("gemini-2.5-flash-lite-00")
+        || clean.starts_with("gemini-2.5-flash-lite-preview")
+        || clean == "gemini-2.5-pro"
+        || clean.starts_with("gemini-2.5-pro-00")
+        || clean.starts_with("gemini-2.5-pro-preview")
+        || clean == "gemini-3-pro-preview"
+        || clean == "gemini-3.6-flash"
+}
+
+/// Selects the first non-retired Vertex AI model configured on `cfg`, falling back to active GA
+/// [`DEFAULT_VERTEX_GA_MODEL`] (`gemini-3.8-flash`).
+pub fn pick_active_vertex_model(cfg: &ProviderConfig) -> String {
+    let is_usable_vertex = |m: &str| {
+        let t = m.trim();
+        !t.is_empty() && !is_fabushi_virtual_model(t) && !is_retired_vertex_model(t)
+    };
+    if is_usable_vertex(&cfg.default_model) {
+        return cfg.default_model.trim().to_string();
+    }
+    for m in &cfg.fallback_models {
+        if is_usable_vertex(m) {
+            return m.trim().to_string();
+        }
+    }
+    DEFAULT_VERTEX_GA_MODEL.to_string()
+}
+
+impl ProviderConfig {
     pub fn google_vertex(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -1044,7 +1110,11 @@ impl ProviderConfig {
         cfg.api_mode = ApiMode::GoogleVertex;
         cfg.is_subscription = true;
         cfg.no_key_required = true;
-        cfg.fallback_models = vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()];
+        cfg.fallback_models = vec![
+            DEFAULT_VERTEX_GA_MODEL.to_string(),
+            "gemini-3.5-flash".to_string(),
+            "gemini-3.5-flash-lite".to_string(),
+        ];
         cfg.preset_id = Some("google-vertex".to_string());
         if let Some(proj) = quota_project_id {
             cfg.headers.insert("x-goog-user-project".to_string(), proj);
@@ -1105,8 +1175,13 @@ pub fn subscription_to_provider_config(sub: &SubscriptionAccount) -> ProviderCon
                 ApiMode::GoogleVertex,
                 sub.default_model
                     .clone()
-                    .unwrap_or_else(|| "gemini-2.5-flash".to_string()),
-                vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()],
+                    .filter(|m| !m.trim().is_empty() && !is_retired_vertex_model(m))
+                    .unwrap_or_else(|| DEFAULT_VERTEX_GA_MODEL.to_string()),
+                vec![
+                    DEFAULT_VERTEX_GA_MODEL.to_string(),
+                    "gemini-3.5-flash".to_string(),
+                    "gemini-3.5-flash-lite".to_string(),
+                ],
                 Some("google-vertex".to_string()),
                 true,
             )
@@ -4720,13 +4795,33 @@ impl ProviderRouter {
         request: ProviderRequest,
         stream_tx: Option<mpsc::Sender<ProviderStreamEvent>>,
     ) -> Result<ProviderResponse, ProviderError> {
+        let mut skipped_primary_diagnostics: Vec<String> = Vec::new();
         let state = self.snapshot();
         if state.active_provider_id != "local_hermes"
-            && state
+            && let Some(h) = state
                 .provider_health
                 .get(&state.active_provider_id)
-                .is_some_and(|h| !h.usable)
+                .filter(|h| !h.usable)
         {
+            let mdl_hint = if request.model.trim().is_empty() {
+                state.active_model.as_str()
+            } else {
+                request.model.trim()
+            };
+            let code_lbl = h
+                .error_code
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("unavailable");
+            let reason_lbl = h
+                .reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("provider marked unavailable");
+            skipped_primary_diagnostics.push(format!(
+                "{}/{}: skipped (provider unavailable [{code_lbl}]: {reason_lbl})",
+                state.active_provider_id, mdl_hint
+            ));
             self.reconcile_active_provider();
         }
         let state = self.snapshot();
@@ -4976,6 +5071,40 @@ impl ProviderRouter {
                     if let Some(pid) = owner_pid {
                         push_unique_target(pid, requested_model.clone(), "model_owner");
                         routed_explicit_owner = true;
+                    } else if skipped_primary_diagnostics.len() < 2 {
+                        // Record why an unavailable provider that explicitly owns `requested_model`
+                        // (e.g. an expired/errored Codex seat for `gpt-6.2-sol`) was skipped.
+                        if let Some((unusable_pid, h)) = state.providers.values().find_map(|p| {
+                            let owns = p.default_model.eq_ignore_ascii_case(&requested_model)
+                                || p.fallback_models
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case(&requested_model));
+                            if !owns {
+                                return None;
+                            }
+                            let h = state.provider_health.get(&p.id)?;
+                            (!h.usable).then_some((p.id.as_str(), h))
+                        }) {
+                            let prefix = format!("{unusable_pid}/{requested_model}:");
+                            if !skipped_primary_diagnostics
+                                .iter()
+                                .any(|d| d.starts_with(&prefix))
+                            {
+                                let code_lbl = h
+                                    .error_code
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("unavailable");
+                                let reason_lbl = h
+                                    .reason
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("provider marked unavailable");
+                                skipped_primary_diagnostics.push(format!(
+                                    "{unusable_pid}/{requested_model}: skipped (provider unavailable [{code_lbl}]: {reason_lbl})"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -4997,26 +5126,48 @@ impl ProviderRouter {
                         let foreign_vendor_mismatch = !cfg_lists_model
                             && match cfg.api_mode {
                                 ApiMode::GoogleVertex => {
-                                    req_lower.starts_with("gpt-")
+                                    let is_google_publisher = req_lower.starts_with("gemini-")
+                                        || req_lower.starts_with("gemma-")
+                                        || req_lower.starts_with("learnlm-");
+                                    is_fabushi_virtual_model(&req_lower) || !is_google_publisher
+                                }
+                                ApiMode::GeminiGenerateContent => {
+                                    is_fabushi_virtual_model(&req_lower)
+                                        || req_lower.starts_with("gpt-")
                                         || req_lower.starts_with("o1")
                                         || req_lower.starts_with("o3")
                                         || req_lower.starts_with("o4")
+                                        || req_lower.starts_with("claude-")
+                                        || req_lower.starts_with("deepseek-")
+                                        || req_lower.starts_with("qwen")
+                                        || req_lower.starts_with("grok-")
                                         || req_lower.contains("codex")
                                 }
                                 ApiMode::CodexResponses => {
                                     req_lower.starts_with("gemini-")
                                         || req_lower.starts_with("claude-")
+                                        || is_fabushi_virtual_model(&req_lower)
+                                }
+                                ApiMode::AnthropicMessages => {
+                                    req_lower.starts_with("gemini-")
+                                        || req_lower.starts_with("gpt-")
+                                        || is_fabushi_virtual_model(&req_lower)
                                 }
                                 _ => false,
                             };
                         if foreign_vendor_mismatch {
+                            let rewritten = if cfg.api_mode == ApiMode::GoogleVertex {
+                                pick_active_vertex_model(cfg)
+                            } else {
+                                cfg.default_model.clone()
+                            };
                             tracing::warn!(
                                 requested_model = %requested_model,
                                 active_provider = %cfg.id,
-                                rewritten_model = %cfg.default_model,
+                                rewritten_model = %rewritten,
                                 "Requested model vendor mismatches active usable provider; routing to active provider default model"
                             );
-                            (cfg.default_model.clone(), "primary_vendor_fallback")
+                            (rewritten, "primary_vendor_fallback")
                         } else {
                             (requested_model.clone(), "primary")
                         }
@@ -5277,13 +5428,52 @@ impl ProviderRouter {
                     continue;
                 }
                 let seat_key = format!("{pid}/{mdl}");
-                if let Some((until_ms, is_transient)) = m.active_cooldown_info(&seat_key, now_ms) {
-                    if is_transient
+                if let Some(detail) = m.active_cooldown_detail(&seat_key, now_ms) {
+                    if skipped_primary_diagnostics.len() < 2 {
+                        let rem_secs = (detail.until_ms.saturating_sub(now_ms) + 999) / 1000;
+                        let rest_lbl = detail.kind.map(|k| k.as_str()).unwrap_or("cooldown");
+                        let status_part = detail
+                            .status
+                            .map(|s| format!("HTTP {s}"))
+                            .unwrap_or_default();
+                        let last_err_part = detail
+                            .last_error
+                            .as_deref()
+                            .map(|e| {
+                                let compact = e.split_whitespace().collect::<Vec<_>>().join(" ");
+                                if compact.chars().count() > 160 {
+                                    let head: String = compact.chars().take(159).collect();
+                                    format!("{head}…")
+                                } else {
+                                    compact
+                                }
+                            })
+                            .unwrap_or_default();
+                        let summary = match (status_part.is_empty(), last_err_part.is_empty()) {
+                            (false, false) => format!(
+                                "skipped in cooldown ({rest_lbl}, {rem_secs}s remaining; {status_part}: {last_err_part})"
+                            ),
+                            (false, true) => format!(
+                                "skipped in cooldown ({rest_lbl}, {rem_secs}s remaining; {status_part})"
+                            ),
+                            (true, false) => format!(
+                                "skipped in cooldown ({rest_lbl}, {rem_secs}s remaining; {last_err_part})"
+                            ),
+                            (true, true) => {
+                                format!("skipped in cooldown ({rest_lbl}, {rem_secs}s remaining)")
+                            }
+                        };
+                        let entry = format!("{pid}/{mdl}: {summary}");
+                        if !skipped_primary_diagnostics.contains(&entry) {
+                            skipped_primary_diagnostics.push(entry);
+                        }
+                    }
+                    if detail.is_transient
                         && earliest_transient
                             .as_ref()
-                            .is_none_or(|(best_until, _)| until_ms < *best_until)
+                            .is_none_or(|(best_until, _)| detail.until_ms < *best_until)
                     {
-                        earliest_transient = Some((until_ms, target));
+                        earliest_transient = Some((detail.until_ms, target));
                     }
                 } else {
                     active.push(target);
@@ -5320,21 +5510,36 @@ impl ProviderRouter {
                     active_targets.insert(0, recovered_target);
                 } else if active_targets.is_empty() {
                     let retry_secs = ((remaining_ms + 999) / 1000).clamp(1, 60) as u64;
+                    let msg = if skipped_primary_diagnostics.is_empty() {
+                        "All candidate providers are currently in cooldown or rest".to_string()
+                    } else {
+                        format!(
+                            "All candidate providers are currently in cooldown or rest: {}",
+                            skipped_primary_diagnostics.join(" | ")
+                        )
+                    };
                     return Err(ProviderError::RateLimited {
                         status: 429,
                         retry_after_secs: Some(retry_secs),
-                        message: "All candidate providers are currently in cooldown or rest"
-                            .to_string(),
+                        message: msg,
                     });
                 }
             }
         }
 
         if active_targets.is_empty() {
+            let msg = if skipped_primary_diagnostics.is_empty() {
+                "All candidate providers are currently in cooldown or rest".to_string()
+            } else {
+                format!(
+                    "All candidate providers are currently in cooldown or rest: {}",
+                    skipped_primary_diagnostics.join(" | ")
+                )
+            };
             return Err(ProviderError::RateLimited {
                 status: 429,
                 retry_after_secs: Some(5),
-                message: "All candidate providers are currently in cooldown or rest".to_string(),
+                message: msg,
             });
         }
 
@@ -5694,6 +5899,7 @@ impl ProviderRouter {
                     }
                     errors.push(format!("{provider_id}/{model}: {err}"));
                     if targets_len == 1
+                        && skipped_primary_diagnostics.is_empty()
                         && (!state.allow_local_fallback || provider_id == "local_hermes")
                     {
                         return Err(err);
@@ -5711,6 +5917,13 @@ impl ProviderRouter {
             for (pid, mdl) in recorded_transport_cooldowns {
                 m.clear_seat_cooldown(&format!("{pid}/{mdl}"));
             }
+        }
+
+        if !skipped_primary_diagnostics.is_empty() {
+            skipped_primary_diagnostics.extend(errors);
+            return Err(ProviderError::Exhausted(
+                skipped_primary_diagnostics.join(" | "),
+            ));
         }
 
         Err(ProviderError::Exhausted(errors.join(" | ")))
@@ -8481,11 +8694,17 @@ pub(crate) fn select_execution_fallback_models(
     }
 
     let is_retired = |m: &str| {
-        let lo = m.to_ascii_lowercase();
-        lo.starts_with("gemini-1.5-") || lo.starts_with("gemini-1.0-")
+        if cfg.api_mode == ApiMode::GoogleVertex {
+            is_retired_vertex_model(m)
+        } else {
+            let lo = m.to_ascii_lowercase();
+            lo.starts_with("gemini-1.5-") || lo.starts_with("gemini-1.0-")
+        }
     };
     let active_pool: Vec<String> = if deduped.iter().any(|m| !is_retired(m)) {
         deduped.into_iter().filter(|m| !is_retired(m)).collect()
+    } else if cfg.api_mode == ApiMode::GoogleVertex {
+        Vec::new()
     } else {
         deduped
     };
@@ -8502,9 +8721,27 @@ pub(crate) fn select_execution_fallback_models(
         }
     }
 
-    // 1. Prefer high-capacity GA Flash (`gemini-2.5-flash` / `gemini-2.5-flash-lite`) from a
-    //    separate Vertex DSQ quota bucket whenever available.
-    for preferred_ga in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+    // 1. Prefer active high-capacity GA Flash models (`gemini-3.8-flash`, `gemini-3.5-flash`,
+    //    `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`) from a separate quota bucket whenever
+    //    available. Vertex AI retired `gemini-2.5-*` text models in Oct 2026; keep 2.5 fallback
+    //    candidates strictly for non-Vertex Gemini API endpoints.
+    let preferred_ga_models: &[&str] = if cfg.api_mode == ApiMode::GoogleVertex {
+        &[
+            DEFAULT_VERTEX_GA_MODEL,
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+        ]
+    } else {
+        &[
+            DEFAULT_VERTEX_GA_MODEL,
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ]
+    };
+    for preferred_ga in preferred_ga_models {
         if let Some(found) = active_pool
             .iter()
             .find(|m| m.eq_ignore_ascii_case(preferred_ga))
@@ -8514,26 +8751,38 @@ pub(crate) fn select_execution_fallback_models(
         }
     }
 
-    // On real production Google Vertex AI endpoints, guarantee `gemini-2.5-flash` is available as a
-    // high-capacity GA safety net even if the synced model list only contained `gemini-4-*` preview models.
+    // On real production Google Vertex AI endpoints, guarantee active GA `gemini-3.8-flash`
+    // (or `gemini-3.5-flash` when primary is already `gemini-3.8-flash`) is available as a
+    // high-capacity safety net even if an older persisted config only listed retired `gemini-2.5-*`
+    // or `gemini-4-*` preview models.
     let is_real_prod_vertex = cfg.api_mode == ApiMode::GoogleVertex
         && !is_offline_test_mode()
         && !fabushi_harness::gateway::is_loopback_server_url(&cfg.base_url);
-    if is_real_prod_vertex
-        && !primary_trimmed.eq_ignore_ascii_case("gemini-2.5-flash")
-        && !selected
+    if is_real_prod_vertex {
+        let safety_net = if primary_trimmed.eq_ignore_ascii_case(DEFAULT_VERTEX_GA_MODEL) {
+            "gemini-3.5-flash"
+        } else {
+            DEFAULT_VERTEX_GA_MODEL
+        };
+        if !selected
             .iter()
-            .any(|m| m.eq_ignore_ascii_case("gemini-2.5-flash"))
-    {
-        push_selected(&mut selected, primary_trimmed, "gemini-2.5-flash".to_string());
+            .any(|m| m.eq_ignore_ascii_case(safety_net))
+        {
+            push_selected(&mut selected, primary_trimmed, safety_net.to_string());
+        }
     }
 
-    // 2. Next prefer a different-family GA Pro or Flash model (`gemini-2.5-pro`, `gemini-3.8-flash`, etc.).
-    if let Some(found_pro) = active_pool
-        .iter()
-        .find(|m| m.eq_ignore_ascii_case("gemini-2.5-pro"))
-    {
-        push_selected(&mut selected, primary_trimmed, found_pro.clone());
+    // 2. Next prefer a different-family GA Flash or Pro model.
+    let preferred_secondary: &[&str] = if cfg.api_mode == ApiMode::GoogleVertex {
+        &["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"]
+    } else {
+        &["gemini-3.5-flash", "gemini-2.5-pro"]
+    };
+    for sec in preferred_secondary {
+        if let Some(found) = active_pool.iter().find(|m| m.eq_ignore_ascii_case(sec)) {
+            push_selected(&mut selected, primary_trimmed, found.clone());
+            break;
+        }
     }
     for m in &active_pool {
         if selected.len() >= MAX_VERTEX_EXEC_FALLBACKS {
@@ -8843,10 +9092,12 @@ pub fn normalize_wire_model_for_provider(provider_id: &str, base_url: &str, mode
             return "anthropic/claude-sonnet-4".to_string();
         }
         if lower_pid == "google"
+            || lower_pid.contains("vertex")
             || lower_pid.contains("gemini")
+            || lower_url.contains("aiplatform.googleapis.com")
             || lower_url.contains("generativelanguage.googleapis.com")
         {
-            return "gemini-2.5-flash".to_string();
+            return DEFAULT_VERTEX_GA_MODEL.to_string();
         }
         return m.to_string();
     }
@@ -8866,6 +9117,29 @@ pub fn normalize_wire_model_for_provider(provider_id: &str, base_url: &str, mode
     } else {
         m.to_string()
     }
+}
+
+/// Sanitizes an outbound Google Vertex AI model ID right before wire dispatch so virtual Fabushi
+/// model IDs (`fabushi-free-coder`, `fabushi/free-fast`, etc.) and retired Vertex text models
+/// (`gemini-2.5-flash` / `gemini-2.5-pro` / `gemini-2.5-flash-lite`) on production Vertex endpoints
+/// never cause guaranteed HTTP 404 errors.
+pub fn sanitize_vertex_wire_model(
+    cfg: &ProviderConfig,
+    model: &str,
+    is_prod_endpoint: bool,
+) -> String {
+    let trimmed = model.trim();
+    if is_fabushi_virtual_model(trimmed) {
+        return pick_active_vertex_model(cfg);
+    }
+    if is_prod_endpoint && is_retired_vertex_model(trimmed) {
+        let lo = trimmed.to_ascii_lowercase();
+        if lo.contains("flash-lite") {
+            return "gemini-3.5-flash-lite".to_string();
+        }
+        return pick_active_vertex_model(cfg);
+    }
+    trimmed.to_string()
 }
 
 fn prepare_wire_request(
@@ -8890,6 +9164,19 @@ fn prepare_wire_request(
     } else {
         normalize_wire_model_for_provider(&cfg.id, base_url, requested)
     };
+    if cfg.api_mode == ApiMode::GoogleVertex {
+        let is_prod = !is_offline_test_mode()
+            && !fabushi_harness::gateway::is_loopback_server_url(base_url);
+        wire.model = sanitize_vertex_wire_model(cfg, &wire.model, is_prod);
+    } else if matches!(
+        cfg.api_mode,
+        ApiMode::CodexResponses | ApiMode::AnthropicMessages | ApiMode::GeminiGenerateContent
+    ) && is_fabushi_virtual_model(&wire.model)
+        && !cfg.default_model.trim().is_empty()
+        && !is_fabushi_virtual_model(&cfg.default_model)
+    {
+        wire.model = normalize_wire_model_for_provider(&cfg.id, base_url, cfg.default_model.trim());
+    }
     wire
 }
 
@@ -9699,6 +9986,51 @@ fn extract_reasoning_field_text(obj: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn classify_sse_or_json_upstream_error(val: &Value, msg: String) -> ProviderError {
+    let err_obj = val
+        .get("error")
+        .or_else(|| val.get("response").and_then(|r| r.get("error")));
+    let err_type = err_obj
+        .and_then(|e| e.get("type").or_else(|| e.get("code")))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let cleaned = msg
+        .trim()
+        .strip_prefix("All providers exhausted:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(msg);
+
+    match err_type.as_str() {
+        "authentication_error" | "unauthorized" => ProviderError::Authentication(cleaned),
+        "rate_limit_error" | "rate_limit_exceeded" | "quota_exceeded" => {
+            ProviderError::RateLimited {
+                status: 429,
+                retry_after_secs: None,
+                message: cleaned,
+            }
+        }
+        "provider_not_configured" | "configuration_error" => ProviderError::Configuration(cleaned),
+        "upstream_error" | "server_error" | "bad_gateway" => ProviderError::UpstreamHttp {
+            status: 502,
+            message: cleaned,
+        },
+        _ => {
+            let lo = cleaned.to_ascii_lowercase();
+            if lo.contains("provider upstream http ") || lo.contains("all providers exhausted:") {
+                ProviderError::UpstreamHttp {
+                    status: 502,
+                    message: cleaned,
+                }
+            } else {
+                ProviderError::Protocol(cleaned)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_chat_completions_sse_line(
     line: &str,
@@ -9721,7 +10053,7 @@ async fn process_chat_completions_sse_line(
         .map_err(|e| ProviderError::Protocol(format!("Invalid ChatCompletions SSE JSON: {e}")))?;
 
     if let Some(msg) = extract_upstream_error_message(&val) {
-        return Err(ProviderError::Protocol(msg));
+        return Err(classify_sse_or_json_upstream_error(&val, msg));
     }
 
     if let Some(u) = val.get("usage") {
@@ -9810,7 +10142,7 @@ pub fn parse_chat_completions_json(
     let val: Value = serde_json::from_str(body)
         .map_err(|e| ProviderError::Protocol(format!("Invalid ChatCompletions JSON: {e}")))?;
     if let Some(msg) = extract_upstream_error_message(&val) {
-        return Err(ProviderError::Protocol(msg));
+        return Err(classify_sse_or_json_upstream_error(&val, msg));
     }
     let choice = val
         .get("choices")
@@ -13114,6 +13446,7 @@ mod tests {
             "gemini-4-carbon".into(),
             "gemini-4-helium".into(),
             "gemini-3.8-flash".into(),
+            "gemini-3.5-flash".into(),
             "gemini-2.5-pro".into(),
             "gemini-2.5-flash".into(),
             "gemini-1.5-pro".into(),
@@ -13121,12 +13454,12 @@ mod tests {
         let picked = select_execution_fallback_models(&cfg, "gemini-4-neon");
         assert_eq!(picked.len(), 3, "must cap Vertex fallbacks to 3: {picked:?}");
         assert_eq!(
-            picked[0], "gemini-2.5-flash",
-            "high-capacity GA flash must be prioritized first: {picked:?}"
+            picked[0], "gemini-3.8-flash",
+            "active GA flash (gemini-3.8-flash) must be prioritized first: {picked:?}"
         );
         assert!(
-            !picked.iter().any(|m| m.starts_with("gemini-1.5-")),
-            "retired gemini-1.5-* must be skipped when modern models exist: {picked:?}"
+            !picked.iter().any(|m| is_retired_vertex_model(m)),
+            "retired Vertex models (gemini-1.5-* / gemini-2.5-*) must be skipped when active models exist: {picked:?}"
         );
     }
 
@@ -13157,7 +13490,7 @@ mod tests {
             "gemini-4-neon",
             Some("proj-1".into()),
         );
-        cfg.fallback_models = vec!["gemini-4-hydrogen".into(), "gemini-2.5-flash".into()];
+        cfg.fallback_models = vec!["gemini-4-hydrogen".into(), "gemini-3.8-flash".into()];
         cfg.credentials.add_entry(CredentialEntry::new(
             "vertex_tok",
             "ya29.test-token",
@@ -13189,7 +13522,7 @@ mod tests {
                 .unwrap_or("unknown")
                 .to_string();
             seen_srv.lock().unwrap().push(mdl.clone());
-            if mdl == "gemini-2.5-flash" {
+            if mdl == "gemini-3.8-flash" {
                 (200, vec![], gemini_ok_json("Saved by GA Flash"))
             } else {
                 (429, vec![], vertex_429_pretty_json())
@@ -13227,13 +13560,18 @@ mod tests {
         let resp = router
             .complete(req, None)
             .await
-            .expect("persistent 429 on gemini-4-neon must fail over to gemini-2.5-flash");
-        assert_eq!(resp.model, "gemini-2.5-flash");
+            .expect("persistent 429 on gemini-4-neon must fail over to active GA gemini-3.8-flash");
+        assert_eq!(resp.model, "gemini-3.8-flash");
         assert_eq!(resp.content, "Saved by GA Flash");
         let calls = seen_models.lock().unwrap().clone();
         assert!(
-            !calls.iter().any(|m| m == "gemini-4-hydrogen" || m == "gemini-1.5-pro"),
-            "must jump directly to distinct-bucket GA flash instead of hammering same-family/retired models: {calls:?}"
+            !calls.iter().any(|m| {
+                m == "gemini-4-hydrogen"
+                    || m == "gemini-2.5-flash"
+                    || m == "gemini-2.5-pro"
+                    || m == "gemini-1.5-pro"
+            }),
+            "must jump directly to active GA flash instead of hammering same-family or retired models: {calls:?}"
         );
     }
 
@@ -13871,6 +14209,210 @@ mod tests {
             vec!["primary-model".to_string()],
             "when bot_backup_models_auto=false, no secondary models may be attempted"
         );
+    }
+
+    #[tokio::test]
+    async fn skipped_cooldown_primary_diagnostic_is_prepended_when_fallback_fails() {
+        let fb_url = spawn_mock_http_server(|_path, _body| {
+            (
+                502,
+                vec![],
+                r#"{"error":{"message":"secondary relay unreachable"}}"#.to_string(),
+            )
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+
+        let mut primary = ProviderConfig::openai_compatible(
+            "codex:alice@example.com",
+            "Codex Primary",
+            "http://127.0.0.1:9",
+            "gpt-6.2-sol",
+            "sk-codex-test",
+        );
+        primary.api_mode = ApiMode::CodexResponses;
+        router.register_provider(primary);
+
+        let fallback = ProviderConfig::openai_compatible(
+            "fabushi",
+            "Fabushi Cloud",
+            fb_url,
+            "fabushi-free-coder",
+            "sk-fabushi-test",
+        );
+        router.register_provider(fallback);
+        router
+            .set_active("codex:alice@example.com", Some("gpt-6.2-sol"))
+            .unwrap();
+        router.set_fallback_chain(vec![FallbackTarget {
+            provider_id: "fabushi".to_string(),
+            model: "fabushi-free-coder".to_string(),
+        }]);
+
+        // Put the primary seat into QuotaRest (simulating an earlier step hitting usage limit).
+        {
+            let now_ms = Utc::now().timestamp_millis();
+            let mut m = router.route_metrics.lock().unwrap();
+            m.record_failure_disambiguated(
+                "codex:alice@example.com/gpt-6.2-sol",
+                "codex:alice@example.com",
+                429,
+                "You've reached your usage limit for gpt-6.2-sol",
+                None,
+                None,
+                now_ms,
+            );
+        }
+
+        let mut req = ProviderRequest::new("gpt-6.2-sol", vec![ProviderChatMessage::user("hi")]);
+        req.stream = false;
+        let err = router
+            .complete(req, None)
+            .await
+            .expect_err("must fail when primary is in quota rest and fallback fails");
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("All providers exhausted: codex:alice@example.com/gpt-6.2-sol: skipped in cooldown (quota_rest"),
+            "skipped primary quota cooldown diagnostic must come FIRST instead of disappearing: {msg}"
+        );
+        assert!(
+            msg.contains("HTTP 429") && msg.contains("usage limit"),
+            "diagnostic must preserve original primary quota failure reason: {msg}"
+        );
+        assert!(
+            msg.contains("fabushi/fabushi-free-coder:"),
+            "secondary fallback error should remain visible after primary diagnostic: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fabushi_virtual_model_never_leaks_verbatim_to_google_vertex() {
+        let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_models);
+        let base_url = spawn_mock_http_server(move |path, _body| {
+            let mdl = path
+                .split("/models/")
+                .nth(1)
+                .and_then(|s| s.split(':').next())
+                .unwrap_or("unknown")
+                .to_string();
+            seen_srv.lock().unwrap().push(mdl);
+            (200, vec![], gemini_ok_json("Vertex rewritten cleanly"))
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::google_vertex(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            base_url,
+            "gemini-2.5-flash", // stale retired persisted default_model!
+            Some("proj-1".into()),
+        );
+        cfg.credentials
+            .add_entry(CredentialEntry::new("vertex_tok", "ya29.test", "test"));
+        router.register_provider(cfg);
+        router
+            .set_active("google_vertex:bhrum21@gmail.com", Some("gemini-2.5-flash"))
+            .unwrap();
+
+        let mut req = ProviderRequest::new(
+            "fabushi-free-coder",
+            vec![ProviderChatMessage::user("hello")],
+        );
+        req.stream = false;
+        let resp = router
+            .complete(req, None)
+            .await
+            .expect("virtual fabushi-free-coder routed to Vertex must rewrite to active GA model");
+        assert_eq!(resp.content, "Vertex rewritten cleanly");
+        let calls = seen_models.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["gemini-3.8-flash".to_string()],
+            "must never send literal fabushi-free-coder or retired gemini-2.5-flash to Vertex: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_vertex_wire_model_blocks_virtual_and_retired_prod_models() {
+        let cfg = ProviderConfig::google_vertex(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            "https://aiplatform.googleapis.com/v1",
+            "gemini-2.5-flash",
+            Some("proj-1".into()),
+        );
+        assert_eq!(
+            sanitize_vertex_wire_model(&cfg, "fabushi-free-coder", true),
+            "gemini-3.8-flash"
+        );
+        assert_eq!(
+            sanitize_vertex_wire_model(&cfg, "fabushi/free-fast", false),
+            "gemini-3.8-flash"
+        );
+        assert_eq!(
+            sanitize_vertex_wire_model(&cfg, "gemini-2.5-flash", true),
+            "gemini-3.8-flash"
+        );
+        assert_eq!(
+            sanitize_vertex_wire_model(&cfg, "gemini-2.5-flash-lite", true),
+            "gemini-3.5-flash-lite"
+        );
+        assert_eq!(
+            sanitize_vertex_wire_model(&cfg, "gemini-2.5-flash-image", true),
+            "gemini-2.5-flash-image"
+        );
+        assert_eq!(
+            sanitize_vertex_wire_model(&cfg, "gemini-4-neon", true),
+            "gemini-4-neon"
+        );
+    }
+
+    #[test]
+    fn classify_sse_upstream_error_avoids_protocol_and_nested_exhausted_wrapping() {
+        let sse_upstream = serde_json::json!({
+            "error": {
+                "type": "upstream_error",
+                "message": "All providers exhausted: google_vertex:bhrum21@gmail.com/gemini-3.8-flash: Provider upstream HTTP 404: not found"
+            }
+        });
+        let err = classify_sse_or_json_upstream_error(
+            &sse_upstream,
+            sse_upstream["error"]["message"].as_str().unwrap().to_string(),
+        );
+        assert!(
+            matches!(err, ProviderError::UpstreamHttp { status: 502, .. }),
+            "upstream_error SSE must classify as UpstreamHttp, not Protocol: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("All providers exhausted:"),
+            "must strip nested All providers exhausted wrapper: {err}"
+        );
+
+        let sse_rl = serde_json::json!({
+            "error": {
+                "type": "rate_limit_error",
+                "message": "Rate limit reached"
+            }
+        });
+        let err_rl = classify_sse_or_json_upstream_error(&sse_rl, "Rate limit reached".into());
+        assert!(matches!(err_rl, ProviderError::RateLimited { status: 429, .. }));
+
+        let sse_proto = serde_json::json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": "No tool output found for function call call_123"
+            }
+        });
+        let err_proto = classify_sse_or_json_upstream_error(
+            &sse_proto,
+            "No tool output found for function call call_123".into(),
+        );
+        assert!(matches!(err_proto, ProviderError::Protocol(_)));
     }
 }
 

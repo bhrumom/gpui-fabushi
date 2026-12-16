@@ -14868,8 +14868,8 @@ impl AppShell {
             .unwrap_or(trimmed)
             .trim_start();
         let compact = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-        let detail: String = if compact.chars().count() > 1000 {
-            let head: String = compact.chars().take(999).collect();
+        let detail: String = if compact.chars().count() > 2000 {
+            let head: String = compact.chars().take(1999).collect();
             format!("{head}…")
         } else if compact.is_empty() {
             if is_zh {

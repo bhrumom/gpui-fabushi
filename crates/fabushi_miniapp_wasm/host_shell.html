@@ -836,6 +836,11 @@
     globalEnabled: true,
     loopbackEnabled: false,
     fieldEnabled: false,
+    globalBytes: 0,
+    inFlightGlobalBytes: 0,
+    fileTotalBytes: 0,
+    currentCountryBytes: 0,
+    stagedBytes: 0,
     loopbackRounds: 0,
     loopbackBytes: 0,
     loopbackEndpoint: '',
@@ -1552,6 +1557,7 @@
   // --- Real 47MB+ Chunked File & Sutra Streaming Broadcast ---
   function formatSpeed(bps) {
     const n = Number(bps) || 0;
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB/s';
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB/s';
     if (n >= 1024) return (n / 1024).toFixed(1) + ' KB/s';
     return Math.round(n) + ' B/s';
@@ -1712,6 +1718,9 @@
     activeBroadcast.running = false;
     activeBroadcast.status = 'cancelled';
     activeBroadcast.sessionId = '';
+    activeBroadcast.inFlightGlobalBytes = 0;
+    activeBroadcast.currentCountryBytes = 0;
+    activeBroadcast.stagedBytes = 0;
     if (wasm && lastVm) {
       dispatch({ type: 'transfer_cancelled', session_id: sid || null });
     }
@@ -1792,10 +1801,21 @@
     return { delivered: false, bytesSent: 0, endpoint: list[0] };
   }
 
-  // --- Zero-Copy Host UDP Payload Staging Cache (1000x smaller IPC: ~120B payloadRef vs 105KB Base64) ---
+  // --- Zero-Copy Host UDP Payload Staging Cache (single-shot <= 1 MiB + chunked disk-spill <= 100 MiB) ---
+  const STAGE_SINGLE_SHOT_LIMIT = 1024 * 1024;
+  const STAGE_CHUNK_BYTES = 512 * 1024;
+  const UDP_STREAM_SLICE_BYTES = 512 * 1024;
+  const UDP_INLINE_FALLBACK_SLICE_BYTES = 256 * 1024;
+  const LOOPBACK_SLICE_BYTES = 1024 * 1024;
+  const MAX_LOOPBACK_RPC_BYTES = 4 * 1024 * 1024;
+  const FIELD_SLICE_BYTES = 64 * 1024;
+  const WEB_LOCAL_SLICE_BYTES = 256 * 1024;
+
   const udpStagingState = {
     unsupported: false,
-    cache: new Map(), // cacheKey -> { payloadRef, bytes, sha256 }
+    chunkedUnsupported: false,
+    cache: new Map(), // cacheKey -> { payloadRef, bytes, sha256, storageKind }
+    inFlight: new Map(), // cacheKey -> Promise<string | null>
   };
 
   function isMethodNotFoundError(err) {
@@ -1811,8 +1831,37 @@
     return /PAYLOAD_NOT_FOUND/i.test(text);
   }
 
+  function isFatalBridgeOrOfflineError(err) {
+    if (!err || isAbortError(err)) return false;
+    const code = err.code;
+    const kind = typeof err.kind === 'string' ? err.kind.toUpperCase() : '';
+    if (
+      code === -32008 ||
+      code === -32009 ||
+      kind === 'TIMEOUT' ||
+      kind === 'OFFLINE_UNAVAILABLE' ||
+      kind === 'BRIDGE_CLOSED' ||
+      kind === 'DISCONNECTED'
+    ) {
+      return true;
+    }
+    const msg = typeof err.message === 'string' ? err.message : String(err || '');
+    return /host rpc timeout|bridge\s+(closed|unavailable|disconnected)|host is currently offline/i.test(msg);
+  }
+
   function invalidateStagedUdpPayload(cacheKey) {
-    if (cacheKey) udpStagingState.cache.delete(cacheKey);
+    if (cacheKey) {
+      udpStagingState.cache.delete(cacheKey);
+    }
+  }
+
+  function cacheStagedUdpRef(cacheKey, info) {
+    if (!cacheKey || !info || !info.payloadRef) return;
+    if (udpStagingState.cache.size >= 16) {
+      const firstKey = udpStagingState.cache.keys().next().value;
+      if (firstKey !== undefined) udpStagingState.cache.delete(firstKey);
+    }
+    udpStagingState.cache.set(cacheKey, info);
   }
 
   async function stageUdpPayload(cacheKey, payloadB64, signal) {
@@ -1825,33 +1874,156 @@
     if (cacheKey && udpStagingState.cache.has(cacheKey)) {
       return udpStagingState.cache.get(cacheKey).payloadRef;
     }
-    try {
-      const res = await hostBridge.call('net.udp.stagePayload', {
-        payloadBase64: payloadB64,
-      }, 25_000);
-      const ref = res && (res.payloadRef || res.payloadId);
-      if (typeof ref === 'string' && ref.length > 0) {
-        if (cacheKey) {
-          if (udpStagingState.cache.size >= 16) {
-            const firstKey = udpStagingState.cache.keys().next().value;
-            if (firstKey !== undefined) udpStagingState.cache.delete(firstKey);
-          }
-          udpStagingState.cache.set(cacheKey, {
+    if (cacheKey && udpStagingState.inFlight.has(cacheKey)) {
+      return udpStagingState.inFlight.get(cacheKey);
+    }
+    const task = (async () => {
+      try {
+        const res = await hostBridge.call('net.udp.stagePayload', {
+          payloadBase64: payloadB64,
+        }, 25_000);
+        const ref = res && (res.payloadRef || res.payloadId);
+        if (typeof ref === 'string' && ref.length > 0) {
+          cacheStagedUdpRef(cacheKey, {
             payloadRef: ref,
             bytes: Number(res.bytes) || 0,
             sha256: String(res.sha256 || ''),
+            storageKind: String(res.storageKind || 'memory'),
           });
+          return ref;
         }
-        return ref;
+        return null;
+      } catch (err) {
+        if (isAbortError(err) || (signal && signal.aborted)) throw err;
+        if (isMethodNotFoundError(err)) {
+          udpStagingState.unsupported = true;
+        }
+        return null;
+      } finally {
+        if (cacheKey) udpStagingState.inFlight.delete(cacheKey);
       }
-      return null;
-    } catch (err) {
-      if (isAbortError(err) || (signal && signal.aborted)) throw err;
-      if (isMethodNotFoundError(err)) {
-        udpStagingState.unsupported = true;
-      }
-      return null;
+    })();
+    if (cacheKey) udpStagingState.inFlight.set(cacheKey, task);
+    return task;
+  }
+
+  // Stages an entire large source (> 1 MiB, up to 100 MiB) onto the host in 512 KiB chunks while
+  // computing SHA-256 in the same single streaming pass. Falls back cleanly on legacy hosts.
+  async function stageLargeSourceChunked(src, cacheKey, knownSha256, signal, onStageProgress) {
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
+    if (cacheKey && udpStagingState.cache.has(cacheKey)) {
+      const hit = udpStagingState.cache.get(cacheKey);
+      return { payloadRef: hit.payloadRef, sha256: knownSha256 || hit.sha256 };
+    }
+    if (cacheKey && udpStagingState.inFlight.has(cacheKey)) {
+      const ref = await udpStagingState.inFlight.get(cacheKey);
+      const hit = udpStagingState.cache.get(cacheKey);
+      return { payloadRef: ref, sha256: knownSha256 || (hit && hit.sha256) || '' };
+    }
+
+    let resolvedSha = knownSha256 || '';
+    const task = (async () => {
+      let uploadId = null;
+      let canChunkStage = canUseNativeUdp() && !udpStagingState.chunkedUnsupported;
+      if (canChunkStage) {
+        try {
+          const beginParams = { totalBytes: src.totalBytes };
+          if (resolvedSha) beginParams.expectedSha256 = resolvedSha;
+          const beginRes = await hostBridge.call('net.udp.stageBegin', beginParams, 25_000);
+          if (beginRes && typeof beginRes.uploadId === 'string' && beginRes.uploadId.length > 0) {
+            uploadId = beginRes.uploadId;
+          } else {
+            canChunkStage = false;
+          }
+        } catch (err) {
+          if (isAbortError(err) || (signal && signal.aborted)) throw err;
+          if (isMethodNotFoundError(err)) {
+            udpStagingState.chunkedUnsupported = true;
+          }
+          canChunkStage = false;
+        }
+      }
+
+      const needHash = !resolvedSha;
+      if (!canChunkStage && !needHash) {
+        return null;
+      }
+
+      const hasher = needHash ? createSha256Stream() : null;
+      let off = 0;
+      let iters = 0;
+      try {
+        while (off < src.totalBytes) {
+          if (signal && signal.aborted) {
+            throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+          }
+          const end = Math.min(off + STAGE_CHUNK_BYTES, src.totalBytes);
+          const chunk = await src.readSlice(off, end);
+          if (!chunk || chunk.byteLength !== (end - off)) {
+            throw new Error(`读取文件分片不完整（偏移 ${off}，期望 ${end - off} 字节，实际 ${chunk ? chunk.byteLength : 0} 字节）`);
+          }
+          if (hasher) hasher.update(chunk);
+          if (uploadId) {
+            try {
+              await hostBridge.call('net.udp.stageChunk', {
+                uploadId,
+                offset: off,
+                payloadBase64: bytesToBase64(chunk),
+              }, 30_000);
+            } catch (err) {
+              if (isAbortError(err) || (signal && signal.aborted)) throw err;
+              if (isMethodNotFoundError(err)) {
+                udpStagingState.chunkedUnsupported = true;
+              }
+              const badId = uploadId;
+              uploadId = null;
+              hostBridge.call('net.udp.stageAbort', { uploadId: badId }, 5_000).catch(() => {});
+              if (!needHash) return null;
+            }
+          }
+          off = end;
+          iters += 1;
+          if (typeof onStageProgress === 'function') onStageProgress(off, src.totalBytes);
+          if (iters % 4 === 0) await new Promise(r => setTimeout(r, 0));
+        }
+        if (hasher) {
+          resolvedSha = hasher.hex();
+        }
+        if (!uploadId) return null;
+        const commitRes = await hostBridge.call('net.udp.stageCommit', {
+          uploadId,
+          expectedSha256: resolvedSha || undefined,
+        }, 30_000);
+        uploadId = null;
+        const ref = commitRes && (commitRes.payloadRef || commitRes.payloadId);
+        if (typeof ref === 'string' && ref.length > 0) {
+          const finalKey = cacheKey || (resolvedSha ? `${resolvedSha}:full:${src.totalBytes}` : '');
+          cacheStagedUdpRef(finalKey, {
+            payloadRef: ref,
+            bytes: Number(commitRes.bytes) || src.totalBytes,
+            sha256: String(commitRes.sha256 || resolvedSha),
+            storageKind: String(commitRes.storageKind || 'disk'),
+          });
+          return ref;
+        }
+        return null;
+      } catch (err) {
+        if (uploadId) {
+          const staleId = uploadId;
+          uploadId = null;
+          hostBridge.call('net.udp.stageAbort', { uploadId: staleId }, 5_000).catch(() => {});
+        }
+        throw err;
+      } finally {
+        if (cacheKey) udpStagingState.inFlight.delete(cacheKey);
+      }
+    })();
+
+    if (cacheKey) udpStagingState.inFlight.set(cacheKey, task);
+    const payloadRef = await task;
+    return { payloadRef, sha256: resolvedSha };
   }
 
   async function callUdpRpcWithStagedPayload(method, buildParams, stageOpts, payloadB64, signal) {
@@ -1862,9 +2034,18 @@
       if (signal && signal.aborted) {
         throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
       }
-      const payloadField = payloadRef
-        ? { payloadRef }
-        : { payloadBase64: payloadB64 };
+      let payloadField;
+      if (payloadRef) {
+        payloadField = { payloadRef };
+      } else if (payloadB64) {
+        payloadField = { payloadBase64: payloadB64 };
+      } else if (stageOpts && typeof stageOpts.inlineB64Loader === 'function') {
+        const loaded = await stageOpts.inlineB64Loader();
+        if (!loaded) throw new Error('无法读取完整的 UDP 负载分片');
+        payloadField = { payloadBase64: loaded };
+      } else {
+        throw new Error('缺少可发送的 UDP 负载');
+      }
       try {
         const res = await hostBridge.call(method, buildParams(payloadField), 25_000);
         if (stageOpts && payloadRef) stageOpts.payloadRef = payloadRef;
@@ -1874,7 +2055,13 @@
         if (retry === 0 && payloadRef && isPayloadNotFoundError(err)) {
           invalidateStagedUdpPayload(cacheKey);
           if (stageOpts) stageOpts.payloadRef = null;
-          payloadRef = payloadB64 ? await stageUdpPayload(cacheKey, payloadB64, signal) : null;
+          if (stageOpts && typeof stageOpts.reStageFn === 'function') {
+            payloadRef = await stageOpts.reStageFn(signal);
+          } else if (payloadB64) {
+            payloadRef = await stageUdpPayload(cacheKey, payloadB64, signal);
+          } else {
+            payloadRef = null;
+          }
           if (stageOpts) stageOpts.payloadRef = payloadRef;
           continue;
         }
@@ -1891,21 +2078,41 @@
     const repeatCount = opts && Number(opts.repeatCount) > 1
       ? Math.max(1, Math.min(8, Math.round(Number(opts.repeatCount))))
       : 1;
+    const sliceOffset = (opts && typeof opts.offset === 'number') ? opts.offset : null;
+    const sliceLength = (opts && typeof opts.length === 'number') ? opts.length : null;
     const res = await callUdpRpcWithStagedPayload(
       'net.udp.send',
-      payloadField => Object.assign({
-        ip: target.udp_ip,
-        port: target.udp_port || 9999,
-        countryCode: target.code,
-      }, repeatCount > 1 ? { repeatCount } : null, payloadField),
+      payloadField => Object.assign(
+        {
+          ip: target.udp_ip,
+          port: target.udp_port || 9999,
+          countryCode: target.code,
+        },
+        repeatCount > 1 ? { repeatCount } : null,
+        (payloadField.payloadRef && sliceOffset !== null && sliceLength !== null)
+          ? { offset: sliceOffset, length: sliceLength }
+          : null,
+        payloadField,
+      ),
       opts,
       payloadBase64,
       signal,
     );
     const bytesSent = Number(res && res.bytesSent) || 0;
     const packetsSent = Number(res && (res.packetsSent || res.datagramsSent)) || 0;
+    const expectedBytes = (opts && Number(opts.expectedBytes) > 0)
+      ? Number(opts.expectedBytes)
+      : (sliceLength !== null ? sliceLength * repeatCount : 0);
+    const complete = !!(
+      res &&
+      res.ok &&
+      res.complete !== false &&
+      bytesSent > 0 &&
+      (expectedBytes === 0 || bytesSent >= expectedBytes)
+    );
     return {
-      delivered: !!(res && res.ok && bytesSent > 0),
+      delivered: complete,
+      complete,
       bytesSent,
       packetsSent,
       endpoint: `${target.udp_ip}:${target.udp_port || 9999}`,
@@ -1919,6 +2126,9 @@
     const repeatCount = opts && Number(opts.repeatCount) > 1
       ? Math.max(1, Math.min(8, Math.round(Number(opts.repeatCount))))
       : 1;
+    const expectedPerTarget = (opts && Number(opts.expectedPerTargetBytes) > 0)
+      ? Number(opts.expectedPerTargetBytes)
+      : 0;
     const targetsPayload = targetBatch.map(t => Object.assign({
       ip: t.udp_ip,
       port: t.udp_port || 9999,
@@ -1937,10 +2147,17 @@
     return targetBatch.map((t, i) => {
       const r = items[i] || null;
       const bytesSent = Number(r && r.bytesSent) || 0;
+      const complete = !!(
+        r &&
+        r.delivered &&
+        r.complete !== false &&
+        bytesSent > 0 &&
+        (expectedPerTarget === 0 || bytesSent >= expectedPerTarget)
+      );
       return {
         target: t,
-        delivered: !!(r && r.delivered && bytesSent > 0),
-        bytesSent,
+        delivered: complete,
+        bytesSent: complete ? bytesSent : 0,
       };
     });
   }
@@ -1963,53 +2180,87 @@
     });
   }
 
-  async function runBrowserMessageChannelLoopback(payloadBytes, rounds, signal) {
+  // Browser fallback Local Prayer Wheel: streams 100% of `src` (`0..src.totalBytes`) per revolution
+  // over `MessageChannel` (or SHA-256 verification) and ONLY increments a revolution when every byte matches.
+  async function runBrowserMessageChannelLoopback(src, cachedFullBytes, rounds, signal, onRevolutionDone) {
     const safeRounds = Math.max(1, Math.min(32, Number(rounds) || 1));
+    const totalBytes = src.totalBytes;
     let bytesReceived = 0;
     let roundsCompleted = 0;
-    if (typeof MessageChannel === 'function') {
-      const ch = new MessageChannel();
-      try {
-        for (let r = 0; r < safeRounds; r++) {
-          if (signal && signal.aborted) {
-            throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-          }
-          const copy = payloadBytes.slice();
-          const gotBytes = await new Promise((resolve, reject) => {
-            const onAbort = () => reject(Object.assign(new Error('已取消传输'), { name: 'AbortError' }));
-            if (signal) signal.addEventListener('abort', onAbort, { once: true });
-            ch.port2.onmessage = ev => {
-              if (signal) signal.removeEventListener('abort', onAbort);
-              const data = ev && ev.data;
-              const len = data && typeof data.byteLength === 'number' ? data.byteLength : 0;
-              resolve(len);
-            };
-            ch.port1.postMessage(copy.buffer, [copy.buffer]);
-          });
-          if (gotBytes > 0) {
-            bytesReceived += gotBytes;
-            roundsCompleted += 1;
-          }
-        }
-      } finally {
-        try { ch.port1.close(); } catch (_) {}
-        try { ch.port2.close(); } catch (_) {}
-      }
-    } else {
+
+    const sendOneSlice = async (ch, slice) => {
+      const copy = slice.slice();
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(Object.assign(new Error('已取消传输'), { name: 'AbortError' }));
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        ch.port2.onmessage = ev => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          const data = ev && ev.data;
+          resolve(data && typeof data.byteLength === 'number' ? data.byteLength : 0);
+        };
+        ch.port1.postMessage(copy.buffer, [copy.buffer]);
+      });
+    };
+
+    const ch = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+    try {
       for (let r = 0; r < safeRounds; r++) {
         if (signal && signal.aborted) {
           throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
         }
-        const copy = payloadBytes.slice();
-        const h = createSha256Stream();
-        h.update(copy);
-        h.hex();
-        bytesReceived += copy.byteLength;
-        roundsCompleted += 1;
+        let roundGot = 0;
+        let off = 0;
+        let sliceIdx = 0;
+        while (off < totalBytes) {
+          if (signal && signal.aborted) {
+            throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+          }
+          const end = Math.min(off + WEB_LOCAL_SLICE_BYTES, totalBytes);
+          const expectedLen = end - off;
+          const chunk = (cachedFullBytes && cachedFullBytes.byteLength === totalBytes)
+            ? cachedFullBytes.subarray(off, end)
+            : await src.readSlice(off, end);
+          if (!chunk || chunk.byteLength !== expectedLen) {
+            roundGot = 0;
+            break;
+          }
+          let gotLen = 0;
+          if (ch) {
+            gotLen = await sendOneSlice(ch, chunk);
+          } else {
+            const copy = chunk.slice();
+            const h = createSha256Stream();
+            h.update(copy);
+            h.hex();
+            gotLen = copy.byteLength;
+          }
+          if (gotLen !== expectedLen) {
+            roundGot = 0;
+            break;
+          }
+          roundGot += gotLen;
+          off = end;
+          sliceIdx += 1;
+          if (sliceIdx % 4 === 0) await new Promise(res => setTimeout(res, 0));
+        }
+        if (roundGot === totalBytes) {
+          bytesReceived += roundGot;
+          roundsCompleted += 1;
+          if (typeof onRevolutionDone === 'function') {
+            onRevolutionDone(1, roundGot, '浏览器字节回环通道', 'web_loopback');
+          }
+        } else {
+          break;
+        }
+      }
+    } finally {
+      if (ch) {
+        try { ch.port1.close(); } catch (_) {}
+        try { ch.port2.close(); } catch (_) {}
       }
     }
     return {
-      ok: bytesReceived > 0 && roundsCompleted > 0,
+      ok: bytesReceived === roundsCompleted * totalBytes && roundsCompleted > 0,
       transport: 'web_loopback',
       endpoint: '浏览器字节回环通道',
       roundsCompleted,
@@ -2054,51 +2305,205 @@
     return /host rpc timeout|\btimeout\b|timed out|host bridge|bridge\s+(closed|unavailable|disconnected)|disconnected|connection closed|channel closed|\bipc\b|\budp\b|network|failed to fetch|load failed|net::|econn|enobufs|etimedout|socket|offline|未能送达任何目标|未能完成字节校验|传输中断|网络|连接/i.test(msg);
   }
 
-  async function sendLocalPrayerWheelBurst(payloadBytes, payloadB64, rounds, signal, stageOpts = null) {
+  // Full-file Local Prayer Wheel (`本地转经轮`): EVERY counted revolution MUST send AND verify
+  // received 100% of `src` (`0..src.totalBytes`) with zero truncation.
+  async function sendLocalPrayerWheelBurst(src, cachedFullBytes, cachedFullB64, rounds, signal, stageOpts, hooks = null) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
-    if (canUseNativeUdp() && (payloadB64 || (stageOpts && stageOpts.payloadRef))) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (signal && signal.aborted) {
-          throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    const totalBytes = src.totalBytes;
+    const targetRounds = Math.max(1, Math.min(32, Number(rounds) || 1));
+    const shouldStopEarly = (hooks && typeof hooks.shouldStopEarly === 'function') ? hooks.shouldStopEarly : null;
+    const onRevolutionDone = (hooks && typeof hooks.onRevolutionDone === 'function') ? hooks.onRevolutionDone : null;
+
+    if (canUseNativeUdp()) {
+      // Fast batched path for files <= 1 MiB (fits within single loopback RPC payload, batched up to 4 MiB/RPC).
+      if (totalBytes <= STAGE_SINGLE_SHOT_LIMIT) {
+        const maxRoundsPerRpc = Math.max(1, Math.min(32, Math.floor(MAX_LOOPBACK_RPC_BYTES / totalBytes)));
+        let remaining = targetRounds;
+        let completedRounds = 0;
+        let totalRecv = 0;
+        let lastEndpoint = '127.0.0.1 (UDP 回环)';
+        let lastTransport = 'udp_loopback';
+        let nativeOk = true;
+        while (remaining > 0) {
+          if (signal && signal.aborted) {
+            throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+          }
+          if (completedRounds > 0 && shouldStopEarly && shouldStopEarly()) break;
+          const stepRounds = Math.min(remaining, maxRoundsPerRpc);
+          const expectedStepBytes = stepRounds * totalBytes;
+          let stepDone = false;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const inlineLoader = (!cachedFullB64)
+                ? async () => {
+                    const bytes = (cachedFullBytes && cachedFullBytes.byteLength === totalBytes)
+                      ? cachedFullBytes
+                      : await src.readSlice(0, totalBytes);
+                    return bytes && bytes.byteLength === totalBytes ? bytesToBase64(bytes) : '';
+                  }
+                : null;
+              const callStageOpts = stageOpts
+                ? Object.assign({}, stageOpts, inlineLoader ? { inlineB64Loader: inlineLoader } : null)
+                : (inlineLoader ? { inlineB64Loader: inlineLoader } : null);
+              const res = await callUdpRpcWithStagedPayload(
+                'net.udp.loopback',
+                payloadField => Object.assign({ rounds: stepRounds }, payloadField),
+                callStageOpts,
+                cachedFullB64 || '',
+                signal,
+              );
+              if (stageOpts && callStageOpts && callStageOpts.payloadRef) {
+                stageOpts.payloadRef = callStageOpts.payloadRef;
+              }
+              const bytesReceived = Number(res && res.bytesReceived) || 0;
+              const roundsCompleted = Number(res && res.roundsCompleted) || 0;
+              if (
+                res &&
+                res.ok &&
+                res.complete !== false &&
+                roundsCompleted === stepRounds &&
+                bytesReceived === expectedStepBytes
+              ) {
+                lastTransport = String(res.transport || 'udp_loopback');
+                lastEndpoint = `${res.endpoint || '127.0.0.1'} (UDP 回环)`;
+                completedRounds += roundsCompleted;
+                totalRecv += bytesReceived;
+                remaining -= roundsCompleted;
+                stepDone = true;
+                if (onRevolutionDone) onRevolutionDone(roundsCompleted, bytesReceived, lastEndpoint, lastTransport);
+                break;
+              }
+              if (attempt === 0) {
+                await sleepAbortable(200, signal);
+              }
+            } catch (err) {
+              if (isAbortError(err) || (signal && signal.aborted)) throw err;
+              if (attempt === 0) {
+                await sleepAbortable(400, signal);
+                continue;
+              }
+            }
+          }
+          if (!stepDone) {
+            nativeOk = false;
+            break;
+          }
         }
-        try {
-          const res = await callUdpRpcWithStagedPayload(
-            'net.udp.loopback',
-            payloadField => Object.assign({ rounds }, payloadField),
-            stageOpts,
-            payloadB64,
-            signal,
-          );
-          const bytesReceived = Number(res && (res.bytesReceived || res.bytesSent)) || 0;
-          const roundsCompleted = Number(res && res.roundsCompleted) || 0;
-          if (res && res.ok && bytesReceived > 0 && roundsCompleted > 0) {
-            return {
-              ok: true,
-              transport: String(res.transport || 'udp_loopback'),
-              endpoint: `${res.endpoint || '127.0.0.1'} (UDP 回环)`,
-              roundsCompleted,
-              bytesReceived,
-            };
+        if (completedRounds > 0) {
+          return {
+            ok: true,
+            transport: lastTransport,
+            endpoint: lastEndpoint,
+            roundsCompleted: completedRounds,
+            bytesReceived: totalRecv,
+          };
+        }
+        if (!nativeOk) {
+          // Fall through to browser MessageChannel full-file verification if native loopback failed.
+        }
+      } else {
+        // Large file (> 1 MiB, up to 100 MiB): stream 100% of `[0, totalBytes)` in 1 MiB windows per revolution!
+        let completedRounds = 0;
+        let totalRecv = 0;
+        let lastEndpoint = '127.0.0.1 (UDP 回环)';
+        let lastTransport = 'udp_loopback';
+        for (let r = 0; r < targetRounds; r++) {
+          if (signal && signal.aborted) {
+            throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
           }
-          break;
-        } catch (err) {
-          if (isAbortError(err) || (signal && signal.aborted)) {
-            throw err;
+          if (r > 0 && shouldStopEarly && shouldStopEarly()) break;
+          let off = 0;
+          let roundRecv = 0;
+          let roundOk = true;
+          while (off < totalBytes) {
+            if (signal && signal.aborted) {
+              throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+            }
+            const useRef = !!(stageOpts && stageOpts.payloadRef);
+            const winSize = useRef ? LOOPBACK_SLICE_BYTES : UDP_INLINE_FALLBACK_SLICE_BYTES;
+            const end = Math.min(off + winSize, totalBytes);
+            const expectedLen = end - off;
+            let sliceOk = false;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                const callStageOpts = stageOpts
+                  ? Object.assign({}, stageOpts, {
+                      inlineB64Loader: async () => {
+                        const raw = await src.readSlice(off, end);
+                        return raw && raw.byteLength === expectedLen ? bytesToBase64(raw) : '';
+                      },
+                    })
+                  : {
+                      inlineB64Loader: async () => {
+                        const raw = await src.readSlice(off, end);
+                        return raw && raw.byteLength === expectedLen ? bytesToBase64(raw) : '';
+                      },
+                    };
+                const res = await callUdpRpcWithStagedPayload(
+                  'net.udp.loopback',
+                  payloadField => Object.assign(
+                    { rounds: 1 },
+                    payloadField.payloadRef ? { offset: off, length: expectedLen } : null,
+                    payloadField,
+                  ),
+                  callStageOpts,
+                  '',
+                  signal,
+                );
+                if (stageOpts && callStageOpts.payloadRef) {
+                  stageOpts.payloadRef = callStageOpts.payloadRef;
+                }
+                const got = Number(res && res.bytesReceived) || 0;
+                const rDone = Number(res && res.roundsCompleted) || 0;
+                if (res && res.ok && res.complete !== false && rDone === 1 && got === expectedLen) {
+                  lastTransport = String(res.transport || 'udp_loopback');
+                  lastEndpoint = `${res.endpoint || '127.0.0.1'} (UDP 回环)`;
+                  roundRecv += got;
+                  sliceOk = true;
+                  break;
+                }
+                if (attempt === 0) await sleepAbortable(150, signal);
+              } catch (err) {
+                if (isAbortError(err) || (signal && signal.aborted)) throw err;
+                if (attempt === 0) {
+                  await sleepAbortable(300, signal);
+                  continue;
+                }
+              }
+            }
+            if (!sliceOk) {
+              roundOk = false;
+              break;
+            }
+            off = end;
           }
-          if (attempt === 0) {
-            await sleepAbortable(600, signal);
-            continue;
+          if (roundOk && roundRecv === totalBytes) {
+            completedRounds += 1;
+            totalRecv += roundRecv;
+            if (onRevolutionDone) onRevolutionDone(1, roundRecv, lastEndpoint, lastTransport);
+          } else {
+            break;
           }
+        }
+        if (completedRounds > 0) {
+          return {
+            ok: true,
+            transport: lastTransport,
+            endpoint: lastEndpoint,
+            roundsCompleted: completedRounds,
+            bytesReceived: totalRecv,
+          };
         }
       }
     }
+
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
     try {
-      return await runBrowserMessageChannelLoopback(payloadBytes, rounds, signal);
+      return await runBrowserMessageChannelLoopback(src, cachedFullBytes, targetRounds, signal, onRevolutionDone);
     } catch (fallbackErr) {
       if (isAbortError(fallbackErr) || (signal && signal.aborted)) {
         throw fallbackErr;
@@ -2113,66 +2518,167 @@
     }
   }
 
-  async function runBrowserFieldResonancePulse(payloadBytes, title, pulseIndex, signal) {
+  // Browser fallback Local Field Energy: streams 100% of `src` (`0..src.totalBytes`) in bounded chunks.
+  async function runBrowserFieldResonancePulse(src, cachedFullBytes, title, pulseIndex, signal) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
+    const totalBytes = src.totalBytes;
+    const totalParts = Math.max(1, Math.ceil(totalBytes / WEB_LOCAL_SLICE_BYTES));
     const h = createSha256Stream();
-    h.update(payloadBytes);
-    const digest = h.hex();
+    let bc = null;
     let bcUsed = false;
     if (typeof BroadcastChannel === 'function') {
       try {
-        const bc = new BroadcastChannel('fabushi-local-dharma-field');
-        bc.postMessage({
-          app: APP_ID,
-          kind: 'local_field',
-          title,
-          pulse: pulseIndex,
-          bytes: payloadBytes.byteLength,
-          sha256: digest.slice(0, 16),
-          payload: payloadBytes.slice(),
-        });
-        bc.close();
-        bcUsed = true;
-      } catch (_) {}
+        bc = new BroadcastChannel('fabushi-local-dharma-field');
+      } catch (_) {
+        bc = null;
+      }
+    }
+    let sentBytes = 0;
+    let partIndex = 0;
+    try {
+      for (let off = 0; off < totalBytes; off += WEB_LOCAL_SLICE_BYTES) {
+        if (signal && signal.aborted) {
+          throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+        }
+        const end = Math.min(off + WEB_LOCAL_SLICE_BYTES, totalBytes);
+        const expectedLen = end - off;
+        const chunk = (cachedFullBytes && cachedFullBytes.byteLength === totalBytes)
+          ? cachedFullBytes.subarray(off, end)
+          : await src.readSlice(off, end);
+        if (!chunk || chunk.byteLength !== expectedLen) {
+          sentBytes = 0;
+          break;
+        }
+        h.update(chunk);
+        if (bc) {
+          try {
+            bc.postMessage({
+              app: APP_ID,
+              kind: 'local_field',
+              title,
+              pulse: pulseIndex,
+              offset: off,
+              totalBytes,
+              partIndex,
+              totalParts,
+              bytes: chunk.byteLength,
+              payload: chunk.slice(),
+            });
+            bcUsed = true;
+          } catch (_) {}
+        }
+        sentBytes += chunk.byteLength;
+        partIndex += 1;
+        if (partIndex % 4 === 0) await new Promise(res => setTimeout(res, 0));
+      }
+      h.hex();
+    } finally {
+      if (bc) {
+        try { bc.close(); } catch (_) {}
+      }
     }
     return {
-      ok: payloadBytes.byteLength > 0,
+      ok: sentBytes === totalBytes && totalBytes > 0,
       transport: 'web_field',
       target: bcUsed ? '本地共振场能 (BroadcastChannel)' : '本地共振场能 (SHA-256 校验)',
-      bytesSent: payloadBytes.byteLength,
+      bytesSent: sentBytes === totalBytes ? sentBytes : 0,
     };
   }
 
-  async function sendLocalFieldEnergyPulse(payloadBytes, payloadB64, title, pulseIndex, signal, stageOpts = null) {
+  // Full-file Local Field Energy (`本地场能`): streams 100% of `src` (`0..src.totalBytes`) in
+  // 64 KiB windows (respecting the host 64 KiB/RPC security cap) and ONLY counts a pulse when 100% succeeds.
+  async function sendLocalFieldEnergyPulse(src, cachedFullBytes, cachedFullB64, title, pulseIndex, signal, stageOpts) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
     }
-    if (canUseNativeUdp() && (payloadB64 || (stageOpts && stageOpts.payloadRef))) {
-      try {
-        const res = await callUdpRpcWithStagedPayload(
-          'net.udp.fieldBroadcast',
-          payloadField => Object.assign({}, payloadField),
-          stageOpts,
-          payloadB64,
-          signal,
-        );
-        const bytesSent = Number(res && res.bytesSent) || 0;
-        if (res && res.ok && bytesSent > 0) {
-          const isMcast = res.transport === 'udp_multicast';
-          return {
-            ok: true,
-            transport: String(res.transport || 'udp_lan_broadcast'),
-            target: `${res.target || '255.255.255.255:9999'} (${isMcast ? '局域网组播' : '局域网广播'})`,
-            bytesSent,
-          };
+    const totalBytes = src.totalBytes;
+    if (canUseNativeUdp()) {
+      let off = 0;
+      let sentBytes = 0;
+      let lastTransport = 'udp_lan_broadcast';
+      let lastTarget = '255.255.255.255:9999 (局域网广播)';
+      let allOk = true;
+      while (off < totalBytes) {
+        if (signal && signal.aborted) {
+          throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
         }
-      } catch (err) {
-        if (isAbortError(err) || (signal && signal.aborted)) throw err;
+        const end = Math.min(off + FIELD_SLICE_BYTES, totalBytes);
+        const expectedLen = end - off;
+        const singleShotFull = (off === 0 && end === totalBytes && cachedFullB64);
+        let sliceOk = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const callStageOpts = stageOpts
+              ? Object.assign({}, stageOpts, {
+                  inlineB64Loader: async () => {
+                    if (singleShotFull) return cachedFullB64;
+                    const raw = (cachedFullBytes && cachedFullBytes.byteLength === totalBytes)
+                      ? cachedFullBytes.subarray(off, end)
+                      : await src.readSlice(off, end);
+                    return raw && raw.byteLength === expectedLen ? bytesToBase64(raw) : '';
+                  },
+                })
+              : {
+                  inlineB64Loader: async () => {
+                    if (singleShotFull) return cachedFullB64;
+                    const raw = (cachedFullBytes && cachedFullBytes.byteLength === totalBytes)
+                      ? cachedFullBytes.subarray(off, end)
+                      : await src.readSlice(off, end);
+                    return raw && raw.byteLength === expectedLen ? bytesToBase64(raw) : '';
+                  },
+                };
+            const res = await callUdpRpcWithStagedPayload(
+              'net.udp.fieldBroadcast',
+              payloadField => Object.assign(
+                {},
+                (payloadField.payloadRef && !(off === 0 && end === totalBytes))
+                  ? { offset: off, length: expectedLen }
+                  : null,
+                payloadField,
+              ),
+              callStageOpts,
+              singleShotFull ? cachedFullB64 : '',
+              signal,
+            );
+            if (stageOpts && callStageOpts.payloadRef) {
+              stageOpts.payloadRef = callStageOpts.payloadRef;
+            }
+            const got = Number(res && res.bytesSent) || 0;
+            if (res && res.ok && res.complete !== false && got === expectedLen) {
+              const isMcast = res.transport === 'udp_multicast';
+              lastTransport = String(res.transport || 'udp_lan_broadcast');
+              lastTarget = `${res.target || '255.255.255.255:9999'} (${isMcast ? '局域网组播' : '局域网广播'})`;
+              sentBytes += got;
+              sliceOk = true;
+              break;
+            }
+            if (attempt === 0) await sleepAbortable(120, signal);
+          } catch (err) {
+            if (isAbortError(err) || (signal && signal.aborted)) throw err;
+            if (attempt === 0) {
+              await sleepAbortable(200, signal);
+              continue;
+            }
+          }
+        }
+        if (!sliceOk) {
+          allOk = false;
+          break;
+        }
+        off = end;
+      }
+      if (allOk && sentBytes === totalBytes) {
+        return {
+          ok: true,
+          transport: lastTransport,
+          target: lastTarget,
+          bytesSent: sentBytes,
+        };
       }
     }
-    return runBrowserFieldResonancePulse(payloadBytes, title, pulseIndex, signal);
+    return runBrowserFieldResonancePulse(src, cachedFullBytes, title, pulseIndex, signal);
   }
 
   async function computeSourceSha256Streaming(src, signal) {
@@ -2321,20 +2827,15 @@
     let internalErrorAbort = false;
     const SMALL_FULL_LIMIT = 256 * 1024;
     const HTTPS_SLICE_BYTES = 64 * 1024;
-    const UDP_SLICE_BYTES = 256 * 1024;
-    const LOCAL_PULSE_LIMIT = 64 * 1024;
     const standaloneWheelRoundsEst = runParams.wheel_rounds_per_burst * runParams.wheel_standalone_bursts;
     const standaloneFieldPulsesEst = runParams.field_standalone_pulses;
     const isSmallFullPayload = src.totalBytes <= SMALL_FULL_LIMIT;
-    const localUnitBytes = Math.min(src.totalBytes, LOCAL_PULSE_LIMIT);
-    const expectedGlobalBytes = wantGlobal
-      ? (isSmallFullPayload
-          ? src.totalBytes * targets.length
-          : (targets.length <= 5 ? src.totalBytes * targets.length : targets.length * HTTPS_SLICE_BYTES))
-      : 0;
+    const isSingleShotStageable = src.totalBytes <= STAGE_SINGLE_SHOT_LIMIT;
+    // Full-file exact byte expectation: every country, every wheel revolution, and every field pulse sends 100% of `src.totalBytes`.
+    const expectedGlobalBytes = wantGlobal ? (src.totalBytes * targets.length) : 0;
     const expectedLocalBytes =
-      (wantLoopback ? localUnitBytes * (wantGlobal ? runParams.wheel_rounds_per_burst : standaloneWheelRoundsEst) : 0) +
-      (wantField ? localUnitBytes * (wantGlobal ? 2 : standaloneFieldPulsesEst) : 0);
+      (wantLoopback ? src.totalBytes * (wantGlobal ? runParams.wheel_rounds_per_burst : standaloneWheelRoundsEst) : 0) +
+      (wantField ? src.totalBytes * (wantGlobal ? 1 : standaloneFieldPulsesEst) : 0);
     const expectedRoundBytes = Math.max(src.totalBytes, expectedGlobalBytes + expectedLocalBytes);
     const initialTargetLabel = wantGlobal && targets[0]
       ? formatTargetLocationLine(targets[0], transport)
@@ -2351,6 +2852,11 @@
       globalEnabled: wantGlobal,
       loopbackEnabled: wantLoopback,
       fieldEnabled: wantField,
+      globalBytes: 0,
+      inFlightGlobalBytes: 0,
+      fileTotalBytes: src.totalBytes,
+      currentCountryBytes: 0,
+      stagedBytes: 0,
       loopbackRounds: 0,
       loopbackBytes: 0,
       loopbackEndpoint: '',
@@ -2373,7 +2879,7 @@
       deliveredCodes: [],
       deliveredTargets: [],
       sha256: '',
-      status: 'uploading',
+      status: (!isSingleShotStageable && canUseNativeUdp()) ? 'staging' : 'uploading',
       receiptText: '',
       errorText: '',
       params: runParams,
@@ -2388,7 +2894,7 @@
         content_kind: src.contentKind,
         target_countries: targetCountries,
         total_bytes: expectedRoundBytes,
-        chunk_size_bytes: isSmallFullPayload ? src.totalBytes : HTTPS_SLICE_BYTES,
+        chunk_size_bytes: src.totalBytes,
         total_chunks: activeBroadcast.totalChunks,
       });
     } else {
@@ -2402,20 +2908,18 @@
       let cachedFullBytes = null;
       let cachedFullB64 = '';
       let cachedHttpsSlices = null;
-      let localSliceBytes = null;
-      let localSliceB64 = '';
+      let stagedFullRef = null;
 
       if (isSmallFullPayload && cachedFromPrev && cachedFromPrev.fullBytes) {
         cachedFullBytes = cachedFromPrev.fullBytes;
         contentSha256 = cachedFromPrev.sha256;
         cachedFullB64 = cachedFromPrev.fullB64 || '';
         cachedHttpsSlices = cachedFromPrev.httpsSlices || null;
-        localSliceBytes = cachedFromPrev.localBytes || null;
-        localSliceB64 = cachedFromPrev.localB64 || '';
-        if (transport === 'udp_direct' && !cachedFullB64) {
+        if (canUseNativeUdp() && !cachedFullB64) {
           cachedFullB64 = bytesToBase64(cachedFullBytes);
           cachedFromPrev.fullB64 = cachedFullB64;
-        } else if (transport !== 'udp_direct' && wantGlobal && !cachedHttpsSlices) {
+        }
+        if (transport !== 'udp_direct' && wantGlobal && !cachedHttpsSlices) {
           cachedHttpsSlices = [];
           for (let off = 0; off < cachedFullBytes.byteLength; off += HTTPS_SLICE_BYTES) {
             cachedHttpsSlices.push(
@@ -2424,44 +2928,23 @@
           }
           cachedFromPrev.httpsSlices = cachedHttpsSlices;
         }
-        if ((wantLoopback || wantField) && !localSliceBytes) {
-          localSliceBytes = cachedFullBytes.byteLength <= LOCAL_PULSE_LIMIT
-            ? cachedFullBytes
-            : cachedFullBytes.subarray(0, LOCAL_PULSE_LIMIT);
-          cachedFromPrev.localBytes = localSliceBytes;
-        }
-        if ((wantLoopback || wantField) && canUseNativeUdp() && !localSliceB64 && localSliceBytes) {
-          localSliceB64 = localSliceBytes === cachedFullBytes && cachedFullB64
-            ? cachedFullB64
-            : bytesToBase64(localSliceBytes);
-          cachedFromPrev.localB64 = localSliceB64;
-        }
       } else if (isSmallFullPayload) {
         cachedFullBytes = await src.readSlice(0, src.totalBytes);
-        if (!cachedFullBytes || cachedFullBytes.byteLength === 0) {
-          throw new Error('读取内容返回 0 字节');
+        if (!cachedFullBytes || cachedFullBytes.byteLength !== src.totalBytes) {
+          throw new Error('读取完整文件内容失败（字节数不匹配）');
         }
         const h = createSha256Stream();
         h.update(cachedFullBytes);
         contentSha256 = h.hex();
-        if (transport === 'udp_direct') {
+        if (canUseNativeUdp()) {
           cachedFullB64 = bytesToBase64(cachedFullBytes);
-        } else if (wantGlobal) {
+        }
+        if (transport !== 'udp_direct' && wantGlobal) {
           cachedHttpsSlices = [];
           for (let off = 0; off < cachedFullBytes.byteLength; off += HTTPS_SLICE_BYTES) {
             cachedHttpsSlices.push(
               cachedFullBytes.subarray(off, Math.min(off + HTTPS_SLICE_BYTES, cachedFullBytes.byteLength)),
             );
-          }
-        }
-        if (wantLoopback || wantField) {
-          localSliceBytes = cachedFullBytes.byteLength <= LOCAL_PULSE_LIMIT
-            ? cachedFullBytes
-            : cachedFullBytes.subarray(0, LOCAL_PULSE_LIMIT);
-          if (canUseNativeUdp()) {
-            localSliceB64 = localSliceBytes === cachedFullBytes && cachedFullB64
-              ? cachedFullB64
-              : bytesToBase64(localSliceBytes);
           }
         }
         if (activeBroadcast.loopSpec) {
@@ -2471,23 +2954,58 @@
             fullBytes: cachedFullBytes,
             fullB64: cachedFullB64,
             httpsSlices: cachedHttpsSlices,
-            localBytes: localSliceBytes,
-            localB64: localSliceB64,
+          };
+        }
+      } else if (isSingleShotStageable) {
+        // Medium file (256 KiB < size <= 1 MiB): read once to hash and single-shot stage on host.
+        const mediumBytes = (cachedFromPrev && cachedFromPrev.fullBytes)
+          ? cachedFromPrev.fullBytes
+          : await src.readSlice(0, src.totalBytes);
+        if (!mediumBytes || mediumBytes.byteLength !== src.totalBytes) {
+          throw new Error('读取完整文件内容失败（字节数不匹配）');
+        }
+        cachedFullBytes = mediumBytes;
+        if (cachedFromPrev && cachedFromPrev.sha256) {
+          contentSha256 = cachedFromPrev.sha256;
+        } else {
+          const h = createSha256Stream();
+          h.update(mediumBytes);
+          contentSha256 = h.hex();
+        }
+        if (canUseNativeUdp()) {
+          cachedFullB64 = (cachedFromPrev && cachedFromPrev.fullB64)
+            ? cachedFromPrev.fullB64
+            : bytesToBase64(mediumBytes);
+        }
+        if (activeBroadcast.loopSpec) {
+          activeBroadcast.loopSpec._cachedPayload = {
+            totalBytes: src.totalBytes,
+            sha256: contentSha256,
+            fullBytes: cachedFullBytes,
+            fullB64: cachedFullB64,
+            httpsSlices: null,
           };
         }
       } else {
-        contentSha256 = (cachedFromPrev && cachedFromPrev.sha256)
-          ? cachedFromPrev.sha256
-          : await computeSourceSha256Streaming(src, ac.signal);
-        if (wantLoopback || wantField) {
-          localSliceBytes = (cachedFromPrev && cachedFromPrev.localBytes)
-            ? cachedFromPrev.localBytes
-            : await src.readSlice(0, Math.min(src.totalBytes, LOCAL_PULSE_LIMIT));
-          if (localSliceBytes && localSliceBytes.byteLength > 0 && canUseNativeUdp()) {
-            localSliceB64 = (cachedFromPrev && cachedFromPrev.localB64)
-              ? cachedFromPrev.localB64
-              : bytesToBase64(localSliceBytes);
-          }
+        // Large file (> 1 MiB, up to 100 MiB): single-pass streaming SHA-256 + chunked host staging
+        // (host auto-spills > 2 MiB to an auto-cleaned temp file for O(1) RAM and ~160B IPC!).
+        const prevSha = (cachedFromPrev && cachedFromPrev.sha256) ? cachedFromPrev.sha256 : '';
+        const prevCacheKey = prevSha ? `${prevSha}:full:${src.totalBytes}` : '';
+        if (canUseNativeUdp()) {
+          const staged = await stageLargeSourceChunked(
+            src,
+            prevCacheKey,
+            prevSha,
+            ac.signal,
+            (doneBytes) => {
+              activeBroadcast.stagedBytes = doneBytes;
+              scheduleHudLiteUpdate(false);
+            },
+          );
+          contentSha256 = staged.sha256 || prevSha || await computeSourceSha256Streaming(src, ac.signal);
+          stagedFullRef = staged.payloadRef || null;
+        } else {
+          contentSha256 = prevSha || await computeSourceSha256Streaming(src, ac.signal);
         }
         if (activeBroadcast.loopSpec) {
           activeBroadcast.loopSpec._cachedPayload = {
@@ -2496,36 +3014,45 @@
             fullBytes: null,
             fullB64: '',
             httpsSlices: null,
-            localBytes: localSliceBytes,
-            localB64: localSliceB64,
           };
         }
       }
       activeBroadcast.sha256 = contentSha256;
+      activeBroadcast.status = 'uploading';
 
-      // Stage immutable UDP payload(s) ONCE on the host (~120B payloadRef per burst vs 105KB Base64).
-      const fullStageOpts = { cacheKey: `${contentSha256}:full:${src.totalBytes}`, payloadRef: null };
-      const sameAsFullLocal = !!(localSliceB64 && cachedFullB64 && localSliceB64 === cachedFullB64);
-      const localStageOpts = sameAsFullLocal
-        ? fullStageOpts
-        : { cacheKey: `${contentSha256}:local:${localSliceBytes ? localSliceBytes.byteLength : 0}`, payloadRef: null };
-      if (canUseNativeUdp()) {
-        if (wantGlobal && isSmallFullPayload && cachedFullB64) {
-          fullStageOpts.payloadRef = await stageUdpPayload(fullStageOpts.cacheKey, cachedFullB64, ac.signal);
+      // Stage immutable WHOLE-FILE payload ONCE on the host; Global, Local Prayer Wheel, and Local
+      // Field Energy all share this exact full-file `payloadRef` with zero truncation.
+      const fullStageCacheKey = `${contentSha256}:full:${src.totalBytes}`;
+      const reStageWholeFile = async (sig) => {
+        if (!canUseNativeUdp()) return null;
+        if (isSingleShotStageable) {
+          const b64 = cachedFullB64 || bytesToBase64(
+            (cachedFullBytes && cachedFullBytes.byteLength === src.totalBytes)
+              ? cachedFullBytes
+              : await src.readSlice(0, src.totalBytes),
+          );
+          return stageUdpPayload(fullStageCacheKey, b64, sig);
         }
-        if ((wantLoopback || wantField) && localSliceB64 && !sameAsFullLocal) {
-          localStageOpts.payloadRef = await stageUdpPayload(localStageOpts.cacheKey, localSliceB64, ac.signal);
-        } else if (sameAsFullLocal && !fullStageOpts.payloadRef && localSliceB64) {
-          fullStageOpts.payloadRef = await stageUdpPayload(fullStageOpts.cacheKey, localSliceB64, ac.signal);
-        }
+        const res = await stageLargeSourceChunked(src, fullStageCacheKey, contentSha256, sig, null);
+        return res.payloadRef || null;
+      };
+      const fullStageOpts = {
+        cacheKey: fullStageCacheKey,
+        payloadRef: stagedFullRef,
+        reStageFn: reStageWholeFile,
+      };
+      if (canUseNativeUdp() && !fullStageOpts.payloadRef && isSingleShotStageable && cachedFullB64) {
+        fullStageOpts.payloadRef = await stageUdpPayload(fullStageOpts.cacheKey, cachedFullB64, ac.signal);
       }
 
       const deliveredCountries = [];
       let totalGlobalBytes = 0;
+      let inFlightGlobalBytes = 0;
       let totalLoopbackBytes = 0;
       let totalFieldBytes = 0;
       let totalLoopbackRounds = 0;
       let totalFieldPulses = 0;
+      let maxCountryRepeatsUsed = 1;
       let lastLoopbackTransport = canUseNativeUdp() ? 'udp_loopback' : 'web_loopback';
       let lastFieldTransport = canUseNativeUdp() ? 'udp_lan_broadcast' : 'web_field';
       let completedTargets = 0;
@@ -2537,10 +3064,11 @@
       let pendingWasmLocalBytes = 0;
       let lastPendingLocalLabel = null;
 
-      const totalCombinedBytes = () => totalGlobalBytes + totalLoopbackBytes + totalFieldBytes;
+      const totalVerifiedBytes = () => totalGlobalBytes + totalLoopbackBytes + totalFieldBytes;
+      const totalDisplayedBytes = () => totalGlobalBytes + inFlightGlobalBytes + totalLoopbackBytes + totalFieldBytes;
       const computeThroughput = () => {
         const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
-        return Math.round(totalCombinedBytes() / elapsedSec);
+        return Math.round(totalDisplayedBytes() / elapsedSec);
       };
       const computeBeamDurationMs = () => {
         const dwell = Number(runParams.country_dwell_ms) || 0;
@@ -2549,10 +3077,11 @@
         return conc >= 12 ? 560 : 760;
       };
 
-      const recordCountryDelivery = (target, countryBytes) => {
+      const recordCountryDelivery = (target, countryBytes, delivered) => {
         completedTargets += 1;
         const nowTs = performance.now();
-        if (countryBytes > 0) {
+        const isDelivered = !!(delivered && countryBytes >= src.totalBytes);
+        if (isDelivered) {
           deliveredCountries.push(target.code);
           if (activeBroadcast.recoveryAttempts && deliveredCountries.length >= 3) {
             activeBroadcast.recoveryAttempts = 0;
@@ -2574,9 +3103,12 @@
             activeBroadcast.recentTargets.shift();
           }
         }
-        const combined = totalCombinedBytes();
+        const displayed = totalDisplayedBytes();
         const throughputBps = computeThroughput();
-        activeBroadcast.uploadedBytes = combined;
+        activeBroadcast.globalBytes = totalGlobalBytes;
+        activeBroadcast.inFlightGlobalBytes = inFlightGlobalBytes;
+        activeBroadcast.currentCountryBytes = 0;
+        activeBroadcast.uploadedBytes = displayed;
         activeBroadcast.chunksAcked = deliveredCountries.length;
         activeBroadcast.speedBps = throughputBps;
         activeBroadcast.currentTarget = target;
@@ -2586,25 +3118,26 @@
         const unfocusedVis = !hiddenBg && (hostState.focused === false || hostState.windowActive === false || hostFocusRelinquished);
         const highRate = (runParams.global_concurrency >= 6 && runParams.country_dwell_ms < 220);
         const minGapMs = hiddenBg ? 1000 : (unfocusedVis ? 300 : (highRate ? 120 : 100));
-        const shouldDispatchWasm =
-          completedTargets === 1 ||
+        const shouldDispatchWasm = isDelivered && (
+          deliveredCountries.length === 1 ||
           completedTargets >= targets.length ||
-          (nowTs - lastWasmBeamAt) >= minGapMs;
+          (nowTs - lastWasmBeamAt) >= minGapMs
+        );
         if (wasm && lastVm && shouldDispatchWasm) {
           lastWasmBeamAt = nowTs;
           dispatchLite({
             type: 'transfer_chunk_acked',
             session_id: sessionId,
-            chunk_index: Math.max(0, completedTargets - 1),
+            chunk_index: Math.max(0, deliveredCountries.length - 1),
             chunk_bytes: countryBytes,
-            received_bytes: combined,
-            total_bytes: Math.max(expectedRoundBytes, combined),
+            received_bytes: displayed,
+            total_bytes: Math.max(expectedRoundBytes, displayed),
             throughput_bps: throughputBps,
             country_code: target.code,
             beam_duration_ms: computeBeamDurationMs(),
             want_scene: !isSceneBlocked(),
           });
-        } else if (hiddenBg) {
+        } else if (hiddenBg && isDelivered) {
           wasmSyncDirtyWhileHidden = true;
         }
         scheduleHudLiteUpdate(false);
@@ -2642,9 +3175,9 @@
       };
 
       const recordLocalTick = (roundsDelta, pulsesDelta, bytesDelta, endpointLabel) => {
-        const combined = totalCombinedBytes();
+        const displayed = totalDisplayedBytes();
         const throughputBps = computeThroughput();
-        activeBroadcast.uploadedBytes = combined;
+        activeBroadcast.uploadedBytes = displayed;
         activeBroadcast.speedBps = throughputBps;
         if (!wantGlobal) {
           const epParts = [];
@@ -2670,72 +3203,144 @@
         channelTasks.push((async () => {
           let sendBatchUnsupported = false;
 
-          const sendOneBurstToCountry = async (target, idx, repeatCount = 1) => {
-            let burstBytes = 0;
+          // Sends 100% of `[0, src.totalBytes)` to `target`. Returns `{ complete: true, bytesSent }`
+          // ONLY when every single byte of the file has been completely transmitted with zero drops.
+          const sendFullFileToCountry = async (target, repeatCount = 1) => {
             if (transport === 'udp_direct') {
               if (isSmallFullPayload) {
-                try {
-                  const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal, {
-                    cacheKey: fullStageOpts.cacheKey,
-                    payloadRef: fullStageOpts.payloadRef,
-                    repeatCount,
-                  });
-                  burstBytes = res.bytesSent;
-                } catch (err) {
-                  if (err && err.name === 'AbortError') throw err;
-                }
-              } else if (targets.length <= 5) {
-                for (let off = 0; off < src.totalBytes; off += UDP_SLICE_BYTES) {
-                  if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-                  const slice = await src.readSlice(off, Math.min(off + UDP_SLICE_BYTES, src.totalBytes));
-                  if (!slice || !slice.byteLength) break;
+                const expectedBytes = src.totalBytes * repeatCount;
+                for (let attempt = 0; attempt < 2; attempt++) {
                   try {
-                    const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
-                    burstBytes += res.bytesSent;
+                    const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal, {
+                      cacheKey: fullStageOpts.cacheKey,
+                      payloadRef: fullStageOpts.payloadRef,
+                      reStageFn: fullStageOpts.reStageFn,
+                      repeatCount,
+                      expectedBytes,
+                    });
+                    if (res.delivered && res.bytesSent >= expectedBytes) {
+                      return { complete: true, bytesSent: res.bytesSent };
+                    }
+                    if (attempt === 0) await sleepAbortable(100, ac.signal);
                   } catch (err) {
-                    if (err && err.name === 'AbortError') throw err;
-                    break;
+                    if (isAbortError(err) || ac.signal.aborted) throw err;
+                    if (isFatalBridgeOrOfflineError(err)) throw err;
+                    if (attempt === 0) await sleepAbortable(100, ac.signal);
                   }
                 }
-              } else {
-                const sliceStart = (idx * HTTPS_SLICE_BYTES) % src.totalBytes;
-                const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
-                const slice = await src.readSlice(sliceStart, sliceEnd);
-                if (slice && slice.byteLength > 0) {
-                  try {
-                    const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
-                    burstBytes = res.bytesSent;
-                  } catch (err) {
-                    if (err && err.name === 'AbortError') throw err;
-                  }
-                }
+                return { complete: false, bytesSent: 0 };
               }
-            } else {
-              if (isSmallFullPayload && cachedHttpsSlices) {
-                for (const slice of cachedHttpsSlices) {
-                  const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
-                  if (!res.delivered) break;
-                  burstBytes += res.bytesSent;
+
+              // Medium / Large file (> 256 KiB, up to 100 MiB): stream 100% of `[0, src.totalBytes)`
+              // using zero-copy host `{ payloadRef, offset, length }` (or inline fallback on legacy host).
+              let streamedForCountry = 0;
+              try {
+                let off = 0;
+                while (off < src.totalBytes) {
+                  if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+                  const useRef = !!fullStageOpts.payloadRef;
+                  const winSize = useRef ? UDP_STREAM_SLICE_BYTES : UDP_INLINE_FALLBACK_SLICE_BYTES;
+                  const end = Math.min(off + winSize, src.totalBytes);
+                  const expectedLen = end - off;
+                  let sliceDelivered = false;
+                  for (let attempt = 0; attempt < 2; attempt++) {
+                    try {
+                      const sliceOpts = {
+                        cacheKey: fullStageOpts.cacheKey,
+                        payloadRef: fullStageOpts.payloadRef,
+                        reStageFn: fullStageOpts.reStageFn,
+                        offset: off,
+                        length: expectedLen,
+                        expectedBytes: expectedLen,
+                        inlineB64Loader: async () => {
+                          const raw = (cachedFullBytes && cachedFullBytes.byteLength === src.totalBytes)
+                            ? cachedFullBytes.subarray(off, end)
+                            : await src.readSlice(off, end);
+                          return raw && raw.byteLength === expectedLen ? bytesToBase64(raw) : '';
+                        },
+                      };
+                      const res = await sendPayloadViaUdpDirect(target, '', ac.signal, sliceOpts);
+                      if (sliceOpts.payloadRef) fullStageOpts.payloadRef = sliceOpts.payloadRef;
+                      if (res.delivered && res.bytesSent >= expectedLen) {
+                        sliceDelivered = true;
+                        break;
+                      }
+                      if (attempt === 0) await sleepAbortable(100, ac.signal);
+                    } catch (err) {
+                      if (isAbortError(err) || ac.signal.aborted) throw err;
+                      if (isFatalBridgeOrOfflineError(err)) throw err;
+                      if (attempt === 0) await sleepAbortable(100, ac.signal);
+                    }
+                  }
+                  if (!sliceDelivered) {
+                    return { complete: false, bytesSent: 0 };
+                  }
+                  streamedForCountry += expectedLen;
+                  inFlightGlobalBytes += expectedLen;
+                  activeBroadcast.inFlightGlobalBytes = inFlightGlobalBytes;
+                  activeBroadcast.uploadedBytes = totalDisplayedBytes();
+                  activeBroadcast.speedBps = computeThroughput();
+                  if ((runParams.global_concurrency || 1) <= 2) {
+                    activeBroadcast.currentTarget = target;
+                    activeBroadcast.currentCountryBytes = streamedForCountry;
+                  }
+                  scheduleHudLiteUpdate(false);
+                  off = end;
                 }
-              } else if (targets.length <= 5) {
-                for (let off = 0; off < src.totalBytes; off += HTTPS_SLICE_BYTES) {
-                  const slice = await src.readSlice(off, Math.min(off + HTTPS_SLICE_BYTES, src.totalBytes));
-                  if (!slice || !slice.byteLength) break;
-                  const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
-                  if (!res.delivered) break;
-                  burstBytes += res.bytesSent;
-                }
-              } else {
-                const sliceStart = (idx * HTTPS_SLICE_BYTES) % src.totalBytes;
-                const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
-                const slice = await src.readSlice(sliceStart, sliceEnd);
-                if (slice && slice.byteLength > 0) {
-                  const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
-                  burstBytes = res.bytesSent;
+                return { complete: streamedForCountry === src.totalBytes, bytesSent: streamedForCountry };
+              } finally {
+                if (streamedForCountry > 0) {
+                  inFlightGlobalBytes = Math.max(0, inFlightGlobalBytes - streamedForCountry);
+                  activeBroadcast.inFlightGlobalBytes = inFlightGlobalBytes;
                 }
               }
             }
-            return burstBytes;
+
+            // HTTPS (`https_no_cors`) full-file streaming for ALL countries regardless of file size or count.
+            let streamedForCountry = 0;
+            try {
+              if (isSmallFullPayload && cachedHttpsSlices) {
+                for (const slice of cachedHttpsSlices) {
+                  const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                  if (!res.delivered || res.bytesSent !== slice.byteLength) {
+                    return { complete: false, bytesSent: 0 };
+                  }
+                  streamedForCountry += res.bytesSent;
+                }
+                return { complete: streamedForCountry === src.totalBytes, bytesSent: streamedForCountry };
+              }
+              for (let off = 0; off < src.totalBytes; off += HTTPS_SLICE_BYTES) {
+                if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+                const end = Math.min(off + HTTPS_SLICE_BYTES, src.totalBytes);
+                const expectedLen = end - off;
+                const slice = (cachedFullBytes && cachedFullBytes.byteLength === src.totalBytes)
+                  ? cachedFullBytes.subarray(off, end)
+                  : await src.readSlice(off, end);
+                if (!slice || slice.byteLength !== expectedLen) {
+                  return { complete: false, bytesSent: 0 };
+                }
+                const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                if (!res.delivered || res.bytesSent !== expectedLen) {
+                  return { complete: false, bytesSent: 0 };
+                }
+                streamedForCountry += res.bytesSent;
+                inFlightGlobalBytes += res.bytesSent;
+                activeBroadcast.inFlightGlobalBytes = inFlightGlobalBytes;
+                activeBroadcast.uploadedBytes = totalDisplayedBytes();
+                activeBroadcast.speedBps = computeThroughput();
+                if ((runParams.global_concurrency || 1) <= 2) {
+                  activeBroadcast.currentTarget = target;
+                  activeBroadcast.currentCountryBytes = streamedForCountry;
+                }
+                scheduleHudLiteUpdate(false);
+              }
+              return { complete: streamedForCountry === src.totalBytes, bytesSent: streamedForCountry };
+            } finally {
+              if (streamedForCountry > 0) {
+                inFlightGlobalBytes = Math.max(0, inFlightGlobalBytes - streamedForCountry);
+                activeBroadcast.inFlightGlobalBytes = inFlightGlobalBytes;
+              }
+            }
           };
 
           const processCountry = async (idx) => {
@@ -2744,24 +3349,31 @@
             const countryStart = performance.now();
             if ((runParams.global_concurrency || 1) <= 2 && !isTabHiddenOrBackground()) {
               activeBroadcast.currentTarget = target;
+              activeBroadcast.currentCountryBytes = 0;
               activeBroadcast.currentTargetLabel = formatTargetLocationLine(target, transport);
               scheduleHudLiteUpdate(false);
             }
 
-            // For native UDP small payloads, collapse `1 + sustain_bursts` into a single RPC via `repeatCount`.
+            // For native UDP small payloads (<= 256 KiB), collapse `1 + sustain_bursts` complete
+            // file transmissions into a single host RPC via `repeatCount`.
             const canCollapseRepeat = (transport === 'udp_direct' && isSmallFullPayload);
             const dwellMsInit = Number(runParams.country_dwell_ms) || 0;
             const maxSustainInit = Number(runParams.sustain_bursts) || 0;
             const collapsedRepeat = (canCollapseRepeat && dwellMsInit > 0 && maxSustainInit > 0)
               ? Math.max(1, Math.min(8, 1 + maxSustainInit))
               : 1;
+            if (collapsedRepeat > maxCountryRepeatsUsed) {
+              maxCountryRepeatsUsed = collapsedRepeat;
+            }
 
-            const firstBytes = await sendOneBurstToCountry(target, idx, collapsedRepeat);
-            recordCountryDelivery(target, firstBytes);
+            const firstRes = await sendFullFileToCountry(target, collapsedRepeat);
+            recordCountryDelivery(target, firstRes.bytesSent, firstRes.complete);
 
-            if (!canCollapseRepeat) {
+            // Only run additional full-file sustain passes for small HTTPS payloads whose first
+            // complete delivery finished well inside `country_dwell_ms`.
+            if (!canCollapseRepeat && isSmallFullPayload && firstRes.complete) {
               let sustainBursts = 0;
-              while (!ac.signal.aborted && firstBytes > 0) {
+              while (!ac.signal.aborted) {
                 const dwellMs = Number(runParams.country_dwell_ms) || 0;
                 const maxSustain = Number(runParams.sustain_bursts) || 0;
                 if (dwellMs <= 0 || maxSustain <= 0 || sustainBursts >= maxSustain) break;
@@ -2772,14 +3384,16 @@
                 await sleepAbortable(waitMs, ac.signal);
                 if (ac.signal.aborted) break;
                 if ((Number(runParams.country_dwell_ms) || 0) <= 0 || sustainBursts >= (Number(runParams.sustain_bursts) || 0)) break;
-                const extraBytes = await sendOneBurstToCountry(target, idx + sustainBursts + 1, 1);
+                const extraRes = await sendFullFileToCountry(target, 1);
                 sustainBursts += 1;
-                if (extraBytes > 0) {
-                  totalGlobalBytes += extraBytes;
-                  const combined = totalCombinedBytes();
-                  const throughputBps = computeThroughput();
-                  activeBroadcast.uploadedBytes = combined;
-                  activeBroadcast.speedBps = throughputBps;
+                if (extraRes.complete && extraRes.bytesSent >= src.totalBytes) {
+                  if (1 + sustainBursts > maxCountryRepeatsUsed) {
+                    maxCountryRepeatsUsed = Math.min(9, 1 + sustainBursts);
+                  }
+                  totalGlobalBytes += extraRes.bytesSent;
+                  activeBroadcast.globalBytes = totalGlobalBytes;
+                  activeBroadcast.uploadedBytes = totalDisplayedBytes();
+                  activeBroadcast.speedBps = computeThroughput();
                   if (activeBroadcast.recentTargets.length > 0) {
                     activeBroadcast.recentTargets[activeBroadcast.recentTargets.length - 1].ts = performance.now();
                   }
@@ -2807,16 +3421,23 @@
             const repeatCount = (dwellMs > 0 && maxSustain > 0)
               ? Math.max(1, Math.min(8, 1 + maxSustain))
               : 1;
+            if (repeatCount > maxCountryRepeatsUsed) {
+              maxCountryRepeatsUsed = repeatCount;
+            }
+            const expectedPerTarget = src.totalBytes * repeatCount;
             let results = null;
             if (!sendBatchUnsupported) {
               try {
                 results = await sendBatchViaUdpDirect(batch, cachedFullB64, ac.signal, {
                   cacheKey: fullStageOpts.cacheKey,
                   payloadRef: fullStageOpts.payloadRef,
+                  reStageFn: fullStageOpts.reStageFn,
                   repeatCount,
+                  expectedPerTargetBytes: expectedPerTarget,
                 });
               } catch (err) {
                 if (isAbortError(err) || ac.signal.aborted) throw err;
+                if (isFatalBridgeOrOfflineError(err)) throw err;
                 if (isMethodNotFoundError(err)) {
                   sendBatchUnsupported = true;
                 }
@@ -2824,13 +3445,13 @@
             }
             if (Array.isArray(results)) {
               for (let i = 0; i < results.length; i++) {
-                recordCountryDelivery(results[i].target, results[i].bytesSent);
+                recordCountryDelivery(results[i].target, results[i].bytesSent, results[i].delivered);
               }
             } else {
               for (let i = 0; i < batch.length; i++) {
                 if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-                const sent = await sendOneBurstToCountry(batch[i], batchStartIdx + i, repeatCount);
-                recordCountryDelivery(batch[i], sent);
+                const sent = await sendFullFileToCountry(batch[i], repeatCount);
+                recordCountryDelivery(batch[i], sent.bytesSent, sent.complete);
               }
             }
             const dwellFinal = Number(runParams.country_dwell_ms) || 0;
@@ -2915,18 +3536,39 @@
         })());
       }
 
-      if (wantLoopback && localSliceBytes && localSliceBytes.byteLength > 0) {
+      if (wantLoopback && src.totalBytes > 0) {
         channelTasks.push((async () => {
           let bursts = 0;
           while (!ac.signal.aborted) {
             const targetBursts = Math.max(1, Math.min(64, Number(runParams.wheel_standalone_bursts) || 4));
             if (wantGlobal ? (globalFinished && bursts > 0) : (bursts >= targetBursts)) break;
             const baseRounds = Math.max(1, Math.min(32, Number(runParams.wheel_rounds_per_burst) || 4));
-            const hiddenCoarsen = isTabHiddenOrBackground() && wantGlobal && baseRounds <= 16;
+            const hiddenCoarsen = isTabHiddenOrBackground() && wantGlobal && baseRounds <= 16 && isSingleShotStageable;
             const burstRounds = hiddenCoarsen ? Math.min(32, baseRounds * 2) : baseRounds;
-            const res = await sendLocalPrayerWheelBurst(localSliceBytes, localSliceB64, burstRounds, ac.signal, localStageOpts);
+            let streamedIncremental = false;
+            const res = await sendLocalPrayerWheelBurst(
+              src,
+              cachedFullBytes,
+              cachedFullB64,
+              burstRounds,
+              ac.signal,
+              fullStageOpts,
+              {
+                shouldStopEarly: () => wantGlobal && globalFinished && totalLoopbackRounds > 0,
+                onRevolutionDone: (rDelta, bDelta, endpoint, txTransport) => {
+                  streamedIncremental = true;
+                  lastLoopbackTransport = txTransport || lastLoopbackTransport;
+                  totalLoopbackRounds += rDelta;
+                  totalLoopbackBytes += bDelta;
+                  activeBroadcast.loopbackRounds = totalLoopbackRounds;
+                  activeBroadcast.loopbackBytes = totalLoopbackBytes;
+                  activeBroadcast.loopbackEndpoint = endpoint || '127.0.0.1';
+                  recordLocalTick(rDelta, 0, bDelta, `本地转经轮 · ${activeBroadcast.loopbackEndpoint}`);
+                },
+              },
+            );
             bursts += 1;
-            if (res && res.ok && res.bytesReceived > 0) {
+            if (!streamedIncremental && res && res.ok && res.roundsCompleted > 0 && res.bytesReceived >= res.roundsCompleted * src.totalBytes) {
               lastLoopbackTransport = res.transport || lastLoopbackTransport;
               totalLoopbackRounds += res.roundsCompleted;
               totalLoopbackBytes += res.bytesReceived;
@@ -2944,15 +3586,23 @@
         })());
       }
 
-      if (wantField && localSliceBytes && localSliceBytes.byteLength > 0) {
+      if (wantField && src.totalBytes > 0) {
         channelTasks.push((async () => {
           let pulses = 0;
           while (!ac.signal.aborted) {
             const targetPulses = Math.max(1, Math.min(64, Number(runParams.field_standalone_pulses) || 6));
             if (wantGlobal ? (globalFinished && pulses > 0) : (pulses >= targetPulses)) break;
-            const res = await sendLocalFieldEnergyPulse(localSliceBytes, localSliceB64, src.title, pulses + 1, ac.signal, localStageOpts);
+            const res = await sendLocalFieldEnergyPulse(
+              src,
+              cachedFullBytes,
+              cachedFullB64,
+              src.title,
+              pulses + 1,
+              ac.signal,
+              fullStageOpts,
+            );
             pulses += 1;
-            if (res && res.ok && res.bytesSent > 0) {
+            if (res && res.ok && res.bytesSent === src.totalBytes) {
               lastFieldTransport = res.transport || lastFieldTransport;
               totalFieldPulses += 1;
               totalFieldBytes += res.bytesSent;
@@ -2981,7 +3631,7 @@
 
       flushPendingLocalWasm(true);
 
-      const verifiedBytes = totalCombinedBytes();
+      const verifiedBytes = totalVerifiedBytes();
       const deliveredCount = deliveredCountries.length;
       const deliveredNodes = deliveredCountries.slice();
       if (totalLoopbackRounds > 0) deliveredNodes.push('LOCAL_LOOPBACK');
@@ -2991,9 +3641,9 @@
         throw new Error(
           wantGlobal
             ? (transport === 'udp_direct'
-                ? 'UDP 直发未能送达任何目标，请检查本机网络'
-                : 'HTTPS (no-cors) 直发未能送达任何目标，请检查网络连接')
-            : '本地转经轮/本地场能未能完成字节校验，请重试'
+                ? 'UDP 直发未能完整送达任何目标，请检查本机网络'
+                : 'HTTPS (no-cors) 直发未能完整送达任何目标，请检查网络连接')
+            : '本地转经轮/本地场能未能完成整文件字节校验，请重试'
         );
       }
 
@@ -3023,6 +3673,7 @@
             delivered_bytes: verifiedBytes,
             delivered_countries: deliveredNodes,
             target_countries: targetCountries,
+            country_repeats: maxCountryRepeatsUsed,
             loopback_rounds: totalLoopbackRounds,
             field_pulses: totalFieldPulses,
             include_leaderboard: !!(lastVm && lastVm.is_leaderboard_open),
@@ -3055,9 +3706,13 @@
         content_title: src.title,
         content_kind: src.contentKind,
         verified_bytes: verifiedBytes,
+        global_bytes: totalGlobalBytes,
+        loopback_bytes: totalLoopbackBytes,
+        field_bytes: totalFieldBytes,
         sha256: contentSha256,
         delivered_nodes: deliveredNodes,
         target_countries: targetCountries,
+        country_repeats: maxCountryRepeatsUsed,
         loopback_rounds: totalLoopbackRounds,
         field_pulses: totalFieldPulses,
         speed_preset: runParams.speed_preset,
@@ -3070,6 +3725,9 @@
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
       activeBroadcast.onParamsUpdated = null;
+      activeBroadcast.inFlightGlobalBytes = 0;
+      activeBroadcast.currentCountryBytes = 0;
+      activeBroadcast.globalBytes = totalGlobalBytes;
       activeBroadcast.uploadedBytes = verifiedBytes;
       activeBroadcast.deliveredNodes = deliveredNodes;
       activeBroadcast.sha256 = contentSha256;
@@ -3082,7 +3740,7 @@
       if (totalFieldPulses > 0) modeNames.push('本地场能');
       const modeShort = modeNames.join(' + ') || '法布施直发';
       const detailParts = [];
-      if (deliveredCount > 0) detailParts.push(`送达 ${deliveredCount} 个国家/地区`);
+      if (deliveredCount > 0) detailParts.push(`完整送达 ${deliveredCount} 个国家/地区`);
       if (totalLoopbackRounds > 0) detailParts.push(`转经轮 ${totalLoopbackRounds} 圈`);
       if (totalFieldPulses > 0) detailParts.push(`场能 ${totalFieldPulses} 次`);
       const detailText = detailParts.join(' · ');
@@ -3147,6 +3805,9 @@
         transport: receiptTransport,
         session_id: sessionId,
         verified_bytes: verifiedBytes,
+        global_bytes: totalGlobalBytes,
+        loopback_bytes: totalLoopbackBytes,
+        field_bytes: totalFieldBytes,
         sha256: contentSha256,
         delivered_nodes: deliveredNodes,
         delivered_countries_count: deliveredCount,
@@ -3178,6 +3839,9 @@
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
       activeBroadcast.onParamsUpdated = null;
+      activeBroadcast.inFlightGlobalBytes = 0;
+      activeBroadcast.currentCountryBytes = 0;
+      activeBroadcast.stagedBytes = 0;
       if (wasAborted) {
         resetBroadcastLoopState();
         activeBroadcast.status = 'cancelled';
@@ -5035,7 +5699,15 @@
       const doneCnt = activeBroadcast.chunksAcked || lastVm.transfer_chunks_acked || 0;
       const totCnt = activeBroadcast.totalChunks || lastVm.transfer_total_chunks || countryTotal;
       const roundTag = isLoopActive ? ` · 第 ${activeBroadcast.loopRound + 1} 轮循环中` : '';
-      status_text = `${transportLbl}: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · 已送达 ${doneCnt}/${totCnt} 国 · ${formatBytesShort(sent)}${roundTag}`;
+      const hasGlobalRun = activeBroadcast.running ? !!activeBroadcast.globalEnabled : !!(lastVm.is_global_send_enabled && lastVm.country_list && lastVm.country_list.length);
+      if (hasGlobalRun) {
+        status_text = `${transportLbl}: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · 已完整送达 ${doneCnt}/${totCnt} 国 · ${formatBytesShort(sent)}${roundTag}`;
+      } else {
+        const localParts = [];
+        if (activeBroadcast.loopbackEnabled || lastVm.is_local_loopback_enabled) localParts.push(`转经轮 ${activeBroadcast.loopbackRounds || lastVm.loopback_count || 0} 圈`);
+        if (activeBroadcast.fieldEnabled || lastVm.is_field_energy_mode) localParts.push(`场能 ${activeBroadcast.fieldPulses || lastVm.field_broadcast_count || 0} 次`);
+        status_text = `${transportLbl}: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · ${localParts.join(' · ') || '本地发送中'} · ${formatBytesShort(sent)}${roundTag}`;
+      }
     } else if (activeBroadcast.status === 'loop_waiting' && isLoopActive) {
       status_text = (activeBroadcast.recoveryAttempts > 0 && activeBroadcast.receiptText)
         ? activeBroadcast.receiptText
@@ -5330,10 +6002,18 @@
     const totalChunks = activeBroadcast.running ? activeBroadcast.totalChunks : (vm.transfer_total_chunks || 0);
     const bps = activeBroadcast.running ? activeBroadcast.speedBps : (vm.transfer_throughput_bps || 0);
     const hasGlobalRun = activeBroadcast.running ? !!activeBroadcast.globalEnabled : !!(vm.is_global_send_enabled && vm.country_list && vm.country_list.length);
-    const ratio = (hasGlobalRun && totalChunks > 0)
-      ? Math.max(0, Math.min(1, chunksAcked / totalChunks))
-      : (total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0);
-    const pct = Math.round(ratio * 100);
+    const fileTotal = activeBroadcast.running ? (activeBroadcast.fileTotalBytes || 0) : 0;
+    const inFlightFrac = (hasGlobalRun && fileTotal > 0 && activeBroadcast.inFlightGlobalBytes > 0)
+      ? Math.min(0.99, activeBroadcast.inFlightGlobalBytes / fileTotal)
+      : 0;
+    const ratio = (activeBroadcast.running && activeBroadcast.status === 'staging' && fileTotal > 0)
+      ? Math.max(0, Math.min(1, (activeBroadcast.stagedBytes || 0) / fileTotal))
+      : ((hasGlobalRun && totalChunks > 0)
+          ? Math.max(0, Math.min(1, (chunksAcked + inFlightFrac) / totalChunks))
+          : (total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0));
+    const pct = (hasGlobalRun && totalChunks > 0 && chunksAcked < totalChunks)
+      ? Math.min(99, Math.floor((chunksAcked / totalChunks) * 100))
+      : Math.round(ratio * 100);
     if (liveEls.xt) {
       const title = activeBroadcast.title || vm.current_sending_scripture || '经文';
       const roundTag = activeBroadcast.loopActive
@@ -5344,7 +6024,9 @@
     }
     if (liveEls.xs) {
       let v;
-      if (hasGlobalRun) {
+      if (activeBroadcast.running && activeBroadcast.status === 'staging') {
+        v = `整文件预加载 (${pct}%)`;
+      } else if (hasGlobalRun) {
         v = `${chunksAcked} / ${totalChunks || countryTotal} 国 (${pct}%)`;
       } else {
         const localStat = [];
@@ -5356,8 +6038,13 @@
     }
     if (liveEls.xl) {
       let locLine = '';
-      if (hasGlobalRun && activeBroadcast.currentTarget) {
+      if (activeBroadcast.running && activeBroadcast.status === 'staging') {
+        locLine = `📦 正在校验并缓存整文件 · ${formatBytesShort(activeBroadcast.stagedBytes || 0)} / ${formatBytesShort(fileTotal)}`;
+      } else if (hasGlobalRun && activeBroadcast.currentTarget) {
         locLine = formatTargetLocationLine(activeBroadcast.currentTarget, activeBroadcast.transport);
+        if (fileTotal > 256 * 1024 && activeBroadcast.currentCountryBytes > 0 && activeBroadcast.currentCountryBytes < fileTotal) {
+          locLine += ` (${formatBytesShort(activeBroadcast.currentCountryBytes)} / ${formatBytesShort(fileTotal)})`;
+        }
       } else if (activeBroadcast.currentTargetLabel) {
         locLine = activeBroadcast.currentTargetLabel;
       } else {
@@ -5373,8 +6060,19 @@
       if (locLine !== lastLiveRendered.xl) { lastLiveRendered.xl = locLine; liveEls.xl.textContent = locLine; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.xb) {
-      const speedTxt = bps > 0 ? formatSpeed(bps) : '直发中';
-      const v = `${formatBytesShort(sent)} · ${speedTxt}`;
+      let v;
+      if (activeBroadcast.running && activeBroadcast.status === 'staging') {
+        v = `缓存整文件 ${formatBytesShort(activeBroadcast.stagedBytes || 0)} / ${formatBytesShort(fileTotal)}`;
+      } else {
+        const speedTxt = bps > 0 ? formatSpeed(bps) : '直发中';
+        const localShown = activeBroadcast.running ? ((activeBroadcast.loopbackBytes || 0) + (activeBroadcast.fieldBytes || 0)) : 0;
+        const globalShown = activeBroadcast.running ? ((activeBroadcast.globalBytes || 0) + (activeBroadcast.inFlightGlobalBytes || 0)) : 0;
+        if (activeBroadcast.running && hasGlobalRun && localShown > 0) {
+          v = `全球 ${formatBytesShort(globalShown)} · 本地 ${formatBytesShort(localShown)} · ${speedTxt}`;
+        } else {
+          v = `${formatBytesShort(sent)} · ${speedTxt}`;
+        }
+      }
       if (v !== lastLiveRendered.xb) { lastLiveRendered.xb = v; liveEls.xb.textContent = v; perfStats.hudDomWriteCount += 1; }
     }
     if (liveEls.xtr) {
@@ -6704,6 +7402,7 @@
 
   function formatBytesShort(bytes) {
     const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
     if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
     return n + ' B';
@@ -7813,11 +8512,11 @@
     if (wasmSyncDirtyWhileHidden && wasm && lastVm && activeBroadcast.running && activeBroadcast.sessionId) {
       wasmSyncDirtyWhileHidden = false;
       const curTarget = activeBroadcast.currentTarget;
-      if (curTarget && curTarget.code) {
+      if (activeBroadcast.chunksAcked > 0 && curTarget && curTarget.code) {
         dispatchLite({
           type: 'transfer_chunk_acked',
           session_id: activeBroadcast.sessionId,
-          chunk_index: Math.max(0, (activeBroadcast.chunksAcked || 1) - 1),
+          chunk_index: activeBroadcast.chunksAcked - 1,
           chunk_bytes: 0,
           received_bytes: activeBroadcast.uploadedBytes || 0,
           total_bytes: Math.max(activeBroadcast.totalBytes || 1, activeBroadcast.uploadedBytes || 0),

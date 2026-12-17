@@ -1234,7 +1234,9 @@ async fn cancel_broadcast_session_handler(
         .into_response()
 }
 
-const DIRECT_RECEIPT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const DIRECT_RECEIPT_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const DIRECT_RECEIPT_MAX_COUNTRY_REPEATS: u64 = 9;
+const DIRECT_RECEIPT_MAX_LOCAL_UNITS: u64 = 10_000;
 
 #[derive(Debug, Deserialize)]
 pub struct DirectBroadcastReceiptRequest {
@@ -1250,6 +1252,8 @@ pub struct DirectBroadcastReceiptRequest {
     pub delivered_countries: Vec<String>,
     #[serde(default)]
     pub target_countries: Vec<String>,
+    #[serde(default)]
+    pub country_repeats: Option<u64>,
     #[serde(default)]
     pub loopback_rounds: u64,
     #[serde(default)]
@@ -1341,11 +1345,16 @@ async fn record_direct_broadcast_receipt_handler(
             "delivered_countries must contain 1..=262 valid ISO country codes or local channel markers",
         );
     }
+    let country_repeats = req
+        .country_repeats
+        .unwrap_or(1)
+        .clamp(1, DIRECT_RECEIPT_MAX_COUNTRY_REPEATS);
     let capped_local_units = req
         .loopback_rounds
-        .min(256)
-        .saturating_add(req.field_pulses.min(256));
+        .min(DIRECT_RECEIPT_MAX_LOCAL_UNITS)
+        .saturating_add(req.field_pulses.min(DIRECT_RECEIPT_MAX_LOCAL_UNITS));
     let effective_units = iso_country_count
+        .saturating_mul(country_repeats)
         .saturating_add(capped_local_units)
         .max(delivered_countries.len() as u64);
     let max_allowed = req
@@ -3856,6 +3865,79 @@ mod tests {
         assert_eq!(bg_body["total_transfer_bytes"], 80_691 * 3 + 12_000 + 2_000);
         assert_eq!(bg_body["total_transfer_count"], 3);
         assert!(bg_body["leaderboard"].is_null());
+
+        // Full-file large payload (20.5 MiB x 250 countries = 5.125 GiB) & sustain repeat receipts
+        // MUST be accepted (previously silently rejected by 512 MiB cap / missing country_repeats).
+        let all_iso: Vec<String> = crate::countries::COUNTRY_NAMES
+            .iter()
+            .map(|(code, _)| (*code).to_string())
+            .collect();
+        let file_20_5m: u64 = 20 * 1024 * 1024 + 512 * 1024;
+        let full_250_bytes = file_20_5m * (all_iso.len() as u64);
+        let big_full_resp = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "udp_full_250_big",
+                "transport": "udp_direct",
+                "content_title": "大般若经音频.mp3",
+                "content_kind": "佛法音视频",
+                "content_sha256": sha,
+                "content_bytes": file_20_5m,
+                "delivered_bytes": full_250_bytes,
+                "delivered_countries": all_iso,
+                "country_repeats": 1,
+                "include_leaderboard": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_full_resp.status().as_u16(), 200);
+        let big_body: Value = big_full_resp.json().await.unwrap();
+        assert_eq!(
+            big_body["total_transfer_bytes"],
+            80_691 * 3 + 12_000 + 2_000 + full_250_bytes
+        );
+
+        // Small scripture with balanced preset sustain repeats (`country_repeats: 3`) -> 200,
+        // while claiming > 3x still fails closed with 400.
+        let rep_ok = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "udp_rep_ok",
+                "transport": "udp_direct",
+                "content_title": "金刚经",
+                "content_sha256": sha,
+                "content_bytes": 78_800,
+                "delivered_bytes": 78_800 * 3 * 2,
+                "delivered_countries": ["CN", "JP"],
+                "country_repeats": 3,
+                "include_leaderboard": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rep_ok.status().as_u16(), 200);
+
+        let rep_over = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "udp_rep_over",
+                "transport": "udp_direct",
+                "content_title": "金刚经",
+                "content_sha256": sha,
+                "content_bytes": 78_800,
+                "delivered_bytes": 78_800 * 3 * 2 + 1,
+                "delivered_countries": ["CN", "JP"],
+                "country_repeats": 3,
+                "include_leaderboard": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rep_over.status().as_u16(), 400);
 
         // AI tool: `fabushi_configure_broadcast` resolves gears + clamped custom overrides
         let cfg_resp = client

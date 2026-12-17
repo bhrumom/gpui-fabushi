@@ -1,12 +1,13 @@
 //! Controlled native OS UDP transmission bridge for offline/packaged `.fapp` MiniApps
-//! (`net.udp.stagePayload`, `net.udp.send`, `net.udp.sendBatch`, `net.udp.loopback`,
+//! (`net.udp.stagePayload`, `net.udp.stageBegin`, `net.udp.stageChunk`, `net.udp.stageCommit`,
+//! `net.udp.stageAbort`, `net.udp.send`, `net.udp.sendBatch`, `net.udp.loopback`,
 //! `net.udp.fieldBroadcast`).
 //!
 //! Security, efficiency & honesty guarantees:
 //! - Enforces `net.udp` capability via attenuated `CapabilityToken` (caller in `runtime.rs`).
-//! - `net.udp.stagePayload` caches immutable `Arc<[u8]>` buffers strictly scoped per `app_id`
-//!   so continuous broadcasts pass short `payloadRef` handles instead of re-encoding 100+ KiB
-//!   Base64 JSON payloads on every burst.
+//! - `net.udp.stagePayload` / `net.udp.stageBegin`..`stageCommit` cache immutable per-app payloads
+//!   (in-memory `Arc<[u8]>` <= 2 MiB, auto-cleaned temp file up to 100 MiB) so full-file streams
+//!   pass tiny `{ payloadRef, offset, length }` handles with zero repeated Base64 IPC overhead.
 //! - `net.udp.send` / `sendBatch` accept ONLY globally routable IP literals validated by
 //!   `browser_policy::is_public_ip` (rejects loopback, RFC1918, CGNAT, IMDS, multicast, DNS).
 //! - `net.udp.loopback` (Local Prayer Wheel) reuses pooled host-owned connected `127.0.0.1:0`
@@ -18,14 +19,13 @@
 //!   (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows, best-effort `SO_BINDTODEVICE` on Linux)
 //!   so direct broadcasts bypass system TUN VPNs without burning proxy bandwidth or userspace TUN
 //!   CPU/battery, while falling back to unbound OS routing if the physical interface is unreachable.
-//! - Reports strictly real byte counts returned by OS `UdpSocket` calls (zero byte fabrication).
+//! - Reports strictly real byte counts and sets `ok: true` / `complete: true` ONLY when 100% of
+//!   expected datagrams and bytes succeed with zero packet drops.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 use tokio::net::UdpSocket;
 
@@ -42,6 +42,7 @@ pub(super) const MAX_UDP_DATAGRAM_BYTES: usize = 1400;
 pub(super) const MAX_UDP_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_UDP_BATCH_TARGETS: usize = 32;
 pub(super) const MAX_UDP_REPEAT_COUNT: usize = 8;
+const MAX_FIELD_PAYLOAD_BYTES: usize = 64 * 1024;
 const MIN_ALLOWED_UDP_PORT: u16 = 1024;
 const PUBLIC_UDP_YIELD_EVERY_CHUNKS: usize = 8;
 
@@ -57,6 +58,10 @@ impl UdpDeliveryStats {
         self.packets_sent = self.packets_sent.saturating_add(other.packets_sent);
         self.bytes_sent = self.bytes_sent.saturating_add(other.bytes_sent);
         self.failed_packets = self.failed_packets.saturating_add(other.failed_packets);
+    }
+
+    fn is_complete(&self, expected_bytes: usize) -> bool {
+        expected_bytes > 0 && self.failed_packets == 0 && self.bytes_sent == expected_bytes
     }
 }
 
@@ -95,38 +100,6 @@ pub(super) fn parse_validated_public_udp_target(
         ));
     }
     Ok(SocketAddr::new(ip, port))
-}
-
-fn extract_inline_udp_payload(params: &Value) -> Result<Vec<u8>, String> {
-    let bytes = if let Some(b64) = params
-        .get("payloadBase64")
-        .or_else(|| params.get("payload_base64"))
-        .and_then(Value::as_str)
-    {
-        BASE64_STANDARD
-            .decode(b64.trim())
-            .map_err(|e| format!("invalid `payloadBase64`: {e}"))?
-    } else if let Some(text) = params
-        .get("payloadText")
-        .or_else(|| params.get("payload_text"))
-        .or_else(|| params.get("payload"))
-        .and_then(Value::as_str)
-    {
-        text.as_bytes().to_vec()
-    } else {
-        return Err("`payloadRef`, `payloadBase64`, or `payloadText` string is required".to_string());
-    };
-    if bytes.is_empty() {
-        return Err("UDP payload must not be empty".to_string());
-    }
-    if bytes.len() > MAX_UDP_PAYLOAD_BYTES {
-        return Err(format!(
-            "UDP payload size {} exceeds maximum {} bytes per call",
-            bytes.len(),
-            MAX_UDP_PAYLOAD_BYTES
-        ));
-    }
-    Ok(bytes)
 }
 
 fn extract_udp_port(obj: &Value) -> Result<u16, String> {
@@ -172,15 +145,25 @@ async fn send_datagrams_with_socket(
     let mut failed_packets = 0usize;
 
     for (idx, chunk) in payload.chunks(MAX_UDP_DATAGRAM_BYTES).enumerate() {
-        let mut retries = 12u8;
+        let mut retries = 24u8;
         let mut backoff = Duration::from_millis(2);
         let mut delivered = false;
         loop {
             match socket.try_send_to(chunk, target) {
-                Ok(n) => {
+                Ok(n) if n == chunk.len() => {
                     bytes_sent = bytes_sent.saturating_add(n);
                     packets_sent = packets_sent.saturating_add(1);
                     delivered = true;
+                    break;
+                }
+                Ok(n) => {
+                    if packets_sent == 0 {
+                        return Err(format!(
+                            "UDP short send_to {target}: sent {n} of {} bytes",
+                            chunk.len()
+                        ));
+                    }
+                    failed_packets = failed_packets.saturating_add(1);
                     break;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && retries > 0 => {
@@ -191,10 +174,10 @@ async fn send_datagrams_with_socket(
                 Err(err) if is_transient_udp_buffer_err(&err) && retries > 0 => {
                     retries -= 1;
                     tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_millis(20));
+                    backoff = (backoff * 2).min(Duration::from_millis(30));
                 }
                 Err(err) => {
-                    if packets_sent == 0 && total_chunks == 1 {
+                    if packets_sent == 0 {
                         return Err(format!("UDP send_to {target} failed: {err}"));
                     }
                     failed_packets = failed_packets.saturating_add(1);
@@ -202,10 +185,12 @@ async fn send_datagrams_with_socket(
                 }
             }
         }
-        if delivered
-            && idx + 1 < total_chunks
-            && (idx + 1) % PUBLIC_UDP_YIELD_EVERY_CHUNKS == 0
-        {
+        if !delivered {
+            // Stop sending further datagrams immediately on failure so partial delivery is
+            // honestly reported as incomplete rather than silently dropping tail packets.
+            break;
+        }
+        if idx + 1 < total_chunks && (idx + 1) % PUBLIC_UDP_YIELD_EVERY_CHUNKS == 0 {
             tokio::task::yield_now().await;
         }
     }
@@ -235,9 +220,19 @@ async fn send_public_udp_with_pool(
 
     let initial = send_datagrams_with_socket(pooled.socket(), target, payload).await;
     let (active_socket, mut combined_stats, egress_interface) = match initial {
-        Ok(stats) if stats.bytes_sent > 0 => {
+        Ok(stats) if stats.is_complete(payload.len()) => {
             let iface = pooled.egress_interface().map(|i| i.name.clone());
             (pooled, stats, iface)
+        }
+        Ok(stats) if stats.bytes_sent > 0 => {
+            // Partial delivery on a live interface (e.g. kernel buffer exhaustion mid-slice):
+            // return honest incomplete stats without invalidating the interface so the caller
+            // can retry the slice cleanly.
+            let iface = pooled.egress_interface().map(|i| i.name.clone());
+            return Ok(PooledSendOutcome {
+                stats,
+                egress_interface: iface,
+            });
         }
         Ok(stats) if !pooled.bypassed_tunnel() => {
             return Ok(PooledSendOutcome {
@@ -260,7 +255,7 @@ async fn send_public_udp_with_pool(
                 && refreshed.egress_interface().cloned() != failed_iface
                 && let Ok(stats) =
                     send_datagrams_with_socket(refreshed.socket(), target, payload).await
-                && stats.bytes_sent > 0
+                && stats.is_complete(payload.len())
             {
                 let iface = refreshed.egress_interface().map(|i| i.name.clone());
                 (refreshed, stats, iface)
@@ -270,7 +265,7 @@ async fn send_public_udp_with_pool(
                     .map_err(|msg| (RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR", msg))?;
                 match send_datagrams_with_socket(fallback.socket(), target, payload).await {
                     Ok(stats) => {
-                        if stats.bytes_sent > 0 {
+                        if stats.is_complete(payload.len()) {
                             pool.install_unbound_fallback(target.ip(), Arc::clone(&fallback));
                         }
                         (fallback, stats, None)
@@ -281,17 +276,21 @@ async fn send_public_udp_with_pool(
         }
     };
 
-    if repeat_count > 1 && combined_stats.bytes_sent > 0 {
+    if repeat_count > 1 && combined_stats.is_complete(payload.len()) {
         for _ in 1..repeat_count {
             tokio::task::yield_now().await;
             match send_datagrams_with_socket(active_socket.socket(), target, payload).await {
                 Ok(next) => {
                     combined_stats.accumulate(&next);
-                    if next.bytes_sent == 0 {
+                    if !next.is_complete(payload.len()) {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    combined_stats.failed_packets =
+                        combined_stats.failed_packets.saturating_add(1);
+                    break;
+                }
             }
         }
     }
@@ -303,59 +302,22 @@ async fn send_public_udp_with_pool(
 }
 
 impl HostBridgeDispatcher {
-    /// Resolves either a staged `payloadRef` (zero-copy `Arc<[u8]>`, strictly scoped to `app_id`)
-    /// or falls back to inline `payloadBase64` / `payloadText`.
-    fn resolve_udp_payload(
-        &self,
-        app_id: &str,
-        params: &Value,
-    ) -> Result<Arc<[u8]>, (i32, &'static str, String)> {
-        if let Some(raw_ref) = params
-            .get("payloadRef")
-            .or_else(|| params.get("payload_ref"))
-            .or_else(|| params.get("payloadId"))
-            .or_else(|| params.get("payload_id"))
-            .and_then(Value::as_str)
-        {
-            let clean = raw_ref.trim();
-            if !clean.is_empty() {
-                return self.udp_payload_store.get(app_id, clean).ok_or_else(|| {
-                    (
-                        RPC_ERR_INVALID_PARAMS,
-                        "PAYLOAD_NOT_FOUND",
-                        format!(
-                            "PAYLOAD_NOT_FOUND: staged UDP payload `{clean}` not found for app `{app_id}`"
-                        ),
-                    )
-                });
-            }
-        }
-        extract_inline_udp_payload(params)
-            .map(Arc::<[u8]>::from)
-            .map_err(|msg| (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg))
-    }
-
-    /// Stages an immutable payload once per session into the per-app bounded LRU store
-    /// (`net.udp.stagePayload`), returning `{ payloadRef, bytes, sha256 }`.
-    pub(super) fn handle_net_udp_stage_payload(
+    pub(super) async fn dispatch_net_udp(
         &self,
         req: &HostBridgeRequest,
         params: &Value,
     ) -> HostBridgeResponse {
-        let bytes = match extract_inline_udp_payload(params) {
-            Ok(b) => b,
-            Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
-        };
-        let info = self.udp_payload_store.stage(&req.app_id, bytes);
-        HostBridgeResponse::ok(
-            &req.id,
-            json!({
-                "ok": true,
-                "payloadRef": info.payload_ref,
-                "bytes": info.bytes,
-                "sha256": info.sha256,
-            }),
-        )
+        match req.method.as_str() {
+            "net.udp.stagePayload" => self.handle_net_udp_stage_payload(req, params),
+            "net.udp.stageBegin" => self.handle_net_udp_stage_begin(req, params),
+            "net.udp.stageChunk" => self.handle_net_udp_stage_chunk(req, params),
+            "net.udp.stageCommit" => self.handle_net_udp_stage_commit(req, params),
+            "net.udp.stageAbort" => self.handle_net_udp_stage_abort(req, params),
+            "net.udp.sendBatch" => self.handle_net_udp_send_batch(req, params).await,
+            "net.udp.loopback" => self.handle_net_udp_loopback(req, params).await,
+            "net.udp.fieldBroadcast" => self.handle_net_udp_field_broadcast(req, params).await,
+            _ => self.handle_net_udp_send(req, params).await,
+        }
     }
 
     pub(super) async fn handle_net_udp_send(
@@ -391,18 +353,28 @@ impl HostBridgeDispatcher {
             Ok(addr) => addr,
             Err(msg) => return udp_rpc_err(req, RPC_ERR_NETWORK_BLOCKED, "NETWORK_BLOCKED", msg),
         };
-        let payload = match self.resolve_udp_payload(&req.app_id, params) {
+        let payload = match self.resolve_udp_payload(&req.app_id, params, MAX_UDP_PAYLOAD_BYTES) {
             Ok(b) => b,
             Err((code, kind, msg)) => return udp_rpc_err(req, code, kind, msg),
         };
-        match send_public_udp_with_pool(&self.udp_egress_pool, target, &payload, repeat_count).await
+        let expected_bytes = payload.len().saturating_mul(repeat_count);
+        match send_public_udp_with_pool(
+            &self.udp_egress_pool,
+            target,
+            payload.as_slice(),
+            repeat_count,
+        )
+        .await
         {
             Ok(outcome) => {
+                let complete = outcome.stats.is_complete(expected_bytes);
                 let bypassed_tunnel = outcome.egress_interface.is_some();
                 HostBridgeResponse::ok(
                     &req.id,
                     json!({
-                        "ok": outcome.stats.bytes_sent > 0,
+                        "ok": complete,
+                        "complete": complete,
+                        "expectedBytes": expected_bytes,
                         "ip": target.ip().to_string(),
                         "port": target.port(),
                         "packetsSent": outcome.stats.packets_sent,
@@ -452,7 +424,7 @@ impl HostBridgeDispatcher {
             Ok(r) => r,
             Err(msg) => return udp_rpc_err(req, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg),
         };
-        let payload = match self.resolve_udp_payload(&req.app_id, params) {
+        let payload = match self.resolve_udp_payload(&req.app_id, params, MAX_UDP_PAYLOAD_BYTES) {
             Ok(b) => b,
             Err((code, kind, msg)) => return udp_rpc_err(req, code, kind, msg),
         };
@@ -498,16 +470,17 @@ impl HostBridgeDispatcher {
         let mut egress_interface: Option<String> = None;
 
         for (idx, (addr, cc, target_repeat)) in validated_targets.iter().enumerate() {
+            let expected_bytes = payload.len().saturating_mul(*target_repeat);
             match send_public_udp_with_pool(
                 &self.udp_egress_pool,
                 *addr,
-                &payload,
+                payload.as_slice(),
                 *target_repeat,
             )
             .await
             {
                 Ok(outcome) => {
-                    let delivered = outcome.stats.bytes_sent > 0;
+                    let delivered = outcome.stats.is_complete(expected_bytes);
                     if delivered {
                         delivered_count += 1;
                     }
@@ -523,6 +496,8 @@ impl HostBridgeDispatcher {
                         "port": addr.port(),
                         "countryCode": cc,
                         "delivered": delivered,
+                        "complete": delivered,
+                        "expectedBytes": expected_bytes,
                         "packetsSent": outcome.stats.packets_sent,
                         "datagramsSent": outcome.stats.packets_sent,
                         "bytesSent": outcome.stats.bytes_sent,
@@ -538,6 +513,8 @@ impl HostBridgeDispatcher {
                         "port": addr.port(),
                         "countryCode": cc,
                         "delivered": false,
+                        "complete": false,
+                        "expectedBytes": expected_bytes,
                         "packetsSent": 0,
                         "datagramsSent": 0,
                         "bytesSent": 0,
@@ -556,6 +533,7 @@ impl HostBridgeDispatcher {
             &req.id,
             json!({
                 "ok": delivered_count > 0,
+                "allDelivered": delivered_count == validated_targets.len(),
                 "deliveredCount": delivered_count,
                 "totalBytesSent": total_bytes_sent,
                 "totalPacketsSent": total_packets_sent,
@@ -571,16 +549,16 @@ impl HostBridgeDispatcher {
 
     /// Offline `.fapp` Local Prayer Wheel (`net.udp.loopback`): reuses a pooled host-owned
     /// connected `127.0.0.1:0` UDP receiver + sender pair (zero caller-supplied IP/port -> zero
-    /// SSRF) and verifies real kernel loopback datagrams received across `1..=32` revolutions.
+    /// SSRF) and verifies 100% of kernel loopback datagrams received across `1..=32` revolutions.
     pub(super) async fn handle_net_udp_loopback(
         &self,
         req: &HostBridgeRequest,
         params: &Value,
     ) -> HostBridgeResponse {
         const MAX_LOOPBACK_ROUNDS: usize = 32;
-        const MAX_LOOPBACK_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_LOOPBACK_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
-        let payload = match self.resolve_udp_payload(&req.app_id, params) {
+        let payload = match self.resolve_udp_payload(&req.app_id, params, MAX_UDP_PAYLOAD_BYTES) {
             Ok(b) => b,
             Err((code, kind, msg)) => return udp_rpc_err(req, code, kind, msg),
         };
@@ -597,39 +575,47 @@ impl HostBridgeDispatcher {
                 format!("`rounds` must be between 1 and {MAX_LOOPBACK_ROUNDS}"),
             );
         }
-        if payload.len().saturating_mul(rounds) > MAX_LOOPBACK_TOTAL_BYTES {
+        let expected_bytes = payload.len().saturating_mul(rounds);
+        if expected_bytes > MAX_LOOPBACK_TOTAL_BYTES {
             return udp_rpc_err(
                 req,
                 RPC_ERR_INVALID_PARAMS,
                 "INVALID_PARAMS",
                 format!(
-                    "loopback total bytes ({}) exceeds max {} bytes per RPC",
-                    payload.len().saturating_mul(rounds),
-                    MAX_LOOPBACK_TOTAL_BYTES
+                    "loopback total bytes ({expected_bytes}) exceeds max {MAX_LOOPBACK_TOTAL_BYTES} bytes per RPC"
                 ),
             );
         }
 
         match self
             .loopback_udp_pool
-            .execute_loopback(&payload, rounds)
+            .execute_loopback(payload.as_slice(), rounds)
             .await
         {
-            Ok(stats) => HostBridgeResponse::ok(
-                &req.id,
-                json!({
-                    "ok": stats.bytes_received > 0 && stats.rounds_completed > 0,
-                    "transport": "udp_loopback",
-                    "endpoint": stats.endpoint,
-                    "roundsCompleted": stats.rounds_completed,
-                    "packetsSent": stats.packets_sent,
-                    "datagramsSent": stats.packets_sent,
-                    "packetsReceived": stats.packets_received,
-                    "bytesSent": stats.bytes_sent,
-                    "bytesReceived": stats.bytes_received,
-                    "failedPackets": stats.failed_packets,
-                }),
-            ),
+            Ok(stats) => {
+                let complete = stats.failed_packets == 0
+                    && stats.rounds_completed == rounds
+                    && stats.bytes_sent == expected_bytes
+                    && stats.bytes_received == expected_bytes
+                    && stats.packets_received == stats.packets_sent;
+                HostBridgeResponse::ok(
+                    &req.id,
+                    json!({
+                        "ok": complete,
+                        "complete": complete,
+                        "expectedBytes": expected_bytes,
+                        "transport": "udp_loopback",
+                        "endpoint": stats.endpoint,
+                        "roundsCompleted": stats.rounds_completed,
+                        "packetsSent": stats.packets_sent,
+                        "datagramsSent": stats.packets_sent,
+                        "packetsReceived": stats.packets_received,
+                        "bytesSent": stats.bytes_sent,
+                        "bytesReceived": stats.bytes_received,
+                        "failedPackets": stats.failed_packets,
+                    }),
+                )
+            }
             Err(err) => udp_rpc_err(req, RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR", err),
         }
     }
@@ -642,23 +628,11 @@ impl HostBridgeDispatcher {
         req: &HostBridgeRequest,
         params: &Value,
     ) -> HostBridgeResponse {
-        const MAX_FIELD_PAYLOAD_BYTES: usize = 64 * 1024;
-        let payload = match self.resolve_udp_payload(&req.app_id, params) {
+        let payload = match self.resolve_udp_payload(&req.app_id, params, MAX_FIELD_PAYLOAD_BYTES) {
             Ok(b) => b,
             Err((code, kind, msg)) => return udp_rpc_err(req, code, kind, msg),
         };
-        if payload.len() > MAX_FIELD_PAYLOAD_BYTES {
-            return udp_rpc_err(
-                req,
-                RPC_ERR_INVALID_PARAMS,
-                "INVALID_PARAMS",
-                format!(
-                    "field broadcast payload ({}) exceeds max {} bytes per pulse",
-                    payload.len(),
-                    MAX_FIELD_PAYLOAD_BYTES
-                ),
-            );
-        }
+        let expected_bytes = payload.len();
 
         let bound_bcast = match self.udp_egress_pool.bind_ipv4_broadcast_socket().await {
             Ok(b) => b,
@@ -672,8 +646,12 @@ impl HostBridgeDispatcher {
             }
         };
         let initial_iface = bound_bcast.egress_interface().map(|i| i.name.clone());
-        let first_attempt =
-            send_field_broadcast_with_socket(bound_bcast.socket(), &payload, initial_iface).await;
+        let first_attempt = send_field_broadcast_with_socket(
+            bound_bcast.socket(),
+            payload.as_slice(),
+            initial_iface,
+        )
+        .await;
         let final_outcome = match first_attempt {
             Ok(ok) => Ok(ok),
             Err(_) if bound_bcast.bypassed_tunnel() => {
@@ -681,7 +659,8 @@ impl HostBridgeDispatcher {
                     .invalidate(IpAddr::V4(Ipv4Addr::BROADCAST));
                 match UdpSocket::bind("0.0.0.0:0").await {
                     Ok(fallback_sock) => {
-                        send_field_broadcast_with_socket(&fallback_sock, &payload, None).await
+                        send_field_broadcast_with_socket(&fallback_sock, payload.as_slice(), None)
+                            .await
                     }
                     Err(e) => Err(format!("failed to bind fallback field broadcast socket: {e}")),
                 }
@@ -691,11 +670,14 @@ impl HostBridgeDispatcher {
 
         match final_outcome {
             Ok((transport, target, stats, egress_iface)) => {
+                let complete = stats.is_complete(expected_bytes);
                 let bypassed_tunnel = egress_iface.is_some();
                 HostBridgeResponse::ok(
                     &req.id,
                     json!({
-                        "ok": true,
+                        "ok": complete,
+                        "complete": complete,
+                        "expectedBytes": expected_bytes,
                         "transport": transport,
                         "target": target.to_string(),
                         "packetsSent": stats.packets_sent,
@@ -720,7 +702,7 @@ async fn send_field_broadcast_with_socket(
     let bcast_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DEFAULT_UDP_PORT);
     let _ = socket.set_broadcast(true);
     if let Ok(stats) = send_datagrams_with_socket(socket, bcast_target, payload).await
-        && stats.bytes_sent > 0
+        && stats.is_complete(payload.len())
     {
         return Ok(("udp_lan_broadcast", bcast_target, stats, egress_iface));
     }
@@ -732,10 +714,15 @@ async fn send_field_broadcast_with_socket(
     let _ = socket.set_multicast_ttl_v4(1);
     let _ = socket.set_multicast_loop_v4(true);
     match send_datagrams_with_socket(socket, mcast_target, payload).await {
-        Ok(stats) if stats.bytes_sent > 0 => {
+        Ok(stats) if stats.is_complete(payload.len()) => {
             Ok(("udp_multicast", mcast_target, stats, egress_iface))
         }
-        Ok(_) => Err("local LAN broadcast and link-local multicast both sent 0 bytes".to_string()),
+        Ok(stats) => Err(format!(
+            "local LAN broadcast and link-local multicast incomplete ({} / {} bytes, {} failed packets)",
+            stats.bytes_sent,
+            payload.len(),
+            stats.failed_packets
+        )),
         Err(msg) => Err(format!(
             "local LAN/multicast field broadcast unavailable: {msg}"
         )),

@@ -1924,6 +1924,9 @@ impl FabushiClientState {
                 self.current_country_progress = 0.0;
                 self.current_sending_scripture = content_title.clone();
                 self.global_data_sent_bytes = 0;
+                self.global_sent_count = 0;
+                self.loopback_count = 0;
+                self.field_broadcast_count = 0;
                 self.transfer_targets = if target_countries.is_empty() {
                     Vec::new()
                 } else {
@@ -3300,5 +3303,20 @@ mod tests {
         // Non-progress commands must return false without mutating state.
         assert!(!st.apply_progress_command(UiCommand::ToggleLooping));
         assert!(!st.is_looping);
+
+        // Starting a new session must reset per-session counters so round 2 never inherits stale counts.
+        st.dispatch(UiCommand::TransferSessionStarted {
+            session_id: "lite_2".into(),
+            content_title: "金刚经".into(),
+            content_kind: "佛典经文".into(),
+            target_countries: vec!["ALL".into()],
+            total_bytes: 1_000_000,
+            chunk_size_bytes: 250_000,
+            total_chunks: 4,
+        });
+        assert_eq!(st.global_data_sent_bytes, 0);
+        assert_eq!(st.global_sent_count, 0);
+        assert_eq!(st.loopback_count, 0);
+        assert_eq!(st.field_broadcast_count, 0);
     }
 }

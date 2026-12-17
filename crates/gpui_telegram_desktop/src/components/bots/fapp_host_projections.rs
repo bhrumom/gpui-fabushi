@@ -1048,6 +1048,10 @@ mod tests {
         // 1. Pure-data allowlist vs strictly excluded UI/AI/auth/payments/chat/workflow methods.
         for allowed in [
             "net.udp.stagePayload",
+            "net.udp.stageBegin",
+            "net.udp.stageChunk",
+            "net.udp.stageCommit",
+            "net.udp.stageAbort",
             "net.udp.send",
             "net.udp.sendBatch",
             "net.udp.loopback",

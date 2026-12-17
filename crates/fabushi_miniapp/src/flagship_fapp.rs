@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.7";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.8";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -848,6 +848,32 @@ mod tests {
             app_js.contains("timeoutMs: 5000"),
             "boot server health/nodes probes must enforce bounded timeoutMs"
         );
+
+        // 8. v1.6.8 full-file zero-truncation delivery guards:
+        //    - Large files (> 1 MiB, up to 100 MiB) stage once via net.udp.stageBegin/stageChunk/stageCommit.
+        //    - Global broadcast, Local Prayer Wheel, and Local Field Energy must NEVER truncate to 64 KiB
+        //      or gate full-file delivery on `targets.length <= 5`.
+        for required in [
+            "net.udp.stageBegin",
+            "net.udp.stageChunk",
+            "net.udp.stageCommit",
+            "net.udp.stageAbort",
+            "stageLargeSourceChunked",
+            "sendFullFileToCountry",
+            "MAX_LOOPBACK_RPC_BYTES",
+            "country_repeats:",
+        ] {
+            assert!(
+                app_js.contains(required),
+                "flagship ui/web/app.js missing v1.6.8 full-file delivery hook `{required}`"
+            );
+        }
+        for forbidden_truncation in ["LOCAL_PULSE_LIMIT", "targets.length <= 5"] {
+            assert!(
+                !app_js.contains(forbidden_truncation),
+                "flagship ui/web/app.js must NOT reintroduce truncation pattern `{forbidden_truncation}`"
+            );
+        }
     }
 }
 

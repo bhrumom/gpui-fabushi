@@ -1,45 +1,47 @@
-//! Zero-copy per-app UDP payload staging store (`UdpPayloadStore`) and pooled connected
-//! `127.0.0.1` loopback socket pair executor (`LoopbackUdpPairPool`) for
-//! [`super::runtime::HostBridgeDispatcher`].
+//! Zero-copy per-app UDP payload staging handlers (`net.udp.stage*`), range-slice payload
+//! resolution, and pooled connected `127.0.0.1` loopback socket pair executor
+//! (`LoopbackUdpPairPool`) for [`super::runtime::HostBridgeDispatcher`].
 //!
 //! Eliminates repeated 100+ KiB Base64 JSON serialization/decoding and per-RPC OS socket
 //! `bind`/`setsockopt`/`close` + Tokio task/timer churn during continuous `.fapp` UDP broadcasts.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+use super::runtime::HostBridgeDispatcher;
 use super::runtime_types::{
-    HostBridgeRequest, HostBridgeResponse, RPC_ERR_INTERNAL_ERROR, RPC_ERR_INVALID_PARAMS,
-    RPC_ERR_INVALID_REQUEST, RPC_ERR_QUOTA_EXCEEDED,
+    HostBridgeRequest, HostBridgeResponse, RPC_ERR_INTEGRITY_FAILED, RPC_ERR_INTERNAL_ERROR,
+    RPC_ERR_INVALID_PARAMS, RPC_ERR_INVALID_REQUEST, RPC_ERR_QUOTA_EXCEEDED,
+};
+pub(super) use super::runtime_udp_stage::{
+    MAX_STAGED_UDP_FILE_BYTES, StagedUdpSlice, UdpPayloadStore, UdpStageReadError,
 };
 use super::sync_store::{AppStorageStore, StorageNamespace, SyncStoreError};
 use crate::security::udp_egress::tune_udp_socket_buffers;
-
-/// Bounded per-dispatcher staged UDP payload LRU limits.
-pub(super) const MAX_STAGED_UDP_PAYLOAD_ENTRIES: usize = 32;
-pub(super) const MAX_STAGED_UDP_PAYLOAD_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Safe loopback datagram payload ceiling for `127.0.0.1` (well below macOS `lo0` 16 KiB,
 /// Linux `lo` 64 KiB, and Windows loopback limits; WAN public UDP stays at 1,400 B).
 pub(super) const LOOPBACK_UDP_DATAGRAM_BYTES: usize = 8_192;
 pub(super) const LOOPBACK_SOCKET_BUF_BYTES: usize = 1024 * 1024;
+const MAX_STAGE_CHUNK_BYTES: usize = 1024 * 1024;
 
 const MAX_POOLED_LOOPBACK_PAIRS: usize = 4;
-const LOOPBACK_SEND_BATCH: usize = 8;
+const LOOPBACK_SEND_BATCH: usize = 4;
 const LOOPBACK_YIELD_STRIDE: usize = 32;
 const LOOPBACK_MAX_STALE_DRAIN_PACKETS: usize = 512;
-const LOOPBACK_TOTAL_TIMEOUT: Duration = Duration::from_millis(2_000);
+const LOOPBACK_TOTAL_TIMEOUT: Duration = Duration::from_millis(3_000);
 const LOOPBACK_INITIAL_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
-const LOOPBACK_TAIL_WAIT_TIMEOUT: Duration = Duration::from_millis(12);
+const LOOPBACK_TAIL_WAIT_TIMEOUT: Duration = Duration::from_millis(40);
 
 /// Returns `true` when an OS UDP send/recv error reflects transient kernel buffer pressure
 /// (`WouldBlock`, `Interrupted`, `ENOBUFS`, or `EAGAIN`).
@@ -53,162 +55,341 @@ pub(super) fn is_transient_udp_buffer_err(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(11 | 35 | 55 | 105 | 10035 | 10055))
 }
 
-/// Metadata returned when staging an immutable payload buffer via `net.udp.stagePayload`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct StagedUdpPayloadInfo {
-    pub payload_ref: String,
-    pub bytes: usize,
-    pub sha256: String,
-}
-
-struct StagedUdpPayloadEntry {
-    bytes: Arc<[u8]>,
-    last_access_tick: u64,
-}
-
-#[derive(Default)]
-struct UdpPayloadStoreInner {
-    /// Strict two-level map `app_id -> payload_ref -> entry` so cross-app reads are impossible
-    /// and lookups borrow `&str` with zero heap allocations.
-    by_app: HashMap<String, HashMap<String, StagedUdpPayloadEntry>>,
-    entry_count: usize,
-    total_bytes: usize,
-    access_tick: u64,
-}
-
-/// Bounded per-app-isolated LRU cache of immutable `Arc<[u8]>` payloads for `net.udp.*` RPCs.
-pub(super) struct UdpPayloadStore {
-    max_entries: usize,
-    max_total_bytes: usize,
-    inner: Mutex<UdpPayloadStoreInner>,
-}
-
-impl Default for UdpPayloadStore {
-    fn default() -> Self {
-        Self::new()
+fn extract_inline_udp_bytes(params: &Value, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let bytes = if let Some(b64) = params
+        .get("payloadBase64")
+        .or_else(|| params.get("payload_base64"))
+        .or_else(|| params.get("chunkBase64"))
+        .or_else(|| params.get("chunk_base64"))
+        .and_then(Value::as_str)
+    {
+        BASE64_STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("invalid `payloadBase64`: {e}"))?
+    } else if let Some(text) = params
+        .get("payloadText")
+        .or_else(|| params.get("payload_text"))
+        .or_else(|| params.get("payload"))
+        .and_then(Value::as_str)
+    {
+        text.as_bytes().to_vec()
+    } else {
+        return Err("`payloadRef`, `payloadBase64`, or `payloadText` string is required".to_string());
+    };
+    if bytes.is_empty() {
+        return Err("UDP payload must not be empty".to_string());
     }
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "UDP payload size {} exceeds maximum {} bytes per call",
+            bytes.len(),
+            max_bytes
+        ));
+    }
+    Ok(bytes)
 }
 
-impl UdpPayloadStore {
-    pub(super) fn new() -> Self {
-        Self::with_limits(
-            MAX_STAGED_UDP_PAYLOAD_ENTRIES,
-            MAX_STAGED_UDP_PAYLOAD_TOTAL_BYTES,
+fn extract_optional_usize(
+    params: &Value,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<usize>, String> {
+    let Some(raw) = params.get(camel).or_else(|| params.get(snake)) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = raw.as_u64() else {
+        return Err(format!("`{camel}` must be an unsigned integer"));
+    };
+    usize::try_from(n)
+        .map(Some)
+        .map_err(|_| format!("`{camel}` {n} exceeds platform usize range"))
+}
+
+impl HostBridgeDispatcher {
+    /// Resolves either a staged `payloadRef` (supporting optional `[offset, offset+length)` range
+    /// slices across both zero-copy in-memory buffers and auto-spilled disk files up to 100 MiB,
+    /// strictly scoped to `app_id`) or falls back to inline `payloadBase64` / `payloadText`.
+    pub(super) fn resolve_udp_payload(
+        &self,
+        app_id: &str,
+        params: &Value,
+        max_slice_bytes: usize,
+    ) -> Result<StagedUdpSlice, (i32, &'static str, String)> {
+        if let Some(raw_ref) = params
+            .get("payloadRef")
+            .or_else(|| params.get("payload_ref"))
+            .or_else(|| params.get("payloadId"))
+            .or_else(|| params.get("payload_id"))
+            .and_then(Value::as_str)
+        {
+            let clean = raw_ref.trim();
+            if !clean.is_empty() {
+                let offset = extract_optional_usize(params, "offset", "offset")
+                    .map_err(|m| (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", m))?
+                    .unwrap_or(0);
+                let length = extract_optional_usize(params, "length", "length")
+                    .map_err(|m| (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", m))?;
+                return self
+                    .udp_payload_store
+                    .read_slice(app_id, clean, offset, length, max_slice_bytes)
+                    .map_err(|err| match err {
+                        UdpStageReadError::NotFound(m) => {
+                            (RPC_ERR_INVALID_PARAMS, "PAYLOAD_NOT_FOUND", m)
+                        }
+                        UdpStageReadError::InvalidRange(m) => {
+                            (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", m)
+                        }
+                        UdpStageReadError::Io(m) => (RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR", m),
+                    });
+            }
+        }
+        extract_inline_udp_bytes(params, max_slice_bytes)
+            .map(StagedUdpSlice::from_vec)
+            .map_err(|msg| (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg))
+    }
+
+    /// Stages a single-shot immutable payload (`<= 1 MiB`) into the per-app bounded LRU store
+    /// (`net.udp.stagePayload`), returning `{ ok, payloadRef, bytes, sha256, storageKind }`.
+    pub(super) fn handle_net_udp_stage_payload(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        let bytes = match extract_inline_udp_bytes(params, MAX_STAGE_CHUNK_BYTES) {
+            Ok(b) => b,
+            Err(msg) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "INVALID_PARAMS",
+                    msg,
+                    None,
+                );
+            }
+        };
+        let info = self.udp_payload_store.stage(&req.app_id, bytes);
+        HostBridgeResponse::ok(
+            &req.id,
+            json!({
+                "ok": true,
+                "payloadRef": info.payload_ref,
+                "bytes": info.bytes,
+                "sha256": info.sha256,
+                "storageKind": info.storage_kind,
+            }),
         )
     }
 
-    pub(super) fn with_limits(max_entries: usize, max_total_bytes: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            max_total_bytes: max_total_bytes.max(1),
-            inner: Mutex::new(UdpPayloadStoreInner::default()),
-        }
-    }
-
-    /// Stages `bytes` under `app_id` and returns its deterministic content-addressed handle.
-    pub(super) fn stage(&self, app_id: &str, bytes: Vec<u8>) -> StagedUdpPayloadInfo {
-        let sha256 = hex::encode(Sha256::digest(&bytes));
-        let payload_ref = format!("udp_{}", &sha256[..24]);
-        let byte_len = bytes.len();
-
-        let mut guard = self.inner.lock();
-        let state = &mut *guard;
-        let next_tick = state.access_tick.wrapping_add(1);
-        state.access_tick = next_tick;
-
-        if let Some(app_entries) = state.by_app.get_mut(app_id)
-            && let Some(existing) = app_entries.get_mut(&payload_ref)
-            && existing.bytes.as_ref() == bytes.as_slice()
-        {
-            existing.last_access_tick = next_tick;
-            return StagedUdpPayloadInfo {
-                payload_ref,
-                bytes: byte_len,
-                sha256,
-            };
-        }
-
-        if let Some(app_entries) = state.by_app.get_mut(app_id)
-            && let Some(replaced) = app_entries.remove(&payload_ref)
-        {
-            state.entry_count = state.entry_count.saturating_sub(1);
-            state.total_bytes = state.total_bytes.saturating_sub(replaced.bytes.len());
-        }
-
-        while state.entry_count > 0
-            && (state.entry_count >= self.max_entries
-                || state.total_bytes.saturating_add(byte_len) > self.max_total_bytes)
-        {
-            let Some((evict_app, evict_ref)) = find_lru_entry(&state.by_app) else {
-                break;
-            };
-            let mut remove_app_bucket = false;
-            if let Some(bucket) = state.by_app.get_mut(&evict_app) {
-                if let Some(evicted) = bucket.remove(&evict_ref) {
-                    state.entry_count = state.entry_count.saturating_sub(1);
-                    state.total_bytes = state.total_bytes.saturating_sub(evicted.bytes.len());
-                }
-                remove_app_bucket = bucket.is_empty();
+    /// Begins a streaming chunked upload session (`net.udp.stageBegin`) for full-file staging up
+    /// to 100 MiB (auto-spilling > 2 MiB to an auto-cleaned host temp file).
+    pub(super) fn handle_net_udp_stage_begin(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        let declared_total = match extract_optional_usize(params, "totalBytes", "total_bytes") {
+            Ok(v) => v,
+            Err(msg) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "INVALID_PARAMS",
+                    msg,
+                    None,
+                );
             }
-            if remove_app_bucket {
-                state.by_app.remove(&evict_app);
+        };
+        let expected_sha = params
+            .get("expectedSha256")
+            .or_else(|| params.get("expected_sha256"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match self
+            .udp_payload_store
+            .begin_session(&req.app_id, declared_total, expected_sha)
+        {
+            Ok(upload_id) => HostBridgeResponse::ok(
+                &req.id,
+                json!({
+                    "ok": true,
+                    "uploadId": upload_id,
+                    "maxFileBytes": MAX_STAGED_UDP_FILE_BYTES,
+                    "maxChunkBytes": MAX_STAGE_CHUNK_BYTES,
+                }),
+            ),
+            Err(msg) => HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "INVALID_PARAMS",
+                msg,
+                None,
+            ),
+        }
+    }
+
+    /// Appends a strictly contiguous chunk (`<= 1 MiB`) to an active staging session
+    /// (`net.udp.stageChunk`).
+    pub(super) fn handle_net_udp_stage_chunk(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        let Some(upload_id) = params
+            .get("uploadId")
+            .or_else(|| params.get("upload_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "INVALID_PARAMS",
+                "`uploadId` string is required",
+                None,
+            );
+        };
+        let offset = match extract_optional_usize(params, "offset", "offset") {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "INVALID_PARAMS",
+                    "`offset` unsigned integer is required",
+                    None,
+                );
+            }
+            Err(msg) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "INVALID_PARAMS",
+                    msg,
+                    None,
+                );
+            }
+        };
+        let chunk = match extract_inline_udp_bytes(params, MAX_STAGE_CHUNK_BYTES) {
+            Ok(b) => b,
+            Err(msg) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "INVALID_PARAMS",
+                    msg,
+                    None,
+                );
+            }
+        };
+        match self
+            .udp_payload_store
+            .append_chunk(&req.app_id, upload_id, offset, &chunk)
+        {
+            Ok(received_bytes) => HostBridgeResponse::ok(
+                &req.id,
+                json!({
+                    "ok": true,
+                    "uploadId": upload_id,
+                    "receivedBytes": received_bytes,
+                }),
+            ),
+            Err(msg) => {
+                let (code, kind) = if msg.starts_with("STAGE_SESSION_NOT_FOUND:") {
+                    (RPC_ERR_INVALID_PARAMS, "STAGE_SESSION_NOT_FOUND")
+                } else if msg.starts_with("failed ") {
+                    (RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR")
+                } else {
+                    (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS")
+                };
+                HostBridgeResponse::err(&req.id, code, kind, msg, None)
             }
         }
-
-        let arc_bytes: Arc<[u8]> = Arc::from(bytes);
-        let bucket = state.by_app.entry(app_id.to_string()).or_default();
-        bucket.insert(
-            payload_ref.clone(),
-            StagedUdpPayloadEntry {
-                bytes: arc_bytes,
-                last_access_tick: next_tick,
-            },
-        );
-        state.entry_count = state.entry_count.saturating_add(1);
-        state.total_bytes = state.total_bytes.saturating_add(byte_len);
-
-        StagedUdpPayloadInfo {
-            payload_ref,
-            bytes: byte_len,
-            sha256,
-        }
     }
 
-    /// Zero-allocation lookup of a staged payload strictly scoped to `app_id`.
-    pub(super) fn get(&self, app_id: &str, payload_ref: &str) -> Option<Arc<[u8]>> {
-        let mut guard = self.inner.lock();
-        let state = &mut *guard;
-        let next_tick = state.access_tick.wrapping_add(1);
-        let entry = state.by_app.get_mut(app_id)?.get_mut(payload_ref)?;
-        entry.last_access_tick = next_tick;
-        let out = Arc::clone(&entry.bytes);
-        state.access_tick = next_tick;
-        Some(out)
-    }
-
-    #[cfg(test)]
-    pub(super) fn stats(&self) -> (usize, usize) {
-        let guard = self.inner.lock();
-        (guard.entry_count, guard.total_bytes)
-    }
-}
-
-fn find_lru_entry(
-    by_app: &HashMap<String, HashMap<String, StagedUdpPayloadEntry>>,
-) -> Option<(String, String)> {
-    let mut oldest: Option<(&str, &str, u64)> = None;
-    for (app_id, bucket) in by_app {
-        for (payload_ref, entry) in bucket {
-            match oldest {
-                None => oldest = Some((app_id.as_str(), payload_ref.as_str(), entry.last_access_tick)),
-                Some((_, _, tick)) if entry.last_access_tick < tick => {
-                    oldest = Some((app_id.as_str(), payload_ref.as_str(), entry.last_access_tick));
-                }
-                _ => {}
+    /// Finalizes and SHA-256 verifies a chunked staging session (`net.udp.stageCommit`), returning
+    /// an immutable `payloadRef` usable with `{ payloadRef, offset, length }`.
+    pub(super) fn handle_net_udp_stage_commit(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        let Some(upload_id) = params
+            .get("uploadId")
+            .or_else(|| params.get("upload_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "INVALID_PARAMS",
+                "`uploadId` string is required",
+                None,
+            );
+        };
+        let expected_sha = params
+            .get("expectedSha256")
+            .or_else(|| params.get("expected_sha256"))
+            .and_then(Value::as_str);
+        match self
+            .udp_payload_store
+            .commit_session(&req.app_id, upload_id, expected_sha)
+        {
+            Ok(info) => HostBridgeResponse::ok(
+                &req.id,
+                json!({
+                    "ok": true,
+                    "payloadRef": info.payload_ref,
+                    "bytes": info.bytes,
+                    "sha256": info.sha256,
+                    "storageKind": info.storage_kind,
+                }),
+            ),
+            Err(msg) => {
+                let (code, kind) = if msg.starts_with("STAGE_SESSION_NOT_FOUND:") {
+                    (RPC_ERR_INVALID_PARAMS, "STAGE_SESSION_NOT_FOUND")
+                } else if msg.contains("SHA-256 mismatch") {
+                    (RPC_ERR_INTEGRITY_FAILED, "INTEGRITY_FAILED")
+                } else if msg.starts_with("failed ") {
+                    (RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR")
+                } else {
+                    (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS")
+                };
+                HostBridgeResponse::err(&req.id, code, kind, msg, None)
             }
         }
     }
-    oldest.map(|(app, pref, _)| (app.to_string(), pref.to_string()))
+
+    /// Cancels and deletes an in-progress staging session (`net.udp.stageAbort`).
+    pub(super) fn handle_net_udp_stage_abort(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        let Some(upload_id) = params
+            .get("uploadId")
+            .or_else(|| params.get("upload_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "INVALID_PARAMS",
+                "`uploadId` string is required",
+                None,
+            );
+        };
+        let aborted = self.udp_payload_store.abort_session(&req.app_id, upload_id);
+        HostBridgeResponse::ok(&req.id, json!({ "ok": true, "aborted": aborted }))
+    }
 }
 
 /// Real OS `127.0.0.1` loopback transfer counters returned by [`LoopbackUdpPairPool`].
@@ -341,8 +522,9 @@ impl LoopbackUdpPairPool {
     }
 
     /// Transmits `rounds` real OS `127.0.0.1` UDP loopback cycles over a pooled connected
-    /// socket pair using a single-task interleaved non-blocking `try_send` / `try_recv` pump
-    /// (zero `tokio::spawn`, zero `oneshot`, zero per-datagram `tokio::time::timeout`).
+    /// socket pair using an interleaved non-blocking `try_send` / `try_recv` pump, and
+    /// verifies 100% of every round's packets and bytes are received before incrementing
+    /// `rounds_completed`.
     pub(super) async fn execute_loopback(
         &self,
         payload: &[u8],
@@ -355,6 +537,10 @@ impl LoopbackUdpPairPool {
             .expect("pooled loopback lease holds pair");
         pair.drain_stale();
 
+        let expected_round_packets = payload.len().div_ceil(LOOPBACK_UDP_DATAGRAM_BYTES);
+        let expected_round_bytes = payload.len();
+        let overall_deadline = Instant::now() + LOOPBACK_TOTAL_TIMEOUT;
+
         let mut packets_sent = 0usize;
         let mut bytes_sent = 0usize;
         let mut packets_received = 0usize;
@@ -364,19 +550,31 @@ impl LoopbackUdpPairPool {
         let mut batch_sent = 0usize;
 
         for _ in 0..rounds {
+            let round_start_packets_recv = packets_received;
+            let round_start_bytes_recv = bytes_received;
+            let mut round_packets_sent = 0usize;
             let mut round_bytes_sent = 0usize;
+            let mut round_failed = 0usize;
+
             for chunk in payload.chunks(LOOPBACK_UDP_DATAGRAM_BYTES) {
-                let mut retries = 12usize;
+                let mut retries = 24usize;
                 let mut backoff = Duration::from_millis(1);
                 let mut delivered = false;
                 loop {
                     match pair.sender.try_send(chunk) {
-                        Ok(n) => {
+                        Ok(n) if n == chunk.len() => {
                             packets_sent = packets_sent.saturating_add(1);
                             bytes_sent = bytes_sent.saturating_add(n);
+                            round_packets_sent = round_packets_sent.saturating_add(1);
                             round_bytes_sent = round_bytes_sent.saturating_add(n);
                             batch_sent = batch_sent.saturating_add(1);
                             delivered = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            failed_packets = failed_packets.saturating_add(1);
+                            round_failed = round_failed.saturating_add(1);
+                            lease.healthy = false;
                             break;
                         }
                         Err(err) if is_transient_udp_buffer_err(&err) && retries > 0 => {
@@ -390,57 +588,72 @@ impl LoopbackUdpPairPool {
                                 .await;
                             } else {
                                 tokio::time::sleep(backoff).await;
-                                backoff = (backoff * 2).min(Duration::from_millis(16));
+                                backoff = (backoff * 2).min(Duration::from_millis(24));
                             }
                         }
                         Err(_) => {
                             failed_packets = failed_packets.saturating_add(1);
+                            round_failed = round_failed.saturating_add(1);
                             lease.healthy = false;
                             break;
                         }
                     }
                 }
-                if delivered && batch_sent % LOOPBACK_SEND_BATCH == 0 {
+                if !delivered {
+                    break;
+                }
+                if batch_sent % LOOPBACK_SEND_BATCH == 0 {
                     pair.drain_ready(&mut packets_received, &mut bytes_received);
                 }
-                if delivered && batch_sent % LOOPBACK_YIELD_STRIDE == 0 {
+                if batch_sent % LOOPBACK_YIELD_STRIDE == 0 {
                     tokio::task::yield_now().await;
                 }
             }
+
+            // Drain any remaining datagrams belonging to this round before certifying completion.
             pair.drain_ready(&mut packets_received, &mut bytes_received);
-            if round_bytes_sent > 0 {
-                rounds_completed = rounds_completed.saturating_add(1);
-            }
-        }
-
-        // Final non-blocking drain handles >99.9% of OS loopback deliveries with zero timers.
-        pair.drain_ready(&mut packets_received, &mut bytes_received);
-
-        if packets_received < packets_sent {
-            let deadline = Instant::now() + LOOPBACK_TOTAL_TIMEOUT;
-            while packets_received < packets_sent {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let wait = if packets_received == 0 {
-                    LOOPBACK_INITIAL_WAIT_TIMEOUT
-                } else {
-                    LOOPBACK_TAIL_WAIT_TIMEOUT
-                }
-                .min(remaining);
-                match tokio::time::timeout(wait, pair.receiver.readable()).await {
-                    Ok(Ok(())) => {
-                        let drained = pair.drain_ready(&mut packets_received, &mut bytes_received);
-                        if drained == 0 {
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                    Ok(Err(_)) => {
-                        lease.healthy = false;
+            if round_failed == 0 && round_bytes_sent == expected_round_bytes {
+                while packets_received.saturating_sub(round_start_packets_recv) < round_packets_sent
+                {
+                    let Some(remaining) = overall_deadline.checked_duration_since(Instant::now())
+                    else {
                         break;
+                    };
+                    let wait = if packets_received == round_start_packets_recv {
+                        LOOPBACK_INITIAL_WAIT_TIMEOUT
+                    } else {
+                        LOOPBACK_TAIL_WAIT_TIMEOUT
                     }
-                    Err(_) => break,
+                    .min(remaining);
+                    match tokio::time::timeout(wait, pair.receiver.readable()).await {
+                        Ok(Ok(())) => {
+                            let drained =
+                                pair.drain_ready(&mut packets_received, &mut bytes_received);
+                            if drained == 0 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            lease.healthy = false;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
+            }
+
+            let round_recv_packets = packets_received.saturating_sub(round_start_packets_recv);
+            let round_recv_bytes = bytes_received.saturating_sub(round_start_bytes_recv);
+            if round_failed == 0
+                && round_packets_sent == expected_round_packets
+                && round_bytes_sent == expected_round_bytes
+                && round_recv_packets == expected_round_packets
+                && round_recv_bytes == expected_round_bytes
+            {
+                rounds_completed = rounds_completed.saturating_add(1);
+            } else {
+                lease.healthy = false;
+                break;
             }
         }
 

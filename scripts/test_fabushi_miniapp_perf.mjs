@@ -519,8 +519,10 @@ function createMockWasm(wasmStats) {
 }
 
 function createHostBridgeSimulator(opts = {}) {
-  const staged = new Map(); // ref -> Uint8Array
+  const staged = new Map(); // ref -> Buffer
+  const uploads = new Map(); // uploadId -> { chunks: Buffer[], receivedBytes: number, totalBytes: number|null, expectedSha: string|null }
   let stageSeq = 0;
+  let uploadSeq = 0;
   const stats = {
     callsByMethod: new Map(),
     totalCalls: 0,
@@ -530,6 +532,28 @@ function createHostBridgeSimulator(opts = {}) {
     steadyActive: false,
     evictNextSendOnce: !!opts.evictNextSendOnce,
     unsupportedStage: !!opts.unsupportedStage,
+    unsupportedChunkedStage: !!opts.unsupportedChunkedStage,
+    failCountrySlice: opts.failCountrySlice || null, // { countryCode, minOffset }
+    countryReceivedBuffers: new Map(), // countryCode -> Buffer[]
+    loopbackReceivedBuffers: [], // Buffer[]
+    fieldReceivedBuffers: [], // Buffer[]
+  };
+  const resolveSlice = (p, maxLen) => {
+    if (p.payloadRef) {
+      const buf = staged.get(p.payloadRef);
+      if (!buf) return { error: { code: -32602, kind: 'PAYLOAD_NOT_FOUND', message: 'PAYLOAD_NOT_FOUND' } };
+      const off = typeof p.offset === 'number' ? p.offset : 0;
+      const len = typeof p.length === 'number' ? p.length : (buf.byteLength - off);
+      if (off < 0 || len <= 0 || off + len > buf.byteLength || (maxLen && len > maxLen)) {
+        return { error: { code: -32602, kind: 'INVALID_PARAMS', message: `invalid slice [${off}..${off + len}] max=${maxLen}` } };
+      }
+      return { buf: buf.subarray(off, off + len) };
+    }
+    const buf = Buffer.from(p.payloadBase64 || '', 'base64');
+    if (buf.byteLength === 0 || (maxLen && buf.byteLength > maxLen)) {
+      return { error: { code: -32602, kind: 'INVALID_PARAMS', message: `invalid inline size ${buf.byteLength} max=${maxLen}` } };
+    }
+    return { buf };
   };
   const handler = (req) => {
     const wireBytes = JSON.stringify(req).length;
@@ -564,7 +588,49 @@ function createHostBridgeSimulator(opts = {}) {
         const sha = crypto.createHash('sha256').update(buf).digest('hex');
         const ref = `ref_${++stageSeq}_${sha.slice(0, 12)}`;
         staged.set(ref, buf);
-        return { ok: true, result: { payloadRef: ref, bytes: buf.byteLength, sha256: sha } };
+        return { ok: true, result: { ok: true, payloadRef: ref, bytes: buf.byteLength, sha256: sha, storageKind: 'memory' } };
+      }
+      case 'net.udp.stageBegin': {
+        if (stats.unsupportedChunkedStage) {
+          return { ok: false, error: { code: -32601, kind: 'METHOD_NOT_FOUND', message: 'unsupported method net.udp.stageBegin' } };
+        }
+        const uploadId = `up_${++uploadSeq}`;
+        uploads.set(uploadId, {
+          chunks: [],
+          receivedBytes: 0,
+          totalBytes: typeof p.totalBytes === 'number' ? p.totalBytes : null,
+          expectedSha: p.expectedSha256 || null,
+        });
+        return { ok: true, result: { ok: true, uploadId, maxFileBytes: 100 * 1024 * 1024, maxChunkBytes: 1024 * 1024 } };
+      }
+      case 'net.udp.stageChunk': {
+        const sess = uploads.get(p.uploadId);
+        if (!sess) return { ok: false, error: { code: -32602, kind: 'STAGE_SESSION_NOT_FOUND', message: 'STAGE_SESSION_NOT_FOUND' } };
+        if (p.offset !== sess.receivedBytes) {
+          return { ok: false, error: { code: -32602, kind: 'INVALID_PARAMS', message: `non-contiguous offset ${p.offset} != ${sess.receivedBytes}` } };
+        }
+        const buf = Buffer.from(p.payloadBase64 || '', 'base64');
+        sess.chunks.push(buf);
+        sess.receivedBytes += buf.byteLength;
+        return { ok: true, result: { ok: true, uploadId: p.uploadId, receivedBytes: sess.receivedBytes } };
+      }
+      case 'net.udp.stageCommit': {
+        const sess = uploads.get(p.uploadId);
+        if (!sess) return { ok: false, error: { code: -32602, kind: 'STAGE_SESSION_NOT_FOUND', message: 'STAGE_SESSION_NOT_FOUND' } };
+        uploads.delete(p.uploadId);
+        const full = Buffer.concat(sess.chunks);
+        const sha = crypto.createHash('sha256').update(full).digest('hex');
+        const expected = p.expectedSha256 || sess.expectedSha;
+        if (expected && expected !== sha) {
+          return { ok: false, error: { code: -32004, kind: 'INTEGRITY_FAILED', message: 'SHA-256 mismatch' } };
+        }
+        const ref = `ref_${++stageSeq}_${sha.slice(0, 12)}`;
+        staged.set(ref, full);
+        return { ok: true, result: { ok: true, payloadRef: ref, bytes: full.byteLength, sha256: sha, storageKind: full.byteLength > 2 * 1024 * 1024 ? 'disk' : 'memory' } };
+      }
+      case 'net.udp.stageAbort': {
+        const existed = uploads.delete(p.uploadId);
+        return { ok: true, result: { ok: true, aborted: existed } };
       }
       case 'net.udp.send': {
         if (p.payloadRef && stats.evictNextSendOnce) {
@@ -572,59 +638,100 @@ function createHostBridgeSimulator(opts = {}) {
           staged.delete(p.payloadRef);
           return { ok: false, error: { code: -32602, kind: 'PAYLOAD_NOT_FOUND', message: 'PAYLOAD_NOT_FOUND: evicted' } };
         }
-        let len = 0;
-        if (p.payloadRef) {
-          const buf = staged.get(p.payloadRef);
-          if (!buf) return { ok: false, error: { code: -32602, kind: 'PAYLOAD_NOT_FOUND', message: 'PAYLOAD_NOT_FOUND' } };
-          len = buf.byteLength;
-        } else {
-          len = Buffer.from(p.payloadBase64 || '', 'base64').byteLength;
-        }
+        const resolved = resolveSlice(p, 1024 * 1024);
+        if (resolved.error) return { ok: false, error: resolved.error };
+        const buf = resolved.buf;
         const rep = Math.max(1, Math.min(8, Number(p.repeatCount) || 1));
-        return { ok: true, result: { ok: true, ip: p.ip, port: p.port, bytesSent: len * rep, packetsSent: Math.ceil(len / 1400) * rep } };
+        if (
+          stats.failCountrySlice &&
+          p.countryCode === stats.failCountrySlice.countryCode &&
+          (Number(p.offset) || 0) >= stats.failCountrySlice.minOffset
+        ) {
+          // Simulate partial packet drop mid-file on target country -> host returns complete: false, ok: false!
+          const partialBytes = Math.max(1400, Math.floor(buf.byteLength / 2));
+          return {
+            ok: true,
+            result: {
+              ok: false,
+              complete: false,
+              expectedBytes: buf.byteLength * rep,
+              ip: p.ip,
+              port: p.port,
+              bytesSent: partialBytes,
+              packetsSent: Math.ceil(partialBytes / 1400),
+              failedPackets: 1,
+            },
+          };
+        }
+        if (opts.capturePayloadBytes && p.countryCode) {
+          if (!stats.countryReceivedBuffers.has(p.countryCode)) {
+            stats.countryReceivedBuffers.set(p.countryCode, []);
+          }
+          for (let r = 0; r < rep; r++) {
+            stats.countryReceivedBuffers.get(p.countryCode).push(Buffer.from(buf));
+          }
+        }
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            complete: true,
+            expectedBytes: buf.byteLength * rep,
+            ip: p.ip,
+            port: p.port,
+            bytesSent: buf.byteLength * rep,
+            packetsSent: Math.ceil(buf.byteLength / 1400) * rep,
+            failedPackets: 0,
+          },
+        };
       }
       case 'net.udp.sendBatch': {
-        let len = 0;
-        if (p.payloadRef) {
-          const buf = staged.get(p.payloadRef);
-          if (!buf) return { ok: false, error: { code: -32602, kind: 'PAYLOAD_NOT_FOUND', message: 'PAYLOAD_NOT_FOUND' } };
-          len = buf.byteLength;
-        } else {
-          len = Buffer.from(p.payloadBase64 || '', 'base64').byteLength;
-        }
+        const resolved = resolveSlice(p, 1024 * 1024);
+        if (resolved.error) return { ok: false, error: resolved.error };
+        const buf = resolved.buf;
         const targets = Array.isArray(p.targets) ? p.targets : [];
         const defaultRep = Math.max(1, Math.min(8, Number(p.repeatCount) || 1));
         let total = 0;
         const results = targets.map(t => {
           const rep = Math.max(1, Math.min(8, Number(t.repeatCount) || defaultRep));
-          const sent = len * rep;
+          const sent = buf.byteLength * rep;
           total += sent;
-          return { ip: t.ip, port: t.port, countryCode: t.countryCode, delivered: true, bytesSent: sent, packetsSent: Math.ceil(len / 1400) * rep };
+          if (opts.capturePayloadBytes && t.countryCode) {
+            if (!stats.countryReceivedBuffers.has(t.countryCode)) {
+              stats.countryReceivedBuffers.set(t.countryCode, []);
+            }
+            for (let r = 0; r < rep; r++) {
+              stats.countryReceivedBuffers.get(t.countryCode).push(Buffer.from(buf));
+            }
+          }
+          return { ip: t.ip, port: t.port, countryCode: t.countryCode, delivered: true, complete: true, expectedBytes: sent, bytesSent: sent, packetsSent: Math.ceil(buf.byteLength / 1400) * rep };
         });
-        return { ok: true, result: { ok: true, deliveredCount: targets.length, totalBytesSent: total, results } };
+        return { ok: true, result: { ok: true, allDelivered: true, deliveredCount: targets.length, totalBytesSent: total, results } };
       }
       case 'net.udp.loopback': {
-        let len = 0;
-        if (p.payloadRef) {
-          const buf = staged.get(p.payloadRef);
-          if (!buf) return { ok: false, error: { code: -32602, kind: 'PAYLOAD_NOT_FOUND', message: 'PAYLOAD_NOT_FOUND' } };
-          len = buf.byteLength;
-        } else {
-          len = Buffer.from(p.payloadBase64 || '', 'base64').byteLength;
-        }
+        const resolved = resolveSlice(p, 1024 * 1024);
+        if (resolved.error) return { ok: false, error: resolved.error };
+        const buf = resolved.buf;
         const rounds = Math.max(1, Math.min(32, Number(p.rounds) || 1));
-        return { ok: true, result: { ok: true, transport: 'udp_loopback', endpoint: '127.0.0.1', roundsCompleted: rounds, bytesReceived: len * rounds, bytesSent: len * rounds } };
+        const expected = buf.byteLength * rounds;
+        if (expected > 4 * 1024 * 1024) {
+          return { ok: false, error: { code: -32602, kind: 'INVALID_PARAMS', message: `loopback total bytes (${expected}) exceeds max 4194304 bytes per RPC` } };
+        }
+        if (opts.capturePayloadBytes) {
+          for (let r = 0; r < rounds; r++) {
+            stats.loopbackReceivedBuffers.push(Buffer.from(buf));
+          }
+        }
+        return { ok: true, result: { ok: true, complete: true, expectedBytes: expected, transport: 'udp_loopback', endpoint: '127.0.0.1', roundsCompleted: rounds, bytesReceived: expected, bytesSent: expected, failedPackets: 0 } };
       }
       case 'net.udp.fieldBroadcast': {
-        let len = 0;
-        if (p.payloadRef) {
-          const buf = staged.get(p.payloadRef);
-          if (!buf) return { ok: false, error: { code: -32602, kind: 'PAYLOAD_NOT_FOUND', message: 'PAYLOAD_NOT_FOUND' } };
-          len = buf.byteLength;
-        } else {
-          len = Buffer.from(p.payloadBase64 || '', 'base64').byteLength;
+        const resolved = resolveSlice(p, 64 * 1024);
+        if (resolved.error) return { ok: false, error: resolved.error };
+        const buf = resolved.buf;
+        if (opts.capturePayloadBytes) {
+          stats.fieldReceivedBuffers.push(Buffer.from(buf));
         }
-        return { ok: true, result: { ok: true, transport: 'udp_lan_broadcast', target: '255.255.255.255:9999', bytesSent: len } };
+        return { ok: true, result: { ok: true, complete: true, expectedBytes: buf.byteLength, transport: 'udp_lan_broadcast', target: '255.255.255.255:9999', bytesSent: buf.byteLength, failedPackets: 0 } };
       }
       default:
         return { ok: true, result: { ok: true } };
@@ -1164,12 +1271,208 @@ async function runWebMcpBootAndToolRegression() {
 }
 
 // ---------------------------------------------------------------------------
+// 8. Scenario E: 2.5 MiB Full-File Integrity (10 Countries + Prayer Wheel + Field Energy + Partial Drop)
+// ---------------------------------------------------------------------------
+async function runFullFileDeliveryAndIntegrityChecks() {
+  const clock = new VirtualClock();
+  const totalBytes = 2_621_440; // 2.5 MiB (> 256 KiB and > 2 MiB disk-spill threshold)
+  const fileBuf = Buffer.alloc(totalBytes);
+  for (let i = 0; i < totalBytes; i++) {
+    fileBuf[i] = (i * 31 + 17) % 251;
+  }
+  const expectedSha = crypto.createHash('sha256').update(fileBuf).digest('hex');
+
+  const tenCodes = TARGETS_249.slice(0, 10).map(t => t.code); // 10 > 5 (old truncation threshold!)
+  const failCode = tenCodes[4]; // Inject mid-file partial drop on 5th country
+
+  const bridge = createHostBridgeSimulator({
+    capturePayloadBytes: true,
+    failCountrySlice: { countryCode: failCode, minOffset: 512 * 1024 },
+  });
+  const tab = await bootTabInstance(clock, {
+    visible: true,
+    focused: true,
+    windowActive: true,
+    occluded: false,
+    powerMode: 'active',
+  }, bridge);
+
+  tab.hook.configureBroadcast({
+    speed_preset: 'custom',
+    global_concurrency: 2,
+    country_dwell_ms: 0,
+    sustain_bursts: 0,
+    wheel_rounds_per_burst: 2,
+    wheel_interval_ms: 200,
+    field_interval_ms: 300,
+  });
+
+  const runP = tab.hook.startRealBroadcast({
+    title: '大般若经音频.mp3',
+    contentKind: '本机文件',
+    bytes: new Uint8Array(fileBuf),
+    targetCountries: tenCodes,
+    localLoopback: true,
+    fieldEnergy: true,
+    looping: false,
+  });
+  await clock.advance(6_000);
+  await clock.flushMicrotasks(40);
+  const res = await runP;
+
+  assert.equal(res.ok, true, `2.5 MiB full-file broadcast must succeed: ${JSON.stringify(res)}`);
+  assert.equal(res.sha256, expectedSha, 'broadcast SHA-256 must match source file exactly');
+  assert.equal(bridge.stats.callsByMethod.get('net.udp.stageBegin'), 1, 'must use single chunked stageBegin');
+  assert.equal(bridge.stats.callsByMethod.get('net.udp.stageChunk'), 5, '2.5 MiB / 512 KiB = 5 stageChunk calls');
+  assert.equal(bridge.stats.callsByMethod.get('net.udp.stageCommit'), 1, 'must finalize with stageCommit');
+
+  // Partial-failure country MUST NOT be counted as delivered!
+  assert.equal(res.delivered_countries_count, 9, `9 of 10 countries must complete (1 injected partial failure), got ${res.delivered_countries_count}`);
+  assert.ok(!res.delivered_nodes.includes(failCode), `partially failed country ${failCode} MUST NOT appear in delivered_nodes`);
+  assert.equal(res.global_bytes, 9 * totalBytes, `global_bytes must equal exact 9 * ${totalBytes}, got ${res.global_bytes}`);
+
+  // Byte-for-byte SHA-256 verification for EVERY delivered country (zero truncation, zero missing tail!)
+  for (const code of tenCodes) {
+    if (code === failCode) continue;
+    assert.ok(res.delivered_nodes.includes(code), `country ${code} must be in delivered_nodes`);
+    const parts = bridge.stats.countryReceivedBuffers.get(code) || [];
+    const combined = Buffer.concat(parts);
+    assert.equal(combined.byteLength, totalBytes, `country ${code} received ${combined.byteLength} bytes, expected full ${totalBytes}`);
+    const gotSha = crypto.createHash('sha256').update(combined).digest('hex');
+    assert.equal(gotSha, expectedSha, `country ${code} payload SHA-256 mismatch (partial or out-of-order bytes!)`);
+  }
+
+  // Local Prayer Wheel (`本地转经轮`) MUST deliver 100% of 2.5 MiB per revolution (NEVER 64 KiB!)
+  assert.ok(res.loopback_rounds >= 1, `expected >= 1 complete prayer wheel revolution, got ${res.loopback_rounds}`);
+  assert.equal(res.loopback_bytes, res.loopback_rounds * totalBytes, 'loopback_bytes must be exact multiple of full file size');
+  const lbAll = Buffer.concat(bridge.stats.loopbackReceivedBuffers);
+  assert.equal(lbAll.byteLength, res.loopback_rounds * totalBytes, 'captured loopback stream must match exact byte count');
+  for (let r = 0; r < res.loopback_rounds; r++) {
+    const revSlice = lbAll.subarray(r * totalBytes, (r + 1) * totalBytes);
+    const revSha = crypto.createHash('sha256').update(revSlice).digest('hex');
+    assert.equal(revSha, expectedSha, `prayer wheel revolution #${r + 1} SHA-256 mismatch (truncated!)`);
+  }
+
+  // Local Field Energy (`本地场能`) MUST deliver 100% of 2.5 MiB per pulse in <= 64 KiB host slices!
+  assert.ok(res.field_pulses >= 1, `expected >= 1 complete field energy pulse, got ${res.field_pulses}`);
+  assert.equal(res.field_bytes, res.field_pulses * totalBytes, 'field_bytes must be exact multiple of full file size');
+  const fldAll = Buffer.concat(bridge.stats.fieldReceivedBuffers);
+  assert.equal(fldAll.byteLength, res.field_pulses * totalBytes, 'captured field stream must match exact byte count');
+  for (let p = 0; p < res.field_pulses; p++) {
+    const pulseSlice = fldAll.subarray(p * totalBytes, (p + 1) * totalBytes);
+    const pulseSha = crypto.createHash('sha256').update(pulseSlice).digest('hex');
+    assert.equal(pulseSha, expectedSha, `field energy pulse #${p + 1} SHA-256 mismatch (truncated!)`);
+  }
+
+  return {
+    fileBytes: totalBytes,
+    deliveredCountries: res.delivered_countries_count,
+    rejectedPartialCountry: failCode,
+    loopbackRounds: res.loopback_rounds,
+    fieldPulses: res.field_pulses,
+    verifiedBytes: res.verified_bytes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 9. Scenario F: Legacy Host Fallback (no stageBegin) + 4 MiB Loopback RPC Cap Auto-Splitting
+// ---------------------------------------------------------------------------
+async function runLegacyFallbackAndLoopbackCapChecks() {
+  // F1: Legacy host returns METHOD_NOT_FOUND for stageBegin -> inline streaming still delivers 100% of 1.2 MiB!
+  const clock1 = new VirtualClock();
+  const size1 = 1_200_000;
+  const buf1 = Buffer.alloc(size1);
+  for (let i = 0; i < size1; i++) buf1[i] = (i * 19 + 3) % 251;
+  const sha1 = crypto.createHash('sha256').update(buf1).digest('hex');
+  const sixCodes = TARGETS_249.slice(0, 6).map(t => t.code);
+
+  const legacyBridge = createHostBridgeSimulator({
+    unsupportedChunkedStage: true,
+    capturePayloadBytes: true,
+  });
+  const tab1 = await bootTabInstance(clock1, {
+    visible: true, focused: true, windowActive: true, occluded: false, powerMode: 'active',
+  }, legacyBridge);
+  tab1.hook.configureBroadcast({
+    speed_preset: 'custom', global_concurrency: 2, country_dwell_ms: 0, sustain_bursts: 0,
+    wheel_rounds_per_burst: 1, wheel_interval_ms: 400,
+  });
+  const p1 = tab1.hook.startRealBroadcast({
+    title: '旧宿主兼容测试.bin',
+    contentKind: '本机文件',
+    bytes: new Uint8Array(buf1),
+    targetCountries: sixCodes,
+    localLoopback: true,
+    fieldEnergy: false,
+    looping: false,
+  });
+  await clock1.advance(4_000);
+  await clock1.flushMicrotasks(40);
+  const r1 = await p1;
+  assert.equal(r1.ok, true, `legacy inline full-file fallback must succeed: ${JSON.stringify(r1)}`);
+  assert.equal(r1.delivered_countries_count, 6);
+  for (const code of sixCodes) {
+    const got = Buffer.concat(legacyBridge.stats.countryReceivedBuffers.get(code) || []);
+    assert.equal(crypto.createHash('sha256').update(got).digest('hex'), sha1, `legacy fallback country ${code} SHA-256 mismatch`);
+  }
+  const lb1 = Buffer.concat(legacyBridge.stats.loopbackReceivedBuffers);
+  assert.equal(lb1.byteLength, r1.loopback_rounds * size1);
+  assert.equal(crypto.createHash('sha256').update(lb1.subarray(0, size1)).digest('hex'), sha1);
+
+  // F2: 200 KiB file with 32 standalone wheel rounds (6.4 MiB > 4 MiB RPC cap) auto-splits cleanly!
+  const clock2 = new VirtualClock();
+  const size2 = 200 * 1024;
+  const buf2 = Buffer.alloc(size2);
+  for (let i = 0; i < size2; i++) buf2[i] = (i * 13 + 5) % 251;
+  const sha2 = crypto.createHash('sha256').update(buf2).digest('hex');
+
+  const capBridge = createHostBridgeSimulator({ capturePayloadBytes: true });
+  const tab2 = await bootTabInstance(clock2, {
+    visible: true, focused: true, windowActive: true, occluded: false, powerMode: 'active',
+  }, capBridge);
+  tab2.hook.configureBroadcast({
+    speed_preset: 'custom',
+    wheel_rounds_per_burst: 32,
+    wheel_standalone_bursts: 1,
+    wheel_interval_ms: 100,
+  });
+  const p2 = tab2.hook.startRealBroadcast({
+    title: '中体积整本经文.txt',
+    contentKind: '佛典经文',
+    bytes: new Uint8Array(buf2),
+    targetCountries: [],
+    localLoopback: true,
+    fieldEnergy: false,
+    looping: false,
+  });
+  await clock2.advance(2_000);
+  await clock2.flushMicrotasks(40);
+  const r2 = await p2;
+  assert.equal(r2.ok, true, `200 KiB x 32 rounds standalone prayer wheel must auto-split past 4 MiB cap: ${JSON.stringify(r2)}`);
+  assert.equal(r2.loopback_rounds, 32, `expected exact 32 revolutions, got ${r2.loopback_rounds}`);
+  assert.equal(r2.loopback_bytes, 32 * size2, `expected exact ${32 * size2} bytes, got ${r2.loopback_bytes}`);
+  assert.equal(capBridge.stats.callsByMethod.get('net.udp.loopback'), 2, '32 x 200 KiB must split into 2 loopback RPCs (20 + 12 rounds)');
+  const lb2 = Buffer.concat(capBridge.stats.loopbackReceivedBuffers);
+  assert.equal(lb2.byteLength, 32 * size2);
+  assert.equal(crypto.createHash('sha256').update(lb2.subarray(31 * size2, 32 * size2)).digest('hex'), sha2);
+
+  return {
+    legacySixCountriesOk: r1.ok,
+    legacyStageBeginProbes: legacyBridge.stats.callsByMethod.get('net.udp.stageBegin'),
+    splitLoopbackRounds: r2.loopback_rounds,
+    splitLoopbackRpcs: capBridge.stats.callsByMethod.get('net.udp.loopback'),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Run all benchmarks
 // ---------------------------------------------------------------------------
 const dual = await runDualTabBenchmark();
 const canvas249 = await run249CountryCanvasBenchmark();
 const resilience = await runResilienceChecks();
 const webmcpBoot = await runWebMcpBootAndToolRegression();
+const fullFileIntegrity = await runFullFileDeliveryAndIntegrityChecks();
+const legacyAndCap = await runLegacyFallbackAndLoopbackCapChecks();
 
 console.log('PASS scripts/test_fabushi_miniapp_perf.mjs');
-console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience, webmcpBoot }, null, 2));
+console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience, webmcpBoot, fullFileIntegrity, legacyAndCap }, null, 2));

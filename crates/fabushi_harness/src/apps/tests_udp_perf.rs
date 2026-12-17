@@ -411,3 +411,301 @@ async fn sync_store_noop_set_and_absent_sync_remove_do_not_bump_revision() {
     assert!(get_resp.ok);
     assert_eq!(get_resp.result.unwrap()["items"]["pref"], "calm");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_chunked_staging_disk_spill_range_slices_and_strict_verification() {
+    let tmp = TempDir::new().unwrap();
+    let (sk, vk) = generate_ed25519_keypair().unwrap();
+    let policy = FappVerificationPolicy::default().with_trusted_key("fabushi-test-key-1", vk);
+    let installer = Arc::new(FabushiAppInstaller::open(tmp.path().join("apps")).unwrap());
+    let storage = Arc::new(AppStorageStore::open(tmp.path().join("storage.db"), "stage-dev").unwrap());
+
+    install_udp_app(&installer, &sk, &policy, "com.fabushi.big-a", "big-a", true);
+    install_udp_app(&installer, &sk, &policy, "com.fabushi.big-b", "big-b", true);
+    install_udp_app(&installer, &sk, &policy, "com.fabushi.big-no", "big-no", false);
+
+    let bridge = HostBridgeDispatcher::new(
+        Arc::clone(&installer),
+        Arc::clone(&storage),
+        AppPlatform::Desktop,
+    );
+
+    // 1. Permission gate on all new stage* RPCs.
+    for method in [
+        "net.udp.stageBegin",
+        "net.udp.stageChunk",
+        "net.udp.stageCommit",
+        "net.udp.stageAbort",
+    ] {
+        let resp = bridge
+            .dispatch(&HostBridgeRequest {
+                protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+                id: format!("deny-{method}"),
+                app_id: "com.fabushi.big-no".to_string(),
+                method: method.to_string(),
+                params: json!({ "uploadId": "x", "offset": 0, "payloadText": "hi" }),
+            })
+            .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, RPC_ERR_PERMISSION_DENIED);
+    }
+
+    // 2. Stage a 2.5 MiB file (> 2 MiB disk spill threshold) in 512 KiB chunks.
+    let total_size = 2_621_440usize; // 2.5 MiB
+    let big_file: Vec<u8> = (0..total_size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let expected_sha = sha256_hex(&big_file);
+
+    let begin = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "stg-begin".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageBegin".to_string(),
+            params: json!({
+                "totalBytes": total_size,
+                "expectedSha256": expected_sha,
+            }),
+        })
+        .await;
+    assert!(begin.ok, "stageBegin failed: {:?}", begin.error);
+    let upload_id = begin.result.unwrap()["uploadId"].as_str().unwrap().to_string();
+
+    // Non-contiguous offset rejected.
+    let bad_off = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "stg-bad-off".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageChunk".to_string(),
+            params: json!({
+                "uploadId": upload_id,
+                "offset": 1024,
+                "payloadBase64": BASE64_STANDARD.encode(&big_file[..1024]),
+            }),
+        })
+        .await;
+    assert!(!bad_off.ok);
+    assert_eq!(bad_off.error.unwrap().code, RPC_ERR_INVALID_PARAMS);
+
+    // Cross-app chunk/commit/abort rejected.
+    let xa_chunk = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "stg-xa-chunk".to_string(),
+            app_id: "com.fabushi.big-b".to_string(),
+            method: "net.udp.stageChunk".to_string(),
+            params: json!({
+                "uploadId": upload_id,
+                "offset": 0,
+                "payloadBase64": BASE64_STANDARD.encode(&big_file[..1024]),
+            }),
+        })
+        .await;
+    assert!(!xa_chunk.ok);
+    assert_eq!(xa_chunk.error.unwrap().kind, "STAGE_SESSION_NOT_FOUND");
+
+    let chunk_size = 512 * 1024usize;
+    let mut offset = 0usize;
+    while offset < total_size {
+        let end = (offset + chunk_size).min(total_size);
+        let resp = bridge
+            .dispatch(&HostBridgeRequest {
+                protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+                id: format!("stg-c-{offset}"),
+                app_id: "com.fabushi.big-a".to_string(),
+                method: "net.udp.stageChunk".to_string(),
+                params: json!({
+                    "uploadId": upload_id,
+                    "offset": offset,
+                    "payloadBase64": BASE64_STANDARD.encode(&big_file[offset..end]),
+                }),
+            })
+            .await;
+        assert!(resp.ok, "stageChunk at {offset} failed: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["receivedBytes"], end as u64);
+        offset = end;
+    }
+
+    let commit = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "stg-commit".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageCommit".to_string(),
+            params: json!({ "uploadId": upload_id }),
+        })
+        .await;
+    assert!(commit.ok, "stageCommit failed: {:?}", commit.error);
+    let commit_res = commit.result.unwrap();
+    let payload_ref = commit_res["payloadRef"].as_str().unwrap().to_string();
+    assert_eq!(commit_res["bytes"], total_size as u64);
+    assert_eq!(commit_res["sha256"], expected_sha);
+    assert_eq!(commit_res["storageKind"], "disk");
+
+    // 3. Stream full 2.5 MiB disk-backed file through `net.udp.loopback` in 1 MiB windows.
+    let mut lb_offset = 0usize;
+    let mut lb_total_sent = 0usize;
+    let mut lb_total_recv = 0usize;
+    while lb_offset < total_size {
+        let slice_len = (1024 * 1024usize).min(total_size - lb_offset);
+        let resp = bridge
+            .dispatch(&HostBridgeRequest {
+                protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+                id: format!("lb-win-{lb_offset}"),
+                app_id: "com.fabushi.big-a".to_string(),
+                method: "net.udp.loopback".to_string(),
+                params: json!({
+                    "payloadRef": payload_ref,
+                    "offset": lb_offset,
+                    "length": slice_len,
+                    "rounds": 1,
+                }),
+            })
+            .await;
+        assert!(resp.ok, "range loopback at {lb_offset} failed: {:?}", resp.error);
+        let res = resp.result.unwrap();
+        assert_eq!(res["complete"], true);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["roundsCompleted"], 1);
+        assert_eq!(res["expectedBytes"], slice_len as u64);
+        assert_eq!(res["bytesSent"], slice_len as u64);
+        assert_eq!(res["bytesReceived"], slice_len as u64);
+        lb_total_sent += slice_len;
+        lb_total_recv += slice_len;
+        lb_offset += slice_len;
+    }
+    assert_eq!(lb_total_sent, total_size);
+    assert_eq!(lb_total_recv, total_size);
+
+    // 4. Cross-app isolation on disk-backed payloadRef + slice bounds validation.
+    let xa_read = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "xa-disk".to_string(),
+            app_id: "com.fabushi.big-b".to_string(),
+            method: "net.udp.loopback".to_string(),
+            params: json!({ "payloadRef": payload_ref, "offset": 0, "length": 1024, "rounds": 1 }),
+        })
+        .await;
+    assert!(!xa_read.ok);
+    assert_eq!(xa_read.error.unwrap().kind, "PAYLOAD_NOT_FOUND");
+
+    let fb_too_big = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "fb-slice-cap".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.fieldBroadcast".to_string(),
+            params: json!({ "payloadRef": payload_ref, "offset": 0, "length": 65_537 }),
+        })
+        .await;
+    assert!(!fb_too_big.ok);
+    assert_eq!(fb_too_big.error.unwrap().code, RPC_ERR_INVALID_PARAMS);
+
+    // 5. SHA-256 mismatch on stageCommit fails closed with RPC_ERR_INTEGRITY_FAILED.
+    let bad_begin = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "bad-sha-b".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageBegin".to_string(),
+            params: json!({ "totalBytes": 16, "expectedSha256": "0".repeat(64) }),
+        })
+        .await;
+    let bad_uid = bad_begin.result.unwrap()["uploadId"].as_str().unwrap().to_string();
+    let _ = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "bad-sha-c".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageChunk".to_string(),
+            params: json!({ "uploadId": bad_uid, "offset": 0, "payloadText": "0123456789abcdef" }),
+        })
+        .await;
+    let bad_commit = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "bad-sha-f".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageCommit".to_string(),
+            params: json!({ "uploadId": bad_uid }),
+        })
+        .await;
+    assert!(!bad_commit.ok);
+    assert_eq!(bad_commit.error.unwrap().code, RPC_ERR_INTEGRITY_FAILED);
+
+    // 6. stageAbort cleanly deletes an in-progress session.
+    let ab_begin = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "ab-b".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageBegin".to_string(),
+            params: json!({ "totalBytes": 32 }),
+        })
+        .await;
+    let ab_uid = ab_begin.result.unwrap()["uploadId"].as_str().unwrap().to_string();
+    let ab_resp = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "ab-do".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.stageAbort".to_string(),
+            params: json!({ "uploadId": ab_uid }),
+        })
+        .await;
+    assert!(ab_resp.ok);
+    assert_eq!(ab_resp.result.unwrap()["aborted"], true);
+
+    // 7. 4 MiB loopback RPC cap supports 256 KiB * 16 rounds and rejects 17 rounds.
+    let lb_256k = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "lb-4m-ok".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.loopback".to_string(),
+            params: json!({
+                "payloadRef": payload_ref,
+                "offset": 0,
+                "length": 256 * 1024,
+                "rounds": 16,
+            }),
+        })
+        .await;
+    assert!(lb_256k.ok, "4 MiB loopback failed: {:?}", lb_256k.error);
+    let lb_4m = lb_256k.result.unwrap();
+    assert_eq!(lb_4m["complete"], true);
+    assert_eq!(lb_4m["roundsCompleted"], 16);
+    assert_eq!(lb_4m["bytesSent"], (4 * 1024 * 1024) as u64);
+    assert_eq!(lb_4m["bytesReceived"], (4 * 1024 * 1024) as u64);
+
+    let lb_over = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "lb-4m-over".to_string(),
+            app_id: "com.fabushi.big-a".to_string(),
+            method: "net.udp.loopback".to_string(),
+            params: json!({
+                "payloadRef": payload_ref,
+                "offset": 0,
+                "length": 256 * 1024,
+                "rounds": 17,
+            }),
+        })
+        .await;
+    assert!(!lb_over.ok);
+    assert_eq!(lb_over.error.unwrap().code, RPC_ERR_INVALID_PARAMS);
+
+    // 8. Direct UdpPayloadStore disk-tier unit check with low spill threshold.
+    let disk_store = UdpPayloadStore::with_test_disk_threshold(64);
+    let u = disk_store.begin_session("app-d", Some(128), None).unwrap();
+    disk_store.append_chunk("app-d", &u, 0, &vec![0xABu8; 64]).unwrap();
+    disk_store.append_chunk("app-d", &u, 64, &vec![0xCDu8; 64]).unwrap();
+    let info = disk_store.commit_session("app-d", &u, None).unwrap();
+    assert_eq!(info.storage_kind, "disk");
+    assert_eq!(disk_store.disk_stats(), (1, 128));
+    let tail = disk_store
+        .read_slice("app-d", &info.payload_ref, 60, Some(8), 64)
+        .unwrap();
+    assert_eq!(tail.as_slice(), &[0xAB, 0xAB, 0xAB, 0xAB, 0xCD, 0xCD, 0xCD, 0xCD]);
+}

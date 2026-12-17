@@ -664,6 +664,10 @@ impl HostBridgeDispatcher {
                 self.handle_net_fetch(req, &rec, &sanitized_params).await
             }
             "net.udp.stagePayload"
+            | "net.udp.stageBegin"
+            | "net.udp.stageChunk"
+            | "net.udp.stageCommit"
+            | "net.udp.stageAbort"
             | "net.udp.send"
             | "net.udp.sendBatch"
             | "net.udp.loopback"
@@ -671,22 +675,7 @@ impl HostBridgeDispatcher {
                 if let Some(err) = require_cap(req, &cap_token, "net.udp") {
                     return err;
                 }
-                match req.method.as_str() {
-                    "net.udp.stagePayload" => {
-                        self.handle_net_udp_stage_payload(req, &sanitized_params)
-                    }
-                    "net.udp.sendBatch" => {
-                        self.handle_net_udp_send_batch(req, &sanitized_params).await
-                    }
-                    "net.udp.loopback" => {
-                        self.handle_net_udp_loopback(req, &sanitized_params).await
-                    }
-                    "net.udp.fieldBroadcast" => {
-                        self.handle_net_udp_field_broadcast(req, &sanitized_params)
-                            .await
-                    }
-                    _ => self.handle_net_udp_send(req, &sanitized_params).await,
-                }
+                self.dispatch_net_udp(req, &sanitized_params).await
             }
             "ui.toast" => self.handle_ui_action(req, &cap_token, "ui.toast", &sanitized_params),
             "ui.modal" => self.handle_ui_action(req, &cap_token, "ui.modal", &sanitized_params),

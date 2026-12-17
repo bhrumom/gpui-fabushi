@@ -6585,3 +6585,31 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+---
+
+## Fabushi v2.69.1 Global Dharma & Local Prayer Wheel 100% Full-File Delivery & Streaming UDP Staging Verification (2026-12-17, Append-Only)
+
+- **Scope (`v2.69.1` / Flagship `.fapp` `com.fabushi.global-dharma` `v1.6.8`, lockstep bumped from `v2.69.0` / `v1.6.7`)**:
+  - **Host Per-App Isolated Chunked UDP Staging & Strict 100% Delivery Verification (`crates/fabushi_harness/src/apps/{mod.rs,runtime.rs,runtime_udp.rs,runtime_udp_pool.rs,runtime_udp_stage.rs,tests_udp_perf.rs}`, `crates/gpui_telegram_desktop/src/components/bots/fapp_host_projections.rs`)**:
+    - Added bounded dual-tier `UdpPayloadStore` (`runtime_udp_stage.rs`): zero-copy in-memory `Arc<[u8]>` (`<= 2 MiB`, LRU cap 32 entries / 8 MiB) + auto-spilled auto-cleaned `tempfile::NamedTempFile` (`> 2 MiB` up to `100 MiB`, LRU cap 8 entries / 256 MiB) with strict per-`app_id` isolation, 120s TTL upload sessions, contiguous offset validation, and SHA-256 commit verification (`net.udp.stageBegin`, `net.udp.stageChunk`, `net.udp.stageCommit`, `net.udp.stageAbort`).
+    - Added range-slice payload resolution (`{ payloadRef, offset, length }`) across `net.udp.send`, `net.udp.sendBatch`, `net.udp.loopback` (RPC cap raised `2 MiB -> 4 MiB`), and `net.udp.fieldBroadcast` (preserving `64 KiB` per-RPC security cap).
+    - Hardened `send_datagrams_with_socket`, `send_public_udp_with_pool`, `LoopbackUdpPairPool::execute_loopback` (`LOOPBACK_SEND_BATCH = 4`, per-round 100% receive verification before incrementing `rounds_completed`), and all UDP handlers to return `complete: true` / `ok: true` ONLY when 100% of expected datagrams and bytes succeed with zero drops.
+    - Verified all 4 new `net.udp.stage*` methods classify onto the off-GPUI pure-data fast path in `fapp_host_projections.rs`.
+  - **Server Direct-Receipt Full-File Capacity & State Machine Counter Reset (`crates/fabushi_miniapp/src/{web_server.rs,state.rs,flagship_fapp.rs}`)**:
+    - Raised `DIRECT_RECEIPT_MAX_BYTES` from `512 MiB` to `64 GiB`, raised local unit caps from `256` to `10,000`, and added clamped `country_repeats` (`1..=9`) so 20.5 MiB × 250-country full-file broadcasts (`5.125 GiB`) and sustain-repeated small files succeed cleanly while overstated receipts still fail closed with HTTP 400.
+    - Reset `global_sent_count`, `loopback_count`, and `field_broadcast_count` inside `UiCommand::TransferSessionStarted` so consecutive sessions/rounds never inherit stale counts.
+  - **Flagship Mini-App Zero-Truncation Broadcast Engine (`crates/fabushi_miniapp_wasm/host_shell.html`, `crates/fabushi_miniapp/assets/{hosted_bundle.html,fabushi_miniapp.wasm}`)**:
+    - Removed `targets.length <= 5` rotating 64 KiB slice truncation and `LOCAL_PULSE_LIMIT = 64 KiB` completely across both native UDP (`udp_direct`) and online HTTPS (`https_no_cors`) transports, browser `MessageChannel` loopback, and browser `BroadcastChannel` field energy.
+    - Added single-pass SHA-256 + chunked host staging (`stageLargeSourceChunked`) with `inFlight` deduplication and legacy `METHOD_NOT_FOUND` inline full-file streaming fallback, auto-splitting of `net.udp.loopback` within 4 MiB/RPC, strict 100%-file counting (never counting partial/failed countries, revolutions, or pulses), failed-country `chunk_index` fix, zero-delivery hidden-wake fabrication fix, `GB` / `GB/s` formatting, and live per-country & per-channel HUD telemetry.
+- **Release Gating Verification Suites (`v2.69.1`, followed by `python3 scripts/clean_build_garbage.py`)**:
+  - `CARGO_BUILD_JOBS=4 python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`1,374,863` B, 28/28 exports verified, byte-identical `host_shell.html` == `hosted_bundle.html`).
+  - `CARGO_BUILD_JOBS=4 cargo test -p fabushi_harness --lib -- apps:: security::udp_egress`: **111 / 111 PASS** (incl. `udp_chunked_staging_disk_spill_range_slices_and_strict_verification` & `loopback_pool_reuses_sockets_and_transfers_exact_bytes_at_high_concurrency`).
+  - `CARGO_BUILD_JOBS=4 cargo test -p fabushi_miniapp --features server`: **41 / 41 PASS** (39 lib incl. v1.6.8 full-file guards, 5.125 GiB direct-receipt test, & multi-session counter reset + 2 `publish_fabushi_miniapp`).
+  - `CARGO_TARGET_DIR=$PWD/target CARGO_BUILD_JOBS=4 cargo test --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml`: **16 / 16 PASS** (**168 / 168 total Rust/WASM PASS**).
+  - `node scripts/test_fabushi_miniapp_perf.mjs`: **6 / 6 Scenarios PASS** (Dual-Tab 10s `3.0 FPS` / `0` hidden draws & DOM writes / `1.66 KB/s` steady IPC; 249-Country Canvas `8` fills/frame; Staging Resilience; WebMCP Boot; Scenario E 2.5 MiB × 10 countries + 3 prayer wheel revolutions + 1 field pulse byte-for-byte SHA-256 verified with injected partial-drop country `AE` rejected; Scenario F legacy host fallback + 32 × 200 KiB auto-split loopback).
+- **Mandatory Delivery Guardrails (`v2.69.1`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN** (single root `target/`, zero nested `target/`).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` <= 800 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).

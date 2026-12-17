@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.69.1",
+    "date": "2026-12-17",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源彻底修复「全球法布施 / 禅房」小程序（`com.fabushi.global-dharma` 升级至 `v1.6.8`）大文件与多国发送时的截断问题，确保**每一个国家、本地转经轮每一圈、本地场能每一次均完整发送 100% 整文件字节**：彻底移除 `targets.length <= 5` 的 64 KB 轮转切片分支与 `LOCAL_PULSE_LIMIT = 64 KB` 截断上限，无论文件体积（最高 100 MiB）与目标国家数量（1–250 国），均在 UDP 直发与 HTTPS 直发下完整流式送达所有字节，仅当整文件 100% 字节无丢包发送完成后才计为送达 1 国 / 完成 1 圈 / 完成 1 次。",
+            "在 `fabushi_harness` 宿主 UDP 桥接层新增按应用严格隔离的整文件分片流式缓存协议（`net.udp.stageBegin` / `stageChunk` / `stageCommit` / `stageAbort`）与按区间切片读取（`{ payloadRef, offset, length }`）：≤ 2 MiB 零拷贝驻留内存，> 2 MiB 自动落盘至随用随清临时文件（上限 100 MiB，SHA-256 完整性校验），一次缓存即可供全球 250 国、本地转经轮与本地场能复用极简 ~160 B RPC 流式直发；同时加固 `send` / `sendBatch` / `loopback` / `fieldBroadcast` 的严格完整性校验（仅 100% 字节零丢包实发实收才返回 `complete: true` / `ok: true`，并将 `net.udp.loopback` 单次 RPC 上限提升至 4 MiB 且支持前端自动拆分）。",
+            "连根拔起全链路连带隐患：修复服务端 `/api/v1/fabushi-miniapp/broadcast/direct-receipt` 因旧 512 MiB 上限与未计入 `country_repeats` 导致多国整文件/续传回执静默 400 拒收的问题（提升至 64 GiB 并支持 `country_repeats` 校验）；修复 `FabushiClientState::TransferSessionStarted` 跨会话未重置 `global_sent_count` / `loopback_count` / `field_broadcast_count` 的计数残留；修复失败国家污染 `chunk_index`、隐藏唤醒时零送达误报第 1 国、大文件 HUD 实时进度与全球/本地分通道字节显示及 `GB` / `GB/s` 格式化。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fundamentally fixed partial-slice truncation in the \"Global Dharma & Zen Room\" mini-app (`com.fabushi.global-dharma` upgraded to `v1.6.8`) so **every country, every Local Prayer Wheel revolution, and every Local Field Energy pulse transmits 100% of the entire file**: removed the `targets.length <= 5` 64 KiB rotating-slice truncation and `LOCAL_PULSE_LIMIT = 64 KiB` cap across both native UDP and HTTPS transports; countries, wheel revolutions, and field pulses are now counted ONLY after 100% of file bytes (up to 100 MiB) complete with zero drops.",
+            "Added per-app isolated chunked whole-file UDP staging (`net.udp.stageBegin` / `stageChunk` / `stageCommit` / `stageAbort`) and range-slice reads (`{ payloadRef, offset, length }`) in `fabushi_harness`: buffers <= 2 MiB stay zero-copy in RAM while files > 2 MiB up to 100 MiB spill transparently to auto-cleaned temp files with SHA-256 verification so Global 250-country sweeps, Local Prayer Wheel, and Local Field Energy stream over tiny ~160 B RPCs. Hardened `send`, `sendBatch`, `loopback`, and `fieldBroadcast` to require 100% packet & byte completion before reporting `complete: true` / `ok: true`, and raised the `net.udp.loopback` RPC ceiling to 4 MiB with automatic client chunking.",
+            "Resolved related full-stack bugs discovered during the audit: lifted `/api/v1/fabushi-miniapp/broadcast/direct-receipt` ceiling from 512 MiB to 64 GiB with `country_repeats` support so large 250-country full-file receipts no longer fail with HTTP 400; reset `global_sent_count`, `loopback_count`, and `field_broadcast_count` on `TransferSessionStarted`; fixed failed-country `chunk_index` skew and zero-delivery hidden-wake fabrication; added live per-country streaming progress, separated Global vs Local byte telemetry, and added `GB` / `GB/s` formatting."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.69.0",
     "date": "2026-12-17",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.0",

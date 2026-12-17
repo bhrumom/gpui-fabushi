@@ -234,10 +234,19 @@ pub fn run_browser(
         .filter(|w| w[0] == "--extension")
         .map(|w| w[1].clone())
         .collect();
-    // Unix: reserve FDs 3 and 4 BEFORE `UnixListener::bind` so the IPC socket lands on FD >= 5
-    // and is never clobbered when `CdpPipe::create` places Chromium's pipe ends on FDs 3 and 4.
+    // Unix: reserve FDs 3 and 4 BEFORE opening `engine.lock` or binding `UnixListener` so the
+    // IPC socket and lock file land on FD >= 5 and are never clobbered when `CdpPipe::create`
+    // places Chromium's pipe ends on FDs 3 and 4.
     if !ext_specs.is_empty() {
         extensions::pipe::reserve_unix_fds();
+    }
+    // Open the profile (acquiring `engine.lock` or opening a throwaway profile) and reap any
+    // crash-leftover staged uploads + establish `.opencode-page-uploads` BEFORE printing
+    // `"listening\n"`, eliminating the startup race where `CefRuntime::initialize` previously
+    // deleted files staged by a newly connected host.
+    let profile = profile::Profile::open();
+    if let Err(err) = agent::prepare_owned_uploads_root(&profile.root) {
+        eprintln!("engine-uploads: {err}");
     }
     let sock_path = arg("--socket").map(PathBuf::from).unwrap_or_else(default_socket_path);
     if let Some(parent) = sock_path.parent() {
@@ -263,7 +272,6 @@ pub fn run_browser(
     // messages are never dropped and never wait behind preview stream bytes).
     let (events, rx) = mpsc::channel::<Event>();
     let previews = preview::PreviewRegistry::new();
-    let profile = profile::Profile::open();
     // Chromium's temporary files (and its helpers', which inherit this) go in the profile, not
     // the user's temp folder: everything the engine writes is under the root the app gave it.
     let temp = profile.root.join("Temp");

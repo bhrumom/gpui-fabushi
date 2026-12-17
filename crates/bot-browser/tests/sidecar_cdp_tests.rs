@@ -423,6 +423,8 @@ async fn test_mock_cef_engine_socket_e2e_frames_prompts_and_cdp_bridge() {
                             x11_clipboard: false,
                             fingerprint_profiles: true,
                             host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
                         },
                     );
                 }
@@ -1087,6 +1089,8 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
                             x11_clipboard: false,
                             fingerprint_profiles: true,
                             host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
                         },
                     );
                 }
@@ -1435,6 +1439,8 @@ async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_rel
                             x11_clipboard: false,
                             fingerprint_profiles: true,
                             host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
                         },
                     );
                 }
@@ -1806,6 +1812,8 @@ async fn test_host_bridged_file_dialog_roundtrip() {
                             x11_clipboard: false,
                             fingerprint_profiles: true,
                             host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
                         },
                     );
                 }

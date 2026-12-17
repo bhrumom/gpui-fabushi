@@ -764,6 +764,13 @@ pub enum EngineMsg {
         fingerprint_profiles: bool,
         #[serde(default)]
         host_file_dialogs: bool,
+        /// Authoritative runtime profile directory opened by the connected engine process
+        /// (lasting profile or `<profile>-throwaway/pid-<pid>` fallback).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_dir: Option<String>,
+        /// True when the connected engine fell back to a throwaway profile (`Profile.temporary`).
+        #[serde(default)]
+        temporary_profile: bool,
     },
     CopiedImage { tab_id: u64, png_b64: String },
     CopiedText { tab_id: u64, text: String },

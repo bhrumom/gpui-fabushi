@@ -509,6 +509,14 @@ pub enum EngineMsg {
         /// (`Hello.host_file_dialogs`, `EngineMsg::FileDialogRequest`, `HostMsg::AnswerFileDialog`).
         #[serde(default)]
         host_file_dialogs: bool,
+        /// Authoritative runtime profile directory opened by this engine process (lasting profile
+        /// or `<profile>-throwaway/pid-<pid>` fallback), so hosts always stage
+        /// `opencode-page-uploads` into the exact directory verified by `agent::verify_upload_paths`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_dir: Option<String>,
+        /// True when the engine fell back to an ephemeral throwaway profile (`Profile.temporary`).
+        #[serde(default)]
+        temporary_profile: bool,
     },
     /// Copy image's result: the image under the menu, as PNG (base64), for the app's clipboard.
     CopiedImage { tab_id: u64, png_b64: String },

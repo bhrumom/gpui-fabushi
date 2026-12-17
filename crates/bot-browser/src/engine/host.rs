@@ -936,6 +936,11 @@ struct InnerState {
     data_dir: PathBuf,
     engine_root: PathBuf,
     profile_dir: PathBuf,
+    /// Authoritative runtime profile directory reported by the connected CEF engine in
+    /// `EngineMsg::Ready` (or detected `<profile>-throwaway/pid-<pid>` for legacy engines).
+    active_profile_dir: Option<PathBuf>,
+    /// True when the connected CEF engine opened a throwaway profile.
+    active_profile_temporary: bool,
     /// Optional per-profile socket filename disambiguator so concurrent per-profile CEF sidecars
     /// in the same process never collide on `data_dir/run/browser-engine-<pid>.sock`.
     socket_tag: Option<String>,
@@ -1002,6 +1007,23 @@ struct InnerState {
 }
 
 impl InnerState {
+    fn effective_upload_profile_dir(&self) -> PathBuf {
+        self.active_profile_dir
+            .clone()
+            .unwrap_or_else(|| self.profile_dir.clone())
+    }
+
+    fn all_upload_profile_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::with_capacity(2);
+        if let Some(ref active) = self.active_profile_dir {
+            dirs.push(active.clone());
+        }
+        if !dirs.iter().any(|d| d == &self.profile_dir) {
+            dirs.push(self.profile_dir.clone());
+        }
+        dirs
+    }
+
     fn push_ui_event(&mut self, event: CefHostUiEvent) {
         if self.ui_events.len() >= MAX_PENDING_UI_EVENTS {
             self.ui_events.pop_front();
@@ -1682,6 +1704,8 @@ impl CefEngineHost {
                 data_dir,
                 engine_root,
                 profile_dir,
+                active_profile_dir: None,
+                active_profile_temporary: false,
                 socket_tag,
                 downloads_dir,
                 tab_sandboxes: HashMap::new(),
@@ -2053,6 +2077,23 @@ impl CefEngineHost {
             .lock()
             .map(|g| g.profile_dir.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the runtime profile directory actively used by the connected CEF engine process
+    /// (falling back to [`Self::profile_dir`] when disconnected or using the lasting profile).
+    pub fn active_profile_dir(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .map(|g| g.effective_upload_profile_dir())
+            .unwrap_or_default()
+    }
+
+    /// Returns true when the currently connected CEF engine opened a throwaway profile.
+    pub fn is_temporary_profile(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.active_profile_temporary)
+            .unwrap_or(false)
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -2571,6 +2612,8 @@ impl CefEngineHost {
                 .lock()
                 .map_err(|_| Fault::Launch("engine mutex poisoned".into()))?;
             guard.connect_generation = guard.connect_generation.wrapping_add(1);
+            guard.active_profile_dir = None;
+            guard.active_profile_temporary = false;
             guard.status = EngineStatus::Connecting;
             (
                 guard.connect_generation,
@@ -2617,6 +2660,8 @@ impl CefEngineHost {
             self.shutting_down.store(false, Ordering::Release);
             guard.connect_generation = guard.connect_generation.wrapping_add(1);
             let generation = guard.connect_generation;
+            guard.active_profile_dir = None;
+            guard.active_profile_temporary = false;
             guard.status = EngineStatus::Connecting;
             guard.requeue_tabs();
             let installed = guard.resolve_installed();
@@ -2666,7 +2711,7 @@ impl CefEngineHost {
         };
 
         let _ = std::fs::create_dir_all(&profile_dir);
-        wait_profile_unlocked(&profile_dir, Duration::from_millis(1500));
+        wait_profile_unlocked(&profile_dir, Duration::from_millis(2500));
         if !self.is_current_generation(generation) {
             return Ok(());
         }
@@ -3176,6 +3221,8 @@ impl CefEngineHost {
                 .and_then(StderrTail::brief);
             let had_conn = guard.conn.take().is_some();
             if had_conn {
+                guard.active_profile_dir = None;
+                guard.active_profile_temporary = false;
                 let pending = std::mem::take(&mut guard.pending_requests);
                 let pending_count = pending.len();
                 let tabs_count = guard.tabs.len();
@@ -3444,11 +3491,43 @@ impl CefEngineHost {
                     x11_clipboard,
                     fingerprint_profiles,
                     host_file_dialogs,
+                    profile_dir,
+                    temporary_profile,
                     ..
                 } => {
                     should_heal_cookies = cookies;
                     guard.status = EngineStatus::Ready;
                     guard.consecutive_cdp_timeouts = 0;
+                    let is_spawned_child = guard
+                        .conn
+                        .as_ref()
+                        .is_some_and(|c| c.child_pid.is_some());
+                    let (active_dir, is_temp) = resolve_engine_active_profile_dir(
+                        &guard.profile_dir,
+                        profile_dir.as_deref(),
+                        temporary_profile,
+                        pid,
+                        is_spawned_child,
+                    );
+                    if is_temp || active_dir != guard.profile_dir {
+                        tracing::warn!(
+                            engine_pid = pid,
+                            configured_profile = %guard.profile_dir.display(),
+                            active_profile = %active_dir.display(),
+                            temporary_profile = is_temp,
+                            "CEF engine opened a non-default/throwaway profile directory; routing upload staging to active profile"
+                        );
+                        engine_log::log(
+                            Some(&guard.profile_dir),
+                            &format!(
+                                "ready pid={pid} active-profile={} temporary={is_temp} (configured={})",
+                                active_dir.display(),
+                                guard.profile_dir.display(),
+                            ),
+                        );
+                    }
+                    guard.active_profile_dir = Some(active_dir);
+                    guard.active_profile_temporary = is_temp;
                     guard.caps = EngineCapabilities {
                         chromium_major,
                         pid,
@@ -3639,7 +3718,9 @@ impl CefEngineHost {
                         fg.0.drop_tab(tab_id);
                         fg.0.set_priority_tab(guard.focused_tab.or(guard.user_visible_tab));
                     }
-                    remove_cef_tab_uploads(&guard.profile_dir, tab_id);
+                    for dir in guard.all_upload_profile_dirs() {
+                        remove_cef_tab_uploads(&dir, tab_id);
+                    }
                     if guard.tabs.is_empty()
                         && guard.pending_opens.is_empty()
                         && guard.conn.is_some()
@@ -4853,6 +4934,11 @@ impl CefEngineHost {
             }
             if clear_cef_tab_uploads {
                 remove_cef_tab_uploads(&guard.profile_dir, snap.tab_id);
+                if let Some(ref active) = guard.active_profile_dir {
+                    if active != &guard.profile_dir {
+                        remove_cef_tab_uploads(active, snap.tab_id);
+                    }
+                }
             }
             let desired_zoom = tab.effective_zoom();
             if (desired_zoom - snap.zoom).abs() > 0.005 {
@@ -5128,7 +5214,7 @@ impl CefEngineHost {
     }
 
     pub fn close_tab(&self, tab_id: u64) {
-        let (profile_dir, was_unthrottled, next_focused, visible_ids, should_schedule_idle_shutdown) = {
+        let (profile_dirs, was_unthrottled, next_focused, visible_ids, should_schedule_idle_shutdown) = {
             if let Ok(mut guard) = self.inner.lock() {
                 if let Some(prev) = guard.tabs.iter().find(|t| t.id == tab_id) {
                     let url = prev.url.clone();
@@ -5156,17 +5242,17 @@ impl CefEngineHost {
                     && guard.pending_opens.is_empty()
                     && guard.conn.is_some();
                 (
-                    Some(guard.profile_dir.clone()),
+                    guard.all_upload_profile_dirs(),
                     was_unthrottled,
                     guard.focused_tab,
                     visible_ids,
                     should_idle,
                 )
             } else {
-                (None, false, None, Vec::new(), false)
+                (Vec::new(), false, None, Vec::new(), false)
             }
         };
-        if let Some(profile_dir) = profile_dir {
+        for profile_dir in profile_dirs {
             remove_cef_tab_uploads(&profile_dir, tab_id);
         }
         if let Ok(mut map) = self.surfaces.lock() {
@@ -8036,11 +8122,16 @@ impl CefEngineHost {
     /// Removes any [`crate::sandbox::SessionSandbox`] binding for `tab_id` and cleans up its
     /// staged CEF upload artifacts.
     pub fn unbind_tab_sandbox(&self, tab_id: u64) {
-        let profile_dir = self.inner.lock().ok().map(|mut guard| {
-            guard.tab_sandboxes.remove(&tab_id);
-            guard.profile_dir.clone()
-        });
-        if let Some(profile_dir) = profile_dir {
+        let profile_dirs = self
+            .inner
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                guard.tab_sandboxes.remove(&tab_id);
+                guard.all_upload_profile_dirs()
+            })
+            .unwrap_or_default();
+        for profile_dir in profile_dirs {
             remove_cef_tab_uploads(&profile_dir, tab_id);
         }
     }
@@ -8048,12 +8139,13 @@ impl CefEngineHost {
     /// Removes all staged CEF upload files under `<profile>/opencode-page-uploads/<tab_id>/`.
     /// Called on cross-origin transitions or explicit session cleanup.
     pub fn clear_tab_staged_uploads(&self, tab_id: u64) {
-        let profile_dir = self
+        let profile_dirs = self
             .inner
             .lock()
             .ok()
-            .map(|guard| guard.profile_dir.clone());
-        if let Some(profile_dir) = profile_dir {
+            .map(|guard| guard.all_upload_profile_dirs())
+            .unwrap_or_default();
+        for profile_dir in profile_dirs {
             remove_cef_tab_uploads(&profile_dir, tab_id);
         }
     }
@@ -8064,6 +8156,87 @@ impl CefEngineHost {
             .lock()
             .ok()
             .and_then(|guard| guard.tab_sandboxes.get(&tab_id).cloned())
+    }
+
+    /// Waits briefly when a freshly spawned CEF sidecar is still in `EngineStatus::Connecting`
+    /// so `EngineMsg::Ready` delivers the engine's authoritative `active_profile_dir` before any
+    /// upload file is staged.
+    async fn wait_for_engine_ready_for_upload(&self, timeout: Duration) -> Result<(), String> {
+        let mut rx = self.state_watch.subscribe();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let state = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "engine mutex poisoned".to_string())?;
+                if guard.conn.is_none() {
+                    return Err("CEF browser engine is not connected".to_string());
+                }
+                match guard.status {
+                    EngineStatus::Ready => Ok(true),
+                    EngineStatus::Connecting => Ok(false),
+                    EngineStatus::Failed(_) => {
+                        Err("CEF browser engine failed before becoming ready".to_string())
+                    }
+                    _ => Ok(true),
+                }
+            }?;
+            if state {
+                return Ok(());
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(
+                    "Timed out waiting for CEF browser engine Ready handshake before file upload"
+                        .to_string(),
+                );
+            };
+            if remaining.is_zero() {
+                return Err(
+                    "Timed out waiting for CEF browser engine Ready handshake before file upload"
+                        .to_string(),
+                );
+            }
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err("CEF browser engine state channel closed".to_string()),
+                Err(_) => {
+                    return Err(
+                        "Timed out waiting for CEF browser engine Ready handshake before file upload"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Re-probes legacy `<profile>-throwaway/pid-<pid>` fallback if the connected engine did not
+    /// explicitly report a diverged `profile_dir` (e.g., rev <= 19 before upgrade).
+    fn refresh_active_profile_dir_fallback(&self) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let pid = guard
+            .caps
+            .pid
+            .max(guard.conn.as_ref().and_then(|c| c.child_pid).unwrap_or(0));
+        if pid == 0 {
+            return;
+        }
+        let legacy_throwaway =
+            throwaway_scratch_dir(&guard.profile_dir).join(format!("pid-{pid}"));
+        if is_valid_regular_dir(&legacy_throwaway)
+            && guard.active_profile_dir.as_deref() != Some(legacy_throwaway.as_path())
+        {
+            tracing::warn!(
+                configured = %guard.profile_dir.display(),
+                detected_throwaway = %legacy_throwaway.display(),
+                engine_pid = pid,
+                "Detected legacy CEF throwaway profile directory during upload staging recovery"
+            );
+            guard.active_profile_dir = Some(legacy_throwaway);
+            guard.active_profile_temporary = true;
+        }
     }
 
     fn prepare_sandboxed_file_transfer(
@@ -8089,7 +8262,7 @@ impl CefEngineHost {
                 .find(|t| t.id == tab_id)
                 .map(|t| t.url.clone())
                 .unwrap_or_default();
-            (guard.profile_dir.clone(), sandbox, tab_url)
+            (guard.effective_upload_profile_dir(), sandbox, tab_url)
         };
 
         let contained_paths =
@@ -8099,7 +8272,7 @@ impl CefEngineHost {
     }
 
     /// Stages physically verified sandbox files into
-    /// `<profile>/opencode-page-uploads/<tab_id>/req<id>/<idx>/<filename>` and invokes
+    /// `<active_profile>/opencode-page-uploads/<tab_id>/req<id>/<idx>/<filename>` and invokes
     /// `HostMsg::UploadFiles` over the CEF sidecar wire protocol.
     ///
     /// Committed staged files remain readable on disk while Chromium and page JS stream the upload
@@ -8117,33 +8290,55 @@ impl CefEngineHost {
         session_id: Option<String>,
         frame_id: Option<String>,
     ) -> Result<Value, String> {
-        let mut staged =
-            self.prepare_sandboxed_file_transfer("UploadFiles", tab_id, verified_paths)?;
-        let files = staged.file_strings();
-        let res = self
-            .send_rpc_request(
-                "UploadFiles",
-                Duration::from_secs(30),
-                true,
-                PendingRequest::Cdp,
-                |request_id| HostMsg::UploadFiles {
-                    tab_id,
-                    request_id,
-                    backend_node_id,
-                    files,
-                    session_id,
-                    frame_id,
-                },
-            )
-            .await;
-        if res.is_ok() {
-            staged.commit();
+        self.wait_for_engine_ready_for_upload(Duration::from_secs(10))
+            .await?;
+        for attempt in 0..2 {
+            let mut staged =
+                self.prepare_sandboxed_file_transfer("UploadFiles", tab_id, verified_paths)?;
+            let files = staged.file_strings();
+            let sid = session_id.clone();
+            let fid = frame_id.clone();
+            let res = self
+                .send_rpc_request(
+                    "UploadFiles",
+                    Duration::from_secs(30),
+                    true,
+                    PendingRequest::Cdp,
+                    |request_id| HostMsg::UploadFiles {
+                        tab_id,
+                        request_id,
+                        backend_node_id,
+                        files,
+                        session_id: sid,
+                        frame_id: fid,
+                    },
+                )
+                .await;
+            match res {
+                Ok(val) => {
+                    staged.commit();
+                    return Ok(val);
+                }
+                Err(err) if attempt == 0 && is_recoverable_upload_staging_error(&err) => {
+                    drop(staged);
+                    self.refresh_active_profile_dir_fallback();
+                    tracing::warn!(
+                        tab_id,
+                        active_profile = %self.active_profile_dir().display(),
+                        configured_profile = %self.profile_dir().display(),
+                        error = %err,
+                        "CEF UploadFiles hit pre-CDP staging marker/dir error; re-verifying sandbox, restoring marker, and retrying once"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        res
+        Err("CEF UploadFiles exhausted retry budget".to_string())
     }
 
     /// Stages physically verified sandbox files into
-    /// `<profile>/opencode-page-uploads/<tab_id>/req<id>/<idx>/<filename>` and invokes
+    /// `<active_profile>/opencode-page-uploads/<tab_id>/req<id>/<idx>/<filename>` and invokes
     /// `HostMsg::DropFiles` at `(x, y)` over the CEF sidecar wire protocol.
     ///
     /// Fail-Closed: strictly requires a bound [`crate::sandbox::SessionSandbox`] on `tab_id`,
@@ -8161,28 +8356,48 @@ impl CefEngineHost {
                 "CEF DropFiles requires finite coordinates, got x={x}, y={y}"
             ));
         }
-        let mut staged =
-            self.prepare_sandboxed_file_transfer("DropFiles", tab_id, verified_paths)?;
-        let files = staged.file_strings();
-        let res = self
-            .send_rpc_request(
-                "DropFiles",
-                Duration::from_secs(30),
-                true,
-                PendingRequest::Cdp,
-                |request_id| HostMsg::DropFiles {
-                    tab_id,
-                    request_id,
-                    x,
-                    y,
-                    files,
-                },
-            )
-            .await;
-        if res.is_ok() {
-            staged.commit();
+        self.wait_for_engine_ready_for_upload(Duration::from_secs(10))
+            .await?;
+        for attempt in 0..2 {
+            let mut staged =
+                self.prepare_sandboxed_file_transfer("DropFiles", tab_id, verified_paths)?;
+            let files = staged.file_strings();
+            let res = self
+                .send_rpc_request(
+                    "DropFiles",
+                    Duration::from_secs(30),
+                    true,
+                    PendingRequest::Cdp,
+                    |request_id| HostMsg::DropFiles {
+                        tab_id,
+                        request_id,
+                        x,
+                        y,
+                        files,
+                    },
+                )
+                .await;
+            match res {
+                Ok(val) => {
+                    staged.commit();
+                    return Ok(val);
+                }
+                Err(err) if attempt == 0 && is_recoverable_upload_staging_error(&err) => {
+                    drop(staged);
+                    self.refresh_active_profile_dir_fallback();
+                    tracing::warn!(
+                        tab_id,
+                        active_profile = %self.active_profile_dir().display(),
+                        configured_profile = %self.profile_dir().display(),
+                        error = %err,
+                        "CEF DropFiles hit pre-CDP staging marker/dir error; re-verifying sandbox, restoring marker, and retrying once"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        res
+        Err("CEF DropFiles exhausted retry budget".to_string())
     }
 
     /// Sends a CDP call over the CEF engine socket and awaits its correlated response.
@@ -8598,6 +8813,8 @@ impl CefEngineHost {
                 return false;
             }
             guard.connect_generation = guard.connect_generation.wrapping_add(1);
+            guard.active_profile_dir = None;
+            guard.active_profile_temporary = false;
             let has_sock = std::env::var_os(ENV_ENGINE_SOCKET)
                 .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
                 .filter(|v| !v.is_empty())
@@ -8631,9 +8848,14 @@ impl CefEngineHost {
     pub fn shutdown(&self) {
         self.cancel_idle_shutdown();
         self.shutting_down.store(true, Ordering::Relaxed);
-        let (conn, profile_dir) = match self.inner.lock() {
-            Ok(mut g) => (g.conn.take(), Some(g.profile_dir.clone())),
-            Err(_) => (None, None),
+        let (conn, upload_profile_dirs) = match self.inner.lock() {
+            Ok(mut g) => {
+                let dirs = g.all_upload_profile_dirs();
+                g.active_profile_dir = None;
+                g.active_profile_temporary = false;
+                (g.conn.take(), dirs)
+            }
+            Err(_) => (None, Vec::new()),
         };
         if let Some(handle) = conn {
             let _ = handle.outbox.send(HostMsg::Shutdown);
@@ -8642,7 +8864,7 @@ impl CefEngineHost {
             }
             let _ = std::fs::remove_file(&handle.sock_path);
         }
-        if let Some(profile_dir) = profile_dir {
+        for profile_dir in upload_profile_dirs {
             remove_all_cef_uploads(&profile_dir);
         }
     }
@@ -8858,7 +9080,8 @@ fn spawn_engine_process(
     cmd.spawn()
 }
 
-/// Waits briefly if a previous CEF process is still releasing its profile singleton lock.
+/// Waits briefly if a previous CEF process is still releasing its Chromium singleton lock or
+/// `browser-engine`'s `engine.lock` (held through `CefRuntime::drop` cleanup after `cef::shutdown`).
 fn wait_profile_unlocked(profile_dir: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     #[cfg(unix)]
@@ -8866,17 +9089,17 @@ fn wait_profile_unlocked(profile_dir: &Path, timeout: Duration) {
         let lock = profile_dir.join("SingletonLock");
         while Instant::now() < deadline {
             let Ok(target) = std::fs::read_link(&lock) else {
-                return;
+                break;
             };
             let target_str = target.to_string_lossy();
             let holder_pid = target_str
                 .rsplit_once('-')
                 .and_then(|(_, pid_s)| pid_s.parse::<u32>().ok());
             match holder_pid {
-                Some(pid) if pid_alive(pid) => thread::sleep(Duration::from_millis(50)),
+                Some(pid) if pid_alive(pid) => thread::sleep(Duration::from_millis(25)),
                 _ => {
                     // Stale lock from a dead process; CEF cleans it or we can proceed immediately.
-                    return;
+                    break;
                 }
             }
         }
@@ -8886,13 +9109,25 @@ fn wait_profile_unlocked(profile_dir: &Path, timeout: Duration) {
         let lock = profile_dir.join("lockfile");
         while Instant::now() < deadline {
             if !lock.exists() {
-                return;
+                break;
             }
             if std::fs::OpenOptions::new().write(true).open(&lock).is_ok() {
-                return;
+                break;
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(25));
         }
+    }
+    // Also wait for `apps/browser-engine`'s `engine.lock` so a newly spawned sidecar does not
+    // race a dying sibling's `CefRuntime::drop()` and get demoted to `<profile>-throwaway/pid-*`.
+    let engine_lock = profile_dir.join("engine.lock");
+    while Instant::now() < deadline {
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(&engine_lock) else {
+            return;
+        };
+        if file.try_lock().is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -9219,19 +9454,111 @@ impl Drop for StagedCefUploads {
     }
 }
 
+fn throwaway_scratch_dir(profile_dir: &Path) -> PathBuf {
+    let name = profile_dir
+        .file_name()
+        .map_or_else(|| "browser-profile".to_owned(), |n| n.to_string_lossy().into_owned());
+    profile_dir.with_file_name(format!("{name}-throwaway"))
+}
+
+fn is_valid_regular_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+/// Resolves the authoritative active profile directory for a connected CEF engine process.
+///
+/// 1. When `reported_profile_dir` is provided by `EngineMsg::Ready` (engine rev >= 20), validates
+///    it is an existing regular non-symlink directory and (for host-spawned children) confines it
+///    to either `configured_profile_dir` or `<configured>-throwaway/<pid-*>`.
+/// 2. When `reported_profile_dir` is omitted (legacy engine rev <= 19 before upgrade), probes
+///    `<configured>-throwaway/pid-<engine_pid>` so throwaway fallback sessions still stage uploads
+///    into the exact directory verified by `apps/browser-engine/src/agent.rs`.
+fn resolve_engine_active_profile_dir(
+    configured_profile_dir: &Path,
+    reported_profile_dir: Option<&str>,
+    temporary_flag: bool,
+    engine_pid: u32,
+    is_spawned_child: bool,
+) -> (PathBuf, bool) {
+    let canon_configured = std::fs::canonicalize(configured_profile_dir)
+        .unwrap_or_else(|_| configured_profile_dir.to_path_buf());
+    if let Some(raw) = reported_profile_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let reported_path = PathBuf::from(raw);
+        if is_valid_regular_dir(&reported_path) {
+            let canon_reported =
+                std::fs::canonicalize(&reported_path).unwrap_or_else(|_| reported_path.clone());
+            let allowed = if is_spawned_child {
+                let scratch = throwaway_scratch_dir(configured_profile_dir);
+                let canon_scratch = std::fs::canonicalize(&scratch).unwrap_or(scratch);
+                canon_reported == canon_configured || canon_reported.starts_with(&canon_scratch)
+            } else {
+                true
+            };
+            if allowed {
+                let is_temp = temporary_flag || canon_reported != canon_configured;
+                return (reported_path, is_temp);
+            }
+            tracing::warn!(
+                configured = %configured_profile_dir.display(),
+                reported = %reported_path.display(),
+                engine_pid,
+                "Ignoring unexpected engine-reported profile_dir outside configured/throwaway roots"
+            );
+        }
+    }
+    if engine_pid > 0 {
+        let legacy_throwaway =
+            throwaway_scratch_dir(configured_profile_dir).join(format!("pid-{engine_pid}"));
+        if is_valid_regular_dir(&legacy_throwaway) {
+            return (legacy_throwaway, true);
+        }
+    }
+    (configured_profile_dir.to_path_buf(), temporary_flag)
+}
+
+/// Returns true if another live `browser-engine` process currently holds `profile_dir/engine.lock`.
+fn is_engine_profile_locked(profile_dir: &Path) -> bool {
+    let lock_path = profile_dir.join("engine.lock");
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(&lock_path) else {
+        return false;
+    };
+    file.try_lock().is_err()
+}
+
+/// Returns true when the CEF engine rejected an upload BEFORE invoking CDP/DOM because the
+/// staging root or `.opencode-page-uploads` ownership marker was missing (zero page side effects,
+/// safe for a single fail-closed re-verify + re-stage retry).
+fn is_recoverable_upload_staging_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("missing its ownership marker")
+        || lower.contains("tab upload staging directory does not exist")
+}
+
 fn remove_cef_tab_uploads(profile_dir: &Path, tab_id: u64) {
     let root = profile_dir.join(CEF_UPLOADS_DIR);
-    if std::fs::symlink_metadata(root.join(CEF_UPLOADS_MARKER))
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && std::fs::symlink_metadata(root.join(CEF_UPLOADS_MARKER))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     {
         let _ = std::fs::remove_dir_all(root.join(tab_id.to_string()));
     }
 }
 
 fn remove_all_cef_uploads(profile_dir: &Path) {
+    // Never delete the entire `opencode-page-uploads/` root (and its ownership marker) if a live
+    // engine process currently holds `engine.lock` on this profile directory.
+    if is_engine_profile_locked(profile_dir) {
+        return;
+    }
     let root = profile_dir.join(CEF_UPLOADS_DIR);
-    if std::fs::symlink_metadata(root.join(CEF_UPLOADS_MARKER))
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && std::fs::symlink_metadata(root.join(CEF_UPLOADS_MARKER))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     {
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -9341,6 +9668,52 @@ fn ensure_cef_private_dir(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_cef_uploads_marker(uploads_root: &Path) -> Result<(), String> {
+    let marker = uploads_root.join(CEF_UPLOADS_MARKER);
+    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("CEF uploads ownership marker is not a regular file.".to_owned());
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&marker)
+        {
+            Ok(mut f) => {
+                f.write_all(b"opencode-page-uploads\n")
+                    .map_err(|e| format!("failed to write CEF uploads ownership marker: {e}"))?;
+                f.flush()
+                    .map_err(|e| format!("failed to flush CEF uploads ownership marker: {e}"))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&marker)
+                    .map_err(|e| format!("CEF uploads ownership marker vanished: {e}"))?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err("CEF uploads ownership marker is not a regular file.".to_owned());
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to write CEF uploads ownership marker: {err}"
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&marker, b"opencode-page-uploads\n")
+            .map_err(|e| format!("failed to write CEF uploads ownership marker: {e}"))?;
+    }
+    Ok(())
+}
+
 fn stage_files_for_cef_tab(
     profile_dir: &Path,
     tab_id: u64,
@@ -9356,15 +9729,7 @@ fn stage_files_for_cef_tab(
     }
     let uploads_root = profile_dir.join(CEF_UPLOADS_DIR);
     ensure_cef_private_dir(&uploads_root, "CEF uploads root")?;
-    let marker = uploads_root.join(CEF_UPLOADS_MARKER);
-    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("CEF uploads ownership marker is not a regular file.".to_owned());
-        }
-    } else {
-        std::fs::write(&marker, b"opencode-page-uploads\n")
-            .map_err(|e| format!("failed to write CEF uploads ownership marker: {e}"))?;
-    }
+    ensure_cef_uploads_marker(&uploads_root)?;
     let tab_dir = uploads_root.join(tab_id.to_string());
     ensure_cef_private_dir(&tab_dir, "CEF tab uploads dir")?;
     prune_old_cef_tab_upload_batches(
@@ -10640,7 +11005,120 @@ mod download_path_tests {
                 .contains(&adopted_tid)
         );
     }
+
+    #[test]
+    fn test_resolve_engine_active_profile_dir_and_security_confinement() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let configured = tmp.path().join("browser-profile");
+        let scratch = throwaway_scratch_dir(&configured);
+        let throwaway_pid = scratch.join("pid-43210");
+        let outside_dir = tmp.path().join("unrelated-external-dir");
+        std::fs::create_dir_all(&configured).unwrap();
+        std::fs::create_dir_all(&throwaway_pid).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // 1. Spawned child reporting its throwaway dir is accepted and marked temporary.
+        let (resolved, is_temp) = resolve_engine_active_profile_dir(
+            &configured,
+            Some(throwaway_pid.to_str().unwrap()),
+            true,
+            43210,
+            true,
+        );
+        assert_eq!(resolved, throwaway_pid);
+        assert!(is_temp);
+
+        // 2. Spawned child reporting an out-of-bounds directory is rejected fail-closed!
+        let (fallback, _) = resolve_engine_active_profile_dir(
+            &configured,
+            Some(outside_dir.to_str().unwrap()),
+            false,
+            99999,
+            true,
+        );
+        assert_eq!(fallback, configured);
+
+        // 3. External socket (`is_spawned_child == false`) accepts valid external engine profile dir.
+        let (ext_dir, ext_temp) = resolve_engine_active_profile_dir(
+            &configured,
+            Some(outside_dir.to_str().unwrap()),
+            false,
+            99999,
+            false,
+        );
+        assert_eq!(ext_dir, outside_dir);
+        assert!(ext_temp);
+
+        // 4. Legacy rev <= 19 engine omitting `profile_dir` auto-detects `<profile>-throwaway/pid-<pid>`.
+        let (legacy_dir, legacy_temp) =
+            resolve_engine_active_profile_dir(&configured, None, false, 43210, true);
+        assert_eq!(legacy_dir, throwaway_pid);
+        assert!(legacy_temp);
+    }
+
+    #[test]
+    fn test_wait_profile_unlocked_waits_for_engine_lock_and_remove_all_respects_live_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let profile = tmp.path().join("browser-profile");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        // Stage a valid uploads root + ownership marker.
+        let uploads_root = profile.join(CEF_UPLOADS_DIR);
+        ensure_cef_private_dir(&uploads_root, "test uploads root").unwrap();
+        ensure_cef_uploads_marker(&uploads_root).unwrap();
+        let marker = uploads_root.join(CEF_UPLOADS_MARKER);
+        assert!(marker.is_file());
+
+        // Acquire `engine.lock` just like a live `browser-engine` process.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(profile.join("engine.lock"))
+            .unwrap();
+        lock_file.try_lock().expect("acquire engine.lock");
+        assert!(is_engine_profile_locked(&profile));
+
+        // `remove_all_cef_uploads` MUST NOT wipe `.opencode-page-uploads` while a live engine holds `engine.lock`.
+        remove_all_cef_uploads(&profile);
+        assert!(
+            marker.is_file(),
+            "remove_all_cef_uploads must not delete ownership marker while live engine holds engine.lock"
+        );
+
+        // `wait_profile_unlocked` waits until the sibling engine drops `engine.lock`.
+        let started = Instant::now();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(90));
+            drop(lock_file);
+        });
+        wait_profile_unlocked(&profile, Duration::from_millis(800));
+        let elapsed = started.elapsed();
+        releaser.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(70),
+            "wait_profile_unlocked returned too early ({elapsed:?}) before engine.lock released"
+        );
+        assert!(!is_engine_profile_locked(&profile));
+
+        // Once unlocked, `remove_all_cef_uploads` cleans up the owned staging root.
+        remove_all_cef_uploads(&profile);
+        assert!(!uploads_root.exists());
+    }
+
+    #[test]
+    fn test_is_recoverable_upload_staging_error_matches_only_pre_cdp_staging_errors() {
+        assert!(is_recoverable_upload_staging_error(
+            "Upload staging directory is missing its ownership marker."
+        ));
+        assert!(is_recoverable_upload_staging_error(
+            "Tab upload staging directory does not exist."
+        ));
+        assert!(!is_recoverable_upload_staging_error(
+            "Agent browser tools cannot upload files into extension pages."
+        ));
+        assert!(!is_recoverable_upload_staging_error(
+            "Staged upload file exceeds the 2048 MiB single-file limit."
+        ));
+    }
 }
-
-
-

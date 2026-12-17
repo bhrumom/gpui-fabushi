@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.68.6",
+    "date": "2026-12-17",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.6",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源彻底修复内置浏览器自动上传视频/文件时报错「上传暂存目录缺少归属标记」（`Upload staging directory is missing its ownership marker`）的问题（独立 CEF 156 升级至 `156.0.26.20` / `ENGINE_REVISION = 20`）：消除宿主 `CefEngineHost` 与引擎进程在临时回退目录（`<profile>-throwaway/pid-<pid>`）或外部侧车场景下的目录脑裂——引擎现在通过 `EngineMsg::Ready` 权威回传实际运行 `profile_dir` 与 `temporary_profile`（并兼容旧版 rev <= 19 引擎按 PID 自动探测临时目录），确保宿主始终将 `opencode-page-uploads` 与 `.opencode-page-uploads` 写入引擎实际校验的同一目录。",
+            "根除快速重启与冷启动竞争导致的误落临时配置目录及标记误删：宿主 `wait_profile_unlocked` 与引擎 `Profile::open()` 双向补齐 `engine.lock` 有界退避等待，不再因前一个引擎释放 `SingletonLock` 后尚未完成 `CefRuntime::drop()` 清理而被直接降级为临时配置；引擎改为在打印 `listening` 之前完成残留清理并初始化受保护的 `opencode-page-uploads/.opencode-page-uploads` 目录，彻底消除 `CefRuntime::initialize` 晚于宿主连接删掉已暂存文件的启动竞态；同时在宿主退出清理中增加 `engine.lock` 活锁保护，严禁误删存活引擎的归属标记。",
+            "增强上传链路自愈与安全边界：宿主发起 `upload_files_async` / `drop_files_async` 前会等待 `EngineMsg::Ready` 完成目录同步；若在进入 CDP/DOM 前仍遇到外部瞬态清除标记错误，会在严格重新校验沙盒与同源隔离后自动重建归属标记并重试一次；引擎侧 `verify_upload_paths` 进一步对 `opencode-page-uploads` 根目录、`.opencode-page-uploads` 标记与标签页目录强制 `symlink_metadata` 非符号链接校验。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated the root cause of built-in browser file/video uploads failing with \"Upload staging directory is missing its ownership marker\" (upgraded standalone CEF 156 to `156.0.26.20` / `ENGINE_REVISION = 20`): closed the split-brain between `CefEngineHost` and `apps/browser-engine` whenever `Profile::open()` falls back to a throwaway profile (`<profile>-throwaway/pid-<pid>`) or attaches to an external sidecar by advertising the engine's authoritative `profile_dir` and `temporary_profile` in `EngineMsg::Ready` (plus automatic `Ready.pid` throwaway detection for legacy rev <= 19 engines).",
+            "Fixed rapid-respawn lock races and startup cleanup races that previously triggered throwaway fallbacks or wiped freshly staged markers: both `CefEngineHost::wait_profile_unlocked` and `Profile::open()` now perform bounded waits on `engine.lock` in addition to `SingletonLock`/`lockfile`; `apps/browser-engine` now opens its profile, reaps crash leftovers, and initializes `opencode-page-uploads/.opencode-page-uploads` BEFORE printing `listening` instead of wiping inside `CefRuntime::initialize`; and `remove_all_cef_uploads` refuses to wipe the staging root while a live engine holds `engine.lock`.",
+            "Hardened upload execution and symlink boundaries: `upload_files_async` and `drop_files_async` now await `EngineStatus::Ready` before staging and perform a single fail-closed self-heal retry (re-verifying sandbox/origin containment and restoring `.opencode-page-uploads`) if a pre-CDP staging marker error ever occurs, while `agent::verify_upload_paths` enforces non-symlink `symlink_metadata` validation on the staging root, ownership marker, and tab directory."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.68.5",
     "date": "2026-12-16",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.5",

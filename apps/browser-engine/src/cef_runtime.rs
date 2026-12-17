@@ -149,8 +149,9 @@ impl CefRuntime {
         if let Some(global) = cef::request_context_get_global_context() {
             crate::preview::handler::ban_file_scheme(&global);
         }
-        // Reap any staged upload leftovers from a prior crashed engine process before tabs open.
-        crate::agent::remove_owned_uploads(&profile.root);
+        // Crash-leftover staged uploads were already reaped and the owned staging root initialized
+        // in `lib.rs` BEFORE `"listening\n"`, so `CefRuntime::initialize` must never delete
+        // `opencode-page-uploads` after the host socket has opened.
 
         Self {
             profile,
@@ -167,6 +168,7 @@ impl CefRuntime {
             profile: self.profile.root.clone(),
             lasting_profile: self.profile.lasting_root.clone(),
             isolated_base: self.profile.isolated_downloads_base.clone(),
+            temporary_profile: self.profile.temporary,
         }
     }
 }

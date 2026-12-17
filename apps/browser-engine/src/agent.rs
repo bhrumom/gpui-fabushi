@@ -26,16 +26,88 @@ const MAX_UPLOAD_FILES: usize = browser_policy::MAX_UPLOAD_FILES_PER_CALL;
 const MAX_UPLOAD_FILE_BYTES: u64 = browser_policy::MAX_BROWSER_DISK_UPLOAD_FILE_BYTES;
 const MAX_UPLOAD_BYTES: u64 = browser_policy::MAX_BROWSER_DISK_UPLOAD_TOTAL_BYTES;
 
+fn is_owned_uploads_root(root: &Path) -> bool {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return false;
+    }
+    let Ok(marker_meta) = std::fs::symlink_metadata(root.join(UPLOADS_MARKER)) else {
+        return false;
+    };
+    !marker_meta.file_type().is_symlink() && marker_meta.is_file()
+}
+
 pub fn remove_owned_uploads(profile_dir: &Path) {
     let root = profile_dir.join(UPLOADS_DIR);
-    if root.join(UPLOADS_MARKER).is_file() {
+    if is_owned_uploads_root(&root) {
         let _ = std::fs::remove_dir_all(root);
     }
 }
 
+/// Reaps any crash-leftover staged uploads under `profile_dir/opencode-page-uploads/` and
+/// immediately establishes the private owned staging root with its `.opencode-page-uploads`
+/// ownership marker BEFORE the engine prints `"listening\n"` and accepts host IPC.
+pub fn prepare_owned_uploads_root(profile_dir: &Path) -> Result<PathBuf, String> {
+    remove_owned_uploads(profile_dir);
+    let root = profile_dir.join(UPLOADS_DIR);
+    if let Ok(meta) = std::fs::symlink_metadata(&root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Upload staging root is not a regular directory.".into());
+        }
+        let has_entries = std::fs::read_dir(&root)
+            .map_err(|e| format!("Failed inspecting existing upload staging root: {e}"))?
+            .next()
+            .is_some();
+        if has_entries {
+            return Err(
+                "Refusing to adopt pre-existing non-empty upload staging directory without ownership marker."
+                    .into(),
+            );
+        }
+    } else {
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("Failed creating upload staging root: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed setting 0o700 permissions on upload staging root: {e}"))?;
+    }
+    let marker = root.join(UPLOADS_MARKER);
+    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Upload staging ownership marker is not a regular file.".into());
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&marker)
+                .map_err(|e| format!("Failed creating upload staging ownership marker: {e}"))?;
+            f.write_all(b"opencode-page-uploads\n")
+                .map_err(|e| format!("Failed writing upload staging ownership marker: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&marker, b"opencode-page-uploads\n")
+                .map_err(|e| format!("Failed writing upload staging ownership marker: {e}"))?;
+        }
+    }
+    Ok(root)
+}
+
 pub fn remove_tab_uploads(profile_dir: &Path, tab_id: u64) {
     let root = profile_dir.join(UPLOADS_DIR);
-    if root.join(UPLOADS_MARKER).is_file() {
+    if is_owned_uploads_root(&root) {
         let _ = std::fs::remove_dir_all(root.join(tab_id.to_string()));
     }
 }
@@ -215,12 +287,29 @@ fn verify_upload_paths(profile_dir: &Path, tab_id: u64, files: &[String]) -> Res
         return Err(format!("Expected 1..={MAX_UPLOAD_FILES} staged upload files."));
     }
     let uploads_root = profile_dir.join(UPLOADS_DIR);
-    if !uploads_root.join(UPLOADS_MARKER).is_file() {
-        return Err("Upload staging directory is missing its ownership marker.".into());
+    let root_meta = std::fs::symlink_metadata(&uploads_root)
+        .map_err(|_| "Upload staging directory is missing its ownership marker.".to_owned())?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("Upload staging directory is not a regular directory.".into());
     }
+    let marker_meta = std::fs::symlink_metadata(uploads_root.join(UPLOADS_MARKER))
+        .map_err(|_| "Upload staging directory is missing its ownership marker.".to_owned())?;
+    if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+        return Err("Upload staging ownership marker is not a regular file.".into());
+    }
+    let canonical_root = std::fs::canonicalize(&uploads_root)
+        .map_err(|_| "Could not canonicalize upload staging root.".to_owned())?;
     let tab_dir = uploads_root.join(tab_id.to_string());
+    let tab_meta = std::fs::symlink_metadata(&tab_dir)
+        .map_err(|_| "Tab upload staging directory does not exist.".to_owned())?;
+    if tab_meta.file_type().is_symlink() || !tab_meta.is_dir() {
+        return Err("Tab upload staging directory is not a regular directory.".into());
+    }
     let canonical_tab = std::fs::canonicalize(&tab_dir)
         .map_err(|_| "Tab upload staging directory does not exist.".to_owned())?;
+    if !canonical_tab.starts_with(&canonical_root) {
+        return Err("Tab upload staging directory escapes the confined staging root.".into());
+    }
     let mut total_bytes = 0u64;
     let mut out = Vec::with_capacity(files.len());
     for raw in files {
@@ -346,6 +435,21 @@ mod tests {
     }
 
     #[test]
+    fn prepare_owned_uploads_root_reaps_leftovers_and_creates_marker() {
+        let profile = TempProfileDir::new("prepare_root");
+        let stale = profile.tab_dir().join("stale.mp4");
+        std::fs::write(&stale, b"stale").expect("write stale file");
+
+        let root = prepare_owned_uploads_root(&profile.0).expect("prepare owned uploads root");
+        assert_eq!(root, profile.0.join(UPLOADS_DIR));
+        assert!(!stale.exists(), "stale upload files must be reaped");
+        assert!(
+            is_owned_uploads_root(&root),
+            "prepared uploads root must hold a regular non-symlink ownership marker"
+        );
+    }
+
+    #[test]
     fn verify_upload_paths_allows_large_nested_video_files_and_rejects_above_disk_limit() {
         let profile = TempProfileDir::new("size_limit");
         let slot_dir = profile.tab_dir().join("req552").join("0");
@@ -400,6 +504,19 @@ mod tests {
                 verify_upload_paths(&profile.0, 42, &[via_link.to_string_lossy().into_owned()])
                     .expect_err("symlink ancestor inside tab dir must be rejected");
             assert!(sym_err.contains("symlink"), "got: {sym_err}");
+
+            // Symlinked ownership marker must also be rejected fail-closed.
+            let marker_path = profile.0.join(UPLOADS_DIR).join(UPLOADS_MARKER);
+            let outside_marker = profile.0.join("decoy_marker");
+            std::fs::write(&outside_marker, b"decoy").expect("write decoy");
+            std::fs::remove_file(&marker_path).expect("remove real marker");
+            std::os::unix::fs::symlink(&outside_marker, &marker_path).expect("symlink marker");
+            let marker_err =
+                verify_upload_paths(&profile.0, 42, &[real_file.to_string_lossy().into_owned()])
+                    .expect_err("symlinked ownership marker must be rejected");
+            assert!(marker_err.contains("not a regular file"), "got: {marker_err}");
+            std::fs::remove_file(&marker_path).expect("remove symlink marker");
+            std::fs::write(&marker_path, b"ok\n").expect("restore marker");
         }
 
         let mut many = Vec::new();

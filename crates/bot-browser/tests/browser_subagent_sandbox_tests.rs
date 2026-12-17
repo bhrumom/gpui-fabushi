@@ -1036,6 +1036,8 @@ async fn cef_engine_sandbox_isolates_downloads_blocks_executables_and_routes_upl
                             x11_clipboard: false,
                             fingerprint_profiles: true,
                             host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
                         });
                     }
                     HostMsg::OpenTab {
@@ -2149,6 +2151,8 @@ async fn m2_m3_cef_late_bind_user_save_stale_doc_race_and_atomic_staging_rollbac
                             x11_clipboard: false,
                             fingerprint_profiles: true,
                             host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
@@ -3935,6 +3939,8 @@ async fn cef_upload_retains_staged_file_preserves_filename_allows_large_disk_vid
                             x11_clipboard: false,
                             fingerprint_profiles: true,
                             host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
@@ -4120,5 +4126,452 @@ async fn cef_upload_retains_staged_file_preserves_filename_allows_large_disk_vid
 
     host.shutdown();
     let _ = server_thread.join();
+}
+
+/// End-to-end regression test for the root cause of "Upload staging directory is missing its
+/// ownership marker" (「上传暂存目录缺少归属标记」):
+/// 1. When the CEF engine falls back to a throwaway profile (`<profile>-throwaway/pid-<pid>`)
+///    and advertises `profile_dir` + `temporary_profile: true` in `EngineMsg::Ready`, `CefEngineHost`
+///    MUST route staged uploads into that throwaway directory (not the lasting `profile_dir`),
+///    and clean them up there on `close_tab`.
+/// 2. When a legacy engine (rev <= 19) omits `profile_dir` in `EngineMsg::Ready` while running on
+///    `<profile>-throwaway/pid-<pid>`, `CefEngineHost` MUST auto-detect the throwaway directory
+///    via `Ready.pid` and stage uploads there cleanly.
+/// 3. If `.opencode-page-uploads` is transiently deleted externally right before an upload RPC,
+///    both `upload_files_async` and `drop_files_async` MUST fail-closed re-verify the sandbox,
+///    restore the ownership marker, re-stage, and succeed on a single automatic retry.
+#[cfg(unix)]
+#[tokio::test]
+async fn cef_upload_succeeds_across_throwaway_profiles_legacy_engines_and_marker_self_heal() {
+    use bot_browser::engine::{
+        CefEngineHost, CursorKind, EngineMsg, HostMsg, OpenTabOptions, TabSnapshot,
+    };
+    use parking_lot::Mutex as SyncMutex;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn verify_engine_side_staging(
+        engine_profile_dir: &Path,
+        tab_id: u64,
+        files: &[String],
+    ) -> Result<(), String> {
+        let uploads_root = engine_profile_dir.join("opencode-page-uploads");
+        let marker = uploads_root.join(".opencode-page-uploads");
+        let meta = std::fs::symlink_metadata(&marker)
+            .map_err(|_| "Upload staging directory is missing its ownership marker.".to_owned())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Upload staging ownership marker is not a regular file.".to_owned());
+        }
+        let tab_dir = uploads_root.join(tab_id.to_string());
+        let canon_tab = std::fs::canonicalize(&tab_dir)
+            .map_err(|_| "Tab upload staging directory does not exist.".to_owned())?;
+        for raw in files {
+            let p = Path::new(raw);
+            let canon = std::fs::canonicalize(p)
+                .map_err(|_| "Staged upload file does not exist.".to_owned())?;
+            if !canon.starts_with(&canon_tab) {
+                return Err("Upload file path escapes the tab's confined staging directory.".into());
+            }
+        }
+        Ok(())
+    }
+
+    // --- Case 1: Throwaway profile advertised explicitly in `EngineMsg::Ready` (rev >= 20)
+    //             + transient missing-marker self-heal on both `UploadFiles` and `DropFiles`.
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let lasting_profile = data_dir.join("browser-profile");
+        let throwaway_pid = 54321u32;
+        let throwaway_profile = data_dir
+            .join("browser-profile-throwaway")
+            .join(format!("pid-{throwaway_pid}"));
+        std::fs::create_dir_all(&lasting_profile).unwrap();
+        std::fs::create_dir_all(&throwaway_profile).unwrap();
+
+        let sock_path = tmp.path().join("throwaway_rev20.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind throwaway rev20 sock");
+        let engine_profile = throwaway_profile.clone();
+        let upload_attempts = Arc::new(AtomicUsize::new(0));
+        let drop_attempts = Arc::new(AtomicUsize::new(0));
+        let captured_paths = Arc::new(SyncMutex::new(Vec::<String>::new()));
+
+        let up_attempts_srv = Arc::clone(&upload_attempts);
+        let drop_attempts_srv = Arc::clone(&drop_attempts);
+        let captured_srv = Arc::clone(&captured_paths);
+        let server_thread = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut send_engine = |msg: EngineMsg| {
+                let mut line = serde_json::to_string(&msg).unwrap();
+                line.push('\n');
+                let _ = writer.write_all(line.as_bytes());
+                let _ = writer.flush();
+            };
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                match msg {
+                    HostMsg::Hello { .. } => {
+                        send_engine(EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: throwaway_pid,
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: false,
+                            permission_sync: false,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: true,
+                            passkeys: false,
+                            trace_isolation: false,
+                            menu_extras: false,
+                            tab_lifecycle: true,
+                            tab_hibernation: false,
+                            host_clipboard: false,
+                            x11_clipboard: false,
+                            fingerprint_profiles: true,
+                            host_file_dialogs: true,
+                            profile_dir: Some(engine_profile.to_string_lossy().into_owned()),
+                            temporary_profile: true,
+                        });
+                    }
+                    HostMsg::OpenTab { tab_id, url, .. } => {
+                        send_engine(EngineMsg::TabUpdate {
+                            tab: TabSnapshot {
+                                tab_id,
+                                url,
+                                title: "WeChat MP".into(),
+                                loading: false,
+                                can_go_back: false,
+                                can_go_forward: false,
+                                zoom: 1.0,
+                                cursor: CursorKind::Default,
+                                load_error: None,
+                                favicon: None,
+                                context: Default::default(),
+                                preview: None,
+                                agent_driven: true,
+                                document: 1,
+                                audible: false,
+                            },
+                        });
+                    }
+                    HostMsg::UploadFiles {
+                        tab_id,
+                        request_id,
+                        files,
+                        ..
+                    } => {
+                        let n = up_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // Simulate transient external deletion of the ownership marker on attempt 0.
+                            let _ = std::fs::remove_file(
+                                engine_profile
+                                    .join("opencode-page-uploads")
+                                    .join(".opencode-page-uploads"),
+                            );
+                        }
+                        match verify_engine_side_staging(&engine_profile, tab_id, &files) {
+                            Ok(()) => {
+                                captured_srv.lock().extend(files);
+                                send_engine(EngineMsg::CdpResponse {
+                                    tab_id,
+                                    request_id,
+                                    ok: true,
+                                    result: json!({}),
+                                });
+                            }
+                            Err(msg) => {
+                                send_engine(EngineMsg::CdpResponse {
+                                    tab_id,
+                                    request_id,
+                                    ok: false,
+                                    result: json!({ "message": msg }),
+                                });
+                            }
+                        }
+                    }
+                    HostMsg::DropFiles {
+                        tab_id,
+                        request_id,
+                        files,
+                        ..
+                    } => {
+                        let n = drop_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let _ = std::fs::remove_file(
+                                engine_profile
+                                    .join("opencode-page-uploads")
+                                    .join(".opencode-page-uploads"),
+                            );
+                        }
+                        match verify_engine_side_staging(&engine_profile, tab_id, &files) {
+                            Ok(()) => {
+                                captured_srv.lock().extend(files);
+                                send_engine(EngineMsg::CdpResponse {
+                                    tab_id,
+                                    request_id,
+                                    ok: true,
+                                    result: json!({}),
+                                });
+                            }
+                            Err(msg) => {
+                                send_engine(EngineMsg::CdpResponse {
+                                    tab_id,
+                                    request_id,
+                                    ok: false,
+                                    result: json!({ "message": msg }),
+                                });
+                            }
+                        }
+                    }
+                    HostMsg::Shutdown => break,
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let host = CefEngineHost::new(&data_dir);
+        host.connect_to_existing_socket(&sock_path)
+            .expect("connect to throwaway rev20 mock engine");
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !host.is_temporary_profile() && std::time::Instant::now() < ready_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(host.is_temporary_profile());
+        assert_eq!(host.active_profile_dir(), throwaway_profile);
+
+        let sandbox = Arc::new(
+            SessionSandbox::new(tmp.path(), "throwaway-upload-test").unwrap(),
+        );
+        let tab_id = host.open_tab_with_options(
+            "https://mp.weixin.qq.com/cgi-bin/appmsg",
+            OpenTabOptions::default().with_agent_driven(true),
+        );
+        host.bind_tab_sandbox(tab_id, Arc::clone(&sandbox));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while host.tab(tab_id).map(|t| t.document).unwrap_or(0) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let src_video = tmp.path().join("what_is_karma.mp4");
+        std::fs::write(&src_video, b"MP4-TEST-PAYLOAD").unwrap();
+        let staged = sandbox.stage_upload_from_path(&src_video, None).unwrap();
+
+        // UploadFiles MUST succeed on automatic retry after restoring `.opencode-page-uploads`
+        // inside `throwaway_profile` (NOT `lasting_profile`).
+        host.upload_files_async(tab_id, 10, std::slice::from_ref(&staged), None, None)
+            .await
+            .expect("upload_files_async on throwaway profile with marker self-heal must succeed");
+        assert_eq!(upload_attempts.load(Ordering::SeqCst), 2);
+
+        // DropFiles MUST also self-heal once and succeed inside `throwaway_profile`.
+        host.drop_files_async(tab_id, 120.0, 240.0, std::slice::from_ref(&staged))
+            .await
+            .expect("drop_files_async on throwaway profile with marker self-heal must succeed");
+        assert_eq!(drop_attempts.load(Ordering::SeqCst), 2);
+
+        let canon_throwaway = std::fs::canonicalize(&throwaway_profile).unwrap();
+        let paths = captured_paths.lock().clone();
+        assert_eq!(paths.len(), 2);
+        for p in &paths {
+            assert!(
+                Path::new(p).starts_with(&canon_throwaway),
+                "staged file {p} must live inside throwaway profile {}",
+                canon_throwaway.display()
+            );
+            assert!(Path::new(p).is_file());
+        }
+        assert!(
+            !lasting_profile.join("opencode-page-uploads").exists(),
+            "host must not stage into stale lasting profile when engine is on throwaway profile"
+        );
+
+        // Closing the tab cleans staged files inside `throwaway_profile`.
+        host.close_tab(tab_id);
+        for p in &paths {
+            assert!(
+                !Path::new(p).exists(),
+                "close_tab must clean staged upload {p} in throwaway profile"
+            );
+        }
+
+        host.shutdown();
+        let _ = server_thread.join();
+    }
+
+    // --- Case 2: Legacy engine (rev <= 19) omitting `profile_dir` while running on throwaway profile.
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let lasting_profile = data_dir.join("browser-profile");
+        let legacy_pid = 65432u32;
+        let throwaway_profile = data_dir
+            .join("browser-profile-throwaway")
+            .join(format!("pid-{legacy_pid}"));
+        std::fs::create_dir_all(&lasting_profile).unwrap();
+        std::fs::create_dir_all(&throwaway_profile).unwrap();
+
+        let sock_path = tmp.path().join("throwaway_legacy19.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind legacy throwaway sock");
+        let engine_profile = throwaway_profile.clone();
+        let server_thread = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut send_engine = |msg: EngineMsg| {
+                let mut line = serde_json::to_string(&msg).unwrap();
+                line.push('\n');
+                let _ = writer.write_all(line.as_bytes());
+                let _ = writer.flush();
+            };
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                match msg {
+                    HostMsg::Hello { .. } => {
+                        // Legacy rev <= 19 Ready message: `profile_dir: None`, `temporary_profile: false`.
+                        send_engine(EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: legacy_pid,
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: false,
+                            permission_sync: false,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: true,
+                            passkeys: false,
+                            trace_isolation: false,
+                            menu_extras: false,
+                            tab_lifecycle: true,
+                            tab_hibernation: false,
+                            host_clipboard: false,
+                            x11_clipboard: false,
+                            fingerprint_profiles: true,
+                            host_file_dialogs: true,
+                            profile_dir: None,
+                            temporary_profile: false,
+                        });
+                    }
+                    HostMsg::OpenTab { tab_id, url, .. } => {
+                        send_engine(EngineMsg::TabUpdate {
+                            tab: TabSnapshot {
+                                tab_id,
+                                url,
+                                title: "WeChat MP".into(),
+                                loading: false,
+                                can_go_back: false,
+                                can_go_forward: false,
+                                zoom: 1.0,
+                                cursor: CursorKind::Default,
+                                load_error: None,
+                                favicon: None,
+                                context: Default::default(),
+                                preview: None,
+                                agent_driven: true,
+                                document: 1,
+                                audible: false,
+                            },
+                        });
+                    }
+                    HostMsg::UploadFiles {
+                        tab_id,
+                        request_id,
+                        files,
+                        ..
+                    } => match verify_engine_side_staging(&engine_profile, tab_id, &files) {
+                        Ok(()) => send_engine(EngineMsg::CdpResponse {
+                            tab_id,
+                            request_id,
+                            ok: true,
+                            result: json!({}),
+                        }),
+                        Err(msg) => send_engine(EngineMsg::CdpResponse {
+                            tab_id,
+                            request_id,
+                            ok: false,
+                            result: json!({ "message": msg }),
+                        }),
+                    },
+                    HostMsg::Shutdown => break,
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let host = CefEngineHost::new(&data_dir);
+        host.connect_to_existing_socket(&sock_path)
+            .expect("connect to legacy throwaway mock engine");
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !host.is_temporary_profile() && std::time::Instant::now() < ready_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(host.is_temporary_profile());
+        assert_eq!(host.active_profile_dir(), throwaway_profile);
+
+        let sandbox = Arc::new(
+            SessionSandbox::new(tmp.path(), "legacy-throwaway-upload-test").unwrap(),
+        );
+        let tab_id = host.open_tab_with_options(
+            "https://mp.weixin.qq.com/cgi-bin/appmsg",
+            OpenTabOptions::default().with_agent_driven(true),
+        );
+        host.bind_tab_sandbox(tab_id, Arc::clone(&sandbox));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while host.tab(tab_id).map(|t| t.document).unwrap_or(0) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let src_video = tmp.path().join("what_is_karma.mp4");
+        std::fs::write(&src_video, b"MP4-LEGACY-TEST").unwrap();
+        let staged = sandbox.stage_upload_from_path(&src_video, None).unwrap();
+        host.upload_files_async(tab_id, 10, std::slice::from_ref(&staged), None, None)
+            .await
+            .expect("upload_files_async against legacy rev<=19 throwaway engine must succeed");
+
+        host.shutdown();
+        let _ = server_thread.join();
+    }
 }
 

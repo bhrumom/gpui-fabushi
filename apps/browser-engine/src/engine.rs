@@ -123,6 +123,8 @@ pub struct EngineManager {
     downloads: Arc<crate::downloads::Downloads>,
     /// Engine profile directory holding `opencode-page-downloads` and `opencode-page-uploads`.
     profile_dir: std::path::PathBuf,
+    /// True when the engine fell back to an ephemeral `<profile>-throwaway/pid-<pid>` profile.
+    temporary_profile: bool,
     /// Shared prompt-handling toggle (`Hello.prompts`) and monotonic ID counter.
     prompt_shared: crate::prompts::PromptShared,
     /// Tracks persistent `"Always"` and per-tab `"Allow this time"` site permissions.
@@ -223,6 +225,7 @@ impl EngineManager {
             home: crate::profile::home_dir(),
             downloads: downloads_mgr,
             profile_dir: downloads.profile.clone(),
+            temporary_profile: downloads.temporary_profile,
             prompt_shared,
             permissions,
             previews,
@@ -338,6 +341,8 @@ impl EngineManager {
                     daily_driver: true,
                     fingerprint_profiles: true,
                     host_file_dialogs: true,
+                    profile_dir: Some(self.profile_dir.to_string_lossy().into_owned()),
+                    temporary_profile: self.temporary_profile,
                 });
                 for (&tab_id, t) in &self.tabs {
                     t.menu.cancel_all();

@@ -9,6 +9,13 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Bounded wait when acquiring `engine.lock` on the lasting profile so a newly spawned sidecar
+/// waits for a gracefully exiting sibling engine's `CefRuntime::drop` cleanup instead of
+/// prematurely falling back to a throwaway profile.
+const PROFILE_LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(1200);
+const PROFILE_LOCK_RETRY_STEP: Duration = Duration::from_millis(25);
 
 pub struct Profile {
     /// CEF's `root_cache_path`.
@@ -31,7 +38,16 @@ impl Profile {
         let isolated_downloads_base = isolated_downloads_dir(&lasting_root);
         #[cfg(target_os = "macos")]
         let decision = crate::mac_app::decide_cookie_key();
-        let lasting = acquire_lock(&lasting_root);
+        let lasting = match acquire_lock_with_retry(&lasting_root, PROFILE_LOCK_RETRY_TIMEOUT) {
+            Some(lock) => Some(lock),
+            None => {
+                eprintln!(
+                    "engine-profile: lasting profile '{}' is locked by another live engine; this run uses a throwaway profile",
+                    lasting_root.display()
+                );
+                None
+            }
+        };
         #[cfg(target_os = "macos")]
         let lasting = lasting.filter(|_| match lasting_key_check(&lasting_root, &decision) {
             Ok(()) => true,
@@ -234,6 +250,13 @@ pub fn home_dir() -> Option<String> {
 
 /// An exclusive lock on `root`, held until the returned file closes (the process exits).
 pub(crate) fn acquire_lock(root: &Path) -> Option<File> {
+    acquire_lock_with_retry(root, Duration::ZERO)
+}
+
+/// Acquires an exclusive lock on `root/engine.lock`, retrying up to `timeout` in short steps so
+/// a restarting engine waits for a gracefully exiting sibling engine's `CefRuntime::drop` cleanup
+/// instead of prematurely falling back to a throwaway profile.
+pub(crate) fn acquire_lock_with_retry(root: &Path, timeout: Duration) -> Option<File> {
     std::fs::create_dir_all(root).ok()?;
     #[cfg(unix)]
     {
@@ -241,8 +264,26 @@ pub(crate) fn acquire_lock(root: &Path) -> Option<File> {
         let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
     }
     // Not truncated: on Windows another engine's lock covers the file.
-    let file = File::options().create(true).truncate(false).write(true).open(root.join("engine.lock")).ok()?;
-    file.try_lock().is_ok().then_some(file)
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("engine.lock"))
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if file.try_lock().is_ok() {
+            return Some(file);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::cmp::min(
+            PROFILE_LOCK_RETRY_STEP,
+            deadline.saturating_duration_since(now),
+        ));
+    }
 }
 
 /// Throwaway profiles left by engines that crashed before deleting their own.
@@ -290,5 +331,32 @@ mod tests {
             "expected legacy read-only profile path, got {legacy_s}"
         );
         assert_ne!(fabushi, legacy);
+    }
+
+    #[test]
+    fn acquire_lock_with_retry_waits_for_releasing_sibling_and_times_out_when_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "fabushi_profile_lock_retry_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let held = acquire_lock(&dir).expect("initial lock must succeed");
+
+        // Zero-timeout retry fails immediately while held.
+        assert!(acquire_lock_with_retry(&dir, Duration::from_millis(40)).is_none());
+
+        // Dropping the lock on a background thread after 80ms allows retry to acquire it cleanly.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(held);
+        });
+        let acquired = acquire_lock_with_retry(&dir, Duration::from_millis(600));
+        releaser.join().expect("join releaser");
+        assert!(
+            acquired.is_some(),
+            "acquire_lock_with_retry must succeed once exiting sibling drops engine.lock"
+        );
+        drop(acquired);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

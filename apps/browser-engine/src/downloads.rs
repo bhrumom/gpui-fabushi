@@ -64,6 +64,7 @@ pub struct DownloadRoots {
     pub profile: PathBuf,
     pub lasting_profile: PathBuf,
     pub isolated_base: PathBuf,
+    pub temporary_profile: bool,
 }
 
 struct IsolatedStore {
@@ -1063,6 +1064,7 @@ mod tests {
             profile: base.join("profile"),
             lasting_profile: base.join("profile"),
             isolated_base: base.join("isolated"),
+            temporary_profile: false,
         })
     }
 

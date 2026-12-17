@@ -270,8 +270,22 @@ function createMockElement(tag, counters, id = '') {
       attrs.set(k, String(v));
     },
     getAttribute(k) { return attrs.get(k) || null; },
-    addEventListener() {},
-    removeEventListener() {},
+    _listeners: new Map(),
+    addEventListener(type, fn) {
+      if (!el._listeners.has(type)) el._listeners.set(type, []);
+      el._listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = el._listeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    trigger(type, ev = {}) {
+      const arr = el._listeners.get(type) || [];
+      for (const fn of arr) fn(Object.assign({ target: el, preventDefault() {}, stopPropagation() {} }, ev));
+    },
+    querySelectorAll() { return []; },
     append(...nodes) {
       for (const n of nodes) {
         if (n && typeof n === 'object') {
@@ -1299,8 +1313,8 @@ async function runFullFileDeliveryAndIntegrityChecks() {
 
   tab.hook.configureBroadcast({
     speed_preset: 'custom',
+    speed_limit_kbps: 0,
     global_concurrency: 2,
-    country_dwell_ms: 0,
     sustain_bursts: 0,
     wheel_rounds_per_burst: 2,
     wheel_interval_ms: 200,
@@ -1394,7 +1408,7 @@ async function runLegacyFallbackAndLoopbackCapChecks() {
     visible: true, focused: true, windowActive: true, occluded: false, powerMode: 'active',
   }, legacyBridge);
   tab1.hook.configureBroadcast({
-    speed_preset: 'custom', global_concurrency: 2, country_dwell_ms: 0, sustain_bursts: 0,
+    speed_preset: 'custom', speed_limit_kbps: 0, global_concurrency: 2, sustain_bursts: 0,
     wheel_rounds_per_burst: 1, wheel_interval_ms: 400,
   });
   const p1 = tab1.hook.startRealBroadcast({
@@ -1465,6 +1479,187 @@ async function runLegacyFallbackAndLoopbackCapChecks() {
 }
 
 // ---------------------------------------------------------------------------
+// 10. Scenario G: Bandwidth Speed Tiers, Token-Bucket Pacer, Zero Dwell & Free Speed UI
+// ---------------------------------------------------------------------------
+async function runBandwidthTierAndFreeSpeedChecks() {
+  const clock = new VirtualClock();
+  const bridge = createHostBridgeSimulator();
+  const tab = await bootTabInstance(clock, {
+    visible: true, focused: true, windowActive: true, occluded: false, powerMode: 'active',
+  }, bridge);
+
+  // G1: Verify all 4 speed-based preset tiers and their default parameters
+  const expectedTiers = [
+    ['gentle', 256, 1, 0, 2, 900, 1400, 5],
+    ['balanced', 2048, 4, 0, 4, 450, 800, 2],
+    ['swift', 10240, 8, 0, 8, 220, 420, 1],
+    ['turbo', 0, 16, 0, 16, 100, 220, 0],
+  ];
+  for (const [id, kbps, conc, sust, wRounds, wInt, fInt, lInt] of expectedTiers) {
+    await tab.hook.configureBroadcast({ speed_preset: id });
+    const cfg = tab.hook.getBroadcastConfig();
+    assert.equal(cfg.speed_preset, id);
+    assert.equal(cfg.speed_limit_kbps, kbps, `tier ${id} speed_limit_kbps mismatch`);
+    assert.equal(cfg.global_concurrency, conc, `tier ${id} global_concurrency mismatch`);
+    assert.equal(cfg.sustain_bursts, sust, `tier ${id} sustain_bursts mismatch`);
+    assert.equal(cfg.wheel_rounds_per_burst, wRounds, `tier ${id} wheel_rounds_per_burst mismatch`);
+    assert.equal(cfg.wheel_interval_ms, wInt, `tier ${id} wheel_interval_ms mismatch`);
+    assert.equal(cfg.field_interval_ms, fInt, `tier ${id} field_interval_ms mismatch`);
+    assert.equal(cfg.loop_interval_secs, lInt, `tier ${id} loop_interval_secs mismatch`);
+    assert.equal(cfg.country_dwell_ms, undefined, 'normalized config must not carry legacy country_dwell_ms');
+  }
+
+  // G2: Legacy persisted dwell-based config migrates cleanly to new speed tier
+  const migratedGentle = tab.hook.normalizeBroadcastConfig({
+    speed_preset: 'gentle',
+    country_dwell_ms: 2200,
+    global_concurrency: 1,
+    sustain_bursts: 3,
+    loop_interval_secs: 9,
+  });
+  assert.equal(migratedGentle.speed_preset, 'gentle');
+  assert.equal(migratedGentle.speed_limit_kbps, 256);
+  assert.equal(migratedGentle.sustain_bursts, 0);
+  assert.equal(migratedGentle.loop_interval_secs, 9);
+
+  // G3: Zero artificial per-country dwell on tiny payloads!
+  // 10 countries x 4 KiB = 40 KiB at gentle (256 KB/s) -> must finish in < 300ms (NOT 10 x 2.2s = 22s!)
+  await tab.hook.configureBroadcast({ speed_preset: 'gentle' });
+  const tinyCodes = TARGETS_249.slice(0, 10).map(t => t.code);
+  let tinyFinishedAt = 0;
+  const tTinyStart = clock.perfMs;
+  const tinyP = tab.hook.startRealBroadcast({
+    title: '心经',
+    contentKind: '佛典经文',
+    bytes: new Uint8Array(Buffer.alloc(4096, 0x51)),
+    targetCountries: tinyCodes,
+    localLoopback: false,
+    fieldEnergy: false,
+    looping: false,
+  }).then(r => {
+    tinyFinishedAt = clock.perfMs;
+    return r;
+  });
+  await clock.advance(500);
+  const tinyRes = await tinyP;
+  const tinyElapsedMs = tinyFinishedAt - tTinyStart;
+  assert.equal(tinyRes.ok, true, 'tiny gentle broadcast must complete quickly with zero dwell');
+  assert.equal(tinyRes.delivered_countries_count, 10);
+  assert.ok(tinyElapsedMs <= 300, `10 countries x 4 KiB at 256 KB/s must finish without dwell sleep, took ${tinyElapsedMs}ms`);
+
+  // G4: Strict byte-rate pacing on larger payload (4 countries x 512 KiB = 2 MiB at 512 KB/s -> ~4.0s)
+  await tab.hook.configureBroadcast({ speed_limit_kbps: 512, global_concurrency: 4 });
+  const fourCodes = TARGETS_249.slice(0, 4).map(t => t.code);
+  const bigBuf = new Uint8Array(Buffer.alloc(512 * 1024, 0x52)); // 512 KiB (> 256 KiB small threshold)
+  let pacedFinishedAt = 0;
+  const tPacedStart = clock.perfMs;
+  const pacedP = tab.hook.startRealBroadcast({
+    title: 'pacing-2mb.bin',
+    contentKind: '本机文件',
+    bytes: bigBuf,
+    targetCountries: fourCodes,
+    localLoopback: false,
+    fieldEnergy: false,
+    looping: false,
+  }).then(r => {
+    pacedFinishedAt = clock.perfMs;
+    return r;
+  });
+  // After 1.5s, 512 KB/s can have sent at most ~0.9 MiB -> MUST NOT be finished yet!
+  await clock.advance(1_500);
+  assert.equal(pacedFinishedAt, 0, '2 MiB at 512 KB/s must still be actively paced after 1.5s');
+  // Advance to 4.5s -> should finish around 3.5s..4.25s!
+  await clock.advance(3_500);
+  const pacedRes = await pacedP;
+  const pacedDurationMs = pacedFinishedAt - tPacedStart;
+  assert.equal(pacedRes.ok, true, 'paced 2 MiB broadcast must complete cleanly');
+  assert.equal(pacedRes.delivered_countries_count, 4);
+  assert.ok(
+    pacedDurationMs >= 3_200 && pacedDurationMs <= 4_400,
+    `2 MiB at 512 KB/s expected ~3.75-4.0s, got ${pacedDurationMs}ms`,
+  );
+
+  // G5: Live hot speed-up mid-broadcast (start at 64 KB/s, switch to turbo不限速 at 500ms -> finishes immediately!)
+  await tab.hook.configureBroadcast({ speed_limit_kbps: 64, global_concurrency: 2 });
+  let hotFinishedAt = 0;
+  const tHotStart = clock.perfMs;
+  const hotP = tab.hook.startRealBroadcast({
+    title: 'hot-switch.bin',
+    contentKind: '本机文件',
+    bytes: bigBuf,
+    targetCountries: fourCodes,
+    localLoopback: false,
+    fieldEnergy: false,
+    looping: false,
+  }).then(r => {
+    hotFinishedAt = clock.perfMs;
+    return r;
+  });
+  await clock.advance(500);
+  assert.equal(hotFinishedAt, 0, '2 MiB at 64 KB/s must not finish in 500ms');
+  // Hot-switch to turbo (unlimited)!
+  await tab.hook.configureBroadcast({ speed_preset: 'turbo' });
+  await clock.advance(300);
+  const hotRes = await hotP;
+  const hotDurationMs = hotFinishedAt - tHotStart;
+  assert.equal(hotRes.ok, true, 'hot-switched broadcast must succeed');
+  assert.equal(hotRes.delivered_countries_count, 4);
+  assert.ok(hotDurationMs <= 900, `hot-switching 64 KB/s -> turbo must wake pacer immediately, took ${hotDurationMs}ms`);
+
+  // G6: Free speed UI sheet DOM verification (slider + numeric input + KB/s & MB/s + 不限速, NO dwell slider!)
+  tab.hook.openBroadcastSettingsSheet(true);
+  await clock.advance(20);
+  const speedSlider = tab.counters.byId.get('cfg-inp-speed_limit_kbps');
+  const speedNum = tab.counters.byId.get('cfg-num-speed');
+  const kbBtn = tab.counters.byId.get('cfg-unit-kb');
+  const mbBtn = tab.counters.byId.get('cfg-unit-mb');
+  const unlimBtn = tab.counters.byId.get('cfg-speed-unlimited');
+  const dwellSlider = tab.counters.byId.get('cfg-inp-country_dwell_ms');
+  assert.ok(speedSlider, 'settings sheet must render speed_limit_kbps slider');
+  assert.ok(speedNum, 'settings sheet must render free numeric speed input');
+  assert.ok(kbBtn && mbBtn, 'settings sheet must render KB/s and MB/s unit buttons');
+  assert.ok(unlimBtn, 'settings sheet must render 不限速 toggle button');
+  assert.equal(dwellSlider, undefined, 'settings sheet must NOT render removed country_dwell_ms slider');
+
+  // Simulate dragging speed slider to index 6 (256 KB/s)
+  speedSlider.value = '6';
+  speedSlider.trigger('change');
+  assert.equal(tab.hook.getBroadcastConfig().speed_limit_kbps, 256, 'slider index 6 must set 256 KB/s');
+  assert.equal(speedNum.value, '256');
+
+  // Simulate user freely typing 3.5 MB/s into the numeric input!
+  mbBtn.trigger('click');
+  speedNum.value = '3.5';
+  speedNum.trigger('change');
+  const afterFree = tab.hook.getBroadcastConfig();
+  assert.equal(afterFree.speed_preset, 'custom');
+  assert.equal(afterFree.speed_limit_kbps, 3584, '3.5 MB/s must map to exact 3584 KB/s');
+  assert.equal(tab.counters.byId.get('cfg-val-speed_limit_kbps').textContent, '3.5 MB/s');
+
+  // Switch unit to KB/s -> numeric input converts to 3584 without changing speed_limit_kbps
+  kbBtn.trigger('click');
+  assert.equal(speedNum.value, '3584');
+
+  // Toggle 不限速 button on, then off -> restores 3584 KB/s!
+  unlimBtn.trigger('click');
+  assert.equal(tab.hook.getBroadcastConfig().speed_limit_kbps, 0);
+  assert.equal(tab.counters.byId.get('cfg-val-speed_limit_kbps').textContent, '不限速（全速）');
+  unlimBtn.trigger('click');
+  assert.equal(tab.hook.getBroadcastConfig().speed_limit_kbps, 3584);
+
+  tab.hook.openBroadcastSettingsSheet(false);
+
+  return {
+    tiersVerified: expectedTiers.length,
+    legacyMigratedSpeedKbps: migratedGentle.speed_limit_kbps,
+    tinyGentleNoDwellMs: tinyElapsedMs,
+    paced2MiBAt512KBpsMs: pacedDurationMs,
+    hotSwitchFinishMs: hotDurationMs,
+    freeCustomSpeedKbps: afterFree.speed_limit_kbps,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Run all benchmarks
 // ---------------------------------------------------------------------------
 const dual = await runDualTabBenchmark();
@@ -1473,6 +1668,7 @@ const resilience = await runResilienceChecks();
 const webmcpBoot = await runWebMcpBootAndToolRegression();
 const fullFileIntegrity = await runFullFileDeliveryAndIntegrityChecks();
 const legacyAndCap = await runLegacyFallbackAndLoopbackCapChecks();
+const bandwidthTiers = await runBandwidthTierAndFreeSpeedChecks();
 
 console.log('PASS scripts/test_fabushi_miniapp_perf.mjs');
-console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience, webmcpBoot, fullFileIntegrity, legacyAndCap }, null, 2));
+console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience, webmcpBoot, fullFileIntegrity, legacyAndCap, bandwidthTiers }, null, 2));

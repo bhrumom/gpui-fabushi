@@ -56,6 +56,16 @@
     .param-lbl{color:rgba(238,242,255,.88);font-weight:600}
     .param-val{font-size:11.5px;font-weight:700;color:var(--gold-hi);font-variant-numeric:tabular-nums;padding:1px 7px;border-radius:999px;background:rgba(255,217,112,.12);border:1px solid rgba(255,217,112,.26)}
     .param-range{width:100%;accent-color:#F2CD60;height:5px;cursor:pointer;margin:2px 0}
+    .speed-scale-ticks{display:flex;align-items:center;justify-content:space-between;font-size:10px;color:rgba(226,232,240,.52);font-variant-numeric:tabular-nums;margin-top:-2px}
+    .speed-custom-row{display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap}
+    .speed-num-inp{width:84px;height:28px;padding:0 8px;border-radius:9px;background:rgba(255,255,255,.07);border:1px solid rgba(255,217,112,.32);color:var(--gold-hi);font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;outline:none}
+    .speed-num-inp:focus{border-color:rgba(255,217,112,.78);background:rgba(255,217,112,.10)}
+    .speed-num-inp::placeholder{color:rgba(226,232,240,.46);font-weight:500}
+    .speed-unit-seg{display:inline-flex;padding:2px;height:28px;align-items:center;border-radius:9px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12)}
+    .speed-unit-seg button{border:0;background:transparent;color:rgba(226,232,240,.70);padding:0 8px;height:22px;border-radius:7px;font-size:11px;font-weight:700;cursor:pointer}
+    .speed-unit-seg button.on{background:linear-gradient(135deg,#F2CD60,#BA8916);color:#120E04}
+    .speed-unlim-btn{height:28px;padding:0 10px;border-radius:9px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);color:rgba(238,242,255,.84);font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap}
+    .speed-unlim-btn.on{background:linear-gradient(180deg,rgba(249,115,22,.28) 0%,rgba(194,65,12,.18) 100%);border-color:rgba(251,146,60,.78);color:#FFEDD5}
     .tx-card{align-self:center;width:min(100%,420px);padding:11px 14px;border-radius:18px;background:linear-gradient(180deg,rgba(11,17,32,.90) 0%,rgba(7,11,22,.95) 100%);border:1px solid var(--gold-border);box-shadow:0 10px 28px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,244,210,.12);display:flex;flex-direction:column;gap:7px;contain:layout style paint}
     .tx-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .tx-title{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -617,15 +627,57 @@
     return btoa(bin);
   }
 
+  const MAX_SPEED_LIMIT_KBPS = 1048576; // 1 GB/s (0 = unlimited / full line speed)
+  const SPEED_SLIDER_STOPS_KBPS = [
+    16, 32, 64, 96, 128, 192, 256, 384, 512, 768,
+    1024, 1536, 2048, 3072, 4096, 5120, 6144, 8192, 10240,
+    12288, 15360, 20480, 25600, 30720, 40960, 51200,
+    65536, 81920, 102400, 153600, 204800, 307200, 512000,
+    0, // rightmost stop = 不限速（全速）
+  ];
+
+  function formatSpeedLimitKbps(kbps, longMode = false) {
+    const n = Math.max(0, Math.round(Number(kbps) || 0));
+    if (n <= 0) return longMode ? '不限速（全速）' : '不限速';
+    if (n >= 1048576) {
+      return `${(n / 1048576).toFixed(2).replace(/\.?0+$/, '')} GB/s`;
+    }
+    if (n >= 1024) {
+      return `${(n / 1024).toFixed(2).replace(/\.?0+$/, '')} MB/s`;
+    }
+    return `${n} KB/s`;
+  }
+
+  function speedKbpsToSliderIndex(kbps) {
+    const n = Math.max(0, Math.round(Number(kbps) || 0));
+    if (n <= 0) return SPEED_SLIDER_STOPS_KBPS.length - 1;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < SPEED_SLIDER_STOPS_KBPS.length - 1; i++) {
+      const stop = SPEED_SLIDER_STOPS_KBPS[i];
+      const dist = Math.abs(Math.log(Math.max(1, n)) - Math.log(stop));
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function sliderIndexToSpeedKbps(idx) {
+    const clamped = Math.max(0, Math.min(SPEED_SLIDER_STOPS_KBPS.length - 1, Math.round(Number(idx) || 0)));
+    return SPEED_SLIDER_STOPS_KBPS[clamped];
+  }
+
   const BROADCAST_PRESETS = {
     gentle: {
       id: 'gentle',
       label: '🕯️ 舒缓静心',
-      short: '🕯️ 舒缓',
-      desc: '2.2s/国 · 1并发 · 逐国细观',
-      country_dwell_ms: 2200,
+      short: '🕯️ 256KB/s',
+      desc: '256 KB/s · 1并发 · 轻载静心',
+      speed_limit_kbps: 256,
       global_concurrency: 1,
-      sustain_bursts: 3,
+      sustain_bursts: 0,
       wheel_rounds_per_burst: 2,
       wheel_interval_ms: 900,
       wheel_standalone_bursts: 4,
@@ -637,11 +689,11 @@
     balanced: {
       id: 'balanced',
       label: '⚡ 标准均衡',
-      short: '⚡ 标准',
-      desc: '0.85s/国 · 2并发 · 流畅自然',
-      country_dwell_ms: 850,
-      global_concurrency: 2,
-      sustain_bursts: 2,
+      short: '⚡ 2MB/s',
+      desc: '2 MB/s · 4并发 · 流畅均衡',
+      speed_limit_kbps: 2048,
+      global_concurrency: 4,
+      sustain_bursts: 0,
       wheel_rounds_per_burst: 4,
       wheel_interval_ms: 450,
       wheel_standalone_bursts: 4,
@@ -653,11 +705,11 @@
     swift: {
       id: 'swift',
       label: '🚀 疾速精进',
-      short: '🚀 疾速',
-      desc: '0.28s/国 · 6并发 · 高速巡航',
-      country_dwell_ms: 280,
-      global_concurrency: 6,
-      sustain_bursts: 1,
+      short: '🚀 10MB/s',
+      desc: '10 MB/s · 8并发 · 高速巡航',
+      speed_limit_kbps: 10240,
+      global_concurrency: 8,
+      sustain_bursts: 0,
       wheel_rounds_per_burst: 8,
       wheel_interval_ms: 220,
       wheel_standalone_bursts: 6,
@@ -670,8 +722,8 @@
       id: 'turbo',
       label: '🔥 全速极涌',
       short: '🔥 全速',
-      desc: '0ms · 16并发 · 极限直发',
-      country_dwell_ms: 0,
+      desc: '不限速 · 16并发 · 极限满速',
+      speed_limit_kbps: 0,
       global_concurrency: 16,
       sustain_bursts: 0,
       wheel_rounds_per_burst: 16,
@@ -692,7 +744,7 @@
     if (l === 'gentle' || l === 'slow' || l === 'calm' || l === 'meditate' || t === '舒缓' || t === '舒缓静心' || t === '静心' || t === '慢' || t === '慢速') return 'gentle';
     if (l === 'balanced' || l === 'normal' || l === 'default' || l === 'standard' || l === 'medium' || t === '标准' || t === '标准均衡' || t === '均衡' || t === '默认') return 'balanced';
     if (l === 'swift' || l === 'fast' || l === 'rapid' || l === 'high' || t === '疾速' || t === '疾速精进' || t === '快速' || t === '快' || t === '高速') return 'swift';
-    if (l === 'turbo' || l === 'max' || l === 'ultra' || l === 'extreme' || l === 'full' || t === '全速' || t === '全速极涌' || t === '极速' || t === '满速' || t === '最高') return 'turbo';
+    if (l === 'turbo' || l === 'max' || l === 'ultra' || l === 'extreme' || l === 'full' || l === 'unlimited' || t === '全速' || t === '全速极涌' || t === '极速' || t === '满速' || t === '最高' || t === '不限速') return 'turbo';
     if (l === 'custom' || t === '自定义') return 'custom';
     return '';
   }
@@ -704,11 +756,50 @@
     return Math.max(min, Math.min(max, Math.round(n)));
   }
 
+  function parseSpeedLimitKbpsFromRaw(rawObj, fallback) {
+    if (!rawObj || typeof rawObj !== 'object') return fallback;
+    const kbpsVal = rawObj.speed_limit_kbps ?? rawObj.speedLimitKbps ?? rawObj.target_speed_kbps ?? rawObj.targetSpeedKbps ?? rawObj.rate_limit_kbps ?? rawObj.rateLimitKbps ?? rawObj.max_speed_kbps ?? rawObj.maxSpeedKbps;
+    if (kbpsVal !== undefined && kbpsVal !== null && kbpsVal !== '') {
+      const n = Number(kbpsVal);
+      if (Number.isFinite(n) && n >= 0) {
+        return Math.max(0, Math.min(MAX_SPEED_LIMIT_KBPS, Math.round(n)));
+      }
+    }
+    const mbpsVal = rawObj.speed_limit_mbps ?? rawObj.speedLimitMbps ?? rawObj.target_speed_mbps ?? rawObj.targetSpeedMbps ?? rawObj.rate_limit_mbps ?? rawObj.rateLimitMbps ?? rawObj.max_speed_mbps ?? rawObj.maxSpeedMbps;
+    if (mbpsVal !== undefined && mbpsVal !== null && mbpsVal !== '') {
+      const f = Number(mbpsVal);
+      if (Number.isFinite(f) && f >= 0) {
+        if (f <= 0) return 0;
+        return Math.max(1, Math.min(MAX_SPEED_LIMIT_KBPS, Math.round(f * 1024)));
+      }
+    }
+    const bpsVal = rawObj.speed_limit_bps ?? rawObj.speedLimitBps ?? rawObj.target_speed_bps ?? rawObj.targetSpeedBps;
+    if (bpsVal !== undefined && bpsVal !== null && bpsVal !== '') {
+      const b = Number(bpsVal);
+      if (Number.isFinite(b) && b >= 0) {
+        if (b <= 0) return 0;
+        return Math.max(1, Math.min(MAX_SPEED_LIMIT_KBPS, Math.round(b / 1024)));
+      }
+    }
+    return fallback;
+  }
+
+  function hasExplicitSpeedLimitField(rawObj) {
+    if (!rawObj || typeof rawObj !== 'object') return false;
+    return [
+      'speed_limit_kbps', 'speedLimitKbps', 'target_speed_kbps', 'targetSpeedKbps',
+      'rate_limit_kbps', 'rateLimitKbps', 'max_speed_kbps', 'maxSpeedKbps',
+      'speed_limit_mbps', 'speedLimitMbps', 'target_speed_mbps', 'targetSpeedMbps',
+      'rate_limit_mbps', 'rateLimitMbps', 'max_speed_mbps', 'maxSpeedMbps',
+      'speed_limit_bps', 'speedLimitBps', 'target_speed_bps', 'targetSpeedBps',
+    ].some(k => rawObj[k] !== undefined && rawObj[k] !== null && rawObj[k] !== '');
+  }
+
   function detectMatchingBroadcastPreset(cfg) {
     for (const id of BROADCAST_PRESET_ORDER) {
       const p = BROADCAST_PRESETS[id];
       if (
-        cfg.country_dwell_ms === p.country_dwell_ms &&
+        cfg.speed_limit_kbps === p.speed_limit_kbps &&
         cfg.global_concurrency === p.global_concurrency &&
         cfg.sustain_bursts === p.sustain_bursts &&
         cfg.wheel_rounds_per_burst === p.wheel_rounds_per_burst &&
@@ -726,12 +817,36 @@
     const presetHint = canonicalPresetId(
       rawObj.speed_preset ?? rawObj.speedPreset ?? rawObj.preset ?? rawObj.gear ?? rawObj.speed,
     );
+    const isLegacyDwellConfig = (
+      rawObj.country_dwell_ms !== undefined &&
+      !hasExplicitSpeedLimitField(rawObj)
+    );
+    // Seamlessly migrate pre-v1.6.9 persisted dwell-based preset configs to the new speed-based tier defaults.
+    if (isLegacyDwellConfig && presetHint && presetHint !== 'custom' && BROADCAST_PRESETS[presetHint]) {
+      const migrated = Object.assign({}, BROADCAST_PRESETS[presetHint]);
+      const out = {
+        speed_preset: migrated.id,
+        speed_preset_label: migrated.label,
+        speed_limit_kbps: migrated.speed_limit_kbps,
+        global_concurrency: migrated.global_concurrency,
+        sustain_bursts: migrated.sustain_bursts,
+        wheel_rounds_per_burst: migrated.wheel_rounds_per_burst,
+        wheel_interval_ms: migrated.wheel_interval_ms,
+        wheel_standalone_bursts: migrated.wheel_standalone_bursts,
+        field_interval_ms: migrated.field_interval_ms,
+        field_standalone_pulses: migrated.field_standalone_pulses,
+        loop_interval_secs: clampIntParam(rawObj.loop_interval_secs ?? rawObj.loopIntervalSecs ?? rawObj.interval_secs ?? rawObj.intervalSecs, 0, 86400, migrated.loop_interval_secs),
+        max_rounds: clampIntParam(rawObj.max_rounds ?? rawObj.maxRounds, 0, 100000, migrated.max_rounds),
+      };
+      return out;
+    }
     const seed = (presetHint && presetHint !== 'custom' && BROADCAST_PRESETS[presetHint])
       ? BROADCAST_PRESETS[presetHint]
       : (baseCfg || BROADCAST_PRESETS.balanced);
+    const seedSpeed = typeof seed.speed_limit_kbps === 'number' ? seed.speed_limit_kbps : BROADCAST_PRESETS.balanced.speed_limit_kbps;
     const out = {
       speed_preset: seed.id || seed.speed_preset || 'balanced',
-      country_dwell_ms: clampIntParam(rawObj.country_dwell_ms ?? rawObj.countryDwellMs ?? rawObj.dwell_ms, 0, 10000, seed.country_dwell_ms),
+      speed_limit_kbps: parseSpeedLimitKbpsFromRaw(rawObj, seedSpeed),
       global_concurrency: clampIntParam(rawObj.global_concurrency ?? rawObj.globalConcurrency ?? rawObj.concurrency, 1, 24, seed.global_concurrency),
       sustain_bursts: clampIntParam(rawObj.sustain_bursts ?? rawObj.sustainBursts, 0, 8, seed.sustain_bursts),
       wheel_rounds_per_burst: clampIntParam(rawObj.wheel_rounds_per_burst ?? rawObj.wheelRoundsPerBurst ?? rawObj.loopback_rounds_per_burst, 1, 32, seed.wheel_rounds_per_burst),
@@ -750,30 +865,37 @@
 
   let broadcastConfig = normalizeBroadcastConfig({ speed_preset: 'balanced' });
   let broadcastSettingsOpen = false;
+  let speedInputUnit = broadcastConfig.speed_limit_kbps > 0 && broadcastConfig.speed_limit_kbps < 1024 ? 'KB' : 'MB';
+  let lastLimitedSpeedKbps = broadcastConfig.speed_limit_kbps > 0 ? broadcastConfig.speed_limit_kbps : BROADCAST_PRESETS.balanced.speed_limit_kbps;
 
   function formatSpeedGearShort(cfg = broadcastConfig) {
     const id = cfg && cfg.speed_preset;
     if (id && BROADCAST_PRESETS[id]) return BROADCAST_PRESETS[id].short;
-    return `🎛️ ${cfg.global_concurrency}x`;
+    const rate = formatSpeedLimitKbps(cfg ? cfg.speed_limit_kbps : 0, false).replace(/\s+/g, '');
+    return `🎛️ ${rate}`;
   }
 
   function formatSpeedGearClass(cfg = broadcastConfig) {
     const id = cfg && cfg.speed_preset;
-    if (id === 'turbo') return 'chip-subtle chip-gear chip-gear-turbo';
-    if (id === 'swift') return 'chip-subtle chip-gear chip-gear-swift';
+    if (id === 'turbo' || (id === 'custom' && cfg && cfg.speed_limit_kbps === 0)) return 'chip-subtle chip-gear chip-gear-turbo';
+    if (id === 'swift' || (id === 'custom' && cfg && cfg.speed_limit_kbps >= 10240)) return 'chip-subtle chip-gear chip-gear-swift';
     return 'chip-subtle chip-gear';
   }
 
   function formatBroadcastConfigSummary(cfg = broadcastConfig) {
-    const dwellStr = cfg.country_dwell_ms === 0 ? '0ms(全速)' : `${cfg.country_dwell_ms}ms`;
-    return `${cfg.speed_preset_label} · 并发 ${cfg.global_concurrency} 国 · 停留 ${dwellStr} · 续传 ${cfg.sustain_bursts} 次 · 转经轮 ${cfg.wheel_rounds_per_burst}圈/${cfg.wheel_interval_ms}ms · 场能 ${cfg.field_interval_ms}ms`;
+    const speedStr = formatSpeedLimitKbps(cfg.speed_limit_kbps, false);
+    return `${cfg.speed_preset_label} · 网速 ${speedStr} · 并发 ${cfg.global_concurrency} 国 · 续传 ${cfg.sustain_bursts} 次 · 转经轮 ${cfg.wheel_rounds_per_burst}圈/${cfg.wheel_interval_ms}ms · 场能 ${cfg.field_interval_ms}ms`;
   }
 
   function hasAnyBroadcastParamInArgs(raw) {
     if (!raw || typeof raw !== 'object') return false;
     const keys = [
       'speed_preset', 'speedPreset', 'preset', 'gear', 'speed',
-      'country_dwell_ms', 'countryDwellMs', 'dwell_ms',
+      'speed_limit_kbps', 'speedLimitKbps', 'target_speed_kbps', 'targetSpeedKbps',
+      'rate_limit_kbps', 'rateLimitKbps', 'max_speed_kbps', 'maxSpeedKbps',
+      'speed_limit_mbps', 'speedLimitMbps', 'target_speed_mbps', 'targetSpeedMbps',
+      'rate_limit_mbps', 'rateLimitMbps', 'max_speed_mbps', 'maxSpeedMbps',
+      'speed_limit_bps', 'speedLimitBps', 'target_speed_bps', 'targetSpeedBps',
       'global_concurrency', 'globalConcurrency', 'concurrency',
       'sustain_bursts', 'sustainBursts',
       'wheel_rounds_per_burst', 'wheelRoundsPerBurst', 'loopback_rounds_per_burst',
@@ -788,6 +910,9 @@
 
   function applyBroadcastConfigPatch(patch, opts = {}) {
     broadcastConfig = normalizeBroadcastConfig(patch, broadcastConfig);
+    if (broadcastConfig.speed_limit_kbps > 0) {
+      lastLimitedSpeedKbps = broadcastConfig.speed_limit_kbps;
+    }
     if (typeof localStore === 'object' && localStore) {
       localStore.broadcast_config = Object.assign({}, broadcastConfig);
     }
@@ -2180,6 +2305,87 @@
     });
   }
 
+  // Shared hot-adjustable bandwidth pacer (bytes/sec). Supports live speed changes mid-broadcast
+  // with immediate wake-up on speedup and strict rate compliance across concurrent country workers.
+  function createBandwidthPacer(getLimitBps, signal) {
+    let nextAvailableAt = performance.now();
+    let wakeWaiters = [];
+    const wakeAll = () => {
+      const list = wakeWaiters;
+      wakeWaiters = [];
+      for (let i = 0; i < list.length; i++) {
+        try { list[i](); } catch (_) {}
+      }
+    };
+    return {
+      onLimitChanged() {
+        const now = performance.now();
+        const limitBps = Number(getLimitBps()) || 0;
+        if (limitBps <= 0) {
+          nextAvailableAt = now;
+        } else if (nextAvailableAt > now + 200) {
+          nextAvailableAt = now + 40;
+        }
+        wakeAll();
+      },
+      resetBudget() {
+        nextAvailableAt = performance.now();
+        wakeAll();
+      },
+      async throttle(bytes) {
+        const sz = Math.max(0, Number(bytes) || 0);
+        if (sz <= 0) return;
+        while (true) {
+          if (signal && signal.aborted) {
+            throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+          }
+          const limitBps = Number(getLimitBps()) || 0;
+          if (limitBps <= 0) return;
+          const now = performance.now();
+          const maxSlackMs = 150;
+          if (nextAvailableAt < now - maxSlackMs) {
+            nextAvailableAt = now - maxSlackMs;
+          }
+          const waitMs = nextAvailableAt - now;
+          if (waitMs <= 4) {
+            const costMs = (sz / limitBps) * 1000;
+            nextAvailableAt = Math.max(now, nextAvailableAt) + costMs;
+            return;
+          }
+          await new Promise((resolve, reject) => {
+            if (signal && signal.aborted) {
+              reject(Object.assign(new Error('已取消传输'), { name: 'AbortError' }));
+              return;
+            }
+            let settled = false;
+            const cleanup = () => {
+              if (signal) signal.removeEventListener('abort', onAbort);
+              const idx = wakeWaiters.indexOf(onWake);
+              if (idx >= 0) wakeWaiters.splice(idx, 1);
+            };
+            const onWake = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              cleanup();
+              resolve();
+            };
+            const onAbort = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              cleanup();
+              reject(Object.assign(new Error('已取消传输'), { name: 'AbortError' }));
+            };
+            const timer = setTimeout(onWake, Math.min(waitMs, 1000));
+            wakeWaiters.push(onWake);
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+      },
+    };
+  }
+
   // Browser fallback Local Prayer Wheel: streams 100% of `src` (`0..src.totalBytes`) per revolution
   // over `MessageChannel` (or SHA-256 verification) and ONLY increments a revolution when every byte matches.
   async function runBrowserMessageChannelLoopback(src, cachedFullBytes, rounds, signal, onRevolutionDone) {
@@ -3066,15 +3272,30 @@
 
       const totalVerifiedBytes = () => totalGlobalBytes + totalLoopbackBytes + totalFieldBytes;
       const totalDisplayedBytes = () => totalGlobalBytes + inFlightGlobalBytes + totalLoopbackBytes + totalFieldBytes;
+      const speedSamples = [{ t: tStart, b: 0 }];
       const computeThroughput = () => {
-        const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
-        return Math.round(totalDisplayedBytes() / elapsedSec);
+        const now = performance.now();
+        const curBytes = totalDisplayedBytes();
+        const last = speedSamples[speedSamples.length - 1];
+        if (!last || (now - last.t) >= 80 || curBytes !== last.b) {
+          speedSamples.push({ t: now, b: curBytes });
+        }
+        const cutoff = now - 2000;
+        while (speedSamples.length > 2 && speedSamples[1].t < cutoff) {
+          speedSamples.shift();
+        }
+        const oldest = speedSamples[0];
+        const dtSec = Math.max(0.05, (now - oldest.t) / 1000);
+        const deltaBytes = Math.max(0, curBytes - oldest.b);
+        return Math.round(deltaBytes / dtSec);
       };
       const computeBeamDurationMs = () => {
-        const dwell = Number(runParams.country_dwell_ms) || 0;
+        const limitKbps = Number(runParams.speed_limit_kbps) || 0;
         const conc = Number(runParams.global_concurrency) || 1;
-        if (dwell > 0) return Math.round(Math.max(680, Math.min(2000, dwell * 0.92)));
-        return conc >= 12 ? 560 : 760;
+        if (limitKbps === 0 || limitKbps >= 10240) return conc >= 12 ? 560 : 680;
+        if (limitKbps >= 2048) return 820;
+        if (limitKbps >= 512) return 1050;
+        return 1300;
       };
 
       const recordCountryDelivery = (target, countryBytes, delivered) => {
@@ -3116,7 +3337,8 @@
 
         const hiddenBg = isTabHiddenOrBackground();
         const unfocusedVis = !hiddenBg && (hostState.focused === false || hostState.windowActive === false || hostFocusRelinquished);
-        const highRate = (runParams.global_concurrency >= 6 && runParams.country_dwell_ms < 220);
+        const curLimitKbps = Number(runParams.speed_limit_kbps) || 0;
+        const highRate = (runParams.global_concurrency >= 6 && (curLimitKbps === 0 || curLimitKbps >= 4096));
         const minGapMs = hiddenBg ? 1000 : (unfocusedVis ? 300 : (highRate ? 120 : 100));
         const shouldDispatchWasm = isDelivered && (
           deliveredCountries.length === 1 ||
@@ -3202,6 +3424,17 @@
       if (wantGlobal) {
         channelTasks.push((async () => {
           let sendBatchUnsupported = false;
+          const globalPacer = createBandwidthPacer(
+            () => (Number(runParams.speed_limit_kbps) || 0) * 1024,
+            ac.signal,
+          );
+          const computePacedSliceBytes = (maxSlice) => {
+            const limitKbps = Number(runParams.speed_limit_kbps) || 0;
+            if (limitKbps <= 0) return maxSlice;
+            const quarterSec = Math.floor((limitKbps * 1024) * 0.25);
+            const aligned = Math.floor(quarterSec / (16 * 1024)) * (16 * 1024);
+            return Math.max(16 * 1024, Math.min(maxSlice, aligned || (16 * 1024)));
+          };
 
           // Sends 100% of `[0, src.totalBytes)` to `target`. Returns `{ complete: true, bytesSent }`
           // ONLY when every single byte of the file has been completely transmitted with zero drops.
@@ -3209,6 +3442,7 @@
             if (transport === 'udp_direct') {
               if (isSmallFullPayload) {
                 const expectedBytes = src.totalBytes * repeatCount;
+                await globalPacer.throttle(expectedBytes);
                 for (let attempt = 0; attempt < 2; attempt++) {
                   try {
                     const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal, {
@@ -3232,16 +3466,19 @@
               }
 
               // Medium / Large file (> 256 KiB, up to 100 MiB): stream 100% of `[0, src.totalBytes)`
-              // using zero-copy host `{ payloadRef, offset, length }` (or inline fallback on legacy host).
+              // using zero-copy host `{ payloadRef, offset, length }` (or inline fallback on legacy host),
+              // smoothly paced to the configured outbound network speed.
               let streamedForCountry = 0;
               try {
                 let off = 0;
                 while (off < src.totalBytes) {
                   if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
                   const useRef = !!fullStageOpts.payloadRef;
-                  const winSize = useRef ? UDP_STREAM_SLICE_BYTES : UDP_INLINE_FALLBACK_SLICE_BYTES;
+                  const maxWin = useRef ? UDP_STREAM_SLICE_BYTES : UDP_INLINE_FALLBACK_SLICE_BYTES;
+                  const winSize = computePacedSliceBytes(maxWin);
                   const end = Math.min(off + winSize, src.totalBytes);
                   const expectedLen = end - off;
+                  await globalPacer.throttle(expectedLen);
                   let sliceDelivered = false;
                   for (let attempt = 0; attempt < 2; attempt++) {
                     try {
@@ -3301,6 +3538,7 @@
             try {
               if (isSmallFullPayload && cachedHttpsSlices) {
                 for (const slice of cachedHttpsSlices) {
+                  await globalPacer.throttle(slice.byteLength);
                   const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
                   if (!res.delivered || res.bytesSent !== slice.byteLength) {
                     return { complete: false, bytesSent: 0 };
@@ -3309,10 +3547,13 @@
                 }
                 return { complete: streamedForCountry === src.totalBytes, bytesSent: streamedForCountry };
               }
-              for (let off = 0; off < src.totalBytes; off += HTTPS_SLICE_BYTES) {
+              let off = 0;
+              while (off < src.totalBytes) {
                 if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-                const end = Math.min(off + HTTPS_SLICE_BYTES, src.totalBytes);
+                const winSize = computePacedSliceBytes(HTTPS_SLICE_BYTES);
+                const end = Math.min(off + winSize, src.totalBytes);
                 const expectedLen = end - off;
+                await globalPacer.throttle(expectedLen);
                 const slice = (cachedFullBytes && cachedFullBytes.byteLength === src.totalBytes)
                   ? cachedFullBytes.subarray(off, end)
                   : await src.readSlice(off, end);
@@ -3333,6 +3574,7 @@
                   activeBroadcast.currentCountryBytes = streamedForCountry;
                 }
                 scheduleHudLiteUpdate(false);
+                off = end;
               }
               return { complete: streamedForCountry === src.totalBytes, bytesSent: streamedForCountry };
             } finally {
@@ -3346,7 +3588,6 @@
           const processCountry = async (idx) => {
             if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
             const target = targets[idx];
-            const countryStart = performance.now();
             if ((runParams.global_concurrency || 1) <= 2 && !isTabHiddenOrBackground()) {
               activeBroadcast.currentTarget = target;
               activeBroadcast.currentCountryBytes = 0;
@@ -3355,11 +3596,10 @@
             }
 
             // For native UDP small payloads (<= 256 KiB), collapse `1 + sustain_bursts` complete
-            // file transmissions into a single host RPC via `repeatCount`.
+            // file transmissions into a single host RPC via `repeatCount` (paced by bandwidth limit).
             const canCollapseRepeat = (transport === 'udp_direct' && isSmallFullPayload);
-            const dwellMsInit = Number(runParams.country_dwell_ms) || 0;
             const maxSustainInit = Number(runParams.sustain_bursts) || 0;
-            const collapsedRepeat = (canCollapseRepeat && dwellMsInit > 0 && maxSustainInit > 0)
+            const collapsedRepeat = (canCollapseRepeat && maxSustainInit > 0)
               ? Math.max(1, Math.min(8, 1 + maxSustainInit))
               : 1;
             if (collapsedRepeat > maxCountryRepeatsUsed) {
@@ -3369,21 +3609,13 @@
             const firstRes = await sendFullFileToCountry(target, collapsedRepeat);
             recordCountryDelivery(target, firstRes.bytesSent, firstRes.complete);
 
-            // Only run additional full-file sustain passes for small HTTPS payloads whose first
-            // complete delivery finished well inside `country_dwell_ms`.
+            // Optional extra full-file sustain passes for small HTTPS payloads (paced by bandwidth limit,
+            // with zero artificial per-country dwell sleep).
             if (!canCollapseRepeat && isSmallFullPayload && firstRes.complete) {
               let sustainBursts = 0;
               while (!ac.signal.aborted) {
-                const dwellMs = Number(runParams.country_dwell_ms) || 0;
                 const maxSustain = Number(runParams.sustain_bursts) || 0;
-                if (dwellMs <= 0 || maxSustain <= 0 || sustainBursts >= maxSustain) break;
-                const elapsed = performance.now() - countryStart;
-                if (elapsed >= Math.max(0, dwellMs - 140)) break;
-                const sustainStep = Math.max(90, Math.min(560, Math.round(dwellMs / (maxSustain + 1))));
-                const waitMs = Math.min(sustainStep, Math.max(70, dwellMs - elapsed - 90));
-                await sleepAbortable(waitMs, ac.signal);
-                if (ac.signal.aborted) break;
-                if ((Number(runParams.country_dwell_ms) || 0) <= 0 || sustainBursts >= (Number(runParams.sustain_bursts) || 0)) break;
+                if (maxSustain <= 0 || sustainBursts >= maxSustain) break;
                 const extraRes = await sendFullFileToCountry(target, 1);
                 sustainBursts += 1;
                 if (extraRes.complete && extraRes.bytesSent >= src.totalBytes) {
@@ -3403,22 +3635,14 @@
                 }
               }
             }
-
-            const dwellFinal = Number(runParams.country_dwell_ms) || 0;
-            const remainingDwell = dwellFinal - (performance.now() - countryStart);
-            if (remainingDwell > 45 && !ac.signal.aborted) {
-              await sleepAbortable(remainingDwell, ac.signal);
-            }
           };
 
           const processCountryBatch = async (batchStartIdx, batchCount) => {
             if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
             const batch = targets.slice(batchStartIdx, batchStartIdx + batchCount);
             if (!batch.length) return;
-            const batchStart = performance.now();
-            const dwellMs = Number(runParams.country_dwell_ms) || 0;
             const maxSustain = Number(runParams.sustain_bursts) || 0;
-            const repeatCount = (dwellMs > 0 && maxSustain > 0)
+            const repeatCount = maxSustain > 0
               ? Math.max(1, Math.min(8, 1 + maxSustain))
               : 1;
             if (repeatCount > maxCountryRepeatsUsed) {
@@ -3427,6 +3651,7 @@
             const expectedPerTarget = src.totalBytes * repeatCount;
             let results = null;
             if (!sendBatchUnsupported) {
+              await globalPacer.throttle(expectedPerTarget * batch.length);
               try {
                 results = await sendBatchViaUdpDirect(batch, cachedFullB64, ac.signal, {
                   cacheKey: fullStageOpts.cacheKey,
@@ -3440,6 +3665,7 @@
                 if (isFatalBridgeOrOfflineError(err)) throw err;
                 if (isMethodNotFoundError(err)) {
                   sendBatchUnsupported = true;
+                  globalPacer.resetBudget();
                 }
               }
             }
@@ -3454,20 +3680,11 @@
                 recordCountryDelivery(batch[i], sent.bytesSent, sent.complete);
               }
             }
-            const dwellFinal = Number(runParams.country_dwell_ms) || 0;
-            if (dwellFinal > 0 && !ac.signal.aborted) {
-              const targetConc = Math.max(1, Math.min(24, Number(runParams.global_concurrency) || 2));
-              const batchDwell = Math.round((dwellFinal * batch.length) / Math.min(batch.length, targetConc));
-              const remaining = batchDwell - (performance.now() - batchStart);
-              if (remaining > 45) {
-                await sleepAbortable(remaining, ac.signal);
-              }
-            }
           };
 
           try {
-            // Dynamic concurrent planetary sweep: honors live gear / concurrency changes mid-broadcast,
-            // and batches multiple countries into single `net.udp.sendBatch` RPCs when hidden or in turbo mode.
+            // Dynamic concurrent planetary sweep paced strictly by outbound bandwidth (`speed_limit_kbps`),
+            // honoring live speed & concurrency changes mid-broadcast with zero artificial per-country dwell.
             let nextIdx = 0;
             let activeWorkers = 0;
             let firstError = null;
@@ -3484,13 +3701,19 @@
                   maybeFinish();
                   return;
                 }
-                const targetConc = Math.max(1, Math.min(24, Number(runParams.global_concurrency) || 2));
+                const targetConc = Math.max(1, Math.min(24, Number(runParams.global_concurrency) || 4));
+                const limitKbps = Number(runParams.speed_limit_kbps) || 0;
+                const repeatEst = Math.max(1, Math.min(8, 1 + (Number(runParams.sustain_bursts) || 0)));
+                const perCountryBytes = src.totalBytes * repeatEst;
+                const maxBatchByRate = limitKbps > 0
+                  ? Math.floor(((limitKbps * 1024) * 0.25) / Math.max(1, perCountryBytes))
+                  : 8;
                 const useBatchMode = (
                   transport === 'udp_direct' &&
                   isSmallFullPayload &&
                   !sendBatchUnsupported &&
                   targets.length > 1 &&
-                  (isTabHiddenOrBackground() || (Number(runParams.country_dwell_ms) || 0) === 0)
+                  (isTabHiddenOrBackground() || limitKbps === 0 || maxBatchByRate >= 2)
                 );
                 const maxConcurrentTasks = useBatchMode
                   ? (isTabHiddenOrBackground() ? 1 : Math.max(1, Math.min(4, Math.ceil(targetConc / 4))))
@@ -3501,7 +3724,9 @@
                   if (useBatchMode) {
                     const desiredBatch = isTabHiddenOrBackground()
                       ? Math.min(8, Math.max(2, targetConc * 2))
-                      : Math.min(8, Math.max(2, Math.ceil(targetConc / 2)));
+                      : (limitKbps > 0
+                          ? Math.max(2, Math.min(8, Math.max(targetConc, 4), maxBatchByRate))
+                          : Math.min(8, Math.max(2, Math.ceil(targetConc / 2))));
                     const count = Math.min(desiredBatch, targets.length - idx);
                     nextIdx += count;
                     taskPromise = processCountryBatch(idx, count);
@@ -3526,7 +3751,10 @@
                   maybeFinish();
                 }
               };
-              activeBroadcast.onParamsUpdated = launchWorkers;
+              activeBroadcast.onParamsUpdated = () => {
+                globalPacer.onLimitChanged();
+                launchWorkers();
+              };
               launchWorkers();
             });
           } finally {
@@ -6227,9 +6455,10 @@
               h('span', { style: 'color:#FFD76B;font-size:10px', text: '●' }),
               h('span', { id: 'xfer-title' }),
               h('button', {
+                id: 'btn-tx-gear',
                 class: 'tx-tag',
                 style: 'cursor:pointer;max-width:none;padding:1px 7px;margin-left:2px',
-                title: '点击实时切换发送档位或调参',
+                title: '点击实时切换发送档位或自由调速',
                 text: formatSpeedGearShort(curGearCfg),
                 onClick: () => openBroadcastSettingsSheet(true),
               })
@@ -6479,7 +6708,7 @@
   }
 
   let lastRegListKey = '';
-  function syncBroadcastSettingsSheetInPlace() {
+  function syncBroadcastSettingsSheetInPlace(opts = {}) {
     const badge = document.getElementById('cfg-active-label');
     if (badge) badge.textContent = broadcastConfig.speed_preset_label;
     for (const id of BROADCAST_PRESET_ORDER) {
@@ -6488,10 +6717,35 @@
       const chk = document.getElementById(`cfg-gear-chk-${id}`);
       if (chk) chk.textContent = broadcastConfig.speed_preset === id ? '✓' : '';
     }
+    const kbps = Number(broadcastConfig.speed_limit_kbps) || 0;
+    const speedValEl = document.getElementById('cfg-val-speed_limit_kbps');
+    if (speedValEl) speedValEl.textContent = formatSpeedLimitKbps(kbps, true);
+    const speedSliderEl = document.getElementById('cfg-inp-speed_limit_kbps');
+    if (speedSliderEl && document.activeElement !== speedSliderEl) {
+      speedSliderEl.value = String(speedKbpsToSliderIndex(kbps));
+    }
+    const numEl = document.getElementById('cfg-num-speed');
+    if (numEl && (opts.forceSpeedInput || document.activeElement !== numEl)) {
+      if (kbps <= 0) {
+        numEl.value = '';
+      } else if (speedInputUnit === 'MB') {
+        numEl.value = (kbps / 1024).toFixed(2).replace(/\.?0+$/, '');
+      } else {
+        numEl.value = String(kbps);
+      }
+    }
+    const kbBtn = document.getElementById('cfg-unit-kb');
+    if (kbBtn) kbBtn.classList.toggle('on', speedInputUnit === 'KB');
+    const mbBtn = document.getElementById('cfg-unit-mb');
+    if (mbBtn) mbBtn.classList.toggle('on', speedInputUnit === 'MB');
+    const unlimBtn = document.getElementById('cfg-speed-unlimited');
+    if (unlimBtn) {
+      unlimBtn.classList.toggle('on', kbps === 0);
+      unlimBtn.textContent = kbps === 0 ? '🔥 已不限速' : '不限速';
+    }
     const fmtMap = {
       global_concurrency: `${broadcastConfig.global_concurrency} 国`,
-      country_dwell_ms: broadcastConfig.country_dwell_ms === 0 ? '0ms（全速）' : `${(broadcastConfig.country_dwell_ms / 1000).toFixed(2).replace(/\.?0+$/, '')}s`,
-      sustain_bursts: broadcastConfig.sustain_bursts === 0 ? '0 次（不续传）' : `${broadcastConfig.sustain_bursts} 次`,
+      sustain_bursts: broadcastConfig.sustain_bursts === 0 ? '0 次（每国1遍）' : `${broadcastConfig.sustain_bursts} 次`,
       wheel_rounds_per_burst: `${broadcastConfig.wheel_rounds_per_burst} 圈/批`,
       wheel_interval_ms: `${broadcastConfig.wheel_interval_ms} ms`,
       field_interval_ms: `${broadcastConfig.field_interval_ms} ms`,
@@ -6511,6 +6765,10 @@
       gearBtn.className = formatSpeedGearClass(broadcastConfig);
       gearBtn.textContent = `${formatSpeedGearShort(broadcastConfig)} ▾`;
       gearBtn.title = `发送档位与参数：${formatBroadcastConfigSummary(broadcastConfig)}（点击调整，运行中即时生效）`;
+    }
+    const txGearBtn = document.getElementById('btn-tx-gear');
+    if (txGearBtn) {
+      txGearBtn.textContent = formatSpeedGearShort(broadcastConfig);
     }
   }
 
@@ -6543,6 +6801,102 @@
     if (modal === 'cfg') {
       if (lastSheetKey !== 'cfg') {
         lastSheetKey = 'cfg'; lastRegListKey = ''; sheetEl.innerHTML = '';
+        if (broadcastConfig.speed_limit_kbps > 0) {
+          speedInputUnit = broadcastConfig.speed_limit_kbps >= 1024 ? 'MB' : 'KB';
+        }
+        const applyCustomSpeedInput = (rawText, persist) => {
+          const trimmed = String(rawText ?? '').trim();
+          if (trimmed === '') {
+            if (persist) {
+              applyBroadcastConfigPatch({ speed_limit_kbps: 0 }, { persist: true, refresh: false });
+              syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
+            }
+            return;
+          }
+          const num = Number(trimmed);
+          if (!Number.isFinite(num) || num < 0) return;
+          const nextKbps = num <= 0
+            ? 0
+            : Math.max(1, Math.min(MAX_SPEED_LIMIT_KBPS, Math.round(speedInputUnit === 'MB' ? num * 1024 : num)));
+          applyBroadcastConfigPatch({ speed_limit_kbps: nextKbps }, { persist, refresh: false });
+          syncBroadcastSettingsSheetInPlace({ forceSpeedInput: persist });
+        };
+        const makeSpeedControl = () => {
+          const slider = h('input', {
+            id: 'cfg-inp-speed_limit_kbps',
+            class: 'param-range',
+            type: 'range',
+            min: '0',
+            max: String(SPEED_SLIDER_STOPS_KBPS.length - 1),
+            step: '1',
+            value: String(speedKbpsToSliderIndex(broadcastConfig.speed_limit_kbps)),
+            onInput: e => {
+              const kbps = sliderIndexToSpeedKbps(Number(e.target.value));
+              if (kbps > 0) speedInputUnit = kbps >= 1024 ? 'MB' : 'KB';
+              applyBroadcastConfigPatch({ speed_limit_kbps: kbps }, { persist: false, refresh: false });
+              syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
+            },
+            onChange: e => {
+              const kbps = sliderIndexToSpeedKbps(Number(e.target.value));
+              if (kbps > 0) speedInputUnit = kbps >= 1024 ? 'MB' : 'KB';
+              applyBroadcastConfigPatch({ speed_limit_kbps: kbps }, { persist: true, refresh: false });
+              syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
+            },
+          });
+          const numInp = h('input', {
+            id: 'cfg-num-speed',
+            class: 'speed-num-inp',
+            type: 'number',
+            min: '0',
+            step: 'any',
+            placeholder: '不限速',
+            title: '自由输入任意发送网速（0 或留空表示不限速）',
+            onInput: e => applyCustomSpeedInput(e.target.value, false),
+            onChange: e => applyCustomSpeedInput(e.target.value, true),
+            onBlur: e => applyCustomSpeedInput(e.target.value, true),
+          });
+          const switchUnit = (unit) => {
+            if (speedInputUnit === unit) return;
+            speedInputUnit = unit;
+            syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
+          };
+          return h('div', { class: 'param-row' },
+            h('div', { class: 'param-row-top' },
+              h('span', { class: 'param-lbl', text: '发送网速上限（每秒）' }),
+              h('span', { id: 'cfg-val-speed_limit_kbps', class: 'param-val' })
+            ),
+            slider,
+            h('div', { class: 'speed-scale-ticks' },
+              h('span', { text: '16 KB/s' }),
+              h('span', { text: '256 KB/s' }),
+              h('span', { text: '2 MB/s' }),
+              h('span', { text: '10 MB/s' }),
+              h('span', { text: '不限速' })
+            ),
+            h('div', { class: 'speed-custom-row' },
+              h('span', { style: 'font-size:11px;color:rgba(226,232,240,.68)', text: '自由调速' }),
+              numInp,
+              h('div', { class: 'speed-unit-seg' },
+                h('button', { id: 'cfg-unit-kb', type: 'button', text: 'KB/s', onClick: () => switchUnit('KB') }),
+                h('button', { id: 'cfg-unit-mb', type: 'button', text: 'MB/s', onClick: () => switchUnit('MB') })
+              ),
+              h('button', {
+                id: 'cfg-speed-unlimited',
+                type: 'button',
+                class: 'speed-unlim-btn',
+                title: '切换不限速全速直发 / 恢复自定义限速',
+                onClick: () => {
+                  const next = (Number(broadcastConfig.speed_limit_kbps) || 0) === 0
+                    ? (lastLimitedSpeedKbps || BROADCAST_PRESETS.balanced.speed_limit_kbps)
+                    : 0;
+                  if (next > 0) speedInputUnit = next >= 1024 ? 'MB' : 'KB';
+                  applyBroadcastConfigPatch({ speed_limit_kbps: next }, { persist: true, refresh: false });
+                  syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
+                },
+              })
+            )
+          );
+        };
         const makeSlider = (key, label, min, max, step) => {
           const inp = h('input', {
             id: `cfg-inp-${key}`,
@@ -6577,7 +6931,7 @@
             ),
             h('button', { id: 'btn-cfg-done', class: 'btn btn-gold', text: '完成', onClick: () => openBroadcastSettingsSheet(false) })
           ),
-          h('div', { style: 'font-size:11.5px;opacity:.76;line-height:1.4', text: '支持一键切换四档速度或微调每项参数；发送中可随时热调整，AI 助手也可直接调参并发送。' }),
+          h('div', { style: 'font-size:11.5px;opacity:.76;line-height:1.4', text: '按每秒发送网速一键切换四档预设，不限制单国停留时间；网速与每项参数均可自由调节并在发送中即时生效。' }),
           h('div', { class: 'scroll', style: 'gap:10px;padding-bottom:4px' },
             h('div', { class: 'gear-grid' },
               BROADCAST_PRESET_ORDER.map(id => {
@@ -6586,8 +6940,9 @@
                   id: `cfg-gear-${id}`,
                   class: 'gear-card' + (broadcastConfig.speed_preset === id ? ' on' : ''),
                   onClick: () => {
+                    if (p.speed_limit_kbps > 0) speedInputUnit = p.speed_limit_kbps >= 1024 ? 'MB' : 'KB';
                     applyBroadcastConfigPatch({ speed_preset: id }, { persist: true, refresh: false });
-                    syncBroadcastSettingsSheetInPlace();
+                    syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
                     showDirectToast(`已切换至 ${p.label}（${p.desc}）`, 2200);
                   },
                 },
@@ -6600,9 +6955,9 @@
               })
             ),
             h('div', { class: 'param-sec' },
-              h('div', { class: 'param-sec-h' }, h('span', { text: '🌍 全球 250 国直发参数' }), h('span', { style: 'font-size:10.5px;opacity:.68', text: 'HTTPS / UDP 通用' })),
+              h('div', { class: 'param-sec-h' }, h('span', { text: '🌍 全球 250 国直发参数' }), h('span', { style: 'font-size:10.5px;opacity:.68', text: '按网速控速 · 不限停留' })),
+              makeSpeedControl(),
               makeSlider('global_concurrency', '并发发送国家数', 1, 24, 1),
-              makeSlider('country_dwell_ms', '单国停留时长', 0, 5000, 50),
               makeSlider('sustain_bursts', '单国续传包数', 0, 8, 1)
             ),
             h('div', { class: 'param-sec' },
@@ -6622,9 +6977,10 @@
                 class: 'btn grow',
                 text: '↺ 恢复标准均衡档',
                 onClick: () => {
+                  speedInputUnit = 'MB';
                   applyBroadcastConfigPatch({ speed_preset: 'balanced' }, { persist: true, refresh: false });
-                  syncBroadcastSettingsSheetInPlace();
-                  showDirectToast('已恢复默认「⚡ 标准均衡」档位', 2000);
+                  syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
+                  showDirectToast('已恢复默认「⚡ 标准均衡」档位（2 MB/s）', 2000);
                 },
               }),
               h('button', {
@@ -7806,9 +8162,9 @@
     }
 
     const updated = applyBroadcastConfigPatch(args, { persist: true, immediate: true, refresh: true });
-    if (broadcastSettingsOpen) syncBroadcastSettingsSheetInPlace();
+    if (broadcastSettingsOpen) syncBroadcastSettingsSheetInPlace({ forceSpeedInput: true });
     const summary = `已更新发送参数：${formatBroadcastConfigSummary(updated)}${activeBroadcast.running ? '（已对正在进行的发送实时生效）' : ''}`;
-    showDirectToast(`已调参：${updated.speed_preset_label} · ${updated.global_concurrency}并发/${updated.country_dwell_ms}ms`, 2600);
+    showDirectToast(`已调速：${updated.speed_preset_label} · ${formatSpeedLimitKbps(updated.speed_limit_kbps, false)} · ${updated.global_concurrency}并发`, 2600);
     const snap = snapshotSummary();
     return Object.assign({
       ok: true,
@@ -7856,13 +8212,15 @@
   }
 
   const BROADCAST_PARAM_SCHEMA_PROPS = {
-    speedPreset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'], description: '发送速度档位：gentle(舒缓)、balanced(标准)、swift(疾速)、turbo(全速)、custom' },
-    speed_preset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'], description: '发送速度档位（snake_case）' },
-    countryDwellMs: { type: 'integer', minimum: 0, maximum: 10000, description: '每国停留/持续发包毫秒数（0=全速）' },
-    country_dwell_ms: { type: 'integer', minimum: 0, maximum: 10000 },
+    speedPreset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'], description: '按发送网速划分的四档预设：gentle(舒缓静心 256 KB/s)、balanced(标准均衡 2 MB/s)、swift(疾速精进 10 MB/s)、turbo(全速极涌 不限速)、custom(自定义)' },
+    speed_preset: { type: 'string', enum: ['gentle', 'balanced', 'swift', 'turbo', 'custom'], description: '发送网速档位（snake_case）' },
+    speedLimitKbps: { type: 'integer', minimum: 0, maximum: 1048576, description: '目标发送网速上限（单位 KB/s，1024=1 MB/s，0=不限速全速直发，可自由调节）' },
+    speed_limit_kbps: { type: 'integer', minimum: 0, maximum: 1048576 },
+    speedLimitMbps: { type: 'number', minimum: 0, maximum: 1024, description: '可选目标发送网速上限（单位 MB/s，支持小数如 1.5、5、20，0=不限速）' },
+    speed_limit_mbps: { type: 'number', minimum: 0, maximum: 1024 },
     globalConcurrency: { type: 'integer', minimum: 1, maximum: 24, description: '全球并发国家数（1-24）' },
     global_concurrency: { type: 'integer', minimum: 1, maximum: 24 },
-    sustainBursts: { type: 'integer', minimum: 0, maximum: 8, description: '单国续传实发次数（0-8）' },
+    sustainBursts: { type: 'integer', minimum: 0, maximum: 8, description: '单国额外续传实发次数（0-8，默认 0）' },
     sustain_bursts: { type: 'integer', minimum: 0, maximum: 8 },
     wheelRoundsPerBurst: { type: 'integer', minimum: 1, maximum: 32, description: '转经轮每批圈数（1-32）' },
     wheel_rounds_per_burst: { type: 'integer', minimum: 1, maximum: 32 },
@@ -7882,7 +8240,7 @@
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '发起全球法布施（全球 250 国直发 + 本地转经轮 + 本地场能，支持单选或叠加，并支持一步指定四档速度与并发/停留/转经轮/场能/循环参数）',
+      description: '发起全球法布施（全球 250 国直发 + 本地转经轮 + 本地场能，支持单选或叠加，并支持一步指定四档网速预设、自由发送网速与并发/转经轮/场能/循环参数，不限制单国停留时间）',
       inputSchema: {
         type: 'object',
         properties: Object.assign({
@@ -7914,7 +8272,7 @@
     },
     {
       name: 'configure_broadcast',
-      description: '查看或调整法布施发送档位（gentle/balanced/swift/turbo/custom）及全项精细参数（并发数、单国停留、续传次数、转经轮圈数与间隔、场能脉冲间隔、循环间隔与轮次及三模开关），发送中也可实时热生效',
+      description: '查看或调整法布施按网速划分的发送档位（gentle 256 KB/s / balanced 2 MB/s / swift 10 MB/s / turbo 不限速 / custom 自定义）及全项精细参数（自由发送网速上限、并发数、续传次数、转经轮圈数与间隔、场能脉冲间隔、循环间隔与轮次及三模开关），不限制单国停留时间，发送中实时热生效',
       inputSchema: {
         type: 'object',
         properties: Object.assign({
@@ -8105,8 +8463,8 @@
     },
     {
       name: 'fabushi_send_dharma',
-      title: '发起全球法布施（249 国直发 + 本地转经轮/场能 + 四档调速与持续循环）',
-      description: `直接向全球 249 个国家/地区发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不上传正文至云服务器），支持内置经典（${CANONICAL_SUTRAS.join('、')}）、自定义经文（custom_title + custom_text）或本机/内联文件；支持一步传入四档速度（speed_preset）、并发数（global_concurrency）、每国停留（country_dwell_ms）、本地转经轮（local_loopback）、本地场能（field_energy）与持续循环（looping）`,
+      title: '发起全球法布施（249 国直发 + 本地转经轮/场能 + 网速档位与持续循环）',
+      description: `直接向全球 249 个国家/地区发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不上传正文至云服务器），支持内置经典（${CANONICAL_SUTRAS.join('、')}）、自定义经文（custom_title + custom_text）或本机/内联文件；支持一步传入按网速划分的四档预设（speed_preset）、自由发送网速（speed_limit_kbps / speed_limit_mbps）、并发数（global_concurrency）、本地转经轮（local_loopback）、本地场能（field_energy）与持续循环（looping）`,
       inputSchema: {
         type: 'object',
         properties: Object.assign({
@@ -8135,8 +8493,8 @@
     },
     {
       name: 'fabushi_configure_broadcast',
-      title: '调整法布施发送档位与参数',
-      description: '查看或调整全球法布施发送速度档位（gentle 舒缓静心 / balanced 标准均衡 / swift 疾速精进 / turbo 全速极涌 / custom 自定义）与全项精细参数（并发数、单国停留、续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环间隔与轮次、以及全球/本地转经轮/本地场能开关），发送中即时热生效并持久化保存',
+      title: '调整法布施发送档位与网速参数',
+      description: '查看或调整全球法布施按发送网速划分的四档预设（gentle 舒缓静心 256 KB/s / balanced 标准均衡 2 MB/s / swift 疾速精进 10 MB/s / turbo 全速极涌 不限速 / custom 自定义）与全项精细参数（自由发送网速上限、并发数、续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环间隔与轮次、以及全球/本地转经轮/本地场能开关），不限制单国停留时间，发送中即时热生效并持久化保存',
       inputSchema: {
         type: 'object',
         properties: Object.assign({
@@ -8150,8 +8508,8 @@
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       execution_surface: 'hybrid',
       ui_mode: 'pip',
-      intents: ['调整发送速度', '切换发送档位', '调快发送速度', '设置全速档', '设置疾速档', '设置舒缓档', '调整并发数', '调整转经轮参数', '调整场能参数', '修改法布施参数', 'configure broadcast', 'set broadcast speed'],
-      examples: ['把发送速度调到疾速档', '切换到全速档并开启本地转经轮', '把并发调到10，单国停留200毫秒'],
+      intents: ['调整发送速度', '切换发送档位', '调快发送速度', '设置全速档', '设置疾速档', '设置舒缓档', '调整网速', '调整并发数', '调整转经轮参数', '调整场能参数', '修改法布施参数', 'configure broadcast', 'set broadcast speed'],
+      examples: ['把发送速度调到疾速档', '切换到全速档并开启本地转经轮', '把发送网速设为5MB/s，并发调到8'],
       execute: executeConfigureBroadcast,
     },
     {
@@ -8800,7 +9158,9 @@
     getAuthState: () => Object.assign({}, authState),
     getBroadcastState: () => Object.assign({}, activeBroadcast, { abortController: null, onParamsUpdated: null }),
     getBroadcastConfig: () => Object.assign({}, broadcastConfig),
+    normalizeBroadcastConfig: (raw, base) => normalizeBroadcastConfig(raw, base),
     configureBroadcast: patch => executeConfigureBroadcast(patch),
+    openBroadcastSettingsSheet: open => openBroadcastSettingsSheet(open),
     getGlobalTargetsCount: () => globalCountryTargets.length,
     getDirectTransport: () => resolveDirectBroadcastTransport(),
     getPaymentState: () => Object.assign({}, paymentState, { verifyRetryTimer: null }),

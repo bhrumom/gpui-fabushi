@@ -6613,3 +6613,22 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` <= 800 lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+---
+
+## Fabushi v2.69.2 Global Dharma Bandwidth-Based Speed Tiers & Free Rate Control Verification (2026-12-17, Append-Only)
+
+- **Bandwidth-Based Speed Tiers & Removal of Per-Country Dwell Limit (`fabushi_miniapp`, `fabushi_miniapp_wasm`, flagship `.fapp` `v1.6.9`)**:
+  - Replaced `country_dwell_ms` (`单国停留时长`) with `speed_limit_kbps` (`0` = unlimited / full line speed, `1..=1_048_576` KB/s) and optional `speed_limit_mbps` across `BroadcastConfig`, FAMAP manifest (`crates/fabushi_miniapp/src/manifest.rs`), server `fabushi_configure_broadcast` (`crates/fabushi_miniapp/src/web_server.rs`), offline `.fapp` manifest (`crates/fabushi_miniapp/fapp/manifest.json`), `SKILL.md`, and `host_shell.html` / `hosted_bundle.html`.
+  - Configured complete per-tier default parameters: `gentle` (`🕯️ 舒缓静心`: `256 KB/s`, 1 concurrent, wheel 2/900ms, field 1400ms, loop 5s), `balanced` (`⚡ 标准均衡`: `2 MB/s`, 4 concurrent, wheel 4/450ms, field 800ms, loop 2s), `swift` (`🚀 疾速精进`: `10 MB/s`, 8 concurrent, wheel 8/220ms, field 420ms, loop 1s), and `turbo` (`🔥 全速极涌`: `不限速`, 16 concurrent, wheel 16/100ms, field 220ms, loop 0s), with automatic non-destructive migration of pre-v1.6.9 persisted dwell configs.
+  - Implemented shared hot-adjustable token-bucket bandwidth pacer (`createBandwidthPacer`), dynamic pacing slice sizing, 2-second rolling-window throughput telemetry, and free speed UI controls (multi-scale slider `16 KB/s` → `500 MB/s` → `不限速`, decimal custom numeric input, `KB/s` / `MB/s` unit switch, and `不限速` toggle).
+- **Verified Build & Test Evidence (`v2.69.2` / `.fapp` `v1.6.9`)**:
+  - `CARGO_BUILD_JOBS=4 python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`1,374,837` bytes, `28` C-ABI exports verified, `host_shell.html` byte-identical to `hosted_bundle.html`).
+  - `CARGO_BUILD_JOBS=4 cargo test -p fabushi_miniapp --features server`: **41 / 41 PASS** (39 lib tests incl. v1.6.9 bandwidth tier, fractional MB/s, & no-dwell UI/manifest guards + 2 `publish_fabushi_miniapp`).
+  - `CARGO_TARGET_DIR=$PWD/target CARGO_BUILD_JOBS=4 cargo test --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml`: **16 / 16 PASS** (**57 / 57 Rust/WASM PASS**).
+  - `node scripts/test_fabushi_miniapp_perf.mjs`: **7 / 7 Scenarios PASS** (Dual-Tab 10s `3.1 FPS` / `0` hidden draws & DOM writes / `5.56 KB/s` steady IPC; 249-Country Canvas `8` fills/frame; Staging Resilience; WebMCP Boot; Full-File 2.5 MiB SHA-256 Integrity; Legacy Fallback & 4 MiB Loopback Split; Scenario G: all 4 bandwidth tiers, legacy dwell migration, 10-country tiny send zero-dwell `141 ms`, 2 MiB @ `512 KB/s` paced `3,750 ms`, live hot-switch `64 KB/s` → `turbo` `532 ms`, and interactive settings sheet DOM slider/input/unit/unlimited checks).
+- **Mandatory Delivery Guardrails (`v2.69.2`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN** (single root `target/`, zero nested `target/`).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).

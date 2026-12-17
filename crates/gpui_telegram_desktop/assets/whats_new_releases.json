@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.69.2",
+    "date": "2026-12-17",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面升级「全球法布施 / 禅房」小程序（`com.fabushi.global-dharma` 升级至 `v1.6.9`）的发送档位体系，**改为按每秒发送网速区分四档预设并彻底移除「单国停留时长」限制**：`🕯️ 舒缓静心`（`256 KB/s` · 1并发）、`⚡ 标准均衡`（`2 MB/s` · 4并发，默认）、`🚀 疾速精进`（`10 MB/s` · 8并发）、`🔥 全速极涌`（`不限速` · 16并发），每档均内置完整的默认并发、本地转经轮、本地场能与循环间隔参数，历史旧配置自动无感迁移至对应网速档位。",
+            "全新「发送网速上限」自由调节体验与真实带宽控速引擎：在「发送档位与参数」面板中提供非线性全尺度网速滑块（`16 KB/s` → `500 MB/s` → `不限速`）、自定义数值输入框（支持小数）、`KB/s` / `MB/s` 一键单位切换与 `不限速` 快捷开关；底层新增跨并发国家共享的令牌桶带宽控速器与动态切片步长，支持发送途中随时实时热调速（加速即时唤醒），并升级 2 秒滑动窗口实时速率统计以精准呈现当前网速。",
+            "同步升级 FAMAP 能力清单、离线 `.fapp` 清单与 WebMCP 工具协议（`fabushi_configure_broadcast` / `configure_broadcast` / `fabushi_send_dharma` / `dedicate_merit`），原生支持 AI 助手通过 `speed_preset`、`speed_limit_kbps` 与 `speed_limit_mbps` 一步按网速调速并发送。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the sending tiers in the \"Global Dharma & Zen Room\" mini-app (`com.fabushi.global-dharma` upgraded to `v1.6.9`) to be **differentiated by outbound network speed (bytes/sec) with per-country dwell time limits removed**: `Gentle` (`256 KB/s`, 1 concurrent), `Balanced` (`2 MB/s`, 4 concurrent, default), `Swift` (`10 MB/s`, 8 concurrent), and `Turbo` (`Unlimited`, 16 concurrent). Each tier includes complete default parameters for concurrency, Local Prayer Wheel, Local Field Energy, and loop interval, with automatic non-destructive migration of legacy persisted configs.",
+            "Added free network-speed adjustment UI and a shared token-bucket bandwidth pacer: the Broadcast Settings sheet now provides a multi-scale speed slider (`16 KB/s` to `500 MB/s` to `Unlimited`), a custom numeric input (supporting decimals), `KB/s` / `MB/s` unit toggle, and an `Unlimited` quick toggle. Outbound global sending is paced accurately across all concurrent workers with dynamic slice sizing, instant wake-up on live mid-broadcast speed changes, and a 2-second rolling throughput HUD.",
+            "Updated the FAMAP capability manifest, offline `.fapp` manifest, and WebMCP tool schemas (`fabushi_configure_broadcast`, `configure_broadcast`, `fabushi_send_dharma`, `dedicate_merit`) so AI assistants can directly set presets or arbitrary bandwidth caps via `speed_preset`, `speed_limit_kbps`, and `speed_limit_mbps`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.69.1",
     "date": "2026-12-17",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.1",

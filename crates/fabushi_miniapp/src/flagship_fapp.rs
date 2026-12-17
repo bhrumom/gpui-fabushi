@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.6.8";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.9";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -874,6 +874,33 @@ mod tests {
                 "flagship ui/web/app.js must NOT reintroduce truncation pattern `{forbidden_truncation}`"
             );
         }
+
+        // 9. v1.6.9 bandwidth-based speed tiers & free rate control (no per-country dwell limit):
+        for required in [
+            "speed_limit_kbps",
+            "formatSpeedLimitKbps",
+            "SPEED_SLIDER_STOPS_KBPS",
+            "createBandwidthPacer",
+            "cfg-num-speed",
+            "cfg-speed-unlimited",
+        ] {
+            assert!(
+                app_js.contains(required),
+                "flagship ui/web/app.js missing v1.6.9 bandwidth-tier symbol `{required}`"
+            );
+        }
+        for forbidden_dwell_ui in ["单国停留时长", "cfg-inp-country_dwell_ms"] {
+            assert!(
+                !app_js.contains(forbidden_dwell_ui),
+                "flagship ui/web/app.js must NOT reintroduce removed per-country dwell UI `{forbidden_dwell_ui}`"
+            );
+        }
+        let manifest_str = flagship_manifest_json();
+        assert!(manifest_str.contains("\"speedLimitKbps\""));
+        assert!(manifest_str.contains("\"speed_limit_kbps\""));
+        assert!(manifest_str.contains("\"speedLimitMbps\""));
+        assert!(!manifest_str.contains("\"countryDwellMs\""));
+        assert!(!manifest_str.contains("\"country_dwell_ms\""));
     }
 }
 

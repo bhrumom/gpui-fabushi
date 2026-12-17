@@ -2924,16 +2924,12 @@ async fn agent_action_handler(
         }
         "fabushi_configure_broadcast" | "configure_broadcast" => {
             let bcfg = resolve_broadcast_config(&req.arguments, None);
-            let dwell_desc = if bcfg.country_dwell_ms == 0 {
-                "0ms（无停留全速）".to_string()
-            } else {
-                format!("{}ms", bcfg.country_dwell_ms)
-            };
+            let speed_desc = bcfg.format_speed_limit();
             let summary = format!(
-                "已解析发送参数（{}）：全球并发 {} 国、每国停留 {}、续传 {} 次、转经轮 {} 圈/{}ms、场能脉冲 {}ms、循环间隔 {}s。",
+                "已解析发送参数（{}）：发送网速 {}、全球并发 {} 国、续传 {} 次、转经轮 {} 圈/{}ms、场能脉冲 {}ms、循环间隔 {}s。",
                 bcfg.speed_preset_label,
+                speed_desc,
                 bcfg.global_concurrency,
-                dwell_desc,
                 bcfg.sustain_bursts,
                 bcfg.wheel_rounds_per_burst,
                 bcfg.wheel_interval_ms,
@@ -3939,7 +3935,7 @@ mod tests {
             .unwrap();
         assert_eq!(rep_over.status().as_u16(), 400);
 
-        // AI tool: `fabushi_configure_broadcast` resolves gears + clamped custom overrides
+        // AI tool: `fabushi_configure_broadcast` resolves speed gears + free bandwidth custom overrides
         let cfg_resp = client
             .post(format!("{base}/api/v1/fabushi-miniapp/agent-action"))
             .bearer_auth(&token)
@@ -3948,7 +3944,7 @@ mod tests {
                 "arguments": {
                     "speed_preset": "swift",
                     "global_concurrency": 12,
-                    "country_dwell_ms": 150,
+                    "speed_limit_kbps": 5120,
                     "wheel_rounds_per_burst": 16
                 }
             }))
@@ -3961,7 +3957,7 @@ mod tests {
         assert_eq!(cfg_body["data"]["configured"], true);
         assert_eq!(cfg_body["data"]["speed_preset"], "custom");
         assert_eq!(cfg_body["data"]["broadcast_config"]["global_concurrency"], 12);
-        assert_eq!(cfg_body["data"]["broadcast_config"]["country_dwell_ms"], 150);
+        assert_eq!(cfg_body["data"]["broadcast_config"]["speed_limit_kbps"], 5120);
         assert_eq!(cfg_body["data"]["broadcast_config"]["wheel_rounds_per_burst"], 16);
 
         // AI tool: `fabushi_send_dharma` with one-shot `speed_preset: "turbo"`
@@ -3985,7 +3981,7 @@ mod tests {
         assert_eq!(send_body["data"]["dispatched"], true);
         assert_eq!(send_body["data"]["speed_preset"], "turbo");
         assert_eq!(send_body["data"]["broadcast_config"]["global_concurrency"], 16);
-        assert_eq!(send_body["data"]["broadcast_config"]["country_dwell_ms"], 0);
+        assert_eq!(send_body["data"]["broadcast_config"]["speed_limit_kbps"], 0);
 
         server_task.abort();
     }

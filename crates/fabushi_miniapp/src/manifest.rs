@@ -228,13 +228,27 @@ pub fn resolve_country_targets(raw: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// Canonical configurable broadcast speed gear & pacing parameters shared by
+fn default_balanced_speed_limit_kbps() -> u32 {
+    2048
+}
+
+fn trim_speed_decimals(val: f64) -> String {
+    let s = format!("{val:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Maximum configurable outbound sending speed cap in KiB/s (`1_048_576` KiB/s = 1 GiB/s; `0` = unlimited).
+pub const MAX_BROADCAST_SPEED_LIMIT_KBPS: u32 = 1_048_576;
+
+/// Canonical configurable broadcast speed gear & bandwidth pacing parameters shared by
 /// FAMAP manifest, server agent actions, and the MiniApp WASM/WebMCP runtime.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BroadcastConfig {
     pub speed_preset: String,
     pub speed_preset_label: String,
-    pub country_dwell_ms: u32,
+    /// Target outbound sending speed cap in KiB/s (`0` = unlimited / full line speed; `1024` = 1 MB/s).
+    #[serde(default = "default_balanced_speed_limit_kbps")]
+    pub speed_limit_kbps: u32,
     pub global_concurrency: u8,
     pub sustain_bursts: u8,
     pub wheel_rounds_per_burst: u8,
@@ -253,19 +267,19 @@ impl BroadcastConfig {
         let canonical = match lower.as_str() {
             "gentle" | "slow" | "calm" | "meditate" => "gentle",
             "swift" | "fast" | "rapid" | "high" => "swift",
-            "turbo" | "max" | "ultra" | "extreme" | "full" => "turbo",
+            "turbo" | "max" | "ultra" | "extreme" | "full" | "unlimited" => "turbo",
             _ if matches!(trimmed, "舒缓" | "舒缓静心" | "静心" | "慢" | "慢速") => "gentle",
             _ if matches!(trimmed, "疾速" | "疾速精进" | "快速" | "快" | "高速") => "swift",
-            _ if matches!(trimmed, "全速" | "全速极涌" | "极速" | "最高" | "满速") => "turbo",
+            _ if matches!(trimmed, "全速" | "全速极涌" | "极速" | "最高" | "满速" | "不限速") => "turbo",
             _ => "balanced",
         };
         match canonical {
             "gentle" => Self {
                 speed_preset: "gentle".to_string(),
                 speed_preset_label: "🕯️ 舒缓静心".to_string(),
-                country_dwell_ms: 2200,
+                speed_limit_kbps: 256,
                 global_concurrency: 1,
-                sustain_bursts: 3,
+                sustain_bursts: 0,
                 wheel_rounds_per_burst: 2,
                 wheel_interval_ms: 900,
                 wheel_standalone_bursts: 4,
@@ -277,9 +291,9 @@ impl BroadcastConfig {
             "swift" => Self {
                 speed_preset: "swift".to_string(),
                 speed_preset_label: "🚀 疾速精进".to_string(),
-                country_dwell_ms: 280,
-                global_concurrency: 6,
-                sustain_bursts: 1,
+                speed_limit_kbps: 10_240,
+                global_concurrency: 8,
+                sustain_bursts: 0,
                 wheel_rounds_per_burst: 8,
                 wheel_interval_ms: 220,
                 wheel_standalone_bursts: 6,
@@ -291,7 +305,7 @@ impl BroadcastConfig {
             "turbo" => Self {
                 speed_preset: "turbo".to_string(),
                 speed_preset_label: "🔥 全速极涌".to_string(),
-                country_dwell_ms: 0,
+                speed_limit_kbps: 0,
                 global_concurrency: 16,
                 sustain_bursts: 0,
                 wheel_rounds_per_burst: 16,
@@ -305,9 +319,9 @@ impl BroadcastConfig {
             _ => Self {
                 speed_preset: "balanced".to_string(),
                 speed_preset_label: "⚡ 标准均衡".to_string(),
-                country_dwell_ms: 850,
-                global_concurrency: 2,
-                sustain_bursts: 2,
+                speed_limit_kbps: 2048,
+                global_concurrency: 4,
+                sustain_bursts: 0,
                 wheel_rounds_per_burst: 4,
                 wheel_interval_ms: 450,
                 wheel_standalone_bursts: 4,
@@ -319,8 +333,22 @@ impl BroadcastConfig {
         }
     }
 
+    /// Formats `speed_limit_kbps` into a human-readable Chinese/SI rate label.
+    pub fn format_speed_limit(&self) -> String {
+        if self.speed_limit_kbps == 0 {
+            return "不限速（全速）".to_string();
+        }
+        if self.speed_limit_kbps >= 1_048_576 {
+            format!("{} GB/s", trim_speed_decimals(self.speed_limit_kbps as f64 / 1_048_576.0))
+        } else if self.speed_limit_kbps >= 1024 {
+            format!("{} MB/s", trim_speed_decimals(self.speed_limit_kbps as f64 / 1024.0))
+        } else {
+            format!("{} KB/s", self.speed_limit_kbps)
+        }
+    }
+
     fn matches_preset_core(&self, preset: &Self) -> bool {
-        self.country_dwell_ms == preset.country_dwell_ms
+        self.speed_limit_kbps == preset.speed_limit_kbps
             && self.global_concurrency == preset.global_concurrency
             && self.sustain_bursts == preset.sustain_bursts
             && self.wheel_rounds_per_burst == preset.wheel_rounds_per_burst
@@ -359,13 +387,41 @@ fn read_u64_arg(args: &Value, keys: &[&str]) -> Option<u64> {
                     return Some(f.round() as u64);
                 }
             }
+            if let Some(s) = val.as_str() {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() && f >= 0.0 {
+                        return Some(f.round() as u64);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_f64_arg(args: &Value, keys: &[&str]) -> Option<f64> {
+    let map = args.as_object()?;
+    for key in keys {
+        if let Some(val) = map.get(*key) {
+            if let Some(f) = val.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f);
+                }
+            }
+            if let Some(s) = val.as_str() {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() && f >= 0.0 {
+                        return Some(f);
+                    }
+                }
+            }
         }
     }
     None
 }
 
 /// Resolves a normalized, safely clamped `BroadcastConfig` from AI tool arguments
-/// (supporting both `snake_case` and `camelCase`, preset names, and fine-grained overrides).
+/// (supporting both `snake_case` and `camelCase`, preset names, and free bandwidth overrides).
 pub fn resolve_broadcast_config(args: &Value, base: Option<&BroadcastConfig>) -> BroadcastConfig {
     let preset_arg = args
         .as_object()
@@ -390,9 +446,56 @@ pub fn resolve_broadcast_config(args: &Value, base: Option<&BroadcastConfig>) ->
         base.cloned().unwrap_or_else(|| BroadcastConfig::from_preset("balanced"))
     };
 
-    if let Some(v) = read_u64_arg(args, &["country_dwell_ms", "countryDwellMs", "dwell_ms"]) {
-        cfg.country_dwell_ms = (v as u32).clamp(0, 10_000);
+    if let Some(v) = read_u64_arg(
+        args,
+        &[
+            "speed_limit_kbps",
+            "speedLimitKbps",
+            "target_speed_kbps",
+            "targetSpeedKbps",
+            "rate_limit_kbps",
+            "rateLimitKbps",
+            "max_speed_kbps",
+            "maxSpeedKbps",
+        ],
+    ) {
+        cfg.speed_limit_kbps = v.min(MAX_BROADCAST_SPEED_LIMIT_KBPS as u64) as u32;
+    } else if let Some(mbps) = read_f64_arg(
+        args,
+        &[
+            "speed_limit_mbps",
+            "speedLimitMbps",
+            "target_speed_mbps",
+            "targetSpeedMbps",
+            "rate_limit_mbps",
+            "rateLimitMbps",
+            "max_speed_mbps",
+            "maxSpeedMbps",
+        ],
+    ) {
+        cfg.speed_limit_kbps = if mbps <= 0.0 {
+            0
+        } else {
+            (mbps * 1024.0)
+                .round()
+                .clamp(1.0, MAX_BROADCAST_SPEED_LIMIT_KBPS as f64) as u32
+        };
+    } else if let Some(bps) = read_u64_arg(
+        args,
+        &[
+            "speed_limit_bps",
+            "speedLimitBps",
+            "target_speed_bps",
+            "targetSpeedBps",
+        ],
+    ) {
+        cfg.speed_limit_kbps = if bps == 0 {
+            0
+        } else {
+            ((bps.saturating_add(512)) / 1024).clamp(1, MAX_BROADCAST_SPEED_LIMIT_KBPS as u64) as u32
+        };
     }
+
     if let Some(v) = read_u64_arg(
         args,
         &["global_concurrency", "globalConcurrency", "concurrency"],
@@ -609,25 +712,31 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                     "speed_preset": {
                         "type": "string",
                         "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
-                        "description": "发送速度档位：gentle(舒缓静心 2.2s/1并发)、balanced(标准均衡 0.85s/2并发，默认)、swift(疾速精进 0.28s/6并发)、turbo(全速极涌 0ms/16并发) 或 custom"
+                        "description": "按发送网速划分的四档预设：gentle(舒缓静心 256 KB/s · 1并发)、balanced(标准均衡 2 MB/s · 4并发，默认)、swift(疾速精进 10 MB/s · 8并发)、turbo(全速极涌 不限速 · 16并发) 或 custom(自定义网速)"
                     },
-                    "country_dwell_ms": {
+                    "speed_limit_kbps": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 10000,
-                        "description": "全球直发每个国家的停留/持续发包时长毫秒数（0 表示不停留全速直发，默认按所选档位）"
+                        "maximum": 1048576,
+                        "description": "全球直发目标发送网速上限（单位 KB/s，1024 = 1 MB/s，0 表示不限速全速直发，默认按所选档位，可自由调节）"
+                    },
+                    "speed_limit_mbps": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1024,
+                        "description": "可选发送网速上限（单位 MB/s，支持小数如 1.5、5、20，0 表示不限速；与 speed_limit_kbps 二选一）"
                     },
                     "global_concurrency": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 24,
-                        "description": "全球直发同时并发发送的国家数量（1-24，1 为逐国巡航，16 为极速并发）"
+                        "description": "全球直发同时并发发送的国家数量（1-24，与发送网速协同调速）"
                     },
                     "sustain_bursts": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 8,
-                        "description": "单个国家在停留窗口内的续传实发次数（0-8）"
+                        "description": "单个国家额外续传次数（0-8，默认 0 表示每国完整发送 1 次）"
                     },
                     "wheel_rounds_per_burst": {
                         "type": "integer",
@@ -752,21 +861,27 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
     });
     let configure_broadcast_tool = json!({
             "name": "fabushi_configure_broadcast",
-            "title": "调整法布施发送档位与参数",
-            "description": "查看或调整全球法布施的发送速度档位（gentle 舒缓静心 / balanced 标准均衡 / swift 疾速精进 / turbo 全速极涌 / custom 自定义）及各项精细参数（全球并发国家数、单国停留时长、单国续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环轮间间隔与轮次、以及全球/本地转经轮/本地场能模式开关），支持运行中实时生效并持久化保存",
+            "title": "调整法布施发送档位与网速参数",
+            "description": "查看或调整全球法布施的发送网速档位（gentle 舒缓静心 256 KB/s / balanced 标准均衡 2 MB/s / swift 疾速精进 10 MB/s / turbo 全速极涌 不限速 / custom 自定义网速）及各项精细参数（自由发送网速上限、全球并发国家数、单国续传次数、转经轮每批圈数与间隔、场能脉冲间隔、循环轮间间隔与轮次、以及全球/本地转经轮/本地场能模式开关），不限制单国停留时间，支持运行中实时生效并持久化保存",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "speed_preset": {
                         "type": "string",
                         "enum": ["gentle", "balanced", "swift", "turbo", "custom"],
-                        "description": "发送速度档位：gentle(舒缓静心)、balanced(标准均衡)、swift(疾速精进)、turbo(全速极涌) 或 custom(自定义)"
+                        "description": "发送网速档位：gentle(舒缓静心 256 KB/s)、balanced(标准均衡 2 MB/s)、swift(疾速精进 10 MB/s)、turbo(全速极涌 不限速) 或 custom(自定义)"
                     },
-                    "country_dwell_ms": {
+                    "speed_limit_kbps": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 10000,
-                        "description": "全球直发每国停留/持续发送毫秒数（0-10000，0 表示不停留全速）"
+                        "maximum": 1048576,
+                        "description": "全球直发目标发送网速上限（单位 KB/s，1024 = 1 MB/s，0 表示不限速全速直发，支持任意网速自由调节）"
+                    },
+                    "speed_limit_mbps": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1024,
+                        "description": "可选发送网速上限（单位 MB/s，支持小数如 1.5、5、20，0 表示不限速；与 speed_limit_kbps 二选一）"
                     },
                     "global_concurrency": {
                         "type": "integer",
@@ -778,7 +893,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 8,
-                        "description": "单国停留窗口内续传发包次数（0-8）"
+                        "description": "单国额外续传发包次数（0-8，默认 0）"
                     },
                     "wheel_rounds_per_burst": {
                         "type": "integer",
@@ -866,7 +981,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
             "examples": [
                 "把法布施发送速度调到疾速档",
                 "切换到全速极涌档并开启本地转经轮",
-                "把全球并发调到8，每国停留设为300毫秒",
+                "把发送网速设为5MB/s，全球并发调到8",
                 "调快本地转经轮每批16圈"
             ]
     });
@@ -1224,7 +1339,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
          1) 当用户要求发送、布施或向全球/指定国家传递任何内置佛经（{}）或 R2 法宝包时，必须直接调用 `fabushi_send_dharma` 工具执行，切勿仅用纯文本回复或编造已发送的功德回执。\
          2) **本机文件与自定义文件直发完全原生支持（无需系统文件选择器）**：当用户要求发送本机文件或自建文件（如 `.txt`/`.md`/`.pdf`/`.zip`/图片/音频）到全球或指定国家时，直接调用 `fabushi_send_dharma`，传入 `file_path`（由宿主安全解析注入）或 `file_name` + `file_text` / `file_base64`（可选 `file_mime_type`），并可自由组合 `target_country`、`looping: true`、`interval_secs`、`max_rounds`；在线 WebView、离线 `.fapp` 与无头服务端均完整支持，切勿声称受限于系统 File Picker 无法发送文件！\
          3) **任意非内置经典与自动循环发送完全原生支持**：当用户要求从网上下载或发送 8 部内置经典以外的经文（例如《僧伽吒经》）并循环发送时，先获取经文文本（如通过 `web_search` + `web_extract` 下载或由用户提供），然后直接调用 `fabushi_send_dharma`，传入 `custom_title`（经名）、`custom_text`（经文正文）、`target_country`（默认 `ALL`）与 `looping: true`（可选 `interval_secs`、`max_rounds`）。切勿声称「全球法布施」不支持自定义经文或不支持后台循环发送！\
-         4) **发送速度档位与全参数实时可调**：支持 4 个预设档位（`gentle` 舒缓静心 2.2s/1并发、`balanced` 标准均衡 0.85s/2并发、`swift` 疾速精进 0.28s/6并发、`turbo` 全速极涌 0ms/16并发）与全项精调参数（`country_dwell_ms`、`global_concurrency`、`sustain_bursts`、`local_loopback`、`field_energy`、`wheel_rounds_per_burst`、`wheel_interval_ms`、`field_interval_ms`、`loop_interval_secs`、`max_rounds`）。用户要求调速或修改参数时调用 `fabushi_configure_broadcast`（运行中即时生效），或直接在 `fabushi_send_dharma` 中附带参数一步调参并发送！\
+         4) **按发送网速划分四档预设与全参数实时可调（不限制单国停留时间）**：支持 4 个网速档位预设（`gentle` 舒缓静心 256 KB/s · 1并发、`balanced` 标准均衡 2 MB/s · 4并发、`swift` 疾速精进 10 MB/s · 8并发、`turbo` 全速极涌 不限速 · 16并发）与自由网速及全项精调参数（`speed_limit_kbps`、`speed_limit_mbps`、`global_concurrency`、`sustain_bursts`、`local_loopback`、`field_energy`、`wheel_rounds_per_burst`、`wheel_interval_ms`、`field_interval_ms`、`loop_interval_secs`、`max_rounds`）。用户要求调速或修改参数时调用 `fabushi_configure_broadcast`（运行中即时生效），或直接在 `fabushi_send_dharma` 中附带参数一步调速并发送！\
          5) 当用户查询个人法布施进度、当前发送档位参数、后台循环轮次或累计功德时调用 `fabushi_get_status`；停止前台或后台循环发送时调用 `fabushi_stop_dharma`；诵读内置经典调用 `fabushi_read_sutra` / `fabushi_list_sutras`；进入禅室共修调用 `fabushi_start_zen_practice`；补录/打卡诵经功课调用 `fabushi_record_practice`。\
          6) 严禁伪造未执行的法布施或功德数据；仅在文件不可读取或无法获取正文文本时如实告知原因。",
         sutra_titles_joined
@@ -1360,7 +1475,9 @@ mod tests {
         assert!(send_props["file_base64"].is_object());
         assert!(send_props["file_mime_type"].is_object());
         assert!(send_props["speed_preset"].is_object());
-        assert!(send_props["country_dwell_ms"].is_object());
+        assert!(send_props["speed_limit_kbps"].is_object());
+        assert!(send_props["speed_limit_mbps"].is_object());
+        assert!(send_props.get("country_dwell_ms").is_none());
         assert!(send_props["global_concurrency"].is_object());
         assert!(send_props["sustain_bursts"].is_object());
         assert!(send_props["local_loopback"].is_object());
@@ -1491,20 +1608,35 @@ mod tests {
     fn broadcast_config_presets_aliases_and_clamping_work() {
         let def = resolve_broadcast_config(&json!({}), None);
         assert_eq!(def.speed_preset, "balanced");
-        assert_eq!(def.country_dwell_ms, 850);
-        assert_eq!(def.global_concurrency, 2);
+        assert_eq!(def.speed_limit_kbps, 2048);
+        assert_eq!(def.global_concurrency, 4);
+        assert_eq!(def.sustain_bursts, 0);
+        assert_eq!(def.format_speed_limit(), "2 MB/s");
 
-        let turbo = resolve_broadcast_config(&json!({ "speed_preset": "全速" }), None);
+        let gentle = resolve_broadcast_config(&json!({ "speed_preset": "舒缓" }), None);
+        assert_eq!(gentle.speed_preset, "gentle");
+        assert_eq!(gentle.speed_limit_kbps, 256);
+        assert_eq!(gentle.global_concurrency, 1);
+        assert_eq!(gentle.format_speed_limit(), "256 KB/s");
+
+        let swift = resolve_broadcast_config(&json!({ "speed_preset": "疾速" }), None);
+        assert_eq!(swift.speed_preset, "swift");
+        assert_eq!(swift.speed_limit_kbps, 10_240);
+        assert_eq!(swift.global_concurrency, 8);
+        assert_eq!(swift.format_speed_limit(), "10 MB/s");
+
+        let turbo = resolve_broadcast_config(&json!({ "speed_preset": "不限速" }), None);
         assert_eq!(turbo.speed_preset, "turbo");
-        assert_eq!(turbo.country_dwell_ms, 0);
+        assert_eq!(turbo.speed_limit_kbps, 0);
         assert_eq!(turbo.global_concurrency, 16);
         assert_eq!(turbo.wheel_rounds_per_burst, 16);
+        assert_eq!(turbo.format_speed_limit(), "不限速（全速）");
 
         let custom = resolve_broadcast_config(
             &json!({
                 "speedPreset": "swift",
                 "globalConcurrency": 999,
-                "countryDwellMs": 150,
+                "speedLimitMbps": 1.5,
                 "wheelRoundsPerBurst": 64,
                 "wheelIntervalMs": 10
             }),
@@ -1512,9 +1644,17 @@ mod tests {
         );
         assert_eq!(custom.speed_preset, "custom");
         assert_eq!(custom.global_concurrency, 24);
-        assert_eq!(custom.country_dwell_ms, 150);
+        assert_eq!(custom.speed_limit_kbps, 1536);
+        assert_eq!(custom.format_speed_limit(), "1.5 MB/s");
         assert_eq!(custom.wheel_rounds_per_burst, 32);
         assert_eq!(custom.wheel_interval_ms, 50);
+
+        let clamped = resolve_broadcast_config(
+            &json!({ "speed_limit_kbps": 9_999_999 }),
+            None,
+        );
+        assert_eq!(clamped.speed_limit_kbps, MAX_BROADCAST_SPEED_LIMIT_KBPS);
+        assert_eq!(clamped.format_speed_limit(), "1 GB/s");
     }
 
     #[test]

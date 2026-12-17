@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 /// Bounded wait when acquiring `engine.lock` on the lasting profile so a newly spawned sidecar
 /// waits for a gracefully exiting sibling engine's `CefRuntime::drop` cleanup instead of
 /// prematurely falling back to a throwaway profile.
-const PROFILE_LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(1200);
+const PROFILE_LOCK_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const PROFILE_LOCK_RETRY_STEP: Duration = Duration::from_millis(25);
 
 pub struct Profile {
@@ -29,6 +29,8 @@ pub struct Profile {
     pub cache: PathBuf,
     /// Deleted on exit (the throwaway profile).
     pub temporary: bool,
+    /// Human-readable reason when `temporary == true` (reported to host via `EngineMsg::Ready`).
+    pub fallback_reason: Option<String>,
     _lock: Option<File>,
 }
 
@@ -36,33 +38,53 @@ impl Profile {
     pub fn open() -> Self {
         let lasting_root = resolve_lasting_profile_root();
         let isolated_downloads_base = isolated_downloads_dir(&lasting_root);
+        let lasting_lock = acquire_lock_with_retry(&lasting_root, PROFILE_LOCK_RETRY_TIMEOUT);
+        let mut fallback_reason: Option<String> = None;
+
         #[cfg(target_os = "macos")]
-        let decision = crate::mac_app::decide_cookie_key();
-        let lasting = match acquire_lock_with_retry(&lasting_root, PROFILE_LOCK_RETRY_TIMEOUT) {
-            Some(lock) => Some(lock),
+        let lasting_lock = match lasting_lock {
+            Some(lock) => match crate::mac_app::decide_cookie_key_for_profile(&lasting_root, true) {
+                Ok(()) => Some(lock),
+                Err(why) => {
+                    eprintln!("engine-profile: {why}; this run uses a throwaway profile");
+                    fallback_reason = Some(why);
+                    None
+                }
+            },
             None => {
+                // Still initialize `COOKIE_KEY` read-only without mutating the locked lasting dir.
+                let _ = crate::mac_app::decide_cookie_key_for_profile(&lasting_root, false);
                 eprintln!(
                     "engine-profile: lasting profile '{}' is locked by another live engine; this run uses a throwaway profile",
                     lasting_root.display()
                 );
+                fallback_reason = Some(
+                    "another browser engine instance still holds engine.lock after waiting 5s"
+                        .into(),
+                );
                 None
             }
         };
-        #[cfg(target_os = "macos")]
-        let lasting = lasting.filter(|_| match lasting_key_check(&lasting_root, &decision) {
-            Ok(()) => true,
-            Err(why) => {
-                eprintln!("engine-profile: {why}; this run uses a throwaway profile");
-                false
-            }
-        });
-        if let Some(lock) = lasting {
+
+        #[cfg(not(target_os = "macos"))]
+        if lasting_lock.is_none() {
+            eprintln!(
+                "engine-profile: lasting profile '{}' is locked by another live engine; this run uses a throwaway profile",
+                lasting_root.display()
+            );
+            fallback_reason = Some(
+                "another browser engine instance still holds engine.lock after waiting 5s".into(),
+            );
+        }
+
+        if let Some(lock) = lasting_lock {
             return Self {
                 cache: lasting_root.join("Default"),
                 root: lasting_root.clone(),
                 lasting_root,
                 isolated_downloads_base,
                 temporary: false,
+                fallback_reason: None,
                 _lock: Some(lock),
             };
         }
@@ -78,6 +100,7 @@ impl Profile {
             lasting_root,
             isolated_downloads_base,
             temporary: true,
+            fallback_reason,
             _lock: lock,
         }
     }
@@ -139,44 +162,6 @@ fn state_dir() -> PathBuf {
 fn legacy_state_dir() -> PathBuf {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
     home.join("Library/Application Support/co.anomaly.opencode")
-}
-
-/// macOS: whether this run may use the lasting profile without making its saved sign-ins
-/// unreadable. The key that encrypts the profile's cookies is recorded beside them in
-/// `fabushi-cookie-key` (with read-only fallback to legacy `opencode-cookie-key`), written only
-/// by a run that may use the profile:
-/// - A Developer ID build on the mock key (its keychain is locked or missing, or
-///   `FABUSHI_BROWSER_MOCK_KEYCHAIN=1`) never uses the lasting profile, whatever it holds, so it
-///   neither writes mock-key cookies into a Keychain profile nor records `mock` on a fresh one.
-/// - A run whose key differs from the recorded one never uses it.
-/// - A profile with cookies and no record is taken as written with the Keychain. A Developer ID
-///   run on the Keychain uses it and records `keychain`. A mock-key run never guesses, and does
-///   not use it.
-#[cfg(target_os = "macos")]
-fn lasting_key_check(root: &Path, decision: &crate::mac_app::KeyDecision) -> Result<(), String> {
-    use crate::mac_app::CookieKey;
-    if decision.signed && decision.key == CookieKey::Mock {
-        return Err("a Developer ID build without its Keychain (locked or missing keychain, or FABUSHI_BROWSER_MOCK_KEYCHAIN=1) never writes into the lasting profile".into());
-    }
-    let marker = root.join("fabushi-cookie-key");
-    let legacy_marker = root.join("opencode-cookie-key");
-    let recorded = std::fs::read_to_string(&marker)
-        .ok()
-        .or_else(|| std::fs::read_to_string(&legacy_marker).ok())
-        .and_then(|s| CookieKey::parse(s.trim()));
-    match recorded {
-        Some(recorded) if recorded != decision.key => Err(format!(
-            "the profile's cookies use the {} key and this run the {} key",
-            recorded.name(),
-            decision.key.name()
-        )),
-        Some(_) => Ok(()),
-        None if decision.key == CookieKey::Mock && has_cookie_database(root) => {
-            Err("the profile holds cookies with no record of their key, and a mock-key run never guesses it".into())
-        }
-        None => std::fs::write(&marker, decision.key.name())
-            .map_err(|e| format!("could not record the profile's cookie key ({e})")),
-    }
 }
 
 /// macOS: whether any cookie database exists in the profile: `<context>/Network/Cookies` since

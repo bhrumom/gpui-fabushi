@@ -121,6 +121,8 @@ pub struct EngineDiagnosticsSnapshot {
     pub history_count: usize,
     pub permission_count: usize,
     pub search_engine: SearchEngine,
+    pub profile_temporary: bool,
+    pub profile_fallback_reason: Option<String>,
 }
 
 /// Pending dangerous/executable download save awaiting explicit user confirmation.
@@ -1004,6 +1006,17 @@ struct InnerState {
     prefetch_started: bool,
     consecutive_cdp_timeouts: u32,
     last_pong_at: Option<Instant>,
+    /// Optional CEF cookie partition (`None` for Default context, `Some("profile:<id>")` for
+    /// dedicated fingerprint profile sidecars).
+    cookie_partition: Option<String>,
+    /// Profile namespace key inside `BrowserProfileStore` (`"default"` or `<profile_id>`).
+    profile_store_namespace: String,
+    /// Base `bot_browser` directory holding `profiles/<namespace>/cookies.json` for additive
+    /// startup hydration into live CEF.
+    profile_store_base_dir: Option<PathBuf>,
+    /// Cloud-synced cookies queued while CEF was not yet connected; injected on `EngineMsg::Ready`
+    /// BEFORE `flush_pending_opens()` so tabs open already signed in.
+    staged_synced_cookies: Vec<WireCookie>,
 }
 
 impl InnerState {
@@ -1576,6 +1589,7 @@ pub struct CefEngineHost {
     next_notice_token: AtomicU64,
     shutting_down: Arc<AtomicBool>,
     poisoned_cookies_healed_gen: AtomicU64,
+    hydrated_cookies_gen: AtomicU64,
     tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
     idle_shutdown_generation: Arc<AtomicU64>,
     idle_shutdown_armed: Arc<AtomicBool>,
@@ -1751,6 +1765,10 @@ impl CefEngineHost {
                 prefetch_started: false,
                 consecutive_cdp_timeouts: 0,
                 last_pong_at: None,
+                cookie_partition: None,
+                profile_store_namespace: "default".to_owned(),
+                profile_store_base_dir: None,
+                staged_synced_cookies: Vec::new(),
             })),
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             observers: Arc::new(Mutex::new(HashMap::new())),
@@ -1763,12 +1781,83 @@ impl CefEngineHost {
             next_notice_token: AtomicU64::new(1),
             shutting_down: Arc::new(AtomicBool::new(false)),
             poisoned_cookies_healed_gen: AtomicU64::new(0),
+            hydrated_cookies_gen: AtomicU64::new(0),
             tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             idle_shutdown_generation: Arc::new(AtomicU64::new(0)),
             idle_shutdown_armed: Arc::new(AtomicBool::new(false)),
             idle_shutdown_notify: Arc::new(Notify::new()),
             idle_shutdown_cv: Arc::new((Mutex::new(0), Condvar::new())),
         })
+    }
+
+    /// Configures the default CEF cookie partition (`None` for global Default context, or
+    /// `Some("profile:<id>")` for a dedicated fingerprint profile host) and matching
+    /// `BrowserProfileStore` namespace.
+    pub fn set_cookie_partition(
+        &self,
+        partition: Option<String>,
+        profile_namespace: impl Into<String>,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.cookie_partition = partition.and_then(|p| {
+                let t = p.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            let ns = profile_namespace.into();
+            let trimmed = ns.trim();
+            if !trimmed.is_empty() {
+                g.profile_store_namespace = trimmed.to_owned();
+            }
+        }
+    }
+
+    /// Returns the configured CEF cookie partition for this host (`None` for Default context).
+    pub fn cookie_partition(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.cookie_partition.clone())
+    }
+
+    /// Configures the base `bot_browser` directory holding `profiles/<namespace>/cookies.json` so
+    /// CEF can perform additive non-clobbering startup cookie hydration on `EngineMsg::Ready`.
+    pub fn set_profile_store_base_dir(&self, dir: Option<PathBuf>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.profile_store_base_dir = dir;
+        }
+    }
+
+    /// Stages cloud-synced cookies while CEF is disconnected so they are flushed into the CEF
+    /// cookie store on `EngineMsg::Ready` strictly BEFORE `flush_pending_opens()`.
+    pub fn queue_synced_cookies(&self, cookies: Vec<WireCookie>) {
+        if cookies.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            let mut merged: HashMap<(String, String, String), WireCookie> =
+                HashMap::with_capacity(g.staged_synced_cookies.len() + cookies.len());
+            for c in g.staged_synced_cookies.drain(..).chain(cookies) {
+                let key = (
+                    c.host.trim().to_ascii_lowercase(),
+                    if c.path.trim().is_empty() {
+                        "/".to_owned()
+                    } else {
+                        c.path.trim().to_owned()
+                    },
+                    c.name.clone(),
+                );
+                merged.insert(key, c);
+            }
+            g.staged_synced_cookies = merged.into_values().collect();
+        }
+    }
+
+    /// Number of staged cloud-synced cookies awaiting `EngineMsg::Ready` injection.
+    pub fn staged_synced_cookie_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.staged_synced_cookies.len())
+            .unwrap_or(0)
     }
 
     pub fn host_observer_events_since(
@@ -2284,6 +2373,8 @@ impl CefEngineHost {
                     history_count: 0,
                     permission_count: 0,
                     search_engine: SearchEngine::Google,
+                    profile_temporary: false,
+                    profile_fallback_reason: None,
                 };
             }
         };
@@ -2311,6 +2402,8 @@ impl CefEngineHost {
             history_count,
             permission_count,
             search_engine,
+            profile_temporary: caps.profile_temporary,
+            profile_fallback_reason: caps.profile_fallback_reason,
         }
     }
 
@@ -2577,7 +2670,7 @@ impl CefEngineHost {
                 wait_child_exit_or_kill(
                     pid,
                     handle.child_exited.as_ref(),
-                    Duration::from_millis(800),
+                    Duration::from_secs(3),
                 );
             }
             let _ = std::fs::remove_file(&handle.sock_path);
@@ -2711,7 +2804,7 @@ impl CefEngineHost {
         };
 
         let _ = std::fs::create_dir_all(&profile_dir);
-        wait_profile_unlocked(&profile_dir, Duration::from_millis(2500));
+        wait_profile_unlocked(&profile_dir, Duration::from_secs(5));
         if !self.is_current_generation(generation) {
             return Ok(());
         }
@@ -3493,6 +3586,7 @@ impl CefEngineHost {
                     host_file_dialogs,
                     profile_dir,
                     temporary_profile,
+                    profile_fallback_reason,
                     ..
                 } => {
                     should_heal_cookies = cookies;
@@ -3515,12 +3609,16 @@ impl CefEngineHost {
                             configured_profile = %guard.profile_dir.display(),
                             active_profile = %active_dir.display(),
                             temporary_profile = is_temp,
-                            "CEF engine opened a non-default/throwaway profile directory; routing upload staging to active profile"
+                            reason = ?profile_fallback_reason,
+                            "CEF engine opened a non-default/throwaway profile directory; routing upload staging to active profile and preserving logins via cloud/local hydration"
                         );
+                        let reason_note = profile_fallback_reason
+                            .as_deref()
+                            .unwrap_or("profile_lock_or_key_fallback");
                         engine_log::log(
                             Some(&guard.profile_dir),
                             &format!(
-                                "ready pid={pid} active-profile={} temporary={is_temp} (configured={})",
+                                "ready pid={pid} active-profile={} temporary={is_temp} reason={reason_note} (configured={})",
                                 active_dir.display(),
                                 guard.profile_dir.display(),
                             ),
@@ -3553,6 +3651,8 @@ impl CefEngineHost {
                         x11_clipboard,
                         fingerprint_profiles,
                         host_file_dialogs,
+                        profile_temporary: is_temp,
+                        profile_fallback_reason,
                     };
                     if permission_sync {
                         let entries: Vec<SitePermissionEntry> = guard
@@ -3571,6 +3671,21 @@ impl CefEngineHost {
                         followups.push(HostMsg::SetShareSignIns {
                             enabled: guard.share_sign_ins,
                         });
+                        if !guard.staged_synced_cookies.is_empty() {
+                            let staged = std::mem::take(&mut guard.staged_synced_cookies);
+                            let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                            let partition = guard.cookie_partition.clone();
+                            tracing::info!(
+                                staged_count = staged.len(),
+                                partition = ?partition,
+                                "Injecting staged cloud-synced cookies into CEF before pending tab opens"
+                            );
+                            followups.push(HostMsg::ProfileCookiesSet {
+                                request_id: req_id,
+                                partition,
+                                cookies: staged,
+                            });
+                        }
                     }
                     // Ensure all live/agent tabs wake immediately under `LifecycleMode::Explicit`
                     // and synchronize any viewport/zoom updates that occurred before Ready.
@@ -4814,6 +4929,9 @@ impl CefEngineHost {
                 if let Some(handle) = rt_handle {
                     handle.spawn(async move {
                         let _ = host_arc.heal_poisoned_profile_cookies_once_async().await;
+                        let _ = host_arc
+                            .hydrate_missing_cookies_from_profile_store_once_async()
+                            .await;
                     });
                 }
             }
@@ -8510,7 +8628,10 @@ impl CefEngineHost {
         .await
     }
 
-    pub async fn list_profile_cookies_async(&self) -> Result<Vec<WireCookie>, String> {
+    pub async fn list_partition_cookies_async(
+        &self,
+        partition: Option<String>,
+    ) -> Result<Vec<WireCookie>, String> {
         self.send_rpc_request(
             "ProfileCookiesList",
             Duration::from_secs(10),
@@ -8518,10 +8639,15 @@ impl CefEngineHost {
             PendingRequest::ProfileCookies,
             |request_id| HostMsg::ProfileCookiesList {
                 request_id,
-                partition: None,
+                partition: partition.clone(),
             },
         )
         .await
+    }
+
+    pub async fn list_profile_cookies_async(&self) -> Result<Vec<WireCookie>, String> {
+        self.list_partition_cookies_async(self.cookie_partition())
+            .await
     }
 
     pub async fn cookie_count_async(&self) -> Result<usize, String> {
@@ -8534,8 +8660,9 @@ impl CefEngineHost {
         }
     }
 
-    pub async fn import_profile_cookies_async(
+    pub async fn import_partition_cookies_async(
         &self,
+        partition: Option<String>,
         cookies: Vec<WireCookie>,
     ) -> Result<u32, String> {
         self.send_rpc_request(
@@ -8545,15 +8672,24 @@ impl CefEngineHost {
             PendingRequest::ProfileCookiesImported,
             |request_id| HostMsg::ProfileCookiesSet {
                 request_id,
-                partition: None,
+                partition: partition.clone(),
                 cookies,
             },
         )
         .await
     }
 
-    pub async fn delete_profile_cookie_async(
+    pub async fn import_profile_cookies_async(
         &self,
+        cookies: Vec<WireCookie>,
+    ) -> Result<u32, String> {
+        self.import_partition_cookies_async(self.cookie_partition(), cookies)
+            .await
+    }
+
+    pub async fn delete_partition_cookie_async(
+        &self,
+        partition: Option<String>,
         url: &str,
         name: &str,
     ) -> Result<bool, String> {
@@ -8566,12 +8702,21 @@ impl CefEngineHost {
             PendingRequest::ProfileAction,
             |request_id| HostMsg::ProfileCookieDelete {
                 request_id,
-                partition: None,
+                partition: partition.clone(),
                 url: url_owned.clone(),
                 name: name_owned.clone(),
             },
         )
         .await
+    }
+
+    pub async fn delete_profile_cookie_async(
+        &self,
+        url: &str,
+        name: &str,
+    ) -> Result<bool, String> {
+        self.delete_partition_cookie_async(self.cookie_partition(), url, name)
+            .await
     }
 
     /// Inspects the live CEF profile cookie store and surgically removes poisoned `.host`
@@ -8631,6 +8776,66 @@ impl CefEngineHost {
         self.poisoned_cookies_healed_gen
             .store(current_gen, Ordering::Release);
         Ok(healed)
+    }
+
+    /// Performs strictly additive, non-clobbering startup cookie hydration from
+    /// `BrowserProfileStore` into the live CEF cookie store at most once per connection generation.
+    ///
+    /// Restores cloud-synced cookies pulled before CEF connected, session-only auth cookies, and
+    /// any logins missing after a fresh device setup or temporary-profile recovery without ever
+    /// overwriting existing live CEF cookies.
+    pub async fn hydrate_missing_cookies_from_profile_store_once_async(
+        &self,
+    ) -> Result<usize, String> {
+        let (current_gen, base_dir, namespace) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            if guard.conn.is_none() || !guard.caps.cookies {
+                return Ok(0);
+            }
+            let Some(base_dir) = guard.profile_store_base_dir.clone() else {
+                return Ok(0);
+            };
+            (
+                guard.connect_generation.max(1),
+                base_dir,
+                guard.profile_store_namespace.clone(),
+            )
+        };
+        if self.hydrated_cookies_gen.load(Ordering::Acquire) == current_gen {
+            return Ok(0);
+        }
+        let now_secs = chrono::Utc::now().timestamp();
+        let store = crate::session_import::BrowserProfileStore::new(&base_dir);
+        let stored = store
+            .load_active_cookies(&namespace, None, now_secs)
+            .unwrap_or_default();
+        if stored.is_empty() {
+            self.hydrated_cookies_gen
+                .store(current_gen, Ordering::Release);
+            return Ok(0);
+        }
+        let live_wire = self.list_profile_cookies_async().await?;
+        let live_cookies = crate::browser_sync::wire_cookies_to_browser_cookies(&live_wire);
+        let missing =
+            crate::browser_sync::compute_additive_missing_cookies(&live_cookies, &stored, now_secs);
+        self.hydrated_cookies_gen
+            .store(current_gen, Ordering::Release);
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let wire_missing = crate::browser_sync::browser_cookies_to_wire_cookies(&missing);
+        let imported = self.import_profile_cookies_async(wire_missing).await? as usize;
+        if imported > 0 {
+            tracing::info!(
+                namespace = %namespace,
+                imported_count = imported,
+                "Hydrated missing persisted/cloud-synced cookies into live CEF profile"
+            );
+        }
+        Ok(imported)
     }
 
     /// Clears all cookies, caches, site storage, and browsing history (matching OpenCode's
@@ -8836,7 +9041,7 @@ impl CefEngineHost {
             );
             let _ = handle.outbox.send(HostMsg::Shutdown);
             if let Some(pid) = handle.child_pid {
-                wait_child_exit_or_kill(pid, handle.child_exited.as_ref(), Duration::from_secs(2));
+                wait_child_exit_or_kill(pid, handle.child_exited.as_ref(), Duration::from_secs(5));
             }
             let _ = std::fs::remove_file(&handle.sock_path);
             self.wake();
@@ -8860,7 +9065,7 @@ impl CefEngineHost {
         if let Some(handle) = conn {
             let _ = handle.outbox.send(HostMsg::Shutdown);
             if let Some(pid) = handle.child_pid {
-                wait_child_exit_or_kill(pid, handle.child_exited.as_ref(), Duration::from_secs(2));
+                wait_child_exit_or_kill(pid, handle.child_exited.as_ref(), Duration::from_secs(5));
             }
             let _ = std::fs::remove_file(&handle.sock_path);
         }

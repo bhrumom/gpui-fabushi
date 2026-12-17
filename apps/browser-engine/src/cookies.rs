@@ -613,19 +613,62 @@ impl CookieController {
     }
 
 
-    fn resolve_manager(contexts: &ContextPool, partition: Option<&str>) -> Option<CookieManager> {
+    fn resolve_manager(
+        contexts: &mut ContextPool,
+        partition: Option<&str>,
+    ) -> Option<CookieManager> {
         match partition {
             None => cef::cookie_manager_get_global_manager(None),
             Some(p) => contexts
                 .remote_context(p)
                 .or_else(|| contexts.profile_context(p))
+                .or_else(|| contexts.ensure_profile_context_for_cookies(p))
                 .and_then(|ctx| ctx.cookie_manager(None)),
+        }
+    }
+
+    /// Flushes the global `CefCookieManager` and every active persistent `FingerprintProfile`
+    /// `CefCookieManager` synchronously (pumping CEF work up to `max_wait`) before `cef::shutdown`.
+    pub fn flush_all_persistent_stores_blocking(
+        &self,
+        contexts: &ContextPool,
+        max_wait: Duration,
+    ) {
+        let mut managers: Vec<CookieManager> =
+            cef::cookie_manager_get_global_manager(None).into_iter().collect();
+        for (_, ctx) in contexts.persistent_profile_contexts() {
+            if let Some(mgr) = ctx.cookie_manager(None) {
+                managers.push(mgr);
+            }
+        }
+        if managers.is_empty() {
+            return;
+        }
+        let pending = Arc::new(AtomicUsize::new(managers.len()));
+        for mgr in managers {
+            let rem = pending.clone();
+            let mut cb = completion_cb(move || {
+                rem.fetch_sub(1, Ordering::AcqRel);
+            });
+            if mgr.flush_store(Some(&mut cb)) == 0 {
+                // `cb` drops immediately and triggers `CompletionOnce::drop`.
+            }
+        }
+        let deadline = Instant::now() + max_wait;
+        while pending.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            cef::do_message_loop_work();
+            #[cfg(target_os = "macos")]
+            crate::mac_app::pump_run_loop(0.0);
+            if pending.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
     pub fn list(
         &self,
-        contexts: &ContextPool,
+        contexts: &mut ContextPool,
         partition: Option<&str>,
         request_id: u64,
         out_tx: Output,
@@ -644,7 +687,7 @@ impl CookieController {
 
     pub fn set_batch(
         &self,
-        contexts: &ContextPool,
+        contexts: &mut ContextPool,
         partition: Option<&str>,
         cookies: Vec<WireCookie>,
         request_id: u64,
@@ -729,7 +772,7 @@ impl CookieController {
 
     pub fn delete_one(
         &self,
-        contexts: &ContextPool,
+        contexts: &mut ContextPool,
         partition: Option<&str>,
         url: &str,
         name: &str,

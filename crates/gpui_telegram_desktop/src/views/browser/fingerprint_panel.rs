@@ -24,6 +24,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use zeroize::Zeroize;
 
+use crate::views::browser::BrowserDataMutationKind;
+
 use crate::theme::openbot_palette::OpenBotPalette;
 use crate::theme::TdesktopThemePalette;
 use crate::views::browser::design_mode::BrowserWorkspaceEvent;
@@ -376,6 +378,9 @@ impl BrowserWorkspace {
                     },
                 ));
                 cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::Settings,
+                });
             }
             Err(err) => {
                 self.fingerprint.status_banner = Some((
@@ -1210,6 +1215,9 @@ impl BrowserWorkspace {
                     if is_zh { ok_msg_zh } else { ok_msg_en }.to_string(),
                 ));
                 cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::Settings,
+                });
             }
             Err(err) => {
                 self.fingerprint.status_banner = Some((
@@ -1401,6 +1409,9 @@ impl BrowserWorkspace {
                     },
                 ));
                 cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                    kind: BrowserDataMutationKind::Settings,
+                });
             }
             Err(err) => {
                 self.fingerprint.status_banner = Some((true, err.to_string()));
@@ -1427,6 +1438,8 @@ impl BrowserWorkspace {
         match mgr.delete_profile(&pid, true) {
             Ok(_) => {
                 self.fingerprint.confirm_delete_id = None;
+                self.synced_local_storage_by_profile.remove(&pid);
+                self.hydrated_local_storage_origins_by_profile.remove(&pid);
                 if self.active_profile_id == pid {
                     self.switch_to_fingerprint_profile("default", cx);
                 }
@@ -1442,6 +1455,7 @@ impl BrowserWorkspace {
                     },
                 ));
                 cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+                cx.emit(BrowserWorkspaceEvent::FingerprintProfileDeleted { profile_id: pid });
             }
             Err(err) => {
                 self.fingerprint.status_banner = Some((true, err.to_string()));

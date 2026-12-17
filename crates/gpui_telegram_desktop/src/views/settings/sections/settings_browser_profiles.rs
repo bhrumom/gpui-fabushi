@@ -137,8 +137,8 @@ impl SettingsBrowserSections {
                     .text_color(ob.text_muted())
                     .child(tr_str(
                         &lang,
-                        "尚未创建独立指纹环境。每个环境均拥有隔离的 Cookie/存储目录、256-bit 确定性硬件噪声种子，以及 Vault 加密的独立代理隧道。",
-                        "No isolated fingerprint profiles yet. Each profile gets dedicated storage, a deterministic 256-bit noise seed, and Vault-sealed per-profile proxy support.",
+                        "尚未创建独立指纹环境。每个环境均拥有隔离的 Cookie/存储目录、256-bit 确定性硬件噪声种子、Vault 加密代理以及跨设备 E2EE 云端登录态同步。",
+                        "No isolated fingerprint profiles yet. Each profile gets dedicated storage, a deterministic 256-bit noise seed, Vault-sealed proxy support, and E2EE cloud login sync.",
                     ))
                     .into_any_element(),
             );
@@ -152,6 +152,13 @@ impl SettingsBrowserSections {
                 } else {
                     item.pill_os_geo_summary(is_zh)
                 };
+                let profile_tracked_sites = self
+                    .snapshot
+                    .keepalive_sites
+                    .iter()
+                    .filter(|s| s.profile_id == item.id)
+                    .count();
+                let pid_new_tab = item.id.clone();
                 let pid_open = item.id.clone();
                 let pid_audit = item.id.clone();
                 let pid_default = item.id.clone();
@@ -224,6 +231,47 @@ impl SettingsBrowserSections {
                                                             .child(tr_str(&lang, "默认", "Default")),
                                                     )
                                                 })
+                                                .when(item.e2ee_synced, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(rgb_alpha(FP_STATUS_GREEN_RGB, 0.14))
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(FP_STATUS_GREEN_RGB))
+                                                            .child(if profile_tracked_sites > 0 {
+                                                                if is_zh {
+                                                                    format!("云端已同步 · {profile_tracked_sites} 个登录态")
+                                                                } else {
+                                                                    format!("Cloud Synced · {profile_tracked_sites} login(s)")
+                                                                }
+                                                            } else if is_zh {
+                                                                "云端已同步".to_string()
+                                                            } else {
+                                                                "Cloud Synced".to_string()
+                                                            }),
+                                                    )
+                                                })
+                                                .when(!item.e2ee_synced && profile_tracked_sites > 0, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(ob.bg_control())
+                                                            .border_1()
+                                                            .border_color(ob.border_hairline())
+                                                            .text_size(px(10.0))
+                                                            .text_color(ob.text_secondary())
+                                                            .child(if is_zh {
+                                                                format!("{profile_tracked_sites} 个活跃登录态")
+                                                            } else {
+                                                                format!("{profile_tracked_sites} active login(s)")
+                                                            }),
+                                                    )
+                                                })
                                                 .when_some(item.audit_score, |r, score| {
                                                     let sc_rgb = score_badge_rgb(score);
                                                     r.child(
@@ -286,8 +334,22 @@ impl SettingsBrowserSections {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(settings_fp_btn(
+                                    SharedString::from(format!("settings-fp-new-tab-{idx}")),
+                                    tr_str(&lang, "打开标签页", "Open Tab"),
+                                    false,
+                                    &ob,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.emit_event(
+                                            SettingsBrowserEvent::OpenFingerprintProfileNewTab(
+                                                pid_new_tab.clone(),
+                                            ),
+                                        );
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(settings_fp_btn(
                                     SharedString::from(format!("settings-fp-open-{idx}")),
-                                    tr_str(&lang, "工作台 ↗", "Open Studio ↗"),
+                                    tr_str(&lang, "工作台 ↗", "Studio ↗"),
                                     false,
                                     &ob,
                                     cx.listener(move |this, _, _, cx| {
@@ -421,11 +483,11 @@ impl SettingsBrowserSections {
         );
 
         settings_section_block(
-            tr_str(&lang, "指纹浏览器环境", "Fingerprint Profiles"),
+            tr_str(&lang, "指纹浏览器环境（多账号独立登录）", "Fingerprint Profiles (Multi-Account)"),
             Some(tr_str(
                 &lang,
-                "为多账号运营与 AI 自动化提供硬件/OS 一致性伪装、本地 Vault 加密代理与隔离存储。",
-                "Isolated multi-account environments with coherent OS/hardware fingerprints, Vault-sealed proxies, and Bot/AI access control.",
+                "为多账号运营与 AI 自动化提供硬件/OS 一致性伪装、隔离 Cookie/本地存储、Vault 加密代理，并随账号 E2EE 同步环境配置与登录态到其他设备。",
+                "Isolated multi-account environments with coherent OS/hardware fingerprints, dedicated cookies/storage, Vault-sealed proxies, and E2EE cloud sync of both profile configs and logins across devices.",
             )),
             pal,
             settings_group_card(pal, rows),

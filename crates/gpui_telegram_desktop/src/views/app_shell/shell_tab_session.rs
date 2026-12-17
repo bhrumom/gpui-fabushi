@@ -806,6 +806,16 @@ impl AppShell {
                 w.set_occluded(true, wcx);
             });
         }
+        // Shut down any guest-bound CEF sidecar/fingerprint hosts before binding the authenticated
+        // user's per-account storage directory so cookies never persist into the wrong guest profile.
+        if let Some(guest_host) = self.bot_browser.cef_host.take() {
+            guest_host.shutdown();
+        }
+        if let Some(guest_pool) = self.bot_browser.cef_host_pool.take() {
+            guest_pool.shutdown_all();
+        }
+        self.bot_browser.fingerprint_profile_manager = None;
+        self.bot_browser.proxy_bridge_manager.stop_all();
         self.community_workspace = None;
         self.community_pending_share = None;
         self.community_ime_preedit_input_gen = None;

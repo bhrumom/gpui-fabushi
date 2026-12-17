@@ -15,13 +15,13 @@ impl EngineManager {
     pub(super) fn handle_profile_cookies(&mut self, msg: HostMsg) {
         match msg {
             HostMsg::ProfileCookiesList { request_id, partition } => {
-                self.cookies.list(&self.contexts, partition.as_deref(), request_id, self.out_tx.clone());
+                self.cookies.list(&mut self.contexts, partition.as_deref(), request_id, self.out_tx.clone());
             }
             HostMsg::ProfileCookiesSet { request_id, partition, cookies } => {
-                self.cookies.set_batch(&self.contexts, partition.as_deref(), cookies, request_id, self.out_tx.clone());
+                self.cookies.set_batch(&mut self.contexts, partition.as_deref(), cookies, request_id, self.out_tx.clone());
             }
             HostMsg::ProfileCookieDelete { request_id, partition, url, name } => {
-                self.cookies.delete_one(&self.contexts, partition.as_deref(), &url, &name, request_id, self.out_tx.clone());
+                self.cookies.delete_one(&mut self.contexts, partition.as_deref(), &url, &name, request_id, self.out_tx.clone());
             }
             HostMsg::ProfileProbeCookies { request_id } => {
                 self.cookies.probe_persistence(&self.profile_cache, request_id, self.out_tx.clone());

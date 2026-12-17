@@ -5468,6 +5468,7 @@ impl AppShell {
                 dlg.update(cx, |d, dcx| d.refresh_from_server(dcx));
             }
         }
+        self.on_window_activated_browser_sync(cx);
     }
 
     /// Attaches [`BillingClient`] to the unified `SettingsBillingSections` center and composer

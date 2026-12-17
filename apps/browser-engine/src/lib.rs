@@ -65,8 +65,9 @@ use crate::wire::HostMsg;
 
 /// How long the engine waits for its app to come back after it disconnected without a Shutdown.
 const RECONNECT_GRACE: Duration = Duration::from_secs(15);
-/// How long the engine stays up with no tab open, so a page opened again soon starts at once.
-const EMPTY_GRACE: Duration = Duration::from_secs(60);
+/// How long the engine stays up with no tab open, so a page opened again soon starts at once
+/// without triggering unnecessary sidecar restarts and lock handoffs.
+const EMPTY_GRACE: Duration = Duration::from_secs(300);
 /// The longest the loop sleeps between CEF's work calls while it's idle, in case a scheduling
 /// call is missed.
 #[cfg(not(target_os = "macos"))]
@@ -450,6 +451,7 @@ pub fn run_browser(
         ext_host,
         pre_rejected,
         daily_driver,
+        _cef.profile_fallback_reason(),
     );
     #[cfg(target_os = "linux")]
     let mut manager = EngineManager::new(
@@ -461,6 +463,7 @@ pub fn run_browser(
         ext_host,
         pre_rejected,
         daily_driver,
+        _cef.profile_fallback_reason(),
     );
     #[cfg(target_os = "macos")]
     let mut manager = EngineManager::new(
@@ -471,6 +474,7 @@ pub fn run_browser(
         ext_host,
         pre_rejected,
         daily_driver,
+        _cef.profile_fallback_reason(),
     );
     step("manager");
     let mut first_message = true;
@@ -663,6 +667,7 @@ pub fn run_browser(
             break;
         }
     }
+    manager.flush_and_shutdown();
     manager.shutdown_extensions();
     let _ = std::fs::remove_file(&sock_path);
     0

@@ -266,6 +266,10 @@ impl AppShell {
             BrowserWorkspaceEvent::BrowserDataMutated { kind } => {
                 self.schedule_debounced_browser_sync(*kind, cx);
             }
+            BrowserWorkspaceEvent::FingerprintProfileDeleted { profile_id } => {
+                self.push_deleted_fingerprint_profile_tombstones(profile_id.clone(), cx);
+                self.sync_browser_settings_view(cx);
+            }
             BrowserWorkspaceEvent::OpenSyncSettings => {
                 self.navigate_settings_to(
                     crate::views::settings::settings_type::SettingsSectionType::Browser,

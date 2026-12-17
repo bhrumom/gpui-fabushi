@@ -116,6 +116,8 @@ pub struct BrowserSyncStatusSnapshot {
     pub bookmarks_count: usize,
     pub open_tabs_count: usize,
     pub permissions_count: usize,
+    pub fingerprint_profiles_count: usize,
+    pub fingerprint_cookies_count: usize,
 }
 
 /// Live browser snapshot pushed from `AppShell` into `SettingsBrowserSections`.
@@ -137,6 +139,10 @@ pub struct BrowserSettingsSnapshot {
     pub fingerprint_profiles: Vec<crate::views::browser::FingerprintProfileUiItem>,
     /// Optional default fingerprint profile ID selected for new browser tabs/sessions.
     pub default_fingerprint_profile_id: Option<String>,
+    /// Tracked website login sessions monitored by automatic session keep-alive.
+    pub keepalive_sites: Vec<bot_browser::session_keepalive::KeepAliveSiteState>,
+    /// Whether a background or manual session keep-alive pass is currently running.
+    pub keepalive_busy: bool,
 }
 
 /// Typed user actions emitted by `SettingsBrowserSections` up through `SettingsRouter` to `AppShell`.
@@ -147,6 +153,15 @@ pub enum SettingsBrowserEvent {
     EnableAccountAutoSync,
     OpenLoginForSync,
     OpenPrivacyVaultSettings,
+    RefreshAllKeepAliveSessions,
+    RefreshSingleKeepAliveSite {
+        profile_id: String,
+        site_domain: String,
+    },
+    ToggleKeepAliveSitePaused {
+        profile_id: String,
+        site_domain: String,
+    },
     DownloadOrStartEngine,
     RestartEngine,
     ReinstallEngine,
@@ -198,6 +213,7 @@ pub enum SettingsBrowserEvent {
     OpenFingerprintStudio {
         profile_id: Option<String>,
     },
+    OpenFingerprintProfileNewTab(String),
     TestFingerprintProxy(String),
 }
 
@@ -1080,6 +1096,481 @@ fn pill_button<V: 'static>(
         );
     }
     el.into_any_element()
+}
+
+fn format_keepalive_expiry_label(
+    earliest_expiry_secs: Option<i64>,
+    has_session_only: bool,
+    is_zh: bool,
+) -> String {
+    if let Some(exp) = earliest_expiry_secs {
+        let now = chrono::Utc::now().timestamp();
+        let rem = exp - now;
+        if rem <= 0 {
+            return if is_zh {
+                "会话即将/已过期".to_string()
+            } else {
+                "Expired / expiring".to_string()
+            };
+        }
+        let hours = rem / 3600;
+        let days = hours / 24;
+        if days >= 2 {
+            return if is_zh {
+                format!("约 {days} 天后过期")
+            } else {
+                format!("Expires in ~{days}d")
+            };
+        }
+        if hours >= 1 {
+            return if is_zh {
+                format!("约 {hours} 小时后过期")
+            } else {
+                format!("Expires in ~{hours}h")
+            };
+        }
+        let mins = (rem / 60).max(1);
+        return if is_zh {
+            format!("约 {mins} 分钟后过期")
+        } else {
+            format!("Expires in ~{mins}m")
+        };
+    }
+    if has_session_only {
+        if is_zh {
+            "会话型登录态（自动保活）".to_string()
+        } else {
+            "Session-only auth (keep-alive)".to_string()
+        }
+    } else if is_zh {
+        "持久登录态".to_string()
+    } else {
+        "Persistent login".to_string()
+    }
+}
+
+impl SettingsBrowserSections {
+    fn render_session_keepalive_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        use bot_browser::session_keepalive::KeepAliveHealth;
+
+        let pal = self.palette;
+        let ob = pal.openbot_palette();
+        let lang = self.language_id.clone();
+        let is_zh = lang.starts_with("zh");
+        let ka = &self.prefs.session_keepalive;
+        let sites = &self.snapshot.keepalive_sites;
+        let busy = self.snapshot.keepalive_busy;
+
+        let needs_reauth_cnt = sites
+            .iter()
+            .filter(|s| s.status == KeepAliveHealth::NeedsReauth)
+            .count();
+        let active_cnt = sites
+            .iter()
+            .filter(|s| !s.paused && s.status != KeepAliveHealth::NeedsReauth)
+            .count();
+
+        let (badge_text, badge_color) = if !ka.enabled {
+            (
+                tr_str(&lang, "已关闭", "Disabled").to_string(),
+                ob.text_muted(),
+            )
+        } else if busy {
+            (
+                tr_str(&lang, "正在后台刷新…", "Refreshing…").to_string(),
+                ob.accent(),
+            )
+        } else if needs_reauth_cnt > 0 {
+            (
+                if is_zh {
+                    format!("{needs_reauth_cnt} 个站点需重新登录")
+                } else {
+                    format!("{needs_reauth_cnt} need re-login")
+                },
+                ob.warning(),
+            )
+        } else {
+            (
+                if is_zh {
+                    format!("自动保活中 · {active_cnt} 个站点")
+                } else {
+                    format!("Active · {active_cnt} site(s)")
+                },
+                ob.success(),
+            )
+        };
+
+        let interval_choices: &[(u32, &str, &str)] = &[
+            (60, "每 1 小时", "1h"),
+            (180, "每 3 小时", "3h"),
+            (360, "每 6 小时", "6h"),
+            (720, "每 12 小时", "12h"),
+        ];
+        let current_interval = ka.clamped_interval_minutes();
+        let interval_pills: Vec<AnyElement> = interval_choices
+            .iter()
+            .map(|&(mins, zh_lbl, en_lbl)| {
+                let selected = current_interval == mins;
+                pill_button(
+                    SharedString::from(format!("settings-browser-ka-interval-{mins}")),
+                    if is_zh { zh_lbl } else { en_lbl },
+                    selected,
+                    false,
+                    !ka.enabled,
+                    pal,
+                    move |this: &mut Self, _| {
+                        this.prefs.session_keepalive.interval_minutes = mins;
+                        this.emit_prefs_changed();
+                    },
+                    cx,
+                )
+            })
+            .collect();
+
+        let header_row = div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(tg_icon_rgba(IconName::ClockSending, 15.0, ob.accent()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(
+                                        &lang,
+                                        "登录态自动刷新保活",
+                                        "Automatic Session Keep-Alive",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(rgba(
+                                ((badge_color.r * 255.0) as u32) << 24
+                                    | ((badge_color.g * 255.0) as u32) << 16
+                                    | ((badge_color.b * 255.0) as u32) << 8
+                                    | 0x26,
+                            ))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(badge_color)
+                            .child(badge_text),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(pal.text_secondary))
+                    .child(tr_str(
+                        &lang,
+                        "在网站会话过期前通过后台静默访问自动续期滑动登录态，并将刷新后的新 Cookie 同步至云端；若站点要求扫码/MFA/验证码，会诚实标记“需重新登录”而不会强行绕过。",
+                        "Quietly refreshes sliding-expiration site sessions before expiry and syncs renewed cookies to the cloud. Sites requiring QR/MFA/CAPTCHA are honestly marked Needs Re-login.",
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(pill_button(
+                        "settings-browser-ka-refresh-all-btn",
+                        if busy {
+                            tr_str(&lang, "正在刷新登录态…", "Refreshing Sessions…")
+                        } else {
+                            tr_str(&lang, "立即刷新全部登录态", "Refresh All Sessions Now")
+                        },
+                        true,
+                        false,
+                        busy || sites.is_empty(),
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::RefreshAllKeepAliveSessions);
+                        },
+                        cx,
+                    )),
+            )
+            .into_any_element();
+
+        let mut rows: Vec<AnyElement> = vec![
+            header_row,
+            settings_toggle_row(
+                IconName::ClockSending,
+                tr_str(&lang, "开启登录态后台自动刷新保活", "Enable background session keep-alive"),
+                Some(tr_str(
+                    &lang,
+                    "定期在后台隐藏标签页中轻触已登录站点，保持滑动有效期登录态不掉线。",
+                    "Periodically touch signed-in sites in hidden tabs to renew sliding-expiration sessions.",
+                )),
+                ka.enabled,
+                pal,
+                |this| {
+                    this.prefs.session_keepalive.enabled = !this.prefs.session_keepalive.enabled;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ),
+        ];
+
+        if ka.enabled {
+            rows.push(settings_static_row(
+                tr_str(&lang, "保活刷新间隔", "Keep-alive refresh interval"),
+                Some(tr_str(
+                    &lang,
+                    "每隔多长时间检查一次并提前续期临近过期的网站登录态（单站点内置 30 分钟冷却保护）。",
+                    "How often to check and proactively renew expiring sessions (with a 30-minute per-site cooldown).",
+                )),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .children(interval_pills),
+                pal,
+            ));
+            rows.push(settings_toggle_row(
+                IconName::Lock,
+                tr_str(
+                    &lang,
+                    "同时保活指纹浏览器多账号登录态",
+                    "Also keep fingerprint browser multi-account logins alive",
+                ),
+                Some(tr_str(
+                    &lang,
+                    "严格在各指纹环境自身的隔离 Cookie 分区与加密代理隧道内刷新，绝不跨账号串通。",
+                    "Refreshes strictly inside each fingerprint profile's isolated cookie partition and sealed proxy tunnel.",
+                )),
+                ka.keep_alive_fingerprint_profiles,
+                pal,
+                |this| {
+                    this.prefs.session_keepalive.keep_alive_fingerprint_profiles =
+                        !this.prefs.session_keepalive.keep_alive_fingerprint_profiles;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+        }
+
+        if sites.is_empty() {
+            rows.push(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(pal.text_secondary))
+                    .child(tr_str(
+                        &lang,
+                        "尚未检测到需要保活的已登录站点。在内置浏览器或指纹环境中登录网站后，这里会自动展示各站点的登录态健康状态与到期时间。",
+                        "No signed-in sites tracked yet. After signing into websites in the built-in or fingerprint browser, session health and expiry will appear here.",
+                    ))
+                    .into_any_element(),
+            );
+        } else {
+            for (idx, site) in sites.iter().take(12).enumerate() {
+                let profile_label = if site.profile_id == "default" {
+                    tr_str(&lang, "默认浏览器", "Default").to_string()
+                } else {
+                    self.snapshot
+                        .fingerprint_profiles
+                        .iter()
+                        .find(|p| p.id == site.profile_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| site.profile_id.clone())
+                };
+                let (st_label, st_color) = match site.status {
+                    KeepAliveHealth::Healthy => (
+                        tr_str(&lang, "正常保活", "Healthy"),
+                        ob.success(),
+                    ),
+                    KeepAliveHealth::ExpiringSoon => (
+                        tr_str(&lang, "即将过期", "Expiring Soon"),
+                        ob.warning(),
+                    ),
+                    KeepAliveHealth::Refreshing => (
+                        tr_str(&lang, "刷新中…", "Refreshing…"),
+                        ob.accent(),
+                    ),
+                    KeepAliveHealth::NeedsReauth => (
+                        tr_str(&lang, "需重新登录", "Needs Re-login"),
+                        ob.danger(),
+                    ),
+                    KeepAliveHealth::Paused => (
+                        tr_str(&lang, "已暂停", "Paused"),
+                        ob.text_muted(),
+                    ),
+                };
+                let expiry_txt = format_keepalive_expiry_label(
+                    site.earliest_auth_expiry_secs,
+                    site.has_session_only_auth,
+                    is_zh,
+                );
+                let mut detail_line = format!(
+                    "{} · {}",
+                    if is_zh {
+                        format!("{} 个鉴权 Cookie", site.auth_cookie_count)
+                    } else {
+                        format!("{} auth cookie(s)", site.auth_cookie_count)
+                    },
+                    expiry_txt
+                );
+                if let Some(ref err) = site.last_error {
+                    if !err.trim().is_empty() {
+                        detail_line.push_str(&format!(" · {err}"));
+                    }
+                }
+                let pid_ref = site.profile_id.clone();
+                let dom_ref = site.site_domain.clone();
+                let pid_tog = site.profile_id.clone();
+                let dom_tog = site.site_domain.clone();
+
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("settings-ka-site-row-{idx}")))
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(180.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(pal.text_primary))
+                                                .child(site.site_domain.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(ob.bg_control())
+                                                .border_1()
+                                                .border_color(ob.border_hairline())
+                                                .text_size(px(10.0))
+                                                .text_color(ob.text_secondary())
+                                                .child(profile_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(rgba(
+                                                    ((st_color.r * 255.0) as u32) << 24
+                                                        | ((st_color.g * 255.0) as u32) << 16
+                                                        | ((st_color.b * 255.0) as u32) << 8
+                                                        | 0x24,
+                                                ))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(st_color)
+                                                .child(st_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(detail_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(pill_button(
+                                    SharedString::from(format!("settings-ka-refresh-{idx}")),
+                                    tr_str(&lang, "刷新", "Refresh"),
+                                    false,
+                                    false,
+                                    busy,
+                                    pal,
+                                    move |this: &mut Self, _| {
+                                        this.emit_event(
+                                            SettingsBrowserEvent::RefreshSingleKeepAliveSite {
+                                                profile_id: pid_ref.clone(),
+                                                site_domain: dom_ref.clone(),
+                                            },
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(pill_button(
+                                    SharedString::from(format!("settings-ka-pause-{idx}")),
+                                    if site.paused {
+                                        tr_str(&lang, "恢复", "Resume")
+                                    } else {
+                                        tr_str(&lang, "暂停", "Pause")
+                                    },
+                                    false,
+                                    false,
+                                    false,
+                                    pal,
+                                    move |this: &mut Self, _| {
+                                        this.emit_event(
+                                            SettingsBrowserEvent::ToggleKeepAliveSitePaused {
+                                                profile_id: pid_tog.clone(),
+                                                site_domain: dom_tog.clone(),
+                                            },
+                                        );
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        settings_section_block(
+            tr_str(&lang, "登录态自动刷新保活", "Session Keep-Alive"),
+            Some(tr_str(
+                &lang,
+                "主动在后台延长活跃网站的滑动登录态并同步到其他设备，减少重复扫码和重新登录。",
+                "Proactively renew active sliding-expiration sessions in the background and sync renewed cookies across devices.",
+            )),
+            pal,
+            settings_group_card(pal, rows),
+        )
+    }
 }
 
 impl Render for SettingsBrowserSections {
@@ -2969,25 +3460,44 @@ impl Render for SettingsBrowserSections {
 
         let sync_counts_line = if is_zh {
             format!(
-                "登录态 {} 条 · 密码 {} 条 · 历史 {} 条 · 书签 {} 条 · 标签页 {} 个 · 权限 {} 条",
+                "登录态 {} 条 · 密码 {} 条 · 历史 {} 条 · 书签 {} 条 · 标签页 {} 个 · 权限 {} 条 · 指纹环境 {} 个（{} 条登录态）",
                 sync_st.cookies_count,
                 sync_st.passwords_count,
                 sync_st.history_count,
                 sync_st.bookmarks_count,
                 sync_st.open_tabs_count,
-                sync_st.permissions_count
+                sync_st.permissions_count,
+                sync_st.fingerprint_profiles_count,
+                sync_st.fingerprint_cookies_count
             )
         } else {
             format!(
-                "{} cookies · {} logins · {} history · {} bookmarks · {} tabs · {} site permissions",
+                "{} cookies · {} logins · {} history · {} bookmarks · {} tabs · {} permissions · {} profiles ({} profile cookies)",
                 sync_st.cookies_count,
                 sync_st.passwords_count,
                 sync_st.history_count,
                 sync_st.bookmarks_count,
                 sync_st.open_tabs_count,
-                sync_st.permissions_count
+                sync_st.permissions_count,
+                sync_st.fingerprint_profiles_count,
+                sync_st.fingerprint_cookies_count
             )
         };
+        let temp_profile_warning = diag.filter(|d| d.profile_temporary).map(|d| {
+            let reason = d
+                .profile_fallback_reason
+                .as_deref()
+                .unwrap_or("profile_lock_or_key_fallback");
+            if is_zh {
+                format!(
+                    "注意：当前浏览器引擎回退到了临时本地配置目录（原因：{reason}）。重启浏览器引擎可恢复持久化存储，同时账号云同步正在持续保护您的网站登录态。"
+                )
+            } else {
+                format!(
+                    "Notice: Browser engine fell back to a temporary local profile ({reason}). Restart the engine to restore lasting disk storage; cloud sync is preserving your logins."
+                )
+            }
+        });
 
         let mut sync_actions_row = div()
             .w_full()
@@ -3132,6 +3642,23 @@ impl Render for SettingsBrowserSections {
                         .child(sync_counts_line),
                 )
             })
+            .when_some(temp_profile_warning, |col, warn| {
+                col.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(rgba(
+                            ((ob.warning().r * 255.0) as u32) << 24
+                                | ((ob.warning().g * 255.0) as u32) << 16
+                                | ((ob.warning().b * 255.0) as u32) << 8
+                                | 0x22,
+                        ))
+                        .text_size(px(11.5))
+                        .text_color(ob.warning())
+                        .child(warn),
+                )
+            })
             .when_some(sync_st.last_error.clone(), |col, err| {
                 col.child(
                     div()
@@ -3177,6 +3704,27 @@ impl Render for SettingsBrowserSections {
                 |this| {
                     this.prefs.sync.sync_sessions_and_cookies =
                         !this.prefs.sync.sync_sessions_and_cookies;
+                    this.emit_prefs_changed();
+                },
+                cx,
+            ));
+            sync_card_rows.push(settings_toggle_row(
+                IconName::BotRobot,
+                tr_str(
+                    &lang,
+                    "指纹浏览器环境与多账号登录态",
+                    "Fingerprint Profiles & Multi-Account Logins",
+                ),
+                Some(tr_str(
+                    &lang,
+                    "端到端加密同步所有指纹环境配置、代理凭据及每个环境隔离的网站 Cookie 与本地存储。",
+                    "End-to-end encrypted sync of all fingerprint profiles, proxy credentials, and each profile's isolated cookies & localStorage.",
+                )),
+                self.prefs.sync.sync_fingerprint_profiles,
+                pal,
+                |this| {
+                    this.prefs.sync.sync_fingerprint_profiles =
+                        !this.prefs.sync.sync_fingerprint_profiles;
                     this.emit_prefs_changed();
                 },
                 cx,
@@ -3269,12 +3817,13 @@ impl Render for SettingsBrowserSections {
                 tr_str(&lang, "账号浏览器同步", "Account Browser Sync"),
                 Some(tr_str(
                     &lang,
-                    "像 Chrome 一样，登录 Fabushi 账号即可在各设备自动同步并恢复登录态、密码、历史记录、书签与标签页。",
-                    "Automatically sync and restore website sessions, passwords, history, bookmarks, and tabs across devices when signed in.",
+                    "像 Chrome 一样，登录 Fabushi 账号即可在各设备自动同步并恢复默认浏览器与指纹浏览器的登录态、密码、历史记录、书签与标签页。",
+                    "Automatically sync and restore default & fingerprint browser sessions, passwords, history, bookmarks, and tabs across devices when signed in.",
                 )),
                 pal,
                 settings_group_card(pal, sync_card_rows),
             ))
+            .child(self.render_session_keepalive_section(cx))
             .child(settings_section_block(
                 tr_str(&lang, "内置浏览器引擎", "Built-in Browser Engine"),
                 Some(tr_str(

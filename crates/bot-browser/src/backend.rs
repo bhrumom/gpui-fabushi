@@ -10614,6 +10614,7 @@ mod native_viewport_tests {
                                 host_file_dialogs: true,
                                 profile_dir: None,
                                 temporary_profile: false,
+                                profile_fallback_reason: None,
                             });
                         }
                         HostMsg::Navigate { tab_id, url } => {
@@ -10863,6 +10864,7 @@ mod native_viewport_tests {
                                 host_file_dialogs: true,
                                 profile_dir: None,
                                 temporary_profile: false,
+                                profile_fallback_reason: None,
                             });
                         }
                         HostMsg::OpenTab { tab_id, url, .. } => {
@@ -11225,6 +11227,7 @@ mod native_viewport_tests {
                                 host_file_dialogs: true,
                                 profile_dir: None,
                                 temporary_profile: false,
+                                profile_fallback_reason: None,
                             });
                         }
                         HostMsg::OpenTab { tab_id, url, .. } => {

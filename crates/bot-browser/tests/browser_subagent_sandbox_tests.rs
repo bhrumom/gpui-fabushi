@@ -1038,6 +1038,7 @@ async fn cef_engine_sandbox_isolates_downloads_blocks_executables_and_routes_upl
                             host_file_dialogs: true,
                             profile_dir: None,
                             temporary_profile: false,
+                            profile_fallback_reason: None,
                         });
                     }
                     HostMsg::OpenTab {
@@ -2153,6 +2154,7 @@ async fn m2_m3_cef_late_bind_user_save_stale_doc_race_and_atomic_staging_rollbac
                             host_file_dialogs: true,
                             profile_dir: None,
                             temporary_profile: false,
+                            profile_fallback_reason: None,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
@@ -3941,6 +3943,7 @@ async fn cef_upload_retains_staged_file_preserves_filename_allows_large_disk_vid
                             host_file_dialogs: true,
                             profile_dir: None,
                             temporary_profile: false,
+                            profile_fallback_reason: None,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
@@ -4252,6 +4255,7 @@ async fn cef_upload_succeeds_across_throwaway_profiles_legacy_engines_and_marker
                             host_file_dialogs: true,
                             profile_dir: Some(engine_profile.to_string_lossy().into_owned()),
                             temporary_profile: true,
+                            profile_fallback_reason: None,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
@@ -4489,6 +4493,7 @@ async fn cef_upload_succeeds_across_throwaway_profiles_legacy_engines_and_marker
                             host_file_dialogs: true,
                             profile_dir: None,
                             temporary_profile: false,
+                            profile_fallback_reason: None,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {

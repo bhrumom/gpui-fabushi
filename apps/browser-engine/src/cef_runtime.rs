@@ -171,6 +171,11 @@ impl CefRuntime {
             temporary_profile: self.profile.temporary,
         }
     }
+
+    /// Diagnostic reason if `download_roots().temporary_profile` is `true`.
+    pub fn profile_fallback_reason(&self) -> Option<String> {
+        self.profile.fallback_reason.clone()
+    }
 }
 
 impl Drop for CefRuntime {

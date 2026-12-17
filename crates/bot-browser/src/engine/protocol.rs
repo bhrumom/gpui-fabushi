@@ -490,6 +490,8 @@ pub struct EngineCapabilities {
     pub x11_clipboard: bool,
     pub fingerprint_profiles: bool,
     pub host_file_dialogs: bool,
+    pub profile_temporary: bool,
+    pub profile_fallback_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -771,6 +773,9 @@ pub enum EngineMsg {
         /// True when the connected engine fell back to a throwaway profile (`Profile.temporary`).
         #[serde(default)]
         temporary_profile: bool,
+        /// Diagnostic explanation when `temporary_profile == true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_fallback_reason: Option<String>,
     },
     CopiedImage { tab_id: u64, png_b64: String },
     CopiedText { tab_id: u64, text: String },

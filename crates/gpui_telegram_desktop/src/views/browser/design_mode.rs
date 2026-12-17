@@ -83,6 +83,11 @@ pub enum BrowserWorkspaceEvent {
     BrowserDataMutated {
         kind: BrowserDataMutationKind,
     },
+    /// User deleted a fingerprint profile so `AppShell` can push an encrypted deletion tombstone
+    /// for both the profile config and its isolated cloud session bundle.
+    FingerprintProfileDeleted {
+        profile_id: String,
+    },
     /// User clicked the sync shortcut inside browser UI to view/manage account browser sync settings.
     OpenSyncSettings,
     /// Short localized toast notice emitted by browser surface actions (e.g. "Link copied").

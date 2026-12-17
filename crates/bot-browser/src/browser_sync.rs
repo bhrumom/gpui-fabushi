@@ -27,6 +27,24 @@ pub const BROWSER_HISTORY_SYNC_ITEM_KEY: &str = "history_v1";
 pub const BROWSER_BOOKMARKS_SYNC_ITEM_KEY: &str = "bookmarks_v1";
 pub const BROWSER_TABS_SYNC_ITEM_KEY: &str = "tabs_v1";
 pub const BROWSER_SETTINGS_SYNC_ITEM_KEY: &str = "settings_v1";
+/// Prefix for encrypted per-fingerprint-profile login sessions stored under `browser_cookie`.
+/// Uses purely URL-safe unreserved characters so reverse proxies never need percent-encoding.
+pub const FINGERPRINT_SESSION_SYNC_ITEM_PREFIX: &str = "fp_session_v1_";
+
+/// Builds the canonical encrypted `user_vault` item key for a fingerprint profile's login session.
+pub fn fingerprint_session_sync_item_key(profile_id: &str) -> String {
+    format!("{FINGERPRINT_SESSION_SYNC_ITEM_PREFIX}{}", profile_id.trim())
+}
+
+/// Extracts `profile_id` from a fingerprint session `user_vault` item key (`fp_session_v1_<id>`).
+pub fn parse_fingerprint_session_sync_item_key(item_key: &str) -> Option<&str> {
+    let trimmed_key = item_key.trim();
+    let id = trimmed_key
+        .strip_prefix(FINGERPRINT_SESSION_SYNC_ITEM_PREFIX)
+        .or_else(|| trimmed_key.strip_prefix("fp_session_v1:"))?;
+    let trimmed = id.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
 
 pub const MAX_SYNC_COOKIES: usize = 20_000;
 pub const MAX_SYNC_LOCAL_STORAGE_ORIGINS: usize = 256;
@@ -189,6 +207,14 @@ pub struct BrowserSettingsSyncPayload {
     pub auto_open_agent_pages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_signins_with_remote: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_interval_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_fingerprint_profiles: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keepalive_excluded_domains: Vec<String>,
     #[serde(default)]
     pub agent_allowed_origins: Vec<String>,
     #[serde(default)]
@@ -492,6 +518,55 @@ pub fn compute_remote_cookie_delta(
         }
     }
     delta
+}
+
+/// Computes strictly additive cookies present in `stored` (e.g. `BrowserProfileStore` synced from
+/// cloud or saved before restart) that are missing from `live_cef` by `(bare_host, path, name)`.
+///
+/// Never overwrites an existing live CEF cookie (so fresh logins, rotated refresh tokens, and
+/// active sessions in Chromium are never clobbered), while reliably hydrating cookies on fresh
+/// devices, post-startup CEF connects, or recovery from a temporary profile fallback.
+pub fn compute_additive_missing_cookies(
+    live_cef: &[BrowserCookie],
+    stored: &[BrowserCookie],
+    now_unix_secs: i64,
+) -> Vec<BrowserCookie> {
+    let mut live_keys: HashSet<(String, String, String)> = HashSet::with_capacity(live_cef.len());
+    for c in live_cef {
+        let bare = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let path = if c.path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            c.path.trim().to_string()
+        };
+        live_keys.insert((bare, path, c.name.clone()));
+    }
+
+    let mut seen_out: HashSet<(String, String, String)> = HashSet::new();
+    let mut missing = Vec::new();
+    for c in stored {
+        if !is_syncable_cookie(c, now_unix_secs) {
+            continue;
+        }
+        let mut norm = c.clone();
+        normalize_cookie_scope(&mut norm);
+        let bare = norm
+            .domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let path = if norm.path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            norm.path.trim().to_string()
+        };
+        let key = (bare, path, norm.name.clone());
+        if live_keys.contains(&key) || !seen_out.insert(key) {
+            continue;
+        }
+        missing.push(norm);
+    }
+    deduplicate_shadowing_cookies(missing)
 }
 
 /// One surgical CEF profile cookie repair action: delete matching cookies at `delete_urls` for
@@ -991,3 +1066,65 @@ pub fn sync_payload_fingerprint_hex<T: Serialize>(payload: &T) -> Option<String>
     let digest = Sha256::digest(&*bytes);
     Some(hex::encode(digest))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SameSitePolicy;
+
+    fn mk_cookie(domain: &str, name: &str, value: &str, expires: Option<i64>) -> BrowserCookie {
+        BrowserCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: Some(SameSitePolicy::Lax),
+            expires,
+            host_only: !domain.starts_with('.'),
+            session: expires.is_none(),
+        }
+    }
+
+    #[test]
+    fn fingerprint_session_sync_key_roundtrips_and_rejects_empty() {
+        let key = fingerprint_session_sync_item_key("fp_wechat_01");
+        assert_eq!(key, "fp_session_v1_fp_wechat_01");
+        assert_eq!(
+            parse_fingerprint_session_sync_item_key(&key),
+            Some("fp_wechat_01")
+        );
+        assert_eq!(
+            parse_fingerprint_session_sync_item_key("fp_session_v1:fp_wechat_01"),
+            Some("fp_wechat_01")
+        );
+        assert_eq!(parse_fingerprint_session_sync_item_key("fp_session_v1_"), None);
+        assert_eq!(parse_fingerprint_session_sync_item_key("fp_session_v1:"), None);
+        assert_eq!(parse_fingerprint_session_sync_item_key("default_session_v1"), None);
+    }
+
+    #[test]
+    fn compute_additive_missing_cookies_preserves_live_and_filters_expired_or_poisoned() {
+        let now = 1_750_000_000i64;
+        let live = vec![mk_cookie(".github.com", "user_session", "fresh_live", Some(now + 3600))];
+        let stored = vec![
+            // Same key as live -> MUST NOT overwrite live cookie
+            mk_cookie(".github.com", "user_session", "older_disk", Some(now + 7200)),
+            // Missing on live -> SHOULD be hydrated
+            mk_cookie(".google.com", "SID", "google_sid_xyz", Some(now + 86_400)),
+            // Expired -> MUST NOT be hydrated
+            mk_cookie(".expired.com", "sid", "old", Some(now - 60)),
+            // Loopback -> MUST NOT be hydrated
+            mk_cookie("127.0.0.1", "dev", "local", Some(now + 3600)),
+            // Ephemeral WeChat uuid -> MUST NOT be hydrated
+            mk_cookie("mp.weixin.qq.com", "uuid", "nonce_123", None),
+        ];
+        let missing = compute_additive_missing_cookies(&live, &stored, now);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].domain, ".google.com");
+        assert_eq!(missing[0].name, "SID");
+        assert_eq!(missing[0].value, "google_sid_xyz");
+    }
+}
+

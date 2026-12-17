@@ -130,33 +130,122 @@ impl CookieKey {
     }
 }
 
-/// This run's key, with what decided it.
-pub struct KeyDecision {
-    pub key: CookieKey,
-    /// A valid Developer ID build matching Fabushi's code-signing requirement (`is_developer_id_signed`).
-    pub signed: bool,
-}
-
 static COOKIE_KEY: std::sync::OnceLock<CookieKey> = std::sync::OnceLock::new();
+static KEYCHAIN_IDENTITY: std::sync::OnceLock<(&'static str, &'static str)> =
+    std::sync::OnceLock::new();
 
-/// Decides this run's key once, in the browser process, before CEF starts (`Profile::open`). Only
-/// a Developer ID build without `FABUSHI_BROWSER_MOCK_KEYCHAIN=1` (or legacy
-/// `OPENCODE_BROWSER_MOCK_KEYCHAIN=1`) whose default keychain is unlocked, readable and writable
-/// uses the Keychain. A locked keychain would make Chromium show macOS's unlock dialog and hold
-/// every cookie until it is answered, and a missing one (or no login session) fails the read
-/// outright, so such a run uses the mock key; `Profile::open` then gives it a throwaway profile.
-pub fn decide_cookie_key() -> KeyDecision {
+/// Decides this run's key once, in the browser process, before CEF starts (`Profile::open`).
+/// Returns `Ok(())` when the lasting profile matches the resolved cookie key and may be opened
+/// directly, or `Err(reason)` when opening it would fail to decrypt or overwrite existing cookies.
+///
+/// Key compatibility rules (Chrome-grade zero-loss upgrades):
+/// - If `lasting_root` already carries `fabushi-cookie-key` (or legacy `opencode-cookie-key`) =
+///   `"mock"` AND already has a `Cookies` database on disk (e.g. profiles created on v2.68.0–v2.68.5
+///   before `CFBundleIdentifier` matched `com.fabushi.browser-engine`), this run honors
+///   `CookieKey::Mock` on the lasting profile so every saved sign-in remains 100% decryptable
+///   instead of falling back to a throwaway profile.
+/// - If `recorded == Some(Mock)` with NO `Cookies` database on disk yet, a Developer ID build with
+///   an unlocked keychain upgrades the marker cleanly to `CookieKey::Keychain`.
+/// - If `recorded == Some(Keychain)`, only a Developer ID build with an unlocked keychain (and
+///   without `FABUSHI_BROWSER_MOCK_KEYCHAIN=1`) opens the lasting profile; otherwise the run uses a
+///   throwaway profile so Keychain cookies are never overwritten.
+/// - If `recorded == None`, a Developer ID build with an unlocked keychain uses `CookieKey::Keychain`
+///   (and resolves read-only legacy Keychain identity BEFORE writing `fabushi-cookie-key`); an
+///   unsigned build refuses only when both a `Cookies` database AND a browser Keychain item exist.
+pub fn decide_cookie_key_for_profile(
+    lasting_root: &std::path::Path,
+    allow_write_marker: bool,
+) -> Result<(), String> {
     let signed = is_developer_id_signed()
         || debug_override("FABUSHI_BROWSER_FAULT_SIGNED").is_some()
         || debug_override("OPENCODE_BROWSER_FAULT_SIGNED").is_some();
     let mock_flag = |var: &str| std::env::var_os(var).as_deref() == Some(std::ffi::OsStr::new("1"));
-    let mock = mock_flag("FABUSHI_BROWSER_MOCK_KEYCHAIN") || mock_flag("OPENCODE_BROWSER_MOCK_KEYCHAIN");
-    let key = if signed && !mock && keychain_ready() { CookieKey::Keychain } else { CookieKey::Mock };
+    let mock_env =
+        mock_flag("FABUSHI_BROWSER_MOCK_KEYCHAIN") || mock_flag("OPENCODE_BROWSER_MOCK_KEYCHAIN");
+    let kc_ready = signed && !mock_env && keychain_ready();
+
+    let marker = lasting_root.join("fabushi-cookie-key");
+    let legacy_marker = lasting_root.join("opencode-cookie-key");
+    let recorded = std::fs::read_to_string(&marker)
+        .ok()
+        .or_else(|| std::fs::read_to_string(&legacy_marker).ok())
+        .and_then(|s| CookieKey::parse(s.trim()));
+    let has_db = crate::profile::has_cookie_database(lasting_root);
+
+    // Resolve read-only legacy Keychain identity BEFORE writing `fabushi-cookie-key`.
+    let legacy_keychain_fallback = kc_ready
+        && !has_keychain_item(FABUSHI_KEYCHAIN_SERVICE, FABUSHI_KEYCHAIN_ACCOUNT)
+        && has_keychain_item(LEGACY_KEYCHAIN_SERVICE, LEGACY_KEYCHAIN_ACCOUNT)
+        && !marker.exists()
+        && (legacy_marker.exists() || has_db);
+
+    let record_marker = |key_to_record: CookieKey, overwrite: bool| -> Result<(), String> {
+        if !allow_write_marker || (!overwrite && marker.exists()) {
+            return Ok(());
+        }
+        std::fs::write(&marker, key_to_record.name())
+            .map_err(|e| format!("could not record the profile's cookie key ({e})"))
+    };
+
+    let (key, lasting_ok) = match recorded {
+        Some(CookieKey::Mock) => {
+            if has_db {
+                // Preserve existing mock-encrypted cookie database across signed upgrades.
+                (CookieKey::Mock, record_marker(CookieKey::Mock, false))
+            } else if kc_ready {
+                (CookieKey::Keychain, record_marker(CookieKey::Keychain, true))
+            } else if signed && !mock_env {
+                (
+                    CookieKey::Mock,
+                    Err("a Developer ID build without its Keychain (locked or missing keychain) never initializes a fresh lasting profile with the mock key".into()),
+                )
+            } else {
+                (CookieKey::Mock, record_marker(CookieKey::Mock, false))
+            }
+        }
+        Some(CookieKey::Keychain) => {
+            if kc_ready {
+                (CookieKey::Keychain, record_marker(CookieKey::Keychain, false))
+            } else {
+                (
+                    CookieKey::Mock,
+                    Err("the profile's cookies use the keychain key and this run uses the mock key".into()),
+                )
+            }
+        }
+        None => {
+            if kc_ready {
+                (CookieKey::Keychain, record_marker(CookieKey::Keychain, true))
+            } else if signed {
+                (
+                    CookieKey::Mock,
+                    Err("a Developer ID build without its Keychain (locked or missing keychain, or FABUSHI_BROWSER_MOCK_KEYCHAIN=1) never writes into the lasting profile".into()),
+                )
+            } else if has_db
+                && (has_keychain_item(FABUSHI_KEYCHAIN_SERVICE, FABUSHI_KEYCHAIN_ACCOUNT)
+                    || has_keychain_item(LEGACY_KEYCHAIN_SERVICE, LEGACY_KEYCHAIN_ACCOUNT))
+            {
+                (
+                    CookieKey::Mock,
+                    Err("the profile holds cookies with no record of their key while a browser Keychain item exists, and a mock-key run never guesses it".into()),
+                )
+            } else {
+                (CookieKey::Mock, record_marker(CookieKey::Mock, true))
+            }
+        }
+    };
+
+    let identity = if key == CookieKey::Keychain && legacy_keychain_fallback {
+        (LEGACY_KEYCHAIN_SERVICE, LEGACY_KEYCHAIN_ACCOUNT)
+    } else {
+        (FABUSHI_KEYCHAIN_SERVICE, FABUSHI_KEYCHAIN_ACCOUNT)
+    };
     let _ = COOKIE_KEY.set(key);
-    KeyDecision { key, signed }
+    let _ = KEYCHAIN_IDENTITY.set(identity);
+    lasting_ok
 }
 
-/// This run's key (`decide_cookie_key`); the mock key if it was never decided.
+/// This run's key (`decide_cookie_key_for_profile`); the mock key if it was never decided.
 pub fn cookie_key() -> CookieKey {
     COOKIE_KEY.get().copied().unwrap_or(CookieKey::Mock)
 }
@@ -212,11 +301,12 @@ fn has_keychain_item(service: &str, account: &str) -> bool {
 
 /// Resolves the macOS Keychain `(service, account)` identity for OSCrypt.
 ///
-/// Always prefers `"Fabushi Browser Safe Storage"` / `"Fabushi Browser"`. Only falls back
-/// read-only to legacy `"OpenCode Browser Safe Storage"` when no Fabushi Keychain item exists yet,
-/// the legacy Keychain item IS present, and the lasting profile carries an unmigrated legacy
-/// cookie database / `opencode-cookie-key` marker.
+/// Always prefers `"Fabushi Browser Safe Storage"` / `"Fabushi Browser"`, returning the cached
+/// decision made by [`decide_cookie_key_for_profile`] before `fabushi-cookie-key` is written.
 pub fn resolved_keychain_identity(lasting_profile_root: &std::path::Path) -> (&'static str, &'static str) {
+    if let Some(&cached) = KEYCHAIN_IDENTITY.get() {
+        return cached;
+    }
     if cookie_key() != CookieKey::Keychain {
         return (FABUSHI_KEYCHAIN_SERVICE, FABUSHI_KEYCHAIN_ACCOUNT);
     }

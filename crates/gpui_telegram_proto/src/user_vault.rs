@@ -7,6 +7,7 @@ pub const USER_VAULT_CATEGORY_BROWSER_HISTORY: &str = "browser_history";
 pub const USER_VAULT_CATEGORY_BROWSER_BOOKMARKS: &str = "browser_bookmarks";
 pub const USER_VAULT_CATEGORY_BROWSER_TABS: &str = "browser_tabs";
 pub const USER_VAULT_CATEGORY_BROWSER_SETTINGS: &str = "browser_settings";
+pub const USER_VAULT_CATEGORY_FINGERPRINT_PROFILE: &str = "fingerprint_profile";
 
 pub const USER_VAULT_KDF_ALG_ARGON2ID: &str = "argon2id";
 pub const USER_VAULT_KDF_ALG_SPLIT_KEY_V2: &str = "split_key_v2";

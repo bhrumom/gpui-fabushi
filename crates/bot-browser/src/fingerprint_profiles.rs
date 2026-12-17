@@ -1098,16 +1098,61 @@ impl FingerprintProfileManager {
         })
     }
 
-    /// Imports a decrypted client-side E2EE profile payload, re-validating proxy & seed invariants
-    /// and re-sealing proxy credentials locally in [`CredentialVault`].
+    /// Builds an E2EE deletion tombstone payload so deleting a fingerprint profile propagates to
+    /// other signed-in devices.
+    pub fn build_deleted_e2ee_payload(
+        profile_id: &str,
+        deleted_at_ms: i64,
+    ) -> Result<FingerprintProfileE2eePayload, BotBrowserError> {
+        let pid = validate_profile_id(profile_id)?;
+        let tpl = select_template_for_os(OsFamily::MacOs, pid);
+        let spec = instantiate_template(
+            tpl.id,
+            pid,
+            "",
+            DEFAULT_CHROMIUM_MAJOR,
+            "0000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .map_err(|e| BotBrowserError::Storage(format!("build deleted tombstone spec: {e}")))?;
+        Ok(FingerprintProfileE2eePayload {
+            schema_version: FINGERPRINT_PROFILE_E2EE_SCHEMA_VERSION,
+            spec,
+            color_hue: 0,
+            notes: String::new(),
+            bound_space_ids: Vec::new(),
+            bound_bot_ids: Vec::new(),
+            proxy_username: None,
+            proxy_password: None,
+            created_at_ms: deleted_at_ms,
+            updated_at_ms: deleted_at_ms,
+            deleted: true,
+        })
+    }
+
+    /// Imports a decrypted client-side E2EE profile payload with LWW `updated_at_ms` conflict
+    /// resolution, re-validating proxy & seed invariants and re-sealing proxy credentials locally
+    /// in [`CredentialVault`].
     pub fn import_e2ee_payload(
         &self,
         payload: &FingerprintProfileE2eePayload,
     ) -> Result<Option<FingerprintProfileRecord>, BotBrowserError> {
         let pid = validate_profile_id(&payload.spec.profile_id)?;
+        let existing_local = self.get_profile(pid).ok();
         if payload.deleted {
+            if let Some(ref local) = existing_local {
+                if payload.updated_at_ms > 0 && local.updated_at_ms > payload.updated_at_ms {
+                    // Local profile was modified/recreated more recently than the remote tombstone.
+                    return Ok(Some(local.clone()));
+                }
+            }
             let _ = self.delete_profile(pid, false)?;
             return Ok(None);
+        }
+        if let Some(ref local) = existing_local {
+            if payload.updated_at_ms > 0 && local.updated_at_ms > payload.updated_at_ms {
+                // Keep newer local edits instead of regressing to an older cloud snapshot.
+                return Ok(Some(local.clone()));
+            }
         }
         if !is_valid_noise_seed_hex(&payload.spec.noise_seed_hex) {
             return Err(BotBrowserError::Crypto(
@@ -1769,3 +1814,55 @@ fn enforce_private_file_permissions(path: &Path) -> Result<(), BotBrowserError> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod e2ee_lww_tests {
+    use super::*;
+
+    #[test]
+    fn import_e2ee_payload_enforces_lww_and_applies_deletion_tombstones() {
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let mgr_a = FingerprintProfileManager::open_default(dir_a.path()).expect("mgr_a");
+        let mgr_b = FingerprintProfileManager::open_default(dir_b.path()).expect("mgr_b");
+
+        let created = mgr_a
+            .create_profile(CreateFingerprintProfileInput {
+                name: Some("Shop A".to_string()),
+                os_family: Some(OsFamily::MacOs),
+                ..Default::default()
+            })
+            .expect("create");
+        let pid = created.spec.profile_id.clone();
+        let mut payload = mgr_a.export_e2ee_payload(&pid).expect("export");
+        payload.updated_at_ms = 200_000;
+
+        // First import on B creates profile cleanly.
+        let imported = mgr_b
+            .import_e2ee_payload(&payload)
+            .expect("import 1")
+            .expect("record present");
+        assert_eq!(imported.spec.name, "Shop A");
+        assert!(imported.e2ee_synced);
+
+        // Stale remote snapshot (older updated_at_ms) MUST NOT overwrite newer local rename.
+        let mut local_newer = mgr_b.get_profile(&pid).expect("get B");
+        local_newer.spec.name = "Shop A Renamed Locally".to_string();
+        local_newer.updated_at_ms = 300_000;
+        mgr_b.upsert_record(&local_newer).expect("upsert newer");
+
+        let kept = mgr_b
+            .import_e2ee_payload(&payload)
+            .expect("import stale")
+            .expect("still present");
+        assert_eq!(kept.spec.name, "Shop A Renamed Locally");
+
+        // Newer deletion tombstone removes profile from B.
+        let tombstone =
+            FingerprintProfileManager::build_deleted_e2ee_payload(&pid, 400_000).expect("tombstone");
+        let deleted = mgr_b.import_e2ee_payload(&tombstone).expect("import tombstone");
+        assert!(deleted.is_none());
+        assert!(mgr_b.get_profile(&pid).is_err());
+    }
+}
+

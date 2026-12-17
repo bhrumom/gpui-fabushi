@@ -216,6 +216,9 @@ pub struct BrowserSyncPreferences {
     /// Sync site permissions, per-site zoom levels, and portable browser preferences.
     #[serde(default = "default_true")]
     pub sync_settings: bool,
+    /// Sync fingerprint browser profiles, proxy credentials, and each profile's isolated login sessions.
+    #[serde(default = "default_true")]
+    pub sync_fingerprint_profiles: bool,
 }
 
 impl Default for BrowserSyncPreferences {
@@ -228,6 +231,7 @@ impl Default for BrowserSyncPreferences {
             sync_bookmarks: true,
             sync_open_tabs: true,
             sync_settings: true,
+            sync_fingerprint_profiles: true,
         }
     }
 }
@@ -279,6 +283,9 @@ pub struct BrowserPreferences {
     /// Chrome-style account-linked browser data synchronization settings.
     #[serde(default)]
     pub sync: BrowserSyncPreferences,
+    /// Proactive background website login session keep-alive & sliding-expiration auto-refresh.
+    #[serde(default)]
+    pub session_keepalive: bot_browser::session_keepalive::SessionKeepAlivePreferences,
 }
 
 impl Default for BrowserPreferences {
@@ -295,6 +302,7 @@ impl Default for BrowserPreferences {
             agent_allow_loopback_dev: false,
             browser_subagent_model: None,
             sync: BrowserSyncPreferences::default(),
+            session_keepalive: bot_browser::session_keepalive::SessionKeepAlivePreferences::default(),
         }
     }
 }

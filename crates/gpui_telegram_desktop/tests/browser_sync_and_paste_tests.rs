@@ -593,6 +593,7 @@ fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
                             host_file_dialogs: true,
                             profile_dir: None,
                             temporary_profile: false,
+                            profile_fallback_reason: None,
                         });
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {

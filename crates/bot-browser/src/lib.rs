@@ -22,6 +22,7 @@ pub mod round_status;
 pub mod sandbox;
 pub mod script_app;
 pub mod session_import;
+pub mod session_keepalive;
 pub mod sidecar;
 pub mod snapshot_v2;
 pub mod totp;

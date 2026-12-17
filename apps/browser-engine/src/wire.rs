@@ -517,6 +517,9 @@ pub enum EngineMsg {
         /// True when the engine fell back to an ephemeral throwaway profile (`Profile.temporary`).
         #[serde(default)]
         temporary_profile: bool,
+        /// Diagnostic explanation when `temporary_profile == true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_fallback_reason: Option<String>,
     },
     /// Copy image's result: the image under the menu, as PNG (base64), for the app's clipboard.
     CopiedImage { tab_id: u64, png_b64: String },

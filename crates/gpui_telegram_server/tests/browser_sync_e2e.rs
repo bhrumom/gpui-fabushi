@@ -295,49 +295,85 @@ async fn test_cloud_browser_sync_six_categories_and_cross_account_isolation_e2e(
         share_signins_with_remote: Some(false),
         agent_allowed_origins: vec!["https://github.com".to_string()],
         agent_blocked_origins: Vec::new(),
+        keepalive_enabled: Some(true),
+        keepalive_interval_minutes: Some(120),
+        keepalive_fingerprint_profiles: Some(true),
+        keepalive_excluded_domains: vec!["bank.example.com".to_string()],
+        updated_at_ms: 100_000,
+    };
+    let fp_session_key =
+        bot_browser::browser_sync::fingerprint_session_sync_item_key("fp_shop_1");
+    let fp_session_payload = BrowserSessionSyncPayload {
+        schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+        cookies: vec![BrowserCookie {
+            name: "slave_sid".to_string(),
+            value: "fp_shop_1_wechat_sid".to_string(),
+            domain: "mp.weixin.qq.com".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: Some(SameSitePolicy::Lax),
+            expires: Some(2_000_000_000),
+            host_only: true,
+            session: false,
+        }],
+        local_storage: BTreeMap::new(),
+        cleared_before_ms: 0,
         updated_at_ms: 100_000,
     };
 
-    let uploads: Vec<(UserVaultCategory, &str, Vec<u8>)> = vec![
+    let uploads: Vec<(UserVaultCategory, String, Vec<u8>)> = vec![
         (
             UserVaultCategory::Password,
-            "cred-github-alice",
+            "cred-github-alice".to_string(),
             br#"{"origin":"https://github.com","username":"alice","secret":"s3cr3t!"}"#.to_vec(),
         ),
         (
             UserVaultCategory::BrowserCookie,
-            BROWSER_SESSION_SYNC_ITEM_KEY,
+            BROWSER_SESSION_SYNC_ITEM_KEY.to_string(),
             encode_sync_payload_gzip(&session_payload, MAX_SYNC_COMPRESSED_BYTES)
                 .unwrap()
                 .to_vec(),
         ),
         (
+            UserVaultCategory::BrowserCookie,
+            fp_session_key.clone(),
+            encode_sync_payload_gzip(&fp_session_payload, MAX_SYNC_COMPRESSED_BYTES)
+                .unwrap()
+                .to_vec(),
+        ),
+        (
             UserVaultCategory::BrowserHistory,
-            BROWSER_HISTORY_SYNC_ITEM_KEY,
+            BROWSER_HISTORY_SYNC_ITEM_KEY.to_string(),
             encode_sync_payload_gzip(&history_payload, MAX_SYNC_COMPRESSED_BYTES)
                 .unwrap()
                 .to_vec(),
         ),
         (
             UserVaultCategory::BrowserBookmarks,
-            BROWSER_BOOKMARKS_SYNC_ITEM_KEY,
+            BROWSER_BOOKMARKS_SYNC_ITEM_KEY.to_string(),
             encode_sync_payload_gzip(&bookmarks_payload, MAX_SYNC_COMPRESSED_BYTES)
                 .unwrap()
                 .to_vec(),
         ),
         (
             UserVaultCategory::BrowserTabs,
-            BROWSER_TABS_SYNC_ITEM_KEY,
+            BROWSER_TABS_SYNC_ITEM_KEY.to_string(),
             encode_sync_payload_gzip(&tabs_payload, MAX_SYNC_COMPRESSED_BYTES)
                 .unwrap()
                 .to_vec(),
         ),
         (
             UserVaultCategory::BrowserSettings,
-            BROWSER_SETTINGS_SYNC_ITEM_KEY,
+            BROWSER_SETTINGS_SYNC_ITEM_KEY.to_string(),
             encode_sync_payload_gzip(&settings_payload, MAX_SYNC_COMPRESSED_BYTES)
                 .unwrap()
                 .to_vec(),
+        ),
+        (
+            UserVaultCategory::FingerprintProfile,
+            "fp_shop_1".to_string(),
+            br#"{"schema_version":1,"profile_id":"fp_shop_1","name":"WeChat Shop 1"}"#.to_vec(),
         ),
     ];
 
@@ -380,7 +416,7 @@ async fn test_cloud_browser_sync_six_categories_and_cross_account_isolation_e2e(
     );
 
     // 5. Fresh Device B logs in as Alice -> fetches envelope + wrap key -> unlocks automatically
-    //    -> pulls & decrypts ALL 6 browser sync domains with 100% fidelity!
+    //    -> pulls & decrypts ALL 7 browser sync categories (including fingerprint_profile + fp_session_v1)
     let (st_env_b, _, env_b_val) = api_with_headers(
         &app,
         Method::GET,
@@ -417,9 +453,10 @@ async fn test_cloud_browser_sync_six_categories_and_cross_account_isolation_e2e(
     .await;
     assert_eq!(st_items_b, StatusCode::OK);
     let items_b: UserVaultSyncPullResponse = serde_json::from_value(items_b_val).unwrap();
-    assert_eq!(items_b.items.len(), 6);
+    assert_eq!(items_b.items.len(), 8);
 
     let mut verified_categories = std::collections::HashSet::new();
+    let mut verified_fp_session = false;
     for item in &items_b.items {
         let cat = UserVaultCategory::from_str(&item.category).expect("valid category");
         let blob = EncryptedVaultBlob {
@@ -437,6 +474,13 @@ async fn test_cloud_browser_sync_six_categories_and_cross_account_isolation_e2e(
         match cat {
             UserVaultCategory::Password => {
                 assert!(std::str::from_utf8(&plain).unwrap().contains("s3cr3t!"));
+            }
+            UserVaultCategory::BrowserCookie if item.item_key == fp_session_key => {
+                let p: BrowserSessionSyncPayload =
+                    decode_sync_payload_gzip(&plain, MAX_SYNC_UNPACKED_BYTES).unwrap();
+                assert_eq!(p.cookies.len(), 1);
+                assert_eq!(p.cookies[0].value, "fp_shop_1_wechat_sid");
+                verified_fp_session = true;
             }
             UserVaultCategory::BrowserCookie => {
                 let p: BrowserSessionSyncPayload =
@@ -474,10 +518,15 @@ async fn test_cloud_browser_sync_six_categories_and_cross_account_isolation_e2e(
                     decode_sync_payload_gzip(&plain, MAX_SYNC_UNPACKED_BYTES).unwrap();
                 assert_eq!(p.default_search_engine.as_deref(), Some("duckduckgo"));
                 assert_eq!(p.site_zoom.get("https://github.com"), Some(&1.15));
+                assert_eq!(p.keepalive_interval_minutes, Some(120));
+            }
+            UserVaultCategory::FingerprintProfile => {
+                assert!(std::str::from_utf8(&plain).unwrap().contains("WeChat Shop 1"));
             }
             _ => {}
         }
         verified_categories.insert(cat);
     }
-    assert_eq!(verified_categories.len(), 6);
+    assert!(verified_fp_session, "fp_session_v1:<pid> must round-trip cleanly");
+    assert_eq!(verified_categories.len(), 7);
 }

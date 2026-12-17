@@ -1084,8 +1084,18 @@ pub struct ShellBotBrowserState {
     pub browser_synced_history_count: usize,
     pub browser_synced_bookmarks_count: usize,
     pub browser_synced_tabs_count: usize,
+    pub browser_synced_fingerprint_profiles_count: usize,
+    pub browser_synced_fingerprint_cookies_count: usize,
     /// Guard set while applying pulled cloud settings so applying remote state does not bounce back.
     pub suppress_browser_sync_schedule: bool,
+    /// Epoch ms of last window-activation browser sync trigger (throttled to >=30s).
+    pub last_window_sync_at_ms: i64,
+    /// Generation guard for the background session keep-alive auto-refresh loop.
+    pub keepalive_loop_generation: u64,
+    /// Single-flight guard while a background or manual session keep-alive pass is running.
+    pub keepalive_in_flight: bool,
+    /// Live snapshot of tracked website login sessions for Settings > Browser Keep-Alive UI.
+    pub keepalive_sites: Vec<bot_browser::session_keepalive::KeepAliveSiteState>,
 }
 
 impl Default for ShellBotBrowserState {
@@ -1198,7 +1208,13 @@ impl ShellBotBrowserState {
             browser_synced_history_count: 0,
             browser_synced_bookmarks_count: 0,
             browser_synced_tabs_count: 0,
+            browser_synced_fingerprint_profiles_count: 0,
+            browser_synced_fingerprint_cookies_count: 0,
             suppress_browser_sync_schedule: false,
+            last_window_sync_at_ms: 0,
+            keepalive_loop_generation: 0,
+            keepalive_in_flight: false,
+            keepalive_sites: Vec::new(),
         }
     }
 
@@ -1217,6 +1233,12 @@ impl ShellBotBrowserState {
         if let Some(host) = self.cef_host.take() {
             host.shutdown();
         }
+        if let Some(pool) = self.cef_host_pool.take() {
+            pool.shutdown_all();
+        }
+        self.fingerprint_profile_manager = None;
+        self.default_fingerprint_profile_id = None;
+        self.proxy_bridge_manager.stop_all();
         self.browser_registry = Arc::new(BrowserSessionRegistry::new());
         self.native_wkwebview_factory_generation =
             self.native_wkwebview_factory_generation.wrapping_add(1);
@@ -1258,7 +1280,13 @@ impl ShellBotBrowserState {
         self.browser_synced_history_count = 0;
         self.browser_synced_bookmarks_count = 0;
         self.browser_synced_tabs_count = 0;
+        self.browser_synced_fingerprint_profiles_count = 0;
+        self.browser_synced_fingerprint_cookies_count = 0;
         self.suppress_browser_sync_schedule = false;
+        self.last_window_sync_at_ms = 0;
+        self.keepalive_loop_generation = self.keepalive_loop_generation.wrapping_add(1);
+        self.keepalive_in_flight = false;
+        self.keepalive_sites.clear();
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -2350,7 +2378,11 @@ pub async fn pull_and_apply_user_vault_items_with_context(
                 }
             }
             UserVaultCategory::BrowserCookie
-                if item.item_key == bot_browser::browser_sync::BROWSER_SESSION_SYNC_ITEM_KEY =>
+                if item.item_key == bot_browser::browser_sync::BROWSER_SESSION_SYNC_ITEM_KEY
+                    || bot_browser::browser_sync::parse_fingerprint_session_sync_item_key(
+                        &item.item_key,
+                    )
+                    .is_some() =>
             {
                 if let Some(ctx) = browser_ctx {
                     if super::shell_browser_sync::apply_pulled_browser_sync_item(
@@ -2402,32 +2434,36 @@ pub async fn pull_and_apply_user_vault_items_with_context(
                 report.ai_oauth_bundle = Some(bundle);
             }
             UserVaultCategory::FingerprintProfile => {
-                let payload: bot_browser::FingerprintProfileE2eePayload =
-                    serde_json::from_slice(&plaintext).map_err(|e| {
-                        format!(
-                            "Corrupt fingerprint_profile payload '{}': {e}",
-                            item.item_key
-                        )
-                    })?;
-                if let Some(browser_dir) = profiles_root.parent() {
-                    let mgr = bot_browser::FingerprintProfileManager::open_default(browser_dir)
-                        .map_err(|e| {
+                let allow_fp = browser_ctx
+                    .map(|c| c.sync_prefs.sync_enabled && c.sync_prefs.sync_fingerprint_profiles)
+                    .unwrap_or(true);
+                if allow_fp {
+                    let payload: bot_browser::FingerprintProfileE2eePayload =
+                        serde_json::from_slice(&plaintext).map_err(|e| {
                             format!(
-                                "Failed opening fingerprint profile store for '{}': {e}",
+                                "Corrupt fingerprint_profile payload '{}': {e}",
                                 item.item_key
                             )
                         })?;
-                    if mgr
-                        .import_e2ee_payload(&payload)
-                        .map_err(|e| {
+                    if let Some(browser_dir) = profiles_root.parent() {
+                        let mgr =
+                            bot_browser::FingerprintProfileManager::open_default(browser_dir)
+                                .map_err(|e| {
+                                    format!(
+                                        "Failed opening fingerprint profile store for '{}': {e}",
+                                        item.item_key
+                                    )
+                                })?;
+                        let imported = mgr.import_e2ee_payload(&payload).map_err(|e| {
                             format!(
                                 "Failed importing fingerprint_profile '{}': {e}",
                                 item.item_key
                             )
-                        })?
-                        .is_some()
-                    {
-                        report.fingerprint_profiles_applied += 1;
+                        })?;
+                        if imported.is_some() {
+                            report.fingerprint_profiles_applied += 1;
+                        }
+                        report.browser_sync.fingerprint_profiles_changed = true;
                     }
                 }
             }
@@ -2595,7 +2631,7 @@ pub async fn push_all_local_vault_items_with_context(
             user_id,
             ctx,
             known_latest_rev,
-            fingerprints,
+            fingerprints.as_deref_mut(),
         )
         .await?;
     }
@@ -2618,36 +2654,76 @@ pub async fn push_all_local_vault_items_with_context(
         report.ai_oauth_pushed = true;
     }
 
-    if let Some(browser_dir) = profiles_root.parent() {
-        if browser_dir
-            .join(bot_browser::FINGERPRINT_PROFILES_DB_FILENAME)
-            .exists()
-        {
-            if let Ok(mgr) = bot_browser::FingerprintProfileManager::open_default(browser_dir) {
-                if let Ok(records) = mgr.list_profiles() {
-                    for rec in records {
-                        if let Ok(payload) = mgr.export_e2ee_payload(&rec.spec.profile_id) {
-                            if let Ok(raw_bytes) = serde_json::to_vec(&payload) {
-                                let bytes = Zeroizing::new(raw_bytes);
-                                seal_and_put_vault_item_with_session(
-                                    client,
-                                    pinned,
-                                    key,
-                                    user_id,
-                                    UserVaultCategory::FingerprintProfile,
-                                    &rec.spec.profile_id,
-                                    &bytes,
-                                    known_latest_rev,
+    let sync_fp = browser_ctx
+        .map(|c| c.sync_prefs.sync_enabled && c.sync_prefs.sync_fingerprint_profiles)
+        .unwrap_or(true);
+    if sync_fp {
+        if let Some(browser_dir) = profiles_root.parent() {
+            if browser_dir
+                .join(bot_browser::FINGERPRINT_PROFILES_DB_FILENAME)
+                .exists()
+            {
+                if let Ok(mgr) = bot_browser::FingerprintProfileManager::open_default(browser_dir) {
+                    if let Ok(records) = mgr.list_profiles() {
+                        for rec in records {
+                            if let Ok(payload) = mgr.export_e2ee_payload(&rec.spec.profile_id) {
+                                let fp_key =
+                                    format!("fingerprint_profile:{}", rec.spec.profile_id);
+                                let mut fp_payload = payload.clone();
+                                fp_payload.updated_at_ms = 0;
+                                let fp = bot_browser::browser_sync::sync_payload_fingerprint_hex(
+                                    &fp_payload,
                                 )
-                                .await?;
-                                let _ = mgr.update_profile(
-                                    &rec.spec.profile_id,
-                                    bot_browser::UpdateFingerprintProfilePatch {
-                                        e2ee_synced: Some(true),
-                                        ..Default::default()
-                                    },
-                                );
-                                report.fingerprint_profiles_pushed += 1;
+                                .unwrap_or_default();
+                                let unchanged = fingerprints
+                                    .as_deref()
+                                    .and_then(|m| m.get(&fp_key))
+                                    .is_some_and(|prev| prev == &fp);
+                                if unchanged {
+                                    continue;
+                                }
+                                if let Ok(raw_bytes) = serde_json::to_vec(&payload) {
+                                    let bytes = Zeroizing::new(raw_bytes);
+                                    match seal_and_put_vault_item_with_session(
+                                        client,
+                                        pinned,
+                                        key,
+                                        user_id,
+                                        UserVaultCategory::FingerprintProfile,
+                                        &rec.spec.profile_id,
+                                        &bytes,
+                                        known_latest_rev,
+                                    )
+                                    .await
+                                    {
+                                        Ok(rev) => {
+                                            report.latest_revision = report.latest_revision.max(rev);
+                                            if let Some(ref mut map) = fingerprints {
+                                                map.insert(fp_key, fp);
+                                            }
+                                            if !rec.e2ee_synced {
+                                                let _ = mgr.update_profile(
+                                                    &rec.spec.profile_id,
+                                                    bot_browser::UpdateFingerprintProfilePatch {
+                                                        e2ee_synced: Some(true),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            }
+                                            report.fingerprint_profiles_pushed += 1;
+                                        }
+                                        Err(err) if err.contains("invalid_category") => {
+                                            // Older remote server not yet upgraded to accept
+                                            // `fingerprint_profile`; log once and keep other sync domains green.
+                                            eprintln!(
+                                                "[browser-sync] remote vault server does not yet support fingerprint_profile category (profile={}); skipping config push",
+                                                rec.spec.profile_id
+                                            );
+                                            break;
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
                             }
                         }
                     }
@@ -7794,6 +7870,7 @@ impl AppShell {
                             let existing_env = cloud_env_res.as_ref().ok().and_then(|resp| {
                                 resp.envelope.as_ref().map(user_vault_envelope_from_proto)
                             });
+                            let unlocked_key = Arc::new(unlocked_key);
                             if existing_env.is_some() {
                                 let _ = execute_silent_split_key_upgrade(
                                     &fence,
@@ -7805,7 +7882,62 @@ impl AppShell {
                                 .await;
                             }
                             let pull_from_cloud = existing_env.is_some();
-                            let kdf_alg = existing_env.as_ref().map(|e| e.kdf_alg.clone());
+                            let mut kdf_alg = existing_env.as_ref().map(|e| e.kdf_alg.clone());
+                            // Seamlessly upgrade legacy `device_keychain_v2` vaults to `account_key_v1`
+                            // so logging in on another device restores logins automatically without
+                            // device-approval prompts (never touches `split_key_v2` / `argon2id`).
+                            if let Some(ref env) = existing_env {
+                                if env.kdf_alg
+                                    == bot_browser::e2ee_sync::USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2
+                                    && local_browser_sync_ctx.sync_prefs.sync_enabled
+                                {
+                                    if let Ok(wrap_resp) = fence
+                                        .client
+                                        .get_user_vault_account_wrap_key_with_token(
+                                            &fence.token,
+                                            fence.client_epoch,
+                                        )
+                                        .await
+                                    {
+                                        if let Ok(wrap_key) =
+                                            bot_browser::e2ee_sync::AccountSyncWrapKey::from_b64(
+                                                &wrap_resp.wrap_key_b64,
+                                            )
+                                        {
+                                            let env_cl = env.clone();
+                                            let key_cl = Arc::clone(&unlocked_key);
+                                            if let Ok(Ok(upgraded_env)) =
+                                                tokio::task::spawn_blocking(move || {
+                                                    UserVaultCrypto::rewrap_root_key_with_account_key(
+                                                        user_id,
+                                                        &key_cl,
+                                                        &env_cl,
+                                                        &wrap_key,
+                                                    )
+                                                })
+                                                .await
+                                            {
+                                                let dto = user_vault_envelope_to_proto(&upgraded_env);
+                                                if fence
+                                                    .client
+                                                    .put_user_vault_envelope_with_token(
+                                                        &fence.token,
+                                                        fence.client_epoch,
+                                                        &dto,
+                                                    )
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    kdf_alg = Some(
+                                                        bot_browser::e2ee_sync::USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1
+                                                            .to_string(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let bundle = finalize_unlocked_vault_runtime(
                                 &fence,
                                 user_id,
@@ -7814,7 +7946,7 @@ impl AppShell {
                                 Arc::clone(&shared_cef_host),
                                 &base_url,
                                 &cached_subs,
-                                Arc::new(unlocked_key),
+                                unlocked_key,
                                 false,
                                 true,
                                 false,
@@ -8503,6 +8635,7 @@ impl AppShell {
         }
         self.apply_browser_sync_pull_data_to_ui(bundle.pull_report.browser_sync, cx);
         self.spawn_periodic_browser_sync_loop(cx);
+        self.spawn_session_keepalive_loop(cx);
         if !bundle.is_first_creation {
             self.schedule_debounced_browser_sync(
                 crate::views::browser::BrowserDataMutationKind::SessionAndHistory,
@@ -9849,6 +9982,7 @@ impl AppShell {
                         let bookmarks_cnt = report.browser_sync.bookmarks_applied;
                         shell.apply_browser_sync_pull_data_to_ui(report.browser_sync, cx);
                         shell.spawn_periodic_browser_sync_loop(cx);
+                        shell.spawn_session_keepalive_loop(cx);
                         shell.sync_vault_custody_to_settings(cx);
 
                         let msg = if lang.starts_with("zh") {
@@ -20127,14 +20261,33 @@ impl AppShell {
     pub fn ensure_cef_host(&mut self) -> Arc<bot_browser::engine::CefEngineHost> {
         let harness = self.ensure_fabushi_harness();
         let data_dir = harness.bot_browser_dir(self.session_sync.user_id);
+        let expected_cef_dir = data_dir.join("cef_engine");
         let shared_engine_root = harness.shared_browser_engine_root();
         harness.record_runtime_component("cef_engine", &shared_engine_root);
+
+        let needs_rebind = self
+            .bot_browser
+            .cef_host
+            .as_ref()
+            .is_some_and(|existing| existing.data_dir() != expected_cef_dir);
+        if needs_rebind {
+            if let Some(old) = self.bot_browser.cef_host.take() {
+                eprintln!(
+                    "[cef-host] rebinding CefEngineHost from {} to {} (user_id={:?})",
+                    old.data_dir().display(),
+                    expected_cef_dir.display(),
+                    self.session_sync.user_id,
+                );
+                old.shutdown();
+            }
+        }
+
         let host = self
             .bot_browser
             .cef_host
             .get_or_insert_with(|| {
                 let h = bot_browser::engine::CefEngineHost::new_with_engine_root(
-                    data_dir.join("cef_engine"),
+                    expected_cef_dir,
                     shared_engine_root,
                 );
                 #[cfg(target_os = "macos")]
@@ -20147,6 +20300,7 @@ impl AppShell {
                 h
             })
             .clone();
+        host.set_profile_store_base_dir(Some(data_dir));
         host.set_tokio_handle(self.client.runtime().handle().clone());
         host.set_locale(self.active_lang_id());
         host.set_search_engine(bot_browser::engine::SearchEngine::from_id(
@@ -20451,6 +20605,8 @@ impl AppShell {
             sync_status: self.build_browser_sync_status_snapshot(cx),
             fingerprint_profiles,
             default_fingerprint_profile_id: self.bot_browser.default_fingerprint_profile_id.clone(),
+            keepalive_sites: self.bot_browser.keepalive_sites.clone(),
+            keepalive_busy: self.bot_browser.keepalive_in_flight,
         };
         self.settings_router.update(cx, |router, rcx| {
             router.sync_browser_snapshot(snap, rcx);
@@ -20461,6 +20617,7 @@ impl AppShell {
     pub fn refresh_browser_settings_async(&mut self, cx: &mut Context<Self>) {
         self.ensure_extension_bridge_started(cx);
         self.refresh_extension_sign_in_requests_async(cx);
+        self.refresh_keepalive_sites_snapshot(cx);
         let host = self.ensure_cef_host();
         let status = host.refresh_installed_status();
         self.sync_browser_settings_view(cx);
@@ -20582,6 +20739,7 @@ impl AppShell {
             SettingsBrowserEvent::UpdatePrefs(prefs) => {
                 let prev_use_wk = self.effective_prefers_native_wkwebview();
                 let prev_sync = self.preferences.browser.sync.clone();
+                let prev_keepalive = self.preferences.browser.session_keepalive.clone();
                 let next = prefs.clone();
                 self.update_preferences(cx, |p| {
                     p.browser = next.clone();
@@ -20613,6 +20771,9 @@ impl AppShell {
                 self.sync_browser_subagent_preferences_to_active_host();
                 self.sync_desktop_origin_policy_to_extension();
                 self.sync_browser_settings_view(cx);
+                if prev_keepalive != next.session_keepalive {
+                    self.refresh_keepalive_sites_snapshot(cx);
+                }
                 if next.sync.sync_enabled && prev_sync != next.sync {
                     self.trigger_browser_sync_now(true, false, cx);
                 } else {
@@ -20636,6 +20797,26 @@ impl AppShell {
                     crate::views::settings::SettingsSectionType::PrivacySecurity,
                     cx,
                 );
+            }
+            SettingsBrowserEvent::RefreshAllKeepAliveSessions => {
+                self.run_keepalive_pass_async(None, true, true, cx);
+            }
+            SettingsBrowserEvent::RefreshSingleKeepAliveSite {
+                profile_id,
+                site_domain,
+            } => {
+                self.run_keepalive_pass_async(
+                    Some((profile_id.clone(), site_domain.clone())),
+                    true,
+                    true,
+                    cx,
+                );
+            }
+            SettingsBrowserEvent::ToggleKeepAliveSitePaused {
+                profile_id,
+                site_domain,
+            } => {
+                self.toggle_keepalive_site_paused(profile_id, site_domain, cx);
             }
             SettingsBrowserEvent::DownloadOrStartEngine => {
                 let host = self.ensure_cef_host();
@@ -21115,7 +21296,7 @@ impl AppShell {
                      - Installed: {} (env_override={}, disk_bytes={})\n\
                      - Install Dir: {}\n\
                      - Executable: {}\n\
-                     - Profile Dir: {}\n\
+                     - Profile Dir: {} (temporary={}, fallback_reason={})\n\
                      - IPC Socket: {}\n\
                      - Host Log: {}\n\
                      - Stderr Log: {}\n\
@@ -21139,6 +21320,8 @@ impl AppShell {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "<none>".to_string()),
                     diag.profile_dir.display(),
+                    diag.profile_temporary,
+                    diag.profile_fallback_reason.as_deref().unwrap_or("<none>"),
                     sock_str,
                     diag.host_log_path.display(),
                     diag.stderr_log_path.display(),
@@ -21201,6 +21384,10 @@ impl AppShell {
                             if let Some(ref bw) = self.browser_workspace {
                                 bw.update(cx, |w, wcx| w.refresh_fingerprint_profiles(wcx));
                             }
+                            self.schedule_debounced_browser_sync(
+                                crate::views::browser::BrowserDataMutationKind::Settings,
+                                cx,
+                            );
                             self.bot_browser.browser_settings_notice = Some((
                                 false,
                                 if is_zh {
@@ -21283,8 +21470,11 @@ impl AppShell {
                 if let Some(ref bw) = self.browser_workspace {
                     let pid_cl = pid.clone();
                     bw.update(cx, |w, wcx| w.delete_fingerprint_profile(&pid_cl, wcx));
-                } else if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
-                    let _ = mgr.delete_profile(pid, true);
+                } else {
+                    if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                        let _ = mgr.delete_profile(pid, true);
+                    }
+                    self.push_deleted_fingerprint_profile_tombstones(pid.clone(), cx);
                 }
                 if self
                     .bot_browser
@@ -21297,9 +21487,9 @@ impl AppShell {
                 self.bot_browser.browser_settings_notice = Some((
                     false,
                     if is_zh {
-                        "已删除该指纹环境及其加密代理凭据。".to_string()
+                        "已删除该指纹环境及其加密代理凭据与云端同步数据。".to_string()
                     } else {
-                        "Deleted fingerprint profile and its sealed proxy credentials.".to_string()
+                        "Deleted fingerprint profile, its sealed proxy credentials, and cloud session data.".to_string()
                     },
                 ));
                 self.sync_browser_settings_view(cx);
@@ -21314,6 +21504,15 @@ impl AppShell {
                         crate::views::browser::FingerprintStudioSection::Presets,
                         wcx,
                     );
+                });
+            }
+            SettingsBrowserEvent::OpenFingerprintProfileNewTab(pid) => {
+                self.cleanup_settings_panel_if_active(cx);
+                let bw = self.open_browser_full_view_for_tab(None, cx);
+                let pid_cl = pid.clone();
+                bw.update(cx, |w, wcx| {
+                    let _ = w.open_new_tab(None, None, false, None, wcx);
+                    w.switch_to_fingerprint_profile(&pid_cl, wcx);
                 });
             }
             SettingsBrowserEvent::TestFingerprintProxy(pid) => {

@@ -137,6 +137,8 @@ pub struct EngineManager {
     cookies: crate::cookies::CookieController,
     /// The `Default` profile's cache path, where the startup probe cookie is verified on disk.
     profile_cache: String,
+    /// Diagnostic reason when `temporary_profile == true`.
+    profile_fallback_reason: Option<String>,
     /// Windows: the D3D11 device frames are copied on; None renders on the CPU instead.
     #[cfg(windows)]
     gpu: Option<Arc<crate::d3d_frames::Gpu>>,
@@ -159,6 +161,7 @@ impl EngineManager {
         extensions: Option<crate::extensions::ExtensionHost>,
         rejected_exts: Vec<String>,
         cli_daily_driver: bool,
+        profile_fallback_reason: Option<String>,
     ) -> Self {
         if let Some(global) = cef::request_context_get_global_context() {
             crate::permissions::block_device_permission_guards(&global);
@@ -232,6 +235,7 @@ impl EngineManager {
             contexts: crate::context::ContextPool::new(events.clone(), downloads.profile.clone()),
             cookies: crate::cookies::CookieController::new(events),
             profile_cache: downloads.profile.join("Default").to_string_lossy().into_owned(),
+            profile_fallback_reason,
             #[cfg(windows)]
             gpu,
             #[cfg(target_os = "linux")]
@@ -343,6 +347,7 @@ impl EngineManager {
                     host_file_dialogs: true,
                     profile_dir: Some(self.profile_dir.to_string_lossy().into_owned()),
                     temporary_profile: self.temporary_profile,
+                    profile_fallback_reason: self.profile_fallback_reason.clone(),
                 });
                 for (&tab_id, t) in &self.tabs {
                     t.menu.cancel_all();
@@ -1236,23 +1241,44 @@ impl EngineManager {
                 });
             }
             HostMsg::Shutdown => {
-                self.permissions.shutdown();
-                let drained: Vec<_> = self.tabs.drain().collect();
-                for (tab_id, t) in drained {
-                    self.fail_pending_tab_rpcs(tab_id, &t, "Browser engine shutting down.");
-                    self.release_preview(tab_id, t.preview.as_ref());
-                    t.menu.cancel_all();
-                    t.prompts.dismiss_all();
-                    t.download_alive.store(false, Ordering::Release);
-                    t.host.close_browser(1);
-                }
-                self.downloads.close_all();
-                self.previews.cancel_all_proxies();
-                self.contexts.release_all();
+                self.close_tabs_for_shutdown();
                 return false;
             }
         }
         true
+    }
+
+    fn close_tabs_for_shutdown(&mut self) {
+        self.permissions.shutdown();
+        let drained: Vec<_> = self.tabs.drain().collect();
+        for (tab_id, t) in drained {
+            self.fail_pending_tab_rpcs(tab_id, &t, "Browser engine shutting down.");
+            self.release_preview(tab_id, t.preview.as_ref());
+            t.menu.cancel_all();
+            t.prompts.dismiss_all();
+            t.download_alive.store(false, Ordering::Release);
+            t.host.close_browser(1);
+        }
+        self.downloads.close_all();
+        self.previews.cancel_all_proxies();
+    }
+
+    /// Runs on every clean engine exit (`HostMsg::Shutdown`, `EMPTY_GRACE`, `RECONNECT_GRACE`):
+    /// closes any remaining tabs, flushes all persistent `CefCookieManager` stores (global +
+    /// fingerprint profiles) synchronously to SQLite before releasing contexts and `cef::shutdown`.
+    pub fn flush_and_shutdown(&mut self) {
+        self.close_tabs_for_shutdown();
+        self.cookies.flush_all_persistent_stores_blocking(
+            &self.contexts,
+            std::time::Duration::from_millis(1500),
+        );
+        self.contexts.release_all();
+        for _ in 0..5 {
+            cef::do_message_loop_work();
+            #[cfg(target_os = "macos")]
+            crate::mac_app::pump_run_loop(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     pub(super) fn reply_tab_not_found(&self, tab_id: u64, request_id: u64) {

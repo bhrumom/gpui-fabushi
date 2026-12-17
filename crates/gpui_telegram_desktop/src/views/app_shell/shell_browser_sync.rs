@@ -21,16 +21,18 @@ use bot_browser::browser_sync::{
     BROWSER_TABS_SYNC_ITEM_KEY, BrowserBookmarksSyncPayload, BrowserHistorySyncPayload,
     BrowserSessionSyncPayload, BrowserSettingsSyncPayload, BrowserTabsSyncPayload,
     MAX_SYNC_COMPRESSED_BYTES, MAX_SYNC_HISTORY_ENTRIES, MAX_SYNC_UNPACKED_BYTES,
-    decode_sync_payload_gzip, encode_sync_payload_gzip, merge_session_payloads,
-    sanitize_tabs_payload, sync_payload_fingerprint_hex, wire_cookies_to_browser_cookies,
+    decode_sync_payload_gzip, encode_sync_payload_gzip, fingerprint_session_sync_item_key,
+    merge_session_payloads, parse_fingerprint_session_sync_item_key, sanitize_tabs_payload,
+    sync_payload_fingerprint_hex, wire_cookies_to_browser_cookies,
 };
 use bot_browser::e2ee_sync::{
     AccountSyncWrapKey, USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1, UnlockedUserVaultKey, UserVaultCategory,
     UserVaultCrypto,
 };
-use bot_browser::engine::CefEngineHost;
+use bot_browser::engine::{CefEngineHost, CefEngineHostPool};
 use bot_browser::{
-    BrowserCookie, BrowserProfileStore, BrowserSessionBackend, CredentialVault, LocalStorageMap,
+    BrowserCookie, BrowserProfileStore, BrowserSessionBackend, CredentialVault,
+    FINGERPRINT_PROFILES_DB_FILENAME, FingerprintProfileManager, LocalStorageMap,
     NormalizedOrigin,
 };
 use chrono::Utc;
@@ -50,8 +52,10 @@ use crate::views::browser::BrowserDataMutationKind;
 use crate::views::settings::sections::{BrowserSyncStatusSnapshot, VaultCustodyStatus};
 use crate::views::shell::AppShell;
 
-/// Periodic background browser sync interval (2 minutes), coalesced single-flight.
-const PERIODIC_BROWSER_SYNC_INTERVAL: Duration = Duration::from_secs(120);
+/// Periodic background browser sync interval (45s; SHA-256 fingerprint dedup skips unchanged data).
+const PERIODIC_BROWSER_SYNC_INTERVAL: Duration = Duration::from_secs(45);
+/// Minimum cooldown between OS window-activation sync refreshes (30s).
+const WINDOW_ACTIVATE_SYNC_COOLDOWN_MS: i64 = 30_000;
 /// Pre-logout bounded flush timeout so logout never hangs offline.
 const PRE_LOGOUT_SYNC_TIMEOUT: Duration = Duration::from_secs(4);
 /// Maximum number of open CEF tabs inspected for `localStorage` export per sync cycle.
@@ -62,11 +66,13 @@ const MAX_CEF_TABS_FOR_STORAGE_EXPORT: usize = 12;
 pub struct BrowserSyncLocalContext {
     pub user_browser_dir: PathBuf,
     pub cef_host: Arc<CefEngineHost>,
+    pub fingerprint_host_pool: Option<Arc<CefEngineHostPool>>,
     pub sync_prefs: BrowserSyncPreferences,
     pub browser_prefs: BrowserPreferences,
     pub tabs_payload: Option<BrowserTabsSyncPayload>,
     pub live_backends: Vec<Arc<dyn BrowserSessionBackend>>,
     pub cef_http_tabs: Vec<(u64, String)>,
+    pub fingerprint_cef_http_tabs: HashMap<String, Vec<(u64, String)>>,
     pub session_cleared_before_ms: i64,
     pub device_name: String,
 }
@@ -76,6 +82,10 @@ pub struct BrowserSyncLocalContext {
 pub struct BrowserSyncPullApplyData {
     pub synced_cookies: Vec<BrowserCookie>,
     pub synced_local_storage: LocalStorageMap,
+    /// Per-fingerprint-profile pulled session deltas (`profile_id -> (delta_cookies, localStorage)`).
+    pub fingerprint_sessions: BTreeMap<String, (Vec<BrowserCookie>, LocalStorageMap)>,
+    pub fingerprint_profiles_changed: bool,
+    pub fingerprint_cookies_applied: usize,
     pub synced_tabs: Option<BrowserTabsSyncPayload>,
     pub synced_settings: Option<BrowserSettingsSyncPayload>,
     pub session_cookies_applied: usize,
@@ -91,6 +101,8 @@ pub struct BrowserSyncPullApplyData {
 pub struct BrowserSyncPushCounts {
     pub session_cookies_pushed: usize,
     pub local_storage_origins_pushed: usize,
+    pub fingerprint_sessions_pushed: usize,
+    pub fingerprint_cookies_pushed: usize,
     pub history_pushed: usize,
     pub bookmarks_pushed: usize,
     pub tabs_pushed: usize,
@@ -134,9 +146,20 @@ impl PreLogoutBrowserSyncJob {
     }
 }
 
-/// Applies one decrypted cloud browser sync item (`BrowserCookie` session bundle, `BrowserHistory`,
-/// `BrowserBookmarks`, `BrowserTabs`, or `BrowserSettings`) into local persistent stores and
-/// populates `out` for live UI/engine hydration.
+fn is_safe_fingerprint_profile_id(pid: &str) -> bool {
+    let trimmed = pid.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.eq_ignore_ascii_case("default")
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Applies one decrypted cloud browser sync item (`BrowserCookie` default or fingerprint session
+/// bundle, `BrowserHistory`, `BrowserBookmarks`, `BrowserTabs`, or `BrowserSettings`) into local
+/// persistent stores and populates `out` for live UI/engine hydration.
 pub fn apply_pulled_browser_sync_item(
     category: UserVaultCategory,
     item_key: &str,
@@ -184,6 +207,56 @@ pub fn apply_pulled_browser_sync_item(
                 &remote.cookies,
             );
             out.synced_local_storage = merged.local_storage.clone();
+            Ok(true)
+        }
+        UserVaultCategory::BrowserCookie
+            if parse_fingerprint_session_sync_item_key(item_key).is_some() =>
+        {
+            if !ctx.sync_prefs.sync_fingerprint_profiles
+                || !ctx.sync_prefs.sync_sessions_and_cookies
+            {
+                return Ok(false);
+            }
+            let Some(pid) = parse_fingerprint_session_sync_item_key(item_key) else {
+                return Ok(false);
+            };
+            if !is_safe_fingerprint_profile_id(pid) {
+                return Err(format!(
+                    "Rejected unsafe fingerprint session item_key '{item_key}'"
+                ));
+            }
+            let remote: BrowserSessionSyncPayload =
+                decode_sync_payload_gzip(plaintext, MAX_SYNC_UNPACKED_BYTES).map_err(|e| {
+                    format!("Corrupt fingerprint session payload '{item_key}': {e}")
+                })?;
+            let now_secs = Utc::now().timestamp();
+            let store = BrowserProfileStore::new(&ctx.user_browser_dir);
+            let local_cookies = store
+                .load_active_cookies(pid, None, now_secs)
+                .unwrap_or_default();
+            let local_before = local_cookies.clone();
+            let local_storage = store.load_local_storage(pid, None).unwrap_or_default();
+            let local = BrowserSessionSyncPayload {
+                schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+                updated_at_ms: current_epoch_ms(),
+                cleared_before_ms: 0,
+                cookies: local_cookies,
+                local_storage,
+            };
+            let merged = merge_session_payloads(&local, &remote, now_secs);
+            let _ = store.save_cookies(pid, None, &merged.cookies);
+            let _ = store.save_local_storage(pid, None, &merged.local_storage);
+
+            let delta = bot_browser::browser_sync::compute_remote_cookie_delta(
+                &local_before,
+                &merged.cookies,
+                &remote.cookies,
+            );
+            out.fingerprint_cookies_applied = out
+                .fingerprint_cookies_applied
+                .saturating_add(merged.cookies.len());
+            out.fingerprint_sessions
+                .insert(pid.to_owned(), (delta, merged.local_storage.clone()));
             Ok(true)
         }
         UserVaultCategory::BrowserHistory if item_key == BROWSER_HISTORY_SYNC_ITEM_KEY => {
@@ -409,6 +482,123 @@ pub async fn push_browser_sync_categories_with_session(
         }
     }
 
+    // 1b. Isolated Fingerprint Profile Login Sessions (Cookies + per-origin localStorage per profile)
+    if ctx.sync_prefs.sync_fingerprint_profiles && ctx.sync_prefs.sync_sessions_and_cookies {
+        let db_path = ctx.user_browser_dir.join(FINGERPRINT_PROFILES_DB_FILENAME);
+        let profile_ids: Vec<String> = if db_path.exists() {
+            let dir_for_list = ctx.user_browser_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                FingerprintProfileManager::open_default(&dir_for_list)
+                    .ok()
+                    .and_then(|mgr| mgr.list_profiles().ok())
+                    .map(|recs| recs.into_iter().map(|r| r.spec.profile_id).collect())
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        for pid in profile_ids {
+            if !is_safe_fingerprint_profile_id(&pid) {
+                continue;
+            }
+            let mut live_fp_cookies: Vec<BrowserCookie> = Vec::new();
+            let mut live_fp_storage: LocalStorageMap = BTreeMap::new();
+            if let Some(ref pool) = ctx.fingerprint_host_pool {
+                if let Some(fp_host) = pool.get_host(&pid) {
+                    if fp_host.is_connected() {
+                        let _ = fp_host.heal_poisoned_profile_cookies_once_async().await;
+                        if let Ok(wire_cookies) = fp_host.list_profile_cookies_async().await {
+                            live_fp_cookies.extend(wire_cookies_to_browser_cookies(&wire_cookies));
+                        }
+                        if let Some(tabs) = ctx.fingerprint_cef_http_tabs.get(&pid) {
+                            for (cef_tid, url) in tabs.iter().take(MAX_CEF_TABS_FOR_STORAGE_EXPORT) {
+                                if let Some((orig, entries)) =
+                                    export_cef_tab_local_storage(&fp_host, *cef_tid, url).await
+                                {
+                                    live_fp_storage.entry(orig).or_default().extend(entries);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let dir_for_store = ctx.user_browser_dir.clone();
+            let pid_for_store = pid.clone();
+            let fp_session = tokio::task::spawn_blocking(move || {
+                let store = BrowserProfileStore::new(&dir_for_store);
+                let disk_cookies = store
+                    .load_active_cookies(&pid_for_store, None, now_secs)
+                    .unwrap_or_default();
+                let disk_storage = store
+                    .load_local_storage(&pid_for_store, None)
+                    .unwrap_or_default();
+                let base = BrowserSessionSyncPayload {
+                    schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+                    updated_at_ms: now_ms,
+                    cleared_before_ms: 0,
+                    cookies: disk_cookies,
+                    local_storage: disk_storage,
+                };
+                let live = BrowserSessionSyncPayload {
+                    schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+                    updated_at_ms: now_ms,
+                    cleared_before_ms: 0,
+                    cookies: live_fp_cookies,
+                    local_storage: live_fp_storage,
+                };
+                let merged = merge_session_payloads(&base, &live, now_secs);
+                if !merged.cookies.is_empty() || !merged.local_storage.is_empty() {
+                    let _ = store.save_cookies(&pid_for_store, None, &merged.cookies);
+                    let _ = store.save_local_storage(&pid_for_store, None, &merged.local_storage);
+                }
+                merged
+            })
+            .await
+            .map_err(|e| format!("fingerprint session export join error ({pid}): {e}"))?;
+
+            if fp_session.cookies.is_empty() && fp_session.local_storage.is_empty() {
+                continue;
+            }
+            let item_key = fingerprint_session_sync_item_key(&pid);
+            let mut fp_payload = fp_session.clone();
+            fp_payload.updated_at_ms = 0;
+            let fp = sync_payload_fingerprint_hex(&fp_payload).unwrap_or_default();
+            let should_push = fingerprints
+                .as_deref()
+                .and_then(|m| m.get(&item_key))
+                .map(|prev| prev != &fp)
+                .unwrap_or(true);
+            if should_push {
+                let compressed: Zeroizing<Vec<u8>> =
+                    encode_sync_payload_gzip(&fp_session, MAX_SYNC_COMPRESSED_BYTES).map_err(
+                        |e| format!("Failed encoding fingerprint session sync payload ({pid}): {e}"),
+                    )?;
+                seal_and_put_vault_item_with_session(
+                    client,
+                    pinned,
+                    key,
+                    user_id,
+                    UserVaultCategory::BrowserCookie,
+                    &item_key,
+                    &compressed,
+                    known_latest_rev,
+                )
+                .await?;
+                if let Some(ref mut map) = fingerprints {
+                    map.insert(item_key, fp);
+                }
+                counts.fingerprint_sessions_pushed += 1;
+                counts.fingerprint_cookies_pushed = counts
+                    .fingerprint_cookies_pushed
+                    .saturating_add(fp_session.cookies.len());
+            }
+        }
+    }
+
     // 2. Browsing History (visits + tombstones + clear-all watermark)
     if ctx.sync_prefs.sync_history {
         let host = Arc::clone(&ctx.cef_host);
@@ -536,6 +726,18 @@ pub async fn push_browser_sync_categories_with_session(
             open_links_in_builtin_browser: Some(ctx.browser_prefs.open_links_in_builtin_browser),
             auto_open_agent_pages: Some(ctx.browser_prefs.auto_open_agent_pages),
             share_signins_with_remote: Some(ctx.browser_prefs.share_signins_with_remote),
+            keepalive_enabled: Some(ctx.browser_prefs.session_keepalive.enabled),
+            keepalive_interval_minutes: Some(ctx.browser_prefs.session_keepalive.interval_minutes),
+            keepalive_fingerprint_profiles: Some(
+                ctx.browser_prefs
+                    .session_keepalive
+                    .keep_alive_fingerprint_profiles,
+            ),
+            keepalive_excluded_domains: ctx
+                .browser_prefs
+                .session_keepalive
+                .excluded_domains
+                .clone(),
             agent_allowed_origins: ctx.browser_prefs.agent_allowed_origins.clone(),
             agent_blocked_origins: ctx.browser_prefs.agent_blocked_origins.clone(),
             site_permissions,
@@ -587,34 +789,38 @@ impl AppShell {
             .ensure_fabushi_harness()
             .bot_browser_dir(Some(user_id));
         let cef_host = self.ensure_cef_host();
+        let fingerprint_host_pool = self.bot_browser.cef_host_pool.clone();
         let device_name = resolve_device_display_name();
-        let (tabs_payload, live_backends, cef_http_tabs) = if let Some(ref bw) =
-            self.browser_workspace
-        {
-            let w = bw.read(cx);
-            (
-                Some(w.export_synced_tabs_payload(&device_name)),
-                w.live_sync_backends(),
-                w.open_cef_http_tabs(),
-            )
-        } else {
-            (None, Vec::new(), Vec::new())
-        };
+        let (tabs_payload, live_backends, cef_http_tabs, fingerprint_cef_http_tabs) =
+            if let Some(ref bw) = self.browser_workspace {
+                let w = bw.read(cx);
+                (
+                    Some(w.export_synced_tabs_payload(&device_name)),
+                    w.live_sync_backends(),
+                    w.open_cef_http_tabs(),
+                    w.open_fingerprint_cef_http_tabs(),
+                )
+            } else {
+                (None, Vec::new(), Vec::new(), HashMap::new())
+            };
         BrowserSyncLocalContext {
             user_browser_dir,
             cef_host,
+            fingerprint_host_pool,
             sync_prefs: self.preferences.browser.sync.clone(),
             browser_prefs: self.preferences.browser.clone(),
             tabs_payload,
             live_backends,
             cef_http_tabs,
+            fingerprint_cef_http_tabs,
             session_cleared_before_ms: self.bot_browser.browser_session_cleared_before_ms,
             device_name,
         }
     }
 
-    /// Applies pulled browser sync data (cookies/localStorage, history, bookmarks, tabs,
-    /// portable browser preferences) into the live `BrowserWorkspace` and `AppPreferences`.
+    /// Applies pulled browser sync data (cookies/localStorage, fingerprint profiles + sessions,
+    /// history, bookmarks, tabs, portable browser preferences) into the live `BrowserWorkspace`
+    /// and `AppPreferences`.
     pub(crate) fn apply_browser_sync_pull_data_to_ui(
         &mut self,
         data: BrowserSyncPullApplyData,
@@ -625,6 +831,10 @@ impl AppShell {
 
         if data.session_cookies_applied > 0 {
             self.bot_browser.browser_synced_cookies_count = data.session_cookies_applied;
+        }
+        if data.fingerprint_cookies_applied > 0 {
+            self.bot_browser.browser_synced_fingerprint_cookies_count =
+                data.fingerprint_cookies_applied;
         }
         if let Some(ref settings) = data.synced_settings {
             if self.preferences.browser.sync.sync_enabled
@@ -644,6 +854,31 @@ impl AppShell {
                 }
                 if let Some(v) = settings.share_signins_with_remote {
                     next_prefs.share_signins_with_remote = v;
+                }
+                if let Some(v) = settings.keepalive_enabled {
+                    next_prefs.session_keepalive.enabled = v;
+                }
+                if let Some(mins) = settings.keepalive_interval_minutes {
+                    next_prefs.session_keepalive.interval_minutes = mins.clamp(
+                        bot_browser::session_keepalive::MIN_KEEPALIVE_INTERVAL_MINUTES,
+                        bot_browser::session_keepalive::MAX_KEEPALIVE_INTERVAL_MINUTES,
+                    );
+                }
+                if let Some(v) = settings.keepalive_fingerprint_profiles {
+                    next_prefs.session_keepalive.keep_alive_fingerprint_profiles = v;
+                }
+                for dom in &settings.keepalive_excluded_domains {
+                    if !next_prefs
+                        .session_keepalive
+                        .excluded_domains
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(dom))
+                    {
+                        next_prefs
+                            .session_keepalive
+                            .excluded_domains
+                            .push(dom.clone());
+                    }
                 }
                 for rule in &settings.agent_allowed_origins {
                     if !next_prefs.agent_allowed_origins.iter().any(|r| r == rule)
@@ -672,33 +907,78 @@ impl AppShell {
             }
         }
 
+        let fp_profiles_changed = data.fingerprint_profiles_changed;
+        let fp_sessions = data.fingerprint_sessions;
+
         // Hydrate live BrowserWorkspace (cookies, localStorage, history, bookmarks, open tabs).
         if let Some(ref bw) = self.browser_workspace {
             let cookies = data.synced_cookies;
             let storage = data.synced_local_storage;
             let tabs = data.synced_tabs;
+            let fp_sessions_for_ws = fp_sessions.clone();
             bw.update(cx, |w, wcx| {
                 w.hydrate_history_from_store(wcx);
                 if !cookies.is_empty() || !storage.is_empty() {
                     w.apply_synced_cookies_and_storage(cookies, storage, wcx);
+                }
+                for (pid, (fp_cookies, fp_storage)) in fp_sessions_for_ws {
+                    w.apply_synced_fingerprint_profile_session(&pid, fp_cookies, fp_storage, wcx);
+                }
+                if fp_profiles_changed {
+                    w.refresh_fingerprint_profiles_from_disk(wcx);
                 }
                 if let Some(ref synced_tabs) = tabs {
                     let _ = w.apply_synced_tabs_if_empty(synced_tabs, wcx);
                 }
                 wcx.notify();
             });
-        } else if !data.synced_cookies.is_empty() {
-            // Even before BrowserWorkspace is opened, push synced cookies into connected CEF host.
-            let host = self.ensure_cef_host();
-            if host.is_connected() {
+        } else {
+            // Even before BrowserWorkspace is opened, inject into connected CEF host OR stage for
+            // guaranteed pre-tab injection when CEF emits `EngineMsg::Ready`.
+            if !data.synced_cookies.is_empty() {
+                let host = self.ensure_cef_host();
                 let wire = bot_browser::browser_sync::browser_cookies_to_wire_cookies(
                     &data.synced_cookies,
                 );
-                let rt = self.client.runtime().clone();
-                rt.spawn(async move {
-                    let _ = host.heal_poisoned_profile_cookies_once_async().await;
-                    let _ = host.import_profile_cookies_async(wire).await;
-                });
+                if host.is_connected() {
+                    let rt = self.client.runtime().clone();
+                    rt.spawn(async move {
+                        let _ = host.heal_poisoned_profile_cookies_once_async().await;
+                        let _ = host.import_profile_cookies_async(wire).await;
+                    });
+                } else {
+                    host.queue_synced_cookies(wire);
+                }
+            }
+            if !fp_sessions.is_empty() {
+                if let Some(ref pool) = self.bot_browser.cef_host_pool {
+                    for (pid, (fp_cookies, _)) in &fp_sessions {
+                        if fp_cookies.is_empty() {
+                            continue;
+                        }
+                        if let Some(fp_host) = pool.get_host(pid) {
+                            let wire =
+                                bot_browser::browser_sync::browser_cookies_to_wire_cookies(
+                                    fp_cookies,
+                                );
+                            if fp_host.is_connected() {
+                                let rt = self.client.runtime().clone();
+                                rt.spawn(async move {
+                                    let _ = fp_host.heal_poisoned_profile_cookies_once_async().await;
+                                    let _ = fp_host.import_profile_cookies_async(wire).await;
+                                });
+                            } else {
+                                fp_host.queue_synced_cookies(wire);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+            if let Ok(list) = mgr.list_profiles() {
+                self.bot_browser.browser_synced_fingerprint_profiles_count = list.len();
             }
         }
 
@@ -718,6 +998,120 @@ impl AppShell {
         self.bot_browser.suppress_browser_sync_schedule = prev_suppress;
         self.sync_browser_settings_view(cx);
         self.sync_vault_custody_to_settings(cx);
+    }
+
+    /// Triggers a throttled cross-device browser sync pull+push when the desktop window regains
+    /// OS focus after >= 30s away so logins from another device appear automatically.
+    pub(crate) fn on_window_activated_browser_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.is_authenticated
+            || !self.preferences.browser.sync.sync_enabled
+            || self.bot_browser.unlocked_vault_key.is_none()
+            || self.bot_browser.browser_sync_in_flight
+        {
+            return;
+        }
+        let now_ms = current_epoch_ms();
+        let last_activity = self
+            .bot_browser
+            .last_window_sync_at_ms
+            .max(self.bot_browser.vault_last_sync_at_ms.unwrap_or(0));
+        if now_ms.saturating_sub(last_activity) < WINDOW_ACTIVATE_SYNC_COOLDOWN_MS {
+            return;
+        }
+        self.bot_browser.last_window_sync_at_ms = now_ms;
+        self.trigger_browser_sync_now(false, false, cx);
+    }
+
+    /// Pushes encrypted deletion tombstones for a deleted fingerprint profile (both profile config
+    /// and its isolated `fp_session_v1:<id>` cookie/storage bundle) so deletions propagate cleanly.
+    pub(crate) fn push_deleted_fingerprint_profile_tombstones(
+        &mut self,
+        profile_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_authenticated
+            || !self.preferences.browser.sync.sync_enabled
+            || !self.preferences.browser.sync.sync_fingerprint_profiles
+        {
+            return;
+        }
+        let Some(user_id) = self.session_sync.user_id else {
+            return;
+        };
+        let Some(unlocked_key) = self.bot_browser.unlocked_vault_key.clone() else {
+            return;
+        };
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let now_ms = current_epoch_ms();
+        let Ok(tombstone_profile) =
+            FingerprintProfileManager::build_deleted_e2ee_payload(&profile_id, now_ms)
+        else {
+            return;
+        };
+        let cleared_session = BrowserSessionSyncPayload {
+            schema_version: BROWSER_SYNC_SCHEMA_VERSION,
+            cookies: Vec::new(),
+            local_storage: BTreeMap::new(),
+            cleared_before_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let session_item_key = fingerprint_session_sync_item_key(&profile_id);
+        let fp_config_key = format!("fingerprint_profile:{profile_id}");
+        self.bot_browser.browser_sync_fingerprints.remove(&session_item_key);
+        self.bot_browser.browser_sync_fingerprints.remove(&fp_config_key);
+        let mut known_rev = self.bot_browser.vault_sync_revision;
+        let runtime = self.client.runtime().clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = runtime
+                .spawn({
+                    let fence = fence.clone();
+                    let unlocked_key = Arc::clone(&unlocked_key);
+                    let pid = profile_id.clone();
+                    async move {
+                        if let Ok(raw) = serde_json::to_vec(&tombstone_profile) {
+                            let bytes = Zeroizing::new(raw);
+                            let _ = seal_and_put_vault_item_with_session(
+                                &fence.client,
+                                Some((&fence.token, fence.client_epoch)),
+                                &unlocked_key,
+                                user_id,
+                                UserVaultCategory::FingerprintProfile,
+                                &pid,
+                                &bytes,
+                                &mut known_rev,
+                            )
+                            .await;
+                        }
+                        if let Ok(compressed) =
+                            encode_sync_payload_gzip(&cleared_session, MAX_SYNC_COMPRESSED_BYTES)
+                        {
+                            let _ = seal_and_put_vault_item_with_session(
+                                &fence.client,
+                                Some((&fence.token, fence.client_epoch)),
+                                &unlocked_key,
+                                user_id,
+                                UserVaultCategory::BrowserCookie,
+                                &session_item_key,
+                                &compressed,
+                                &mut known_rev,
+                            )
+                            .await;
+                        }
+                        known_rev
+                    }
+                })
+                .await;
+            if let Ok(next_rev) = res {
+                let _ = weak.update(app, |shell, _| {
+                    shell.bot_browser.vault_sync_revision =
+                        shell.bot_browser.vault_sync_revision.max(next_rev);
+                });
+            }
+        })
+        .detach();
     }
 
     /// Schedules a debounced automatic browser data sync after any local browser mutation.
@@ -914,6 +1308,22 @@ impl AppShell {
                             shell.bot_browser.browser_synced_cookies_count =
                                 push_r.browser_sync.session_cookies_pushed;
                         }
+                        if push_r.browser_sync.fingerprint_cookies_pushed > 0 {
+                            shell.bot_browser.browser_synced_fingerprint_cookies_count =
+                                push_r.browser_sync.fingerprint_cookies_pushed;
+                        }
+                        if push_r.fingerprint_profiles_pushed > 0 {
+                            shell.bot_browser.browser_synced_fingerprint_profiles_count = shell
+                                .bot_browser
+                                .browser_synced_fingerprint_profiles_count
+                                .max(push_r.fingerprint_profiles_pushed);
+                        }
+                        if pull_r.fingerprint_profiles_applied > 0 {
+                            shell.bot_browser.browser_synced_fingerprint_profiles_count = shell
+                                .bot_browser
+                                .browser_synced_fingerprint_profiles_count
+                                .max(pull_r.fingerprint_profiles_applied);
+                        }
                         let summary = format_browser_sync_summary(&pull_r, &push_r, lang);
                         shell.bot_browser.browser_sync_last_summary = Some(summary.clone());
                         shell.bot_browser.vault_last_sync_count = shell
@@ -921,9 +1331,11 @@ impl AppShell {
                             .cached_credential_metas
                             .len()
                             + shell.bot_browser.browser_synced_cookies_count
+                            + shell.bot_browser.browser_synced_fingerprint_cookies_count
                             + shell.ensure_cef_host().bookmark_count();
 
                         shell.apply_browser_sync_pull_data_to_ui(pull_r.browser_sync, cx);
+                        shell.refresh_keepalive_sites_snapshot(cx);
                         if show_toast {
                             shell.show_non_chat_toast(summary, 3200, cx);
                         }
@@ -1177,6 +1589,15 @@ impl AppShell {
             .browser_cookie_count
             .unwrap_or(self.bot_browser.browser_synced_cookies_count)
             .max(self.bot_browser.browser_synced_cookies_count);
+        let fingerprint_profiles_count = self
+            .bot_browser
+            .fingerprint_profile_manager
+            .as_ref()
+            .and_then(|m| m.list_profiles().ok())
+            .map(|v| v.len())
+            .unwrap_or(0)
+            .max(self.bot_browser.browser_synced_fingerprint_profiles_count);
+        let fingerprint_cookies_count = self.bot_browser.browser_synced_fingerprint_cookies_count;
         let unlocked = self.bot_browser.unlocked_vault_key.is_some();
         let kdf_alg = self.bot_browser.vault_kdf_alg.clone();
         let can_upgrade_to_account_auto_sync = unlocked
@@ -1220,6 +1641,8 @@ impl AppShell {
             bookmarks_count,
             open_tabs_count,
             permissions_count,
+            fingerprint_profiles_count,
+            fingerprint_cookies_count,
         }
     }
 }
@@ -1233,6 +1656,13 @@ fn format_browser_sync_summary(
         .browser_sync
         .session_cookies_applied
         .max(push_r.browser_sync.session_cookies_pushed);
+    let fp_profiles = pull_r
+        .fingerprint_profiles_applied
+        .max(push_r.fingerprint_profiles_pushed);
+    let fp_cookies = pull_r
+        .browser_sync
+        .fingerprint_cookies_applied
+        .max(push_r.browser_sync.fingerprint_cookies_pushed);
     let passwords = pull_r.passwords_applied + push_r.passwords_pushed;
     let history = pull_r.browser_sync.history_applied + push_r.browser_sync.history_pushed;
     let bookmarks = pull_r.browser_sync.bookmarks_applied + push_r.browser_sync.bookmarks_pushed;
@@ -1241,7 +1671,14 @@ fn format_browser_sync_summary(
         .tabs_applied
         .max(push_r.browser_sync.tabs_pushed);
 
-    if cookies == 0 && passwords == 0 && history == 0 && bookmarks == 0 && tabs == 0 {
+    if cookies == 0
+        && fp_profiles == 0
+        && fp_cookies == 0
+        && passwords == 0
+        && history == 0
+        && bookmarks == 0
+        && tabs == 0
+    {
         return tr_str(
             lang,
             "浏览器数据已是最新（已与账号同步）",
@@ -1251,12 +1688,28 @@ fn format_browser_sync_summary(
     }
 
     if lang.starts_with("zh") {
-        format!(
-            "已同步浏览器数据：登录态 {cookies} 条 · 密码 {passwords} 条 · 历史 {history} 条 · 书签 {bookmarks} 条 · 标签页 {tabs} 个"
-        )
+        let mut parts = vec![
+            format!("登录态 {cookies} 条"),
+            format!("密码 {passwords} 条"),
+            format!("历史 {history} 条"),
+            format!("书签 {bookmarks} 条"),
+            format!("标签页 {tabs} 个"),
+        ];
+        if fp_profiles > 0 || fp_cookies > 0 {
+            parts.push(format!("指纹环境 {fp_profiles} 个 / {fp_cookies} 条登录态"));
+        }
+        format!("已同步浏览器数据：{}", parts.join(" · "))
     } else {
-        format!(
-            "Synced browser data: {cookies} cookies · {passwords} logins · {history} history · {bookmarks} bookmarks · {tabs} tabs"
-        )
+        let mut parts = vec![
+            format!("{cookies} cookies"),
+            format!("{passwords} logins"),
+            format!("{history} history"),
+            format!("{bookmarks} bookmarks"),
+            format!("{tabs} tabs"),
+        ];
+        if fp_profiles > 0 || fp_cookies > 0 {
+            parts.push(format!("{fp_profiles} profiles / {fp_cookies} profile cookies"));
+        }
+        format!("Synced browser data: {}", parts.join(" · "))
     }
 }

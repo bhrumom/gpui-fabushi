@@ -1252,6 +1252,12 @@ pub struct BrowserWorkspace {
     synced_local_storage_cache: LocalStorageMap,
     /// Normalized origins whose synced `localStorage` was already injected during this session.
     hydrated_local_storage_origins: std::collections::HashSet<String>,
+    /// Per-fingerprint-profile synced `localStorage` entries (strictly isolated by `profile_id`).
+    pub(crate) synced_local_storage_by_profile:
+        std::collections::HashMap<String, LocalStorageMap>,
+    /// Per-fingerprint-profile origins already hydrated in this session.
+    pub(crate) hydrated_local_storage_origins_by_profile:
+        std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// Deduplicates consecutive SQLite history writes for unchanged `(url, title)`.
     last_persisted_history_entry: Option<(String, String)>,
     /// Cached saved logins (`CredentialMeta`) for `saved_logins_cache_origin` (never holds secrets).
@@ -1628,6 +1634,8 @@ impl BrowserWorkspace {
             popover_passthrough: false,
             synced_local_storage_cache,
             hydrated_local_storage_origins: std::collections::HashSet::new(),
+            synced_local_storage_by_profile: std::collections::HashMap::new(),
+            hydrated_local_storage_origins_by_profile: std::collections::HashMap::new(),
             last_persisted_history_entry: None,
             saved_logins_cache_origin: None,
             saved_logins_cache: Vec::new(),
@@ -5107,14 +5115,21 @@ impl BrowserWorkspace {
             .active_tab_id
             .clone()
             .unwrap_or_else(|| self.active_session_id.clone());
-        let active_is_isolated_fp = self.is_tab_isolated_fingerprint(&active_key_for_sync);
+        let active_profile_for_sync = self.tab_profile_id(&active_key_for_sync);
+        let active_is_isolated_fp = Self::is_fingerprint_profile_id(&active_profile_for_sync);
         if let Some(done_url) = cef_finished_loading_url {
-            if !active_is_isolated_fp {
+            if active_is_isolated_fp {
+                self.maybe_inject_synced_local_storage_for_fingerprint_url(
+                    &active_profile_for_sync,
+                    &done_url,
+                    cx,
+                );
+            } else {
                 self.maybe_inject_synced_local_storage_for_url(&done_url, cx);
-                cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
-                    kind: BrowserDataMutationKind::SessionAndHistory,
-                });
             }
+            cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                kind: BrowserDataMutationKind::SessionAndHistory,
+            });
         }
         let mut bg_tabs_changed = false;
         #[cfg(target_os = "macos")]
@@ -5476,6 +5491,9 @@ impl BrowserWorkspace {
                                 let _ = self.activate_tab(&target_key, cx);
                             }
                         }
+                        cx.emit(BrowserWorkspaceEvent::BrowserDataMutated {
+                            kind: BrowserDataMutationKind::SessionAndHistory,
+                        });
                         fields_changed = true;
                     }
                 }
@@ -11186,6 +11204,29 @@ impl BrowserWorkspace {
         out
     }
 
+    /// Returns per-fingerprint-profile `(cef_tab_id, url)` pairs for currently open HTTP(S) tabs
+    /// inside isolated fingerprint profile CEF hosts so sync can export their `localStorage`.
+    pub fn open_fingerprint_cef_http_tabs(
+        &self,
+    ) -> std::collections::HashMap<String, Vec<(u64, String)>> {
+        let mut out: std::collections::HashMap<String, Vec<(u64, String)>> =
+            std::collections::HashMap::new();
+        for (tab_key, &cef_tid) in &self.tab_cef_ids {
+            let pid = self.tab_profile_id(tab_key);
+            if !Self::is_fingerprint_profile_id(&pid) {
+                continue;
+            }
+            let host = self.cef_host_for_tab(tab_key);
+            if let Some(tab) = host.tab(cef_tid) {
+                let u = tab.url.trim();
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    out.entry(pid).or_default().push((cef_tid, u.to_string()));
+                }
+            }
+        }
+        out
+    }
+
     /// Applies cloud-synced cookies and `localStorage` into the active browser engines (CEF 156,
     /// macOS native WKWebView, RustCDP) and schedules deferred injection for origins visited later.
     pub fn apply_synced_cookies_and_storage(
@@ -11232,11 +11273,19 @@ impl BrowserWorkspace {
                 }
             }
 
+            if !wire_cookies.is_empty() && !cef_host.is_connected() {
+                cef_host.queue_synced_cookies(wire_cookies.clone());
+            }
+
             cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
                 let _ = run_on_tokio(&handle, async move {
-                    if !wire_cookies.is_empty() && cef_host.is_connected() {
-                        let _ = cef_host.heal_poisoned_profile_cookies_once_async().await;
-                        let _ = cef_host.import_profile_cookies_async(wire_cookies).await;
+                    if !wire_cookies.is_empty() {
+                        if cef_host.is_connected() {
+                            let _ = cef_host.heal_poisoned_profile_cookies_once_async().await;
+                            let _ = cef_host.import_profile_cookies_async(wire_cookies).await;
+                        } else {
+                            cef_host.queue_synced_cookies(wire_cookies);
+                        }
                     }
                     for backend in live_backends {
                         let _ = backend.import_cookies(&cookies_for_backends).await;
@@ -11264,6 +11313,98 @@ impl BrowserWorkspace {
         };
         if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
             self.maybe_inject_synced_local_storage_for_url(&cur_url, cx);
+        }
+    }
+
+    /// Applies cloud-synced cookies and `localStorage` strictly for one isolated fingerprint
+    /// `profile_id` without ever touching the default profile or other fingerprint profiles.
+    pub fn apply_synced_fingerprint_profile_session(
+        &mut self,
+        profile_id: &str,
+        cookies: Vec<BrowserCookie>,
+        local_storage: LocalStorageMap,
+        cx: &mut Context<Self>,
+    ) {
+        let pid = profile_id.trim();
+        if !Self::is_fingerprint_profile_id(pid) {
+            return;
+        }
+        if !local_storage.is_empty() {
+            let profile_cache = self
+                .synced_local_storage_by_profile
+                .entry(pid.to_owned())
+                .or_default();
+            let hydrated = self
+                .hydrated_local_storage_origins_by_profile
+                .entry(pid.to_owned())
+                .or_default();
+            for (origin, entries) in local_storage {
+                if entries.is_empty() {
+                    continue;
+                }
+                let dst = profile_cache.entry(origin.clone()).or_default();
+                let mut changed = false;
+                for (k, v) in entries {
+                    if dst.get(&k) != Some(&v) {
+                        dst.insert(k, v);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    hydrated.remove(&origin);
+                }
+            }
+        }
+
+        let cookies =
+            bot_browser::browser_sync::sanitize_sync_cookies(&cookies, Utc::now().timestamp());
+        if !cookies.is_empty() {
+            if let Some(ref pool) = self.cef_host_pool {
+                if let Some(fp_host) = pool.get_host(pid) {
+                    let wire_cookies = browser_cookies_to_wire_cookies(&cookies);
+                    if !wire_cookies.is_empty() {
+                        if fp_host.is_connected() {
+                            let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+                            cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+                                let _ = run_on_tokio(&handle, async move {
+                                    let _ = fp_host.heal_poisoned_profile_cookies_once_async().await;
+                                    let _ = fp_host.import_profile_cookies_async(wire_cookies).await;
+                                })
+                                .await;
+                            })
+                            .detach();
+                        } else {
+                            fp_host.queue_synced_cookies(wire_cookies);
+                        }
+                    }
+                }
+            }
+        }
+
+        let active_key = self
+            .session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone());
+        if self.tab_profile_id(&active_key) == pid {
+            let cur_url = if !self.current_url.is_empty() {
+                self.current_url.clone()
+            } else {
+                self.url_input.clone()
+            };
+            if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
+                self.maybe_inject_synced_local_storage_for_fingerprint_url(pid, &cur_url, cx);
+            }
+        }
+    }
+
+    /// Reloads fingerprint profile list into `FingerprintStudioState` after a cloud sync pull.
+    pub fn refresh_fingerprint_profiles_from_disk(&mut self, cx: &mut Context<Self>) {
+        if let Some(mgr) = self.fingerprint_manager.clone() {
+            let _ = self
+                .fingerprint
+                .sync_from_manager(&mgr, &self.active_profile_id);
+            cx.notify();
         }
     }
 
@@ -11358,6 +11499,99 @@ impl BrowserWorkspace {
                             )
                             .await;
                     }
+                }
+            })
+            .await;
+        })
+        .detach();
+    }
+
+    /// Injects cached cloud-synced `localStorage` strictly for isolated fingerprint `profile_id`
+    /// when a tab belonging to that profile finishes loading on `url`.
+    fn maybe_inject_synced_local_storage_for_fingerprint_url(
+        &mut self,
+        profile_id: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let pid = profile_id.trim();
+        if !Self::is_fingerprint_profile_id(pid) {
+            return;
+        }
+        let Ok(origin) = NormalizedOrigin::parse(url) else {
+            return;
+        };
+        let origin_str = origin.as_str().to_string();
+        if self
+            .hydrated_local_storage_origins_by_profile
+            .get(pid)
+            .is_some_and(|set| set.contains(&origin_str))
+        {
+            return;
+        }
+        // Lazily warm cache from per-profile BrowserProfileStore on disk if not yet cached in memory.
+        if !self.synced_local_storage_by_profile.contains_key(pid) {
+            let loaded = BrowserProfileStore::new(&self.data_dir)
+                .load_local_storage(pid, None)
+                .unwrap_or_default();
+            self.synced_local_storage_by_profile
+                .insert(pid.to_owned(), loaded);
+        }
+        let Some(entries) = self
+            .synced_local_storage_by_profile
+            .get(pid)
+            .and_then(|m| m.get(&origin_str))
+            .cloned()
+        else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let Some((cef_host, cef_tid)) = self.active_cef_tab_target() else {
+            return;
+        };
+        if Arc::ptr_eq(&cef_host, &self.cef_host) {
+            return;
+        }
+        self.hydrated_local_storage_origins_by_profile
+            .entry(pid.to_owned())
+            .or_default()
+            .insert(origin_str.clone());
+
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+        cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
+            let _ = run_on_tokio(&handle, async move {
+                if let Ok(entries_json) = serde_json::to_string(&entries) {
+                    let safe_json = entries_json
+                        .replace('\u{2028}', "\\u2028")
+                        .replace('\u{2029}', "\\u2029");
+                    let expected_origin =
+                        serde_json::to_string(&origin_str).unwrap_or_else(|_| "\"\"".into());
+                    let script = format!(
+                        r#"(() => {{
+  if (window.location.origin !== {expected_origin}) return 0;
+  const entries = {safe_json};
+  let n = 0;
+  for (const [k, v] of Object.entries(entries)) {{
+    if (window.localStorage.getItem(k) === null) {{
+      window.localStorage.setItem(k, String(v));
+      n++;
+    }}
+  }}
+  return n;
+}})()"#
+                    );
+                    let _ = cef_host
+                        .send_cdp_async(
+                            cef_tid,
+                            "Runtime.evaluate",
+                            serde_json::json!({
+                                "expression": script,
+                                "returnByValue": true
+                            }),
+                        )
+                        .await;
                 }
             })
             .await;

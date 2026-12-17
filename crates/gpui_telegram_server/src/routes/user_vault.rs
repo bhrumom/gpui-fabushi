@@ -19,7 +19,8 @@ use gpui_telegram_proto::user_vault::{
     PendingDeviceSyncListResponse, USER_VAULT_CATEGORY_AI_OAUTH,
     USER_VAULT_CATEGORY_BROWSER_BOOKMARKS, USER_VAULT_CATEGORY_BROWSER_COOKIE,
     USER_VAULT_CATEGORY_BROWSER_HISTORY, USER_VAULT_CATEGORY_BROWSER_SETTINGS,
-    USER_VAULT_CATEGORY_BROWSER_TABS, USER_VAULT_CATEGORY_PASSWORD,
+    USER_VAULT_CATEGORY_BROWSER_TABS, USER_VAULT_CATEGORY_FINGERPRINT_PROFILE,
+    USER_VAULT_CATEGORY_PASSWORD,
     USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1, USER_VAULT_KDF_ALG_ARGON2ID,
     USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2, USER_VAULT_KDF_ALG_SPLIT_KEY_V2,
     UpgradeSplitKeyRequest, UpsertUserVaultItemRequest, UserVaultEnvelopeResponse,
@@ -50,10 +51,11 @@ fn validate_category(category: &str) -> Result<&'static str, Response> {
         USER_VAULT_CATEGORY_BROWSER_BOOKMARKS => Ok(USER_VAULT_CATEGORY_BROWSER_BOOKMARKS),
         USER_VAULT_CATEGORY_BROWSER_TABS => Ok(USER_VAULT_CATEGORY_BROWSER_TABS),
         USER_VAULT_CATEGORY_BROWSER_SETTINGS => Ok(USER_VAULT_CATEGORY_BROWSER_SETTINGS),
+        USER_VAULT_CATEGORY_FINGERPRINT_PROFILE => Ok(USER_VAULT_CATEGORY_FINGERPRINT_PROFILE),
         _ => Err(err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_category",
-            "category must be one of: password, browser_cookie, ai_oauth, developer_keys, browser_history, browser_bookmarks, browser_tabs, browser_settings",
+            "category must be one of: password, browser_cookie, ai_oauth, developer_keys, browser_history, browser_bookmarks, browser_tabs, browser_settings, fingerprint_profile",
         )),
     }
 }

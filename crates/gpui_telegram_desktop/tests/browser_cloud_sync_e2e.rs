@@ -498,11 +498,13 @@ fn test_desktop_device_a_to_fresh_device_b_full_browser_sync_and_wipe_e2e() {
     let ctx_a = BrowserSyncLocalContext {
         user_browser_dir: dev_a_dir.path().to_path_buf(),
         cef_host: Arc::clone(&host_a),
+        fingerprint_host_pool: None,
         sync_prefs: BrowserSyncPreferences::default(),
         browser_prefs: prefs_a,
         tabs_payload: Some(tabs_a),
         live_backends: vec![live_backend_a],
         cef_http_tabs: Vec::new(),
+        fingerprint_cef_http_tabs: HashMap::new(),
         session_cleared_before_ms: 0,
         device_name: "Device-A".to_string(),
     };
@@ -560,11 +562,13 @@ fn test_desktop_device_a_to_fresh_device_b_full_browser_sync_and_wipe_e2e() {
     let ctx_b = BrowserSyncLocalContext {
         user_browser_dir: dev_b_dir.path().to_path_buf(),
         cef_host: Arc::clone(&host_b),
+        fingerprint_host_pool: None,
         sync_prefs: BrowserSyncPreferences::default(),
         browser_prefs: BrowserPreferences::default(),
         tabs_payload: None,
         live_backends: Vec::new(),
         cef_http_tabs: Vec::new(),
+        fingerprint_cef_http_tabs: HashMap::new(),
         session_cleared_before_ms: 0,
         device_name: "Device-B".to_string(),
     };
@@ -706,11 +710,13 @@ fn test_browser_sync_strips_wechat_uuid_and_avoids_reinjecting_unchanged_disk_co
     let ctx = BrowserSyncLocalContext {
         user_browser_dir: dir.path().to_path_buf(),
         cef_host: Arc::clone(&host),
+        fingerprint_host_pool: None,
         sync_prefs: BrowserSyncPreferences::default(),
         browser_prefs: BrowserPreferences::default(),
         tabs_payload: None,
         live_backends: Vec::new(),
         cef_http_tabs: Vec::new(),
+        fingerprint_cef_http_tabs: HashMap::new(),
         session_cleared_before_ms: 0,
         device_name: "MacBook-Test".to_string(),
     };
@@ -811,4 +817,297 @@ fn test_browser_sync_strips_wechat_uuid_and_avoids_reinjecting_unchanged_disk_co
         "unchanged cookies must not be re-injected over live tabs"
     );
 }
+
+#[test]
+fn test_multi_account_fingerprint_profiles_isolated_sessions_and_keepalive_prefs_e2e() {
+    use bot_browser::{CreateFingerprintProfileInput, FingerprintProfileManager};
+    use browser_policy::{OsFamily, ProxyProfileSpec, ProxyProtocol};
+
+    let user_id = 88_002u64;
+    let wrap_key = AccountSyncWrapKey::from_bytes([0x5Au8; 32]);
+    let (env, key_a, _recovery) =
+        UserVaultCrypto::initialize_with_account_key(user_id, &wrap_key).expect("init vault");
+    let key_b =
+        UserVaultCrypto::unlock_with_account_key(user_id, &env, &wrap_key).expect("unlock dev B");
+
+    let dev_a_dir = TempDir::new().expect("dev_a");
+    let dev_b_dir = TempDir::new().expect("dev_b");
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+    let (base_url, _server_state) = rt.block_on(spawn_loopback_vault_server());
+
+    let client_a = TelegramClient::new(ClientConfig {
+        server_url: base_url.clone(),
+        ..Default::default()
+    });
+    let client_b = TelegramClient::new(ClientConfig {
+        server_url: base_url,
+        ..Default::default()
+    });
+    let epoch_a = client_a.session_epoch();
+    let epoch_b = client_b.session_epoch();
+
+    // Device A creates two distinct multi-account fingerprint profiles (Account 1 & Account 2)
+    // with sealed proxy credentials and completely isolated site cookies + localStorage.
+    let fp_mgr_a = FingerprintProfileManager::open_default(dev_a_dir.path()).expect("fp mgr A");
+    let prof_1 = fp_mgr_a
+        .create_profile(CreateFingerprintProfileInput {
+            name: Some("WeChat Shop #1".to_string()),
+            os_family: Some(OsFamily::MacOs),
+            proxy: Some(ProxyProfileSpec {
+                protocol: ProxyProtocol::Socks5,
+                host: "proxy-us1.example.com".to_string(),
+                port: 1080,
+                has_credentials: true,
+                credential_ref: None,
+                bypass_list: Vec::new(),
+                remote_dns: true,
+                fail_closed: true,
+            }),
+            proxy_username: Some("acct1_user".to_string()),
+            proxy_password: Some("acct1_secret_pw!".to_string()),
+            ..Default::default()
+        })
+        .expect("create prof 1");
+    let prof_2 = fp_mgr_a
+        .create_profile(CreateFingerprintProfileInput {
+            name: Some("WeChat Shop #2".to_string()),
+            os_family: Some(OsFamily::Windows),
+            ..Default::default()
+        })
+        .expect("create prof 2");
+    let pid_1 = prof_1.spec.profile_id.clone();
+    let pid_2 = prof_2.spec.profile_id.clone();
+
+    let now_secs = chrono::Utc::now().timestamp();
+    let store_a = BrowserProfileStore::new(dev_a_dir.path());
+    // Default browser login
+    store_a
+        .save_cookies(
+            "default",
+            None,
+            &[BrowserCookie {
+                name: "SID".to_string(),
+                value: "default_google_sid".to_string(),
+                domain: ".google.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                same_site: Some(SameSitePolicy::Lax),
+                expires: Some(now_secs + 86_400),
+                host_only: false,
+                session: false,
+            }],
+        )
+        .unwrap();
+    // Fingerprint Profile 1 isolated login (WeChat Account 1)
+    store_a
+        .save_cookies(
+            &pid_1,
+            None,
+            &[BrowserCookie {
+                name: "slave_sid".to_string(),
+                value: "fp1_wechat_sid_alpha".to_string(),
+                domain: "mp.weixin.qq.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                same_site: Some(SameSitePolicy::Lax),
+                expires: Some(now_secs + 86_400),
+                host_only: true,
+                session: false,
+            }],
+        )
+        .unwrap();
+    store_a
+        .save_local_storage(
+            &pid_1,
+            None,
+            &BTreeMap::from([(
+                "https://mp.weixin.qq.com".to_string(),
+                BTreeMap::from([("shop_id".to_string(), "shop_alpha_001".to_string())]),
+            )]),
+        )
+        .unwrap();
+    // Fingerprint Profile 2 isolated login (WeChat Account 2)
+    store_a
+        .save_cookies(
+            &pid_2,
+            None,
+            &[BrowserCookie {
+                name: "slave_sid".to_string(),
+                value: "fp2_wechat_sid_beta".to_string(),
+                domain: "mp.weixin.qq.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                same_site: Some(SameSitePolicy::Lax),
+                expires: Some(now_secs + 86_400),
+                host_only: true,
+                session: false,
+            }],
+        )
+        .unwrap();
+    store_a
+        .save_local_storage(
+            &pid_2,
+            None,
+            &BTreeMap::from([(
+                "https://mp.weixin.qq.com".to_string(),
+                BTreeMap::from([("shop_id".to_string(), "shop_beta_002".to_string())]),
+            )]),
+        )
+        .unwrap();
+
+    let host_a = CefEngineHost::new(dev_a_dir.path());
+    let vault_a = CredentialVault::open_in_memory(&key_a).expect("vault A");
+    let mut prefs_a = BrowserPreferences::default();
+    prefs_a.session_keepalive.enabled = true;
+    prefs_a.session_keepalive.interval_minutes = 60;
+    prefs_a.session_keepalive.keep_alive_fingerprint_profiles = true;
+    prefs_a.session_keepalive.excluded_domains = vec!["bank.example.com".to_string()];
+
+    let ctx_a = BrowserSyncLocalContext {
+        user_browser_dir: dev_a_dir.path().to_path_buf(),
+        cef_host: Arc::clone(&host_a),
+        fingerprint_host_pool: None,
+        sync_prefs: BrowserSyncPreferences::default(),
+        browser_prefs: prefs_a,
+        tabs_payload: None,
+        live_backends: Vec::new(),
+        cef_http_tabs: Vec::new(),
+        fingerprint_cef_http_tabs: HashMap::new(),
+        session_cleared_before_ms: 0,
+        device_name: "Device-A-FP".to_string(),
+    };
+    let mut rev_a = 0i64;
+    let mut fps_a: HashMap<String, String> = HashMap::new();
+    let profiles_a = dev_a_dir.path().join("profiles");
+
+    let push_a = rt
+        .block_on(push_all_local_vault_items_with_context(
+            &client_a,
+            Some(("tok_multi", epoch_a)),
+            &key_a,
+            user_id,
+            &vault_a,
+            &profiles_a,
+            None,
+            &mut rev_a,
+            Some(&ctx_a),
+            Some(&mut fps_a),
+        ))
+        .expect("Device A push multi-account");
+    assert_eq!(push_a.fingerprint_profiles_pushed, 2);
+    assert_eq!(push_a.browser_sync.fingerprint_sessions_pushed, 2);
+    assert_eq!(push_a.browser_sync.fingerprint_cookies_pushed, 2);
+
+    // Second push with unchanged state uploads 0 redundant fingerprint items or sessions
+    let push_a_dup = rt
+        .block_on(push_all_local_vault_items_with_context(
+            &client_a,
+            Some(("tok_multi", epoch_a)),
+            &key_a,
+            user_id,
+            &vault_a,
+            &profiles_a,
+            None,
+            &mut rev_a,
+            Some(&ctx_a),
+            Some(&mut fps_a),
+        ))
+        .expect("Device A dedup push");
+    assert_eq!(push_a_dup.fingerprint_profiles_pushed, 0);
+    assert_eq!(push_a_dup.browser_sync.fingerprint_sessions_pushed, 0);
+
+    // Fresh Device B pulls and restores BOTH fingerprint profile configs (+ sealed proxy creds)
+    // AND strictly isolated cookies + localStorage per profile with zero leakage!
+    let host_b = CefEngineHost::new(dev_b_dir.path());
+    let vault_b = CredentialVault::open_in_memory(&key_b).expect("vault B");
+    let ctx_b = BrowserSyncLocalContext {
+        user_browser_dir: dev_b_dir.path().to_path_buf(),
+        cef_host: Arc::clone(&host_b),
+        fingerprint_host_pool: None,
+        sync_prefs: BrowserSyncPreferences::default(),
+        browser_prefs: BrowserPreferences::default(),
+        tabs_payload: None,
+        live_backends: Vec::new(),
+        cef_http_tabs: Vec::new(),
+        fingerprint_cef_http_tabs: HashMap::new(),
+        session_cleared_before_ms: 0,
+        device_name: "Device-B-FP".to_string(),
+    };
+    let profiles_b = dev_b_dir.path().join("profiles");
+
+    let pull_b = rt
+        .block_on(pull_and_apply_user_vault_items_with_context(
+            &client_b,
+            Some(("tok_multi", epoch_b)),
+            &key_b,
+            user_id,
+            &vault_b,
+            &profiles_b,
+            0,
+            Some(&ctx_b),
+        ))
+        .expect("Device B pull multi-account");
+    assert_eq!(pull_b.fingerprint_profiles_applied, 2);
+    assert!(pull_b.browser_sync.fingerprint_profiles_changed);
+    assert_eq!(pull_b.browser_sync.fingerprint_sessions.len(), 2);
+
+    // Verify fingerprint profile configs & proxy credentials restored on Device B
+    let fp_mgr_b = FingerprintProfileManager::open_default(dev_b_dir.path()).expect("fp mgr B");
+    let list_b = fp_mgr_b.list_profiles().expect("list B");
+    assert_eq!(list_b.len(), 2);
+    let rec_1_b = fp_mgr_b.get_profile(&pid_1).expect("get prof 1 on B");
+    assert_eq!(rec_1_b.spec.proxy.host, "proxy-us1.example.com");
+    assert_eq!(rec_1_b.spec.proxy.port, 1080);
+    let creds_1_b = fp_mgr_b
+        .resolve_proxy_credentials(&pid_1)
+        .expect("resolve proxy 1 creds")
+        .expect("proxy 1 creds present");
+    assert_eq!(creds_1_b.username, "acct1_user");
+    assert_eq!(creds_1_b.password, "acct1_secret_pw!");
+
+    // Verify STRICT isolation of default, profile 1, and profile 2 cookies & localStorage on Device B
+    let store_b = BrowserProfileStore::new(dev_b_dir.path());
+    let def_cookies = store_b.load_cookies("default", None).unwrap();
+    assert_eq!(def_cookies.len(), 1);
+    assert_eq!(def_cookies[0].value, "default_google_sid");
+
+    let fp1_cookies = store_b.load_cookies(&pid_1, None).unwrap();
+    assert_eq!(fp1_cookies.len(), 1);
+    assert_eq!(fp1_cookies[0].value, "fp1_wechat_sid_alpha");
+    let fp1_ls = store_b.load_local_storage(&pid_1, None).unwrap();
+    assert_eq!(
+        fp1_ls
+            .get("https://mp.weixin.qq.com")
+            .and_then(|m| m.get("shop_id"))
+            .map(String::as_str),
+        Some("shop_alpha_001")
+    );
+
+    let fp2_cookies = store_b.load_cookies(&pid_2, None).unwrap();
+    assert_eq!(fp2_cookies.len(), 1);
+    assert_eq!(fp2_cookies[0].value, "fp2_wechat_sid_beta");
+    let fp2_ls = store_b.load_local_storage(&pid_2, None).unwrap();
+    assert_eq!(
+        fp2_ls
+            .get("https://mp.weixin.qq.com")
+            .and_then(|m| m.get("shop_id"))
+            .map(String::as_str),
+        Some("shop_beta_002")
+    );
+
+    // Verify keep-alive preferences synced across devices
+    let settings_b = pull_b.browser_sync.synced_settings.expect("settings B");
+    assert_eq!(settings_b.keepalive_enabled, Some(true));
+    assert_eq!(settings_b.keepalive_interval_minutes, Some(60));
+    assert_eq!(settings_b.keepalive_fingerprint_profiles, Some(true));
+    assert_eq!(
+        settings_b.keepalive_excluded_domains,
+        vec!["bank.example.com".to_string()]
+    );
+}
+
 

@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.69.0",
+    "date": "2026-12-17",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增「登录态自动刷新保活（Session Keep-Alive）」引擎与设置面板：自动识别默认内置浏览器与所有指纹环境中的活跃网站登录态（覆盖微信公众号、Google、GitHub、X、ChatGPT、小红书、抖音、Bilibili 等及通用鉴权 Cookie），在过期前通过后台隐藏标签页静默续期滑动有效期并将最新 Cookie 同步至云端；严格遵循各指纹环境独立 Cookie 分区与加密代理隧道（Fail-Closed），遇到需要扫码、MFA 或验证码的站点诚实标记为「需重新登录」，支持 1h/3h/6h/12h 刷新间隔、单站点手动刷新与暂停控制。",
+            "全面打通「指纹浏览器多账号环境 + 隔离登录态」跨设备端到端加密云同步：服务端 Vault 正式开放 `fingerprint_profile` 分类，桌面端同步上传与恢复所有指纹环境配置、Vault 加密代理凭据及每个环境独立隔离的网站 Cookie 与 `localStorage`（使用 URL 安全的 `fp_session_v1_<profile_id>` 键名并支持 LWW 冲突保护与删除墓碑传播）；同时在「设置 > 浏览器 > 指纹浏览器环境」新增云端同步状态与活跃登录态计数徽章，支持一键为指定指纹环境打开新标签页。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底根治 macOS 与跨平台内置浏览器隔天丢失网站登录态的五大根因（同步升级 CEF 浏览器引擎至 `156.0.26.21`）：(1) 修复 macOS 引擎打包脚本沿用旧 `CFBundleIdentifier` 导致签名校验与 Keychain 策略失配并回退至退出即清空的临时目录（`throwaway`）问题，引入零丢失平滑升级逻辑保护存量登录态；(2) 将 `engine.lock` 等待延长至 5 秒并增加退出前同步 `CefCookieManager::flush_store()` 刷盘（含全局与所有持久化指纹分区），同时将空闲保活由 60 秒提升至 300 秒；(3) 修复 `ensure_cef_host` 切换登录账号时沿用未登录 guest 目录缓存的问题；(4) 修复启动拉取云端 Cookie 在引擎未连接时被丢弃的问题，引入 `Ready` 阶段预注入队列与启动增量非覆盖恢复；(5) 修复登录页跳转、OAuth 弹窗关闭、窗口重新激活及指纹标签页登录后的云同步触发链路，并在账号同步开启时自动静默升级为新设备登录即自动恢复模式（`account_key_v1`）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added the Automatic Session Keep-Alive engine & Settings UI: detects active website logins across both the default built-in browser and isolated fingerprint profiles, proactively refreshes sliding-expiration sessions in hidden background tabs before expiry, and syncs renewed cookies to the cloud. Strictly honors each fingerprint profile's isolated cookie partition and fail-closed proxy bridge, honestly flags QR/MFA/CAPTCHA sessions as Needs Re-login, and supports 1h/3h/6h/12h intervals plus per-site manual refresh and pause controls.",
+            "Shipped full end-to-end encrypted cross-device cloud sync for Fingerprint Browser multi-account profiles and their isolated website logins: enabled the `fingerprint_profile` vault category on the server, added E2EE sync of profile configs, Vault-sealed proxy credentials, per-profile isolated cookies & `localStorage` (`fp_session_v1_<profile_id>`), LWW conflict protection, and deletion tombstone propagation, plus 1-click Open Tab and active login counts in Settings."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated all five root causes of overnight website login loss in the built-in browser (upgrading CEF browser engine to `156.0.26.21`): fixed the macOS `CFBundleIdentifier` mismatch and zero-loss cookie-key upgrade path that caused throwaway profile fallbacks, extended `engine.lock` acquisition wait to 5s and added synchronous `CefCookieManager::flush_store()` before exit (raising idle grace to 300s), fixed `ensure_cef_host` guest-to-account directory rebinding, added staged cloud cookie pre-injection and additive non-clobbering startup hydration on `Ready`, and wired sync triggers across OAuth popups, window activation, fingerprint tabs, and automatic `account_key_v1` cross-device restore."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.68.6",
     "date": "2026-12-17",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.68.6",

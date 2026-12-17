@@ -39,8 +39,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>opencode-browser-engine</string>
-  <key>CFBundleDisplayName</key><string>OpenCode Browser Engine</string>
-  <key>CFBundleIdentifier</key><string>co.anomaly.opencode.browser-engine</string>
+  <key>CFBundleDisplayName</key><string>Fabushi Browser Engine</string>
+  <key>CFBundleIdentifier</key><string>com.fabushi.browser-engine</string>
   <key>CFBundleExecutable</key><string>opencode-browser-engine</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$ENGINE_VERSION</string>
@@ -48,8 +48,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><string>1</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSCameraUsageDescription</key><string>OpenCode lets websites you allow in the browser pane use your camera.</string>
-  <key>NSMicrophoneUsageDescription</key><string>OpenCode uses your microphone for voice calls and lets websites you allow in the browser pane use it.</string>
+  <key>NSCameraUsageDescription</key><string>Fabushi lets websites you allow in the browser pane use your camera.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Fabushi uses your microphone for voice calls and lets websites you allow in the browser pane use it.</string>
   <key>LSEnvironment</key><dict>
     <key>MallocNanoZone</key><string>0</string>
   </dict>
@@ -77,7 +77,7 @@ for SUFFIX in "Helper" "Helper (GPU)" "Helper (Renderer)" "Helper (Plugin)" "Hel
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>$HNAME</string>
   <key>CFBundleDisplayName</key><string>$HNAME</string>
-  <key>CFBundleIdentifier</key><string>co.anomaly.opencode.browser-engine.$ID_SUFFIX</string>
+  <key>CFBundleIdentifier</key><string>com.fabushi.browser-engine.$ID_SUFFIX</string>
   <key>CFBundleExecutable</key><string>$HNAME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$ENGINE_VERSION</string>

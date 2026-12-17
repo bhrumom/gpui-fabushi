@@ -220,6 +220,8 @@ impl CefEngineHostPool {
                 &profile_dir,
                 locale,
             );
+            created.set_cookie_partition(Some(format!("profile:{pid}")), pid);
+            created.set_profile_store_base_dir(Some(self.data_dir.clone()));
             created.set_host_passkeys(self.host_passkeys.load(Ordering::Acquire));
             created.set_host_file_dialogs(self.host_file_dialogs.load(Ordering::Acquire));
             guard.insert(
@@ -238,6 +240,26 @@ impl CefEngineHostPool {
             evicted.shutdown();
         }
         Ok(host)
+    }
+
+    /// Returns all currently cached fingerprint `profile_id`s in the host pool.
+    pub fn active_profile_ids(&self) -> Vec<String> {
+        self.entries.lock().keys().cloned().collect()
+    }
+
+    /// Stages cloud-synced cookies onto a cached fingerprint profile host (if present) so they
+    /// inject into its `profile:<id>` partition before the first tab opens upon `Ready`.
+    pub fn queue_synced_cookies_for_profile(
+        &self,
+        profile_id: &str,
+        cookies: Vec<crate::engine::protocol::WireCookie>,
+    ) -> bool {
+        if let Some(host) = self.get_host(profile_id) {
+            host.queue_synced_cookies(cookies);
+            true
+        } else {
+            false
+        }
     }
 
     /// Rotates or suspends (`None`, fail-closed) the active loopback proxy for `profile_id`.
@@ -293,10 +315,6 @@ impl CefEngineHostPool {
         }
     }
 
-    pub fn active_profile_ids(&self) -> Vec<String> {
-        self.entries.lock().keys().cloned().collect()
-    }
-
     pub fn len(&self) -> usize {
         self.entries.lock().len()
     }
@@ -341,6 +359,41 @@ mod tests {
 
         drop(h1);
         drop(h2);
+        pool.shutdown_all();
+    }
+
+    #[test]
+    fn host_pool_sets_profile_cookie_partition_and_dedups_staged_cookies() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pool = CefEngineHostPool::new(tmp.path().join("data"), tmp.path().join("engine"));
+
+        let h1 = pool
+            .get_or_create_host("fp_shop_1", "zh-CN")
+            .expect("create shop 1 host");
+        assert_eq!(h1.cookie_partition().as_deref(), Some("profile:fp_shop_1"));
+        assert_eq!(pool.active_profile_ids(), vec!["fp_shop_1".to_string()]);
+
+        let c1 = crate::types::BrowserCookie {
+            name: "slave_sid".to_string(),
+            value: "v1".to_string(),
+            domain: "mp.weixin.qq.com".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: Some(crate::types::SameSitePolicy::Lax),
+            expires: Some(2_000_000_000),
+            host_only: true,
+            session: false,
+        };
+        let mut c1_newer = c1.clone();
+        c1_newer.value = "v2".to_string();
+
+        let wire = crate::browser_sync::browser_cookies_to_wire_cookies(&[c1, c1_newer]);
+        assert!(pool.queue_synced_cookies_for_profile("fp_shop_1", wire));
+        assert_eq!(h1.staged_synced_cookie_count(), 1);
+        assert!(!pool.queue_synced_cookies_for_profile("nonexistent_fp", Vec::new()));
+
+        drop(h1);
         pool.shutdown_all();
     }
 }

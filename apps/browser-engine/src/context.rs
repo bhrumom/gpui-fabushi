@@ -504,9 +504,12 @@ impl ContextEntry {
         self.deferred_loads.lock().unwrap().clear();
         self.ctx.clear_scheme_handler_factories();
         close_connections(&self.ctx);
-        if !self.persistent
-            && let Some(mgr) = self.ctx.cookie_manager(None)
-        {
+        if self.persistent {
+            if let Some(mgr) = self.ctx.cookie_manager(None) {
+                let mut cb = NoopCompletion::new();
+                let _ = mgr.flush_store(Some(&mut cb));
+            }
+        } else if let Some(mgr) = self.ctx.cookie_manager(None) {
             let _ = mgr.delete_cookies(None, None, None);
         }
     }
@@ -1581,6 +1584,54 @@ impl ContextPool {
         self.entries
             .get(&ContextKey::FingerprintProfile(id.to_owned()))
             .map(|e| e.ctx.clone())
+    }
+
+    /// Ensures a persistent `FingerprintProfile` `RequestContext` exists for cookie list/import/delete
+    /// operations (`partition = "profile:<profile_id>"`), even before the first tab opens or after
+    /// tabs close. Preserves any configured loopback proxy fail-closed.
+    pub fn ensure_profile_context_for_cookies(&mut self, partition: &str) -> Option<RequestContext> {
+        let trimmed = partition.trim();
+        let raw_id = trimmed.strip_prefix("profile:")?;
+        let slug = validate_profile_id(raw_id).ok()?;
+        let key = ContextKey::FingerprintProfile(slug.clone());
+        if let Some(entry) = self.entries.get(&key) {
+            return Some(entry.ctx.clone());
+        }
+        let cache_dir = self.profile_root.join("profiles").join(&slug);
+        if std::fs::create_dir_all(&cache_dir).is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let existing_proxy = self.profile_proxies.get(&slug).cloned();
+        let require_proxy = existing_proxy.is_some();
+        let entry = create_isolated_context(
+            existing_proxy,
+            require_proxy,
+            Some(cache_dir),
+            None,
+            self.ready_loads.clone(),
+            self.pump.clone(),
+            ContextHooks::default(),
+        )
+        .ok()?;
+        let ctx = entry.ctx.clone();
+        self.entries.insert(key, entry);
+        Some(ctx)
+    }
+
+    /// Returns all active persistent `FingerprintProfile` contexts (for cookie store flush before shutdown).
+    pub fn persistent_profile_contexts(&self) -> Vec<(String, RequestContext)> {
+        self.entries
+            .iter()
+            .filter_map(|(k, e)| match k {
+                ContextKey::FingerprintProfile(id) if e.persistent => Some((id.clone(), e.ctx.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Returns all active remote server partitions and their `RequestContext`s.

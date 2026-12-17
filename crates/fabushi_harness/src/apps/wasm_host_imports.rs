@@ -32,8 +32,9 @@ pub const HOST_ERR_LIMIT_EXCEEDED: i32 = -7;
 
 /// Maximum bytes read per single `fabushi_host::file_read` call (1 MiB).
 pub const MAX_HOST_FILE_READ_CHUNK_BYTES: usize = 1024 * 1024;
-/// Maximum cumulative file bytes read across a single headless invocation (256 MiB).
-pub const MAX_HOST_FILE_TOTAL_READ_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative file bytes read across a single headless invocation (effectively unlimited;
+/// per-call chunk size and WASM instruction fuel remain bounded).
+pub const MAX_HOST_FILE_TOTAL_READ_BYTES: u64 = i64::MAX as u64;
 /// Maximum events emitted by a guest in a single headless invocation.
 pub const MAX_HOST_EMITTED_EVENTS: usize = 32;
 /// Maximum byte length of an emitted event `kind` identifier.

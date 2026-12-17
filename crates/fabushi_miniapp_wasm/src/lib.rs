@@ -40,7 +40,7 @@ pub(crate) mod fabushi_host_ffi {
         use std::cell::RefCell;
         use std::collections::BTreeMap;
 
-        const MAX_FILE_BYTES_PER_INVOCATION: u64 = 256 * 1024 * 1024;
+        const MAX_FILE_BYTES_PER_INVOCATION: u64 = i64::MAX as u64;
 
         #[derive(Debug, Clone)]
         pub struct MockFileEntry {
@@ -58,6 +58,7 @@ pub(crate) mod fabushi_host_ffi {
             pub local: BTreeMap<String, String>,
             pub sync: BTreeMap<String, String>,
             pub files: BTreeMap<i32, MockFileEntry>,
+            pub sparse_actual_sizes: BTreeMap<i32, u64>,
             pub events: Vec<(String, serde_json::Value)>,
             pub bytes_read_total: u64,
         }
@@ -159,11 +160,34 @@ pub(crate) mod fabushi_host_ffi {
                 let Some(entry) = host.files.get(&handle_id) else {
                     return Err(HOST_ERR_NOT_FOUND);
                 };
+                let sparse_len = host.sparse_actual_sizes.get(&handle_id).copied();
+                let req = buf.len().min(MAX_FILE_READ_PER_CALL);
+                if let Some(actual_len) = sparse_len {
+                    let off = offset as u64;
+                    if off >= actual_len {
+                        return Ok(0);
+                    }
+                    let n = (req as u64).min(actual_len - off) as usize;
+                    let next_total = host.bytes_read_total.saturating_add(n as u64);
+                    if next_total > MAX_FILE_BYTES_PER_INVOCATION {
+                        return Err(HOST_ERR_LIMIT_EXCEEDED);
+                    }
+                    let head_len = entry.bytes.len() as u64;
+                    for i in 0..n {
+                        let pos = off + i as u64;
+                        buf[i] = if pos < head_len {
+                            entry.bytes[pos as usize]
+                        } else {
+                            ((pos ^ 0x5A) & 0xFF) as u8
+                        };
+                    }
+                    host.bytes_read_total = next_total;
+                    return Ok(n);
+                }
                 let off = offset as usize;
                 if off >= entry.bytes.len() {
                     return Ok(0);
                 }
-                let req = buf.len().min(MAX_FILE_READ_PER_CALL);
                 let avail = entry.bytes.len() - off;
                 let n = req.min(avail);
                 let next_total = host.bytes_read_total.saturating_add(n as u64);
@@ -233,7 +257,22 @@ pub(crate) mod fabushi_host_ffi {
 
                 pub fn register_file(&self, handle_id: i32, entry: MockFileEntry) {
                     MOCK_HOST.with(|cell| {
-                        cell.borrow_mut().files.insert(handle_id, entry);
+                        let mut host = cell.borrow_mut();
+                        host.sparse_actual_sizes.remove(&handle_id);
+                        host.files.insert(handle_id, entry);
+                    });
+                }
+
+                pub fn register_sparse_file(
+                    &self,
+                    handle_id: i32,
+                    entry: MockFileEntry,
+                    actual_size: u64,
+                ) {
+                    MOCK_HOST.with(|cell| {
+                        let mut host = cell.borrow_mut();
+                        host.files.insert(handle_id, entry);
+                        host.sparse_actual_sizes.insert(handle_id, actual_size);
                     });
                 }
 

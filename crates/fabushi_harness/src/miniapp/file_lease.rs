@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,11 @@ use super::file_attachment::WebMcpFileAttachment;
 /// Any LLM-supplied value under this key is unconditionally stripped before resolution.
 pub const WEBMCP_HOST_FILE_LEASES_ARG_KEY: &str = "_fabushi_host_file_leases";
 
-/// Default streaming file size cap for local headless `.fapp` WASM invocations (100 MiB).
+/// Default streaming file size cap for legacy callers (100 MiB).
 pub const DEFAULT_HEADLESS_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Unlimited local file size sentinel for zero-copy host streaming and native file chooser delivery.
+pub const UNLIMITED_WEBMCP_FILE_BYTES: u64 = u64::MAX;
 
 /// Default lease TTL before automatic sweep & descriptor closure (60 seconds).
 pub const HOST_FILE_LEASE_TTL_SECS: u64 = 60;
@@ -40,21 +44,29 @@ enum StagedFileSource {
     InlineBytes(Vec<u8>),
 }
 
-/// Verified, already-opened host file or inline byte buffer staged for zero-copy WASM streaming.
+/// Verified, already-opened host file or inline byte buffer staged for zero-copy streaming.
 ///
-/// Intentionally does not implement `Serialize` or `Deserialize` and never stores host paths.
+/// Intentionally does not implement `Serialize` or `Deserialize`; `canonical_path` is strictly
+/// process-local host metadata used only for native OS file chooser arming and is never exposed
+/// to guest JS, WASM, or remote servers.
 #[derive(Debug)]
 pub struct StagedHostFile {
     pub attachment: WebMcpFileAttachment,
     source: StagedFileSource,
+    canonical_path: Option<PathBuf>,
 }
 
 impl StagedHostFile {
     /// Creates a staged file handle backed by an already-verified, opened regular [`File`].
-    pub(crate) fn from_opened_file(attachment: WebMcpFileAttachment, file: File) -> Self {
+    pub(crate) fn from_opened_file(
+        attachment: WebMcpFileAttachment,
+        file: File,
+        canonical_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             attachment,
             source: StagedFileSource::OpenedFile(file),
+            canonical_path,
         }
     }
 
@@ -63,6 +75,7 @@ impl StagedHostFile {
         Self {
             attachment,
             source: StagedFileSource::InlineBytes(bytes),
+            canonical_path: None,
         }
     }
 
@@ -71,9 +84,40 @@ impl StagedHostFile {
         &self.attachment
     }
 
+    /// Returns the verified canonical host path for process-local native WebView chooser arming.
+    ///
+    /// Callers MUST NEVER serialize this path into guest JavaScript, WASM, or remote payloads.
+    pub fn host_canonical_path(&self) -> Option<&Path> {
+        self.canonical_path.as_deref()
+    }
+
     /// Returns the verified byte length matching `self.attachment.sha256`.
     pub fn size_bytes(&self) -> u64 {
         self.attachment.size_bytes
+    }
+
+    /// Duplicates the underlying verified OS file handle (`File::try_clone`) or inline buffer
+    /// with zero TOCTOU path re-opening, allowing Tier-2 fallback staging after a Tier-1 probe.
+    pub fn try_clone_handle(&self) -> Option<Self> {
+        let source = match &self.source {
+            StagedFileSource::OpenedFile(file) => StagedFileSource::OpenedFile(file.try_clone().ok()?),
+            StagedFileSource::InlineBytes(bytes) => StagedFileSource::InlineBytes(bytes.clone()),
+        };
+        Some(Self {
+            attachment: self.attachment.clone(),
+            source,
+            canonical_path: self.canonical_path.clone(),
+        })
+    }
+
+    /// Consumes this staged handle into its wire-safe attachment and zero-copy backing source
+    /// (`Ok(File)` for host disk files, `Err(Vec<u8>)` for inline buffers).
+    pub fn into_opened_file_or_inline(self) -> (WebMcpFileAttachment, Result<File, Vec<u8>>) {
+        let source = match self.source {
+            StagedFileSource::OpenedFile(file) => Ok(file),
+            StagedFileSource::InlineBytes(bytes) => Err(bytes),
+        };
+        (self.attachment, source)
     }
 
     /// Reads bytes starting at `offset` directly into `buf`, clamped to `self.size_bytes()`.

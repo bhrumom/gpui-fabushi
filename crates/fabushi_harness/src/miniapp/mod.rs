@@ -28,7 +28,8 @@ pub use file_attachment::{
 pub use file_lease::{
     DEFAULT_HEADLESS_MAX_FILE_BYTES, HOST_FILE_LEASE_TTL_SECS, HostFileLeaseRegistry,
     MAX_ACTIVE_HOST_FILE_LEASES, StagedHostFile, StagedWebMcpFileArgs,
-    WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
+    UNLIMITED_WEBMCP_FILE_BYTES, WEBMCP_HOST_FILE_LEASES_ARG_KEY,
+    global_host_file_lease_registry,
 };
 pub use intent::{
     MatchedMiniApp, MatchedMiniAppTool, MiniAppIntentMatch, match_bound_miniapps_for_turn,

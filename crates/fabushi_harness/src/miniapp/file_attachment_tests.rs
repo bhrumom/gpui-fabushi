@@ -328,3 +328,78 @@ fn staged_resolution_streams_large_file_without_base64_or_path_leak_and_strips_f
     assert!(short_reg.take_leases(&exp_ids).is_empty());
     assert_eq!(short_reg.active_len(), 0);
 }
+
+#[test]
+fn unlimited_policy_preserves_host_canonical_path_internally_without_leaking_to_guest_json() {
+    use super::file_attachment::{
+        UNLIMITED_WEBMCP_FILE_BYTES, resolve_webmcp_file_arguments_staged,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mp3 = dir.path().join("chant_20mb_sim.mp3");
+    let data = vec![0x49u8, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x12, 0x34];
+    fs::write(&mp3, &data).expect("write mp3");
+    let canon = fs::canonicalize(&mp3).expect("canonicalize mp3");
+
+    let mut policy = WebMcpFileResolutionPolicy::for_workspace(dir.path());
+    policy.max_file_bytes = UNLIMITED_WEBMCP_FILE_BYTES;
+    policy.max_inline_bytes = 4; // Force non-inline path like > 4 MiB files
+
+    let resolved = resolve_webmcp_file_arguments_staged(
+        &json!({ "file_path": "chant_20mb_sim.mp3" }),
+        &policy,
+    )
+    .expect("resolve non-inline mp3");
+
+    assert_eq!(resolved.staged_files.len(), 1);
+    let sf = &resolved.staged_files[0];
+    assert_eq!(sf.host_canonical_path(), Some(canon.as_path()));
+
+    // Clone preserves both FD read capability and host_canonical_path.
+    let mut cloned = sf.try_clone_handle().expect("try_clone_handle");
+    assert_eq!(cloned.host_canonical_path(), Some(canon.as_path()));
+    let mut buf = [0u8; 10];
+    let n = cloned.read_at(0, &mut buf).expect("read cloned");
+    assert_eq!(n, data.len());
+    assert_eq!(&buf[..n], data.as_slice());
+
+    // Guest-facing JSON (both sanitized_args and WASM handle meta) MUST NEVER contain host path.
+    let dir_str = dir.path().to_string_lossy().to_string();
+    assert!(!resolved.sanitized_args.to_string().contains(&dir_str));
+    assert!(!sf.to_wasm_handle_meta_json(1).to_string().contains(&dir_str));
+    assert!(!resolved.attachments[0].inline_content_available);
+    assert_eq!(resolved.attachments[0].mime_type, "audio/mpeg");
+
+    // strip_oversized_inline_content MUST preserve host_staged & host_native_chooser encodings.
+    let staged_args = json!({
+        "_fabushi_files": [
+            {
+                "file_name": "huge.mp3",
+                "size_bytes": 500_000_000u64,
+                "encoding": "host_staged",
+                "host_staged_available": true,
+                "host_payload_ref": "udp_1",
+                "inline_content_available": false
+            },
+            {
+                "file_name": "online_huge.mp4",
+                "size_bytes": 5_000_000_000u64,
+                "encoding": "host_native_chooser",
+                "native_chooser_armed": true,
+                "inline_content_available": false
+            }
+        ]
+    });
+    let stripped = strip_oversized_inline_content(&staged_args, 4);
+    assert_eq!(stripped["_fabushi_files"][0]["encoding"], "host_staged");
+    assert_eq!(stripped["_fabushi_files"][0]["host_payload_ref"], "udp_1");
+    assert_eq!(
+        stripped["_fabushi_files"][1]["encoding"],
+        "host_native_chooser"
+    );
+    assert_eq!(
+        stripped["_fabushi_files"][1]["native_chooser_armed"],
+        true
+    );
+}
+

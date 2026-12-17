@@ -896,6 +896,98 @@ mod imp {
         found
     }
 
+    fn cf_dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
+        let cf_key = CFString::new(key);
+        let ptr = unsafe { CFDictionaryGetValue(dict, cf_key.as_concrete_TypeRef().cast()) };
+        if ptr.is_null() {
+            return None;
+        }
+        if unsafe { CFGetTypeID(ptr as CFTypeRef) } != CFString::type_id() {
+            return None;
+        }
+        let s = unsafe { CFString::wrap_under_get_rule(ptr as _) };
+        Some(s.to_string())
+    }
+
+    fn is_native_file_panel_title(title: &str) -> bool {
+        matches!(
+            title.trim(),
+            "Open"
+                | "Save"
+                | "Save As"
+                | "Choose"
+                | "Choose File"
+                | "Select"
+                | "Export"
+                | "打开"
+                | "存储"
+                | "另存为"
+                | "选择"
+                | "选择文件"
+                | "导出"
+        )
+    }
+
+    /// Detects macOS out-of-process `NSOpenPanel`/`NSSavePanel` (`openAndSavePanelService` /
+    /// `NSRemoteView`) file sheets whose inner file list silently drops `SLEventPostToPid`
+    /// background events, allowing `delivery="auto"` to immediately escalate via FocusGuard.
+    pub(super) fn is_macos_remote_file_panel_window(pid: u32, window_id: u32) -> bool {
+        if window_id == 0 {
+            return false;
+        }
+        if crate::capture::is_self_auxiliary_modal_window(window_id as u64) {
+            return true;
+        }
+        let (bundle_opt, exec_opt, _) = pid_app_metadata(pid);
+        if bundle_opt
+            .as_deref()
+            .is_some_and(|b| b.contains("openAndSavePanelService"))
+            || exec_opt
+                .as_deref()
+                .is_some_and(|e| e.contains("openAndSavePanelService"))
+        {
+            return true;
+        }
+        let mut ids = [window_id as usize as *const c_void];
+        let req_arr = unsafe {
+            CFArrayCreate(kCFAllocatorDefault, ids.as_mut_ptr(), 1, std::ptr::null())
+        };
+        if req_arr.is_null() {
+            return false;
+        }
+        let raw_arr = unsafe { CGWindowListCreateDescriptionFromArray(req_arr) };
+        unsafe { CFRelease(req_arr as CFTypeRef) };
+        if raw_arr.is_null() {
+            return false;
+        }
+        let mut matched = false;
+        let count = unsafe { CFArrayGetCount(raw_arr) }.max(0);
+        for i in 0..count {
+            let item = unsafe { CFArrayGetValueAtIndex(raw_arr, i) };
+            if item.is_null()
+                || unsafe { CFGetTypeID(item as CFTypeRef) } != unsafe { CFDictionaryGetTypeID() }
+            {
+                continue;
+            }
+            let dict = item as CFDictionaryRef;
+            let num = cf_dict_i64(dict, "kCGWindowNumber").unwrap_or(0);
+            if num as u32 != window_id {
+                continue;
+            }
+            let owner_name = cf_dict_string(dict, "kCGWindowOwnerName").unwrap_or_default();
+            let win_name = cf_dict_string(dict, "kCGWindowName").unwrap_or_default();
+            let layer = cf_dict_i64(dict, "kCGWindowLayer").unwrap_or(0);
+            if owner_name.contains("openAndSavePanelService")
+                || (is_native_file_panel_title(&win_name) && layer >= 0)
+            {
+                matched = true;
+            }
+            break;
+        }
+        unsafe { CFRelease(raw_arr as CFTypeRef) };
+        matched
+    }
+
     fn cstr_buf_to_opt(buf: &[c_char]) -> Option<String> {
         let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         if nul == 0 {
@@ -1919,6 +2011,16 @@ mod imp {
         }
 
         let act = req.action.trim().to_ascii_lowercase();
+        if is_macos_remote_file_panel_window(req.pid, wid) {
+            return Err(BackgroundRefusal::new(
+                "background_unavailable",
+                format!(
+                    "macOS NSOpenPanel/NSSavePanel remote file dialog (wid={wid}, pid={}) hosts its file view in out-of-process NSRemoteView and drops background SLEventPostToPid input; escalate via FocusGuard foreground delivery",
+                    req.pid
+                ),
+                Some("foreground"),
+            ));
+        }
         let toolkit = unsafe { fabushi_detect_pointer_toolkit(req.pid as i32) };
         let is_chromium = is_chromium_or_electron_pid(req.pid);
 

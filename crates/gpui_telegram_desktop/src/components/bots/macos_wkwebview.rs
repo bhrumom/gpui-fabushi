@@ -8799,6 +8799,18 @@ impl EmbeddedWkWebView {
         }
     }
 
+    /// Pre-arms the next `WKUIDelegate::runOpenPanel` callback with host-verified local file paths
+    /// so WebMCP `page_upload_file` and unlimited-size file flows inject genuine disk-backed `File`
+    /// objects without opening a modal OS file chooser sheet.
+    pub fn arm_next_file_chooser_paths(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.shared.file_chooser_queue.lock() {
+            q.arm_next_paths(paths);
+        }
+    }
+
     pub async fn eval_js_async(&self, js: &str) -> Result<Value, BotBrowserError> {
         eval_js_with_shared(&self.shared, js).await
     }
@@ -9571,6 +9583,13 @@ impl MacOsWkWebView {
 
     pub fn evaluate_js(&self, js: &str) {
         self.inner.evaluate_js(js);
+    }
+
+    /// Pre-arms the next `WKUIDelegate::runOpenPanel` callback with host-verified local file paths
+    /// so WebMCP `page_upload_file` and unlimited-size file flows inject genuine disk-backed `File`
+    /// objects without opening a modal OS file chooser sheet.
+    pub fn arm_next_file_chooser_paths(&self, paths: Vec<PathBuf>) {
+        self.inner.arm_next_file_chooser_paths(paths);
     }
 
     /// Configures or clears the direct off-GPUI pure-data `.fapp` RPC fast-path binding.

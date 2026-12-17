@@ -89,28 +89,38 @@ fn extract_inline_udp_bytes(params: &Value, max_bytes: usize) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn extract_optional_usize(
+pub(super) fn extract_optional_u64(
     params: &Value,
     camel: &str,
     snake: &str,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<u64>, String> {
     let Some(raw) = params.get(camel).or_else(|| params.get(snake)) else {
         return Ok(None);
     };
     if raw.is_null() {
         return Ok(None);
     }
-    let Some(n) = raw.as_u64() else {
-        return Err(format!("`{camel}` must be an unsigned integer"));
-    };
-    usize::try_from(n)
+    raw.as_u64()
         .map(Some)
-        .map_err(|_| format!("`{camel}` {n} exceeds platform usize range"))
+        .ok_or_else(|| format!("`{camel}` must be an unsigned integer"))
+}
+
+pub(super) fn extract_optional_usize(
+    params: &Value,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<usize>, String> {
+    match extract_optional_u64(params, camel, snake)? {
+        Some(n) => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| format!("`{camel}` {n} exceeds platform usize range")),
+        None => Ok(None),
+    }
 }
 
 impl HostBridgeDispatcher {
     /// Resolves either a staged `payloadRef` (supporting optional `[offset, offset+length)` range
-    /// slices across both zero-copy in-memory buffers and auto-spilled disk files up to 100 MiB,
+    /// slices across memory, zero-copy host files, and auto-spilled disk files of unlimited size,
     /// strictly scoped to `app_id`) or falls back to inline `payloadBase64` / `payloadText`.
     pub(super) fn resolve_udp_payload(
         &self,
@@ -127,7 +137,7 @@ impl HostBridgeDispatcher {
         {
             let clean = raw_ref.trim();
             if !clean.is_empty() {
-                let offset = extract_optional_usize(params, "offset", "offset")
+                let offset = extract_optional_u64(params, "offset", "offset")
                     .map_err(|m| (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", m))?
                     .unwrap_or(0);
                 let length = extract_optional_usize(params, "length", "length")
@@ -151,8 +161,7 @@ impl HostBridgeDispatcher {
             .map_err(|msg| (RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg))
     }
 
-    /// Stages a single-shot immutable payload (`<= 1 MiB`) into the per-app bounded LRU store
-    /// (`net.udp.stagePayload`), returning `{ ok, payloadRef, bytes, sha256, storageKind }`.
+    /// Stages a single-shot immutable payload (`<= 1 MiB`) into the per-app bounded LRU store.
     pub(super) fn handle_net_udp_stage_payload(
         &self,
         req: &HostBridgeRequest,
@@ -160,15 +169,7 @@ impl HostBridgeDispatcher {
     ) -> HostBridgeResponse {
         let bytes = match extract_inline_udp_bytes(params, MAX_STAGE_CHUNK_BYTES) {
             Ok(b) => b,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return bad_params(req, msg),
         };
         let info = self.udp_payload_store.stage(&req.app_id, bytes);
         HostBridgeResponse::ok(
@@ -183,24 +184,15 @@ impl HostBridgeDispatcher {
         )
     }
 
-    /// Begins a streaming chunked upload session (`net.udp.stageBegin`) for full-file staging up
-    /// to 100 MiB (auto-spilling > 2 MiB to an auto-cleaned host temp file).
+    /// Begins a streaming chunked upload session (`net.udp.stageBegin`) of unlimited size.
     pub(super) fn handle_net_udp_stage_begin(
         &self,
         req: &HostBridgeRequest,
         params: &Value,
     ) -> HostBridgeResponse {
-        let declared_total = match extract_optional_usize(params, "totalBytes", "total_bytes") {
+        let declared_total = match extract_optional_u64(params, "totalBytes", "total_bytes") {
             Ok(v) => v,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return bad_params(req, msg),
         };
         let expected_sha = params
             .get("expectedSha256")
@@ -221,70 +213,27 @@ impl HostBridgeDispatcher {
                     "maxChunkBytes": MAX_STAGE_CHUNK_BYTES,
                 }),
             ),
-            Err(msg) => HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_INVALID_PARAMS,
-                "INVALID_PARAMS",
-                msg,
-                None,
-            ),
+            Err(msg) => bad_params(req, msg),
         }
     }
 
-    /// Appends a strictly contiguous chunk (`<= 1 MiB`) to an active staging session
-    /// (`net.udp.stageChunk`).
+    /// Appends a strictly contiguous chunk (`<= 1 MiB`) to an active staging session.
     pub(super) fn handle_net_udp_stage_chunk(
         &self,
         req: &HostBridgeRequest,
         params: &Value,
     ) -> HostBridgeResponse {
-        let Some(upload_id) = params
-            .get("uploadId")
-            .or_else(|| params.get("upload_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_INVALID_PARAMS,
-                "INVALID_PARAMS",
-                "`uploadId` string is required",
-                None,
-            );
+        let Some(upload_id) = extract_upload_id(params) else {
+            return bad_params(req, "`uploadId` string is required");
         };
-        let offset = match extract_optional_usize(params, "offset", "offset") {
+        let offset = match extract_optional_u64(params, "offset", "offset") {
             Ok(Some(v)) => v,
-            Ok(None) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    "`offset` unsigned integer is required",
-                    None,
-                );
-            }
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Ok(None) => return bad_params(req, "`offset` unsigned integer is required"),
+            Err(msg) => return bad_params(req, msg),
         };
         let chunk = match extract_inline_udp_bytes(params, MAX_STAGE_CHUNK_BYTES) {
             Ok(b) => b,
-            Err(msg) => {
-                return HostBridgeResponse::err(
-                    &req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "INVALID_PARAMS",
-                    msg,
-                    None,
-                );
-            }
+            Err(msg) => return bad_params(req, msg),
         };
         match self
             .udp_payload_store
@@ -292,11 +241,7 @@ impl HostBridgeDispatcher {
         {
             Ok(received_bytes) => HostBridgeResponse::ok(
                 &req.id,
-                json!({
-                    "ok": true,
-                    "uploadId": upload_id,
-                    "receivedBytes": received_bytes,
-                }),
+                json!({ "ok": true, "uploadId": upload_id, "receivedBytes": received_bytes }),
             ),
             Err(msg) => {
                 let (code, kind) = if msg.starts_with("STAGE_SESSION_NOT_FOUND:") {
@@ -311,27 +256,14 @@ impl HostBridgeDispatcher {
         }
     }
 
-    /// Finalizes and SHA-256 verifies a chunked staging session (`net.udp.stageCommit`), returning
-    /// an immutable `payloadRef` usable with `{ payloadRef, offset, length }`.
+    /// Finalizes and SHA-256 verifies a chunked staging session (`net.udp.stageCommit`).
     pub(super) fn handle_net_udp_stage_commit(
         &self,
         req: &HostBridgeRequest,
         params: &Value,
     ) -> HostBridgeResponse {
-        let Some(upload_id) = params
-            .get("uploadId")
-            .or_else(|| params.get("upload_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_INVALID_PARAMS,
-                "INVALID_PARAMS",
-                "`uploadId` string is required",
-                None,
-            );
+        let Some(upload_id) = extract_upload_id(params) else {
+            return bad_params(req, "`uploadId` string is required");
         };
         let expected_sha = params
             .get("expectedSha256")
@@ -372,24 +304,76 @@ impl HostBridgeDispatcher {
         req: &HostBridgeRequest,
         params: &Value,
     ) -> HostBridgeResponse {
-        let Some(upload_id) = params
-            .get("uploadId")
-            .or_else(|| params.get("upload_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return HostBridgeResponse::err(
-                &req.id,
-                RPC_ERR_INVALID_PARAMS,
-                "INVALID_PARAMS",
-                "`uploadId` string is required",
-                None,
-            );
+        let Some(upload_id) = extract_upload_id(params) else {
+            return bad_params(req, "`uploadId` string is required");
         };
         let aborted = self.udp_payload_store.abort_session(&req.app_id, upload_id);
         HostBridgeResponse::ok(&req.id, json!({ "ok": true, "aborted": aborted }))
     }
+
+    /// Reads a bounded byte range (`<= 1 MiB`) from a staged payload scoped to `req.app_id`
+    /// (`net.udp.readStagedSlice`), enabling UI previews & streaming over unlimited host files.
+    pub(super) fn handle_net_udp_read_staged_slice(
+        &self,
+        req: &HostBridgeRequest,
+        params: &Value,
+    ) -> HostBridgeResponse {
+        let Some(clean_ref) = params
+            .get("payloadRef")
+            .or_else(|| params.get("payload_ref"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return bad_params(req, "`payloadRef` string is required");
+        };
+        let offset = match extract_optional_u64(params, "offset", "offset") {
+            Ok(v) => v.unwrap_or(0),
+            Err(msg) => return bad_params(req, msg),
+        };
+        let length = match extract_optional_usize(params, "length", "length") {
+            Ok(v) => v,
+            Err(msg) => return bad_params(req, msg),
+        };
+        match self.udp_payload_store.read_slice_with_total(
+            &req.app_id,
+            clean_ref,
+            offset,
+            length,
+            MAX_STAGE_CHUNK_BYTES,
+        ) {
+            Ok((slice, total_bytes)) => HostBridgeResponse::ok(
+                &req.id,
+                json!({
+                    "ok": true,
+                    "payloadBase64": BASE64_STANDARD.encode(slice.as_slice()),
+                    "offset": offset,
+                    "length": slice.len(),
+                    "totalBytes": total_bytes,
+                }),
+            ),
+            Err(UdpStageReadError::NotFound(m)) => {
+                HostBridgeResponse::err(&req.id, RPC_ERR_INVALID_PARAMS, "PAYLOAD_NOT_FOUND", m, None)
+            }
+            Err(UdpStageReadError::InvalidRange(m)) => bad_params(req, m),
+            Err(UdpStageReadError::Io(m)) => {
+                HostBridgeResponse::err(&req.id, RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR", m, None)
+            }
+        }
+    }
+}
+
+fn bad_params(req: &HostBridgeRequest, msg: impl Into<String>) -> HostBridgeResponse {
+    HostBridgeResponse::err(&req.id, RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", msg, None)
+}
+
+fn extract_upload_id(params: &Value) -> Option<&str> {
+    params
+        .get("uploadId")
+        .or_else(|| params.get("upload_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Real OS `127.0.0.1` loopback transfer counters returned by [`LoopbackUdpPairPool`].

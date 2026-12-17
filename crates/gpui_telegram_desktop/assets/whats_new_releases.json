@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.69.3",
+    "date": "2026-12-17",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面打通 Bot 向小程序（离线 `.fapp` 插件与在线 Web 小程序）**无大小上限的零拷贝直传放文件**能力，并将「全球法布施 / 禅房」旗舰 `.fapp` 升级至 `v1.6.10`：彻底取消旧版 4 MiB 内联 Base64、25 MiB WebView 桥接、100 MiB 分片缓存、256 MiB WASM 流式校验及 64 GiB 服务端回执硬上限（全链路升级至 `u64` / `TB` 级）；离线 `.fapp` 通过宿主 `HostFile` 零拷贝句柄与 `net.udp.readStagedSlice` 直接读取本机文件并在 `startRealBroadcast` 中零拷贝直发，在线 Web 小程序通过 macOS `WKWebView` 原生文件选择器静默注入（`arm_next_file_chooser_paths` + `attachFilesViaNativeChooser`）无弹窗递交磁盘原生 `File` 对象，同时支持 `attach_only: true` 仅放置文件暂不启动发送。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Bot 给小程序放超过 4 MiB 文件（如 20.5 MB MP3 等音视频/大文档）失效的四大根因：(1) 修复 Tier-2 桥接路径丢弃 `staged_files` 句柄导致大文件只剩空壳元数据的问题；(2) 修复工作区标准模式下 `build_webmcp_file_resolution_policy` 漏传外部只读权限（`read_allows_external_paths`）导致无法读取 `~/Downloads` 等用户目录文件的问题（仍严格拦截敏感密钥与系统目录）；(3) 修复 `host_shell.html` 清空 `filePicker.value` 与 SDK `capture` 捕获竞态以及 `manifest.json` 严格 Schema 校验；(4) 扩展 `WKWebView` 自动化与宿主 MIME 识别（新增 `mp3`/`wav`/`flac`/`m4a`/`ogg`/`aac`/`mov`/`mkv`/`epub`/`svg`）。",
+            "深度优化 macOS 电脑操控（Computer Use）对系统文件选择弹窗（`NSOpenPanel` / `NSSavePanel`）与表格列表的操作稳定性：(1) 修复自身防镜像递归保护误拦 Fabushi 附属原生「打开 / 存储」文件弹窗的问题（ScreenCaptureKit 与自捕获白名单精准放行附属系统弹窗，仍严格屏蔽主窗口与画中画浮层防止镜像递归）；(2) 递归解析多级 `AXSheet` / `AXDialog`（含 `Cmd+Shift+G` 前往文件夹子表），优先枚举大目录可见行（`AXVisibleRows`）并支持 `AXRow` 祖先 `AXScrollToVisible` + `AXSelected = true` 选中与 `double_click` 坐标回退；(3) 识别 `NSOpenPanel` 跨进程 `NSRemoteView`（`openAndSavePanelService`）丢弃后台事件的特性并在 `delivery=\"auto\"` 下自动通过 FocusGuard 前台安全执行与焦点还原。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Enabled **unlimited-size zero-copy direct file placement** from bots into both offline `.fapp` plugins and online Web Mini-Apps, upgrading the flagship \"Global Dharma & Zen Room\" `.fapp` to `v1.6.10`: lifted the 4 MiB inline base64, 25 MiB WebView bridge, 100 MiB UDP staging, 256 MiB WASM full-scan, and 64 GiB server receipt caps across the entire stack (`u64` / `TB`-scale formatting). Offline `.fapp` plugins receive zero-copy `HostFile` descriptors via `net.udp.readStagedSlice` and `preStagedPayloadRef` fast-path broadcasting, while online Web Mini-Apps receive genuine disk-backed `File` objects silently via macOS `WKWebView` native file-chooser arming (`arm_next_file_chooser_paths` + `attachFilesViaNativeChooser`), plus `attach_only: true` to stage a file in the Mini-App UI without immediately launching."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed all four root causes behind bots failing to place files > 4 MiB (such as 20.5 MB MP3 audio) into Mini-Apps: (1) stopped dropping `staged_files` handles on Tier-2 dispatch and preserved cloned handles across Tier-1 fallback; (2) propagated `read_allows_external_paths` in `build_webmcp_file_resolution_policy` so Workspace mode can read user-authorized external files (e.g. `~/Downloads`) while preserving fail-closed secret & system-path blocks; (3) resolved the `filePicker.value = ''` capture race in `attachFilesViaNativeChooser` and updated strict `manifest.json` schemas; (4) expanded `WKWebView` MIME detection (`mp3`/`wav`/`flac`/`m4a`/`ogg`/`aac`/`mov`/`mkv`/`epub`/`svg`).",
+            "Significantly hardened macOS Computer Use reliability on native `NSOpenPanel`/`NSSavePanel` file dialogs and large file lists: (1) exempted Fabushi's auxiliary OS Open/Save modal sheets from the self-window mirror-recursion guard & ScreenCaptureKit exclusion while keeping Fabushi's main window and PiP/draw overlays strictly protected; (2) recursively traversed nested `AXSheet`/`AXDialog` trees (including `Cmd+Shift+G` sheets), prioritized `AXVisibleRows` on large file tables, and added `AXRow` ancestor `AXScrollToVisible` + `AXSelected = true` selection with safe `double_click` fallback; (3) detected out-of-process `NSRemoteView` (`openAndSavePanelService`) panels that drop background `SLEventPostToPid` events so `delivery=\"auto\"` escalates cleanly via FocusGuard with automatic focus restoration."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.69.2",
     "date": "2026-12-17",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.2",

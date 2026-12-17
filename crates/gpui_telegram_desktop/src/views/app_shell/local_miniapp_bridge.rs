@@ -5,6 +5,7 @@
 //! server-side bot turns (zero fake stubs, honest error reporting, Channel-B origin facts).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +39,9 @@ use parking_lot::RwLock as SyncRwLock;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::components::bots::bot_attach_web_view::{
+    clear_pending_webmcp_native_upload_paths, register_pending_webmcp_native_upload_paths,
+};
 use crate::components::bots::fapp_host::{
     DesktopFappHost, fabushi_app_entry_uri, fapp_matches_miniapp, is_fabushi_app_uri,
     parse_desktop_fapp_uri,
@@ -692,13 +696,26 @@ pub(crate) fn strip_host_file_leases_recursive(val: &mut Value) -> Vec<String> {
     extracted
 }
 
-/// Fails closed if any `_fabushi_files` attachment exceeds `browser_policy::MAX_UPLOAD_FILE_BYTES`
-/// (25 MiB) before dispatching over Tier-2 WebMCP WebView.
+/// Fails closed if any unstaged `_fabushi_files` attachment exceeds `browser_policy::MAX_UPLOAD_FILE_BYTES`
+/// (25 MiB) before dispatching over Tier-2 WebMCP WebView. Attachments backed by zero-copy host
+/// staging (`host_staged_available`) or armed native WebView file handles (`native_chooser_armed`)
+/// support unlimited file sizes.
 pub(crate) fn enforce_tier2_webmcp_file_size_limit(tool_args: &Value) -> Result<(), String> {
     let Some(files) = tool_args.get(WEBMCP_FILES_ARG_KEY).and_then(Value::as_array) else {
         return Ok(());
     };
     for item in files {
+        let has_host_streaming = item
+            .get("host_staged_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("native_chooser_armed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if has_host_streaming {
+            continue;
+        }
         let size = item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
         if size > browser_policy::MAX_UPLOAD_FILE_BYTES {
             let name = item
@@ -2525,6 +2542,10 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
                         {
                             if host.can_invoke_headless_wasm(&fapp_id, tool) {
+                                let tier2_fallback_files: Vec<_> = staged_files
+                                    .iter()
+                                    .filter_map(|f| f.try_clone_handle())
+                                    .collect();
                                 let req = HeadlessWasmToolRequest {
                                     app_id: fapp_id.clone(),
                                     op: HeadlessWasmOp::AiTool,
@@ -2578,17 +2599,16 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                                         return Err(err);
                                     }
                                     HeadlessWasmOutcome::FallbackToWebMcp { .. } => {
-                                        // Fall through seamlessly to Tier 2 WebMCP WebView.
+                                        // Restore zero-TOCTOU duplicated handles for Tier-2 staging.
+                                        staged_files = tier2_fallback_files;
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Tier 2 Fallback: release any staged OS file handles immediately, enforce
-                    // browser upload bounds, and dispatch over live WebMCP WebView (or HTTP
-                    // server_action fallback for ServerAction / Hybrid / unavailable WebView).
-                    drop(staged_files);
+                    // Tier 2 Fallback: dispatch over live WebMCP WebView (or HTTP server_action
+                    // fallback for ServerAction / Hybrid / unavailable WebView).
                     let declared_tool_spec = app
                         .capability_manifest
                         .as_ref()
@@ -2636,7 +2656,134 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         }
                     }
 
-                    Self::enforce_tier2_file_size_limit(&tool_args)?;
+                    // Defense-in-depth: clear any untrusted host-transport hints before binding
+                    // authoritative zero-copy `.fapp` host handles or native chooser paths.
+                    if let Some(arr) = tool_args
+                        .get_mut(WEBMCP_FILES_ARG_KEY)
+                        .and_then(Value::as_array_mut)
+                    {
+                        for item in arr.iter_mut() {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.remove("host_payload_ref");
+                                obj.remove("host_staged_available");
+                                obj.remove("native_chooser_armed");
+                            }
+                        }
+                    }
+
+                    let verified_host_paths: Vec<PathBuf> = staged_files
+                        .iter()
+                        .filter_map(|f| f.host_canonical_path().map(PathBuf::from))
+                        .collect();
+
+                    // Zero-copy Tier-2 staging for offline `.fapp` plugins: move verified OS file
+                    // descriptors straight into `HostBridgeDispatcher`'s app-isolated payload store
+                    // so files of unlimited size stream without base64 bloat or disk copies.
+                    if !staged_files.is_empty() {
+                        if let Some((host, fapp_id)) =
+                            self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
+                        {
+                            let dispatcher = host.dispatcher();
+                            let staged_infos: Vec<_> = staged_files
+                                .into_iter()
+                                .map(|sf| dispatcher.stage_host_file_for_app(&fapp_id, sf))
+                                .collect();
+                            if let Some(arr) = tool_args
+                                .get_mut(WEBMCP_FILES_ARG_KEY)
+                                .and_then(Value::as_array_mut)
+                            {
+                                for (idx, info) in staged_infos.into_iter().enumerate() {
+                                    if let Some(obj) =
+                                        arr.get_mut(idx).and_then(Value::as_object_mut)
+                                    {
+                                        obj.insert(
+                                            "host_payload_ref".to_string(),
+                                            Value::String(info.payload_ref),
+                                        );
+                                        obj.insert(
+                                            "host_staged_available".to_string(),
+                                            Value::Bool(true),
+                                        );
+                                        let inline_ok = obj
+                                            .get("inline_content_available")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        if !inline_ok {
+                                            obj.insert(
+                                                "encoding".to_string(),
+                                                Value::String("host_staged".to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            drop(staged_files);
+                        }
+                    }
+
+                    let request_id = format!("local_wmcp_{}", Uuid::new_v4().simple());
+                    let mut armed_native_upload = false;
+                    if cfg!(target_os = "macos") && !verified_host_paths.is_empty() {
+                        let is_page_upload = tool.eq_ignore_ascii_case("page_upload_file");
+                        let needs_native_chooser = tool_args
+                            .get(WEBMCP_FILES_ARG_KEY)
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter().any(|item| {
+                                    let inline_ok = item
+                                        .get("inline_content_available")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let host_staged_ok = item
+                                        .get("host_staged_available")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    !inline_ok && (is_page_upload || !host_staged_ok)
+                                })
+                            });
+                        if needs_native_chooser {
+                            register_pending_webmcp_native_upload_paths(
+                                &request_id,
+                                verified_host_paths,
+                            );
+                            armed_native_upload = true;
+                            if let Some(arr) = tool_args
+                                .get_mut(WEBMCP_FILES_ARG_KEY)
+                                .and_then(Value::as_array_mut)
+                            {
+                                for item in arr.iter_mut() {
+                                    if let Some(obj) = item.as_object_mut() {
+                                        obj.insert(
+                                            "native_chooser_armed".to_string(),
+                                            Value::Bool(true),
+                                        );
+                                        let inline_ok = obj
+                                            .get("inline_content_available")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let host_staged_ok = obj
+                                            .get("host_staged_available")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        if !inline_ok && !host_staged_ok {
+                                            obj.insert(
+                                                "encoding".to_string(),
+                                                Value::String("host_native_chooser".to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Err(err) = Self::enforce_tier2_file_size_limit(&tool_args) {
+                        if armed_native_upload {
+                            clear_pending_webmcp_native_upload_paths(&request_id);
+                        }
+                        return Err(err);
+                    }
                     let mut tier2_args = strip_oversized_inline_content(
                         &tool_args,
                         DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
@@ -2647,7 +2794,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     inject_webmcp_launch_mode_meta(&mut tier2_args, intent);
                     inject_webmcp_tab_meta(&mut tier2_args, &tab_intent);
                     let cmd = MiniAppWebMcpCommand {
-                        request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
+                        request_id: request_id.clone(),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
                         bot_username: app.bot_username.clone(),
                         short_name: app.short_name.clone(),
@@ -2661,6 +2808,9 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         resource_uri: None,
                     };
                     let dispatch_res = self.dispatch_webmcp(cmd).await;
+                    if armed_native_upload {
+                        clear_pending_webmcp_native_upload_paths(&request_id);
+                    }
                     let allow_http_fallback = self.client.is_some()
                         && !tab_intent.targets_explicit_ui_tab()
                         && (has_server_action_url
@@ -6225,5 +6375,182 @@ mod tests {
             assert_eq!(call_res["result"]["status"], "chanting");
         });
     }
+
+    #[test]
+    fn test_unlimited_zero_copy_tier2_host_staged_and_native_chooser_dispatch() {
+        use fabushi_harness::apps::{FABUSHI_HOST_PROTOCOL_V1, HostBridgeRequest};
+        use fabushi_harness::miniapp::file_attachment::{
+            UNLIMITED_WEBMCP_FILE_BYTES, WebMcpFileResolutionPolicy,
+            resolve_webmcp_file_arguments_staged,
+        };
+        use fabushi_harness::miniapp::file_lease::WEBMCP_HOST_FILE_LEASES_ARG_KEY;
+
+        // 1. Guard allows unlimited sizes when host_staged_available or native_chooser_armed,
+        //    while still failing closed for raw unstaged payloads > 25 MiB.
+        assert!(enforce_tier2_webmcp_file_size_limit(&json!({
+            "_fabushi_files": [{
+                "file_name": "dharma_500mb.mp3",
+                "size_bytes": 500 * 1024 * 1024u64,
+                "encoding": "host_staged",
+                "host_staged_available": true,
+                "host_payload_ref": "udp_99"
+            }]
+        }))
+        .is_ok());
+        assert!(enforce_tier2_webmcp_file_size_limit(&json!({
+            "_fabushi_files": [{
+                "file_name": "online_2gb.mp4",
+                "size_bytes": 2 * 1024 * 1024 * 1024u64,
+                "encoding": "host_native_chooser",
+                "native_chooser_armed": true
+            }]
+        }))
+        .is_ok());
+        assert!(enforce_tier2_webmcp_file_size_limit(&json!({
+            "_fabushi_files": [{
+                "file_name": "raw_unstaged_30mb.bin",
+                "size_bytes": 30 * 1024 * 1024u64,
+                "encoding": "metadata_only"
+            }]
+        }))
+        .is_err());
+
+        // 2. End-to-end Tier-2 dispatch on offline `.fapp` stages a 5 MiB (> 4 MiB base64 cap)
+        //    file zero-copy into `fapp_host.dispatcher()`, attaches `host_payload_ref`, and strips
+        //    host filesystem paths from the WebMCP command wire payload.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let host = Arc::new(
+                DesktopFappHost::open_at(tmp.path().join("fapp_data"), "test-desktop")
+                    .expect("open DesktopFappHost"),
+            );
+            host.ensure_flagship_installed().expect("install flagship");
+
+            let file_dir = tmp.path().join("downloads");
+            std::fs::create_dir_all(&file_dir).expect("mkdir downloads");
+            let big_mp3 = file_dir.join("20mb_sim_5mb.mp3");
+            let payload: Vec<u8> = (0..(5 * 1024 * 1024u32))
+                .map(|i| ((i * 29 + 3) & 0xFF) as u8)
+                .collect();
+            std::fs::write(&big_mp3, &payload).expect("write 5 MiB mp3");
+
+            let mut file_policy = WebMcpFileResolutionPolicy::for_workspace(&file_dir);
+            file_policy.max_file_bytes = UNLIMITED_WEBMCP_FILE_BYTES;
+            let resolved = resolve_webmcp_file_arguments_staged(
+                &json!({ "file_path": "20mb_sim_5mb.mp3", "attach_only": true }),
+                &file_policy,
+            )
+            .expect("resolve 5 MiB mp3");
+            assert!(!resolved.attachments[0].inline_content_available);
+
+            let lease_ids = global_host_file_lease_registry().mint_leases(resolved.staged_files);
+            let mut tool_args = resolved.sanitized_args.clone();
+            tool_args
+                .as_object_mut()
+                .unwrap()
+                .insert(WEBMCP_HOST_FILE_LEASES_ARG_KEY.to_string(), json!(lease_ids));
+
+            let entries = host.installed_as_miniapp_entries();
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            let mut open_by_chat = HashMap::new();
+            open_by_chat.insert(
+                700_000_009u64,
+                HashSet::from([miniapp_cache_key("fabushi_bot", "fabushi")]),
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: entries,
+                open_miniapps_by_chat: open_by_chat,
+                installed_fapp_ids,
+                fapp_host: Some(Arc::clone(&host)),
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+            let caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_009),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_host_staged_tier2".to_string(),
+            };
+
+            let host_for_resp = Arc::clone(&host);
+            let dir_str = file_dir.to_string_lossy().to_string();
+            let responder = tokio::spawn(async move {
+                let (cmd, resp_tx) = rx.recv().await.expect("Tier-2 WebMCP command received");
+                let wire_str = cmd.arguments.to_string();
+                assert!(
+                    !wire_str.contains(&dir_str),
+                    "Tier-2 WebMCP wire arguments must NEVER leak host filesystem path"
+                );
+                let att = &cmd.arguments["_fabushi_files"][0];
+                assert_eq!(att["encoding"], "host_staged");
+                assert_eq!(att["host_staged_available"], true);
+                let payload_ref = att["host_payload_ref"]
+                    .as_str()
+                    .expect("host_payload_ref injected")
+                    .to_string();
+
+                // Verify the staged HostFile handle is immediately readable by the plugin via HostBridge!
+                let slice_resp = host_for_resp
+                    .dispatcher()
+                    .dispatch(&HostBridgeRequest {
+                        protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+                        id: "verify_slice".to_string(),
+                        app_id: "com.fabushi.global-dharma".to_string(),
+                        method: "net.udp.readStagedSlice".to_string(),
+                        params: json!({
+                            "payloadRef": payload_ref,
+                            "offset": 4 * 1024 * 1024u64,
+                            "length": 1024u64
+                        }),
+                    })
+                    .await;
+                assert!(slice_resp.ok, "readStagedSlice must succeed: {slice_resp:?}");
+                let slice_res = slice_resp.result.expect("slice result");
+                assert_eq!(slice_res["totalBytes"], 5 * 1024 * 1024u64);
+                assert_eq!(slice_res["length"], 1024u64);
+                assert!(slice_res["payloadBase64"].as_str().is_some_and(|s| !s.is_empty()));
+
+                let _ = resp_tx.send(MiniAppWebMcpResponse {
+                    request_id: cmd.request_id,
+                    ok: true,
+                    result: json!({ "ok": true, "attached": true, "host_payload_ref": payload_ref }),
+                    app_ready: true,
+                    ..Default::default()
+                });
+            });
+
+            // `page_upload_file` is always a Tier-2 DOM/WebMCP tool (never handled by Tier-1 WASM),
+            // so this exercises zero-copy HostFile staging into `fapp_host.dispatcher()` directly.
+            let res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "offline": true,
+                        "tool_name": "page_upload_file",
+                        "arguments": tool_args
+                    }),
+                    caller,
+                )
+                .await
+                .expect("Tier-2 zero-copy page_upload_file must succeed");
+            responder.await.expect("responder assertions passed");
+            assert_eq!(res["success"], true);
+            assert_eq!(res["result"]["attached"], true);
+        });
+    }
 }
+
 

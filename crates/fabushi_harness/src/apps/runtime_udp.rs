@@ -35,6 +35,8 @@ use super::runtime_types::{
     RPC_ERR_NETWORK_BLOCKED, RPC_ERR_OFFLINE_UNAVAILABLE,
 };
 use super::runtime_udp_pool::is_transient_udp_buffer_err;
+use super::runtime_udp_stage::StagedUdpPayloadInfo;
+use crate::miniapp::file_lease::StagedHostFile;
 use crate::security::udp_egress::UdpEgressSocketPool;
 
 pub(super) const DEFAULT_UDP_PORT: u16 = 9999;
@@ -302,6 +304,16 @@ async fn send_public_udp_with_pool(
 }
 
 impl HostBridgeDispatcher {
+    /// Stages an already-verified, opened [`StagedHostFile`] directly into the app's isolated
+    /// UDP payload store with zero disk copy and zero RAM copy (unlimited file size).
+    pub fn stage_host_file_for_app(
+        &self,
+        app_id: &str,
+        staged: StagedHostFile,
+    ) -> StagedUdpPayloadInfo {
+        self.udp_payload_store.stage_host_file(app_id, staged)
+    }
+
     pub(super) async fn dispatch_net_udp(
         &self,
         req: &HostBridgeRequest,
@@ -313,6 +325,7 @@ impl HostBridgeDispatcher {
             "net.udp.stageChunk" => self.handle_net_udp_stage_chunk(req, params),
             "net.udp.stageCommit" => self.handle_net_udp_stage_commit(req, params),
             "net.udp.stageAbort" => self.handle_net_udp_stage_abort(req, params),
+            "net.udp.readStagedSlice" => self.handle_net_udp_read_staged_slice(req, params),
             "net.udp.sendBatch" => self.handle_net_udp_send_batch(req, params).await,
             "net.udp.loopback" => self.handle_net_udp_loopback(req, params).await,
             "net.udp.fieldBroadcast" => self.handle_net_udp_field_broadcast(req, params).await,

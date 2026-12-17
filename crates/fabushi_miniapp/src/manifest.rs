@@ -670,7 +670,11 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                     },
                     "file_path": {
                         "type": "string",
-                        "description": "要直接法布施的本机文件路径（Direct local host file path resolved securely by Fabushi host without OS File Picker; supports .txt/.md/.pdf/.zip/images/audio and combines with target_country, looping, interval_secs, max_rounds）"
+                        "description": "要直接法布施或载入的本机文件路径（无文件大小上限，宿主零拷贝安全流式直传，无需弹出系统文件选择器或操作电脑；支持任意音频/视频/文档/压缩包，并可组合 target_country、looping、attach_only）"
+                    },
+                    "attach_only": {
+                        "type": "boolean",
+                        "description": "仅将本机文件直接放入/载入小程序界面暂不启动发送（默认 false，传入 true 时仅载入文件）"
                     },
                     "file_name": {
                         "type": "string",

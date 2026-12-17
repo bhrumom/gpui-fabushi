@@ -51,7 +51,8 @@ const DEFAULT_AI_SYSTEM_PROMPT: &str = "你是一位温和、慈悲、博学的�
 const AGENT_ACTION_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const BROADCAST_CHUNK_BODY_LIMIT: usize = 4 * 1024 * 1024;
 pub const BROADCAST_CHUNK_SIZE_BYTES: u64 = 512 * 1024;
-pub const BROADCAST_MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+/// Effectively unlimited file size ceiling (bounded only by signed 64-bit SQLite integer max).
+pub const BROADCAST_MAX_TOTAL_BYTES: u64 = i64::MAX as u64;
 const BROADCAST_SESSION_TTL_SECS: i64 = 1_800;
 const BROADCAST_MAX_CONCURRENT_SESSIONS: usize = 64;
 const SESSION_TTL_SECS: i64 = 7 * 86_400;
@@ -1234,7 +1235,7 @@ async fn cancel_broadcast_session_handler(
         .into_response()
 }
 
-const DIRECT_RECEIPT_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const DIRECT_RECEIPT_MAX_BYTES: u64 = i64::MAX as u64;
 const DIRECT_RECEIPT_MAX_COUNTRY_REPEATS: u64 = 9;
 const DIRECT_RECEIPT_MAX_LOCAL_UNITS: u64 = 10_000;
 
@@ -3982,6 +3983,64 @@ mod tests {
         assert_eq!(send_body["data"]["speed_preset"], "turbo");
         assert_eq!(send_body["data"]["broadcast_config"]["global_concurrency"], 16);
         assert_eq!(send_body["data"]["broadcast_config"]["speed_limit_kbps"], 0);
+
+        // Unlimited file-size direct broadcast receipts (> 100 MiB and > 64 GiB) succeed when
+        // delivered_bytes <= content_bytes * effective_units, and inflated receipts still fail closed.
+        let five_hundred_mb: u64 = 500 * 1024 * 1024;
+        let big_ok = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "udp_big_500mb_x10",
+                "transport": "udp_direct",
+                "content_title": "超清佛法开示_500MB.mp4",
+                "content_sha256": sha,
+                "content_bytes": five_hundred_mb,
+                "delivered_bytes": five_hundred_mb * 10,
+                "delivered_countries": ["CN", "JP", "US", "GB", "DE", "FR", "IN", "TH", "SG", "AU"],
+                "include_leaderboard": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_ok.status().as_u16(), 200);
+
+        let hundred_gb: u64 = 100 * 1024 * 1024 * 1024;
+        let huge_ok = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "udp_huge_100gb_x1",
+                "transport": "udp_direct",
+                "content_title": "大藏经全集_100GB.tar",
+                "content_sha256": sha,
+                "content_bytes": hundred_gb,
+                "delivered_bytes": hundred_gb,
+                "delivered_countries": ["CN"],
+                "include_leaderboard": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge_ok.status().as_u16(), 200);
+
+        let huge_inflated = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "udp_huge_100gb_inflated",
+                "transport": "udp_direct",
+                "content_title": "大藏经全集_100GB.tar",
+                "content_sha256": sha,
+                "content_bytes": hundred_gb,
+                "delivered_bytes": hundred_gb + 1,
+                "delivered_countries": ["CN"],
+                "include_leaderboard": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge_inflated.status().as_u16(), 400);
 
         server_task.abort();
     }

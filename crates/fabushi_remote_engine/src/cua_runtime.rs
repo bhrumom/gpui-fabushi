@@ -3554,7 +3554,16 @@ fn infer_cursor_shape_for_action(action: &str) -> CursorShape {
 fn is_clickable_semantic_action(action: &str) -> bool {
     matches!(
         action.trim().to_ascii_lowercase().as_str(),
-        "press" | "click" | "right_click" | "double_click" | "focus" | "set_value" | "type"
+        "press"
+            | "click"
+            | "left_click"
+            | "right_click"
+            | "double_click"
+            | "select"
+            | "pick"
+            | "focus"
+            | "set_value"
+            | "type"
     )
 }
 
@@ -3872,5 +3881,17 @@ mod parity_tests {
             runtime.handle_human_input_event_at(HumanInputEvent::Escape, None, 5_400),
             ArbiterDecision::KillAll { .. }
         ));
+    }
+
+    #[test]
+    fn clickable_semantic_action_covers_file_dialog_selection_verbs() {
+        for act in ["click", "left_click", "press", "select", "pick", "double_click", "right_click"] {
+            assert!(
+                is_clickable_semantic_action(act),
+                "expected `{act}` to be classified as clickable semantic action"
+            );
+        }
+        assert!(!is_clickable_semantic_action("scroll"));
+        assert!(!is_clickable_semantic_action("hotkey"));
     }
 }

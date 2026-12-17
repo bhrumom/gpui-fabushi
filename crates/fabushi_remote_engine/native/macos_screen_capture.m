@@ -28,6 +28,8 @@
 static const int64_t FABUSHI_EVENT_TAG_VALUE = 0x05C7D1FELL;
 static bool fabushi_sck_draw_visible_flag(void);
 static NSSet<NSNumber *> *fabushi_active_draw_overlay_window_numbers(void);
+static NSSet<NSNumber *> *fabushi_self_auxiliary_modal_window_numbers(void);
+bool fabushi_is_self_auxiliary_modal_window(uint32_t window_id);
 
 @interface FabushiSckShotBox : NSObject
 @property (nonatomic, assign) BOOL timedOut;
@@ -403,13 +405,16 @@ FabushiSckCaptureResultC fabushi_sck_capture_display_ex(
             SCContentFilter *filter = nil;
             if (selfApp) {
                 NSMutableArray<SCWindow *> *exceptingWins = [NSMutableArray array];
-                if (fabushi_sck_draw_visible_flag()) {
-                    NSSet<NSNumber *> *drawWinNums = fabushi_active_draw_overlay_window_numbers();
-                    if (drawWinNums.count > 0) {
-                        for (SCWindow *w in capturedContent.windows) {
-                            if ([drawWinNums containsObject:@(w.windowID)]) {
-                                [exceptingWins addObject:w];
-                            }
+                NSSet<NSNumber *> *drawWinNums = fabushi_sck_draw_visible_flag()
+                    ? fabushi_active_draw_overlay_window_numbers()
+                    : nil;
+                NSSet<NSNumber *> *modalWinNums = fabushi_self_auxiliary_modal_window_numbers();
+                if ((drawWinNums && drawWinNums.count > 0) || (modalWinNums && modalWinNums.count > 0)) {
+                    for (SCWindow *w in capturedContent.windows) {
+                        NSNumber *widKey = @(w.windowID);
+                        if ((drawWinNums && [drawWinNums containsObject:widKey])
+                            || (modalWinNums && [modalWinNums containsObject:widKey])) {
+                            [exceptingWins addObject:w];
                         }
                     }
                 }
@@ -3987,6 +3992,108 @@ static NSColor *fabushi_draw_color_from_argb(uint32_t argb) {
 
 static pthread_mutex_t g_fabushi_draw_win_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet<NSNumber *> *g_fabushi_draw_win_numbers = nil;
+
+static pthread_mutex_t g_fabushi_modal_win_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableSet<NSNumber *> *g_fabushi_modal_win_numbers = nil;
+
+static BOOL fabushi_nswindow_is_auxiliary_modal(NSWindow *w) {
+    if (!w || w.windowNumber <= 0) {
+        return NO;
+    }
+    if ([w isKindOfClass:[NSSavePanel class]] || w.sheetParent != nil) {
+        return YES;
+    }
+    NSString *clsName = NSStringFromClass([w class]);
+    if (clsName && ([clsName containsString:@"OpenPanel"]
+        || [clsName containsString:@"SavePanel"]
+        || [clsName containsString:@"NSLocalWindowWrappingRemoteWindow"]
+        || [clsName containsString:@"RemoteView"])) {
+        return YES;
+    }
+    return NO;
+}
+
+static void fabushi_refresh_self_auxiliary_modal_windows_on_main(void) {
+    if (![NSThread isMainThread] || NSApp == nil) {
+        return;
+    }
+    NSMutableSet<NSNumber *> *nums = [NSMutableSet set];
+    for (NSWindow *w in [NSApp windows]) {
+        if (w.isVisible && fabushi_nswindow_is_auxiliary_modal(w)) {
+            [nums addObject:@((uint32_t)w.windowNumber)];
+        }
+    }
+    pthread_mutex_lock(&g_fabushi_modal_win_lock);
+    g_fabushi_modal_win_numbers = nums;
+    pthread_mutex_unlock(&g_fabushi_modal_win_lock);
+}
+
+static void fabushi_ensure_modal_window_observers_installed(void) {
+    static dispatch_once_t onceToken = 0;
+    dispatch_once(&onceToken, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            NSArray<NSNotificationName> *names = @[
+                NSWindowDidBecomeKeyNotification,
+                NSWindowDidResignKeyNotification,
+                NSWindowDidExposeNotification,
+                NSWindowWillCloseNotification,
+                NSWindowWillBeginSheetNotification,
+                NSWindowDidEndSheetNotification,
+            ];
+            for (NSNotificationName name in names) {
+                [nc addObserverForName:name
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification * _Nonnull note) {
+                    (void)note;
+                    fabushi_refresh_self_auxiliary_modal_windows_on_main();
+                }];
+            }
+            fabushi_refresh_self_auxiliary_modal_windows_on_main();
+        });
+    });
+}
+
+static NSSet<NSNumber *> *fabushi_self_auxiliary_modal_window_numbers(void) {
+    fabushi_ensure_modal_window_observers_installed();
+    if ([NSThread isMainThread]) {
+        fabushi_refresh_self_auxiliary_modal_windows_on_main();
+    } else {
+        pthread_mutex_lock(&g_fabushi_modal_win_lock);
+        BOOL needsInitialWarmup = (g_fabushi_modal_win_numbers == nil);
+        pthread_mutex_unlock(&g_fabushi_modal_win_lock);
+        if (needsInitialWarmup) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                fabushi_refresh_self_auxiliary_modal_windows_on_main();
+                dispatch_semaphore_signal(sem);
+            });
+            dispatch_semaphore_wait(
+                sem,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC))
+            );
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                fabushi_refresh_self_auxiliary_modal_windows_on_main();
+            });
+        }
+    }
+    pthread_mutex_lock(&g_fabushi_modal_win_lock);
+    NSSet<NSNumber *> *snap = g_fabushi_modal_win_numbers
+        ? [NSSet setWithSet:g_fabushi_modal_win_numbers]
+        : [NSSet set];
+    pthread_mutex_unlock(&g_fabushi_modal_win_lock);
+    return snap;
+}
+
+bool fabushi_is_self_auxiliary_modal_window(uint32_t window_id) {
+    if (window_id == 0) {
+        return false;
+    }
+    NSSet<NSNumber *> *modals = fabushi_self_auxiliary_modal_window_numbers();
+    return [modals containsObject:@(window_id)] ? true : false;
+}
 
 static NSSet<NSNumber *> *fabushi_active_draw_overlay_window_numbers(void) {
     pthread_mutex_lock(&g_fabushi_draw_win_lock);

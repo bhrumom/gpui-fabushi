@@ -58,6 +58,17 @@ mod imp {
             jpeg_quality: u8,
             max_width: u32,
         ) -> FabushiSckCaptureResultC;
+        fn fabushi_is_self_auxiliary_modal_window(window_id: u32) -> bool;
+    }
+
+    pub fn is_self_auxiliary_modal_window(window_id: u64) -> bool {
+        let Ok(wid) = u32::try_from(window_id) else {
+            return false;
+        };
+        if wid == 0 {
+            return false;
+        }
+        unsafe { fabushi_is_self_auxiliary_modal_window(wid) }
     }
 
     struct RawWindowPixels {
@@ -717,6 +728,6 @@ pub fn mask_private_window_rgba(
 #[cfg(target_os = "macos")]
 pub use imp::{
     MacOsBgraFrame, MacOsStreamFrame, MacOsWindowStreamHandle, capture_window_by_id,
-    capture_window_private_masked_rgba, capture_window_rgba_by_id, is_window_off_active_space,
-    wait_for_stream_handle_frame,
+    capture_window_private_masked_rgba, capture_window_rgba_by_id, is_self_auxiliary_modal_window,
+    is_window_off_active_space, wait_for_stream_handle_frame,
 };

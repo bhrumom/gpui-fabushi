@@ -668,6 +668,7 @@ impl HostBridgeDispatcher {
             | "net.udp.stageChunk"
             | "net.udp.stageCommit"
             | "net.udp.stageAbort"
+            | "net.udp.readStagedSlice"
             | "net.udp.send"
             | "net.udp.sendBatch"
             | "net.udp.loopback"

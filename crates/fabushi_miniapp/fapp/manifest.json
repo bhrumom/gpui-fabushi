@@ -3,8 +3,8 @@
   "id": "com.fabushi.global-dharma",
   "slug": "global-dharma",
   "name": "全球法布施 / 禅房",
-  "version": "1.6.9",
-  "description": "全球法布施与净心禅室 — 250 国直发（在线 HTTPS no-cors / 离线 UDP IP:9999）、本地转经轮、本地场能模式、按网速区分四档发送速度与自由调速精调（支持 AI 调速发送）、八大经典藏经阁与禅室共修",
+  "version": "1.6.10",
+  "description": "全球法布施与净心禅室 — 250 国直发（在线 HTTPS no-cors / 离线 UDP IP:9999）、本地转经轮、本地场能模式、无上限大文件零拷贝直传、按网速区分四档发送速度与自由调速精调（支持 AI 调速发送）、八大经典藏经阁与禅室共修",
   "author": {
     "name": "Fabushi Official",
     "url": "https://fabushi.app",
@@ -165,11 +165,19 @@
             },
             "filePath": {
               "type": "string",
-              "description": "要直接法布施的本机文件路径（由宿主安全解析并注入 _fabushi_files，无需系统文件选择器，支持与 targetCountry / looping 组合）"
+              "description": "要直接法布施或载入的本机文件路径（无文件大小上限，宿主零拷贝安全解析并注入 _fabushi_files，无需系统文件选择器，支持与 targetCountry / looping / attachOnly 组合）"
             },
             "file_path": {
               "type": "string",
-              "description": "Local host file path resolved securely by Fabushi host into _fabushi_files without OS File Picker"
+              "description": "Local host file path of unlimited size resolved via zero-copy host streaming into _fabushi_files without OS File Picker"
+            },
+            "attachOnly": {
+              "type": "boolean",
+              "description": "仅将本机文件载入小程序准备就绪，暂不立即开始发送（默认 false）"
+            },
+            "attach_only": {
+              "type": "boolean",
+              "description": "Attach file into Mini-App UI without starting broadcast immediately (default false)"
             },
             "fileName": {
               "type": "string",
@@ -215,7 +223,7 @@
             },
             "_fabushi_files": {
               "type": "array",
-              "description": "宿主安全解析并注入的标准文件附件数组（由 Fabushi 宿主自动填充）",
+              "description": "宿主安全解析并注入的标准文件附件数组（由 Fabushi 宿主自动填充，支持任意大小文件的零拷贝宿主暂存句柄）",
               "items": {
                 "type": "object",
                 "properties": {
@@ -223,12 +231,15 @@
                   "mime_type": { "type": "string" },
                   "size_bytes": { "type": "integer", "minimum": 0 },
                   "sha256": { "type": "string" },
-                  "encoding": { "type": "string", "enum": ["base64", "utf8", "metadata_only", "host_handle"] },
+                  "encoding": { "type": "string", "enum": ["base64", "utf8", "metadata_only", "host_handle", "host_staged", "host_native_chooser"] },
                   "content_base64": { "type": ["string", "null"] },
                   "text_preview": { "type": ["string", "null"] },
                   "inline_content_available": { "type": "boolean" },
                   "handle_id": { "type": "integer", "minimum": 1 },
-                  "streaming_handle_available": { "type": "boolean" }
+                  "streaming_handle_available": { "type": "boolean" },
+                  "host_payload_ref": { "type": ["string", "null"] },
+                  "host_staged_available": { "type": "boolean" },
+                  "native_chooser_armed": { "type": "boolean" }
                 },
                 "additionalProperties": false
               }

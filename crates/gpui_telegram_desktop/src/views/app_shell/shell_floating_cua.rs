@@ -80,6 +80,52 @@ fn non_empty_frame(opt: &Option<String>) -> bool {
     opt.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 
+pub(crate) fn is_native_file_dialog_title(title: &str) -> bool {
+    matches!(
+        title.trim(),
+        "Open"
+            | "Save"
+            | "Save As"
+            | "Choose"
+            | "Choose File"
+            | "Select"
+            | "Export"
+            | "打开"
+            | "存储"
+            | "另存为"
+            | "选择"
+            | "选择文件"
+            | "导出"
+    )
+}
+
+/// Returns `true` when `(pid, window_id, window_title)` identifies an auxiliary OS modal dialog
+/// (such as macOS `NSOpenPanel` / `NSSavePanel` / attached modal sheet) owned by this Fabushi
+/// process that does NOT render Fabushi's CUA floating preview and is safe to capture.
+pub(crate) fn is_auxiliary_self_modal_dialog(
+    pid: u32,
+    window_id: u64,
+    window_title: &str,
+) -> bool {
+    if pid != std::process::id() || window_id == 0 {
+        return false;
+    }
+    if fabushi_remote_engine::capture::is_self_auxiliary_modal_window(window_id) {
+        return true;
+    }
+    is_native_file_dialog_title(window_title)
+}
+
+/// Blocks capturing Fabushi's own UI / CUA PiP windows to prevent infinite mirror recursion,
+/// while allowing auxiliary OS modal sheets (`NSOpenPanel` / `NSSavePanel`) owned by this PID.
+pub(crate) fn is_blocked_self_mirror_window(
+    pid: u32,
+    window_id: u64,
+    window_title: &str,
+) -> bool {
+    pid == std::process::id() && !is_auxiliary_self_modal_dialog(pid, window_id, window_title)
+}
+
 fn step_has_any_frame(step: &TrajectoryStepDto) -> bool {
     non_empty_frame(&step.after_frame_b64)
         || non_empty_frame(&step.click_marker_frame_b64)
@@ -3021,16 +3067,16 @@ impl AppShell {
         .detach();
     }
 
-    /// Probes local app windows (excluding Fabushi itself so local floating windows never mirror
-    /// recursively) and local sandbox runtimes (`lume`, `docker`, `podman`).
+    /// Probes local app windows (excluding Fabushi's own UI/PiP windows to prevent mirror
+    /// recursion, while allowing auxiliary OS modal file dialogs like `NSOpenPanel`) and local
+    /// sandbox runtimes (`lume`, `docker`, `podman`).
     pub fn refresh_cua_local_windows_and_sandboxes(&mut self, cx: &mut Context<Self>) {
-        let my_pid = std::process::id();
         let windows = shared_remote_engine()
             .cua_runtime
             .list_windows(None)
             .unwrap_or_default()
             .into_iter()
-            .filter(|w| w.pid != my_pid)
+            .filter(|w| !is_blocked_self_mirror_window(w.pid, w.window_id, &w.title))
             .collect::<Vec<_>>();
         self.cua_runtime.cached_local_windows = windows.clone();
 
@@ -3066,8 +3112,9 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Opens or focuses a chat-bound local single-window CUA floating stream (NEVER capturing
-    /// Fabushi's own window PID to guarantee zero infinite-mirror recursion).
+    /// Opens or focuses a chat-bound local single-window CUA floating stream (blocking Fabushi's
+    /// main/PiP windows against infinite-mirror recursion while permitting auxiliary OS modal
+    /// sheets such as `NSOpenPanel` / `NSSavePanel`).
     pub fn open_floating_local_window_stream_in_chat(
         &mut self,
         chat_id: u64,
@@ -3078,7 +3125,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let lang = self.active_lang_id().to_string();
-        if pid == std::process::id() {
+        if is_blocked_self_mirror_window(pid, window_id, &window_title) {
             self.show_chat_toast(
                 chat_id,
                 tr_str(
@@ -5317,7 +5364,7 @@ impl AppShell {
                 app_name,
                 window_title,
             } => {
-                if pid == std::process::id() {
+                if is_blocked_self_mirror_window(pid, wid, &window_title) {
                     if let Some(st) = self.floating_tabs.cua_stream_state_mut(&window_id) {
                         st.status = FloatingCuaConnectionStatus::Unavailable(
                             "Blocked capturing Fabushi's own window to prevent mirror recursion"
@@ -6345,5 +6392,26 @@ mod cua_fusion_desktop_tests {
             st.fusion_ui.vendor_disclosure_status(false, false),
             "Shared with Fabushi AI when you ask"
         );
+    }
+
+    #[std::prelude::v1::test]
+    fn self_mirror_guard_blocks_fabushi_main_and_pip_but_allows_auxiliary_file_dialogs() {
+        let self_pid = std::process::id();
+        // Main window and PiP / non-dialog self windows remain blocked against mirror recursion.
+        assert!(is_blocked_self_mirror_window(self_pid, 100, "Fabushi"));
+        assert!(is_blocked_self_mirror_window(self_pid, 101, "后台 Open"));
+        assert!(is_blocked_self_mirror_window(self_pid, 102, "Fabushi MiniApp"));
+        assert!(is_blocked_self_mirror_window(self_pid, 0, "Open"));
+
+        // Auxiliary OS file chooser / save panels owned by Fabushi are allowed.
+        for title in ["Open", "打开", "Save", "存储", "Save As", "另存为", "Choose File", "选择文件"] {
+            assert!(
+                !is_blocked_self_mirror_window(self_pid, 404, title),
+                "auxiliary self modal dialog `{title}` must not be blocked as mirror recursion"
+            );
+        }
+
+        // Foreign processes are never blocked by the self-mirror guard.
+        assert!(!is_blocked_self_mirror_window(self_pid.wrapping_add(1), 200, "Finder"));
     }
 }

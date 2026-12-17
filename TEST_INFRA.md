@@ -6632,3 +6632,36 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+---
+
+### Fabushi v2.69.3 — Unlimited Zero-Copy Bot Mini-App File Placement & macOS Computer Use File-Dialog Hardening (Append-Only Verification Record, 2026-12-17)
+
+- **Scope & Architectural Surface**:
+  - **Layer 1 Zero-Copy `HostFile` Staging & Unlimited Capacity (`crates/fabushi_harness`)**:
+    - Added `UNLIMITED_WEBMCP_FILE_BYTES`, host-only non-serialized `StagedHostFile::canonical_path` (with `host_canonical_path()`, `try_clone_handle()`, and `into_opened_file_or_inline()`), bumped `STREAM_CHUNK_BYTES` to `256 KiB`, and preserved `host_staged`/`host_native_chooser` encodings across `strip_oversized_inline_content` (`file_lease.rs`, `file_attachment.rs`, `mod.rs`).
+    - Upgraded `UdpPayloadStore` & UDP pool (`runtime_udp_stage.rs`, `runtime_udp_pool.rs`, `runtime_udp.rs`, `runtime.rs`) to `u64` offsets/totals (`MAX_STAGED_UDP_FILE_BYTES = i64::MAX as u64`, `MAX_HOST_FILE_TOTAL_READ_BYTES = i64::MAX as u64`), added zero-copy `BackingTier::HostFile` (`stage_host_file_for_app`, bounded to 32 open FDs) and per-app isolated `net.udp.readStagedSlice` (`<= 1 MiB` slices, off-GPUI fast path verified in `fapp_host_projections.rs`).
+    - Added `attachFilesViaNativeChooser` (capture-phase `change` snapshot before page `inp.value = ''` reset) & `host_staged`/`native_chooser_armed` routing in `sdk_js.rs` (unit tests extracted to `sdk_js_tests.rs`, every harness file strictly `<= 800` lines).
+  - **Flagship Mini-App `.fapp` `v1.6.10` Unlimited File Size & `attach_only` (`crates/fabushi_miniapp`, `crates/fabushi_miniapp_wasm`)**:
+    - Removed `100 MiB` client guard in `host_shell.html`, added `TB`/`TB/s` formatting, zero-copy `preStagedPayloadRef` fast path in `startRealBroadcast`, `selectedHostFile` + `readStagedHostSlice`, `native_chooser_armed` online Web Mini-App attachment, and `attach_only` / `attachOnly` support (`manifest.json`, `manifest.rs`, `SKILL.md`, `flagship_fapp.rs`).
+    - Replaced `256 MiB` hard cap in `bridge_v1.rs` with O(1)-fuel head + tail + EOF verification for files `> 256 MiB` carrying native SHA-256 (`MAX_FILE_BYTES_PER_INVOCATION = i64::MAX as u64`); lifted `BROADCAST_MAX_TOTAL_BYTES` & `DIRECT_RECEIPT_MAX_BYTES` in `web_server.rs` to `i64::MAX as u64` while keeping fail-closed `delivered_bytes <= content_bytes * effective_units` checks.
+  - **Layer 2/3 Desktop & Agent File-Placement Wiring (`gpui_telegram_agent`, `gpui_telegram_desktop`)**:
+    - Propagated `read_allows_external_paths` + `UNLIMITED_WEBMCP_FILE_BYTES` in `build_webmcp_file_resolution_policy` and offloaded `resolve_webmcp_file_arguments_staged` via `spawn_blocking` (`hermes/toolsets.rs`); updated Mini-App & CUA guidance (`hermes/context.rs`).
+    - Wired zero-copy `HostFile` staging on Tier-2 offline `.fapp` dispatch (preserving cloned handles across Tier-1 `FallbackToWebMcp`), exposed `MacOsWkWebView::arm_next_file_chooser_paths` (`macos_wkwebview.rs`) with process-local single-use TTL path registry (`bot_attach_web_view.rs`), updated `enforce_tier2_webmcp_file_size_limit` for verified staged/armed entries (`local_miniapp_bridge.rs`), and expanded `guess_wk_upload_mime` (`wkwebview_automation.rs`).
+  - **Computer Use macOS File-Dialog Optimization (`fabushi_remote_engine`, `gpui_telegram_desktop`)**:
+    - Added `NSNotificationCenter`-backed `fabushi_is_self_auxiliary_modal_window` & ScreenCaptureKit modal-sheet exemption (`macos_screen_capture.m`, `capture/macos_window.rs`, `capture/mod.rs`) and replaced blunt `pid == self` checks with `is_blocked_self_mirror_window` (`shell_floating_cua.rs`) so Fabushi's auxiliary Open/Save dialogs are capturable & clickable without risking main-window/PiP mirror recursion.
+    - Upgraded macOS AX traversal (`ax_platform/macos.rs`) with `MAX_AX_WALK_NODES = 1536`, recursive 4-level `find_attached_sheet_or_dialog_by_wid`, `AXVisibleRows`-first table children, and `try_select_ax_row_ancestor` (`AXScrollToVisible` + `AXSelected = true`) + coordinate `double_click` fallback; added `is_macos_remote_file_panel_window` (`input/macos_bg.rs`) to escalate `NSOpenPanel`/`openAndSavePanelService` out of background `SLEventPostToPid` into FocusGuard foreground delivery; added `"left_click" | "select" | "pick"` to `is_clickable_semantic_action` (`cua_runtime.rs`).
+- **Automated Verification Evidence (All Executed & Green)**:
+  - `python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`28/28` exports verified, byte-identical `host_shell.html` == `hosted_bundle.html`).
+  - `node scripts/test_fabushi_miniapp_perf.mjs`: **8 / 8 Scenarios PASS** (incl. Scenario G bandwidth speed tiers & Scenario H `150 MiB` zero-copy `host_staged` `attach_only: true` + 249-country full-file `39.16 GB` broadcast with `0` staging calls).
+  - `cargo test -p fabushi_harness --lib miniapp` (**31 / 31 PASS**) + `apps::` (**105 / 105 PASS**, incl. `stage_host_file_zero_copy_read_slice_isolation_and_multi_gb_stage_begin`).
+  - `cargo test -p fabushi_miniapp --all-features` (**41 / 41 PASS**, incl. 500 MiB & 100 GiB direct receipts + inflated HTTP 400 fail-closed) + `cargo test --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml` (**17 / 17 PASS**, incl. 10 GiB virtual host handle O(1) head+tail+EOF verification & fail-closed truncation/growth/missing-SHA checks).
+  - `cargo test -p fabushi_remote_engine`: **45 / 45 PASS** (incl. `clickable_semantic_action_covers_file_dialog_selection_verbs`).
+  - `cargo test -p gpui_telegram_agent --lib hermes::toolsets` (**8 / 8 PASS**) + `hermes::context` (**5 / 5 PASS**).
+  - `cargo test -p gpui_telegram_desktop --lib` targeted: **67 / 67 PASS** (`local_miniapp_bridge` 23/23 incl. 5 MiB Tier-2 zero-copy `HostFile` staging + `shell_floating_cua` 4/4 incl. self-mirror vs auxiliary dialog guard + `fapp_host::projections` 1/1 + `wkwebview_automation` 18/18 + `bot_attach_web_view` 21/21 incl. single-use native chooser path registry).
+  - `cargo check -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_cli -p gpui_telegram_server --bins --test miniapp_famap_server_tests`: **PASS** (**319 / 319 Rust/WASM + 8 / 8 Node E2E PASS**).
+- **Mandatory Delivery Guardrails (`v2.69.3`)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN** (single root `target/`, zero nested `target/`).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` <= 800 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).

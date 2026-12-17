@@ -556,6 +556,7 @@
   };
 
   let selectedLocalFile = null;
+  let selectedHostFile = null;
   let selectedInlineBytes = null;
   let selectedInlineMeta = null;
 
@@ -1679,13 +1680,54 @@
     return verified;
   }
 
-  // --- Real 47MB+ Chunked File & Sutra Streaming Broadcast ---
+  // --- Unlimited-Size Chunked & Zero-Copy Host-Staged Streaming Broadcast ---
   function formatSpeed(bps) {
     const n = Number(bps) || 0;
+    if (n >= 1024 * 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024 * 1024)).toFixed(2) + ' TB/s';
     if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB/s';
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB/s';
     if (n >= 1024) return (n / 1024).toFixed(1) + ' KB/s';
     return Math.round(n) + ' B/s';
+  }
+
+  async function readStagedHostSlice(payloadRef, start, end) {
+    const safeStart = Math.max(0, Math.floor(Number(start) || 0));
+    const safeEnd = Math.max(safeStart, Math.floor(Number(end) || safeStart));
+    const totalNeeded = safeEnd - safeStart;
+    if (totalNeeded <= 0) return new Uint8Array(0);
+    if (!hostBridge || !hostBridge.available) {
+      throw new Error('宿主零拷贝文件通道当前不可用');
+    }
+    const MAX_SLICE = 1024 * 1024;
+    if (totalNeeded <= MAX_SLICE) {
+      const res = await hostBridge.call('net.udp.readStagedSlice', {
+        payloadRef,
+        offset: safeStart,
+        length: totalNeeded,
+      }, 30_000);
+      if (!res || !res.ok || typeof res.payloadBase64 !== 'string') {
+        throw new Error('读取宿主暂存文件分片失败');
+      }
+      return decodeBase64ToBytes(res.payloadBase64);
+    }
+    const out = new Uint8Array(totalNeeded);
+    let pos = 0;
+    while (pos < totalNeeded) {
+      const len = Math.min(MAX_SLICE, totalNeeded - pos);
+      const res = await hostBridge.call('net.udp.readStagedSlice', {
+        payloadRef,
+        offset: safeStart + pos,
+        length: len,
+      }, 30_000);
+      if (!res || !res.ok || typeof res.payloadBase64 !== 'string') {
+        throw new Error('读取宿主暂存文件分片失败');
+      }
+      const part = decodeBase64ToBytes(res.payloadBase64);
+      out.set(part, pos);
+      if (part.byteLength < len) return out.subarray(0, pos + part.byteLength);
+      pos += part.byteLength;
+    }
+    return out;
   }
 
   function resolveRealBroadcastSource(overrideSpec) {
@@ -1697,6 +1739,8 @@
         mimeType: overrideSpec.mimeType || 'application/octet-stream',
         totalBytes: Number(overrideSpec.totalBytes),
         readSlice: overrideSpec.readSlice,
+        preStagedPayloadRef: overrideSpec.preStagedPayloadRef || null,
+        preStagedSha256: overrideSpec.preStagedSha256 || '',
       };
     }
     if (overrideSpec && overrideSpec.bytes instanceof Uint8Array) {
@@ -1718,6 +1762,19 @@
         mimeType: fileRef.type || inferFileMimeType(fileRef.name, '', false),
         totalBytes: fileRef.size,
         readSlice: async (start, end) => new Uint8Array(await fileRef.slice(start, end).arrayBuffer()),
+      };
+    }
+    if (selectedHostFile && selectedHostFile.payloadRef && selectedHostFile.sizeBytes > 0) {
+      const hostRef = selectedHostFile;
+      return {
+        ok: true,
+        title: hostRef.name,
+        contentKind: '本机文件',
+        mimeType: hostRef.mimeType || inferFileMimeType(hostRef.name, '', false),
+        totalBytes: hostRef.sizeBytes,
+        preStagedPayloadRef: hostRef.payloadRef,
+        preStagedSha256: hostRef.sha256 || '',
+        readSlice: async (start, end) => readStagedHostSlice(hostRef.payloadRef, start, end),
       };
     }
     if (selectedInlineBytes instanceof Uint8Array && selectedInlineMeta) {
@@ -2928,15 +2985,9 @@
       forceHudRefresh();
       return { ok: false, error: src.error };
     }
-    if (!src.totalBytes || src.totalBytes <= 0) {
+    if (!src.totalBytes || src.totalBytes <= 0 || !Number.isSafeInteger(src.totalBytes)) {
       resetBroadcastLoopState();
-      const msg = '文件内容为空（0 字节），无法发起传输';
-      showDirectToast(msg);
-      return { ok: false, error: msg };
-    }
-    if (src.totalBytes > 100 * 1024 * 1024) {
-      resetBroadcastLoopState();
-      const msg = `文件大小 ${formatBytesShort(src.totalBytes)} 超出单次传输上限 (100 MB)`;
+      const msg = '文件内容为空（0 字节）或大小无效，无法发起传输';
       showDirectToast(msg);
       return { ok: false, error: msg };
     }
@@ -3016,6 +3067,8 @@
       mimeType: src.mimeType,
       totalBytes: src.totalBytes,
       readSlice: src.readSlice,
+      preStagedPayloadRef: src.preStagedPayloadRef || (cachedFromPrev && cachedFromPrev.preStagedPayloadRef) || null,
+      preStagedSha256: src.preStagedSha256 || (cachedFromPrev && cachedFromPrev.sha256) || '',
       targetCountries: targetCountries.slice(),
       fieldEnergy: wantField,
       localLoopback: wantLoopback,
@@ -3037,6 +3090,7 @@
     const standaloneFieldPulsesEst = runParams.field_standalone_pulses;
     const isSmallFullPayload = src.totalBytes <= SMALL_FULL_LIMIT;
     const isSingleShotStageable = src.totalBytes <= STAGE_SINGLE_SHOT_LIMIT;
+    const hasPreStagedRef = !!(src.preStagedPayloadRef && canUseNativeUdp());
     // Full-file exact byte expectation: every country, every wheel revolution, and every field pulse sends 100% of `src.totalBytes`.
     const expectedGlobalBytes = wantGlobal ? (src.totalBytes * targets.length) : 0;
     const expectedLocalBytes =
@@ -3062,7 +3116,7 @@
       inFlightGlobalBytes: 0,
       fileTotalBytes: src.totalBytes,
       currentCountryBytes: 0,
-      stagedBytes: 0,
+      stagedBytes: hasPreStagedRef ? src.totalBytes : 0,
       loopbackRounds: 0,
       loopbackBytes: 0,
       loopbackEndpoint: '',
@@ -3085,7 +3139,7 @@
       deliveredCodes: [],
       deliveredTargets: [],
       sha256: '',
-      status: (!isSingleShotStageable && canUseNativeUdp()) ? 'staging' : 'uploading',
+      status: (!hasPreStagedRef && !isSingleShotStageable && canUseNativeUdp()) ? 'staging' : 'uploading',
       receiptText: '',
       errorText: '',
       params: runParams,
@@ -3116,7 +3170,23 @@
       let cachedHttpsSlices = null;
       let stagedFullRef = null;
 
-      if (isSmallFullPayload && cachedFromPrev && cachedFromPrev.fullBytes) {
+      if (hasPreStagedRef) {
+        stagedFullRef = src.preStagedPayloadRef;
+        contentSha256 = src.preStagedSha256
+          || (cachedFromPrev && cachedFromPrev.sha256)
+          || await computeSourceSha256Streaming(src, ac.signal);
+        activeBroadcast.stagedBytes = src.totalBytes;
+        if (activeBroadcast.loopSpec) {
+          activeBroadcast.loopSpec._cachedPayload = {
+            totalBytes: src.totalBytes,
+            sha256: contentSha256,
+            fullBytes: null,
+            fullB64: '',
+            httpsSlices: null,
+            preStagedPayloadRef: stagedFullRef,
+          };
+        }
+      } else if (isSmallFullPayload && cachedFromPrev && cachedFromPrev.fullBytes) {
         cachedFullBytes = cachedFromPrev.fullBytes;
         contentSha256 = cachedFromPrev.sha256;
         cachedFullB64 = cachedFromPrev.fullB64 || '';
@@ -3193,7 +3263,7 @@
           };
         }
       } else {
-        // Large file (> 1 MiB, up to 100 MiB): single-pass streaming SHA-256 + chunked host staging
+        // Large file (> 1 MiB, unlimited size): single-pass streaming SHA-256 + chunked host staging
         // (host auto-spills > 2 MiB to an auto-cleaned temp file for O(1) RAM and ~160B IPC!).
         const prevSha = (cachedFromPrev && cachedFromPrev.sha256) ? cachedFromPrev.sha256 : '';
         const prevCacheKey = prevSha ? `${prevSha}:full:${src.totalBytes}` : '';
@@ -6559,6 +6629,7 @@
               text: su.title,
               onClick: () => {
                 selectedLocalFile = null;
+                selectedHostFile = null;
                 selectedInlineBytes = null;
                 selectedInlineMeta = null;
                 dispatch({ type: 'select_dharma_sutra', title: su.title });
@@ -6571,7 +6642,7 @@
               class: 'dock-attach-x',
               title: '移除已选内容',
               text: '×',
-              onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_selected_content' }); },
+              onClick: () => { selectedLocalFile = null; selectedHostFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_selected_content' }); },
             })
           ),
           h('div', { class: 'dock-bar' },
@@ -7526,6 +7597,7 @@
     const f = filePicker.files && filePicker.files[0];
     if (!f) return;
     selectedLocalFile = f;
+    selectedHostFile = null;
     selectedInlineBytes = null;
     selectedInlineMeta = null;
     let preview = null;
@@ -7535,6 +7607,37 @@
     dispatch({ type: 'attach_custom_file', name: f.name, size_bytes: f.size, preview_text: preview });
     filePicker.value = '';
   });
+
+  window.__FABUSHI_ATTACH_HOST_STAGED_FILES__ = async function (items) {
+    await ensureReady();
+    const list = Array.isArray(items) ? items : [items];
+    const first = list.find(it => it && it.host_payload_ref && Number(it.size_bytes) > 0);
+    if (!first) throw new Error('未收到有效的宿主零拷贝暂存文件引用');
+    const name = sanitizeFileName(first.file_name || first.name || '未命名文件') || '未命名文件';
+    const mimeType = inferFileMimeType(name, first.mime_type || first.type || '', typeof first.text_preview === 'string' && first.text_preview.length > 0);
+    const sizeBytes = Number(first.size_bytes) || 0;
+    const preview = typeof first.text_preview === 'string' && first.text_preview.length > 0
+      ? truncateUtf8Bytes(first.text_preview, MAX_FILE_PREVIEW_BYTES)
+      : null;
+    selectedLocalFile = null;
+    selectedInlineBytes = null;
+    selectedInlineMeta = null;
+    selectedHostFile = {
+      name,
+      mimeType,
+      sizeBytes,
+      sha256: first.sha256 ? String(first.sha256) : '',
+      payloadRef: String(first.host_payload_ref),
+      previewText: preview,
+    };
+    dispatch({ type: 'select_tab', tab: 'home' });
+    dispatch({ type: 'activate_dharma_mode' });
+    dispatch({ type: 'attach_custom_file', name, size_bytes: sizeBytes, preview_text: preview });
+    return {
+      target: 'file-picker',
+      uploaded: [{ name, size: sizeBytes, type: mimeType }],
+    };
+  };
 
   let resolveBootReady = () => {};
   const bootReadyPromise = new Promise(resolve => { resolveBootReady = resolve; });
@@ -7758,6 +7861,7 @@
 
   function formatBytesShort(bytes) {
     const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024 * 1024)).toFixed(2) + ' TB';
     if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
     if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
@@ -7802,6 +7906,10 @@
       const name = sanitizeFileName(att.file_name || att.fileName || att.name || rawFileName || '未命名文件') || '未命名文件';
       const hasPreviewStr = typeof att.text_preview === 'string' && att.text_preview.length > 0;
       const mime_type = inferFileMimeType(name, att.mime_type || att.mimeType || rawFileMime, hasPreviewStr);
+      const hostPayloadRef = (typeof att.host_payload_ref === 'string' && att.host_payload_ref.trim())
+        ? att.host_payload_ref.trim()
+        : null;
+      const hostStaged = !!hostPayloadRef && (att.host_staged_available === true || att.encoding === 'host_staged');
       let decodedBytes = null;
       if (typeof att.content_base64 === 'string' && att.content_base64.trim() !== '') {
         try {
@@ -7830,7 +7938,20 @@
           preview_text = truncateUtf8Bytes(dec.decode(decodedBytes.subarray(0, MAX_FILE_PREVIEW_BYTES)), MAX_FILE_PREVIEW_BYTES);
         }
       }
-      return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text, bytes: decodedBytes } };
+      return {
+        ok: true,
+        file: {
+          name,
+          mime_type,
+          size_bytes,
+          sha256,
+          preview_text,
+          bytes: decodedBytes,
+          host_payload_ref: hostStaged ? hostPayloadRef : null,
+          host_staged: hostStaged,
+          native_chooser_armed: att.native_chooser_armed === true,
+        },
+      };
     }
 
     const hasInlineName = rawFileName != null && String(rawFileName).trim() !== '';
@@ -7919,6 +8040,8 @@
       intervalSecs,
       max_rounds,
       maxRounds,
+      attach_only,
+      attachOnly,
       note,
     } = rawArgs || {};
 
@@ -7934,11 +8057,12 @@
         state_summary: snapshotSummary(),
       };
     }
-    const resolvedFile = fileRes.file;
+    let resolvedFile = fileRes.file;
 
     let matchedSutra = null;
     let cleanCustom = '';
     let resolvedCustomTitle = '';
+    let reuseAttachedSource = false;
 
     const pkgArg = dharma_package != null ? dharma_package : (dharmaPackage != null ? dharmaPackage : pkgAlias);
     const customTextArg = custom_text != null ? custom_text : (customText != null ? customText : (text != null ? text : url));
@@ -7947,15 +8071,34 @@
     const explicitLoop = typeof looping === 'boolean' ? looping : null;
     const intervalArg = interval_secs != null ? interval_secs : intervalSecs;
     const maxRoundsArg = max_rounds != null ? max_rounds : maxRounds;
+    const isAttachOnly = attach_only === true || attachOnly === true;
 
     const hasPkg = pkgArg != null && String(pkgArg).trim() !== '';
     const hasCustom = customTextArg != null && String(customTextArg).trim() !== '';
     const hasSutra = sutra != null && String(sutra).trim() !== '';
 
     if (resolvedFile) {
-      if (!(resolvedFile.bytes instanceof Uint8Array) || resolvedFile.bytes.byteLength === 0) {
-        const msg = `附件「${resolvedFile.name}」不含真实可读字节（大文件请在小程序界面点击「选择本机文件」发起全球直发）`;
-        return { ok: false, dispatched: false, error: msg, summary: msg, state_summary: snapshotSummary() };
+      const hasInlineBytes = resolvedFile.bytes instanceof Uint8Array && resolvedFile.bytes.byteLength > 0;
+      const hasHostStaged = !!(resolvedFile.host_staged && resolvedFile.host_payload_ref && resolvedFile.size_bytes > 0);
+      if (!hasInlineBytes && !hasHostStaged && resolvedFile.native_chooser_armed && window.FabushiMiniApp && typeof window.FabushiMiniApp.attachFilesViaNativeChooser === 'function') {
+        try {
+          await window.FabushiMiniApp.attachFilesViaNativeChooser('#file-picker');
+          if (selectedLocalFile && selectedLocalFile.size > 0) {
+            resolvedFile = null;
+            reuseAttachedSource = true;
+          }
+        } catch (err) {
+          const msg = `原生文件注入失败: ${err && err.message ? err.message : String(err)}`;
+          return { ok: false, dispatched: false, error: msg, summary: msg, state_summary: snapshotSummary() };
+        }
+      }
+      if (resolvedFile) {
+        const okNow = (resolvedFile.bytes instanceof Uint8Array && resolvedFile.bytes.byteLength > 0)
+          || !!(resolvedFile.host_staged && resolvedFile.host_payload_ref && resolvedFile.size_bytes > 0);
+        if (!okNow) {
+          const msg = `附件「${resolvedFile.name}」不含真实可读字节或零拷贝宿主句柄，无法发起真实传输`;
+          return { ok: false, dispatched: false, error: msg, summary: msg, state_summary: snapshotSummary() };
+        }
       }
     } else if (hasPkg) {
       const msg = '静态 R2 法宝包无真实可传输源字节，请改用内置经典（sutra）、自定义经文（custom_text）或本机文件';
@@ -7978,6 +8121,8 @@
     } else if (note != null && String(note).trim() !== '') {
       cleanCustom = String(note).trim();
       resolvedCustomTitle = deriveCustomTitle(customTitleArg, '', cleanCustom);
+    } else if (selectedLocalFile || (selectedHostFile && selectedHostFile.payloadRef && selectedHostFile.sizeBytes > 0)) {
+      reuseAttachedSource = true;
     } else {
       const msg = '请指定要布施的经典（sutra）、自定义经文（custom_text）或文件';
       return { ok: false, dispatched: false, error: msg, available_sutras: availableSutras, summary: msg, state_summary: snapshotSummary() };
@@ -7998,7 +8143,11 @@
       resetBroadcastLoopState();
     }
 
-    let payloadBytes;
+    let payloadBytes = null;
+    let payloadTotalBytes = 0;
+    let payloadReadSlice = null;
+    let payloadPreStagedRef = null;
+    let payloadPreStagedSha = '';
     let contentLabel = '';
     let contentKind = '佛典经文';
     let mimeType = 'text/plain; charset=utf-8';
@@ -8010,11 +8159,14 @@
     try {
       dispatch({ type: 'select_tab', tab: 'home' });
       dispatch({ type: 'activate_dharma_mode' });
-      syncComposerTextFast('');
-      dispatch({ type: 'clear_selected_content' });
-      selectedLocalFile = null;
-      selectedInlineBytes = null;
-      selectedInlineMeta = null;
+      if (!reuseAttachedSource) {
+        syncComposerTextFast('');
+        dispatch({ type: 'clear_selected_content' });
+        selectedLocalFile = null;
+        selectedHostFile = null;
+        selectedInlineBytes = null;
+        selectedInlineMeta = null;
+      }
 
       if (explicitLoop !== null && !!lastVm.is_looping !== explicitLoop) {
         dispatch({ type: 'toggle_looping' });
@@ -8023,20 +8175,46 @@
       }
 
       if (resolvedFile) {
-        payloadBytes = resolvedFile.bytes;
         contentLabel = resolvedFile.name;
         contentKind = '本机文件';
         mimeType = resolvedFile.mime_type;
-        selectedInlineBytes = payloadBytes;
-        selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
+        if (resolvedFile.host_staged && resolvedFile.host_payload_ref) {
+          payloadTotalBytes = resolvedFile.size_bytes;
+          payloadPreStagedRef = resolvedFile.host_payload_ref;
+          payloadPreStagedSha = resolvedFile.sha256 || '';
+          payloadReadSlice = async (start, end) => readStagedHostSlice(payloadPreStagedRef, start, end);
+          selectedHostFile = {
+            name: contentLabel,
+            mimeType,
+            sizeBytes: payloadTotalBytes,
+            sha256: payloadPreStagedSha,
+            payloadRef: payloadPreStagedRef,
+            previewText: resolvedFile.preview_text,
+          };
+        } else {
+          payloadBytes = resolvedFile.bytes;
+          payloadTotalBytes = payloadBytes.byteLength;
+          selectedInlineBytes = payloadBytes;
+          selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
+        }
         dispatch({
           type: 'attach_custom_file',
           name: resolvedFile.name,
           size_bytes: resolvedFile.size_bytes,
           preview_text: resolvedFile.preview_text,
         });
+      } else if (reuseAttachedSource) {
+        const existingSrc = resolveRealBroadcastSource(null);
+        contentLabel = existingSrc.title || '本机文件';
+        contentKind = existingSrc.contentKind || '本机文件';
+        mimeType = existingSrc.mimeType || 'application/octet-stream';
+        payloadTotalBytes = existingSrc.totalBytes || 0;
+        payloadReadSlice = existingSrc.readSlice || null;
+        payloadPreStagedRef = existingSrc.preStagedPayloadRef || null;
+        payloadPreStagedSha = existingSrc.preStagedSha256 || '';
       } else if (cleanCustom) {
         payloadBytes = enc.encode(cleanCustom);
+        payloadTotalBytes = payloadBytes.byteLength;
         contentLabel = resolvedCustomTitle;
         contentKind = '佛典经文';
         selectedInlineBytes = payloadBytes;
@@ -8050,6 +8228,7 @@
         });
       } else {
         payloadBytes = enc.encode(matchedSutra.content || '');
+        payloadTotalBytes = payloadBytes.byteLength;
         contentLabel = matchedSutra.title;
         contentKind = '佛典经文';
         dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
@@ -8091,8 +8270,24 @@
     }
 
     const resolvedLooping = explicitLoop !== null ? explicitLoop : !!(lastVm && lastVm.is_looping);
-    const result = await startRealBroadcast({
-      bytes: payloadBytes,
+    if (isAttachOnly) {
+      forceHudRefresh();
+      const snap = snapshotSummary();
+      const summary = `已将「${contentLabel}」（${formatBytesShort(payloadTotalBytes)}）载入全球法布施小程序，准备就绪。`;
+      return {
+        ok: true,
+        attached: true,
+        dispatched: false,
+        content_title: contentLabel,
+        content_kind: contentKind,
+        bytes_size: payloadTotalBytes,
+        looping: resolvedLooping,
+        summary,
+        state_summary: snap,
+      };
+    }
+
+    const broadcastSpec = {
       title: contentLabel,
       contentKind,
       mimeType,
@@ -8103,7 +8298,16 @@
       intervalSecs: intervalArg != null ? Number(intervalArg) : appliedCfg.loop_interval_secs,
       maxRounds: maxRoundsArg != null ? Number(maxRoundsArg) : appliedCfg.max_rounds,
       params: appliedCfg,
-    });
+    };
+    if (payloadReadSlice && payloadTotalBytes > 0) {
+      broadcastSpec.totalBytes = payloadTotalBytes;
+      broadcastSpec.readSlice = payloadReadSlice;
+      if (payloadPreStagedRef) broadcastSpec.preStagedPayloadRef = payloadPreStagedRef;
+      if (payloadPreStagedSha) broadcastSpec.preStagedSha256 = payloadPreStagedSha;
+    } else {
+      broadcastSpec.bytes = payloadBytes;
+    }
+    const result = await startRealBroadcast(broadcastSpec);
     return Object.assign({
       dispatched: !!result.ok,
       sutra: matchedSutra ? matchedSutra.title : contentLabel,
@@ -8117,7 +8321,7 @@
       speed_preset_label: appliedCfg.speed_preset_label,
       broadcast_config: appliedCfg,
       broadcastConfig: appliedCfg,
-      bytes_size: payloadBytes.byteLength,
+      bytes_size: payloadTotalBytes,
       looping: resolvedLooping,
     }, result);
   }
@@ -8247,8 +8451,8 @@
           sutra: { type: 'string' },
           customTitle: { type: 'string' },
           customText: { type: 'string' },
-          filePath: { type: 'string', description: '本机文件路径（Host local file path，宿主安全注入）' },
-          file_path: { type: 'string', description: 'Local host file path resolved by Fabushi host' },
+          filePath: { type: 'string', description: '本机文件路径（无大小上限，宿主零拷贝安全注入，无需系统文件弹窗）' },
+          file_path: { type: 'string', description: 'Local host file path (unlimited file size via zero-copy host streaming, no OS file dialog)' },
           fileName: { type: 'string', description: '内联/自定义文件名（如 经文.txt / 法宝.pdf）' },
           file_name: { type: 'string', description: 'Inline or custom file name (combine with file_text / file_base64)' },
           fileText: { type: 'string', description: '内联 UTF-8 文本文件内容' },
@@ -8257,6 +8461,8 @@
           file_base64: { type: 'string', description: 'Inline Base64-encoded binary/text file bytes' },
           fileMimeType: { type: 'string', description: '可选文件 MIME 类型' },
           file_mime_type: { type: 'string', description: 'Optional file MIME type' },
+          attachOnly: { type: 'boolean', description: '仅将文件载入/附加到小程序界面暂不启动发送（默认 false，传入 true 时只放文件）' },
+          attach_only: { type: 'boolean', description: 'Attach file into Mini-App UI without immediately starting broadcast (default false)' },
           targetCountry: { type: 'string' },
           localLoopback: { type: 'boolean', description: '是否开启本地转经轮（离线原生 127.0.0.1 UDP 回环 / 在线浏览器字节流回环）' },
           fieldEnergy: { type: 'boolean', description: '是否开启本地场能模式（离线局域网 UDP 广播 / 在线本地共振场能）' },
@@ -8471,7 +8677,8 @@
           sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${CANONICAL_SUTRAS.join('、')}；发送其他经典请使用 custom_title + custom_text，发送文件请使用 file_path 或 file_name）` },
           custom_title: { type: 'string', description: '自定义经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
           custom_text: { type: 'string', description: '自定义经文正文或佛号文本（可选）' },
-          file_path: { type: 'string', description: '要直接法布施的本机文件路径（由宿主安全解析注入）' },
+          file_path: { type: 'string', description: '要直接法布施或载入的本机文件路径（无文件大小上限，宿主零拷贝安全流式直传，无需系统文件弹窗）' },
+          attach_only: { type: 'boolean', description: '仅将文件直接载入小程序界面暂不启动发送（默认 false，传入 true 时只放文件）' },
           file_name: { type: 'string', description: '内联/自定义文件名（如 经文.txt / 法宝.pdf，需配合 file_text 或 file_base64）' },
           file_text: { type: 'string', description: '内联 UTF-8 文本文件内容' },
           file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容' },

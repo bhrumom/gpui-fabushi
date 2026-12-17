@@ -815,7 +815,7 @@ fn cap_preview_chars(text: &str, max_chars: usize) -> String {
 const MAX_FILE_PREVIEW_BYTES: usize = 65_536;
 const HOST_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_IN_WASM_SHA256_BYTES: u64 = 1024 * 1024;
-const MAX_STREAM_VERIFY_BYTES: u64 = 256 * 1024 * 1024;
+const FULL_STREAM_VERIFY_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct BridgeFilePayload {
@@ -910,62 +910,101 @@ fn stream_host_file_handle(
         }
     };
 
-    // For files > 1 MiB, rely on the native host-computed SHA-256 from `file_attachment.rs`
-    // while still streaming ALL chunks via `host_file_read` to verify exact byte length,
-    // avoiding exhausting `wasmi`'s 50M instruction fuel budget in interpreted SHA-256.
-    let mut in_wasm_hasher = if declared_size > MAX_IN_WASM_SHA256_BYTES {
-        if valid_host_sha256.is_none() {
-            return Err(format!(
-                "宿主文件句柄 #{handle_id} 超过 1 MiB 且缺少宿主原生 SHA-256 摘要，无法校验完整性"
-            ));
-        }
-        None
-    } else {
-        Some(Sha256Hasher::new())
-    };
-
+    // For files > 1 MiB, rely on the native host-computed SHA-256 from `file_attachment.rs`.
+    // Up to 256 MiB we stream every chunk sequentially; above 256 MiB we verify head + tail + EOF
+    // via `host_file_read` so arbitrary multi-GB/TB files stay within `wasmi`'s fuel budget.
     let text_like = is_text_like_file(&file_name, &mime_type);
     let mut preview_buf: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; HOST_STREAM_CHUNK_BYTES];
-    let mut offset: i64 = 0;
-    let mut bytes_read_from_handle: u64 = 0;
-
-    loop {
-        let n = host_file_read(handle_id, offset, &mut chunk)
-            .map_err(|code| format!("流式读取宿主文件句柄 #{handle_id} 失败 (code={code})"))?;
-        if n == 0 {
-            break;
-        }
-        let next_total = bytes_read_from_handle.saturating_add(n as u64);
-        if next_total > MAX_STREAM_VERIFY_BYTES {
-            return Err(format!(
-                "宿主文件句柄 #{handle_id} 超出单次流式校验上限 ({MAX_STREAM_VERIFY_BYTES} bytes)"
-            ));
-        }
-        if next_total > MAX_IN_WASM_SHA256_BYTES && in_wasm_hasher.is_some() {
+    let (verified_size_bytes, bytes_read_from_handle, in_wasm_hasher) =
+        if declared_size > FULL_STREAM_VERIFY_THRESHOLD_BYTES {
             if valid_host_sha256.is_none() {
                 return Err(format!(
-                    "宿主文件句柄 #{handle_id} 实际字节数超过 1 MiB 且缺少宿主原生 SHA-256 摘要"
+                    "宿主文件句柄 #{handle_id} 超过 256 MiB 且缺少宿主原生 SHA-256 摘要，无法校验完整性"
                 ));
             }
-            in_wasm_hasher = None;
-        }
-        if let Some(ref mut hasher) = in_wasm_hasher {
-            hasher.update(&chunk[..n]);
-        }
-        if text_like && preview_buf.len() < MAX_FILE_PREVIEW_BYTES {
-            let take = (MAX_FILE_PREVIEW_BYTES - preview_buf.len()).min(n);
-            preview_buf.extend_from_slice(&chunk[..take]);
-        }
-        offset = offset.saturating_add(n as i64);
-        bytes_read_from_handle = next_total;
-    }
+            let head_len = MAX_FILE_PREVIEW_BYTES.min(HOST_STREAM_CHUNK_BYTES);
+            let mut head_buf = vec![0u8; head_len];
+            let head_read = host_file_read(handle_id, 0, &mut head_buf)
+                .map_err(|code| format!("读取超大宿主文件句柄 #{handle_id} 头部失败 (code={code})"))?;
+            if head_read == 0 {
+                return Err(format!("宿主文件句柄 #{handle_id} 头部读取为空，与声明大小不符"));
+            }
+            if text_like {
+                preview_buf.extend_from_slice(&head_buf[..head_read.min(MAX_FILE_PREVIEW_BYTES)]);
+            }
+            let tail_offset = i64::try_from(declared_size.saturating_sub(1))
+                .map_err(|_| format!("宿主文件句柄 #{handle_id} 大小超出 64 位偏移范围"))?;
+            let mut tail_byte = [0u8; 1];
+            let tail_read = host_file_read(handle_id, tail_offset, &mut tail_byte)
+                .map_err(|code| format!("校验超大宿主文件句柄 #{handle_id} 尾字节失败 (code={code})"))?;
+            if tail_read != 1 {
+                return Err(format!(
+                    "宿主文件句柄 #{handle_id} 字节数校验不匹配: 无法读取声明尾偏移 {tail_offset}"
+                ));
+            }
+            let eof_offset = i64::try_from(declared_size)
+                .map_err(|_| format!("宿主文件句柄 #{handle_id} 大小超出 64 位偏移范围"))?;
+            let eof_read = host_file_read(handle_id, eof_offset, &mut tail_byte)
+                .map_err(|code| format!("校验超大宿主文件句柄 #{handle_id} EOF 失败 (code={code})"))?;
+            if eof_read != 0 {
+                return Err(format!(
+                    "宿主文件句柄 #{handle_id} 实际长度超出声明值 {declared_size}"
+                ));
+            }
+            (
+                declared_size,
+                (head_read as u64).saturating_add(tail_read as u64),
+                None,
+            )
+        } else {
+            let mut hasher = if declared_size > MAX_IN_WASM_SHA256_BYTES {
+                if valid_host_sha256.is_none() {
+                    return Err(format!(
+                        "宿主文件句柄 #{handle_id} 超过 1 MiB 且缺少宿主原生 SHA-256 摘要，无法校验完整性"
+                    ));
+                }
+                None
+            } else {
+                Some(Sha256Hasher::new())
+            };
 
-    if declared_size > 0 && declared_size != bytes_read_from_handle {
-        return Err(format!(
-            "宿主文件句柄 #{handle_id} 字节数校验不匹配: declared={declared_size}, actual={bytes_read_from_handle}"
-        ));
-    }
+            let mut chunk = vec![0u8; HOST_STREAM_CHUNK_BYTES];
+            let mut offset: i64 = 0;
+            let mut read_total: u64 = 0;
+
+            loop {
+                let n = host_file_read(handle_id, offset, &mut chunk)
+                    .map_err(|code| format!("流式读取宿主文件句柄 #{handle_id} 失败 (code={code})"))?;
+                if n == 0 {
+                    break;
+                }
+                let next_total = read_total.saturating_add(n as u64);
+                if next_total > MAX_IN_WASM_SHA256_BYTES && hasher.is_some() {
+                    if valid_host_sha256.is_none() {
+                        return Err(format!(
+                            "宿主文件句柄 #{handle_id} 实际字节数超过 1 MiB 且缺少宿主原生 SHA-256 摘要"
+                        ));
+                    }
+                    hasher = None;
+                }
+                if let Some(ref mut h) = hasher {
+                    h.update(&chunk[..n]);
+                }
+                if text_like && preview_buf.len() < MAX_FILE_PREVIEW_BYTES {
+                    let take = (MAX_FILE_PREVIEW_BYTES - preview_buf.len()).min(n);
+                    preview_buf.extend_from_slice(&chunk[..take]);
+                }
+                offset = offset.saturating_add(n as i64);
+                read_total = next_total;
+            }
+
+            if declared_size > 0 && declared_size != read_total {
+                return Err(format!(
+                    "宿主文件句柄 #{handle_id} 字节数校验不匹配: declared={declared_size}, actual={read_total}"
+                ));
+            }
+            (read_total, read_total, hasher)
+        };
 
     let final_sha256 = if let Some(hasher) = in_wasm_hasher {
         let computed = hasher.finalize_hex();
@@ -994,8 +1033,8 @@ fn stream_host_file_handle(
     Ok(BridgeFilePayload {
         file_name,
         mime_type,
-        size_bytes: bytes_read_from_handle,
-        verified_local_bytes: bytes_read_from_handle,
+        size_bytes: verified_size_bytes,
+        verified_local_bytes: verified_size_bytes,
         sha256: final_sha256,
         preview_text,
         streaming_handle: true,
@@ -3467,5 +3506,164 @@ mod tests {
         );
         assert_eq!(r_state["ok"], true);
         assert_eq!(r_state["result"]["state"]["total_practice_chants"], 108);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn headless_streaming_unlimited_file_over_256mib_head_tail_eof_verification() {
+        use crate::fabushi_host_ffi::{MockFileEntry, MockHostGuard};
+
+        let host = MockHostGuard::new();
+        let ten_gb: u64 = 10 * 1024 * 1024 * 1024;
+        let valid_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+        // 1. Valid 10 GiB audio archive with native SHA-256 succeeds in O(1) host reads.
+        host.register_sparse_file(
+            10,
+            MockFileEntry {
+                file_name: "法音全集_10GB.mp3".to_string(),
+                mime_type: "audio/mpeg".to_string(),
+                size_bytes: ten_gb,
+                sha256: valid_sha.to_string(),
+                text_preview: None,
+                bytes: b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec(),
+            },
+            ten_gb,
+        );
+        let mut st = FabushiClientState::new(1_796_600_000_000.0);
+        let (ok_10gb, inv_10gb) = dispatch_app_invoke(
+            &mut st,
+            &json!({
+                "op": "ai_tool",
+                "tool": "dharma.start_broadcast",
+                "args": {
+                    "_fabushi_files": [{
+                        "handle_id": 10,
+                        "file_name": "法音全集_10GB.mp3",
+                        "mime_type": "audio/mpeg",
+                        "size_bytes": ten_gb,
+                        "sha256": valid_sha,
+                        "encoding": "host_handle",
+                        "streaming_handle_available": true
+                    }],
+                    "targetCountry": "CN"
+                }
+            })
+            .to_string(),
+        );
+        assert!(ok_10gb, "10 GiB host file handle must succeed: {inv_10gb}");
+        assert_eq!(inv_10gb["ok"], true);
+        assert_eq!(inv_10gb["result"]["file_size_bytes"], ten_gb);
+        assert_eq!(inv_10gb["result"]["verified_local_bytes"], ten_gb);
+        assert!(
+            host.bytes_read_total() <= 256 * 1024,
+            "10 GiB probe must stay O(1) in fuel/bytes, read {}",
+            host.bytes_read_total()
+        );
+
+        // 2. Truncated >256 MiB file (actual < declared) MUST fail closed on tail probe.
+        host.register_sparse_file(
+            11,
+            MockFileEntry {
+                file_name: "truncated.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size_bytes: ten_gb,
+                sha256: valid_sha.to_string(),
+                text_preview: None,
+                bytes: vec![0x42; 64],
+            },
+            ten_gb - 1,
+        );
+        let (ok_trunc, _) = dispatch_app_invoke(
+            &mut st,
+            &json!({
+                "op": "ai_tool",
+                "tool": "dharma.start_broadcast",
+                "args": {
+                    "_fabushi_files": [{
+                        "handle_id": 11,
+                        "file_name": "truncated.bin",
+                        "mime_type": "application/octet-stream",
+                        "size_bytes": ten_gb,
+                        "sha256": valid_sha,
+                        "encoding": "host_handle",
+                        "streaming_handle_available": true
+                    }],
+                    "targetCountry": "CN"
+                }
+            })
+            .to_string(),
+        );
+        assert!(!ok_trunc, "truncated >256 MiB handle must fail closed");
+
+        // 3. Grown >256 MiB file (actual > declared) MUST fail closed on EOF probe.
+        host.register_sparse_file(
+            12,
+            MockFileEntry {
+                file_name: "grown.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size_bytes: ten_gb,
+                sha256: valid_sha.to_string(),
+                text_preview: None,
+                bytes: vec![0x42; 64],
+            },
+            ten_gb + 1,
+        );
+        let (ok_grown, _) = dispatch_app_invoke(
+            &mut st,
+            &json!({
+                "op": "ai_tool",
+                "tool": "dharma.start_broadcast",
+                "args": {
+                    "_fabushi_files": [{
+                        "handle_id": 12,
+                        "file_name": "grown.bin",
+                        "mime_type": "application/octet-stream",
+                        "size_bytes": ten_gb,
+                        "sha256": valid_sha,
+                        "encoding": "host_handle",
+                        "streaming_handle_available": true
+                    }],
+                    "targetCountry": "CN"
+                }
+            })
+            .to_string(),
+        );
+        assert!(!ok_grown, "grown >256 MiB handle must fail closed");
+
+        // 4. Missing SHA-256 on >256 MiB file MUST fail closed.
+        host.register_sparse_file(
+            13,
+            MockFileEntry {
+                file_name: "nosha.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size_bytes: ten_gb,
+                sha256: String::new(),
+                text_preview: None,
+                bytes: vec![0x42; 64],
+            },
+            ten_gb,
+        );
+        let (ok_nosha, _) = dispatch_app_invoke(
+            &mut st,
+            &json!({
+                "op": "ai_tool",
+                "tool": "dharma.start_broadcast",
+                "args": {
+                    "_fabushi_files": [{
+                        "handle_id": 13,
+                        "file_name": "nosha.bin",
+                        "mime_type": "application/octet-stream",
+                        "size_bytes": ten_gb,
+                        "sha256": "",
+                        "encoding": "host_handle",
+                        "streaming_handle_available": true
+                    }],
+                    "targetCountry": "CN"
+                }
+            })
+            .to_string(),
+        );
+        assert!(!ok_nosha, ">256 MiB handle without SHA-256 must fail closed");
     }
 }

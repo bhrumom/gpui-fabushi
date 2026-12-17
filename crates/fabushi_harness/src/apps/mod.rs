@@ -263,6 +263,7 @@ pub use runtime::{
     RPC_ERR_SCOPE_DENIED, RPC_ERR_TIMEOUT, canonical_payment_approval_params,
     canonical_scope_approval_params, parse_fabushi_app_uri,
 };
+pub use runtime_udp_stage::StagedUdpPayloadInfo;
 pub use submission::{
     ApprovedSubmissionPayload, MiniAppScaffoldRequest, MiniAppTemplateKind,
     REVIEW_CONSENT_TOOL_NAME, ReviewConsentChallenge, ScaffoldedMiniAppProject, SubmissionDraft,

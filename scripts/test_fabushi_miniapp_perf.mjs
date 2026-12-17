@@ -552,8 +552,18 @@ function createHostBridgeSimulator(opts = {}) {
     loopbackReceivedBuffers: [], // Buffer[]
     fieldReceivedBuffers: [], // Buffer[]
   };
+  const stagedVirtual = new Map();
   const resolveSlice = (p, maxLen) => {
     if (p.payloadRef) {
+      const vEntry = stagedVirtual.get(p.payloadRef);
+      if (vEntry) {
+        const off = typeof p.offset === 'number' ? p.offset : 0;
+        const len = typeof p.length === 'number' ? p.length : (vEntry.totalBytes - off);
+        if (off < 0 || len <= 0 || off + len > vEntry.totalBytes || (maxLen && len > maxLen)) {
+          return { error: { code: -32602, kind: 'INVALID_PARAMS', message: `invalid virtual slice [${off}..${off + len}] max=${maxLen}` } };
+        }
+        return { buf: vEntry.readSlice(off, len), totalBytes: vEntry.totalBytes };
+      }
       const buf = staged.get(p.payloadRef);
       if (!buf) return { error: { code: -32602, kind: 'PAYLOAD_NOT_FOUND', message: 'PAYLOAD_NOT_FOUND' } };
       const off = typeof p.offset === 'number' ? p.offset : 0;
@@ -561,13 +571,13 @@ function createHostBridgeSimulator(opts = {}) {
       if (off < 0 || len <= 0 || off + len > buf.byteLength || (maxLen && len > maxLen)) {
         return { error: { code: -32602, kind: 'INVALID_PARAMS', message: `invalid slice [${off}..${off + len}] max=${maxLen}` } };
       }
-      return { buf: buf.subarray(off, off + len) };
+      return { buf: buf.subarray(off, off + len), totalBytes: buf.byteLength };
     }
     const buf = Buffer.from(p.payloadBase64 || '', 'base64');
     if (buf.byteLength === 0 || (maxLen && buf.byteLength > maxLen)) {
       return { error: { code: -32602, kind: 'INVALID_PARAMS', message: `invalid inline size ${buf.byteLength} max=${maxLen}` } };
     }
-    return { buf };
+    return { buf, totalBytes: buf.byteLength };
   };
   const handler = (req) => {
     const wireBytes = JSON.stringify(req).length;
@@ -615,7 +625,7 @@ function createHostBridgeSimulator(opts = {}) {
           totalBytes: typeof p.totalBytes === 'number' ? p.totalBytes : null,
           expectedSha: p.expectedSha256 || null,
         });
-        return { ok: true, result: { ok: true, uploadId, maxFileBytes: 100 * 1024 * 1024, maxChunkBytes: 1024 * 1024 } };
+        return { ok: true, result: { ok: true, uploadId, maxFileBytes: Number.MAX_SAFE_INTEGER, maxChunkBytes: 1024 * 1024 } };
       }
       case 'net.udp.stageChunk': {
         const sess = uploads.get(p.uploadId);
@@ -645,6 +655,22 @@ function createHostBridgeSimulator(opts = {}) {
       case 'net.udp.stageAbort': {
         const existed = uploads.delete(p.uploadId);
         return { ok: true, result: { ok: true, aborted: existed } };
+      }
+      case 'net.udp.readStagedSlice': {
+        const resolved = resolveSlice(p, 1024 * 1024);
+        if (resolved.error) return { ok: false, error: resolved.error };
+        const off = typeof p.offset === 'number' ? p.offset : 0;
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            payloadRef: p.payloadRef,
+            offset: off,
+            length: resolved.buf.byteLength,
+            totalBytes: resolved.totalBytes,
+            payloadBase64: resolved.buf.toString('base64'),
+          },
+        };
       }
       case 'net.udp.send': {
         if (p.payloadRef && stats.evictNextSendOnce) {
@@ -751,7 +777,7 @@ function createHostBridgeSimulator(opts = {}) {
         return { ok: true, result: { ok: true } };
     }
   };
-  return { handler, stats, staged };
+  return { handler, stats, staged, stagedVirtual };
 }
 
 async function bootTabInstance(clock, initialHostState, bridgeSim) {
@@ -1660,6 +1686,83 @@ async function runBandwidthTierAndFreeSpeedChecks() {
 }
 
 // ---------------------------------------------------------------------------
+// 11. Scenario H: Unlimited (> 100 MiB) Zero-Copy `host_staged` Placement + `attach_only`
+// ---------------------------------------------------------------------------
+async function runUnlimitedHostStagedAndAttachOnlyChecks() {
+  const clock = new VirtualClock();
+  const bridge = createHostBridgeSimulator();
+  const totalBytes = 150 * 1024 * 1024; // 150 MiB (> old 100 MiB hard cap!)
+  const payloadRef = 'host_file_ref_150mb';
+  const expectedSha = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const oneMbScratch = Buffer.alloc(1024 * 1024, 0x5A);
+  bridge.stagedVirtual.set(payloadRef, {
+    totalBytes,
+    readSlice: (_off, len) => oneMbScratch.subarray(0, len),
+  });
+
+  const tab = await bootTabInstance(clock, {
+    visible: true, focused: true, windowActive: true, occluded: false, powerMode: 'active',
+  }, bridge);
+  tab.hook.configureBroadcast({
+    speed_preset: 'custom',
+    speed_limit_kbps: 0,
+    global_concurrency: 2,
+    sustain_bursts: 0,
+    wheel_rounds_per_burst: 1,
+    wheel_interval_ms: 400,
+  });
+
+  // H1: `attach_only: true` places the 150 MiB host-staged MP3 into the Mini-App without launching yet.
+  const attachP = tab.hook.invokeTool('fabushi_send_dharma', {
+    _fabushi_files: [{
+      file_name: '六字大明咒_150MB.mp3',
+      mime_type: 'audio/mpeg',
+      size_bytes: totalBytes,
+      sha256: expectedSha,
+      encoding: 'host_staged',
+      host_staged_available: true,
+      host_payload_ref: payloadRef,
+      inline_content_available: false,
+    }],
+    attach_only: true,
+  });
+  await clock.advance(100);
+  await clock.flushMicrotasks(20);
+  const attachRes = await attachP;
+  assert.equal(attachRes.ok, true, `attach_only must succeed: ${JSON.stringify(attachRes)}`);
+  assert.equal(attachRes.attached, true, 'attach_only must report attached: true');
+  assert.equal(attachRes.dispatched, false, 'attach_only must NOT start broadcast yet');
+  assert.equal(attachRes.bytes_size, totalBytes, 'attach_only must preserve full 150 MiB size');
+  assert.equal(bridge.stats.callsByMethod.get('net.udp.stageBegin') || 0, 0, 'zero-copy attach_only must not call stageBegin');
+
+  // H2: Direct broadcast immediately reuses the attached 150 MiB host_staged file zero-copy across ALL 249 countries!
+  const sendP = tab.hook.invokeTool('fabushi_send_dharma', {
+    target_country: 'ALL',
+    local_loopback: false,
+    field_energy: false,
+    looping: false,
+  });
+  await clock.advance(6_000);
+  await clock.flushMicrotasks(80);
+  const sendRes = await sendP;
+  assert.equal(sendRes.ok, true, `150 MiB host_staged broadcast must succeed: ${JSON.stringify(sendRes)}`);
+  assert.equal(sendRes.dispatched, true);
+  assert.equal(sendRes.delivered_countries_count, 249, `expected 249 countries delivered, got ${sendRes.delivered_countries_count}`);
+  assert.equal(sendRes.global_bytes, 249 * totalBytes, `expected exact ${249 * totalBytes} bytes delivered, got ${sendRes.global_bytes}`);
+  assert.equal(bridge.stats.callsByMethod.get('net.udp.stageBegin') || 0, 0, 'zero-copy preStagedPayloadRef must skip stageBegin');
+  assert.equal(bridge.stats.callsByMethod.get('net.udp.stageChunk') || 0, 0, 'zero-copy preStagedPayloadRef must skip stageChunk');
+  assert.equal(bridge.stats.callsByMethod.get('net.udp.stagePayload') || 0, 0, 'zero-copy preStagedPayloadRef must skip stagePayload');
+
+  return {
+    fileBytes: totalBytes,
+    attachOnlyOk: attachRes.attached,
+    deliveredCountries: sendRes.delivered_countries_count,
+    globalBytes: sendRes.global_bytes,
+    stageCalls: (bridge.stats.callsByMethod.get('net.udp.stageBegin') || 0) + (bridge.stats.callsByMethod.get('net.udp.stagePayload') || 0),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Run all benchmarks
 // ---------------------------------------------------------------------------
 const dual = await runDualTabBenchmark();
@@ -1669,6 +1772,7 @@ const webmcpBoot = await runWebMcpBootAndToolRegression();
 const fullFileIntegrity = await runFullFileDeliveryAndIntegrityChecks();
 const legacyAndCap = await runLegacyFallbackAndLoopbackCapChecks();
 const bandwidthTiers = await runBandwidthTierAndFreeSpeedChecks();
+const unlimitedHostStaged = await runUnlimitedHostStagedAndAttachOnlyChecks();
 
 console.log('PASS scripts/test_fabushi_miniapp_perf.mjs');
-console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience, webmcpBoot, fullFileIntegrity, legacyAndCap, bandwidthTiers }, null, 2));
+console.log(JSON.stringify({ dualTab10s: dual, canvas249Steady: canvas249, stagingResilience: resilience, webmcpBoot, fullFileIntegrity, legacyAndCap, bandwidthTiers, unlimitedHostStaged }, null, 2));

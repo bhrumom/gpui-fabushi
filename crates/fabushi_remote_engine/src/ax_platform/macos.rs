@@ -56,7 +56,7 @@ mod imp {
     const REMOTE_TOKEN_CANDIDATE_TIMEOUT_S: f32 = 0.05;
     const COCOA_TOKEN_MAGIC: i32 = 0x636f_636f; // 'coco'
 
-    const MAX_AX_WALK_NODES: u32 = 1024;
+    const MAX_AX_WALK_NODES: u32 = 1536;
     const MAX_AX_RAW_DEPTH: u32 = 48;
     const WEB_AREA_PROBE_DEPTH: u32 = 10;
     const WEB_AREA_PROBE_BUDGET: u32 = 400;
@@ -1066,34 +1066,14 @@ mod imp {
                                 return Ok(w);
                             }
                         }
-                        // Also check attached AXSheet children whose own CGWindowID is `wid`.
-                        if let Some(children_val) = ax_copy_value(w, "AXChildren") {
-                            if unsafe { CFGetTypeID(children_val) } == unsafe { CFArrayGetTypeID() }
-                            {
-                                let carr = children_val as CFArrayRef;
-                                let ccount = unsafe { CFArrayGetCount(carr) }.max(0);
-                                for j in 0..ccount {
-                                    let ch = unsafe { CFArrayGetValueAtIndex(carr, j) };
-                                    if ch.is_null() {
-                                        continue;
-                                    }
-                                    unsafe {
-                                        AXUIElementSetMessagingTimeout(ch, AX_LOOKUP_IPC_TIMEOUT_S)
-                                    };
-                                    if ax_string(ch, "AXRole").as_deref() == Some("AXSheet")
-                                        && ax_get_window_id(ch) == Some(wid)
-                                    {
-                                        unsafe {
-                                            CFRetain(ch as CFTypeRef);
-                                            CFRelease(children_val);
-                                            CFRelease(arr_val);
-                                            CFRelease(app as CFTypeRef);
-                                        }
-                                        return Ok(ch);
-                                    }
-                                }
+                        // Recursively inspect attached AXSheet/AXDialog children (e.g. NSOpenPanel
+                        // and nested Cmd+Shift+G "Go to Folder" sheets) whose CGWindowID is `wid`.
+                        if let Some(sheet) = find_attached_sheet_or_dialog_by_wid(w, wid, 4) {
+                            unsafe {
+                                CFRelease(arr_val);
+                                CFRelease(app as CFTypeRef);
                             }
-                            unsafe { CFRelease(children_val) };
+                            return Ok(sheet);
                         }
                     }
                 }
@@ -1235,13 +1215,60 @@ mod imp {
         None
     }
 
+    /// Recursively searches attached `AXSheet` and `AXDialog` descendants up to `max_depth`
+    /// levels deep for a node matching `wid` (handling both `NSOpenPanel` sheets and nested
+    /// `Cmd+Shift+G` "Go to Folder" sheets).
+    fn find_attached_sheet_or_dialog_by_wid(
+        parent: *const c_void,
+        wid: u32,
+        max_depth: u8,
+    ) -> Option<*const c_void> {
+        if max_depth == 0 {
+            return None;
+        }
+        let children_val = ax_copy_value(parent, "AXChildren")?;
+        let mut found: Option<*const c_void> = None;
+        if unsafe { CFGetTypeID(children_val) } == unsafe { CFArrayGetTypeID() } {
+            let carr = children_val as CFArrayRef;
+            let ccount = unsafe { CFArrayGetCount(carr) }.max(0);
+            for j in 0..ccount {
+                let ch = unsafe { CFArrayGetValueAtIndex(carr, j) };
+                if ch.is_null() {
+                    continue;
+                }
+                unsafe { AXUIElementSetMessagingTimeout(ch, AX_LOOKUP_IPC_TIMEOUT_S) };
+                let role = ax_string(ch, "AXRole");
+                let is_modal_container = matches!(
+                    role.as_deref(),
+                    Some("AXSheet" | "AXDialog" | "AXWindow")
+                );
+                if is_modal_container {
+                    if ax_get_window_id(ch) == Some(wid) {
+                        unsafe { CFRetain(ch as CFTypeRef) };
+                        found = Some(ch);
+                        break;
+                    }
+                    if let Some(nested) =
+                        find_attached_sheet_or_dialog_by_wid(ch, wid, max_depth.saturating_sub(1))
+                    {
+                        found = Some(nested);
+                        break;
+                    }
+                }
+            }
+        }
+        unsafe { CFRelease(children_val) };
+        found
+    }
+
     /// Role-aware child lookup avoiding wasted `AXVisibleChildren`/`AXRows` IPC round-trips
-    /// on leaf AX nodes during tree traversal.
+    /// on leaf AX nodes during tree traversal, and prioritizing visible rows in large file tables
+    /// (`AXTable`/`AXOutline`/`AXList`/`AXBrowser`) so `NSOpenPanel` stays within walk budgets.
     fn copy_children_array_for_role(el: *const c_void, role: &str) -> Option<CFTypeRef> {
         let attrs: &[&str] = if is_leaf_ax_role(role) {
             return None;
         } else if is_row_container_role(role) {
-            &["AXChildren", "AXVisibleChildren", "AXRows"]
+            &["AXVisibleRows", "AXVisibleChildren", "AXRows", "AXChildren"]
         } else if matches!(role, "AXButton" | "AXLink" | "AXMenuItem" | "AXHeading") {
             &["AXChildren"]
         } else {
@@ -1501,6 +1528,46 @@ mod imp {
 
     // ── Semantic Actions & Background PX->AX Hit-Test ──────────────────────────
 
+    /// Walks `el` and up to 3 `AXParent` ancestors to locate an `AXRow` inside an `AXOutline` /
+    /// `AXTable` (such as macOS `NSOpenPanel` file lists), scrolls it into view best-effort, and
+    /// sets `AXSelected = true` so file rows select deterministically without failing with `-25206`.
+    fn try_select_ax_row_ancestor(el: *const c_void) -> Option<i32> {
+        let mut cur = el;
+        let mut owned_cur = false;
+        for _ in 0..=3 {
+            let role = ax_string(cur, "AXRole").unwrap_or_default();
+            if role == "AXRow" {
+                let scroll_act = CFString::new("AXScrollToVisible");
+                let _ = unsafe { AXUIElementPerformAction(cur, scroll_act.as_concrete_TypeRef()) };
+                let sel_attr = CFString::new("AXSelected");
+                let rc = unsafe {
+                    AXUIElementSetAttributeValue(
+                        cur,
+                        sel_attr.as_concrete_TypeRef(),
+                        kCFBooleanTrue as CFTypeRef,
+                    )
+                };
+                if owned_cur {
+                    unsafe { CFRelease(cur as CFTypeRef) };
+                }
+                return Some(rc);
+            }
+            let Some(parent) = ax_copy_element(cur, "AXParent") else {
+                break;
+            };
+            if owned_cur {
+                unsafe { CFRelease(cur as CFTypeRef) };
+            }
+            unsafe { AXUIElementSetMessagingTimeout(parent, AX_LOOKUP_IPC_TIMEOUT_S) };
+            cur = parent;
+            owned_cur = true;
+        }
+        if owned_cur {
+            unsafe { CFRelease(cur as CFTypeRef) };
+        }
+        None
+    }
+
     fn perform_action_on_element(
         el: *const c_void,
         action: &str,
@@ -1514,7 +1581,25 @@ mod imp {
         };
 
         let rc = match lower.as_str() {
-            "press" | "click" | "left_click" | "toggle" => perform_name("AXPress"),
+            "press" | "click" | "left_click" | "toggle" => {
+                let rc = perform_name("AXPress");
+                if rc == K_AX_ERROR_ACTION_UNSUPPORTED {
+                    try_select_ax_row_ancestor(el).unwrap_or(rc)
+                } else {
+                    rc
+                }
+            }
+            "double_click" => {
+                let _ = try_select_ax_row_ancestor(el);
+                let advertised = ax_raw_action_names(el);
+                if advertised.iter().any(|raw| raw == "AXConfirm") {
+                    perform_name("AXConfirm")
+                } else {
+                    return Err(RemoteEngineError::Unavailable(
+                        "AX element does not advertise AXConfirm for double_click; fall back to coordinate double-click".into(),
+                    ));
+                }
+            }
             "right_click" | "show_menu" => perform_name("AXShowMenu"),
             "confirm" => perform_name("AXConfirm"),
             "cancel" => perform_name("AXCancel"),
@@ -1523,7 +1608,15 @@ mod imp {
             "decrement" => perform_name("AXDecrement"),
             "pick" | "select" => {
                 let rc = perform_name("AXPick");
-                if rc == K_AX_ERROR_ACTION_UNSUPPORTED {
+                if rc == AX_OK {
+                    rc
+                } else if let Some(sel_rc) = try_select_ax_row_ancestor(el) {
+                    if sel_rc == AX_OK {
+                        sel_rc
+                    } else {
+                        perform_name("AXPress")
+                    }
+                } else if rc == K_AX_ERROR_ACTION_UNSUPPORTED {
                     perform_name("AXPress")
                 } else {
                     rc
@@ -1674,7 +1767,10 @@ mod imp {
                     RemoteEngineError::InvalidArgument("invalid AX index".into())
                 })?;
                 unsafe { AXUIElementSetMessagingTimeout(cur, AX_LOOKUP_IPC_TIMEOUT_S) };
-                let Some(arr_val) = copy_children_array(cur) else {
+                let role = ax_string(cur, "AXRole").unwrap_or_default();
+                let Some(arr_val) =
+                    copy_children_array_for_role(cur, &role).or_else(|| copy_children_array(cur))
+                else {
                     unsafe { CFRelease(cur as CFTypeRef) };
                     return Err(RemoteEngineError::NotFound("AX element disappeared".into()));
                 };

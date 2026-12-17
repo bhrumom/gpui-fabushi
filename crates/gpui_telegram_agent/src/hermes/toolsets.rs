@@ -9,10 +9,10 @@ use crate::opencode::tool_io::{ToolInputRepair, ToolOutputSpiller, format_tool_r
 use crate::talk::TalkCoordinator;
 use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use fabushi_harness::miniapp::{
-    BoundMiniAppContext, DEFAULT_HEADLESS_MAX_FILE_BYTES, DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
-    HostFileLeaseRegistry, MiniAppApprovalMode, MiniAppApprovalPolicy, MiniAppExecutionSurface,
-    MiniAppHostFactsInput, MiniAppToolAnnotations, MiniAppToolPolicyDecision,
-    MiniAppToolPolicyRequest, MiniAppToolRiskLevel, ProjectedMiniAppTool,
+    BoundMiniAppContext, DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES, HostFileLeaseRegistry,
+    MiniAppApprovalMode, MiniAppApprovalPolicy, MiniAppExecutionSurface, MiniAppHostFactsInput,
+    MiniAppToolAnnotations, MiniAppToolPolicyDecision, MiniAppToolPolicyRequest,
+    MiniAppToolRiskLevel, ProjectedMiniAppTool, UNLIMITED_WEBMCP_FILE_BYTES,
     WEBMCP_HOST_FILE_LEASES_ARG_KEY, WebMcpFileResolutionPolicy, evaluate_miniapp_tool_call,
     extract_canonical_fapp_origin, format_miniapp_host_facts, global_host_file_lease_registry,
     is_valid_resource_uri, match_bound_miniapps_for_turn, merge_capabilities,
@@ -7667,17 +7667,13 @@ fn build_webmcp_file_resolution_policy(
     );
     denied_paths.extend(tir.blocked_system_paths.iter().cloned());
     denied_paths.extend(tir.denied_paths.iter().cloned());
-    let max_file_bytes = if is_fapp_capable {
-        DEFAULT_HEADLESS_MAX_FILE_BYTES
-    } else {
-        browser_policy::MAX_UPLOAD_FILE_BYTES
-    };
+    let _ = is_fapp_capable;
     Ok(WebMcpFileResolutionPolicy {
         workspace_root,
-        allow_external_paths: tir.allow_external_paths,
+        allow_external_paths: tir.allow_external_paths || tir.read_allows_external_paths,
         denied_paths,
         max_inline_bytes: DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
-        max_file_bytes,
+        max_file_bytes: UNLIMITED_WEBMCP_FILE_BYTES,
         max_files: browser_policy::MAX_UPLOAD_FILES_PER_CALL,
     })
 }
@@ -7902,8 +7898,18 @@ async fn evaluate_and_gate_miniapp_tool_call(
     //    `size_bytes` + `sha256` in `_fabushi_files` (NO host paths, NO ephemeral lease IDs).
     let file_policy = build_webmcp_file_resolution_policy(ctx, is_fapp_capable)
         .map_err(|err| HermesToolResult::err(display_tool_name, err))?;
-    let staged_files = resolve_webmcp_file_arguments_staged(&clean_args, &file_policy)
-        .map_err(|err| HermesToolResult::err(display_tool_name, err))?;
+    let clean_args_for_staging = clean_args.clone();
+    let staged_files = tokio::task::spawn_blocking(move || {
+        resolve_webmcp_file_arguments_staged(&clean_args_for_staging, &file_policy)
+    })
+    .await
+    .map_err(|err| {
+        HermesToolResult::err(
+            display_tool_name,
+            format!("WebMCP file staging worker task failed: {err}"),
+        )
+    })?
+    .map_err(|err| HermesToolResult::err(display_tool_name, err))?;
 
     let approval_mode = ctx
         .security

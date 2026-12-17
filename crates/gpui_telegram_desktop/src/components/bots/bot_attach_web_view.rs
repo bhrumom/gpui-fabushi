@@ -162,6 +162,61 @@ pub fn build_webmcp_invoke_js(cmd: &MiniAppWebMcpCommand) -> String {
     )
 }
 
+/// Process-local, single-use, short-TTL registry binding a `MiniAppWebMcpCommand.request_id` to
+/// host-verified canonical local file paths for zero-copy native `WKWebView` file chooser injection.
+/// Host paths are strictly kept in Rust process memory and never serialized to JS or remote wires.
+static PENDING_WEBMCP_NATIVE_UPLOAD_PATHS: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::HashMap<String, (Vec<std::path::PathBuf>, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+const PENDING_NATIVE_UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PENDING_NATIVE_UPLOADS: usize = 64;
+
+fn pending_native_upload_registry() -> &'static parking_lot::Mutex<
+    std::collections::HashMap<String, (Vec<std::path::PathBuf>, std::time::Instant)>,
+> {
+    PENDING_WEBMCP_NATIVE_UPLOAD_PATHS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn register_pending_webmcp_native_upload_paths(
+    request_id: &str,
+    paths: Vec<std::path::PathBuf>,
+) {
+    if request_id.trim().is_empty() || paths.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut guard = pending_native_upload_registry().lock();
+    guard.retain(|_, (_, exp)| *exp > now);
+    if guard.len() >= MAX_PENDING_NATIVE_UPLOADS {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, (_, exp))| *exp)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(request_id.to_string(), (paths, now + PENDING_NATIVE_UPLOAD_TTL));
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn take_pending_webmcp_native_upload_paths(
+    request_id: &str,
+) -> Option<Vec<std::path::PathBuf>> {
+    let now = std::time::Instant::now();
+    let mut guard = pending_native_upload_registry().lock();
+    guard.retain(|_, (_, exp)| *exp > now);
+    guard.remove(request_id).map(|(paths, _)| paths)
+}
+
+pub(crate) fn clear_pending_webmcp_native_upload_paths(request_id: &str) {
+    if request_id.trim().is_empty() {
+        return;
+    }
+    pending_native_upload_registry().lock().remove(request_id);
+}
+
 /// Timeout before prolonging active bot webview session (60 seconds).
 pub const K_PROLONG_TIMEOUT_SECS: u64 = 60;
 /// Timeout before refreshing attach bots list (3600 seconds).
@@ -3858,6 +3913,7 @@ impl BotAttachWebView {
                 self.iframe_origin.clone()
             };
             while let Some(cmd) = self.pending_webmcp_queue.pop_front() {
+                clear_pending_webmcp_native_upload_paths(&cmd.request_id);
                 self.active_webmcp_tool = None;
                 self.control_mode = MiniAppControlMode::Idle;
                 self.control_status_text = "当前平台无嵌入式 WebView".to_string();
@@ -3907,6 +3963,9 @@ impl BotAttachWebView {
                 return;
             };
             while let Some(cmd) = self.pending_webmcp_queue.pop_front() {
+                if let Some(native_paths) = take_pending_webmcp_native_upload_paths(&cmd.request_id) {
+                    wv.arm_next_file_chooser_paths(native_paths);
+                }
                 let js = build_webmcp_invoke_js(&cmd);
                 wv.evaluate_js(&js);
             }
@@ -6742,5 +6801,22 @@ mod tests {
             !wv.needs_hidden_native_sync_mount(),
             "idle hidden tab with no active background work must not mount hidden sync canvas"
         );
+    }
+
+    #[test]
+    fn test_pending_webmcp_native_upload_paths_single_use_and_clear() {
+        let p = std::path::PathBuf::from("/tmp/fabushi_native_upload_test.mp3");
+        register_pending_webmcp_native_upload_paths("req-native-1", vec![p.clone()]);
+        assert_eq!(
+            take_pending_webmcp_native_upload_paths("req-native-1"),
+            Some(vec![p.clone()])
+        );
+        // Single-use: second take returns None.
+        assert_eq!(take_pending_webmcp_native_upload_paths("req-native-1"), None);
+
+        // Explicit clear removes armed entry before take.
+        register_pending_webmcp_native_upload_paths("req-native-2", vec![p]);
+        clear_pending_webmcp_native_upload_paths("req-native-2");
+        assert_eq!(take_pending_webmcp_native_upload_paths("req-native-2"), None);
     }
 }

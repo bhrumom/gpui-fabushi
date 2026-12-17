@@ -129,7 +129,7 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
       var name = item.file_name || item.fileName || item.name;
       var b64 = item.content_base64 != null ? item.content_base64 : (item.file_base64 != null ? item.file_base64 : item.fileBase64);
       var txt = item.text_preview != null ? item.text_preview : (item.file_text != null ? item.file_text : item.fileText);
-      if (!name && b64 == null && txt == null) return;
+      if (!name && b64 == null && txt == null && !item.host_payload_ref && !item.native_chooser_armed) return;
       out.push(wrapAttachment({
         file_name: String(name || 'attachment.bin'),
         mime_type: String(item.mime_type || item.file_mime_type || item.fileMimeType || item.type || 'application/octet-stream'),
@@ -138,7 +138,10 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
         encoding: String(item.encoding || (b64 != null ? 'base64' : (txt != null ? 'utf8' : 'metadata_only'))),
         content_base64: b64 != null ? String(b64) : null,
         text_preview: txt != null ? String(txt) : null,
-        inline_content_available: item.inline_content_available !== false && (b64 != null || txt != null)
+        inline_content_available: item.inline_content_available !== false && (b64 != null || txt != null),
+        host_payload_ref: item.host_payload_ref ? String(item.host_payload_ref) : null,
+        host_staged_available: item.host_staged_available === true,
+        native_chooser_armed: item.native_chooser_armed === true
       }));
     };
     if (Array.isArray(a._fabushi_files)) {
@@ -151,13 +154,47 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
     if (!out.length && (a.file_name || a.fileName || a.file_base64 || a.fileBase64 || a.file_text || a.fileText)) pushRaw(a);
     return out;
   }
-  function attachFilesToInput(selectorOrEl, files) {
+  function resolveFileInputElement(selectorOrEl) {
     var inp = (typeof selectorOrEl === 'string' && selectorOrEl.trim())
       ? document.querySelector(selectorOrEl.trim())
       : (selectorOrEl && selectorOrEl.nodeType === 1 ? selectorOrEl : document.querySelector('input[type="file"]'));
     if (!inp || String(inp.tagName || '').toLowerCase() !== 'input' || String(inp.type || '').toLowerCase() !== 'file') {
       throw new Error('未找到可用的文件上传控件 (input[type="file"])');
     }
+    return inp;
+  }
+  function attachFilesViaNativeChooser(selectorOrEl) {
+    var inp = resolveFileInputElement(selectorOrEl);
+    return new Promise(function (resolve, reject) {
+      var done = false, captured = [];
+      var snapFiles = function () {
+        var out = [], list = inp.files;
+        for (var k = 0; k < (list ? list.length : 0); k++) {
+          var nf = list[k];
+          out.push({ name: nf.name || '', size: nf.size || 0, type: nf.type || 'application/octet-stream' });
+        }
+        return out;
+      };
+      var finish = function (err) {
+        if (done) return;
+        done = true; clearTimeout(timer); inp.removeEventListener('change', onChange, true);
+        if (err) { reject(err); return; }
+        var uploaded = captured.length ? captured : snapFiles();
+        if (!uploaded.length) { reject(new Error('原生文件选择器未返回任何文件')); return; }
+        resolve({ uploaded: uploaded, target: inp.id || 'input[type=file]', mode: 'native_chooser' });
+      };
+      var onChange = function () { captured = snapFiles(); setTimeout(function () { finish(null); }, 25); };
+      var timer = setTimeout(function () {
+        if (captured.length || (inp.files && inp.files.length)) finish(null);
+        else finish(new Error('等待原生文件选择器注入超时'));
+      }, 3000);
+      inp.addEventListener('change', onChange, true);
+      try { inp.value = ''; } catch (_) {}
+      inp.click();
+    });
+  }
+  function attachFilesToInput(selectorOrEl, files) {
+    var inp = resolveFileInputElement(selectorOrEl);
     var list = Array.isArray(files) ? files : [files];
     if (!list.length) throw new Error('未提供要附加的文件');
     if (typeof DataTransfer !== 'function') throw new Error('当前 WebView 不支持 DataTransfer 文件注入');
@@ -350,7 +387,7 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
         }
       },
       page_upload_file: {
-        name: 'page_upload_file', description: '通过 DataTransfer 向页面 input[type="file"] 注入文件（无需系统文件弹窗）',
+        name: 'page_upload_file', description: '向页面 input[type="file"] 直接注入任意大小的本机文件（支持大文件原生句柄/宿主零拷贝直传，无需系统弹窗）',
         inputSchema: {
           type: 'object',
           properties: {
@@ -363,6 +400,21 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
           var a = args || {};
           var items = getFiles(a);
           if (!items.length) throw new Error('page_upload_file 缺少有效文件参数（请提供 file_path 或 file_name + file_text/file_base64）');
+          var useNative = items.some(function (it) { return it && it.native_chooser_armed === true && !it.inline_content_available; });
+          if (useNative) {
+            return attachFilesViaNativeChooser(a.selector || null).then(function (res) {
+              return { uploaded: res.uploaded, target: res.target, count: res.uploaded.length, mode: res.mode, state: readStateSummary() };
+            });
+          }
+          var useHostStaged = items.some(function (it) { return it && it.host_staged_available === true && it.host_payload_ref && !it.inline_content_available; });
+          if (useHostStaged && typeof window.__FABUSHI_ATTACH_HOST_STAGED_FILES__ === 'function') {
+            return Promise.resolve(window.__FABUSHI_ATTACH_HOST_STAGED_FILES__(items, a.selector || null)).then(function (res) {
+              var uploaded = (res && Array.isArray(res.uploaded)) ? res.uploaded : items.map(function (it) {
+                return { name: it.file_name || '', size: it.size_bytes || 0, type: it.mime_type || 'application/octet-stream' };
+              });
+              return { uploaded: uploaded, target: (res && res.target) || 'host_staged', count: uploaded.length, mode: 'host_staged', state: readStateSummary() };
+            });
+          }
           var res = attachFilesToInput(a.selector || null, items);
           return { uploaded: res.uploaded, target: res.target, count: res.uploaded.length, state: readStateSummary() };
         }
@@ -611,7 +663,8 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
     },
     clearContext: function () { clearObjectInPlace(toolsMap); clearObjectInPlace(resourcesMap); setStateProvider(null); scheduleToolsChanged(); },
     setStateProvider: setStateProvider, reportStatus: reportStatus, notifyReady: notifyReady,
-    toFile: toFile, toBytes: toBytes, getFiles: getFiles, attachFilesToInput: attachFilesToInput
+    toFile: toFile, toBytes: toBytes, getFiles: getFiles, attachFilesToInput: attachFilesToInput,
+    attachFilesViaNativeChooser: attachFilesViaNativeChooser
   };
   try {
     if (!navigator.modelContext) Object.defineProperty(navigator, 'modelContext', { value: mc, configurable: true });
@@ -624,7 +677,8 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
     registerResource: registerResource, unregisterResource: unregisterResource,
     setStateProvider: setStateProvider, reportStatus: reportStatus, notifyReady: notifyReady,
     listTools: listDescriptors, listResources: listResourceDescriptors, getState: readStateSummary,
-    toFile: toFile, toBytes: toBytes, getFiles: getFiles, attachFilesToInput: attachFilesToInput
+    toFile: toFile, toBytes: toBytes, getFiles: getFiles, attachFilesToInput: attachFilesToInput,
+    attachFilesViaNativeChooser: attachFilesViaNativeChooser
   });
 
   if (!window.__GPUI_WEBMCP__ || !window.__GPUI_WEBMCP__._isHostWrapper) {
@@ -739,50 +793,5 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
 "#;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bridge_js_v3_contains_file_helpers_upload_builtin_fapp_origin_and_legacy_fallback() {
-        assert_eq!(FABUSHI_WEBMCP_BRIDGE_VERSION, 3);
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("__FABUSHI_WEBMCP_BRIDGE_V__ >= 3"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("window.FabushiMiniApp"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("navigator.modelContext"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("registerResource"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("read_resource"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("notifyReady"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("waitForDiscoveryReady(1200)"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("observed_origin"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("'fabushi-app:'"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("page_upload_file"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("toFile: toFile"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("toBytes: toBytes"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("getFiles: getFiles"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("attachFilesToInput: attachFilesToInput"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("new DataTransfer()"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("host.aiToolInvoke"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("new Uint8Array(0)"));
-        assert!(!FABUSHI_WEBMCP_BRIDGE_JS.contains("Math.min(budget, 150)"));
-        let avail_idx = FABUSHI_WEBMCP_BRIDGE_JS
-            .find("att.inline_content_available === false")
-            .expect("inline_content_available guard present");
-        let b64_idx = FABUSHI_WEBMCP_BRIDGE_JS
-            .find("if (att.content_base64 != null)")
-            .expect("content_base64 decode branch present");
-        assert!(
-            avail_idx < b64_idx,
-            "inline_content_available === false must be checked before content_base64"
-        );
-        assert!(render_iframe_host_relay_js("https://example.com").contains("EXPECTED_ORIGIN"));
-    }
-
-    #[test]
-    fn bridge_js_v3_normalizes_enums_and_exposes_resilient_host_observer() {
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("function normalizeApprovalPolicy(raw)"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("function normalizeExecutionSurface(raw)"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("function normalizeUiMode(raw)"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("requires_approval: normalizeApprovalPolicy(rawApproval)"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__ = observeHostEmitState;"));
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("Object.defineProperty(target, 'postMessage'"));
-    }
-}
+#[path = "sdk_js_tests.rs"]
+mod tests;

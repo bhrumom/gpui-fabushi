@@ -9,6 +9,22 @@ pub mod window_stream;
 
 pub use point_capture::{PointCaptureBundle, PointCaptureRequest, capture_point_and_chat_bundle};
 
+/// Returns `true` when `window_id` belongs to an auxiliary native OS modal dialog owned by
+/// the current process (such as macOS `NSOpenPanel` / `NSSavePanel` / attached modal sheets)
+/// that does NOT render Fabushi's own UI or CUA floating preview and is therefore safe to
+/// capture without mirror recursion.
+pub fn is_self_auxiliary_modal_window(window_id: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_window::is_self_auxiliary_modal_window(window_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window_id;
+        false
+    }
+}
+
 use crate::codec::{
     compute_dirty_rects, compute_frame_hash, AbrController, AbrDecision, NetworkMetricsSample,
 };

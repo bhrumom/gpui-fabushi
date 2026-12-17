@@ -18,7 +18,8 @@ use super::file_attachment_policy::{
 pub use super::file_lease::{
     DEFAULT_HEADLESS_MAX_FILE_BYTES, HOST_FILE_LEASE_TTL_SECS, HostFileLeaseRegistry,
     MAX_ACTIVE_HOST_FILE_LEASES, StagedHostFile, StagedWebMcpFileArgs,
-    WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
+    UNLIMITED_WEBMCP_FILE_BYTES, WEBMCP_HOST_FILE_LEASES_ARG_KEY,
+    global_host_file_lease_registry,
 };
 
 /// Reserved argument key populated exclusively by the trusted host after file resolution.
@@ -30,7 +31,7 @@ pub const DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES: usize = 1024 * 1024;
 /// Max UTF-8 preview size attached for text-like files (64 KiB, matching Mini-App UI).
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 
-const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Wire-safe file attachment resolved by the host and injected into `_fabushi_files`.
 ///
@@ -293,10 +294,20 @@ pub fn strip_oversized_inline_content(args: &Value, max_inline_bytes: usize) -> 
             .is_some_and(|b64| estimated_decoded_base64_len(b64) > max_inline_bytes);
         if declared_size > max_inline_bytes as u64 || b64_oversized {
             obj.remove("content_base64");
-            obj.insert(
-                "encoding".to_string(),
-                Value::String("metadata_only".to_string()),
-            );
+            let has_host_transport = obj
+                .get("host_staged_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || obj
+                    .get("native_chooser_armed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if !has_host_transport {
+                obj.insert(
+                    "encoding".to_string(),
+                    Value::String("metadata_only".to_string()),
+                );
+            }
             obj.insert("inline_content_available".to_string(), Value::Bool(false));
         }
         if let Some(preview) = obj.get("text_preview").and_then(Value::as_str) {
@@ -478,7 +489,7 @@ fn resolve_host_file_to_staged(
     let mut preview_bytes: Vec<u8> = Vec::new();
     let mut hasher = Sha256::new();
     let mut total_read: u64 = 0;
-    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut still_inline = capture_inline;
 
     loop {
@@ -535,7 +546,11 @@ fn resolve_host_file_to_staged(
         text_preview,
         inline_content_available,
     };
-    Ok(StagedHostFile::from_opened_file(attachment, file))
+    Ok(StagedHostFile::from_opened_file(
+        attachment,
+        file,
+        Some(canon),
+    ))
 }
 
 fn build_inline_staged(
